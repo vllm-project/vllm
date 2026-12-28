@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_type_hints, overload
 
+import numpy as np
 import torch
 from huggingface_hub.errors import StrictDataclassError
 from PIL import Image as PILImage
@@ -20,8 +21,10 @@ from vllm.logger import init_logger
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
     EmbeddingItems,
+    ImageProcessorItems,
     MultiModalDataItems,
     MultiModalDataParser,
+    VideoProcessorItems,
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.processor import cached_processor_from_config
@@ -50,7 +53,7 @@ _profiling_media: ContextVar[bool] = ContextVar("_profiling_media", default=Fals
 
 
 @contextmanager
-def profiling_media() -> Iterator[None]:
+def profiling_media() -> Generator[None]:
     """Exclude internally generated profiling inputs from request limits."""
     token = _profiling_media.set(True)
     try:
@@ -473,7 +476,7 @@ class InputProcessingContext:
         hf_processor: ProcessorMixin,
         kwargs: Mapping[str, object],
         *,
-        scope: Literal["images_kwargs", "videos_kwargs"],
+        scope: Literal["images_kwargs", "videos_kwargs", "audio_kwargs"],
     ) -> dict[str, Any]:
         """Resolve the kwargs the Hugging Face processor passes to a modality."""
         try:
@@ -534,6 +537,16 @@ class InputProcessingContext:
         )
 
         return self._postprocess_output(output)
+
+
+def _has_non_uint8_pixels(item: object) -> bool:
+    if isinstance(item, (list, tuple)):
+        return any(map(_has_non_uint8_pixels, item))
+    if isinstance(item, np.ndarray):
+        return item.dtype != np.uint8
+    if isinstance(item, torch.Tensor):
+        return item.dtype != torch.uint8
+    return False
 
 
 class BaseProcessingInfo:
@@ -618,6 +631,44 @@ class BaseProcessingInfo:
             supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
         )
 
+    def get_mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        processor = self.get_hf_processor()
+        sub_processors: dict[str, Any] = {
+            "images_kwargs": getattr(processor, "image_processor", None),
+            "videos_kwargs": getattr(processor, "video_processor", None),
+        }
+        processor_defaults = getattr(
+            getattr(processor, "valid_processor_kwargs", None), "_defaults", {}
+        )
+
+        return {
+            scope: {
+                key: getattr(sub_processor, key, None)
+                for key in sub_processor.valid_kwargs.__annotations__
+            }
+            | getattr(processor, scope, {})
+            | processor_defaults.get(scope, {})
+            | processor_defaults.get("common_kwargs", {})
+            for scope, sub_processor in sub_processors.items()
+            if hasattr(sub_processor, "valid_kwargs")
+        }
+
+    @cached_property
+    def mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        return self.get_mm_processor_defaults()
+
+    def _get_effective_mm_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = _resolve_mm_processor_kwargs(
+            self.ctx.get_merged_mm_kwargs(mm_kwargs),
+            supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
+        )
+        for scope, defaults in self.mm_processor_defaults.items():
+            merged[scope] = {**defaults, **merged.get(scope, {})}
+        return merged
+
     def get_default_tok_params(self) -> TokenizeParams:
         """Construct the default parameters for tokenization."""
         from vllm.renderers import TokenizeParams
@@ -627,6 +678,7 @@ class BaseProcessingInfo:
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -691,6 +743,14 @@ class BaseProcessingInfo:
     def supported_mm_limits(self) -> Mapping[str, int | None]:
         """The maximum supported number of items for each modality."""
         return self.get_supported_mm_limits()
+
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        """The placeholder text for the `i`th `modality` item in the prompt, used
+        when the model class returns `None` from
+        [`SupportsMultiModal.get_placeholder_str`][vllm.model_executor.models.interfaces.SupportsMultiModal.get_placeholder_str].
+        Model classes which serve several models, such as the Transformers modeling
+        backend, cannot know it, but the processing info of each model can."""
+        return None
 
     @cached_property
     def allowed_mm_limits(self) -> Mapping[str, int]:
@@ -775,6 +835,16 @@ class BaseProcessingInfo:
                             modality,
                         )
                         continue
+                if (
+                    isinstance(items, (ImageProcessorItems, VideoProcessorItems))
+                    and mm_config.mm_device_do_normalize
+                    and _has_non_uint8_pixels(items.get_all())
+                ):
+                    raise VLLMValidationError(
+                        "You must set `--no-mm-device-do-normalize` to input "
+                        f"non-uint8 {modality} arrays or tensors",
+                        parameter=modality,
+                    )
                 self.validate_num_input_items(
                     modality,
                     len(items),

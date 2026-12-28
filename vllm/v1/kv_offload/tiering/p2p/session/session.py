@@ -207,6 +207,9 @@ class P2PSession:
         return (
             self._pending_registration is not None
             or self._client.has_active_loads
+            or self._client.has_pending_results
+            or self._server.has_pending_fetches
+            or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
 
@@ -319,6 +322,10 @@ class P2PSession:
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
 
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
+
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
 
@@ -376,7 +383,7 @@ class P2PSession:
                 self.peer_id,
                 envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
             )
-            self._mark_dead("handshake timed out")
+            self._disconnect("handshake timed out")
 
         loads = self._client.collect_results()
         stores = self._server.collect_results()
@@ -652,8 +659,8 @@ class P2PSession:
 
     def _on_connect(self, msg: dict) -> None:
         # Validation failures here mean an incompatible or malicious peer.
-        # Mark the connection dead so the manager reaps the session;
-        # don't call add_remote_peer or send connect_ack.
+        # Disconnect so the manager reaps the session and the peer learns at
+        # once; don't call add_remote_peer or send connect_ack.
         if self._send_ready or self._pending_registration is not None:
             # Either the handshake completed (we hold the peer's ack) or a
             # registration for this peer is already in flight. A second
@@ -683,6 +690,18 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
+            # Values the transport requires peers to agree on. A key the
+            # peer omits is assumed to run its absent_default.
+            remote_compat = msg.get(ConnectMsg.TRANSPORT_COMPAT, {})
+            for key, field in self._transport.connect_compat_fields.items():
+                remote_value = remote_compat.get(key, field.absent_default)
+                if remote_value != field.value:
+                    raise ValueError(
+                        f"connect compatibility mismatch from "
+                        f"{self.peer_id}: {key}: remote={remote_value!r}, "
+                        f"local={field.value!r}. Configure the same value "
+                        "on all P2P peers, or remove the key everywhere."
+                    )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -692,7 +711,7 @@ class P2PSession:
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
-            self._mark_dead(f"rejected peer connect: {exc}")
+            self._disconnect(f"rejected peer connect: {exc}")
             return
 
         # ConnectAckMsg is deferred to _poll_registration once the
@@ -754,18 +773,23 @@ class P2PSession:
     def _send_connect(self) -> None:
         """Send our ConnectMsg announcing local NIXL metadata."""
         assert self._conn is not None
-        self._conn.send(
-            {
-                TYPE_KEY: ConnectMsg.TYPE,
-                ConnectMsg.PEER_ID: self._local_id,
-                ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
-                ConnectMsg.BASE_ADDR: self._transport.base_addr,
-                ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
-                ConnectMsg.BLOCK_LEN: self._transport.block_len,
-                ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
-                ConnectMsg.HASH_SEED: self._local_hash_seed,
-            }
-        )
+        connect_msg = {
+            TYPE_KEY: ConnectMsg.TYPE,
+            ConnectMsg.PEER_ID: self._local_id,
+            ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
+            ConnectMsg.BASE_ADDR: self._transport.base_addr,
+            ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
+            ConnectMsg.BLOCK_LEN: self._transport.block_len,
+            ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
+            ConnectMsg.HASH_SEED: self._local_hash_seed,
+        }
+        compat = {
+            key: field.value
+            for key, field in self._transport.connect_compat_fields.items()
+        }
+        if compat:
+            connect_msg[ConnectMsg.TRANSPORT_COMPAT] = compat
+        self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
         if self._conn is None or not self._send_ready:

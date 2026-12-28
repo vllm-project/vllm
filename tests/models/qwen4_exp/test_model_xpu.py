@@ -11,9 +11,29 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_xpu_dummy_prefill_decode_preserves_request_state(tmp_path, vllm_runner):
-    """Exercise GDN, PLE and QSA across repeated batched prefill/decode requests."""
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "enforce_eager", "num_speculative_tokens"),
+    [
+        ("auto", True, 0),
+        ("bfloat16", False, 0),
+        ("nvfp4", False, 2),
+    ],
+    ids=["bf16-eager", "bf16-graphs", "nvfp4-graphs-mtp-smoke"],
+)
+def test_xpu_dummy_prefill_decode_preserves_request_state(
+    tmp_path,
+    vllm_runner,
+    enable_pickle,
+    kv_cache_dtype: str,
+    enforce_eager: bool,
+    num_speculative_tokens: int,
+):
+    """Exercise GDN, PLE and QSA across repeated batched prefill/decode requests
+    on the XPU model, with BF16 and NVFP4 KV caches, with and without graphs.
+    The MTP case is a drafting smoke test: dummy weights accept nothing, so it
+    checks that the XPU MTP path drafts and keeps the request state."""
     from vllm import SamplingParams
+    from vllm.v1.metrics.reader import Counter
 
     text_config = Qwen4ExpTextConfig(
         vocab_size=256,
@@ -53,7 +73,7 @@ def test_xpu_dummy_prefill_decode_preserves_request_state(tmp_path, vllm_runner)
             "mrope_section": [11, 11, 10],
             "mrope_interleaved": True,
         },
-        mtp_num_hidden_layers=0,
+        mtp_num_hidden_layers=1 if num_speculative_tokens else 0,
         mtp={"hybrid": True},
         max_position_embeddings=256,
     )
@@ -67,15 +87,24 @@ def test_xpu_dummy_prefill_decode_preserves_request_state(tmp_path, vllm_runner)
         dtype="bfloat16",
         language_model_only=True,
         skip_tokenizer_init=True,
-        enforce_eager=True,
+        kv_cache_dtype=kv_cache_dtype,
+        enforce_eager=enforce_eager,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
         max_model_len=256,
         max_num_seqs=2,
         max_num_batched_tokens=128,
         kv_cache_memory_bytes=128 * 1024**2,
+        speculative_config=(
+            {"method": "mtp", "num_speculative_tokens": num_speculative_tokens}
+            if num_speculative_tokens
+            else None
+        ),
+        disable_log_stats=False,
         seed=0,
     ) as runner:
+        modules = runner.llm.apply_model(lambda model: type(model).__module__)
+        assert all(m.startswith("vllm.models.qwen4_exp.xpu.") for m in modules)
         prompts = [{"prompt_token_ids": list(range(2, n + 2))} for n in (5, 37)]
         params = SamplingParams(
             temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
@@ -86,3 +115,8 @@ def test_xpu_dummy_prefill_decode_preserves_request_state(tmp_path, vllm_runner)
         second_ids = [result.outputs[0].token_ids for result in second]
         assert all(len(ids) == 4 for ids in first_ids)
         assert second_ids == first_ids
+        if num_speculative_tokens:
+            metrics = {m.name: m for m in runner.llm.get_metrics()}
+            num_drafts = metrics["vllm:spec_decode_num_drafts"]
+            assert isinstance(num_drafts, Counter)
+            assert num_drafts.value > 0

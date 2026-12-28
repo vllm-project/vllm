@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -148,10 +147,13 @@ class XPUPlatformBase(Platform):
     ]
 
     @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.XPUHiSparseBackend"
+
+    @classmethod
     def import_kernels(cls) -> None:
-        # Do not import vllm._C
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C  # noqa: F401
+        # vllm_xpu_kernels registers XPU ops at module import.
+        pass
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -229,6 +231,12 @@ class XPUPlatformBase(Platform):
         if selected_backend == AttentionBackendEnum.TRITON_ATTN:
             logger.debug_once("Using Triton backend.")
             return AttentionBackendEnum.TRITON_ATTN.get_path()
+        elif selected_backend == AttentionBackendEnum.XPU_ATTN:
+            logger.debug_once("Using XPU_ATTN backend.")
+            return AttentionBackendEnum.XPU_ATTN.get_path()
+        elif selected_backend == AttentionBackendEnum.FLEX_ATTENTION:
+            logger.debug_once("Using FlexAttention backend.")
+            return AttentionBackendEnum.FLEX_ATTENTION.get_path()
         elif attn_selector_config.use_batch_invariant:
             # Flash Attention on XPU has not been validated for batch
             # invariance. Honor an explicit Flash Attention request;
@@ -298,7 +306,7 @@ class XPUPlatformBase(Platform):
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif selected_backend == AttentionBackendEnum.FLASH_ATTN:
             return cls._get_flash_attn_path(attn_selector_config.block_size)
-        elif selected_backend:
+        elif selected_backend is not None:
             raise ValueError(
                 f"Invalid attention backend for {cls.device_name}, "
                 f"with use_mla: {attn_selector_config.use_mla}"
@@ -321,7 +329,10 @@ class XPUPlatformBase(Platform):
         dtype: torch.dtype,
         backend: "AttentionBackendEnum | None" = None,
     ) -> "AttentionBackendEnum":
-        if dtype == torch.float32:
+        if dtype == torch.float32 and backend in (
+            None,
+            AttentionBackendEnum.FLASH_ATTN,
+        ):
             logger.warning_once(
                 "Flash Attention on XPU does not support float32 dtype. "
                 "Falling back to Triton Attention backend for vit attention."
@@ -429,6 +440,10 @@ class XPUPlatformBase(Platform):
                     "Use an unquantized KV cache dtype or disable "
                     "VLLM_BATCH_INVARIANT."
                 )
+
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_extensible_kv_cache is None:
+            cache_config.enable_extensible_kv_cache = False
 
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
@@ -750,6 +765,12 @@ class XPUPlatformBase(Platform):
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
 
 
 # Level Zero Sysman (pyzes) backed XPU platform.

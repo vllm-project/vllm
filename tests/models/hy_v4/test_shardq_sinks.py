@@ -42,10 +42,8 @@ def _rocm_sink_check(layer, rank, world, device):
     local heads and, from a graph captured once, the reloaded full sinks to
     ShardQ's all-head query."""
     from vllm import _custom_ops as ops
-    from vllm.models.hy_v4.amd.aiter_mla_sparse import HYV4ShardQAiterMLASparseImpl
 
     impl = layer.mla_attn.impl
-    assert isinstance(impl, HYV4ShardQAiterMLASparseImpl)
     num_heads = impl.num_heads * world
     block_size, num_slots, rank_dim = 64, 128, impl.kv_lora_rank
     gen = torch.Generator(device).manual_seed(0)
@@ -252,7 +250,7 @@ def test_local_and_shardq_sinks_follow_checkpoint_reload(
         num_key_value_heads=num_heads,
         q_lora_rank=128,
         max_position_embeddings=8192,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     config.architectures = ["HYV4ForCausalLM"]
     config.save_pretrained(tmp_path)

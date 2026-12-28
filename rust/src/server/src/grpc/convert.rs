@@ -17,6 +17,7 @@ use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
+use vllm_remote_llm::engine_error_to_status;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -97,6 +98,11 @@ pub fn to_text_request(
 
     let mut sampling_params =
         build_sampling_params(req.temperature, sampling, decoding, stopping, response)?;
+    sampling_params.vllm_xargs = req
+        .extra_args_json
+        .as_deref()
+        .map(|json| parse_json_object("extra_args_json", json))
+        .transpose()?;
     sampling_params.watermarking = req.watermarking;
     sampling_params.stream_interval = req
         .stream_interval
@@ -333,11 +339,13 @@ fn legacy_structured_output(
 // ========================================================================================
 
 /// Convert a `DecodedTextEvent::Start` into the prompt info portion of a gRPC
-/// response.
+/// response. `media` holds the prompt's media with only the CPU kwargs, built
+/// when `opts.prompt_media` is set.
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
+    media: Vec<pb::MediaItem>,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -359,6 +367,7 @@ pub fn to_prompt_info(
         candidate_tokens,
         num_cached_tokens: Some(cache_usage.cached_token_count as u32),
         num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
+        media,
     }
 }
 
@@ -412,13 +421,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) if error.is_validation_error() => {
-            return Err(Status::invalid_argument(error.message.clone()));
-        }
-        FinishReason::Error(Some(error)) if error.retryable => {
-            return Err(Status::unavailable(error.message.clone()));
-        }
-        FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
+        FinishReason::Error(error) => return Err(engine_error_to_status(error.as_deref())),
         FinishReason::Abort => PbFinishReason::Aborted,
     };
     let stop_reason = match finished.finish_reason.as_stop_reason() {
@@ -622,6 +625,7 @@ fn json_to_proto_value(v: &serde_json::Value) -> prost_types::Value {
 pub struct ResponseOpts {
     pub prompt_token_ids: bool,
     pub prompt_logprobs: bool,
+    pub prompt_media: bool,
     pub output_text: bool,
     pub output_token_ids: bool,
     pub output_logprobs: bool,
@@ -633,6 +637,7 @@ impl ResponseOpts {
             Some(r) => Self {
                 prompt_token_ids: r.prompt_token_ids,
                 prompt_logprobs: r.prompt_logprobs,
+                prompt_media: r.prompt_media,
                 output_text: r.output_text.unwrap_or(true),
                 output_token_ids: r.output_token_ids,
                 output_logprobs: r.output_logprobs,
@@ -672,6 +677,49 @@ mod tests {
             model: "test-model".to_string(),
             prompt: Some(pb::generate_request::Prompt::Text("hi".to_string())),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn grpc_extra_args_merge_with_dedicated_transfer_params() {
+        use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
+        use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson;
+        use serde_json::json;
+
+        let extra = json!({
+            "custom": {"values": [true, null, 3.5]},
+            "kv_transfer_params": {"do_remote_prefill": true},
+            "ec_transfer_params": {"do_remote_encode": false}
+        });
+        for (kv, expected) in [
+            (None, extra.clone()),
+            (
+                Some(pb::KvCacheParameters {
+                    kv_transfer_params_encoding: Some(KvTransferParamsJson(
+                        json!({"do_remote_decode": true}).to_string(),
+                    )),
+                    ec_transfer_params_encoding: Some(EcTransferParamsJson(
+                        json!({"do_remote_encode": true}).to_string(),
+                    )),
+                    ..Default::default()
+                }),
+                json!({
+                    "custom": extra["custom"],
+                    "kv_transfer_params": {"do_remote_decode": true},
+                    "ec_transfer_params": {"do_remote_encode": true}
+                }),
+            ),
+        ] {
+            let request = pb::GenerateRequest {
+                extra_args_json: Some(extra.to_string()),
+                kv,
+                ..base_request()
+            };
+            let text = to_text_request(request, false, &served()).unwrap();
+            assert_eq!(
+                serde_json::to_value(text.sampling_params.vllm_xargs).unwrap(),
+                expected
+            );
         }
     }
 
@@ -1097,9 +1145,16 @@ mod tests {
         use pb::kv_hint_action::PayloadEncoding;
 
         for json in ["", "{", "[1]", "null"] {
-            let req = kv_hint_request(PayloadEncoding::PayloadJson(json.to_string()));
-            let err = to_text_request(req, false, &served()).expect_err(json);
-            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{json:?}");
+            for req in [
+                kv_hint_request(PayloadEncoding::PayloadJson(json.to_string())),
+                pb::GenerateRequest {
+                    extra_args_json: Some(json.to_string()),
+                    ..base_request()
+                },
+            ] {
+                let err = to_text_request(req, false, &served()).expect_err(json);
+                assert_eq!(err.code(), tonic::Code::InvalidArgument, "{json:?}");
+            }
         }
     }
 
@@ -1297,6 +1352,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
             timestamps: Default::default(),
         }
     }
