@@ -178,7 +178,9 @@ def capture_gfx942_copies(layers, first_layer: int, last_layer: int) -> None:
     fused layer's routed experts and separate shared expert, so that the
     launch's copy (`gfx942_expert_copy`) is made from the checkpoint-order
     tensors before vLLM converts its own. Made at load, the copies count as
-    model memory when vLLM sizes the KV cache. No-op elsewhere."""
+    model memory when vLLM sizes the KV cache. A later reload in vLLM's
+    kernel format, which the copy cannot be made from, raises. No-op
+    elsewhere."""
     if launch_arch() != "gfx942":
         return
     for layer in layers:
@@ -276,6 +278,24 @@ def _capture_gfx942_copy(moe) -> None:
     )
     wrap(gate_up, "gate_up", packed)
     wrap(down, "down", packed)
+
+    # A reload of weights that are already in vLLM's kernel format writes the
+    # tensors and runs no quant method, so the hooks above never see it. Every
+    # load and reload ends in the modules' own hooks (`finalize_model_weights`),
+    # and that is where such a reload is caught.
+    own = getattr(moe, "process_weights_after_loading", None)
+
+    def process_weights_after_loading() -> None:
+        if loaded() and is_weights_pre_processed():
+            raise RuntimeError(
+                "MiniMax-M3 --monokernel: the weights were reloaded in vLLM's "
+                "kernel format, which the experts cannot be copied from for "
+                "gfx942, and the FFN launch still reads the previous ones"
+            )
+        if own is not None:
+            own()
+
+    moe.process_weights_after_loading = process_weights_after_loading
 
 
 def _gfx942_copy(layer_id: int, moe, experts) -> Gfx942ExpertCopy:

@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.models.minimax_m3.amd.specialized_decode.runtime import decode as runtime
 from vllm.models.minimax_m3.amd.specialized_decode.runtime import guards
@@ -686,9 +687,9 @@ def test_gfx942_copy_of_another_checkpoint_format_is_a_refusal(monkeypatch, miss
 
 
 def test_gfx942_copy_is_not_made_from_processed_weights(monkeypatch):
-    """Weights that arrive already in vLLM's kernel format (a weight cache,
-    a kernel-format reload) are not the checkpoint tensors the copy is made
-    from: a refusal at the first load."""
+    """Weights that arrive already in vLLM's kernel format at the first load
+    (a weight cache) are not the checkpoint tensors the copy is made from: a
+    refusal, and nothing for the MoE's own hook to raise on."""
     from vllm.model_executor.utils import weights_already_processed
 
     _gpu(monkeypatch, 3)
@@ -698,6 +699,7 @@ def test_gfx942_copy_is_not_made_from_processed_weights(monkeypatch):
     with weights_already_processed():
         for module in _modules(layer):
             module.quant_method.process_weights_after_loading(module)
+        layer.block_sparse_moe.process_weights_after_loading()
     reason = layer.block_sparse_moe.mono_gfx942
     assert reason.startswith("--monokernel on gfx942 copies the experts from")
     assert "already processed" in reason
@@ -739,6 +741,97 @@ def test_gfx942_copy_failure_on_a_reload_raises(monkeypatch, failure):
         assert torch.equal(getattr(copy, name), kept), name
 
 
+class _Quant(_PostLoad, QuantizeMethodBase):
+    """`_PostLoad` as a vLLM quant method: `finalize_model_weights` passes
+    over it and over the layer it belongs to, as over the real ones."""
+
+    def create_weights(self, layer, *args, **kwargs):
+        raise NotImplementedError
+
+    def apply(self, layer, *args, **kwargs):
+        raise NotImplementedError
+
+
+class _Moe(torch.nn.Module):
+    """`_loaded_layer`'s MoE as modules, for the paths that walk the model:
+    quantized experts and shared linears, and a post-load hook of its own
+    (as `MiniMaxM3MoE` has)."""
+
+    def __init__(self, seed):
+        super().__init__()
+
+        def module(source):
+            quantized = torch.nn.Module()
+            for name, value in vars(source).items():
+                if name != "quant_method":
+                    quantized.register_parameter(name, value)
+            quantized.quant_method = _Quant()
+            return quantized
+
+        gate_up, down, experts = _modules(_loaded_layer(seed))
+        self.experts = module(experts)
+        self.shared_experts = torch.nn.Module()
+        self.shared_experts.gate_up_proj = module(gate_up)
+        self.shared_experts.down_proj = module(down)
+        self.finalized = 0
+
+    def process_weights_after_loading(self):
+        self.finalized += 1
+
+
+def test_gfx942_kernel_format_reload_raises(monkeypatch):
+    """A reload of weights that are already in vLLM's kernel format writes
+    the tensors and runs no quant method (`reload_weights`), so the copy
+    cannot follow: the reload raises where every load ends, in the MoE's own
+    post-load hook. The cold start and a checkpoint-format reload pass it."""
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(mono_weights, "gfx942_expert_copy", _fake_copy)
+    layer = torch.nn.Module()
+    layer.layer_id = 3
+    layer.block_sparse_moe = moe = _Moe(0)
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([layer])
+    shared = moe.shared_experts
+    quantized = [shared.gate_up_proj, shared.down_proj, moe.experts]
+    mono_weights.capture_gfx942_copies(model.layers, 3, 3)
+
+    def load():
+        """What a loader runs once the checkpoint tensors are in place: the
+        quant methods, then every module's own hook."""
+        for module in quantized:
+            module.quant_method.process_weights_after_loading(module)
+        finalize_model_weights(model)
+
+    load()
+    copy = moe.mono_gfx942
+    assert isinstance(copy, mono_weights.Gfx942ExpertCopy)
+    load()  # a checkpoint-format reload
+    assert moe.mono_gfx942 is copy and moe.finalized == 2
+    names = ("w13", "s13", "w2", "s2")
+    kept = [getattr(copy, name).clone() for name in names]
+
+    config = SimpleNamespace(
+        lora_config=None,
+        model_config=SimpleNamespace(quantization="mxfp4"),
+        load_config=SimpleNamespace(device="cpu"),
+    )
+    kernel_format = [
+        (name, torch.full_like(param, 0x11)) for name, param in model.named_parameters()
+    ]
+    with pytest.raises(RuntimeError, match="reloaded in vLLM's kernel format"):
+        reload_weights(config, model, kernel_format, None, False)
+    # what the error reports: vLLM's tensors are the new ones, the copy is not
+    assert (moe.experts.w13_weight == 0x11).all()
+    assert moe.mono_gfx942 is copy
+    for name, old in zip(names, kept):
+        assert torch.equal(getattr(copy, name), old), name
+    assert all(len(m.quant_method.processed) == 2 for m in quantized)
+    assert moe.finalized == 2
+
+
 def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
     def hooked(layer):
         return [
@@ -746,15 +839,20 @@ def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
             for m in _modules(layer)
         ]
 
+    def moe_hooked(layer):
+        return "process_weights_after_loading" in vars(layer.block_sparse_moe)
+
     layer = _loaded_layer(0)
     mono_weights.capture_gfx942_copies([layer], 3, 3)  # gfx950: nothing
-    assert hooked(layer) == [False] * 3
+    assert hooked(layer) == [False] * 3 and not moe_hooked(layer)
     _gpu(monkeypatch, 3)
     dense, fused_shared = _loaded_layer(0, layer_id=2), _loaded_layer(0)
     fused_shared.block_sparse_moe.shared_experts = None
     routed = fused_shared.block_sparse_moe.experts.routed_experts
     mono_weights.capture_gfx942_copies([dense, layer, fused_shared], 3, 3)
     assert hooked(dense) == [False] * 3 and hooked(layer) == [True] * 3
+    assert moe_hooked(layer) and not moe_hooked(dense)
+    assert not moe_hooked(fused_shared)
     # a fused shared expert is refused at startup; nothing is copied for it
     assert "process_weights_after_loading" not in vars(routed.quant_method)
 

@@ -52,7 +52,9 @@ The same launch runs on four MI300X. What differs from MI355X:
   weights load (`runtime/weights.py`): 52 GiB more model memory per GPU
   (109 GiB instead of 58 GiB with `amd/MiniMax-M3-MXFP4`), taken from the KV
   cache budget (77 GiB instead of 129 GiB at the default utilization). A -0
-  weight is +0 in the copy, which changes no product.
+  weight is +0 in the copy, which changes no product. The copy is made from
+  the checkpoint's tensors: `reload_weights` with weights that are already
+  in vLLM's kernel format (`is_checkpoint_format=False`) raises.
 - Required settings, each refused with its reason otherwise:
   `VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS` unset or 0 (the separate shared
   expert), `--moe-backend aiter` (the W4A16 Triton experts), and
