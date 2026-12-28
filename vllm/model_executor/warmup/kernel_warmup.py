@@ -394,6 +394,19 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
+    if (
+        enable_jit_warmup
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and worker.vllm_config.model_config.hf_text_config.model_type == "deepseek_v41"
+    ):
+        from vllm.models.deepseek_v41.nvidia.prefill_windows import (
+            warmup_windowed_projections,
+        )
+
+        warmup_windowed_projections(
+            worker.get_model(), worker.scheduler_config.max_num_batched_tokens
+        )
     step5_dsa_warmup(worker)
 
     # Deep GEMM warmup

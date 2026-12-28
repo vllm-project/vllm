@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config import CUDAGraphMode
+from vllm.config.parallel import ParallelGroup
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
@@ -28,7 +29,27 @@ from .specialized_decode.ampere.row_shard import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config.kv_transfer import KVTransferConfig
     from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
+
+
+def _supports_kv_transfer(transfer: "KVTransferConfig | None") -> bool:
+    """Accept only the validated LMCache MP batch-restore configuration."""
+    if transfer is None:
+        return True
+    return (
+        transfer.kv_connector == "LMCacheMPConnector"
+        and transfer.kv_connector_module_path
+        == "lmcache.integration.vllm.lmcache_mp_connector"
+        and transfer.kv_role == "kv_both"
+        and transfer.kv_load_failure_policy == "fail"
+        and not transfer.enable_permute_local_kv
+        and not transfer.enable_kv_checksum
+        and not transfer.uses_custom_mem_pool()
+        and transfer.kv_connector_extra_config.get("lmcache.mp.mp_transfer_mode")
+        == "lmcache_driven"
+        and not transfer.kv_connector_extra_config.get("lmcache.mp.isolated_ipc", False)
+    )
 
 
 def eligible(meta: DeepseekV32IndexerMetadata, min_rows: int, min_len: int) -> bool:
@@ -135,15 +156,18 @@ class WindowedPrefill:
         attn = cfg.attention_config
         op = indexer.indexer_op
         if not (
-            attn.sparse_mla_shard_q
-            and attn.sparse_mla_shard_q_mode == "default"
+            attn.sparse_mla_shard_q is not False
+            and attn.sparse_mla_shard_q_mode in (None, "default")
+            and tp.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size
+            == tp.tensor_parallel_size
+            and tp.for_group(ParallelGroup.Q_PROJ).prefill_context_parallel_size == 1
             and current_platform.is_cuda()
             and current_platform.is_device_capability(90)
             and indexer.compress_ratio == 2
             and not indexer.use_fp4_kv
             and cfg.model_config.dtype == torch.bfloat16
             and cfg.lora_config is None
-            and cfg.kv_transfer_config is None
+            and _supports_kv_transfer(cfg.kv_transfer_config)
             and not tp.use_ubatching
             and tp.tensor_parallel_size == 8
             and tp.pipeline_parallel_size == 1
@@ -215,3 +239,36 @@ class WindowedPrefill:
             table[self.key] = meta
         shard.exchange_topk(op.topk_indices_buffer, op.topk_tokens)
         return True
+
+
+@torch.inference_mode()
+def warmup_windowed_projections(model: torch.nn.Module, max_tokens: int) -> None:
+    """Exercise the batch-invariant Humming projections skipped by dummy runs."""
+    from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
+
+    for module in model.modules():
+        if not isinstance(module, DeepseekV4Indexer):
+            continue
+        windows = module.prefill_windows
+        if windows is None or max_tokens < windows.min_rows:
+            continue
+        if windows.q is None or windows.fused is None:
+            continue
+        cfg = module.vllm_config
+        replay = (
+            cfg.model_config.hf_text_config.sliding_window
+            if cfg.cache_config.swa_bounded_replay
+            else 0
+        )
+        rows = min(max_tokens, windows.min_rows + replay)
+        for layer, op in (
+            (windows.fused_layer, windows.fused),
+            (windows.q_layer, windows.q),
+        ):
+            x = torch.zeros(
+                rows,
+                layer.input_size,
+                dtype=torch.bfloat16,
+                device=next(layer.parameters()).device,
+            )
+            op(x, skip_bias_add=True)

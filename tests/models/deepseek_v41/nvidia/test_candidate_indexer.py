@@ -224,3 +224,32 @@ def test_single_call_per_rank_with_smaller_planned_windows():
             chunk.cu_seqlen_ke,
             torch.arange(shard.start, shard.stop, dtype=torch.int32) + 23,
         )
+
+
+def test_windowed_prefill_mp_transfer_eligibility():
+    from dataclasses import replace
+
+    from vllm.config.kv_transfer import KVTransferConfig
+    from vllm.models.deepseek_v41.nvidia.prefill_windows import _supports_kv_transfer
+
+    cfg = KVTransferConfig(
+        kv_connector="LMCacheMPConnector",
+        kv_connector_module_path="lmcache.integration.vllm.lmcache_mp_connector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"lmcache.mp.mp_transfer_mode": "lmcache_driven"},
+    )
+    assert _supports_kv_transfer(None)
+    assert _supports_kv_transfer(cfg)
+    for field, value in (
+        ("kv_role", "kv_producer"),
+        ("kv_role", "kv_consumer"),
+        ("kv_connector", "MultiConnector"),
+        ("kv_connector_module_path", "custom"),
+        ("kv_connector_module_path", None),
+        ("kv_connector_extra_config", {}),
+        ("kv_connector_extra_config", {"lmcache.mp.mp_transfer_mode": "engine_driven"}),
+        ("kv_load_failure_policy", "recompute"),
+        ("enable_permute_local_kv", True),
+        ("enable_kv_checksum", True),
+    ):
+        assert not _supports_kv_transfer(replace(cfg, **{field: value}))
