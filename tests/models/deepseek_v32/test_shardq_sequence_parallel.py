@@ -103,6 +103,79 @@ def shardq_mtp_checkpoint(shardq_checkpoint, tmp_path_factory):
     return str(path)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="Requires the FlashMLA sparse backend on SM90 or SM100",
+)
+def test_mtp_compacts_topk_only_for_multitoken_multistep_batches(
+    vllm_runner, shardq_mtp_checkpoint, monkeypatch
+):
+    """Trace actual sparse-MTP compaction while generating with dynamic K."""
+    import sys
+
+    from vllm.models.deepseek_v32.nvidia.mtp import DeepseekV32MultiTokenPredictor
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    proposals: list[tuple[int, bool, int]] = []
+    compactions = 0
+    propose_code = MTPSpeculator.propose.__wrapped__.__code__
+    compact_code = DeepseekV32MultiTokenPredictor.compact_topk_indices.__code__
+
+    def observe(frame, event, _):
+        nonlocal compactions
+        if event == "return" and frame.f_code is compact_code:
+            compactions += 1
+        if event == "return" and frame.f_code is propose_code:
+            batch = frame.f_locals["input_batch"]
+            proposals.append(
+                (
+                    frame.f_locals["num_speculative_tokens"],
+                    batch.num_tokens == batch.num_reqs,
+                    compactions,
+                )
+            )
+            compactions = 0
+
+    with vllm_runner(
+        shardq_mtp_checkpoint,
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        max_num_seqs=2,
+        max_model_len=128,
+        kv_cache_dtype="fp8_ds_mla",
+        kv_cache_memory_bytes=64 << 20,
+        attention_config={"backend": "FLASHMLA_SPARSE"},
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "num_speculative_tokens_per_batch_size": [(1, 1, 3), (2, 2, 1)],
+            "index_share_for_mtp_iteration": True,
+        },
+    ) as runner:
+        previous_profile = sys.getprofile()
+        sys.setprofile(observe)
+        try:
+            sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+            for batch in ([[7]], [[7, 11, 13]], [[7, 11], [17, 19]]):
+                runner.llm.generate(
+                    [{"prompt_token_ids": tokens} for tokens in batch],
+                    sampling,
+                    use_tqdm=False,
+                )
+        finally:
+            sys.setprofile(previous_profile)
+
+    assert {(3, True, 0), (3, False, 1), (1, False, 0)} <= set(proposals)
+    for active_steps, single_token, calls in proposals:
+        assert calls == int(active_steps > 1 and not single_token)
+
+
 def _layout(worker):
     model = worker.model_runner.model.model
     layer = model.layers[0]

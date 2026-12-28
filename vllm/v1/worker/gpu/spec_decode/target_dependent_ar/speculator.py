@@ -244,16 +244,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
             )
-        self.on_prefill_end(
-            num_reqs,
-            num_speculative_tokens=num_speculative_tokens,
-            is_single_token_per_req=(num_tokens == num_reqs and max_query_len == 1),
-        )
-
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
+
+        # A one-token query per request already occupies the decode rows.
+        if num_tokens != num_reqs or max_query_len != 1:
+            self.compact_prefill_rows(num_reqs)
 
         if self.pcp_manager is not None and not dummy_run:
             self.block_tables.gather_block_tables(

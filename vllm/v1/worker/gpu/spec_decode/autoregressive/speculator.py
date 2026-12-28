@@ -124,12 +124,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
     def on_prefill_begin(self, num_reqs: int) -> None: ...
 
-    def on_prefill_end(
-        self,
-        num_reqs: int,
-        num_speculative_tokens: int | None = None,
-        is_single_token_per_req: bool = False,
-    ) -> None: ...
+    def compact_prefill_rows(self, num_reqs: int) -> None: ...
 
     def on_multi_step_decode_begin(self, num_reqs: int) -> None: ...
 
@@ -164,13 +159,13 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             progress_bar_desc="Capturing prefill CUDA graphs",
             slot_mappings_buffer=self._prefill_capture_slot_mappings(),
         )
-        self.on_prefill_end(self.max_num_reqs)
 
         # Skip decode capture if verification is off or prefill produces the only draft.
         if self.vllm_config.num_spec_tokens_for_verification <= 1:
             return
 
         assert self.decode_cudagraph_manager is not None
+        self.compact_prefill_rows(self.max_num_reqs)
         self.on_multi_step_decode_begin(self.max_num_reqs)
         decode_fn = (
             self._fused_multi_step_decode
