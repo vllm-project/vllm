@@ -427,6 +427,9 @@ def _prepare_and_transform_sublayer(
     # select a different secondary scale layout on each shard.
     if (
         layer.moe_config.moe_parallel_config.enable_eplb
+        and param_dtype == torch.bfloat16
+        and "weight_scale_2" not in source_tensors
+        and weight_schema.weight_scale_group_size_n <= 1
         and input_schema.a_dtype == dtypes.float8e4m3
         and weight_schema.bs_dtype == dtypes.float8e8m0
         and prepare_layer_config(**config_kwargs).use_fused_e8m0_scale

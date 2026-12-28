@@ -277,6 +277,66 @@ def test_mxfp4_eplb_scale_layout(monkeypatch, default_vllm_config, enable_eplb):
             )
 
 
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+@pytest.mark.parametrize(
+    "param_dtype,scale_code,has_checkpoint_scale",
+    [
+        (torch.float16, 101, False),
+        (torch.float16, 145, False),
+        (torch.bfloat16, 127, True),
+    ],
+    ids=["fp16-underflow", "fp16-overflow", "checkpoint-scale"],
+)
+def test_mxfp4_eplb_preserves_fp32_scales(
+    default_vllm_config, param_dtype, scale_code, has_checkpoint_scale
+):
+    """FP16 channel scales can underflow or overflow. Keep checkpoint scales intact."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        convert_to_humming_moe_kernel_format,
+        quant_key_to_input_schema,
+    )
+    from vllm.utils.humming import Mxfp4WeightSchema, WeightScale2Type
+
+    layer = torch.nn.Module()
+    layer.params_dtype = param_dtype
+    layer.moe_config = make_dummy_moe_config(
+        num_experts=2, hidden_dim=256, intermediate_size=256, in_dtype=param_dtype
+    )
+    layer.moe_config.moe_parallel_config.enable_eplb = True
+    layer.w2_weight = torch.nn.Parameter(
+        torch.full((2, 256, 32), 0x22222222, dtype=torch.int32, device="cuda"),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.full((2, 256, 8), scale_code, dtype=torch.uint8, device="cuda").view(
+            torch.float8_e8m0fnu
+        ),
+        requires_grad=False,
+    )
+    schema = Mxfp4WeightSchema().to_humming_schema(param_dtype)
+    scales = torch.ones(2, dtype=torch.float32, device="cuda")
+    if has_checkpoint_scale:
+        schema.weight_scale_2_type = WeightScale2Type.TENSOR
+        scales[1] = 2
+        layer.w2_weight_scale_2 = torch.nn.Parameter(scales, requires_grad=False)
+    # Humming extracts half the E8M0 scale into the secondary scale.
+    expected = scales * (2.0 ** (scale_code - 127 - 1))
+
+    configs = convert_to_humming_moe_kernel_format(
+        layer,
+        sublayer_configs={"w2": {"shape_n": 256, "shape_k": 256}},
+        weight_schema=schema,
+        input_schema=quant_key_to_input_schema(kFp8Dynamic128Sym),
+        allow_input_schema_fallback=False,
+    )
+    assert configs["w2"].use_fused_e8m0_scale
+    torch.testing.assert_close(layer.w2_weight_scale_2, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")
 @pytest.mark.parametrize(
     "capability,strict,honors",
