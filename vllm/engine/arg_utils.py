@@ -2233,7 +2233,34 @@ class EngineArgs:
                     self.model_loader_extra_config[key]
                 )
 
+    def _parse_model_loader_extra_config(self) -> None:
+        """Parse a JSON string `model_loader_extra_config` into a dict."""
+        extra_config = self.model_loader_extra_config
+        if not isinstance(extra_config, str):
+            return
+
+        extra_config_str = extra_config.strip()
+        if not extra_config_str:
+            self.model_loader_extra_config = {}
+            return
+
+        try:
+            parsed = json.loads(extra_config_str)
+        except json.JSONDecodeError as err:
+            raise ValueError(
+                "model_loader_extra_config must be a valid JSON object "
+                f"string, got {extra_config!r}."
+            ) from err
+
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                "model_loader_extra_config must be a JSON object (dict), "
+                f"got {type(parsed).__name__}."
+            )
+        self.model_loader_extra_config = parsed
+
     def create_load_config(self) -> LoadConfig:
+        self._parse_model_loader_extra_config()
         if self.load_format == "tensorizer":
             if hasattr(self.model_loader_extra_config, "to_serializable"):
                 self.model_loader_extra_config = (

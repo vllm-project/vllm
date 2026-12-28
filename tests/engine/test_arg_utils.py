@@ -1297,3 +1297,61 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+def _tensorizer_engine_args(model_loader_extra_config):
+    return EngineArgs(
+        model="dummy",
+        load_format="tensorizer",
+        model_loader_extra_config=model_loader_extra_config,
+    )
+
+
+def _assert_tensorizer_load_config(load_config, model="dummy"):
+    extra_config = load_config.model_loader_extra_config
+    assert load_config.load_format == "tensorizer"
+    assert isinstance(extra_config, dict)
+    assert extra_config["tensorizer_config"]["tensorizer_dir"] == model
+
+
+@pytest.mark.parametrize("model_loader_extra_config", ["{}", ""])
+def test_create_load_config_tensorizer_parses_empty_json_string(
+    model_loader_extra_config,
+):
+    """JSON/empty extra-config strings must become a dict before tensorizer setup."""
+    engine_args = _tensorizer_engine_args(model_loader_extra_config)
+    load_config = engine_args.create_load_config()
+    _assert_tensorizer_load_config(load_config)
+
+    load_config_again = engine_args.create_load_config()
+    _assert_tensorizer_load_config(load_config_again)
+
+
+def test_create_load_config_tensorizer_parses_json_string_with_tensorizer_config():
+    """A JSON object string with tensorizer fields should match dict handling."""
+    engine_args = _tensorizer_engine_args(
+        '{"tensorizer_config": {"num_readers": 2}, '
+        '"tensorizer_uri": "/tmp/model.tensors"}'
+    )
+    load_config = engine_args.create_load_config()
+    _assert_tensorizer_load_config(load_config)
+    extra_config = load_config.model_loader_extra_config
+    assert extra_config["tensorizer_uri"] == "/tmp/model.tensors"
+    assert extra_config["tensorizer_config"]["tensorizer_uri"] == "/tmp/model.tensors"
+
+
+@pytest.mark.parametrize("model_loader_extra_config", ["{bad", "[]", '"not-an-object"'])
+def test_create_load_config_tensorizer_rejects_invalid_json_extra_config(
+    model_loader_extra_config,
+):
+    """Invalid or non-object JSON extra-config strings should raise ValueError."""
+    engine_args = _tensorizer_engine_args(model_loader_extra_config)
+    with pytest.raises(ValueError, match="model_loader_extra_config"):
+        engine_args.create_load_config()
+
+
+def test_create_load_config_tensorizer_accepts_dict_extra_config():
+    """Dict extra-config remains valid for tensorizer loads."""
+    engine_args = _tensorizer_engine_args({})
+    load_config = engine_args.create_load_config()
+    _assert_tensorizer_load_config(load_config)
