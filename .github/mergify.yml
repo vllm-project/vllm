@@ -682,8 +682,6 @@ pull_request_rules:
     - or:
       - files~=^vllm/distributed/kv_transfer/kv_connector/v1/mooncake/
       - files~=^vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
-      # Covers the mooncake/ connector dir, mooncake_store_embedding/ and
-      # mooncake_ec_connector.py.
       - files~=^vllm/distributed/ec_transfer/ec_connector/mooncake
       - files=vllm/distributed/mooncake_store.py
       - files~=^tests/v1/kv_connector/.*mooncake
