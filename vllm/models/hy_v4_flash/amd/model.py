@@ -14,6 +14,7 @@ from vllm.models.hy_v4.amd.model import (
     HYV4ForCausalLM,
     HYV4Model,
 )
+from vllm.models.hy_v4.common.mrope import set_token_rope
 from vllm.models.hy_v4.weight_utils import HYV4_MLP_MAPPER
 from vllm.models.hy_v4_flash.common.model import (
     HYV4FlashForCausalLMMixin,
@@ -78,6 +79,14 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_engram(vllm_config, prefix)
+        # SWA and sparse layers rotate with different thetas, and each rotary
+        # module holds its own per-forward rows for the fused RoPE kernels.
+        self.rotary_embs = list(
+            {
+                id(layer.self_attn.rotary_emb): layer.self_attn.rotary_emb
+                for layer in self.layers
+            }.values()
+        )
 
     def forward(
         self,
@@ -87,17 +96,20 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.engram_hash is None:
-            return super().forward(
-                input_ids, positions, intermediate_tensors, inputs_embeds
-            )
-        if input_ids is None:
-            raise ValueError("Flash Engram requires original input token IDs")
         hidden = (
             inputs_embeds
             if inputs_embeds is not None
             else self.embed_input_ids(input_ids)
         )
+        if self.engram_hash is None:
+            # The base forward builds the first layer's rows.
+            for rotary_emb in self.rotary_embs[1:]:
+                set_token_rope(rotary_emb, positions, hidden)
+            return super().forward(input_ids, positions, intermediate_tensors, hidden)
+        if input_ids is None:
+            raise ValueError("Flash Engram requires original input token IDs")
+        for rotary_emb in self.rotary_embs:
+            set_token_rope(rotary_emb, positions, hidden)
         hashes = input_ids.new_empty(
             (
                 len(self.config.engram_layer_ids),

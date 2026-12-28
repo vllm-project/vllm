@@ -15,6 +15,10 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metrics import (
+    ECMooncakeConnectorProm,
+    ECMooncakeConnectorStats,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     ECMooncakeScheduler,
 )
@@ -24,6 +28,12 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.metrics import (
+        ECConnectorPromMetrics,
+        ECConnectorStats,
+        PromMetric,
+        PromMetricT,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -88,6 +98,10 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.has_cache_item(identifier)
 
+    def on_new_request(self, request: Request) -> None:
+        assert self._scheduler is not None
+        self._scheduler.on_new_request(request)
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:
@@ -97,6 +111,10 @@ class ECMooncakeConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
+
+    def take_evictable_items(self) -> list[str]:
+        assert self._scheduler is not None
+        return self._scheduler.take_evictable_items()
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
@@ -115,6 +133,36 @@ class ECMooncakeConnector(ECConnectorBase):
     def has_pending_push_work(self) -> bool:
         assert self._scheduler is not None
         return self._scheduler.has_pending_push_work()
+
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        if self._scheduler is not None:
+            self._scheduler.set_collect_stats(collect_stats)
+
+    def get_ec_connector_stats(self) -> ECConnectorStats | None:
+        if self._worker is not None:
+            return self._worker.get_ec_connector_stats()
+        assert self._scheduler is not None
+        return self._scheduler.get_ec_connector_stats()
+
+    @classmethod
+    def build_ec_connector_stats(
+        cls, data: dict[str, Any] | None = None
+    ) -> ECConnectorStats | None:
+        if data is not None:
+            return ECMooncakeConnectorStats(data=data)
+        return ECMooncakeConnectorStats()
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> ECConnectorPromMetrics:
+        return ECMooncakeConnectorProm(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )
 
     def request_finished(self, request: Request) -> tuple[bool, dict[str, Any] | None]:
         assert self._scheduler is not None
