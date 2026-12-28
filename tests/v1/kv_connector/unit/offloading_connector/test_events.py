@@ -550,25 +550,66 @@ def test_store_after_decode_hashes_partial_and_empty_embedding_slices():
     request = Request(
         "decode",
         None,
-        SamplingParams(max_tokens=5),
+        SamplingParams(max_tokens=13),
         None,
         prompt_embeds=embeddings,
+        cache_salt="salt",
+        lora_request=LoRARequest("adapter", 7, "/adapter"),
         block_hasher=get_request_block_hasher(4, sha256),
     )
     tracker = _tracker()
     tracker.on_new_request(request, (_group_config(blocks_per_chunk=2),))
-    request.append_output_token_ids([4, 5, 6, 7, 8])
-    key = make_offload_key(request.block_hashes[-1], 0)
+    request.append_output_token_ids(list(range(4, 17)))
+    keys = [make_offload_key(h, 0) for h in request.block_hashes[1::2]]
     tracker.on_request_removed(request.request_id)
     del request
 
-    [stored] = tracker.take_events(
-        [_stored_event([key], req_id="decode", positions=[8])]
+    first, second = tracker.take_events(
+        [_stored_event(keys, req_id="decode", positions=[8, 16])]
     )
-    assert stored.extra_keys == [
-        (hashlib.sha256(embeddings.numpy().tobytes()).digest(),),
-        (hashlib.sha256(b"").digest(),),
+    tail = ("adapter", hashlib.sha256(b"").digest())
+    assert first.extra_keys == [
+        ("adapter", "salt", hashlib.sha256(embeddings.numpy().tobytes()).digest()),
+        tail,
     ]
+    assert second.extra_keys == [tail, tail]
+
+
+@pytest.mark.cpu_test
+def test_store_uses_registered_extra_keys_for_each_block_size():
+    request = Request(
+        "hybrid",
+        list(range(16)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hashes=[_hash(i) for i in range(4)],
+        mm_features=[
+            MultiModalFeatureSpec(None, "image", "img", PlaceholderRange(6, 4))
+        ],
+    )
+    small = _group_config(block_size=4, blocks_per_chunk=4)
+    large = _group_config(
+        group_idx=1, block_size=8, blocks_per_chunk=2, tokens_per_hash=4
+    )
+    tracker = _tracker()
+    tracker.on_new_request(request, (small, large))
+    # Captured stores and delayed events should not need the inputs again.
+    request.mm_features.clear()
+    keys = [make_offload_key(request.block_hashes[-1], i) for i in (0, 1)]
+    tracker.record_store(request, small, 0, keys[0])
+    # A partial tail of the large group uses the small group's hash granularity.
+    tail_key = make_offload_key(request.block_hashes[2], 1)
+    tracker.record_partial_store(request, large, 12, tail_key)
+    small_event, large_event, tail = tracker.take_events(
+        [
+            _stored_event(
+                [*keys, tail_key], req_id=request.request_id, positions=[16, 16, 12]
+            )
+        ]
+    )
+    assert small_event.extra_keys == [None, (("img", 2),), (("img", -2),), None]
+    assert large_event.extra_keys == [(("img", 6),), (("img", -2),)]
+    assert tail.extra_keys == [None, (("img", 2),), (("img", -2),)]
 
 
 @pytest.mark.parametrize("partial", [False, True])

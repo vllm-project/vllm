@@ -24,10 +24,9 @@ the hashes of the blocks after the last null page, without tokens. A chunk with
 no captured store keeps the placeholder payload.
 """
 
-import hashlib
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
@@ -40,12 +39,10 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
-from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    BlockHashSource,
-    generate_block_hash_extra_keys,
     generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
     resolve_block_hashes,
@@ -83,7 +80,6 @@ _MEDIUM_TO_EVENT_STR: dict[Medium, str] = {
 _PRIMARY_RESIDENCY_BIT = 1
 # Cap on retired request contexts kept when manager pending work never clears.
 _MAX_RETIRED_REQUEST_CONTEXTS = 64
-_EMPTY_EMBED_HASH = hashlib.sha256(b"").digest()
 
 
 class OffloadingEventGroupSpec(NamedTuple):
@@ -107,6 +103,9 @@ def get_offloading_event_group_spec(
     )
 
 
+_BlockExtraKeys = tuple[tuple[Any, ...] | None, ...]
+
+
 class _OffloadEventMetadata(
     msgspec.Struct,
     gc=False,  # type: ignore[call-arg]
@@ -125,7 +124,7 @@ class _OffloadEventMetadata(
     block_size: int
     lora_id: int | None
     lora_name: str | None
-    extra_keys: tuple[tuple[Any, ...] | None, ...]
+    extra_keys: _BlockExtraKeys
     group_idx: int
     kv_cache_spec: OffloadingEventGroupSpec
     active_residencies: int
@@ -139,10 +138,7 @@ class _RequestEventContext:
     block_hashes: list[BlockHash]
     all_token_ids: Sequence[int]
     lora_request: "LoRARequest | None"
-    cache_salt: str | None
-    mm_features: list[MultiModalFeatureSpec]
-    num_prompt_embeds: int
-    embed_hashes: dict[tuple[int, int], bytes] | None
+    extra_keys_by_block_size: dict[int, _BlockExtraKeys]
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
     # Captured stores that wait for their stored event.
@@ -150,17 +146,12 @@ class _RequestEventContext:
         default_factory=dict
     )
 
-    @property
-    def has_prompt_embeds(self) -> bool:
-        return self.embed_hashes is not None
-
-    def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None:
-        if self.embed_hashes is None:
-            return None
-        # Decode-only blocks hash an empty slice of the original tensor.
-        if start >= self.num_prompt_embeds:
-            return _EMPTY_EMBED_HASH
-        return self.embed_hashes[start, end]
+    def extra_keys_for(self, start: int, end: int, block_size: int) -> _BlockExtraKeys:
+        """Slice the snapshot, repeating its final entry past the prompt."""
+        keys = self.extra_keys_by_block_size[block_size]
+        count = (end - start) // block_size
+        prefix = keys[start // block_size : end // block_size]
+        return prefix + (keys[-1],) * (count - len(prefix))
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
@@ -228,38 +219,44 @@ def _as_window_blocks(
 
 
 def _block_extra_keys(
-    req: BlockHashSource,
+    req: Request,
     start: int,
     end: int,
     block_size: int,
     num_hash_lookahead_tokens: int,
-) -> tuple[tuple[Any, ...] | None, ...]:
-    """Each block's hash extra keys, as the GPU block pool publishes them."""
+) -> _BlockExtraKeys:
+    """Each block's finished extra keys, as the GPU block pool publishes them."""
     assert (end - start) % block_size == 0
-    if not (
-        req.lora_request or req.mm_features or req.cache_salt or req.has_prompt_embeds
-    ):
-        return (None,) * ((end - start) // block_size)
     keys: list[tuple[Any, ...] | None] = []
     mm_idx = 0
     if start > 0 and req.mm_features:
         mm_idx, _ = get_mm_features_in_window(req.mm_features, start, end)
     for block_start in range(start, end, block_size):
         block_end = block_start + block_size
-        if num_hash_lookahead_tokens:
-            block_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
-                req,
-                block_start,
-                block_end,
-                block_end + num_hash_lookahead_tokens,
-                mm_idx,
-            )
-        else:
-            block_keys, mm_idx = generate_block_hash_extra_keys(
-                req, block_start, block_end, mm_idx
-            )
+        block_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+            req, block_start, block_end, block_end + num_hash_lookahead_tokens, mm_idx
+        )
         keys.append(block_keys)
-    return tuple(keys)
+    return tuple(to_event_extra_keys(keys) or ())
+
+
+def _snapshot_extra_keys(
+    request: Request, block_size: int, num_hash_lookahead_tokens: int
+) -> _BlockExtraKeys:
+    # Only the first block can include the salt. MM placeholders and prompt
+    # embeddings can also affect a partial block that decode completes later.
+    end = 1 if request.cache_salt else 0
+    if request.mm_features:
+        last = request.mm_features[-1].mm_position
+        end = max(end, last.offset + last.length)
+    if request.prompt_embeds is not None:
+        end = max(end, len(request.prompt_embeds))
+    # One more entry covers every later block, including any LoRA name
+    # and the digest of an empty prompt-embedding slice.
+    tail_end = (cdiv(end, block_size) + 1) * block_size
+    return _block_extra_keys(
+        request, 0, tail_end, block_size, num_hash_lookahead_tokens
+    )
 
 
 class OffloadingEventsTracker:
@@ -313,36 +310,18 @@ class OffloadingEventsTracker:
             request.kv_transfer_params
         ):
             groups = {g.group_idx: g for g in group_configs if describes_group(g)}
-        num_prompt_embeds = 0
-        embed_hashes = None
-        if groups and request.prompt_embeds is not None:
-            # Event blocks can span multiple hash blocks. Include the last
-            # partial slice in case decode tokens complete it later.
-            num_prompt_embeds = len(request.prompt_embeds)
-            embed_hashes = {}
-            sizes = {g.tokens_per_block for g in groups.values()}
-            for size in sizes:
-                for start in range(0, num_prompt_embeds, size):
-                    end = start + size + self.num_hash_lookahead_tokens
-                    digest = request.get_prompt_embeds_hash(start, end)
-                    assert digest is not None
-                    embed_hashes[start, end] = digest
+        sizes = {g.tokens_per_block for g in groups.values()}
         self._retired_request_contexts.pop(request.request_id, None)
         self._request_contexts[request.request_id] = _RequestEventContext(
             block_hashes=request.block_hashes,
             all_token_ids=request.all_token_ids,
             lora_request=request.lora_request,
-            cache_salt=request.cache_salt,
-            mm_features=[
-                replace(
-                    feature,
-                    data=None,
-                    mm_position=replace(feature.mm_position, is_embed=None),
+            extra_keys_by_block_size={
+                size: _snapshot_extra_keys(
+                    request, size, self.num_hash_lookahead_tokens
                 )
-                for feature in (request.mm_features if groups else ())
-            ],
-            num_prompt_embeds=num_prompt_embeds,
-            embed_hashes=embed_hashes,
+                for size in sizes
+            },
             kv_transfer_params=request.kv_transfer_params,
             group_configs=groups,
         )
@@ -383,7 +362,40 @@ class OffloadingEventsTracker:
             return None
         if state.block_hashes[last_hash_idx - 1] != get_offload_block_hash(key):
             return None
-        return self._build_event_metadata(state, group_config, chunk_idx)
+        return self._build_event_metadata(
+            state,
+            group_config,
+            chunk_idx,
+            state.extra_keys_for(
+                boundary - group_config.tokens_per_chunk,
+                boundary,
+                group_config.tokens_per_block,
+            ),
+        )
+
+    def _capture_event_metadata(
+        self, req: Request, group_config: "GroupOffloadConfig", chunk_idx: int
+    ) -> _OffloadEventMetadata:
+        start = chunk_idx * group_config.tokens_per_chunk
+        extra_keys = self._capture_extra_keys(
+            req,
+            start,
+            start + group_config.tokens_per_chunk,
+            group_config.tokens_per_block,
+        )
+        return self._build_event_metadata(req, group_config, chunk_idx, extra_keys)
+
+    def _capture_extra_keys(
+        self, req: Request, start: int, end: int, block_size: int
+    ) -> _BlockExtraKeys:
+        state = self._request_contexts.get(req.request_id)
+        if state is not None and block_size in state.extra_keys_by_block_size:
+            return state.extra_keys_for(start, end, block_size)
+        # Windowed-only requests and partial tails at a different hash
+        # granularity may have no snapshot for this block size.
+        return _block_extra_keys(
+            req, start, end, block_size, self.num_hash_lookahead_tokens
+        )
 
     def record_store(
         self,
@@ -401,7 +413,7 @@ class OffloadingEventsTracker:
         """
         if not self.self_describing_enabled:
             return
-        meta = self._build_event_metadata(req, group_config, chunk_idx)
+        meta = self._capture_event_metadata(req, group_config, chunk_idx)
         if describes_group(group_config):
             self._record_store_metadata(req.request_id, offload_key, meta)
             return
@@ -434,7 +446,7 @@ class OffloadingEventsTracker:
             return
         meta = self._pending_event_metadata.get(offload_key)
         if meta is None:
-            meta = self._build_event_metadata(req, group_config, chunk_idx)
+            meta = self._capture_event_metadata(req, group_config, chunk_idx)
             self._pending_event_metadata[offload_key] = meta
         # Primary residency is registered here rather than by the manager's
         # prepare_write(): the payload needs the Request, which only the
@@ -524,12 +536,8 @@ class OffloadingEventsTracker:
             block_size=tokens_per_hash,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=_block_extra_keys(
-                req,
-                chunk_start,
-                boundary_tokens,
-                tokens_per_hash,
-                self.num_hash_lookahead_tokens,
+            extra_keys=self._capture_extra_keys(
+                req, chunk_start, boundary_tokens, tokens_per_hash
             ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
@@ -598,6 +606,7 @@ class OffloadingEventsTracker:
         req: Request | _RequestEventContext,
         group_config: "GroupOffloadConfig",
         chunk_idx: int,
+        extra_keys: _BlockExtraKeys,
     ) -> _OffloadEventMetadata:
         """Build the payload snapshot for one offloaded chunk: its
         constituent per-block hashes, the whole chunk's tokens, and the
@@ -668,13 +677,7 @@ class OffloadingEventsTracker:
             block_size=group_config.tokens_per_block,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=_block_extra_keys(
-                req,
-                tok_start,
-                tok_end,
-                group_config.tokens_per_block,
-                self.num_hash_lookahead_tokens,
-            ),
+            extra_keys=extra_keys,
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
@@ -788,7 +791,7 @@ class OffloadingEventsTracker:
                 lora_id=meta.lora_id,
                 medium=_MEDIUM_TO_EVENT_STR[event.medium],
                 lora_name=meta.lora_name,
-                extra_keys=to_event_extra_keys(meta.extra_keys),
+                extra_keys=list(meta.extra_keys),
                 group_idx=meta.group_idx,
                 kv_cache_spec_kind=meta.kv_cache_spec.kv_cache_spec_kind,
                 kv_cache_spec_sliding_window=(
