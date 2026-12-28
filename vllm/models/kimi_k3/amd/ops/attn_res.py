@@ -12,7 +12,7 @@ import torch
 
 from vllm import envs
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
-from vllm.platforms.rocm import on_gfx950
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
@@ -184,6 +184,14 @@ def _attn_res_kernel(
     )
 
 
+def _is_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
 def attn_res(
     prefix: torch.Tensor,
     delta: torch.Tensor | None,
@@ -257,7 +265,7 @@ def attn_res(
         BLOCK_L=block_l,
         BLOCK_D=triton.next_power_of_2(hidden_size),
         LOOP_STAGES=loop_stages,
-        STREAM=is_prefill and on_gfx950(),
+        STREAM=is_prefill and _is_gfx950(),
         num_warps=num_warps,
         num_stages=2,
     )
