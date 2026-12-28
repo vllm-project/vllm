@@ -128,7 +128,11 @@ def _swa_metadata(attn):
 
 def has_prefills(attn) -> bool:
     metadata = _swa_metadata(attn)
-    return metadata is not None and metadata.num_prefills > 0
+    if metadata is None or metadata.num_prefills <= 0:
+        return False
+    num_tokens = metadata.num_decode_tokens + metadata.num_prefill_tokens
+    world = get_tensor_model_parallel_world_size()
+    return cdiv(num_tokens, world) * (world - 1) < num_tokens
 
 
 def _token_shard(
