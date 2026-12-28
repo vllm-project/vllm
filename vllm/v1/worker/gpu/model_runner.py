@@ -969,10 +969,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
 
-    def _build_kv_block_zeroer(self) -> KVBlockZeroer:
+    def _build_kv_block_zeroer(self, *, include_draft: bool = False) -> KVBlockZeroer:
         spec_groups = (
             self.speculator.attn_groups
-            if isinstance(self.speculator, DraftModelSpeculator)
+            if include_draft and isinstance(self.speculator, DraftModelSpeculator)
             else []
         )
         return KVBlockZeroer(
@@ -1396,9 +1396,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if block_ids := collect_touched_pool0_blocks(
             touched_ranges, state_plan, local_blocks
         ):
-            (self.kv_block_zeroer or self._build_kv_block_zeroer()).zero_block_ids(
-                block_ids
+            has_draft_attn = isinstance(self.speculator, DraftModelSpeculator) and bool(
+                self.speculator.attn_groups
             )
+            zeroer = (
+                self._build_kv_block_zeroer(include_draft=True)
+                if has_draft_attn
+                else (self.kv_block_zeroer or self._build_kv_block_zeroer())
+            )
+            zeroer.zero_block_ids(block_ids)
 
     def _max_spec_dummy_reqs(self) -> int:
         if self.speculator is None or self.speculative_config is None:
