@@ -221,10 +221,14 @@ modules.
   `retired` flags and `move_parameter` aliases. Read checkpoint tensors with
   plain `getattr(layer, ckpt_name)`, not `get_live_param`.
   `set_kernel_parameter` makes a retired parameter live again.
-- **Flag padding.** Padding no checkpoint tensor writes must be zero on every
-  update: set `param.fill_on_reload = True` at construction. Begin zeroes the
-  whole tensor, so every update must resend it. `MergedColumnParallelLinear(padding_size=...)` and
-  `RoutedExperts` already do this.
+- **Declare padding.** Padding no checkpoint tensor writes must be restored on
+  every update: attach `PaddingSpec` slices with `set_padding_specs(param, ...)`
+  (from `vllm.model_executor.model_loader.reload.padding`) at construction so
+  `finish` refills only the padding slices in checkpoint layout before PWAL.
+  `MergedColumnParallelLinear(padding_size=...)`, `VocabParallelEmbedding`, and
+  `ParallelLMHead` already do this. Legacy `param.fill_on_reload = True` (still
+  used by `RoutedExperts`) zeroes the whole tensor at `begin`, so every update
+  must resend it.
 - **Wrappers delegate.** A quant method that wraps another (as
   `FusedMoEModularMethod` does for LoRA MoE) forwards
   `process_weights_after_loading` to the wrapped one.

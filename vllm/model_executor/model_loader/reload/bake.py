@@ -9,12 +9,12 @@ recorded, and any other op on it runs on meta copies of its arguments. Ops on
 real tensors alone run for real, except writes into a checkpoint tensor:
 `_TargetGuard` makes a loader that reads one a fallback, and skips every
 write into one, so constant writes (`fill_`, `zero_`) never happen and stay
-out of the plan. `begin` zero-fills params flagged `fill_on_reload` (padded
-`RoutedExperts` params, `MergedColumnParallelLinear` output padding), so
-padding a loader fills in those stays 0, e.g. block scales under
-`tp_shard_with_padding` (1 at cold start). Padding a loader fills in
-unflagged params, such as vocab rows, keeps its bytes (random after a dummy
-start), so padding a kernel reads must be flagged."""
+out of the plan. `begin` zero-fills legacy `fill_on_reload` params (such as
+padded `RoutedExperts`), and `finish` refills declared `PaddingSpec` regions
+(such as `MergedColumnParallelLinear` output padding and
+`VocabParallelEmbedding` / `ParallelLMHead` vocab padding) before PWAL. Padding
+a loader fills in unflagged params keeps its bytes (random after a dummy start),
+so padding a kernel reads must declare `PaddingSpec` or `fill_on_reload`."""
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator

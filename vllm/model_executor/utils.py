@@ -247,9 +247,7 @@ def replace_parameter(
     # a loader riding along under that name has to be dropped as well.
     new_tensor_attrs.pop("weight_loader", None)
     new_tensor_attrs.pop("_weight_loader", None)
-    # A checkpoint record belongs to the parameter it was recorded on (direct
-    # reload); one on new_tensor (another checkpoint parameter) must not overwrite it.
-    # Likewise the reload zero-fill flag: it is declared per parameter.
+    # Direct-reload metadata belongs to the destination parameter.
     new_tensor_attrs.pop("_ckpt", None)
     new_tensor_attrs.pop("fill_on_reload", None)
     new_tensor_attrs.pop("padding_specs", None)

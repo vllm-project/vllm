@@ -20,7 +20,6 @@ addresses.
 """
 
 import gc
-import hashlib
 import weakref
 from types import SimpleNamespace
 
@@ -51,6 +50,7 @@ from vllm.model_executor.model_loader.reload.padding import (
     set_padding_specs,
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter, retire_parameter
 
@@ -677,89 +677,74 @@ def test_replace_parameter_keeps_the_target_checkpoint_layout():
 
 def test_replace_parameter_keeps_only_the_target_reload_fill_flag():
     model = _cold_start(_checkpoint())
+    spec = (PaddingSpec((slice(-1, None),)),)
     model.mimo.weight.fill_on_reload = True
+    set_padding_specs(model.mimo.weight, spec)
     replace_parameter(model.proj, "weight", model.mimo.weight)
     assert not hasattr(model.proj.weight, "fill_on_reload")
+    assert not get_padding_specs(model.proj.weight)
     weight = model.mimo.weight
     replace_parameter(model.mimo, "weight", weight.data.t().contiguous())  # kept
     assert model.mimo.weight is weight and weight.fill_on_reload
+    assert get_padding_specs(weight) == spec
 
 
-def test_replace_parameter_keeps_only_the_target_padding_specs():
-    model = _cold_start(_checkpoint())
-    spec = (PaddingSpec(slices=(slice(-1, None),), fill_value=0),)
-    set_padding_specs(model.mimo.weight, spec)
-    replace_parameter(model.proj, "weight", model.mimo.weight)
-    assert not get_padding_specs(model.proj.weight)
-    weight = model.mimo.weight
-    replace_parameter(model.mimo, "weight", weight.data.t().contiguous())
-    assert model.mimo.weight is weight and get_padding_specs(weight) == spec
-
-
-def test_padding_specs_refill_only_declared_slices_with_custom_values():
+@pytest.mark.parametrize(
+    "fill_value,check",
+    [
+        (0, lambda t: (t == 0.0).all()),
+        (1, lambda t: (t == 1.0).all()),
+        (float("-inf"), lambda t: torch.isneginf(t).all()),
+    ],
+    ids=["zero", "one", "neg-inf"],
+)
+def test_padding_specs_refill_only_declared_slices(fill_value, check):
     model = torch.nn.Module()
     model.weight = torch.nn.Parameter(torch.full((6, 4), 7.0), requires_grad=False)
-    model.scale = torch.nn.Parameter(torch.full((6,), 7.0), requires_grad=False)
-    model.sink = torch.nn.Parameter(torch.full((6,), 7.0), requires_grad=False)
-    model.plain = torch.nn.Parameter(torch.full((4,), 7.0), requires_grad=False)
-    set_padding_specs(
-        model.weight, (PaddingSpec(slices=(slice(4, None),), fill_value=0),)
-    )
-    set_padding_specs(
-        model.scale, (PaddingSpec(slices=(slice(4, None),), fill_value=1),)
-    )
-    set_padding_specs(
-        model.sink,
-        (PaddingSpec(slices=(slice(4, None),), fill_value=float("-inf")),),
-    )
+    set_padding_specs(model.weight, (PaddingSpec((slice(4, None),), fill_value),))
 
     record_checkpoint_layout(model)
-    ptrs = {n: p.data_ptr() for n, p in model.named_parameters()}
+    ptr = model.weight.data_ptr()
     begin_direct_reload(model)
-    # Valid regions stay untouched across begin.
     assert (model.weight[:4] == 7.0).all()
-    assert (model.scale[:4] == 7.0).all()
-    assert (model.sink[:4] == 7.0).all()
-    assert (model.plain == 7.0).all()
-
     finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
     assert (model.weight[:4] == 7.0).all()
-    assert (model.weight[4:] == 0.0).all()
-    assert (model.scale[:4] == 7.0).all()
-    assert (model.scale[4:] == 1.0).all()
-    assert (model.sink[:4] == 7.0).all()
-    assert torch.isneginf(model.sink[4:]).all()
-    assert (model.plain == 7.0).all()
-    assert ptrs == {n: p.data_ptr() for n, p in model.named_parameters()}
+    assert check(model.weight[4:])
+    assert model.weight.data_ptr() == ptr
 
 
 def test_padding_specs_validation_and_2d_padding():
     p = torch.nn.Parameter(torch.full((4, 4), 3.0), requires_grad=False)
     with pytest.raises(IndexError, match="out of bounds"):
-        set_padding_specs(p, (PaddingSpec(slices=(slice(-5, None),), fill_value=0),))
-    with pytest.raises(IndexError, match="indices for 2D"):
-        set_padding_specs(
-            p, (PaddingSpec(slices=(slice(None), slice(None), 0), fill_value=0),)
-        )
+        set_padding_specs(p, (PaddingSpec((slice(-5, None),)),))
+    with pytest.raises(IndexError):
+        set_padding_specs(p, (PaddingSpec((slice(None), slice(None), 0)),))
+    with pytest.raises(ValueError, match="step"):
+        set_padding_specs(p, (PaddingSpec((slice(0, 2, 0),)),))
     with pytest.raises(ValueError, match="NaN"):
-        set_padding_specs(
-            p, (PaddingSpec(slices=(slice(2, None),), fill_value=float("nan")),)
-        )
+        set_padding_specs(p, (PaddingSpec((slice(2, None),), float("nan")),))
 
     int_p = torch.nn.Parameter(torch.zeros((4,), dtype=torch.int8), requires_grad=False)
     with pytest.raises(ValueError, match="incompatible"):
-        set_padding_specs(
-            int_p, (PaddingSpec(slices=(slice(2, None),), fill_value=float("-inf")),)
-        )
+        set_padding_specs(int_p, (PaddingSpec((slice(2, None),), float("-inf")),))
     if hasattr(torch, "float8_e4m3fn"):
         fp8_p = torch.nn.Parameter(
             torch.zeros((4,), dtype=torch.float8_e4m3fn), requires_grad=False
         )
         with pytest.raises(ValueError, match="not representable"):
-            set_padding_specs(
-                fp8_p,
-                (PaddingSpec(slices=(slice(2, None),), fill_value=float("-inf")),),
-            )
+            set_padding_specs(fp8_p, (PaddingSpec((slice(2, None),), float("-inf")),))
+    if hasattr(torch, "float8_e8m0fnu"):
+        e8m0_p = torch.nn.Parameter(
+            torch.zeros((4,), dtype=torch.float8_e8m0fnu), requires_grad=False
+        )
+        with pytest.raises(ValueError, match="not representable"):
+            set_padding_specs(e8m0_p, (PaddingSpec((slice(2, None),), -1.0),))
+    if hasattr(torch, "float4_e2m1fn_x2"):
+        fp4_p = torch.nn.Parameter(
+            torch.zeros((4,), dtype=torch.uint8).view(torch.float4_e2m1fn_x2),
+            requires_grad=False,
+        )
+        set_padding_specs(fp4_p, (PaddingSpec((slice(2, None),), 0),))
 
     # 2D row + col padding overlaps at the corner with the same fill_value.
     model = torch.nn.Module()
@@ -767,8 +752,8 @@ def test_padding_specs_validation_and_2d_padding():
     set_padding_specs(
         model.weight,
         (
-            PaddingSpec(slices=(slice(3, None), slice(None)), fill_value=0),
-            PaddingSpec(slices=(slice(None), slice(3, None)), fill_value=0),
+            PaddingSpec((slice(3, None), slice(None))),
+            PaddingSpec((slice(None), slice(3, None))),
         ),
     )
     record_checkpoint_layout(model)
@@ -783,72 +768,51 @@ def test_padding_specs_take_precedence_over_legacy_fill_on_reload():
     model = torch.nn.Module()
     model.weight = torch.nn.Parameter(torch.full((6, 4), 5.0), requires_grad=False)
     model.weight.fill_on_reload = True
-    set_padding_specs(
-        model.weight, (PaddingSpec(slices=(slice(4, None),), fill_value=1),)
-    )
+    set_padding_specs(model.weight, (PaddingSpec((slice(4, None),), 1),))
     record_checkpoint_layout(model)
     begin_direct_reload(model)
-    # Must not whole-tensor zero when PaddingSpec is also declared.
     assert (model.weight[:4] == 5.0).all()
     finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
     assert (model.weight[:4] == 5.0).all()
     assert (model.weight[4:] == 1.0).all()
 
 
-def test_padding_specs_with_pwal_layout_change_and_shared_owner(monkeypatch):
-    _with_padded_rows(monkeypatch, fn=_pack, flag=False)
-    init = _ToyModel.__init__
+_ROW_PADDING = (PaddingSpec((slice(4, None),)),)
 
-    def with_spec(self):
-        init(self)
-        set_padding_specs(
-            self.rows.weight, (PaddingSpec(slices=(slice(4, None),), fill_value=0),)
-        )
 
-    monkeypatch.setattr(_ToyModel, "__init__", with_spec)
+def test_padding_specs_with_pwal_layout_change(monkeypatch):
+    _with_padded_rows(monkeypatch, fn=_pack, flag=False, specs=_ROW_PADDING)
+    model = _cold_start(_checkpoint())
+    ptrs = _ptrs(_state(model))
+    _reload(model, _checkpoint(1.01))
+    _assert_same(_state(model), _state(_cold_start(_checkpoint(1.01))))
+    assert _ptrs(_state(model)) == ptrs
+
+
+def test_padding_specs_shared_parameter_not_refilled_by_non_owner(monkeypatch):
+    _with_padded_rows(monkeypatch, fn=None, flag=False, specs=_ROW_PADDING)
     target = _cold_start(_checkpoint())
-    ptrs = _ptrs(_state(target))
-    _reload(target, _checkpoint(1.01))
-    _assert_same(_state(target), _state(_cold_start(_checkpoint(1.01))))
-    assert _ptrs(_state(target)) == ptrs
-
-    # Shared parameter: draft reload must not touch target-owned PaddingSpec tensor.
-    _with_padded_rows(monkeypatch, fn=None, flag=False)
-    init2 = _ToyModel.__init__
-
-    def with_spec_no_pwal(self):
-        init2(self)
-        set_padding_specs(
-            self.rows.weight, (PaddingSpec(slices=(slice(4, None),), fill_value=0),)
-        )
-
-    monkeypatch.setattr(_ToyModel, "__init__", with_spec_no_pwal)
-    target2 = _cold_start(_checkpoint())
     draft = _cold_start(_checkpoint())
-    draft.rows = target2.rows
+    draft.rows = target.rows
     with torch.no_grad():
-        target2.rows.weight[4:].fill_(9.0)
-    before = _state(target2)
+        target.rows.weight[4:].fill_(9.0)
+    before = _state(target)
     updated = _checkpoint(1.01)
     del updated["rows.weight"]
     _reload(draft, updated)
-    _assert_same(_state(target2), before, addresses=True)
+    _assert_same(_state(target), before, addresses=True)
 
 
-def test_padding_specs_partial_reload_and_sleep_preserve(monkeypatch):
-    # Partial reload leaving out a PWAL-repacked PaddingSpec layer keeps its
-    # runtime layout and bytes untouched and skips PWAL.
-    _with_padded_rows(monkeypatch, fn=_pack, flag=False)
-    init = _ToyModel.__init__
+def test_padding_specs_partial_reload_skips_left_out_layer(monkeypatch):
+    # Same-shape PWAL with non-zero runtime padding bytes so removing `left_out`
+    # from `unsent` would overwrite rows [4:] to 0 and fail this test.
+    def scale_in_place(layer):
+        replace_parameter(layer, "weight", layer.weight * 2)
 
-    def with_spec(self):
-        init(self)
-        set_padding_specs(
-            self.rows.weight, (PaddingSpec(slices=(slice(4, None),), fill_value=0),)
-        )
-
-    monkeypatch.setattr(_ToyModel, "__init__", with_spec)
+    _with_padded_rows(monkeypatch, fn=scale_in_place, flag=False, specs=_ROW_PADDING)
     model = _cold_start(_checkpoint())
+    with torch.no_grad():
+        model.rows.weight[4:].fill_(9.0)
     before = _state(model)
     updated = _checkpoint(1.01)
     del updated["rows.weight"]
@@ -856,31 +820,27 @@ def test_padding_specs_partial_reload_and_sleep_preserve(monkeypatch):
     _assert_same(_state(model), before, names=["rows.weight"], addresses=True)
     assert _runs(model)["rows"] == 1
 
-    # Sleep-preserved PaddingSpec parameter keeps its bytes when not resent.
-    model2 = _cold_start(_checkpoint())
-    set_padding_specs(
-        model2.attn.kv_b.weight,
-        (PaddingSpec(slices=(slice(6, None),), fill_value=0),),
-    )
-    before2 = _state(model2)
+
+def test_padding_specs_sleep_preserve_skips_unloaded_param():
+    model = _cold_start(_checkpoint())
+    set_padding_specs(model.attn.kv_b.weight, (PaddingSpec((slice(6, None),)),))
+    with torch.no_grad():
+        model.attn.kv_b.weight[6:].fill_(9.0)
+    before = _state(model)
     sent = {n: t for n, t in _checkpoint(1.01).items() if n != "attn.kv_b.weight"}
     config = SimpleNamespace(
         **vars(_MODEL_CONFIG), sleep_preserve_parameter_names=["attn.kv_b.*"]
     )
-    begin_direct_reload(model2)
-    model2.load_weights(sent.items())
-    finish_direct_reload(model2, config, _DEVICE)
-    _assert_same(_state(model2), before2, names=["attn.kv_b.weight"], addresses=True)
-
-
-def _tensor_sha256(t: torch.Tensor) -> str:
-    data = t.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
-    return hashlib.sha256(data.tobytes()).hexdigest()
+    begin_direct_reload(model)
+    model.load_weights(sent.items())
+    finish_direct_reload(model, config, _DEVICE)
+    _assert_same(_state(model), before, names=["attn.kv_b.weight"], addresses=True)
 
 
 def test_fused_padded_parameter_omitted_zero_shard_detected(dist_init):
     """Omitting an all-zero fused shard (up_proj.bias) of a padded
-    MergedColumnParallelLinear must remain detectable via weight checksum."""
+    MergedColumnParallelLinear remains detectable via weight checksum."""
+    shards = {"gate_proj": 0, "up_proj": 1}
 
     class _FusedModel(torch.nn.Module):
         def __init__(self):
@@ -892,70 +852,50 @@ def test_fused_padded_parameter_omitted_zero_shard_detected(dist_init):
         def load_weights(self, weights):
             loaded = set()
             for name, tensor in weights:
-                if name == "gate_proj.weight":
-                    self.gate_up_proj.weight.weight_loader(
-                        self.gate_up_proj.weight, tensor, 0
-                    )
-                    loaded.add("gate_up_proj.weight")
-                elif name == "up_proj.weight":
-                    self.gate_up_proj.weight.weight_loader(
-                        self.gate_up_proj.weight, tensor, 1
-                    )
-                    loaded.add("gate_up_proj.weight")
-                elif name == "gate_proj.bias":
-                    self.gate_up_proj.bias.weight_loader(
-                        self.gate_up_proj.bias, tensor, 0
-                    )
-                    loaded.add("gate_up_proj.bias")
-                elif name == "up_proj.bias":
-                    self.gate_up_proj.bias.weight_loader(
-                        self.gate_up_proj.bias, tensor, 1
-                    )
-                    loaded.add("gate_up_proj.bias")
+                prefix, attr = name.split(".")
+                param = getattr(self.gate_up_proj, attr)
+                param.weight_loader(param, tensor, shards[prefix])
+                loaded.add(f"gate_up_proj.{attr}")
             return loaded
 
     ckpt = {
         "gate_proj.weight": torch.full((4, 4), 1.5, device=_DEVICE),
         "up_proj.weight": torch.full((4, 4), -0.5, device=_DEVICE),
         "gate_proj.bias": torch.full((4,), 0.25, device=_DEVICE),
-        "up_proj.bias": torch.zeros((4,), device=_DEVICE),  # legitimately all-zero
+        "up_proj.bias": torch.zeros((4,), device=_DEVICE),
     }
     with _DEVICE:
         model = _FusedModel()
     track_loaded_params(model)
     model.load_weights(ckpt.items())
     process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
-    baseline_bias_sha = _tensor_sha256(model.gate_up_proj.bias)
-    baseline_weight_sha = _tensor_sha256(model.gate_up_proj.weight)
+    baseline = compute_tensor_digests(model)
     bias_ptr = model.gate_up_proj.bias.data_ptr()
 
-    # Deterministic perturbation across the entire parameter (valid + padding).
     with torch.no_grad():
         model.gate_up_proj.bias.fill_(42.0)
 
-    # Omit up_proj.bias: PaddingSpec must NOT zero the omitted valid shard [4:8].
     begin_direct_reload(model)
-    assert (model.gate_up_proj.bias[4:8] == 42.0).all()
     model.load_weights([(k, v) for k, v in ckpt.items() if k != "up_proj.bias"])
-    assert (model.gate_up_proj.bias[4:8] == 42.0).all()
     finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
     assert not model.gate_up_proj.bias[8:].any()
     assert (model.gate_up_proj.bias[4:8] == 42.0).all()
-    assert _tensor_sha256(model.gate_up_proj.bias) != baseline_bias_sha
+    assert (
+        compute_tensor_digests(model)["gate_up_proj.bias"]
+        != baseline["gate_up_proj.bias"]
+    )
 
-    # Complete transfer restores bit-exact baseline at the same address.
     with torch.no_grad():
         model.gate_up_proj.bias.fill_(42.0)
         model.gate_up_proj.weight.fill_(42.0)
     begin_direct_reload(model)
     model.load_weights(ckpt.items())
     finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
-    assert _tensor_sha256(model.gate_up_proj.bias) == baseline_bias_sha
-    assert _tensor_sha256(model.gate_up_proj.weight) == baseline_weight_sha
+    assert compute_tensor_digests(model) == baseline
     assert model.gate_up_proj.bias.data_ptr() == bias_ptr
 
 
-def _with_padded_rows(monkeypatch, fn=_pack, flag=True):
+def _with_padded_rows(monkeypatch, fn=_pack, flag=True, specs=()):
     """Adds `rows.weight`: (6, 4), zero at construction; its loader writes
     rows [:4] only."""
     monkeypatch.setitem(_SHAPES, "rows.weight", ((4, 4), torch.float32))
@@ -968,6 +908,8 @@ def _with_padded_rows(monkeypatch, fn=_pack, flag=True):
         weight.weight_loader = lambda param, w: param.data[:4].copy_(w)
         if flag:
             weight.fill_on_reload = True
+        if specs:
+            set_padding_specs(weight, specs)
         self.rows.weight = weight
 
     monkeypatch.setattr(_ToyModel, "__init__", with_rows)

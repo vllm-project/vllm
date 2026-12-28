@@ -28,6 +28,6 @@ class WeightTransferConfig:
     allow_partial_updates: bool = False
     """Let a direct-reload weight update leave out whole linear and MoE layers,
     e.g. the frozen base weights of merged LoRA training; they keep their runtime
-    weights and skip post-load processing. A layer sent only in part, or a padded
-    parameter left out, raises. Level-2 sleep, which discards all weights, cannot
-    be used between updates."""
+    weights and skip post-load processing. A layer sent only in part, or a
+    legacy `fill_on_reload` padded parameter left out, raises. Level-2 sleep,
+    which discards all weights, cannot be used between updates."""

@@ -18,15 +18,10 @@ kept runtime bytes of a parameter the update left out.
 `allow_partial_updates` (weight transfer config) checks only legacy
 `fill_on_reload` ones, and a linear or MoE layer the update left out whole
 keeps its runtime bytes and skips PWAL; one left out in part raises.
-A parameter declaring `padding_specs` has only its padding slices refilled at
-`finish` before PWAL (and only when updated, never when left out by a partial
-update or preserved by level 2 sleep), leaving valid checkpoint regions
-untouched so omitted shards remain detectable by weight checkers. Legacy
-parameters flagged `fill_on_reload` must still be delivered whole: `begin`
-zero-fills each such tensor this model owns whole, as its checkpoint-layout
-view (padding the loaders skip or fill, and a load plan skips loader fills);
-a tensor shared with another model (draft and target) is filled only by its
-owner.
+`begin` zeroes legacy `fill_on_reload` tensors owned by this model whole;
+`finish` restores declared `padding_specs` slices on owned tensors in
+checkpoint layout before PWAL (excluding known omitted and preserved
+parameters). Delivery checks operate at parameter granularity.
 """
 
 import weakref
@@ -44,7 +39,7 @@ from vllm.model_executor.utils import (
     storage_view,
 )
 
-from .padding import fill_padding_regions, get_padding_specs
+from .padding import covers_whole_tensor, fill_padding_regions, get_padding_specs
 
 logger = init_logger(__name__)
 
@@ -186,59 +181,67 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
+def _requires_full_zero_fill(param: torch.Tensor | None) -> bool:
+    if param is None or not getattr(param, "fill_on_reload", False):
+        return False
+    if get_padding_specs(param):
+        logger.warning_once(
+            "Parameter has both padding_specs and legacy fill_on_reload=True; "
+            "padding_specs takes precedence.",
+            scope="process",
+        )
+        return False
+    return True
+
+
 def _check_update_complete(
     model: torch.nn.Module, model_config: ModelConfig, allow_partial: bool
-) -> tuple[set[int], set[int]]:
+) -> tuple[set[int], set[int], set[int]]:
     """Raise unless the update loaded every parameter cold start loaded, except
-    tensors owned by another model and those level 2 sleep preserves.
-    `load_weights` reports parameter names, whatever checkpoint names fed
-    them (fused or per-expert); a tied parameter counts under either name.
-    Returns the ids of the parameters a partial update sent and left out."""
+    tensors owned by another model, owned 100%-padding tensors, and those level
+    2 sleep preserves. `load_weights` reports parameter names, whatever
+    checkpoint names fed them (fused or per-expert); a tied parameter counts
+    under either name.
+    Returns `(sent, left_out, unsent)` parameter ids."""
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
     if loaded is None or required is None:  # the model does not report loads
-        return set(), set()
+        return set(), set(), set()
     if not required:  # dummy start: the first update sets what is required
         model._required_params = loaded
-        params = dict(model.named_parameters(remove_duplicate=False))
-        return {id(params[n]) for n in loaded if n in params}, set()
+        return set(), set(), set()
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     params = dict(model.named_parameters(remove_duplicate=False))
     covered = {params.get(n, n) for n in loaded}
     # A drafter can adopt the target's embeddings and head after cold start.
-    # Only a checkpoint tensor with a known, different owner is exempt.
+    # Owned 100%-padding tensors (e.g. a TP rank with zero valid vocab rows)
+    # have no checkpoint shard on this rank and are refilled at finish.
     covered.update(
         p
         for p in params.values()
-        if (ckpt := getattr(p, "_ckpt", None)) is not None
-        and ckpt[0] is not model._ckpt_owner
+        if (
+            (ckpt := getattr(p, "_ckpt", None)) is not None
+            and ckpt[0] is not model._ckpt_owner
+        )
+        or (_owned(model, p) and covers_whole_tensor(p))
     )
+    uncovered = [n for n in required if params.get(n, n) not in covered]
     missing = sorted(
-        n
-        for n in required
-        if params.get(n, n) not in covered
-        and not any(fnmatchcase(n, p) for p in preserved)
+        n for n in uncovered if not any(fnmatchcase(n, p) for p in preserved)
     )
     left_out: set[int] = set()
     if allow_partial:
-        # `begin` zero-filled legacy `fill_on_reload` params, so even a partial
-        # update must resend them; `padding_specs` params are filled at `finish`
-        # only when updated, so they may be left out safely.
         left_out = {id(params[n]) for n in missing if n in params}
-        missing = [
-            n
-            for n in missing
-            if (p := params.get(n)) is not None
-            and getattr(p, "fill_on_reload", False)
-            and not get_padding_specs(p)
-        ]
+        missing = [n for n in missing if _requires_full_zero_fill(params.get(n))]
     if missing:
         raise RuntimeError(
             f"direct reload: the update did not load {len(missing)} parameters "
             f"cold start loaded (e.g. {missing[:8]}); every update must resend "
             "them, start a new full update"
         )
-    return {id(p) for p in covered if isinstance(p, torch.Tensor)}, left_out
+    sent = {id(p) for p in covered if isinstance(p, torch.Tensor)}
+    unsent = {id(params[n]) for n in uncovered if n in params}
+    return sent, left_out, unsent
 
 
 def _keep_left_out(
@@ -445,16 +448,8 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
         for k in _LOADER_ATTRS:
             t.__dict__.pop(k, None)
         t.__dict__.update(t._ckpt[2])
-        if getattr(t, "fill_on_reload", False):
-            if get_padding_specs(t):
-                logger.warning_once(
-                    "Parameter has both padding_specs and legacy "
-                    "fill_on_reload=True; padding_specs takes precedence.",
-                    scope="process",
-                )
-            else:
-                # Legacy fallback: reset whole tensor for params without PaddingSpec.
-                t.data.zero_()
+        if _requires_full_zero_fill(t):
+            t.data.zero_()
     logger.info(
         "direct reload: %d tensors viewed back to checkpoint layout", len(views)
     )
@@ -476,29 +471,15 @@ def finish_direct_reload(
         raise RuntimeError(
             "direct reload: finish without a begin; start a new full update"
         )
-    sent, left_out = _check_update_complete(model, model_config, allow_partial)
+    sent, left_out, unsent = _check_update_complete(model, model_config, allow_partial)
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
     skip = _keep_left_out(model, sent, left_out)
-
-    # Refill declared PaddingSpec slices on updated owned tensors in their
-    # checkpoint layout before PWAL. Left-out and sleep-preserved unloaded
-    # tensors are untouched.
-    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
-    skip_padding = set(left_out)
-    if preserved:
-        skip_padding.update(
-            id(p)
-            for n, p in model.named_parameters(remove_duplicate=False)
-            if id(p) not in sent and any(fnmatchcase(n, pat) for pat in preserved)
-        )
-    padded_tensors = [
+    fill_padding_regions(
         t
         for _, t in loadable_tensors(model)
-        if _owned(model, t) and id(t) not in skip_padding and get_padding_specs(t)
-    ]
-    if padded_tensors:
-        fill_padding_regions(padded_tensors)
+        if _owned(model, t) and id(t) not in unsent
+    )
 
     # One-shot "already processed" guards would make the rerun below a no-op
     # and leave the freshly written checkpoint layout in place. Only quant

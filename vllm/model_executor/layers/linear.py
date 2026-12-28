@@ -822,9 +822,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 set_padding_specs,
             )
 
-            pad_spec = (
-                PaddingSpec(slices=(slice(-padding_size, None),), fill_value=0),
-            )
+            padding_specs = (PaddingSpec((slice(-padding_size, None),)),)
             for param in (self.weight, self.bias):
                 if param is None:
                     continue
@@ -832,17 +830,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 set_weight_attrs(
                     param, {"weight_loader_numel": param[:-padding_size].numel()}
                 )
-                # Direct reload refills only the padding slice at finish (when
-                # updated) so valid checkpoint rows keep their bytes if omitted.
-                if (
-                    getattr(param, "output_dim", 0) == 0
-                    and getattr(param, "packed_dim", None) != 0
-                    and param.ndim >= 1
-                    and param.shape[0] == self.output_size_per_partition
-                ):
-                    set_padding_specs(param, pad_spec)
-                else:
-                    param.fill_on_reload = True
+                set_padding_specs(param, padding_specs)
 
     def _zero_output_padding(self, param: torch.Tensor) -> None:
         if self.padding_size and (param is self.weight or param is self.bias):

@@ -23,14 +23,11 @@ __all__ = [
     "finalize_layerwise_reload",
     "finish_reload",
     "LoadPlan",
-    "PaddingSpec",
     "SparsePlan",
     "check_plannable",
     "check_sparse_plannable",
-    "get_padding_specs",
     "load_planned",
     "plan_loads",
-    "set_padding_specs",
     "maybe_rewrap_lora",
     "maybe_unwrap_lora",
     "start_reload",
@@ -49,11 +46,6 @@ from .lifecycle import (
     maybe_unwrap_lora,
     start_reload,
     weight_update_active,
-)
-from .padding import (
-    PaddingSpec,
-    get_padding_specs,
-    set_padding_specs,
 )
 from .plan import (
     LoadPlan,
