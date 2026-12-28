@@ -2951,8 +2951,12 @@ def test_peer_compatibility_accepts_equivalent_cache_dtypes():
 
 
 def _draft_worker(
-    role, method=None, *, mode="request", revision=None, dtype=None, aux=None
+    role, method=None, *, mode="request", rev=None, dtype=None, aux=None, share=False
 ):
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
+
     config = _make_worker_vllm_config(role, {"transfer_mode": mode})
     if method is None:
         return _single_layer_worker(config)
@@ -2963,14 +2967,26 @@ def _draft_worker(
         target_parallel_config=config.parallel_config,
         num_speculative_tokens=1,
     )
-    # Exercise each handshake with the same target and draft layer layout.
     spec.method = method
     spec.kv_cache_dtype = dtype
-    spec.draft_model_config.revision = revision
+    spec.draft_model_config.revision = rev
     spec.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids = aux
     config.speculative_config = spec
+    target = "model.layers.0.self_attn"
+    with set_current_vllm_config(config):
+        Attention(1, 64, 0.125, prefix=target, attn_backend=CPUAttentionBackend)
+        draft = Attention(
+            1,
+            64,
+            0.125,
+            prefix="draft_model.model.layers.0.self_attn",
+            attn_backend=CPUAttentionBackend,
+            kv_sharing_target_layer_name=target if share else None,
+        )
+        draft.is_draft_layer = True
+        layers = get_kv_cache_layer_configs(config)
     group = make_kv_cache_group(
-        ["model.layers.0.self_attn", "draft_model.model.layers.0.self_attn"],
+        list(layers),
         AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16),
     )
     kv, caches = _allocate_kv_caches([group])
@@ -2986,7 +3002,7 @@ def test_peer_compatibility_draft_layers():
     assert _tp_plan(producer, consumer).by_group
     with pytest.raises(ValueError, match="Configure the same drafter"):
         _tp_plan(_draft_worker("kv_producer"), consumer)
-    with pytest.raises(ValueError, match="same drafter on decode"):
+    with pytest.raises(ValueError, match="No matching consumer layer"):
         _tp_plan(producer, _draft_worker("kv_consumer"))
 
     layerwise = _draft_worker("kv_producer", "dflash", mode="layerwise")
@@ -2998,13 +3014,27 @@ def test_peer_compatibility_draft_layers():
 
 
 @pytest.mark.cpu_test
+def test_peer_compatibility_only_requires_transferable_draft_kv():
+    config = _make_worker_vllm_config("kv_producer")
+    producer = _single_layer_worker(config)
+    assert _tp_plan(producer, _draft_worker("kv_consumer", "mtp", share=True)).by_group
+    consumer = _draft_worker("kv_consumer", "mtp")
+    with pytest.raises(ValueError, match="draft"):
+        _tp_plan(producer, consumer)
+
+    # Only the last PP stage loads the drafter.
+    config.parallel_config.pipeline_parallel_size = 2
+    assert _tp_plan(_single_layer_worker(config), consumer).by_group
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "method,change",
     [
-        ("draft_model", {"revision": "another-checkpoint"}),
+        ("draft_model", {"rev": "another-checkpoint"}),
         ("mtp", {"dtype": "fp8_e4m3"}),
         ("eagle3", {"aux": [1, 3]}),
-        ("dflash", {"revision": "another-checkpoint"}),
+        ("dflash", {"rev": "another-checkpoint"}),
     ],
 )
 def test_peer_compatibility_rejects_different_draft_kv(method, change):

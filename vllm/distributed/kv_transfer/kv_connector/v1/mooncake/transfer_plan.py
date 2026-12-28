@@ -76,6 +76,7 @@ class TransferLayout:
 
     tp: tuple[int, int]
     pp_size: int
+    pp_rank: int
     requires_draft_context_kv: bool
     kv_compat: KVCompatibility | None
     splits: list[int] = field(default_factory=list)
@@ -96,6 +97,7 @@ class TransferLayout:
         return cls(
             (meta.remote_tp_size, meta.remote_tp_rank),
             meta.remote_pp_size,
+            meta.remote_pp_rank,
             meta.requires_draft_context_kv,
             meta.kv_compat,
             meta.physical_blocks_per_group,
@@ -103,7 +105,7 @@ class TransferLayout:
             layer_views,
         )
 
-    def validate_for(self, consumer: "TransferLayout", *, layerwise: bool) -> None:
+    def validate_for(self, consumer: "TransferLayout") -> None:
         """Check the KV properties that matching layer layouts cannot establish."""
         if consumer.requires_draft_context_kv and not self.requires_draft_context_kv:
             raise ValueError(
@@ -118,12 +120,10 @@ class TransferLayout:
                     "Mooncake peer does not report mamba_checkpoint_alignment"
                 )
             return
-        # Layerwise transfer can skip layers that only exist on prefill.
-        if not layerwise and "draft_model" in offered and "draft_model" not in required:
-            raise ValueError(
-                "Request and pull transfers require the same drafter on decode"
-            )
         for key, expected in required.items():
+            # With different PP sizes, D also pairs with non-drafting P stages.
+            if key == "draft" and self.pp_rank != self.pp_size - 1:
+                continue
             actual = offered.get(key)
             if actual != expected:
                 raise ValueError(
@@ -226,7 +226,7 @@ def pair_transfer_layers(
     allow_partial: bool,
 ) -> list[tuple[TransferRegion, TransferRegion]]:
     """Pair the common PP layers in producer order."""
-    producer.validate_for(consumer, layerwise=allow_partial)
+    producer.validate_for(consumer)
     src_splits = producer.splits
     dst_splits = consumer.splits
     partial = allow_partial or producer.pp_size != consumer.pp_size

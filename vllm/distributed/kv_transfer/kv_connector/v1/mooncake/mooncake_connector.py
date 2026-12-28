@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     TransferTopology,
     byte_view,
     clip_ssm_state_blocks,
+    draft_layer_names,
     get_current_attn_backends,
     reject_mixed_dcp_sizes,
     revision_compat_factor,
@@ -152,7 +153,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
-from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -3283,24 +3283,26 @@ class MooncakeConnectorWorker:
             "mamba_checkpoint_alignment": alignment,
         }
         spec = self.vllm_config.speculative_config
-        drafter = spec.speculator_config if spec is not None else None
-        if spec is not None and isinstance(drafter, DraftModelSpeculatorConfig):
+        if spec is not None and not draft_layer_names(self.vllm_config).isdisjoint(
+            kv.transfer_group_index_by_layer
+        ):
             draft = spec.draft_model_config
-            factors["draft_model"] = _model_fingerprint(
+            factors["draft"] = _model_fingerprint(
                 draft,
                 method=spec.method,
+                cache_dtype=_cache_dtype(
+                    spec.kv_cache_dtype or cache.cache_dtype, draft
+                ),
                 auxiliary_layer_ids=getattr(
                     draft.hf_config, "eagle_aux_hidden_state_layer_ids", None
                 ),
             )
-            factors["draft_cache_dtype"] = _cache_dtype(
-                spec.kv_cache_dtype or cache.cache_dtype, draft
-            )
         return TransferLayout(
             (self.tp_size, self.tp_rank),
             self.pp_size,
-            requires_draft_context_kv=drafter is not None
-            and drafter.projects_context_kv,
+            self.pp_rank,
+            requires_draft_context_kv=spec is not None
+            and spec.speculator_config.projects_context_kv,
             kv_compat=factors,
         )
 
@@ -3383,7 +3385,6 @@ class MooncakeConnectorWorker:
             for req_id, pull_meta in pull_metas.items()
         }
         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
-        meta.remote_pp_rank = self.pp_rank
         meta.remote_pcp_rank = self.pcp_rank
         meta.remote_pcp_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
@@ -3413,6 +3414,7 @@ class MooncakeConnectorWorker:
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
+            remote_pp_rank=self.pp_rank,
             physical_blocks_per_group=(self._layout.splits if include_regions else []),
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,

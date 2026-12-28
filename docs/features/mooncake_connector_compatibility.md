@@ -60,9 +60,9 @@ Set `--decode-context-parallel-size 1` on both sides.
 
 ### Speculative decoding
 
-For request and pull transfers, enable model-based speculative decoding on both P and D or neither. Layerwise transfer can skip draft layers that only P has.
+If D needs draft KV from P, match the drafting method, model, revision, auxiliary hidden state layers and draft KV cache dtype. Mooncake does not require a matching drafter on P when D's drafter only reads the target model's KV.
 
-When D uses a draft model, P must match its drafting method, model, revision, auxiliary hidden state layers and draft KV cache dtype.
+Request and pull transfers do not support extra draft KV layers on P. Layerwise transfer skips them.
 
 On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolution state shape. In request and pull modes, leave `prefill_skip_draft_verification` disabled on P if D reserves Mamba scratch blocks.
 
