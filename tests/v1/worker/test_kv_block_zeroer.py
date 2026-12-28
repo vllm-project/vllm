@@ -11,6 +11,7 @@ from tests.v1.attention.utils import dense_kv_cache_views
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    BlockOwnedMLASpec,
     KVCacheLayout,
 )
 from vllm.v1.worker import utils as worker_utils
@@ -48,6 +49,26 @@ def test_attention_blocks_are_zeroed():
     expected = torch.ones_like(storage)
     expected[1] = 0
     assert torch.equal(storage, expected)
+
+
+def test_block_owned_layers_are_not_zeroed():
+    spec = BlockOwnedMLASpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.uint8,
+        owned_block_world=2,
+    )
+    zeroer = KVBlockZeroer(
+        torch.device("cpu"),
+        attn_groups_iter=[AttentionGroup(None, ["index"], spec, 0)],
+        kernel_block_sizes=[2],
+        static_forward_context={
+            "index": SimpleNamespace(kv_cache=torch.ones((4, 4), dtype=torch.uint8)),
+        },
+        num_blocks=4,
+    )
+    assert zeroer._meta is None
 
 
 @pytest.mark.skipif(

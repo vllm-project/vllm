@@ -50,7 +50,7 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, BlockOwnedMLASpec
 
 logger = init_logger(__name__)
 
@@ -178,7 +178,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         self.kv_lens_buffer = torch.empty(max_tokens, dtype=torch.int32, device=device)
         self.owned_planner = (
             OwnedIndexPlanner(kv_cache_spec, vllm_config, device)
-            if kv_cache_spec.owned_block_world > 1
+            if isinstance(kv_cache_spec, BlockOwnedMLASpec)
             else None
         )
 

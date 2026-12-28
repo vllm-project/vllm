@@ -14,7 +14,6 @@ import torch
 import zmq
 from msgspec.structs import replace
 
-from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
@@ -32,7 +31,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
-    MoRIIOConnector,
     MoRIIOConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -45,6 +43,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_open_port, make_zmq_path
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    BlockOwnedMLASpec,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -555,7 +554,7 @@ def test_write_into_rank_owned_blocks_sends_each_rank_its_pages(monkeypatch):
 
 
 def test_rank_owned_layer_is_advertised_only_to_write_consumers_without_dcp():
-    spec = MLAAttentionSpec(
+    spec = BlockOwnedMLASpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
         head_size=72,
@@ -565,13 +564,6 @@ def test_rank_owned_layer_is_advertised_only_to_write_consumers_without_dcp():
     assert _worker(1, 4, {"index": spec}).owned_block_layouts == {"index": (4, 1)}
     with pytest.raises(MoRIIOError, match="without DCP"):
         _worker(1, 4, {"index": spec}, dcp_size=2)
-    config = KVTransferConfig(kv_connector="MoRIIOConnector", kv_role="kv_consumer")
-    assert MoRIIOConnector.supports_block_owned_cache(config)
-    config.kv_role = "kv_both"
-    assert not MoRIIOConnector.supports_block_owned_cache(config)
-    config.kv_role = "kv_consumer"
-    config.kv_connector_extra_config["read_mode"] = True
-    assert not MoRIIOConnector.supports_block_owned_cache(config)
 
 
 def test_owned_layers_reach_only_versioned_producers_at_their_tp():

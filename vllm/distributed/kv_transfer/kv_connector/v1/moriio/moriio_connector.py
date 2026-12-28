@@ -341,13 +341,6 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         )
         return "LBHNC"
 
-    @classmethod
-    def supports_block_owned_cache(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        return (
-            kv_transfer_config.kv_role == "kv_consumer"
-            and get_moriio_mode(kv_transfer_config) == MoRIIOMode.WRITE
-        )
-
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # READ transfers the recurrent-state slot whenever external tokens

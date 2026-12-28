@@ -22,9 +22,79 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     tensor_model_parallel_all_gather,
 )
-from vllm.utils.math_utils import cdiv
+from vllm.models.minimax_m3.common.indexer import MiniMaxM3IndexerCache
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import (
+    BlockOwnedMLASpec,
+    KVCacheLayerConfig,
+    SparseCacheRole,
+)
+
+
+class OwnedIndexCache(MiniMaxM3IndexerCache):
+    """The index cache; with `owned_block_world` > 1 this rank keeps only its
+    own blocks' pages (`BlockOwnedMLASpec`)."""
+
+    owned_block_world = 1
+    _block_stride = 0
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self.owned_block_world > 1:
+            kv_cache = self._owned_pages(kv_cache)
+        super().bind_kv_cache(kv_cache)
+
+    def _owned_pages(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        """The layer's allocation, `[B, 1, N, C / world]` with padded pages,
+        as this rank's whole pages, `[slots, 1, N, C]` (block `b` at slot
+        `b // world`)."""
+        num_blocks, _, block_size, _ = kv_cache.shape
+        stride = kv_cache.stride(0) * kv_cache.element_size()
+        if stride != self._block_stride:
+            raise ValueError(
+                f"{self.prefix}: a block-owned index cache needs its pages back "
+                f"to back (block stride {self._block_stride}B, got {stride}B), "
+                "which needs a layer-major KV cache layout such as LBNHC or LBHNC."
+            )
+        row = self.head_size * self.dtype.itemsize
+        page = block_size * row
+        # Below the blocks of one max-length request (the memory profiling
+        # run's pool) a rank's last page may not fit; serving pools hold more.
+        slots = min(
+            cdiv(num_blocks, self.owned_block_world), num_blocks * stride // page
+        )
+        return torch.as_strided(
+            kv_cache,
+            (slots, 1, block_size, row),
+            (page, page, row, 1),
+            kv_cache.storage_offset(),
+        )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        world = self.owned_block_world
+        if world == 1:
+            return super().get_kv_cache_config(vllm_config)
+        block_size = vllm_config.cache_config.block_size
+        row = self.head_size * self.dtype.itemsize
+        # A rank's last page can need up to (world - 1) / world of a page beyond
+        # its share, so a pool of one max-length request's blocks pads each page
+        # by its part of that.
+        min_blocks = cdiv(vllm_config.model_config.max_model_len, block_size)
+        pad = cdiv(block_size * row * (world - 1), world * min_blocks)
+        self._block_stride = block_size * row // world + round_up(pad, 16)
+        return FullAttentionManager.layer_config(
+            BlockOwnedMLASpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=self.head_size,
+                dtype=self.dtype,
+                cache_role=SparseCacheRole.INDEXER,
+                state_content_bytes=row // world,
+                page_size_padded=self._block_stride,
+                owned_block_world=world,
+            )
+        )
 
 
 @dataclass
@@ -62,7 +132,7 @@ def owned_pages(kv: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
 
 class OwnedIndexPlanner:
     def __init__(
-        self, spec: AttentionSpec, vllm_config: VllmConfig, device: torch.device
+        self, spec: BlockOwnedMLASpec, vllm_config: VllmConfig, device: torch.device
     ) -> None:
         from .ops.nvfp4_index_decode.kernel_cp_push import OWNED_PAD
 

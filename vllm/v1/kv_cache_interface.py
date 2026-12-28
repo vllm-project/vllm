@@ -622,11 +622,6 @@ class AttentionSpec(KVCacheSpec):
     topk_buffer_width: int | None = None
     """Width of the model's sparse top-k indices buffer, including padding."""
     is_index_group_leader: bool = False
-    owned_block_world: int = 1
-    """TP ranks that split the layer's blocks between them: only rank
-    `b % owned_block_world` keeps block `b`, as a whole page at slot
-    `b // owned_block_world`, so the page size only has to cover that rank's
-    share of a block. 1 means every rank keeps every page."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -688,6 +683,17 @@ class HiddenStateCacheSpec(MLAAttentionSpec):
     """Marker for hidden-state cache layers used by extract_hidden_states."""
 
     pass
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlockOwnedMLASpec(MLAAttentionSpec):
+    """A cache whose blocks the TP ranks split between them: only rank
+    `b % owned_block_world` keeps block `b`, as a whole page at slot
+    `b // owned_block_world`, so the page size only has to cover that rank's
+    share of a block. Its pages are never zeroed, so its kernels must not read
+    a token that was not written."""
+
+    owned_block_world: int
 
 
 @dataclass(frozen=True)

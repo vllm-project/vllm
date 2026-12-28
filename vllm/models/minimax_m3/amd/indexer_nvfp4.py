@@ -11,7 +11,7 @@ context-parallel (`ops/index_cp`).
 
 import torch
 
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import KVTransferConfig, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd import akr_attn, akr_config
@@ -24,6 +24,7 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
+from vllm.models.minimax_m3.amd.indexer_owned import OwnedIndexCache
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerDecodeMetadata,
     MiniMaxM3IndexerImpl,
@@ -91,6 +92,21 @@ def rocm_nvfp4_indexer_unsupported_reason(
     return None
 
 
+def _fills_owned_pages(transfer: KVTransferConfig) -> bool:
+    """Whether the KV connector writes each index page to its owner's slot."""
+    if transfer.kv_connector != "MoRIIOConnector":
+        return False
+    from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+        MoRIIOMode,
+        get_moriio_mode,
+    )
+
+    return (
+        transfer.kv_role == "kv_consumer"
+        and get_moriio_mode(transfer) == MoRIIOMode.WRITE
+    )
+
+
 def rocm_nvfp4_indexer_owns_blocks(vllm_config: VllmConfig) -> bool:
     """Whether each TP rank keeps only its own blocks' NVFP4 index pages
     (`indexer_cache_sharding="block"`); raises where that cannot run."""
@@ -137,6 +153,10 @@ def rocm_nvfp4_indexer_owns_blocks(vllm_config: VllmConfig) -> bool:
                 "no decode or prefill context parallelism",
             ),
             (not parallel.use_ubatching, "no dual-batch overlap"),
+            (
+                transfer is None or _fills_owned_pages(transfer),
+                "no KV connector but MoRIIOConnector as kv_consumer in WRITE mode",
+            ),
             (not vllm_config.kernel_config.monokernel, "no --monokernel"),
         )
         if not ok
@@ -187,6 +207,7 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
 
     # Its builder materializes the prefill rows' block counts.
     indexer_backend_cls = MiniMaxM3IndexerMSABackend
+    index_cache_cls = OwnedIndexCache
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -211,6 +232,7 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 )
             from .ops.index_cp import host as index_cp
 
+            assert isinstance(self.index_cache, OwnedIndexCache)
             self.index_cache.owned_block_world = index_cp.WORLD
         # the prefill top-16 on amd_kernels (route "indexer") unless it says why not
         self.akr_prefill = akr_config.on("indexer")

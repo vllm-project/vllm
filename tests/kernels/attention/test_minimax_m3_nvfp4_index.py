@@ -25,6 +25,7 @@ from tests.kernels.attention.test_minimax_m3_index_topk_decode import (  # noqa:
     _topk_out,
     _width,
 )
+from vllm.config import KVTransferConfig  # noqa: E402
 from vllm.models.minimax_m3.amd import indexer_nvfp4  # noqa: E402
 from vllm.models.minimax_m3.amd.ops.index_topk_decode.host import (  # noqa: E402
     minimax_m3_index_topk_decode_indices,
@@ -84,6 +85,20 @@ def _block_table(seq_lens, share=False):
         if r != src:
             table[r, :n] = table[src, :n]
     return table, num_blocks
+
+
+def _spoil_unwritten(cache, table, seq_lens):
+    """Random scale bytes, NaN and the largest ones included, in every token
+    slot past its requests' ends. Only `local_blocks=0` scores the blocks that
+    hold them."""
+    tokens = torch.arange(table.shape[1] * BLOCK, device="cuda").view(-1, BLOCK)
+    written = tokens < seq_lens[:, None, None]
+    used = written[..., 0]
+    count = torch.zeros(cache.shape[:2], dtype=torch.int32, device="cuda")
+    count.index_add_(0, table[used].long(), written[used].int())
+    scales = cache.view(cache.shape[0], -1)[:, BLOCK * 64 :].view(-1, BLOCK, 8)
+    noise = torch.randint(0, 256, scales.shape, device="cuda").to(torch.uint8)
+    scales[count == 0] = noise[count == 0]
 
 
 def _lens(num_reqs: int, hi: int) -> list[int]:
@@ -293,6 +308,8 @@ def _check_cp_push(lens, page_step, init_blocks, local_blocks, grid, owned=False
     blocks = torch.arange(width, device="cuda")
     nblk = ((seq_lens + BLOCK - 1) // BLOCK).repeat_interleave(query_len)[:, None]
     seen = torch.zeros(heads, rows, width, dtype=torch.int32, device="cuda")
+    if owned:
+        _spoil_unwritten(cache, table, seq_lens)
     for rank in range(cp.WORLD):
         counts = torch.zeros(cp.CNT_WORDS, dtype=torch.int32, device="cuda")
         flags = torch.zeros(cp.FLAG_BYTES // 4, dtype=torch.int32, device="cuda")
@@ -352,12 +369,14 @@ def test_index_decode_cp_push_matches_single_head(
 
 
 @pytest.mark.parametrize("num_reqs", [1, 5, 17, 45])
+@pytest.mark.parametrize(("init_blocks", "local_blocks"), [(1, 2), (0, 0)])
 @pytest.mark.parametrize("grid", [3, 768])
-def test_index_decode_cp_push_owned(num_reqs, grid):
+def test_index_decode_cp_push_owned(num_reqs, init_blocks, local_blocks, grid):
     """A block-owned cache: every block scored once, by the rank that keeps its
     page, bit for bit."""
     torch.manual_seed(num_reqs)
-    _check_cp_push(_lens(num_reqs, 9000), 2, 1, 2, grid, owned=True)
+    lens = _lens(num_reqs, 9000)
+    _check_cp_push(lens, 2, init_blocks, local_blocks, grid, owned=True)
 
 
 @pytest.mark.parametrize("grid", [3, 768])
@@ -443,7 +462,7 @@ def test_index_decode_cp_push_split_requests(num_reqs, grid):
 
 @pytest.mark.parametrize("num_reqs", [1, 3, 12, 20, 45])
 @pytest.mark.parametrize("page_step", [1, 2])
-@pytest.mark.parametrize(("init_blocks", "local_blocks"), [(0, 1), (1, 2)])
+@pytest.mark.parametrize(("init_blocks", "local_blocks"), [(0, 0), (1, 2)])
 @pytest.mark.parametrize("grid", [3, 512, 768])
 @pytest.mark.parametrize("owned", [False, True])
 def test_index_decode_cp_push_8row_requests(
@@ -481,6 +500,8 @@ def test_index_decode_cp_push_8row_requests(
     seen = torch.zeros(heads, rows, width, dtype=torch.int32, device="cuda")
     gathered = torch.full_like(expected, float("nan"))
     raw = torch.full((heads, rows, width + cp.OWNED_PAD), float("nan"), device="cuda")
+    if owned:
+        _spoil_unwritten(cache, table, seq_lens)
     for rank in range(cp.WORLD):
         counts = torch.zeros(cp.CNT_WORDS, dtype=torch.int32, device="cuda")
         flags = torch.zeros(cp.FLAG_BYTES // 4, dtype=torch.int32, device="cuda")
@@ -605,7 +626,7 @@ def test_index_prefill_matches_aiter_fp8(num_heads, q_lens, seq_lens_list, page_
         ([700, 1500], [30000, 1500]),  # long cached prefix + fresh
     ],
 )
-@pytest.mark.parametrize(("init_blocks", "local_blocks"), [(0, 1), (2, 2)])
+@pytest.mark.parametrize(("init_blocks", "local_blocks"), [(0, 0), (2, 2)])
 @pytest.mark.parametrize("num_heads", [1, 2, 4])
 def test_index_prefill_matches_reference(
     q_lens, seq_lens_list, init_blocks, local_blocks, num_heads, monkeypatch
@@ -616,6 +637,7 @@ def test_index_prefill_matches_reference(
     table, seq_lens, cu, cache, q = _prefill_case(
         q_lens, seq_lens_list, num_heads, page_step=2 if num_heads == 2 else 1
     )
+    _spoil_unwritten(cache, table, seq_lens)
     width = (max(seq_lens_list) + BLOCK - 1) // BLOCK + 3
     args = (
         table,
@@ -682,6 +704,25 @@ def test_decode_cp_gate(monkeypatch, num_decodes, query_len, scores_with_cp):
 
 
 @pytest.mark.parametrize(
+    ("connector", "kv_role", "read_mode", "fills"),
+    [
+        ("MoRIIOConnector", "kv_consumer", False, True),
+        ("MoRIIOConnector", "kv_consumer", True, False),
+        ("MoRIIOConnector", "kv_both", False, False),
+        ("NixlConnector", "kv_consumer", False, False),
+    ],
+)
+def test_block_owned_cache_connectors(connector, kv_role, read_mode, fills):
+    """Only a MoRIIO WRITE consumer receives index pages at their owners' slots."""
+    config = KVTransferConfig(
+        kv_connector=connector,
+        kv_role=kv_role,
+        kv_connector_extra_config={"read_mode": read_mode},
+    )
+    assert indexer_nvfp4._fills_owned_pages(config) is fills
+
+
+@pytest.mark.parametrize(
     ("query_lens", "num_decodes", "max_context"),
     [
         ([4] * 5, 5, 9000),
@@ -706,7 +747,7 @@ def test_owned_index_step(monkeypatch, dist_init, query_lens, num_decodes, max_c
     from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
     from vllm.models.minimax_m3.amd.indexer_owned import OwnedIndexPlanner
     from vllm.models.minimax_m3.amd.ops.index_cp import host as index_cp
-    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.kv_cache_interface import BlockOwnedMLASpec
 
     torch.manual_seed(0)
     ql, dev = 4, torch.device("cuda")
@@ -745,7 +786,7 @@ def test_owned_index_step(monkeypatch, dist_init, query_lens, num_decodes, max_c
         index_cp, "get", lambda: SimpleNamespace(max_rows=2 * ql, score_push=score)
     )
     planner = OwnedIndexPlanner(
-        AttentionSpec(
+        BlockOwnedMLASpec(
             block_size=BLOCK,
             num_kv_heads=1,
             head_size=D,

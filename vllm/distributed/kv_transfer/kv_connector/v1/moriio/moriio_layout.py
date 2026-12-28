@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    BlockOwnedMLASpec,
     KVCacheSpec,
     KVHeadSlotLayout,
     MambaSpec,
@@ -455,7 +456,7 @@ class OwnedBlockLayout(NamedTuple):
 def get_owned_block_layout(
     spec: KVCacheSpec | None, tp_rank: int
 ) -> OwnedBlockLayout | None:
-    if not isinstance(spec, AttentionSpec) or spec.owned_block_world <= 1:
+    if not isinstance(spec, BlockOwnedMLASpec):
         return None
     return OwnedBlockLayout(spec.owned_block_world, tp_rank % spec.owned_block_world)
 
