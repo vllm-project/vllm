@@ -1482,9 +1482,7 @@ class CohereServingChatV2(OpenAIServingChat):
                 reasoning = getattr(delta, "reasoning", None) or getattr(
                     delta, "reasoning_content", None
                 )
-                has_mixed_parts = (
-                    sum(map(bool, (reasoning, delta.content, delta.tool_calls))) > 1
-                )
+                has_text_parts = bool(reasoning or delta.content)
                 mixed_logprobs = (
                     state.take_mixed_logprobs(
                         logprobs_start,
@@ -1492,7 +1490,7 @@ class CohereServingChatV2(OpenAIServingChat):
                         content_text=delta.content,
                         has_tool_calls=bool(delta.tool_calls),
                     )
-                    if has_mixed_parts
+                    if has_text_parts
                     else None
                 )
                 if reasoning:
@@ -1920,11 +1918,14 @@ class _StreamState:
         content: LogprobItem | None = None
 
         if reasoning_text:
-            markers = (
-                ("<|END_THINKING|>",)
-                if content_text
-                else ("<|END_THINKING|>", "<|START_ACTION|>")
-            )
+            if content_text:
+                markers = ("<|END_THINKING|>", "</think>")
+            elif has_tool_calls:
+                markers = ("<|END_THINKING|>", "</think>", "<|START_ACTION|>")
+            else:
+                markers = ("<|START_ACTION|>",)
+            # A marker spelled out inside the reasoning text is not a boundary.
+            markers = tuple(m for m in markers if m not in reasoning_text)
             thinking_end = self._find_boundary(markers)
             if thinking_end is None:
                 # No boundary marker. With content, the current chunk's tokens
@@ -1933,21 +1934,22 @@ class _StreamState:
                 thinking_end = current_chunk_start if content_text else n
             reasoning = self._take_logprobs_range(0, thinking_end, reasoning_text)
             if content_text:
-                if has_tool_calls:
-                    action_start = self._find_boundary(
-                        ("<|START_ACTION|>",), start=thinking_end
+                action_start = self._find_boundary(
+                    ("<|START_ACTION|>",), start=thinking_end
+                )
+                if action_start is None:
+                    action_start = (
+                        max(thinking_end, current_chunk_start) if has_tool_calls else n
                     )
-                    if action_start is None:
-                        action_start = max(thinking_end, current_chunk_start)
-                    content = self._take_logprobs_range(
-                        thinking_end, action_start, content_text
-                    )
-                else:
-                    content = self._take_logprobs_range(thinking_end, n, content_text)
-        elif content_text and has_tool_calls:
+                content = self._take_logprobs_range(
+                    thinking_end, action_start, content_text
+                )
+        elif content_text:
+            # Tokens from <|START_ACTION|> on belong to a tool call (possibly
+            # not parsed yet), never to the text delta.
             action_start = self._find_boundary(("<|START_ACTION|>",))
             if action_start is None:
-                action_start = current_chunk_start
+                action_start = current_chunk_start if has_tool_calls else n
             content = self._take_logprobs_range(0, action_start, content_text)
 
         self.clear_logprobs()
