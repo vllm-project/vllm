@@ -53,8 +53,11 @@ probabilities used during sampling.
 
 You can adjust this behavior by setting the `--logprobs-mode` flag.
 Four modes are supported: `raw_logprobs` (default), `processed_logprobs`, `raw_logits`, `processed_logits`.
-Raw means the values before applying any logit processors, like bad words.
+Raw means the values before applying structured outputs constraints or any logit processors, like bad words.
 Processed means the values after applying all processors, including temperature and top_k/top_p.
+
+With structured outputs, raw logprobs are therefore not normalized over the tokens the constraint allows, and the top logprobs can contain tokens it forbids.
+To score a set of choices, request their tokens with `logprob_token_ids` and renormalize over them, or use `processed_logprobs`.
 
 #### Prompt Logprobs with Prefix Caching
 

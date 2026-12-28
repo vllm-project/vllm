@@ -361,7 +361,8 @@ class ModelConfig:
     """Indicates the content returned in the logprobs and prompt_logprobs.
     Supported mode:
     1) raw_logprobs, 2) processed_logprobs, 3) raw_logits, 4) processed_logits.
-    Raw means the values before applying any logit processors, like bad words.
+    Raw means the values before applying structured outputs constraints or any
+    logit processors, like bad words.
     Processed means the values after applying all processors, including
     temperature and top_k/top_p.
     Note: for prompt_logprobs, processed_* and raw_* yield identical results

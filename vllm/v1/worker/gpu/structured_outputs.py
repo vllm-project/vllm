@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import NamedTuple
+
 import numpy as np
 import torch
 
@@ -7,6 +9,37 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+
+class GrammarMask(NamedTuple):
+    """One step's grammar bitmask, uploaded once so that it can be applied to
+    the batch's logits in several chunks."""
+
+    logits_indices: torch.Tensor
+    bitmask: torch.Tensor
+    cu_num_logits: torch.Tensor
+    mask_stride: int
+
+    def for_rows(self, start: int, stop: int) -> "GrammarMask":
+        """The mask for `logits[start:stop]`; requests outside it get no rows."""
+        cu_num_logits = (self.cu_num_logits - start).clamp_(0, stop - start)
+        return self._replace(cu_num_logits=cu_num_logits)
+
+    def apply(self, logits: torch.Tensor) -> None:
+        """Set the logits of disallowed tokens to -inf in place."""
+        num_masks = self.bitmask.shape[0]
+        vocab_size = logits.shape[-1]
+        grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
+        _apply_grammar_bitmask_kernel[grid](
+            logits,
+            logits.stride(0),
+            self.logits_indices,
+            self.cu_num_logits,
+            self.bitmask,
+            self.bitmask.stride(0),
+            vocab_size,
+            MASK_STRIDE=self.mask_stride,
+        )
 
 
 class StructuredOutputsWorker:
@@ -17,15 +50,14 @@ class StructuredOutputsWorker:
         self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
         self.mask_stride = mask_stride
 
-    def apply_grammar_bitmask(
+    def prepare_grammar_mask(
         self,
-        logits: torch.Tensor,
         input_batch: InputBatch,
         grammar_req_ids: list[str],
         grammar_bitmask: np.ndarray,
-    ) -> None:
+    ) -> GrammarMask | None:
         if not grammar_req_ids:
-            return
+            return None
 
         # Each grammar request owns `mask_stride` bitmask rows. Key them by
         # (request, position); the kernel skips positions beyond the device
@@ -36,22 +68,12 @@ class StructuredOutputsWorker:
             for req_id in grammar_req_ids
             for position in range(self.mask_stride)
         ]
-        num_masks = grammar_bitmask.shape[0]
-        assert num_masks == len(mapping)
-        logits_indices = self.logits_indices.copy_to_uva(mapping)
-        bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
-
-        vocab_size = logits.shape[-1]
-        grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
-        _apply_grammar_bitmask_kernel[grid](
-            logits,
-            logits.stride(0),
-            logits_indices,
+        assert grammar_bitmask.shape[0] == len(mapping)
+        return GrammarMask(
+            self.logits_indices.copy_to_uva(mapping),
+            self.grammar_bitmask.copy_to_uva(grammar_bitmask),
             input_batch.cu_num_logits,
-            bitmask,
-            bitmask.stride(0),
-            vocab_size,
-            MASK_STRIDE=self.mask_stride,
+            self.mask_stride,
         )
 
 

@@ -5,6 +5,7 @@ import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from copy import deepcopy
+from functools import partial
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -944,17 +945,22 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
+        assert self.sampler is not None
+        apply_grammar = None
         if grammar_output is not None and logits.shape[0] > 0:
             assert self.structured_outputs_worker is not None
-            self.structured_outputs_worker.apply_grammar_bitmask(
-                logits,
-                input_batch,
-                grammar_output.structured_output_request_ids,
-                grammar_output.grammar_bitmask,
+            apply_grammar = partial(
+                self.structured_outputs_worker.apply_grammar_bitmask,
+                input_batch=input_batch,
+                grammar_req_ids=grammar_output.structured_output_request_ids,
+                grammar_bitmask=grammar_output.grammar_bitmask,
             )
+            # Mask the logits in place unless raw logprobs are read from them.
+            if not self.sampler.needs_raw_logits(input_batch.idx_mapping_np):
+                apply_grammar(logits)
+                apply_grammar = None
 
-        assert self.sampler is not None
-        sampler_output = self.sampler(logits, input_batch)
+        sampler_output = self.sampler(logits, input_batch, apply_grammar)
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     def postprocess_sampled(

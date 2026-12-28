@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     _iter_request_chunks,
 )
+from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 
 
 def _make_input_batch(
@@ -158,6 +159,45 @@ def test_chunked_scores_match_full_batch(
         == full_logprobs.cu_num_generated_tokens
     )
     assert sampling_mask_tensors is None
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU",
+)
+def test_chunked_grammar_mask_matches_full_batch():
+    """Each chunk masks only its own requests' rows and stays in bounds."""
+    device = torch.device(current_platform.device_type)
+    vocab_size = 40
+    mask_stride = 4
+    cu_num_logits_np = np.array([0, 3, 4, 8, 10], dtype=np.int32)
+    input_batch = _make_input_batch(
+        cu_num_logits_np, np.arange(4, dtype=np.int32), device
+    )
+    input_batch.req_ids = ["a", "b", "c", "d"]
+    # Out of batch order, and "b" is unconstrained.
+    grammar_req_ids = ["d", "a", "c"]
+    rng = np.random.default_rng(0)
+    bitmask = rng.integers(
+        -(2**31), 2**31, (len(grammar_req_ids) * mask_stride, 2), dtype=np.int32
+    )
+    grammar_mask = StructuredOutputsWorker(
+        vocab_size, mask_stride
+    ).prepare_grammar_mask(input_batch, grammar_req_ids, bitmask)
+    assert grammar_mask is not None
+
+    expected = torch.zeros(10, vocab_size, device=device)
+    grammar_mask.apply(expected)
+    # A spare row after each chunk catches writes past its end.
+    for start, end in _iter_request_chunks(cu_num_logits_np, max_chunk_logits=5):
+        lo, hi = int(cu_num_logits_np[start]), int(cu_num_logits_np[end])
+        buffer = torch.zeros(hi - lo + 1, vocab_size, device=device)
+        grammar_mask.for_rows(lo, hi).apply(buffer[:-1])
+        assert torch.equal(buffer[:-1], expected[lo:hi])
+        assert not buffer[-1].any()
+
+    masked_rows = expected.isinf().any(dim=1).tolist()
+    assert masked_rows == [True] * 3 + [False] + [True] * 6
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
