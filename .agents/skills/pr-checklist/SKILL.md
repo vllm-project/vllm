@@ -104,23 +104,15 @@ Beyond _validation_, many (but not all) changes to vLLM should be _tested_: this
 
 #### 2.1: Test Coverage and Effectiveness
 
-Use the [test-quality-review skill](../test-quality-review/SKILL.md) when the
-PR adds, changes, or removes tests, changes shared fixtures or test helpers,
-or affects CI test selection or resource allocation. Include its findings
-and any unverified claims in this section of the checklist report.
+Use the [test-quality-review skill](../test-quality-review/SKILL.md) when the PR adds, changes, or removes tests, changes shared fixtures or test helpers, or affects CI test selection or resource allocation. Include its findings and any unverified claims in this section of the checklist report.
 
 Check added and changed tests against [`tests/AGENTS.md`](../../../tests/AGENTS.md). For reproducible bugs, the PR must show the new test failing without the fix and passing with it.
 
-Verify that validation exercises the changed path. Speculative decoding
-correctness tests must show nonzero acceptance and backend selection tests
-must identify the selected backend. Recommend removing redundant cases
-when the remaining tests protect the same behavior.
+Verify that validation exercises the changed path. Speculative decoding correctness tests must show nonzero acceptance and backend selection tests must identify the selected backend. Recommend removing redundant cases when the remaining tests protect the same behavior.
 
 #### 2.2: Test Reliability and CI Cost
 
-Check for flakiness from numerical variation, test ordering, or shared state.
-For GPU tests, flag avoidable memory peaks or runtime costs that affect the
-Buildkite job, including cases where one test raises the quota for all shards.
+Check for flakiness from numerical variation, test ordering, or shared state. For GPU tests, flag avoidable memory peaks or runtime costs that affect the Buildkite job, including cases where one test raises the quota for all shards.
 
 #### 2.3: Test Automation and Integration
 
