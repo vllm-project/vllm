@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
 from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -94,6 +95,17 @@ class DefaultModelState(ModelState):
                     vllm_config, Attention
                 ).values()
             )
+
+    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
+        if self.mm_prefix_ranges is not None:
+            # A FULL graph is captured without mm_prefix_ranges, so replaying
+            # a prefill in one drops bidirectional MM attention; only
+            # single-token decodes may run in one.
+            return (
+                AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+                type(self).__name__,
+            )
+        return super().get_additional_cg_support()
 
     def get_mm_prefix_ranges(
         self, new_req_data: NewRequestData

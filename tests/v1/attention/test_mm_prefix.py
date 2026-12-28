@@ -1045,3 +1045,28 @@ def test_composite_shared_cache_across_image_and_causal_steps(
                     output.float(), expected, atol=2e-2, rtol=2e-2
                 )
             previous = end
+
+
+@pytest.mark.parametrize("mm_prefix", [True, False])
+def test_mm_prefix_keeps_prefills_out_of_full_cudagraphs(mm_prefix):
+    from transformers import Gemma3Config
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    config = create_test_vllm_config(
+        Gemma3Config(architectures=["Gemma3ForConditionalGeneration"])
+        if mm_prefix
+        else None
+    )
+    state = DefaultModelState(config, torch.nn.Module(), None, torch.device("cpu"))
+    compilation = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL,
+        splitting_ops=list(CompilationConfig._attention_ops),
+    )
+    mode = compilation.resolve_cudagraph_mode_and_sizes(
+        *state.get_additional_cg_support()
+    )
+    expected = CUDAGraphMode.FULL_AND_PIECEWISE if mm_prefix else CUDAGraphMode.FULL
+    assert mode == expected
