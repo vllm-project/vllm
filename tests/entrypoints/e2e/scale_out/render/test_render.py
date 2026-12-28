@@ -5,6 +5,7 @@
 
 import json
 from http import HTTPStatus
+from pathlib import Path
 
 import httpx
 import numpy as np
@@ -790,6 +791,44 @@ async def test_messages_render_error_invalid_model(client):
     assert response.status_code == 404
     data = response.json()
     assert "error" in data
+
+
+@pytest.mark.asyncio
+async def test_gemma4_render_local_tool_refs(client):
+    template = Path(__file__).parents[5] / "examples/tool_chat_template_gemma4.jinja"
+    address = {
+        "type": "object",
+        "properties": {"zip": {"type": "string"}},
+        "required": ["zip"],
+    }
+
+    async def render(schema):
+        params = {
+            "$defs": {"Address": address},
+            "type": "object",
+            "properties": {"from": schema, "to": {"type": "array", "items": schema}},
+        }
+        response = await client.post(
+            "/v1/chat/completions/render",
+            json={
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": "Ship"}],
+                "chat_template": template.read_text(),
+                "tool_choice": "none",
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "ship", "parameters": params},
+                    }
+                ],
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["token_ids"]
+
+    expected = await render(address)
+    assert "zip" in get_tokenizer(MODEL_NAME).decode(expected)
+    assert await render({"$ref": "#/$defs/Address"}) == expected
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,14 @@ def _render(template, messages, **kwargs):
     return template.render(messages=messages, **kwargs)
 
 
+def _render_tools(template, *schemas):
+    tools = [
+        {"type": "function", "function": {"name": f"tool{i}", "parameters": schema}}
+        for i, schema in enumerate(schemas)
+    ]
+    return _render(template, [{"role": "user", "content": "Hello"}], tools=tools)
+
+
 class TestGemma4ChatTemplate:
     def test_basic_multiturn_thinking_disabled(self, gemma4_template):
         """With enable_thinking=False (default), generation prompt ends with
@@ -119,6 +127,56 @@ class TestGemma4ChatTemplate:
         assert "declaration:get_weather" in result
         assert "<tool|>" in result
         assert '<|"|>City name<|"|>' in result
+
+    def test_local_refs_preserve_sibling_constraints(self, gemma4_template):
+        params = {
+            "$defs": {"State": {"type": "string"}, "Address": {"type": "object"}},
+            "properties": {
+                "state": {"$ref": "#/$defs/State", "enum": ["NY", "TX"]},
+                "address": {
+                    "$ref": "#/$defs/Address",
+                    "type": "object",
+                    "properties": {"building": {"type": "string"}},
+                    "required": ["building"],
+                },
+            },
+        }
+        prompt = _render_tools(gemma4_template, params)
+        assert 'enum:[<|"|>NY<|"|>,<|"|>TX<|"|>]' in prompt
+        assert 'building:{type:<|"|>STRING<|"|>}' in prompt
+        assert 'required:[<|"|>building<|"|>]' in prompt
+
+    def test_conflicting_ref_preserves_local_schema(self, gemma4_template):
+        field = {"type": "string", "enum": ["NY"]}
+        params = {
+            "$defs": {
+                "State": {"type": "string", "enum": ["TX"], "description": "Texas"}
+            },
+            "properties": {"state": {**field, "$ref": "#/$defs/State"}},
+        }
+        assert _render_tools(gemma4_template, params) == _render_tools(
+            gemma4_template, {"properties": {"state": field}}
+        )
+
+    def test_tool_ref_limit_is_per_tool(self, gemma4_template):
+        params = {
+            "$defs": {"Label": {"type": "string", "description": "expanded"}},
+            "properties": {f"p{i:02}": {"$ref": "#/$defs/Label"} for i in range(33)},
+        }
+        prompt = _render_tools(gemma4_template, params, params)
+        assert prompt.count("expanded") == 64
+        assert prompt.count('p32:{type:<|"|><|"|>}') == 2
+
+    def test_recursive_tool_schema(self, gemma4_template):
+        ref = {"$ref": "#/$defs/Node"}
+        node = {"type": "object", "properties": {"child": ref}}
+        params = {
+            "$defs": {"Node": node},
+            "properties": {"left": {**ref, "description": "First node"}, "right": ref},
+        }
+        prompt = _render_tools(gemma4_template, params)
+        assert prompt.count("child:") == 2
+        assert prompt.count("First node") == 1
 
     def test_tool_calls_in_assistant(self, gemma4_template):
         messages = [
