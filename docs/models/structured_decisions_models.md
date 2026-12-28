@@ -653,6 +653,10 @@ vllm serve <model> --max-num-batched-tokens <tokens>
   checkpoint's `max_input_tokens`. A request has up to the checkpoint's
   `max_questions` questions and a question up to 256 options. More of any
   returns 400. `/v1/decisions` keeps its own limits.
+- If the checkpoint's `decision.json` sets `max_candidates_per_read`, the
+  total number of options across all questions in one packed read must fit
+  that limit. vLLM splits the questions into more reads as needed. A single
+  question that exceeds the limit returns HTTP 400.
 - The option codes are a question's whole answer space, so `label_mass` is 1
   and `confidence` is the chosen option's probability.
 - `/v1/decisions` gives the model the prompt `/v1/systemone` gives it for the
