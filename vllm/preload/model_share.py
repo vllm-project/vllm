@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, suppress
+from typing import NamedTuple
 from weakref import WeakKeyDictionary
 
 import torch
@@ -25,6 +26,7 @@ from vllm.preload.protocol import (
 )
 from vllm.preload.transport import SeedConfig, SeedTransport
 from vllm.preload.utils import (
+    _StorageKey,
     apply_exported_model_attrs,
     build_weight_cache_key,
     collect_tensors,
@@ -52,19 +54,42 @@ logger = init_logger(__name__)
 
 _WORKER_SHUTDOWN_TIMEOUT_S = 30.0
 
-_PENDING_ASYNC_LOADS: WeakKeyDictionary[torch.nn.Module, Callable[[], None]] = (
+
+class _PendingAsyncLoad(NamedTuple):
+    finish: Callable[[], None]
+    deferred_storages: frozenset[_StorageKey]
+
+
+_PENDING_ASYNC_LOADS: WeakKeyDictionary[torch.nn.Module, _PendingAsyncLoad] = (
     WeakKeyDictionary()
 )
 
 
 def wait_for_async_model_load(model: torch.nn.Module | None) -> None:
-    if model is not None and (finish := _PENDING_ASYNC_LOADS.pop(model, None)):
-        finish()
+    if model is not None and (pending := _PENDING_ASYNC_LOADS.pop(model, None)):
+        pending.finish()
 
 
 def abort_async_model_load(model: torch.nn.Module | None) -> None:
     with suppress(Exception):
         wait_for_async_model_load(model)
+
+
+@contextmanager
+def guard_pending_async_model_load(
+    model: torch.nn.Module | None,
+) -> Generator[None, None, None]:
+    """Drain a pending async load if code in this scope touches deferred weights."""
+    pending = None if model is None else _PENDING_ASYNC_LOADS.get(model)
+    if pending is None or not pending.deferred_storages:
+        yield
+        return
+
+    with guard_deferred_weight_access(
+        pending.deferred_storages,
+        lambda: wait_for_async_model_load(model),
+    ):
+        yield
 
 
 class ModelShareEngine:
@@ -201,6 +226,7 @@ class ModelShareEngine:
         )
         with ExitStack() as stack:
             post_load_context = None
+            deferred: set[_StorageKey] = set()
             drained = False
             if can_overlap:
                 tensors, wait_copy = mover.fill_async(manifest, seed, device)
@@ -235,7 +261,10 @@ class ModelShareEngine:
                 post_load_context=post_load_context,
             )
             if can_overlap and not drained:
-                _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
+                _PENDING_ASYNC_LOADS[model] = _PendingAsyncLoad(
+                    finish=stack.pop_all().close,
+                    deferred_storages=frozenset(deferred),
+                )
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
 

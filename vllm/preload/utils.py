@@ -359,8 +359,7 @@ def guard_deferred_weight_access(
 
     def _on_access(_key: _StorageKey, packet: Any) -> None:
         logger.warning(
-            "Post-load hook accessed a deferred weight via %s; draining "
-            "async model load synchronously.",
+            "Deferred weight accessed via %s; draining async model load synchronously.",
             packet,
         )
         watched.clear()
