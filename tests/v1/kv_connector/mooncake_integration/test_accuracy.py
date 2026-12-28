@@ -55,10 +55,11 @@ def test_accuracy():
     if SLEEP_WAKE_URLS:
         sleep_and_wake_up(SLEEP_WAKE_URLS)
 
+    # lm-eval counts the first attempt. A retry can hide a failed KV load.
     model_args = (
         f"model={MODEL_NAME},"
         f"base_url={BASE_URL}/completions,"
-        f"num_concurrent={NUM_CONCURRENT},tokenized_requests=False"
+        f"num_concurrent={NUM_CONCURRENT},tokenized_requests=False,max_retries=1"
     )
     results = lm_eval.simple_evaluate(
         model="local-completions",
