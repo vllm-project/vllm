@@ -76,6 +76,7 @@ class Qwen2VLTester:
         expected_outputs: list[str],
         lora_id: int | None = None,
         lora_name: str | None = None,
+        lora_version: str | None = None,
         temperature: float = 0,
         max_tokens: int = 5,
     ):
@@ -92,7 +93,10 @@ class Qwen2VLTester:
         ]
 
         lora_request = LoRARequest(
-            lora_name if lora_name else str(lora_id), lora_id, self.config.lora_path
+            lora_name if lora_name else str(lora_id),
+            lora_id,
+            self.config.lora_path,
+            lora_version=lora_version,
         )
         outputs = self.llm.generate(inputs, sampling_params, lora_request=lora_request)
         generated_texts = [output.outputs[0].text.strip() for output in outputs]
@@ -335,4 +339,50 @@ def test_qwen2vl_multiple_lora_types(
                 expected_outputs=EXPECTED_OUTPUTS_VISION_NO_CONNECTOR,
                 lora_id=lora_id,
                 lora_name="vision_tower",
+            )
+
+
+def test_qwen2vl_vision_lora_version(
+    qwen2vl_vision_tower_connector_lora_files,
+    qwen2vl_vision_tower_lora_files,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Replacing vision weights under the same name and path with a new
+    `lora_version` must not reuse encoder outputs of the previous weights."""
+    _enable_deterministic_lora_shrink(monkeypatch)
+
+    lora_path = tmp_path / "adapter"
+    config = TestConfig(
+        model_path=QWEN2VL_MODEL_PATH,
+        lora_path=str(lora_path),
+        mm_processor_cache_gb=0,
+        enable_tower_connector_lora=True,
+    )
+    with Qwen2VLTester(config) as tester:
+        for version, files, expected_outputs in [
+            ("1", qwen2vl_vision_tower_connector_lora_files, EXPECTED_OUTPUTS_VISION),
+            (
+                "2",
+                qwen2vl_vision_tower_lora_files,
+                EXPECTED_OUTPUTS_VISION_NO_CONNECTOR,
+            ),
+        ]:
+            lora_path.unlink(missing_ok=True)
+            lora_path.symlink_to(files)
+            tester.llm.llm_engine.add_lora(
+                LoRARequest(
+                    "adapter",
+                    1,
+                    str(lora_path),
+                    load_inplace=True,
+                    lora_version=version,
+                )
+            )
+            tester.run_test(
+                TEST_IMAGES,
+                expected_outputs=expected_outputs,
+                lora_id=1,
+                lora_name="adapter",
+                lora_version=version,
             )
