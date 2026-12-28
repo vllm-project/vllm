@@ -461,6 +461,70 @@ def test_invalidate_counts_dropped_and_kept_keys(clock: _FakeClock) -> None:
     }
 
 
+def _lease_stats(mgr: CPUOffloadingManager) -> tuple[list[float], int]:
+    stats = mgr.get_stats()
+    assert stats is not None
+    data = stats.data["data"]
+    waits = data.get(CPUOffloadingMetrics.CPU_LEASE_TIME_TO_NEXT_REQUEST, {})
+    expired = data.get(CPUOffloadingMetrics.CPU_LEASE_EXPIRATIONS, {})
+    return waits.get((), []), expired.get((), 0)
+
+
+def test_time_to_next_request_ends_when_the_request_arrives(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    _store(mgr, [_key(1)], retain="session", ttl_s=10.0)
+    assert _lease_stats(mgr) == ([], 0)
+
+    clock.advance(4.0)
+    turn = _ctx(_act("cpu.retain", lease_id="session", ttl_s=10.0))
+    mgr.on_new_request(turn)
+    assert _lease_stats(mgr) == ([4.0], 0)
+
+    # The lease expires while its request runs, so it was not left unused.
+    clock.advance(10.0)
+    mgr.on_schedule_end(_STEP)
+    mgr.on_request_finished(turn)
+    assert _lease_stats(mgr) == ([], 0)
+
+
+def test_time_to_next_request_includes_requests_after_the_expiry(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    _store(mgr, [_key(1)], retain="late", ttl_s=10.0)
+    _store(mgr, [_key(2)], retain="over", ttl_s=10.0)
+    clock.advance(25.0)
+    # No step swept the expired leases while the engine was idle.
+    _send(mgr, _act("cpu.retain", lease_id="late"))
+    assert _lease_stats(mgr) == ([25.0], 2)
+
+
+@pytest.mark.parametrize("action", ["cpu.release", "cpu.invalidate"])
+def test_ended_lease_leaves_no_lease_stats(clock: _FakeClock, action: str) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    _store(mgr, [_key(1)], retain="session", ttl_s=10.0)
+    clock.advance(1.0)
+    _send(mgr, _act(action, lease_id="session"))
+    # These retains cover no chunk and start no lease, so nothing is timed either.
+    for _ in range(2):
+        clock.advance(20.0)
+        _send(mgr, _act("cpu.retain", lease_id="session"))
+    assert _lease_stats(mgr) == ([], 0)
+
+
+def test_lease_stats_forget_the_oldest_expired_leases(
+    clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(retention_module, "MAX_LEASES", 2)
+    mgr = CPUOffloadingManager(num_chunks=3)
+    for n in range(1, 4):
+        _store(mgr, [_key(n)], retain=f"session {n}", ttl_s=1.0)
+        clock.advance(1.0)
+    actions = [_act("cpu.retain", lease_id=f"session {n}") for n in range(1, 4)]
+    _send(mgr, *actions)
+    assert _lease_stats(mgr) == ([2.0, 1.0], 3)
+
+
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_retained_evicted_last_and_still_evictable(
     clock: _FakeClock, policy: str
@@ -795,6 +859,8 @@ def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None
     active = _ctx(_act("cpu.retain", lease_id="L2"))
     mgr.on_new_request(active)
     mgr.reset_cache()
+    _send(mgr, _act("cpu.retain", lease_id="L1"))
+    assert _lease_stats(mgr) == ([], 0)
 
     # Neither re-storing k1 (L1) nor `active` storing k2 (L2) retains anything.
     _store(mgr, [k1])

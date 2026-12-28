@@ -26,6 +26,10 @@ class CPUOffloadingMetrics:
     CPU_CHUNK_TIME_TO_FIRST_DEMAND = (
         "vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds"
     )
+    CPU_LEASE_TIME_TO_NEXT_REQUEST = (
+        "vllm:kv_offload_cpu_lease_time_to_next_request_seconds"
+    )
+    CPU_LEASE_EXPIRATIONS = "vllm:kv_offload_cpu_lease_expirations"
 
 
 # Declares `block_ids` for serializers. `init=False` uses the inherited

@@ -266,6 +266,19 @@ const DEFINITIONS: &[Definition] = &[
         labels: &[],
         kind: Kind::Histogram(CPU_CHUNK_TIME_TO_FIRST_DEMAND_BUCKETS),
     },
+    Definition {
+        name: "vllm:kv_offload_cpu_lease_time_to_next_request_seconds",
+        help: "Seconds from the last grant of a cpu.retain lease to the next request that retains \
+               it. Also observed when the lease expired before that request",
+        labels: &[],
+        kind: Kind::Histogram(CPU_CHUNK_AGE_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_lease_expirations",
+        help: "cpu.retain leases that expired before another request retained them",
+        labels: &[],
+        kind: Kind::Counter,
+    },
     // Declared only with `store_threshold >= 2`, which only then reports it.
     Definition {
         name: "vllm:kv_offload_stores_skipped",
