@@ -981,7 +981,7 @@ fn write_assistant_reasoning(out: &mut PromptWriter<'_>, content: &[AssistantCon
 /// blank line like any other content parts.
 fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     let texts = content.iter().filter_map(|block| match block {
-        AssistantContentBlock::Text { text } => Some(text.as_str()),
+        AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
         _ => None,
     });
     for (index, text) in texts.enumerate() {

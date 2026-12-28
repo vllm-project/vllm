@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import ParallelGroup
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
@@ -766,7 +767,9 @@ def test_shardq_impl_eligibility(
     """Only eligible NoPE layers can opt into the shared ShardQ path."""
     config = default_vllm_config
     config.parallel_config.tensor_parallel_size = 8
-    config.attention_config.sparse_mla_shard_q = enabled
+    config.parallel_config.prefill_context_parallel_group_sizes = (
+        {ParallelGroup.ATTENTION: 8} if enabled else {}
+    )
     monkeypatch.setattr(
         "vllm.model_executor.layers.attention.sparse_mla_attention."
         "get_tensor_model_parallel_world_size",
@@ -838,6 +841,7 @@ def test_shardq_plans_rank_local_rows_and_preserves_decode(monkeypatch, num_deco
         attn_metadata=local,
     )
     meta.prefill = None
+    meta.num_decode_tokens = num_decode
     meta.req_id_per_token = torch.tensor(
         ([0] if num_decode else []) + [num_decode] * 3 + [num_decode + 1] * 3
     )
