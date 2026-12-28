@@ -12,6 +12,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.params import TokenizeParams
 
 
 @pytest.fixture
@@ -25,27 +26,34 @@ def renderer(tmp_path: Path) -> Iterator[HfRenderer]:
     r.shutdown()
 
 
-@pytest.mark.parametrize("bad_ids", [[100], [9999999], [-1], [1, 200]])
-def test_process_tokens_rejects_out_of_vocab_ids(
-    renderer: HfRenderer, bad_ids: list[int]
-) -> None:
-    prompt = TokensPrompt(prompt_token_ids=bad_ids)
-    with pytest.raises(VLLMValidationError, match="out of vocabulary"):
-        renderer._process_tokens(prompt)
+@pytest.fixture
+def params() -> Iterator[TokenizeParams]:
+    yield TokenizeParams(max_total_tokens=None)
 
 
 @pytest.mark.parametrize("bad_ids", [[100], [9999999], [-1], [1, 200]])
-def test_process_tokens_async_rejects_out_of_vocab_ids(
-    renderer: HfRenderer, bad_ids: list[int]
+def test_tokenize_singleton_prompt_rejects_out_of_vocab_user_ids(
+    renderer: HfRenderer, params: TokenizeParams, bad_ids: list[int]
 ) -> None:
-    prompt = TokensPrompt(prompt_token_ids=bad_ids)
+    prompt: TokensPrompt = TokensPrompt(prompt_token_ids=bad_ids)
     with pytest.raises(VLLMValidationError, match="out of vocabulary"):
-        asyncio.run(renderer._process_tokens_async(prompt))
+        renderer._tokenize_singleton_prompt(prompt, params)
 
 
-def test_process_tokens_accepts_in_vocab_ids(renderer: HfRenderer) -> None:
-    prompt = TokensPrompt(prompt_token_ids=[0, 42, 99])
-    sync_res = renderer._process_tokens(prompt)
-    async_res = asyncio.run(renderer._process_tokens_async(prompt))
+@pytest.mark.parametrize("bad_ids", [[100], [9999999], [-1], [1, 200]])
+def test_tokenize_singleton_prompt_async_rejects_out_of_vocab_user_ids(
+    renderer: HfRenderer, params: TokenizeParams, bad_ids: list[int]
+) -> None:
+    prompt: TokensPrompt = TokensPrompt(prompt_token_ids=bad_ids)
+    with pytest.raises(VLLMValidationError, match="out of vocabulary"):
+        asyncio.run(renderer._tokenize_singleton_prompt_async(prompt, params))
+
+
+def test_tokenize_singleton_prompt_accepts_in_vocab_user_ids(
+    renderer: HfRenderer, params: TokenizeParams
+) -> None:
+    prompt: TokensPrompt = TokensPrompt(prompt_token_ids=[0, 42, 99])
+    sync_res = renderer._tokenize_singleton_prompt(prompt, params)
+    async_res = asyncio.run(renderer._tokenize_singleton_prompt_async(prompt, params))
     assert sync_res["prompt_token_ids"] == [0, 42, 99]
     assert async_res["prompt_token_ids"] == [0, 42, 99]

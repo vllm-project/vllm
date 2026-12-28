@@ -966,6 +966,11 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
             prompt, tokenizer_truncated = self._tokenize_text_prompt(prompt, params)
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        elif "prompt_token_ids" in prompt:
+            # IDs the caller passed directly were never produced by the
+            # tokenizer, which cannot emit ids outside its own vocabulary:
+            # validate them before they can index the embedding table.
+            self.validate_token_ids(prompt["prompt_token_ids"])
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
@@ -1022,6 +1027,11 @@ class BaseRenderer(ABC, Generic[_T]):
                 prompt, params
             )
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        elif "prompt_token_ids" in prompt:
+            # IDs the caller passed directly were never produced by the
+            # tokenizer, which cannot emit ids outside its own vocabulary:
+            # validate them before they can index the embedding table.
+            self.validate_token_ids(prompt["prompt_token_ids"])
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
@@ -1276,7 +1286,6 @@ class BaseRenderer(ABC, Generic[_T]):
         to the shared thread pool in the async variant.
         """
         prompt_token_ids = prompt["prompt_token_ids"]
-        self.validate_token_ids(prompt_token_ids)
 
         engine_input: TokensInput | MultiModalInput
         if multi_modal_data := prompt.get("multi_modal_data"):
@@ -1334,7 +1343,6 @@ class BaseRenderer(ABC, Generic[_T]):
         skip_mm_cache: bool = False,
     ) -> TokensInput | MultiModalInput:
         prompt_token_ids = prompt["prompt_token_ids"]
-        self.validate_token_ids(prompt_token_ids)
 
         engine_input: TokensInput | MultiModalInput
         if multi_modal_data := prompt.get("multi_modal_data"):
