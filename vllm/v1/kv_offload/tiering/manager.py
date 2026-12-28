@@ -1177,7 +1177,11 @@ class TieringOffloadingManager(OffloadingManager):
             waiting is not None
             and self.primary_tier.invalidation_epoch == waiting.invalidation_epoch
             and tuple(keys) == waiting.keys
-            and all(self._is_pending(key, req_context) for key in waiting.unlanded)
+            and len(positions) == len(keys)
+            and all(
+                result is LookupResult.HIT_PENDING
+                for result in self._lookup_primary(waiting.unlanded, req_context)
+            )
         ):
             return CommittedHits(state.plan_sources.copy(), readable=False)
         state.pending_commit = None
@@ -1543,17 +1547,22 @@ class TieringOffloadingManager(OffloadingManager):
         """
         if len(state.plan_sources) == len(state.commit_pins):
             return False
-        return any(
-            self._is_pending(key, state.req_context)
-            for key in state.plan_sources
-            if key not in state.commit_pins
+        return LookupResult.HIT_PENDING in self._lookup_primary(
+            [key for key in state.plan_sources if key not in state.commit_pins],
+            state.req_context,
         )
 
-    def _is_pending(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` has not landed in the primary tier yet."""
-        return (
-            self._locate(key, req_context, promote=False)[0] is LookupResult.HIT_PENDING
-        )
+    def _lookup_primary(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        """Look up `keys` in the primary tier. A queued promotion claims its
+        primary slot when it materializes, so its key is a pending hit."""
+        return [
+            LookupResult.HIT_PENDING
+            if result is LookupResult.MISS and key in self._inflight_promotion_keys
+            else result
+            for key, result in zip(keys, self.primary_tier.lookup(keys, req_context))
+        ]
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
@@ -1595,10 +1604,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> tuple[LookupResult, int | None]:
         """Where `key` is now, and the tier to promote it from if it is not
         resident. HIT_PENDING without a tier is a primary write in flight."""
-        result = self.primary_tier.lookup([key], req_context)[0]
-        if result is LookupResult.MISS and key in self._inflight_promotion_keys:
-            # A queued promotion claims its primary slot when it materializes.
-            return LookupResult.HIT_PENDING, None
+        result = self._lookup_primary([key], req_context)[0]
         if result is not LookupResult.MISS or not promote or self._promotions_held:
             return result, None
         copy = self._find_secondary_copy(key, req_context, exclude_tier_idx)

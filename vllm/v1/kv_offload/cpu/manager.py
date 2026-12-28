@@ -146,8 +146,8 @@ class CPUOffloadingManager(OffloadingManager):
 
     @property
     def invalidation_epoch(self) -> int:
-        """How many in-use chunks were invalidated. An idle chunk is removed
-        at once and does not count."""
+        """How many ready chunks were invalidated while in use. An idle chunk
+        is removed at once and no plan pins a pending write, so neither counts."""
         return self._invalidation_epoch
 
     # --- chunk pool ---

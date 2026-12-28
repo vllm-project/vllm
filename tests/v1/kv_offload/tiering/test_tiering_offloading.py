@@ -5141,7 +5141,7 @@ def _commit_waiting_plan(primary):
 def test_recommit_checks_only_pending_writes():
     class RecordingPrimary(CPUPrimaryTierOffloadingManager):
         def lookup(self, keys, req_context, *, record_sync=True):
-            checked.extend(keys)
+            checked.append(list(keys))
             return super().lookup(keys, req_context, record_sync=record_sync)
 
     checked = []
@@ -5150,7 +5150,9 @@ def test_recommit_checks_only_pending_writes():
 
     checked.clear()
     assert mgr.commit_hits(list(keys), positions, _CTX) == plan
-    assert checked == keys[1:]
+    assert checked == [keys[1:]]
+    with pytest.raises(ValueError):
+        mgr.commit_hits(keys, positions[:-1], _CTX)
 
 
 @pytest.mark.parametrize("outcome", ["ready", "failed", "invalidated"])
