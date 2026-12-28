@@ -35,7 +35,7 @@ impl InklingChatRenderer {
         let mut assistant_prefix = None;
         if request.chat_options.continue_final_message()
             && let Some((ChatMessage::Assistant { content }, rest)) = messages.split_last()
-            && let [AssistantContentBlock::Text { text }] = content.as_slice()
+            && let [AssistantContentBlock::Text { text, .. }] = content.as_slice()
         {
             assistant_prefix = Some(text.as_str());
             messages = rest;
@@ -269,7 +269,7 @@ impl InklingChatRenderer {
                     self.write_text_tokens(out, text)?;
                     out.push(self.special.end_message);
                 }
-                AssistantContentBlock::Text { text } => {
+                AssistantContentBlock::Text { text, .. } => {
                     if drop_empty_text && text.is_empty() {
                         continue;
                     }
