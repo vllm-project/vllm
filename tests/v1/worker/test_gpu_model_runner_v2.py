@@ -1087,19 +1087,26 @@ def test_profile_run_enables_aux_hidden_outputs_via_connector(monkeypatch):
     assert model.layers == (1, 2)
 
 
+@pytest.mark.parametrize("block_size", [16, 64])
 @create_new_process_for_each_test("spawn")
 def test_aux_hidden_export_preserves_generation_and_cached_rows(
-    vllm_runner, monkeypatch
+    vllm_runner, monkeypatch, block_size
 ):
     """Layer export keeps generation unchanged and reuses complete cached objects."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    prompt = {"prompt_token_ids": [1] * 40, "cache_salt": "trajectory"}
+    num_prompt_tokens = 2 * block_size + 8
+    prompt = {
+        "prompt_token_ids": [1] * num_prompt_tokens,
+        "cache_salt": "trajectory",
+    }
     sampling = SamplingParams(max_tokens=8, ignore_eos=True, temperature=0)
+    num_hidden_rows = num_prompt_tokens + sampling.max_tokens - 1
     for layers in (None, [1, 2, -1]):
         with vllm_runner(
             "Qwen/Qwen3-0.6B",
-            max_model_len=128,
+            block_size=block_size,
+            max_model_len=256,
             max_num_batched_tokens=16,
             enable_chunked_prefill=True,
             enable_prefix_caching=True,
@@ -1119,17 +1126,21 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             hidden, _, positions = read_aux_tensors(
                 store, output.aux_objects, "hidden_states"
             )
-            assert positions.tolist() == list(range(47))
+            assert positions.tolist() == list(range(num_hidden_rows))
             if layers is None:
                 baseline_tokens, baseline_hidden = output.token_ids, hidden
                 continue
             assert output.token_ids == baseline_tokens
-            assert hidden.shape == (47, len(layers), baseline_hidden.shape[-1])
+            assert hidden.shape == (
+                num_hidden_rows,
+                len(layers),
+                baseline_hidden.shape[-1],
+            )
             assert hidden.dtype == baseline_hidden.dtype
             assert torch.equal(hidden[:, -1], baseline_hidden)
             repeated = runner.llm.generate(prompt, sampling)[0]
             runner.llm.llm_engine.step()
-            assert repeated.num_cached_tokens > 0
+            assert repeated.num_cached_tokens >= 2 * block_size
             assert repeated.outputs[0].token_ids == output.token_ids
             cached, _, cached_positions = read_aux_tensors(
                 store, repeated.outputs[0].aux_objects, "hidden_states"
