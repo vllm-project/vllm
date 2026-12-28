@@ -1257,8 +1257,8 @@ def test_mixed_keys_retain_and_invalidate_all_rank_slots(policy):
         CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC
     ] == pytest.approx(4 / 5)
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup(replica, ctx) is LookupResult.MISS
-    assert mgr.lookup(split, ctx) is LookupResult.MISS
+    assert mgr.lookup([replica], ctx)[0] is LookupResult.MISS
+    assert mgr.lookup([split], ctx)[0] is LookupResult.MISS
     assert mgr.get_num_available_chunks() == 1
     mgr.complete_load([split], ctx)
     assert mgr.get_num_available_chunks() == 5

@@ -4089,7 +4089,7 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
     assert out is not None and out.evicted_keys == [split]
     assert isinstance(out.store_spec, CPULoadStoreSpec)
     assert isinstance(load, CPULoadStoreSpec) and load.rank_chunk_ids is not None
-    assert manager.lookup(split, ctx) is LookupResult.MISS
+    assert manager.lookup([split], ctx)[0] is LookupResult.MISS
     assert out.store_spec.block_ids[0] in slots[:, 1]
     assert manager.get_num_available_chunks() == 1
     assert load.rank_chunk_ids[:, 0].tolist() == slots[:, 0].tolist()
