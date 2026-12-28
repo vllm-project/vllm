@@ -36,7 +36,8 @@ steps:
   - vllm/v1/attention/ops/metadata.py
   - vllm/v1/worker/gpu/input_batch.py
   - vllm/v1/worker/gpu/spec_decode/dflash/
-  - vllm/model_executor/warmup/
+  - vllm/model_executor/warmup/jit_warmup.py
+  - vllm/model_executor/warmup/jit_warmup_triton_helper.py
   - vllm/utils/jit_monitor.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
@@ -165,7 +166,8 @@ steps:
   - vllm/v1/worker/gpu/input_batch.py
   - vllm/v1/worker/gpu/spec_decode/dflash/
   - vllm/v1/worker/gpu/spec_decode/dspark/
-  - vllm/model_executor/warmup/
+  - vllm/model_executor/warmup/jit_warmup.py
+  - vllm/model_executor/warmup/jit_warmup_triton_helper.py
   - vllm/utils/jit_monitor.py
   - tests/kernels/models/amd/test_dsv41_gfx942_topk.py
   - tests/kernels/models/amd/test_dsv41_gfx942_cand_logits.py
