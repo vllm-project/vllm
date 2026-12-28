@@ -301,16 +301,19 @@ where
                     )
                 })?,
             };
-            let leaf = if is_list_append {
-                Value::from(value.split(',').collect::<Vec<_>>())
+            if is_list_append {
+                let items = value.split(',').map(Value::from).collect();
+                let existing =
+                    merged.entry(flag.clone()).or_insert_with(|| Value::Object(Map::new()));
+                append_json_list(existing, &flag, path, items, subcmd)?;
             } else {
-                parse_dotted_value(&value)
-            };
-            let nested = path.rsplit('.').fold(leaf, |val, key| {
-                Value::Object(Map::from_iter([(key.to_owned(), val)]))
-            });
-            let existing = merged.entry(flag).or_insert_with(|| Value::Object(Map::new()));
-            merge_json(existing, nested);
+                let leaf = parse_dotted_value(&value);
+                let nested = path.rsplit('.').fold(leaf, |val, key| {
+                    Value::Object(Map::from_iter([(key.to_owned(), val)]))
+                });
+                let existing = merged.entry(flag).or_insert_with(|| Value::Object(Map::new()));
+                merge_json(existing, nested);
+            }
             continue;
         }
 
@@ -669,6 +672,59 @@ fn merge_json(original: &mut Value, update: Value) {
         }
         (Value::Array(original), Value::Array(update)) => original.extend(update),
         (original, update) => *original = update,
+    }
+}
+
+fn append_json_list(
+    root: &mut Value,
+    flag: &str,
+    path: &str,
+    items: Vec<Value>,
+    subcmd: &clap::Command,
+) -> Result<(), clap::Error> {
+    let mut map = match root {
+        Value::Object(map) => map,
+        _ => unreachable!("merged dotted JSON entries are always objects"),
+    };
+    let mut segments = path.split('.');
+    let leaf_key = segments.next_back().expect("validated dotted path is non-empty");
+    for key in segments {
+        let entry = map.entry(key.to_owned()).or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        let Value::Object(next) = entry else {
+            unreachable!();
+        };
+        map = next;
+    }
+    match map.get_mut(leaf_key) {
+        None => {
+            map.insert(leaf_key.to_owned(), Value::Array(items));
+        }
+        Some(slot @ Value::Null) => *slot = Value::Array(items),
+        Some(Value::Array(arr)) => arr.extend(items),
+        Some(other) => {
+            return Err(subcmd.clone().error(
+                ErrorKind::InvalidValue,
+                format!(
+                    "cannot append to non-array JSON field '{path}' in --{flag} (found {})",
+                    json_value_type_name(other)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn json_value_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 

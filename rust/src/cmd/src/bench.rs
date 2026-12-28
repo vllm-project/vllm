@@ -110,6 +110,85 @@ mod tests {
             args.parse_extra_body().unwrap(),
             Some(serde_json::json!({"stop": ["a", "b", "c"]}))
         );
+
+        // Appending to a missing key with an unrelated field present, null, or an existing array.
+        for (raw, expected) in [
+            (
+                r#"{"top_k": 5}"#,
+                serde_json::json!({"top_k": 5, "stop": ["a", "b"]}),
+            ),
+            (r#"{"stop": null}"#, serde_json::json!({"stop": ["a", "b"]})),
+            (
+                r#"{"stop": ["x"]}"#,
+                serde_json::json!({"stop": ["x", "a", "b"]}),
+            ),
+        ] {
+            let cli = Cli::try_parse_from([
+                "vllm-rs",
+                "bench",
+                "serve",
+                "--extra-body",
+                raw,
+                "--extra-body.stop+",
+                "a,b",
+            ])
+            .unwrap();
+            let Command::Bench(BenchCommand::Serve(args)) = cli.command else {
+                panic!("expected bench serve args");
+            };
+            assert_eq!(args.parse_extra_body().unwrap(), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn bench_serve_rejects_dotted_list_append_on_non_array_fields() {
+        for (raw, flag, expected_msg) in [
+            (
+                r#"{"stop": "not-an-array"}"#,
+                "--extra-body.stop+",
+                "cannot append to non-array JSON field 'stop' in --extra-body (found string)",
+            ),
+            (
+                r#"{"stop": 42}"#,
+                "--extra-body.stop+=a,b",
+                "cannot append to non-array JSON field 'stop' in --extra-body (found number)",
+            ),
+            (
+                r#"{"stop": true}"#,
+                "--extra-body.stop+",
+                "cannot append to non-array JSON field 'stop' in --extra-body (found boolean)",
+            ),
+            (
+                r#"{"stop": {"k": "v"}}"#,
+                "--extra-body.stop+",
+                "cannot append to non-array JSON field 'stop' in --extra-body (found object)",
+            ),
+            (
+                r#"{"nested": {"stop": "x"}}"#,
+                "--extra-body.nested.stop+",
+                "cannot append to non-array JSON field 'nested.stop' in --extra-body (found string)",
+            ),
+        ] {
+            let args = if flag.contains('=') {
+                vec!["vllm-rs", "bench", "serve", "--extra-body", raw, flag]
+            } else {
+                vec![
+                    "vllm-rs",
+                    "bench",
+                    "serve",
+                    "--extra-body",
+                    raw,
+                    flag,
+                    "a,b",
+                ]
+            };
+            let err = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{raw}");
+            assert!(
+                err.to_string().contains(expected_msg),
+                "expected {expected_msg:?} in {err}"
+            );
+        }
     }
 
     #[test]
