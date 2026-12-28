@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 import logging
+import multiprocessing
+import os
 import random
 import time
 import uuid
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import replace
 from unittest.mock import MagicMock
 
@@ -12,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -24,7 +29,9 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     TransferResult,
 )
+from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.dp_region import DPKeySpace, DPRegion, DPRegionLayout
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
@@ -34,10 +41,11 @@ from vllm.v1.kv_offload.cpu.engines.base import (
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.shared_offload_region import SHM_PATH, SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
@@ -120,6 +128,206 @@ class FakeCopyEngine(CopyEngine):
             dst_ptrs=np.zeros(num_ops, dtype=np.uint64),
             sizes=np.zeros(num_ops, dtype=np.int64),
         )
+
+
+class _HostCopyEngine(FakeCopyEngine):
+    """Use the worker's descriptors to copy between host tensors."""
+
+    def new_stream(self) -> FakeCopyStream:
+        def submit(batch: CopyBatch, num_ops: int) -> None:
+            for i in range(num_ops):
+                ctypes.memmove(
+                    int(batch.dst_ptrs[i]), int(batch.src_ptrs[i]), int(batch.sizes[i])
+                )
+
+        stream = FakeCopyStream(submit)
+        stream.ready = True
+        return stream
+
+
+class _HostRuntime(DeviceRuntime):
+    capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
+
+    def create_copy_engine(self, **kwargs) -> CopyEngine:
+        return _HostCopyEngine()
+
+
+_KEY_SPACE = DPKeySpace("revision", "sha256", "seed")
+_ENGINES = ("a", "b")
+_requires_shm = pytest.mark.skipif(
+    not os.path.isdir(SHM_PATH), reason="requires shared memory"
+)
+
+
+def _replica(rank: int, dp_size: int = 2) -> tuple[OffloadingConfig, CanonicalKVCaches]:
+    config = make_offloading_config(
+        engine_id=_ENGINES[rank],
+        data_parallel_index=rank,
+        data_parallel_size=dp_size,
+        blocks_per_chunk=2,
+        worker_kv_bytes_per_block=24,
+    )
+    pages = (8, 16)
+    caches = CanonicalKVCaches(
+        [
+            CanonicalKVCacheTensor(torch.zeros((4, n), dtype=torch.int8), n)
+            for n in pages
+        ],
+        [[CanonicalKVCacheRef(i, n) for i, n in enumerate(pages)]],
+        kernel_block_sizes=(16,),
+    )
+    return config, caches
+
+
+def _write_dp_chunks(
+    region: DPRegion, slots: CPULoadStoreSpec, dp_size: int = 2
+) -> None:
+    config, caches = _replica(0, dp_size)
+    worker = region.create_worker(config, caches, _KEY_SPACE, _HostRuntime())
+    try:
+        for i, page in enumerate(caches.tensors):
+            for block, row in enumerate(page.tensor):
+                row.fill_(10 * i + block + 1)
+        src = GPULoadStoreSpec([0, 1, 2, 3], (4,), (0,))
+        assert worker.submit_store(1, resolve_device_pointers(src, caches), slots)
+        worker.wait({1})
+        assert worker.get_finished() == [TransferResult(1, True, 96, 0.002)]
+    finally:
+        worker.shutdown()
+
+
+@_requires_shm
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_dp_region_worker_round_trip(dp_size: int) -> None:
+    config, caches = _replica(1, dp_size)
+    layout = DPRegionLayout.from_worker(config, caches, _KEY_SPACE)
+    with ExitStack() as cleanup:
+        with DPRegion.create(layout, _ENGINES, num_chunks=2) as region:
+            reader = region.create_worker(config, caches, _KEY_SPACE, _HostRuntime())
+            cleanup.callback(reader.shutdown)
+            writer = multiprocessing.get_context("spawn").Process(
+                target=_write_dp_chunks,
+                args=(region, CPULoadStoreSpec([1, 0]), dp_size),
+            )
+            writer.start()
+            try:
+                writer.join(timeout=90)
+                assert writer.exitcode == 0
+            finally:
+                if writer.is_alive():
+                    writer.kill()
+                    writer.join()
+                writer.close()
+
+        # The writer has shut down and the launcher has unlinked the region.
+        assert not os.path.exists(region.path)
+        dst = GPULoadStoreSpec([0, 1, 2, 3], (4,), (0,))
+        assert reader.submit_load(
+            2, CPULoadStoreSpec([0, 1]), resolve_device_pointers(dst, caches)
+        )
+        reader.wait({2})
+        assert reader.get_finished() == [TransferResult(2, True, 96, 0.002)]
+        for i, page in enumerate(caches.tensors):
+            for row, expected in zip(page.tensor, (3, 4, 1, 2), strict=True):
+                assert row.tolist() == [10 * i + expected] * page.page_size_bytes
+
+
+@_requires_shm
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "revision",
+        "seed",
+        "dtype",
+        "block",
+        "groups",
+        "layout",
+        "kernel_block",
+        "pages",
+        "members",
+        "dp_size",
+        "dense_rank",
+        "tp",
+    ],
+)
+def test_dp_region_rejects_incompatible_worker(mismatch: str) -> None:
+    config, caches = _replica(0)
+    layout = DPRegionLayout.from_worker(config, caches, _KEY_SPACE)
+    config, caches = _replica(1)
+    key_space = _KEY_SPACE
+    if mismatch == "revision":
+        key_space = replace(key_space, model_revision="other")
+    elif mismatch == "seed":
+        key_space = replace(key_space, hash_seed="other")
+    elif mismatch == "dtype":
+        config = replace(config, model=replace(config.model, dtype="bfloat16"))
+    elif mismatch == "block":
+        config = replace(config, cache=replace(config.cache, blocks_per_chunk=1))
+    elif mismatch == "groups":
+        config = replace(
+            config, groups=(replace(config.groups[0], layer_names=("other",)),)
+        )
+    elif mismatch == "layout":
+        config = replace(config, kv_cache_layout="LBHNC")
+    elif mismatch == "kernel_block":
+        caches = replace(caches, kernel_block_sizes=(8,))
+    elif mismatch == "pages":
+        caches.group_data_refs[0].reverse()
+    elif mismatch == "members":
+        config = replace(config, engine_id="unknown")
+    elif mismatch == "dp_size":
+        config, caches = _replica(1, dp_size=3)
+    elif mismatch == "dense_rank":
+        config, caches = _replica(1, dp_size=1)
+        config = replace(config, engine_id=_ENGINES[0])
+    elif mismatch == "tp":
+        config = replace(
+            config, parallel=replace(config.parallel, tp_size=2, world_size=2)
+        )
+
+    with (
+        pytest.raises(ValueError, match="DP"),
+        DPRegion.create(layout, _ENGINES, num_chunks=2) as region,
+    ):
+        region.create_worker(config, caches, key_space, _HostRuntime())
+    assert not os.path.exists(region.path)
+
+
+@pytest.mark.parametrize("sizes", [(), (0,), (3,), (16, 16)])
+def test_dp_region_requires_valid_kernel_blocks(sizes: tuple[int, ...]) -> None:
+    config, caches = _replica(0)
+    with pytest.raises(ValueError, match="kernel block"):
+        DPRegionLayout.from_worker(
+            config, replace(caches, kernel_block_sizes=sizes), _KEY_SPACE
+        )
+
+
+@_requires_shm
+def test_dp_region_lifetime_is_one_launch() -> None:
+    config, caches = _replica(0)
+    layout = DPRegionLayout.from_worker(config, caches, _KEY_SPACE)
+    with DPRegion.create(layout, _ENGINES, num_chunks=2) as old:
+        assert os.path.exists(old.path)
+    with DPRegion.create(layout, _ENGINES, num_chunks=2) as new:
+        assert new.path != old.path
+        with pytest.raises(FileNotFoundError):
+            old.create_worker(config, caches, _KEY_SPACE, _HostRuntime())
+        assert os.path.exists(new.path)
+
+
+@_requires_shm
+def test_dp_region_failed_worker_does_not_unlink_the_launcher_path() -> None:
+    class FailedRuntime(_HostRuntime):
+        def create_copy_engine(self, **kwargs) -> CopyEngine:
+            raise RuntimeError("copy engine unavailable")
+
+    config, caches = _replica(0)
+    layout = DPRegionLayout.from_worker(config, caches, _KEY_SPACE)
+    with DPRegion.create(layout, _ENGINES, num_chunks=2) as region:
+        with pytest.raises(RuntimeError, match="copy engine unavailable"):
+            region.create_worker(config, caches, _KEY_SPACE, FailedRuntime())
+        assert os.path.exists(region.path)
+    assert not os.path.exists(region.path)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")

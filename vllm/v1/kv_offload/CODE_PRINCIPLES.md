@@ -123,6 +123,9 @@ together.
   selection is insufficient. Validate configuration at startup and fail fast.
 - Construct fully before use; inject dependencies through the constructor, not
   setters or globals.
+- Scope a shared CPU region to one launch. Verify the replicas' actual
+  block hash settings and ordered KV page layout, including each group's
+  kernel block size, before attaching workers.
 - Clean up on every path: join threads, await futures, close resources. Shutdown
   is idempotent.
 - Every queue or buffer has a bound and a defined behavior at the bound.

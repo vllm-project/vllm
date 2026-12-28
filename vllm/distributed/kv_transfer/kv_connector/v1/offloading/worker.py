@@ -110,6 +110,9 @@ class OffloadingConnectorWorker:
         kv_cache_config = self.kv_cache_config
         memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
+        kernel_block_sizes = tuple(
+            kv_caches.kernel_block_sizes[i] for i in selected_group_ids
+        )
         mappings = derive_canonical_mappings(
             self.vllm_config, kv_cache_config, kv_caches
         )
@@ -155,6 +158,7 @@ class OffloadingConnectorWorker:
                 CanonicalKVCaches(
                     [CanonicalKVCacheTensor(packed, stride)],
                     [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
+                    kernel_block_sizes=kernel_block_sizes,
                 )
             )
             return
@@ -204,6 +208,7 @@ class OffloadingConnectorWorker:
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
             group_data_refs=group_data_refs,
+            kernel_block_sizes=kernel_block_sizes,
         )
 
         self._init_worker(canonical_kv_caches)
