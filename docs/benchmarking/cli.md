@@ -826,8 +826,9 @@ unrelated traffic sharing the server, e.g. a few requests with large images
 stalling a concurrent lightweight request while their multimodal preprocessing
 occupies the frontend.
 
-Setting `--probe-request-rate` to a positive value sends single-token text-only
-probe requests at that rate (requests per second) alongside the main workload.
+Setting `--probe-request-rate` to a positive value sends short text-only probes
+at that rate (requests per second) alongside the main workload.
+With `--backend vllm-rerank`, each probe sends a query and one document.
 Probes bypass `--max-concurrency` and their latency is reported separately, so
 the probe percentiles directly measure the interference that the main workload
 inflicts on unrelated requests.

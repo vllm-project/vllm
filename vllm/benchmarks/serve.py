@@ -1130,11 +1130,13 @@ async def benchmark(
     probe_stop = asyncio.Event()
 
     async def probe_loop():
+        is_rerank = endpoint_type == "vllm-rerank"
         probe_input = replace(
             test_input,
-            prompt="Hi",
-            prompt_len=1,
-            output_len=1,
+            prompt=["Hi", "Hello"] if is_rerank else "Hi",
+            # Estimate one token each for the query, separator and document.
+            prompt_len=3 if is_rerank else 1,
+            output_len=0 if is_rerank else 1,
             multi_modal_content=None,
             chat_messages=None,
         )
@@ -1903,10 +1905,11 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--probe-request-rate",
         type=float,
         default=0.0,
-        help="If positive, send single-token text-only probe requests at "
-        "this rate (req/s) alongside the main workload, bypassing "
-        "--max-concurrency, and report their latency separately. Useful "
-        "for measuring how the main workload stalls unrelated requests.",
+        help="If positive, send short text-only probes at this rate (req/s) "
+        "alongside the main workload, bypassing --max-concurrency, and report "
+        "their latency separately. Each vllm-rerank probe sends a query "
+        "and one document. Useful for measuring how the main workload "
+        "stalls unrelated requests.",
     )
     parser.add_argument(
         "--disable-tqdm",
