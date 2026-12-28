@@ -149,18 +149,21 @@ For offline inference, set the same two keys in `SamplingParams.extra_args`.
 The scheduler may move one of the first seven waiting requests to the front
 per step. It weighs both tiers against prompt length and the requested output
 limit. When running decodes request faster streaming, it favors shorter prompts
-to reduce interference. With chunked prefill disabled, the scheduler estimates
-one token per running decode and avoids promoting prompts longer than the
-remaining budget. This estimate uses the full prompt length before prefix
-cache lookup. Each waiter can be passed at most six times by this policy.
-The hints provide no deadline guarantee, and other requests may wait longer.
-On a shared service, enforce tier entitlements at the gateway.
+to reduce interference. Before promoting a request, the scheduler reserves
+running work, including draft tokens and any extra drafting slots. With
+chunked prefill disabled, the full prompt must fit before prefix cache lookup.
+A one-token cache miss can require speculative padding even with chunked
+prefill, so promotion waits until a full draft group fits.
+
+Each waiter can be passed at most six times by this policy. The hints provide
+no deadline guarantee, and other requests may wait longer. On a shared service,
+enforce tier entitlements at the gateway.
 
 An all-normal candidate prefix keeps its order. Priority scheduling,
 cache-aware admission, cross-rank prefill hold, a prefill interval above one,
-and KV or encoder cache connectors retain their existing admission order. The
-policy stops scanning at multimodal, LoRA, streaming-input, or previously
-started requests.
+pipeline microbatch caps, and KV or encoder cache connectors retain their
+existing admission order. The policy stops scanning at multimodal, LoRA,
+streaming-input, or previously started requests.
 
 ## Prefill Progress
 

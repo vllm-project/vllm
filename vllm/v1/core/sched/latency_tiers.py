@@ -6,6 +6,7 @@ from itertools import islice
 from weakref import WeakKeyDictionary
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
@@ -36,24 +37,57 @@ class LatencyTierScheduler(Scheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._ranked_step = -1
+        self._promotion_budget = 0
         self._bypasses: WeakKeyDictionary[Request, int] = WeakKeyDictionary()
 
-    def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
-        queue = super()._next_waiting_queue(take_async_kv)
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        self._promotion_budget = 0
         if (
-            self._ranked_step != self.current_step
+            len(self.waiting) > 1
             and self.policy == SchedulingPolicy.FCFS
             and self.connector is None
             and self.ec_connector is None
             and not self.cache_aware_window
             and self.prefill_hold is None
             and self.scheduler_config.prefill_schedule_interval == 1
-            and queue is self.waiting
-            and len(queue) > 1
+            and self.pp_microbatch_cap is None
+            and not self.kv_holding_waiting
+            and not self.async_kv_waiting
         ):
-            self._ranked_step = self.current_step
+            self._promotion_budget = self._prefill_budget()
+        return super().schedule(throttle_prefills)
+
+    def _prefill_budget(self) -> int:
+        spec = self.vllm_config.speculative_config
+        if self.scheduler_config.enable_chunked_prefill and spec is None:
+            # The native waiting loop already has room for one token.
+            return 1
+
+        # Snapshot work before the running loop clears each draft list.
+        running = sum(
+            max(
+                1,
+                r.num_tokens_with_spec
+                + r.num_output_placeholders
+                - r.num_computed_tokens,
+            )
+            for r in self.running
+        )
+        slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        inputs = self.scheduler_config.max_num_batched_tokens - slots * (
+            len(self.running) + 1
+        )
+        remaining = min(self.max_num_scheduled_tokens, inputs) - running
+        # A one-token cache miss can be padded even with chunked prefill.
+        if self.dynamic_sd_lookup is None and remaining <= self.num_spec_tokens:
+            return 0
+        return remaining
+
+    def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
+        queue = super()._next_waiting_queue(take_async_kv)
+        if self._promotion_budget > 0 and queue is self.waiting:
             self._promote_waiter(queue)
+            self._promotion_budget = 0
         return queue
 
     def _promote_waiter(self, queue: RequestQueue) -> None:
@@ -96,11 +130,9 @@ class LatencyTierScheduler(Scheduler):
 
         def score(i: int) -> float:
             req = candidates[i]
-            # An unsplittable prompt can block the whole waiting queue.
-            # Estimate one token per running decode before promoting it.
             if (
                 not self.scheduler_config.enable_chunked_prefill
-                and req.num_prompt_tokens + count > self.max_num_scheduled_tokens
+                and req.num_tokens > self._promotion_budget
             ):
                 return float("-inf")
             first, stream = weights[i]

@@ -15,7 +15,7 @@ from vllm.v1.core.sched.latency_tiers import (
 )
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
@@ -97,6 +97,48 @@ def test_latency_tiers_account_for_decode_budget(
     output = scheduler.schedule()
     decodes = {str(i): 1 for i in range(running)}
     assert output.num_scheduled_tokens == decodes | expected
+
+
+@pytest.mark.parametrize(
+    ("chunked", "drafts", "prompt", "expected"),
+    [
+        (False, 2, 3, {"ordinary": 2}),
+        (False, 1, 3, {"urgent": 3}),
+        (False, 0, 3, {"urgent": 3}),
+        (True, 2, 1, {"ordinary": 2}),
+        (True, 1, 1, {"urgent": 3}),
+    ],
+)
+def test_latency_tiers_reserve_speculative_work(
+    chunked: bool, drafts: int, prompt: int, expected: dict[str, int]
+):
+    """Neither an unsplittable prompt nor a padded decode may strand a waiter."""
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        scheduler_cls=LatencyTierScheduler,
+        max_num_seqs=3,
+        max_num_batched_tokens=5,
+        max_model_len=5,
+        num_speculative_tokens=2,
+        enable_chunked_prefill=chunked,
+    )
+    (running,) = create_requests(1, num_tokens=1)
+    scheduler.add_request(running)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+    scheduler.update_draft_token_ids(DraftTokenIds(["0"], [list(range(drafts))]))
+
+    (ordinary,) = create_requests(1, num_tokens=2, req_ids=["ordinary"], max_tokens=1)
+    (urgent,) = create_requests(
+        1,
+        num_tokens=prompt,
+        req_ids=["urgent"],
+        sampling_params=SamplingParams(max_tokens=1, extra_args={"ttft_tier": "fast"}),
+    )
+    scheduler.add_request(ordinary)
+    scheduler.add_request(urgent)
+    assert scheduler.schedule().num_scheduled_tokens == {"0": 1 + drafts} | expected
 
 
 def test_latency_tiers_bound_bypasses_across_admissions():
