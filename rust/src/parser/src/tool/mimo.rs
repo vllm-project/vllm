@@ -141,6 +141,7 @@ mod tests {
             tool_strict_level: ToolStrictLevel::Auto,
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         })
         .unwrap()
         .unwrap();

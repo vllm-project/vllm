@@ -128,7 +128,12 @@ fn main() -> ExitCode {
         let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
         Cli::parse()
     };
-    vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
+    vllm_tracing::init_tracing(
+        process_label,
+        cli.log_level(),
+        cli.log_formatter(),
+        cli.log_stream(),
+    );
     if matches!(
         cli.command,
         Command::Frontend(_) | Command::Serve(_) | Command::Render(_)
