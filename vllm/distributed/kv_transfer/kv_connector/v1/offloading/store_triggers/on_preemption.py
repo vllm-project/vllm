@@ -180,11 +180,13 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             ),
             default=0,
         )
-        if hit_tokens == 0:
-            return
-
-        boundaries = store_boundaries(
-            self._config, req_status.req, resume_tokens=hit_tokens
+        # Also store the windows past that boundary, and chunks whose window is
+        # partly gone: with the chunks of another spill they can complete a hit.
+        boundaries = (
+            *store_boundaries(
+                self._config, req_status.req, resume_tokens=num_offloadable
+            ),
+            hit_tokens,
         )
         candidate_keys: list[OffloadKey] = []
         positions: list[int] = []

@@ -702,12 +702,14 @@ def _complete_step(
     token_id: int,
     completed_jobs: dict[int, int] | None = None,
     failed_jobs: set[int] | None = None,
+    finished_recving: set[str] | None = None,
 ) -> None:
     sched.update_from_output(
         out,
         create_model_runner_output(
             reqs=sched.running,
             token_id=token_id,
+            finished_recving=finished_recving,
             kv_connector_worker_meta=OffloadingWorkerMetadata(
                 completed_jobs=completed_jobs or {},
                 failed_jobs=failed_jobs or set(),
@@ -965,6 +967,35 @@ def _sliding(block_size: int, window: int) -> KVCacheLayerConfig:
     )
 
 
+def _preempt_victim(sched, num_computed_tokens: int) -> None:
+    """Preempt "victim" once it has computed `num_computed_tokens`, and finish its
+    spill."""
+    victim = sched.requests["victim"]
+    pool = sched.kv_cache_manager.block_pool
+    held = []
+    for _ in range(100):
+        if (
+            victim.status == RequestStatus.RUNNING
+            and victim.num_computed_tokens >= num_computed_tokens
+        ):
+            held += pool.get_new_blocks(pool.get_num_free_blocks())
+        out = sched.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        _complete_step(
+            sched,
+            out,
+            token_id=3,
+            completed_jobs=dict.fromkeys([*meta.store_jobs, *meta.load_jobs], 1),
+            finished_recving={job.req_id for job in meta.load_jobs.values()},
+        )
+        if out.preempted_req_ids:
+            assert out.preempted_req_ids == {"victim"}
+            pool.free_blocks(held)
+            return
+    pytest.fail("victim was not preempted")
+
+
 @pytest.mark.parametrize("retention_interval", [0, None])
 @pytest.mark.parametrize(
     ("layers", "blocks_per_chunk", "prompt_len", "hit_tokens"),
@@ -979,7 +1010,6 @@ def _sliding(block_size: int, window: int) -> KVCacheLayerConfig:
             48,
             id="larger_sliding_block",
         ),
-        pytest.param([_attention(16), _sliding(4, 8)], 1, 12, 0, id="no_full_chunk"),
         pytest.param(
             [
                 _attention(4),
@@ -1003,8 +1033,7 @@ def test_preemption_spills_the_window_a_resume_reads(
     hit_tokens: int,
 ):
     """A resume hits up to the last boundary that every group stored, below the
-    computed tokens, so the spilled window must cover that boundary. Without such
-    a boundary nothing is spilled."""
+    computed tokens, so the spilled window must cover that boundary."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=64,
@@ -1018,29 +1047,41 @@ def test_preemption_spills_the_window_a_resume_reads(
     )
     _attach_cpu_manager(runner)
     sched = runner.scheduler
-    pool = sched.kv_cache_manager.block_pool
-
     runner.new_request([1] * 4, req_id="req0")
     runner.new_request([2] * prompt_len, req_id="victim")
-    _complete_step(sched, sched.schedule(), token_id=3)
-
-    # req0 needs a block for its next token, so it preempts the victim.
-    held = pool.get_new_blocks(pool.get_num_free_blocks())
-    out = sched.schedule()
-    assert out.preempted_req_ids == {"victim"}
-    meta = out.kv_connector_metadata
-    assert isinstance(meta, OffloadingConnectorMetadata)
-    assert bool(meta.store_jobs) == (hit_tokens > 0)
-    _complete_step(
-        sched, out, token_id=3, completed_jobs=dict.fromkeys(meta.store_jobs, 1)
-    )
-    pool.free_blocks(held)
+    _preempt_victim(sched, prompt_len)
 
     sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
     assert sched.reset_prefix_cache()
-    victim = sched.requests["victim"]
-    hit = sched.connector.get_num_new_matched_tokens(victim, 0)
-    assert hit == (hit_tokens, hit_tokens > 0)
+    hit = sched.connector.get_num_new_matched_tokens(sched.requests["victim"], 0)
+    assert hit == (hit_tokens, True)
+
+
+def test_two_preemptions_complete_a_window(request_runner):
+    """The first spill stores the 4-token window ending at 24, where the 16-token
+    group has no block yet. The second adds that block, so a resume hits 24."""
+    layers = [_attention(8), _sliding(16, 32), _sliding(4, 8)]
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        async_scheduling=False,
+        retention_interval=0,
+        kv_cache_groups=[
+            make_kv_cache_group([f"layer{i}"], layer) for i, layer in enumerate(layers)
+        ],
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner)
+    sched = runner.scheduler
+    runner.new_request([1] * 4, req_id="req0")
+    runner.new_request([2] * 20, req_id="victim")
+    _preempt_victim(sched, 24)
+    _preempt_victim(sched, 40)
+
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    hit = sched.connector.get_num_new_matched_tokens(sched.requests["victim"], 0)
+    assert hit == (24, True)
 
 
 def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):
