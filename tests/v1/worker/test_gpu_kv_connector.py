@@ -760,6 +760,7 @@ def test_sample_tokens_saves_kv_after_replayssm_postprocess(
         model_runner_module, "AsyncOutput", Mock(return_value=async_output)
     )
     runner = Mock(
+        is_last_pp_rank=True,
         kv_connector=connector,
         vllm_config=SimpleNamespace(use_replayssm_trackers=use_replayssm_trackers),
         pcp_manager=None,

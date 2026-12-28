@@ -891,10 +891,11 @@ def test_replayssm_simple_cpu_offload_hit_matches_cold(
         prompt = [100 + (7 * i) % 1000 for i in range(2 * block - 8)]
         first = _generate_tokens(llm, prompt, 32)
         next_turn = prompt + list(first.outputs[0].token_ids) + [11, 12, 13, 14]
-        # Unique requests walk the first turn's blocks out of the GPU pool;
-        # lazy offload copies them to CPU on the way.
-        for seed in range(12):
-            _generate_tokens(llm, [2000 + seed] * (block + 1), 1)
+        if lazy_offload:
+            # Unique requests walk the first turn's blocks out of the GPU pool;
+            # lazy offload copies them to CPU on the way.
+            for seed in range(12):
+                _generate_tokens(llm, [2000 + seed] * (block + 1), 1)
         _reset_gpu_prefix_cache(llm)
 
         before = _metric_counts(llm) if speculative_config is not None else {}
@@ -957,13 +958,21 @@ def test_flashinfer_replayssm_simple_cpu_offload_one_token_tail(
         connector = scheduler.connector
         build_connector_meta = connector.build_connector_meta
         handed_off: set[int] = set()
+        loaded_blocks: list[int] = []
 
         def record_handoffs(scheduler_output):
+            meta = build_connector_meta(scheduler_output)
+            loaded_blocks.extend(meta.load_gpu_blocks)
             block_state = scheduler_output.kv_connector_block_state
             for req_id, entries in block_state.boundary_state_offloads.items():
                 if req_id in scheduler.requests:  # not finished yet
-                    handed_off.update(tokens for _, _, tokens in entries)
-            return build_connector_meta(scheduler_output)
+                    # Only blocks whose store starts in this very step.
+                    handed_off.update(
+                        tokens
+                        for _, block_id, tokens in entries
+                        if block_id in meta.store_gpu_blocks
+                    )
+            return meta
 
         monkeypatch.setattr(connector, "build_connector_meta", record_handoffs)
 
@@ -980,32 +989,35 @@ def test_flashinfer_replayssm_simple_cpu_offload_one_token_tail(
         assert len(probe) == boundary + 1
         assert boundary in handed_off, handed_off
 
+        # num_cached_tokens also counts CPU hits, so check the loads themselves.
+        loaded_blocks.clear()
         gpu_hit = _generate_tokens(llm, probe, 32)
         assert gpu_hit.num_cached_tokens == boundary
+        assert not loaded_blocks, loaded_blocks
         _reset_gpu_prefix_cache(llm)
+        loaded_blocks.clear()
         warm = _generate_tokens(llm, probe, 32)
         assert warm.num_cached_tokens == boundary
+        assert loaded_blocks
         cold = _generate_tokens(llm, probe, 32, read_cache=False)
         assert cold.num_cached_tokens == 0
 
+    # The cold run prefills the whole prompt, so near-tied tokens can swap.
+    check_logprobs_close(
+        outputs_0_lst=_as_logprobs(cold),
+        outputs_1_lst=_as_logprobs(warm),
+        name_0="cold",
+        name_1="cpu_hit",
+    )
     # The GPU hit takes the same path from the original page, so a complete copy
     # shifts nothing, while copies taken before postprocess shifted the mean by
-    # 0.0005 or more. The cold run prefills the whole prompt, which alone shifted
-    # single positions by up to 0.54 and the mean by up to 0.024.
-    for name, reference, max_mean_shift, max_shift in (
-        ("gpu_hit", gpu_hit, 0.0002, 0.001),
-        ("cold", cold, 0.1, 1.0),
-    ):
-        outputs = dict(
-            outputs_0_lst=_as_logprobs(reference),
-            outputs_1_lst=_as_logprobs(warm),
-            name_0=name,
-            name_1="cpu_hit",
-        )
-        check_logprobs_close(**outputs)
-        check_logprobs_shift(
-            **outputs,
-            num_logprobs=5,
-            max_mean_shift=max_mean_shift,
-            max_shift=max_shift,
-        )
+    # 0.0025-0.0027.
+    check_logprobs_shift(
+        outputs_0_lst=_as_logprobs(gpu_hit),
+        outputs_1_lst=_as_logprobs(warm),
+        name_0="gpu_hit",
+        name_1="cpu_hit",
+        num_logprobs=5,
+        max_mean_shift=0.0002,
+        max_shift=0.001,
+    )
