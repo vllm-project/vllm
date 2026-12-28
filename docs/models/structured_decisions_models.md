@@ -8,13 +8,14 @@ used for classification and routing.
 
 ### Text-only Models
 
-| Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
-|---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
-| `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
-| `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
-| `Qwen3ForCausalLM`        | `NextTokenStrategy`        | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                    |
-| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                       |
+| Architecture                      | ReadStrategy               | Task       | Head             | Example HF Models                          |
+|-----------------------------------|----------------------------|------------|------------------|--------------------------------------------|
+| `Gemma4ForCausalLM`               | `NextTokenStrategy`        | `generate` | N/A              | `google/gemma-4-E2B-it`                    |
+| `Gemma4ForSlotDecision`           | `SlotLMStrategy`           | `generate` | LM head (fp32)   | `baselabs/bison-1`, `baselabs/groundhog-1` |
+| `MobiusForSequenceClassification` | `MobiusStrategy`           | `classify` | Linear (`score`) | `vllm-sr/mobius-1`                         |
+| `NemotronForDecision`             | `NemotronDecisionStrategy` | `generate` | LM head          |                                            |
+| `Qwen3ForCausalLM`                | `NextTokenStrategy`        | `generate` | N/A              | `Qwen/Qwen3-0.6B`, etc.                    |
+| `Qwen3_5ForSlotDecision`          | `SlotLMStrategy`           | `generate` | LM head (fp32)   | `baselabs/mammoth-1`                       |
 
 ### Multimodal Models
 
@@ -407,6 +408,36 @@ vllm serve vllm-sr/d3
   once and shared by every question of the request.
 - `/classify` and `/pooling` return the raw logits of all 255 codes; only the
   first codes, one per option, belong to a question.
+
+### MOBIUS
+
+[`vllm-sr/mobius-1`](https://huggingface.co/vllm-sr/mobius-1) (30B) is a Muse
+Glimmer text backbone with an answer-code readout. vLLM detects the
+checkpoint's `decision_config.json` and serves it as a classification model.
+
+```bash
+vllm serve vllm-sr/mobius-1
+```
+
+- Each question is one read of the prompt the checkpoint's `mobius_prompt.py`
+  writes: a header that lists the request's questions, the state, the question
+  and one line per option under an answer code. A question's probabilities are
+  the softmax of its options' code logits at the checkpoint's temperature for
+  its type and option count.
+- The `choice`, `noul` and `score` question types are served. Media inputs
+  return 400, and the checkpoint's extensions are not loaded.
+- The full attention layers read the state in both directions and each
+  question after it, and each prompt is prefilled in one step. Chunked prefill
+  and prefix caching are off, so every question reads the state again. A
+  `--max-num-batched-tokens` below `--max-model-len` is raised to it, and
+  `--max-model-len` defaults to the checkpoint's 65,536 positions.
+- Only the `TRITON_ATTN` attention backend is supported, and it is selected
+  automatically. KV transfer connectors, `--kv-offloading-size`, speculative
+  decoding, context parallelism, micro-batching and `--scheduler-cls` are
+  refused.
+- `instructions` returns 400, since the prompt is fixed.
+- Only `/v1/systemone` sends the state's length. `/classify` and `/pooling`
+  read their prompt causally, which the checkpoint is not trained for.
 
 ### Kanana-2-v-decide
 

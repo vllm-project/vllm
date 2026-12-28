@@ -827,6 +827,9 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
     "LlamaNemotronVLForSequenceClassification": _HfExamplesInfo(
         "nvidia/llama-nemotron-rerank-vl-1b-v2", trust_remote_code=True
     ),
+    "MobiusForSequenceClassification": _HfExamplesInfo(
+        "vllm-sr/mobius-1", max_model_len=4096
+    ),
     "ModernBertForSequenceClassification": _HfExamplesInfo(
         "Alibaba-NLP/gte-reranker-modernbert-base"
     ),

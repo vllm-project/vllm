@@ -2141,6 +2141,45 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             pooler_config.use_activation = False
 
 
+class MobiusForSequenceClassificationConfig(VerifyAndUpdateConfig):
+    """Apply the contract declared by a MOBIUS `decision_config.json`."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        decision = hf_config.decision_config
+        if decision.get("format_id") != "d4-code-readout-v1":
+            raise ValueError(
+                "unsupported decision_config.json format_id "
+                f"{decision.get('format_id')!r}; vLLM reads d4-code-readout-v1"
+            )
+        if decision.get("mode") != "prefix_bidir":
+            raise ValueError(
+                f"unsupported decision_config.json mode {decision.get('mode')!r}"
+            )
+        # One readout row per answer code.
+        hf_config.id2label = dict(enumerate(decision["codes"]))
+
+        # Probabilities only exist over a question's own options, so the head
+        # returns raw code logits unless activation is requested.
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
+        # The checkpoint reads far fewer positions than max_position_embeddings.
+        if model_config.original_max_model_len is None:
+            model_config.max_model_len = min(
+                model_config.max_model_len, decision["engine"]["cap"]
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The scheduler caps cache hits at the state for generation requests
+        # only, and a block cached past it holds KV of another prompt.
+        vllm_config.cache_config.enable_prefix_caching = False
+        _verify_prefix_lm_serving(vllm_config)
+
+
 class JevForAudioDecisionConfig(Qwen3_5ForCausalLMConfig):
     """Qwen-Audio-Jev reads its decision heads as one classifier."""
 
@@ -2606,6 +2645,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
     "Mistral5ForCausalLM": Mistral5ForCausalLMConfig,
     "Mistral5ForConditionalGeneration": Mistral5ForCausalLMConfig,
+    "MobiusForSequenceClassification": MobiusForSequenceClassificationConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,

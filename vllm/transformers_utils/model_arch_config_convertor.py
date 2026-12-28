@@ -560,6 +560,31 @@ class FalconModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return super().get_total_num_kv_heads()
 
 
+class MuseGlimmerModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        if getattr(hf_config, "architectures", None) == [
+            "MuseGlimmerForConditionalGeneration"
+        ]:
+            # MOBIUS checkpoints are a text backbone plus a code readout
+            # described by decision_config.json.
+            model_path = hf_config.name_or_path
+            if model_path and file_or_path_exists(
+                model_path, "decision_config.json", revision
+            ):
+                hf_config.architectures = ["MobiusForSequenceClassification"]
+                hf_config.decision_config = get_hf_file_to_dict(
+                    "decision_config.json", model_path, revision
+                )
+                # The image modules ship apart from the backbone.
+                hf_config.vision_config = None
+        super().__init__(hf_config, hf_text_config, revision)
+
+
 class NemotronNasModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_total_num_kv_heads(self) -> int:
         for block in self.hf_text_config.block_configs:
@@ -963,6 +988,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,
     "minicpmo": MiniCPMOModelArchConfigConvertor,
     "moss_audio": MossAudioModelArchConfigConvertor,
+    "muse_glimmer": MuseGlimmerModelArchConfigConvertor,
     "nemotron-nas": NemotronNasModelArchConfigConvertor,
     "bailing_hybrid_v3_mtp": BailingHybridV3MTPModelArchConfigConvertor,
     "pangu_ultra_moe_mtp": PanguUltraMoeMTPModelArchConfigConvertor,

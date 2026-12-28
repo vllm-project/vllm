@@ -147,7 +147,7 @@ def _text_config(config):
 
 
 def _muse_glimmer_has_vision(config) -> bool:
-    return hasattr(config, "vision_config")
+    return getattr(config, "vision_config", None) is not None
 
 
 def _has_size_hint(overrides: ImageDummyOptions | VideoDummyOptions | None) -> bool:
