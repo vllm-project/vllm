@@ -125,6 +125,7 @@ class IndexPoolCache(DeepseekV32IndexerCache):
             spec = AttentionSpec(
                 block_size=ring,
                 num_kv_heads=1,
+                max_tp_shards=1,
                 head_size=131,
                 head_size_v=0,
                 dtype=torch.float32,
