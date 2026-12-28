@@ -20,25 +20,24 @@ from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config import MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.mooncake.config import MooncakeECConfig
+from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
+    ECMooncakeConnector,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
     ECMooncakePushSpec,
     ECMooncakeWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
-    ECMooncakeConnector,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
     backend as store_backend,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-    store_client,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import store_client
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     TensorSpec,
     build_embedding_namespace,
     make_embedding_key,
 )
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.sched.output import SchedulerOutput
 
 pytestmark = pytest.mark.cpu_test
@@ -50,24 +49,35 @@ SPEC = TensorSpec((2, 2), "torch.float32", 16)
 
 
 def test_push_shapes_follow_each_modality(monkeypatch):
-    """Each push is sized at its modality's measured encoder output width."""
+    """Each push is sized at its modality's measured encoder output width.
+    Items that bypass the encoder have no width and are not pushed."""
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
 
     monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
     widths = {"image": 8192, "audio": 2048}
     config = create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths=widths)
+    config.model_config.multimodal_config = MultiModalConfig(
+        limit_per_prompt={"video": 0}
+    )
+    modalities = [*widths, "video", "prompt_embeds"]
     request = SimpleNamespace(
         request_id="mixed",
-        mm_features=[SimpleNamespace(identifier=m, modality=m) for m in widths],
+        mm_features=[
+            SimpleNamespace(
+                identifier=m, modality=m, mm_position=PlaceholderRange(i, length=1)
+            )
+            for i, m in enumerate(modalities)
+        ],
         get_num_encoder_embeds=lambda index: 2,
         ec_transfer_params={
             "consumer_zmq": "tcp://consumer:1234",
-            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in widths],
+            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in modalities],
         },
     )
     instance = scheduler.ECMooncakeScheduler(config)
     try:
-        for index in range(len(widths)):
+        assert instance.ensure_cache_available(request, 0)
+        for index in range(len(modalities)):
             instance.update_state_after_alloc(request, index)
         metadata = instance.build_connector_meta(
             SimpleNamespace(free_encoder_mm_hashes=[], preempted_req_ids=set())
@@ -1043,7 +1053,7 @@ def test_demand_read_preserves_reservations_until_completion(
 ):
     """Pending GET holds capacity; completion copies bytes or safely refunds."""
     from tests.v1.core.utils import create_requests
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import (  # noqa: E501
         StoreLoadWorker,
     )
     from vllm.multimodal.inputs import PlaceholderRange
