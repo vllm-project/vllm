@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Tests for the swap supervisor.
+
+The supervisor and its HTTP app are real; each `vllm serve` child is replaced
+by `fake_vllm_server.py`, which records what the supervisor asks of it, so the
+suite runs without GPUs.
+"""
+
+import asyncio
+import contextlib
+import sys
+import tempfile
+from collections.abc import AsyncGenerator, Callable
+from pathlib import Path
+
+import httpx
+import pytest
+
+import vllm.entrypoints.launchers.swap_supervisor as swap
+from vllm.entrypoints.launchers.swap_supervisor import (
+    ModelServer,
+    ModelState,
+    SwapManager,
+    SwapModelConfig,
+    build_swap_app,
+)
+
+pytestmark = pytest.mark.asyncio
+
+CHAT = "/v1/chat/completions"
+MODEL_A = {"serve": {"model": "model-a"}}
+MODEL_B = {"serve": {"model": "model-b"}}
+
+
+@pytest.fixture(autouse=True)
+def fake_children(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_server = Path(__file__).with_name("fake_vllm_server.py")
+    monkeypatch.setattr(swap, "SERVE_COMMAND", [sys.executable, str(fake_server)])
+    monkeypatch.setattr(swap, "IDLE_CHECK_INTERVAL_S", 0.05)
+
+
+@contextlib.asynccontextmanager
+async def swap_app(
+    *models: dict,
+) -> AsyncGenerator[tuple[SwapManager, httpx.AsyncClient]]:
+    with tempfile.TemporaryDirectory() as runtime_dir:
+        manager = SwapManager(
+            [
+                ModelServer(SwapModelConfig.model_validate(m), Path(runtime_dir), i)
+                for i, m in enumerate(models)
+            ]
+        )
+        idle_task = asyncio.create_task(manager.sleep_idle_models())
+        transport = httpx.ASGITransport(app=build_swap_app(manager, []))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://swap", timeout=30
+            ) as client:
+                yield manager, client
+        finally:
+            idle_task.cancel()
+            await manager.close()
+
+
+def events(server: ModelServer) -> list[str]:
+    return Path(server.uds + ".log").read_text().splitlines()
+
+
+async def wait_until(condition: Callable[[], bool], timeout: float = 10) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+async def test_requested_model_replaces_awake_model():
+    """Models that do not fit together swap: the awake one sleeps, and a
+    sleeping one is woken up rather than loaded again."""
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        for name in ("model-a", "model-b", "model-a"):
+            response = await client.post(CHAT, json={"model": name})
+            assert response.json() == {"served_by": name, "model": name}
+
+        a, b = manager.servers
+        assert events(a) == [
+            "start",
+            f"POST {CHAT}",
+            "POST /sleep?level=1",
+            "POST /wake_up",
+            f"POST {CHAT}",
+        ]
+        assert events(b) == ["start", f"POST {CHAT}", "POST /sleep?level=1"]
+        assert (a.state, b.state) == (ModelState.AWAKE, ModelState.SLEEPING)
+
+
+async def test_concurrent_requests_load_the_model_once():
+    async with swap_app(MODEL_A) as (manager, client):
+        responses = await asyncio.gather(
+            *(client.post(CHAT, json={"model": "model-a"}) for _ in range(8))
+        )
+
+        assert [r.status_code for r in responses] == [200] * 8
+        assert events(manager.servers[0]).count("start") == 1
+
+
+async def test_swap_waits_for_in_flight_requests():
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        a, b = manager.servers
+        held = asyncio.create_task(
+            client.post(CHAT, json={"model": "model-a", "hold": True})
+        )
+        await wait_until(lambda: a.in_flight == 1)
+        waiting = asyncio.create_task(client.post(CHAT, json={"model": "model-b"}))
+        await wait_until(lambda: len(b.queue) == 1)
+        assert b.state is ModelState.UNLOADED
+
+        await a.session.post("/release")
+        assert (await held).status_code == 200
+        assert (await waiting).json()["served_by"] == "model-b"
+        assert events(a) == ["start", f"POST {CHAT}", "released", "POST /sleep?level=1"]
+
+
+async def test_requests_for_awake_model_queue_behind_waiting_model():
+    """An awake model cannot starve a waiting one with a stream of requests."""
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        a, b = manager.servers
+        held = asyncio.create_task(
+            client.post(CHAT, json={"model": "model-a", "hold": True})
+        )
+        await wait_until(lambda: a.in_flight == 1)
+        waiting = asyncio.create_task(client.post(CHAT, json={"model": "model-b"}))
+        await wait_until(lambda: len(b.queue) == 1)
+        late = asyncio.create_task(client.post(CHAT, json={"model": "model-a"}))
+        await wait_until(lambda: len(a.queue) == 1)
+
+        await a.session.post("/release")
+        await asyncio.gather(held, waiting, late)
+        assert events(b)[:2] == ["start", f"POST {CHAT}"]
+        assert events(a)[-3:] == [
+            "POST /sleep?level=1",
+            "POST /wake_up",
+            f"POST {CHAT}",
+        ]
+
+
+@pytest.mark.parametrize(
+    "serve_args",
+    [
+        ({"gpu-memory-utilization": 0.4}, {"gpu-memory-utilization": 0.6}),
+        ({"device-ids": "0,1"}, {"device-ids": "2"}),
+    ],
+    ids=["shared_device_within_budget", "separate_devices"],
+)
+async def test_models_that_fit_together_stay_awake(serve_args):
+    models = [
+        {"serve": model["serve"] | args}
+        for model, args in zip((MODEL_A, MODEL_B), serve_args)
+    ]
+    async with swap_app(*models) as (manager, client):
+        for name in ("model-a", "model-b", "model-a"):
+            await client.post(CHAT, json={"model": name})
+
+        assert [s.state for s in manager.servers] == [ModelState.AWAKE] * 2
+        assert [events(s).count("start") for s in manager.servers] == [1, 1]
+
+
+async def test_least_recently_used_model_is_evicted():
+    models = [
+        {"serve": {"model": name, "gpu-memory-utilization": 0.5}}
+        for name in ("model-a", "model-b", "model-c")
+    ]
+    async with swap_app(*models) as (manager, client):
+        for name in ("model-a", "model-b", "model-a", "model-c"):
+            await client.post(CHAT, json={"model": name})
+
+        assert [s.state for s in manager.servers] == [
+            ModelState.AWAKE,
+            ModelState.SLEEPING,
+            ModelState.AWAKE,
+        ]
+
+
+async def test_level_2_wake_up_reloads_weights():
+    model_a = MODEL_A | {"sleep-level": 2}
+    async with swap_app(model_a, MODEL_B) as (manager, client):
+        for name in ("model-a", "model-b", "model-a"):
+            await client.post(CHAT, json={"model": name})
+
+        assert events(manager.servers[0])[2:-1] == [
+            "POST /sleep?level=2",
+            "POST /wake_up?tags=weights",
+            'POST /collective_rpc {"method": "reload_weights"}',
+            "POST /wake_up?tags=kv_cache",
+        ]
+
+
+async def test_model_without_sleep_level_is_stopped_and_loaded_again():
+    model_a = MODEL_A | {"sleep-level": None}
+    async with swap_app(model_a, MODEL_B) as (manager, client):
+        a = manager.servers[0]
+        await client.post(CHAT, json={"model": "model-a"})
+        await client.post(CHAT, json={"model": "model-b"})
+        assert a.state is ModelState.UNLOADED
+
+        await client.post(CHAT, json={"model": "model-a"})
+        assert events(a) == ["start", f"POST {CHAT}", "start", f"POST {CHAT}"]
+
+
+async def test_idle_model_is_put_to_sleep():
+    async with swap_app(MODEL_A | {"idle-timeout": 0.1}) as (manager, client):
+        a = manager.servers[0]
+        await client.post(CHAT, json={"model": "model-a"})
+
+        await wait_until(lambda: events(a)[-1] == "POST /sleep?level=1")
+        assert a.state is ModelState.SLEEPING
+
+
+async def test_failed_load_fails_waiting_requests_and_can_be_retried():
+    async with swap_app({"serve": {"model": "fail-a"}}, MODEL_B) as (manager, client):
+        failed = await asyncio.gather(
+            *(client.post(CHAT, json={"model": "fail-a"}) for _ in range(2))
+        )
+        assert [r.status_code for r in failed] == [503] * 2
+        assert manager.servers[0].state is ModelState.UNLOADED
+
+        assert (await client.post(CHAT, json={"model": "fail-a"})).status_code == 503
+        assert (await client.post(CHAT, json={"model": "model-b"})).status_code == 200
+
+
+async def test_models_are_listed_and_routed_by_every_served_name():
+    model_a = {
+        "serve": {
+            "model": "model-a",
+            "served-model-name": ["a", "alias"],
+            "lora-modules": ["adapter=/path/to/adapter"],
+        }
+    }
+    async with swap_app(model_a, MODEL_B) as (manager, client):
+        listed = (await client.get("/v1/models")).json()["data"]
+        assert [card["id"] for card in listed] == ["a", "alias", "adapter", "model-b"]
+
+        response = await client.post(CHAT, json={"model": "adapter"})
+        assert response.json() == {"served_by": "model-a", "model": "adapter"}
+        unknown = await client.post(CHAT, json={"model": "model-a"})
+        assert unknown.status_code == 404
+        assert (
+            unknown.json()["error"]["message"] == "The model `model-a` does not exist."
+        )
+
+
+async def test_dev_endpoints_of_children_are_not_reachable():
+    async with swap_app(MODEL_A) as (manager, client):
+        for path in (b"/collective_rpc", b"//collective_rpc", b"/v1/../sleep"):
+            url = httpx.URL(scheme="http", host="swap", raw_path=path)
+            response = await client.post(url, json={"model": "model-a"})
+            assert response.status_code == 404
+
+        assert manager.servers[0].state is ModelState.UNLOADED
+
+
+async def test_streaming_response_is_passed_through():
+    async with swap_app(MODEL_A) as (manager, client):
+        response = await client.post(CHAT, json={"model": "model-a", "stream": True})
+
+        assert response.headers["content-type"] == "text/event-stream"
+        assert response.text == "data: model-a\n\ndata: [DONE]\n\n"
+        assert manager.servers[0].in_flight == 0
+
+
+async def test_models_requested_together_each_serve_their_queue():
+    """A model woken for its queued requests serves them before it can be
+    put to sleep for another model that has been waiting."""
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        async with asyncio.timeout(20):
+            responses = await asyncio.gather(
+                *(
+                    client.post(CHAT, json={"model": name})
+                    for name in ("model-a", "model-b") * 3
+                )
+            )
+
+        assert [r.status_code for r in responses] == [200] * 6
+        assert [events(s).count(f"POST {CHAT}") for s in manager.servers] == [3, 3]
+        assert [events(s).count("start") for s in manager.servers] == [1, 1]
+
+
+async def test_model_whose_server_crashed_is_loaded_again():
+    async with swap_app(MODEL_A) as (manager, client):
+        crashed = await client.post(CHAT, json={"model": "model-a", "crash": True})
+        assert crashed.status_code == 503
+
+        async with asyncio.timeout(10):
+            while (
+                await client.post(CHAT, json={"model": "model-a"})
+            ).status_code != 200:
+                await asyncio.sleep(0.01)
+        assert events(manager.servers[0]).count("start") == 2

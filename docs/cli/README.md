@@ -9,7 +9,7 @@ vllm --help
 Available Commands:
 
 ```bash
-vllm {chat,complete,serve,launch,bench,collect-env,download-kernels,run-batch,preload}
+vllm {chat,complete,serve,launch,bench,collect-env,download-kernels,run-batch,preload,swap}
 ```
 
 ## serve
@@ -331,6 +331,17 @@ parallelism are supported; pipeline parallelism is rejected at launch.
 See [Preload](../features/preload.md) for how it works, cache modes, and
 limitations, and [vllm preload](./preload.md) for the full reference of all
 available arguments.
+
+## swap
+
+Serve several models from one OpenAI-compatible endpoint, loading each on
+first use and putting models to sleep to make room for the requested one.
+
+```bash
+vllm swap models.yaml --port 8000
+```
+
+See [Model Swapping](../features/model_swap.md) for the configuration file.
 
 ## More Help
 

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Stands in for a `vllm serve` child of the swap supervisor.
+
+Serves the endpoints the supervisor uses on the Unix socket named in its
+config file, and appends each event to `<uds>.log`. A model named `fail-*`
+exits instead of loading.
+"""
+
+import argparse
+import asyncio
+import os
+import sys
+
+import yaml
+from aiohttp import web
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    with open(parser.parse_args().config) as f:
+        config = yaml.safe_load(f)
+    model: str = config["model"]
+    if model.startswith("fail-"):
+        sys.exit(1)
+
+    def log(event: str) -> None:
+        with open(config["uds"] + ".log", "a") as f:
+            f.write(event + "\n")
+
+    released = asyncio.Event()
+
+    async def health(request: web.Request) -> web.Response:
+        return web.Response()
+
+    async def control(request: web.Request) -> web.Response:
+        log(f"POST {request.path_qs} {await request.text()}".rstrip())
+        return web.json_response({})
+
+    async def release(request: web.Request) -> web.Response:
+        released.set()
+        return web.Response()
+
+    async def inference(request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        log(f"POST {request.path}")
+        if body.get("crash"):
+            os._exit(1)
+        if body.get("hold"):
+            await released.wait()
+            log("released")
+        if not body.get("stream"):
+            return web.json_response({"served_by": model, "model": body["model"]})
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for chunk in (f"data: {model}\n\n", "data: [DONE]\n\n"):
+            await response.write(chunk.encode())
+        return response
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_post("/release", release)
+    for path in ("/sleep", "/wake_up", "/collective_rpc"):
+        app.router.add_post(path, control)
+    app.router.add_post("/{path:.*}", inference)
+    log("start")
+    web.run_app(app, path=config["uds"], print=None)
+
+
+if __name__ == "__main__":
+    main()
