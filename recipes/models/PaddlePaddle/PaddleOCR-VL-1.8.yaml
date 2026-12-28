@@ -95,6 +95,28 @@ guide: |
   Prefix caching and the multimodal processor cache are disabled for workloads
   that process a different image on each request.
 
+  ### Install vLLM
+
+  ```bash
+  uv venv
+  source .venv/bin/activate
+  uv pip install -U "vllm>=0.33.0" --torch-backend auto
+  ```
+
+  ## Launch command
+
+  ```bash
+  vllm serve PaddlePaddle/PaddleOCR-VL-1.8 \
+    --max-model-len 16384 \
+    --max-num-batched-tokens 16384 \
+    --disable-prefix-caching \
+    --mm-processor-cache-gb 0 \
+    --tensor-parallel-size 1
+  ```
+
+  For the full-page PaddleOCR pipeline, add `--trust-request-mm-kwargs`
+  to the launch command only if all clients are trusted.
+
   ## Recognize a region
 
   Save a cropped image as `region.png`. Set the task to match its contents.
