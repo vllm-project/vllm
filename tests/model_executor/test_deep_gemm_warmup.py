@@ -454,8 +454,7 @@ def test_kernels_are_compiled_into_vllm_cache_root(
     vllm_runner, monkeypatch, tmp_path
 ) -> None:
     """A restart that keeps only `VLLM_CACHE_ROOT` finds its kernels again."""
-    for name in ("DG_JIT_CACHE_DIR", "DJ_JIT_CACHE_DIR"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DG_JIT_CACHE_DIR", raising=False)
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
 
     with vllm_runner(
