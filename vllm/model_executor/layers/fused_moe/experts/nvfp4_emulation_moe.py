@@ -14,6 +14,7 @@ from typing import Any
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -400,6 +401,14 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
     ):
         super().__init__(moe_config, quant_config)
         self.per_token_activation = per_token_activation
+        # W-NVFP4-A-BF16 experiment: keep activations in BF16, no activation QDQ.
+        self.quantize_activations = not envs.VLLM_NVFP4_MOE_EMULATION_A16
+        if not self.quantize_activations:
+            logger.warning_once(
+                "VLLM_NVFP4_MOE_EMULATION_A16=1: NVFP4 MoE emulation runs"
+                " W-NVFP4-A-BF16 (no activation quantization). This is an experiment"
+                " and does not reproduce the checkpoint's NVFP4-activation numerics."
+            )
         self.use_gfx950_fp4_cvt = False
         if current_platform.is_rocm():
             from vllm.platforms.rocm import on_gfx950
@@ -512,6 +521,21 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         fallback["USE_GFX950_FP4_CVT"] = use_hw_decode
         return fallback, fallback
 
+    def _quantize_activation(
+        self, x: torch.Tensor, a_gscale: torch.Tensor
+    ) -> torch.Tensor:
+        """Activation NVFP4 QDQ; identity in W-NVFP4-A-BF16 mode."""
+        if not self.quantize_activations:
+            return x
+        x_qdq, _ = moe_kernel_quantize_input(
+            A=x,
+            A_scale=a_gscale,
+            quant_dtype=self.quant_dtype,
+            per_act_token_quant=self.per_token_activation,
+            quantization_emulation=self.quantization_emulation,
+        )
+        return x_qdq
+
     def apply(
         self,
         output: torch.Tensor,
@@ -576,12 +600,8 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
             expert_map,
         )
 
-        hidden_states_qdq, _ = moe_kernel_quantize_input(
-            A=hidden_states,
-            A_scale=self.quant_config.a1_gscale,
-            quant_dtype=self.quant_dtype,
-            per_act_token_quant=self.per_token_activation,
-            quantization_emulation=self.quantization_emulation,
+        hidden_states_qdq = self._quantize_activation(
+            hidden_states, self.quant_config.a1_gscale
         )
 
         # w13: fused weight dequant + GEMM.
@@ -607,12 +627,8 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         )
 
         # FC2 gets a fresh scale per (token, expert) row in per-token mode.
-        intermediate_cache2_qdq, _ = moe_kernel_quantize_input(
-            A=intermediate_cache2,
-            A_scale=self.quant_config.a2_gscale,
-            quant_dtype=self.quant_dtype,
-            per_act_token_quant=self.per_token_activation,
-            quantization_emulation=self.quantization_emulation,
+        intermediate_cache2_qdq = self._quantize_activation(
+            intermediate_cache2, self.quant_config.a2_gscale
         )
 
         # w2: fused weight dequant + GEMM.

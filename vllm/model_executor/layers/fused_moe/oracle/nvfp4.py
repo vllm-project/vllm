@@ -642,6 +642,10 @@ def make_nvfp4_moe_kernel(
     # Marlin consumes A16 and must not receive per-token A4 metadata.
     if backend == NvFp4MoeBackend.MARLIN and moe_quant_config.use_nvfp4_w4a16:
         per_token_activation = False
+    # W-NVFP4-A-BF16 experiment: emulation keeps activations in BF16, so it
+    # must not receive per-token A4 metadata either.
+    if backend == NvFp4MoeBackend.EMULATION and envs.VLLM_NVFP4_MOE_EMULATION_A16:
+        per_token_activation = False
 
     extra_kwargs: dict[str, Any] = {}
     if per_token_activation:

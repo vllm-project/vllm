@@ -29,6 +29,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     nvfp4_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.experts import (
+    nvfp4_emulation_moe as emu_module,
+)
 from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
 )
@@ -37,6 +40,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     get_config_file_name,
     get_moe_configs,
 )
+from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as oracle_nvfp4
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
@@ -912,6 +916,145 @@ def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
             method = ModelOptNvFp4FusedMoE(config, moe)
             assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
             assert method.per_token_activation
+
+
+def _emulation_moe_config(num_experts: int, hidden_dim: int, intermediate: int, top_k):
+    return FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden_dim,
+        intermediate_size=intermediate,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=RoutingMethodType.TopK,
+        max_num_tokens=512,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
+def test_nvfp4_emulation_a16_skips_activation_qdq(monkeypatch) -> None:
+    """W-NVFP4-A-BF16 skips activation NVFP4 QDQ and changes the output."""
+    set_random_seed(42)
+    num_experts, hidden_dim, intermediate, top_k, num_tokens = 4, 80, 48, 2, 3
+
+    def make_weight(n: int, k: int):
+        weight = torch.randint(
+            256, (num_experts, n, k // 2), dtype=torch.uint8, device="cuda"
+        )
+        scale = (torch.rand(num_experts, n, k // 16, device="cuda") + 0.125).to(
+            torch.float8_e4m3fn
+        )
+        return weight, scale, torch.rand(num_experts, device="cuda") * 0.25
+
+    w1, w1_scale, w1_gscale = make_weight(2 * intermediate, hidden_dim)
+    w2, w2_scale, w2_gscale = make_weight(hidden_dim, intermediate)
+    ones = torch.ones((), device="cuda")
+    moe_config = _emulation_moe_config(num_experts, hidden_dim, intermediate, top_k)
+
+    def make_experts():
+        return Nvfp4QuantizationEmulationTritonExperts(
+            moe_config=moe_config,
+            quant_config=nvfp4_moe_quant_config(
+                g1_alphas=w1_gscale.clone(),
+                g2_alphas=w2_gscale.clone(),
+                a1_gscale=ones.clone(),
+                a2_gscale=ones.clone(),
+                w1_scale=w1_scale.clone(),
+                w2_scale=w2_scale.clone(),
+            ),
+            per_token_activation=False,
+        )
+
+    hidden_states = torch.randn(
+        num_tokens, hidden_dim, dtype=torch.bfloat16, device="cuda"
+    )
+    topk_weights = torch.randn(
+        num_tokens, top_k, dtype=torch.float32, device="cuda"
+    ).softmax(dim=-1)
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(num_tokens)]
+    ).to(torch.int32)
+    ws13_size = num_tokens * top_k * max(intermediate, hidden_dim)
+    ws2_size = num_tokens * top_k * max(2 * intermediate, hidden_dim)
+
+    def run(experts):
+        output = torch.zeros_like(hidden_states)
+        experts.apply(
+            output=output,
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=hidden_states.new_zeros(ws13_size),
+            workspace2=hidden_states.new_zeros(ws2_size),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+        return output
+
+    # Default: both activation inputs go through NVFP4 QDQ.
+    qdq_calls = []
+    real_quantize = emu_module.moe_kernel_quantize_input
+
+    def counting_quantize(*args, **kwargs):
+        qdq_calls.append(1)
+        return real_quantize(*args, **kwargs)
+
+    monkeypatch.setattr(emu_module, "moe_kernel_quantize_input", counting_quantize)
+    monkeypatch.setenv("VLLM_NVFP4_MOE_EMULATION_A16", "0")
+    qdq_experts = make_experts()
+    assert qdq_experts.quantize_activations
+    qdq_out = run(qdq_experts)
+    assert len(qdq_calls) == 2  # w13 input and w2 input
+
+    # W-NVFP4-A-BF16: no activation QDQ at all.
+    def forbidden_quantize(*args, **kwargs):
+        raise AssertionError("activation QDQ must be skipped in A16 mode")
+
+    monkeypatch.setattr(emu_module, "moe_kernel_quantize_input", forbidden_quantize)
+    monkeypatch.setenv("VLLM_NVFP4_MOE_EMULATION_A16", "1")
+    a16_experts = make_experts()
+    assert not a16_experts.quantize_activations
+    a16_out = run(a16_experts)
+    assert torch.isfinite(a16_out).all()
+    assert not torch.equal(a16_out, qdq_out)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
+@pytest.mark.parametrize("a16", [False, True])
+def test_nvfp4_emulation_a16_oracle_drops_per_token_metadata(
+    monkeypatch, a16: bool
+) -> None:
+    """Per-token A4 metadata reaches emulation only outside A16 mode."""
+    captured = {}
+
+    def fake_make_moe_kernel(*args, prepare_finalize_kwargs, experts_kwargs, **kwargs):
+        captured["prepare_finalize_kwargs"] = prepare_finalize_kwargs
+        captured["experts_kwargs"] = experts_kwargs
+
+    monkeypatch.setattr(oracle_nvfp4, "make_moe_kernel", fake_make_moe_kernel)
+    monkeypatch.setenv("VLLM_NVFP4_MOE_EMULATION_A16", "1" if a16 else "0")
+    moe_config = _emulation_moe_config(4, 256, 256, 2)
+    oracle_nvfp4.make_nvfp4_moe_kernel(
+        moe_quant_config=None,
+        moe_config=moe_config,
+        experts_cls=Nvfp4QuantizationEmulationTritonExperts,
+        backend=NvFp4MoeBackend.EMULATION,
+        per_token_activation=True,
+    )
+    assert captured["experts_kwargs"].get("per_token_activation", False) is (not a16)
+    expected_input_dtype = None if a16 else torch.bfloat16
+    assert captured["prepare_finalize_kwargs"]["input_dtype"] == expected_input_dtype
 
 
 def _dense_nvfp4_reference(
