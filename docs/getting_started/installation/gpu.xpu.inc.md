@@ -27,7 +27,7 @@ packages are served from the PyTorch XPU index, so both index URLs are needed.
 To install the wheel built from the latest main branch:
 
 ```bash
-uv pip install vllm --extra-index-url https://wheels.vllm.ai/nightly/xpu --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/
+uv pip install vllm --extra-index-url https://wheels.vllm.ai/nightly/xpu --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match
 ```
 
 #### Install specific revisions
@@ -36,7 +36,7 @@ If you want to access the wheels for previous commits (e.g. to bisect the behavi
 
 ```bash
 export VLLM_COMMIT=730bd35378bf2a5b56b6d3a45be28b3092d26519 # use full commit hash from the main branch
-uv pip install vllm --extra-index-url https://wheels.vllm.ai/${VLLM_COMMIT}/xpu --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/
+uv pip install vllm --extra-index-url https://wheels.vllm.ai/${VLLM_COMMIT}/xpu --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match
 ```
 
 --8<-- [end:pre-built-wheels]
@@ -111,6 +111,45 @@ checkout and default working directory.
         --entrypoint /bin/bash \
         vllm/vllm-openai-xpu:<tag>
     ```
+
+### Serve with vLLM Recipes
+
+The XPU image can use the [vLLM Recipes](https://recipes.vllm.ai/)
+deployment tool to retrieve a published configuration for a model and
+hardware target. The recipe is retrieved at runtime, so a new recipe does
+not require rebuilding the image.
+
+Choose a model and **Intel Arc Pro B70** in the Recipes hardware picker.
+The hardware key in the page URL (`?hardware=arc_pro_b70`) corresponds to
+`--hardware arc_pro_b70`.
+
+Keep the default image entrypoint for regular serving. To serve from a recipe,
+override it with `tools/recipes/serve_with_recipe.sh`:
+
+```bash
+docker run --rm \
+    --network=host \
+    --device /dev/dri:/dev/dri \
+    -v /dev/dri/by-path:/dev/dri/by-path \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    --env "HF_TOKEN=$HF_TOKEN" \
+    --ipc=host \
+    --privileged \
+    --entrypoint tools/recipes/serve_with_recipe.sh \
+    vllm/vllm-openai-xpu:nightly \
+    --model meta-llama/Llama-3.1-8B-Instruct \
+    --hardware arc_pro_b70
+```
+
+Use an XPU image that includes the Recipes tool (for example, a nightly image
+built after this feature is merged). The wrapper enables process-visible XPU
+hardware detection, generates `config.yml` and `env.sh`, and starts `vllm
+serve`. It checks that enough devices are visible for the recipe's parallel
+layout, but model and KV-cache memory fit must still be verified at startup.
+
+For supported recipe variants, converter options, and optional GPU-aware
+TP/DP, concurrency, and scheduler sweeps, see the
+[Recipes tool documentation](https://github.com/vllm-project/vllm/blob/main/tools/recipes/README.md).
 
 --8<-- [end:pre-built-images]
 --8<-- [start:build-image-from-source]

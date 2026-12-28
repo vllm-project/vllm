@@ -30,6 +30,7 @@ from typing import NamedTuple
 import pytest
 import torch
 
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.deepseek_v32.common import kernels as K
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
@@ -76,6 +77,91 @@ def make_cos_sin(max_pos: int, rot_dim: int, device) -> torch.Tensor:
     t = torch.arange(max_pos, dtype=torch.float32, device=device)
     freqs = torch.einsum("i,j->ij", t, inv_freq)
     return torch.cat([freqs.cos(), freqs.sin()], dim=-1)
+
+
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla"])
+@pytest.mark.parametrize("interleave", [False, True])
+def test_local_query_rows_preserve_full_cache_writes(cache_dtype, interleave):
+    """SP's gathered cache inputs must preserve the fused writer's values."""
+    torch.manual_seed(63956)
+    tokens = 129
+    device = "cuda"
+    q = torch.randn(tokens, 256, device=device, dtype=torch.bfloat16)
+    kv = torch.randn(tokens, 512, device=device, dtype=torch.bfloat16)
+    pe = torch.randn(tokens, 64, device=device, dtype=torch.bfloat16)
+    ik = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16)
+    qw = torch.ones(256, device=device, dtype=torch.bfloat16)
+    kvw = torch.ones(512, device=device, dtype=torch.bfloat16)
+    ikw = torch.ones(128, device=device, dtype=torch.float32)
+    ikb = torch.zeros_like(ikw)
+    positions = torch.arange(tokens, device=device)
+    slots = positions.flip(0)
+    cos_sin = make_cos_sin(tokens, 64, device)
+    topk = torch.empty(tokens, 2048, device=device, dtype=torch.int32)
+    storage_dtype = torch.bfloat16 if cache_dtype == "auto" else torch.uint8
+    width = 576 if cache_dtype == "auto" else 656
+    fused_cache = torch.zeros(3, 64, width, device=device, dtype=storage_dtype)
+    fused_index = torch.zeros(3, 64, 132, device=device, dtype=torch.uint8)
+    scale = torch.ones(1, device=device, dtype=torch.float32)
+    reference_q = K.fused_norm_rope(
+        positions,
+        q,
+        qw,
+        EPS,
+        kv,
+        kvw,
+        EPS,
+        pe,
+        cos_sin,
+        ik,
+        ikw,
+        ikb,
+        EPS,
+        cos_sin,
+        topk,
+        slot_mapping=slots,
+        indexer_slot_mapping=slots,
+        mla_kv_cache=fused_cache,
+        mla_kv_cache_dtype=cache_dtype,
+        mla_k_scale=scale,
+        indexer_k_cache=fused_index,
+        index_rope_interleave=interleave,
+    )
+    packed = torch.cat((kv, pe, ik), dim=-1)
+    actual_cache = torch.zeros_like(fused_cache)
+    actual_index = torch.zeros_like(fused_index)
+    # Full backing storage exposes accidental writes beyond local Q rows.
+    query_storage = torch.full_like(q, 123)
+    local_tokens = 65
+    actual_q = K.fused_norm_rope(
+        positions,
+        q[:local_tokens],
+        qw,
+        EPS,
+        packed[:, :512],
+        kvw,
+        EPS,
+        packed[:, 512:576],
+        cos_sin,
+        packed[:, 576:],
+        ikw,
+        ikb,
+        EPS,
+        cos_sin,
+        topk,
+        slot_mapping=slots,
+        indexer_slot_mapping=slots,
+        mla_kv_cache=actual_cache,
+        mla_kv_cache_dtype=cache_dtype,
+        mla_k_scale=scale,
+        indexer_k_cache=actual_index,
+        index_rope_interleave=interleave,
+        q_c_out=query_storage[:local_tokens],
+    )
+    torch.testing.assert_close(actual_q, reference_q[:local_tokens], rtol=0, atol=0)
+    assert torch.all(query_storage[local_tokens:] == 123)
+    torch.testing.assert_close(actual_cache, fused_cache, rtol=0, atol=0)
+    torch.testing.assert_close(actual_index, fused_index, rtol=0, atol=0)
 
 
 def rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -342,10 +428,9 @@ def test_fused_norm_rope_packed_indexer_block_stride(cfg: ModelConfig):
 
 
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
-def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
-    cfg: ModelConfig,
-):
-    """DCP non-owner ranks still need valid query shards for query AllGather."""
+@pytest.mark.parametrize("owner", [None, "mla", "indexer"])
+def test_fused_norm_rope_independent_cache_slots(cfg: ModelConfig, owner):
+    """DCP needs Q and K on every rank, but each cache writes only its slots."""
     torch.manual_seed(7)
     dev = "cuda"
     num_tokens = 4
@@ -366,7 +451,8 @@ def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
         1, max_pos, cfg.kv_lora + cfg.rope_dim, device=dev, dtype=torch.bfloat16
     )
     idx_row = cfg.index_head_dim + cfg.index_head_dim // 128 * 4
-    idx_cache = torch.zeros(1, max_pos, idx_row, device=dev, dtype=torch.uint8)
+    # A guard block catches writes to the -1 sentinel.
+    idx_cache = torch.zeros(2, max_pos, idx_row, device=dev, dtype=torch.uint8)
     no_local_slots = torch.full((num_tokens,), -1, device=dev, dtype=torch.int64)
     topk = torch.full((num_tokens, 2048), 7, device=dev, dtype=torch.int32)
     kv_out = torch.empty_like(kv_c)
@@ -388,8 +474,9 @@ def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
         EPS,
         cos_sin,
         topk,
-        slot_mapping=no_local_slots,
-        indexer_k_cache=idx_cache,
+        slot_mapping=pos if owner == "mla" else no_local_slots,
+        indexer_slot_mapping=pos if owner == "indexer" else no_local_slots,
+        indexer_k_cache=idx_cache[1:],
         mla_kv_cache=mla_cache,
         mla_kv_cache_dtype="auto",
         mla_k_scale=None,
@@ -406,8 +493,9 @@ def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
         rope(k_pe.float(), pos, cos_sin, interleave=True),
         "k_pe RoPE without local slots",
     )
-    assert not mla_cache.any(), "non-owner rank wrote the MLA KV cache"
-    assert not idx_cache.any(), "non-owner rank wrote the indexer KV cache"
+    assert bool(mla_cache.any()) == (owner == "mla")
+    assert bool(idx_cache[1].any()) == (owner == "indexer")
+    assert not idx_cache[0].any()
     assert (topk == -1).all(), "topk buffer not cleared on non-owner rank"
 
 
@@ -742,8 +830,9 @@ def test_fused_norm_rope_nvfp4_ds_mla(num_tokens: int, cfg: ModelConfig):
     assert (topk == 7).all(), "topk buffer should be untouched (no indexer)"
 
 
-def test_fused_norm_rope_supports_large_token_count():
-    """Keep the token count off CUDA grid-y at its 65,536-block boundary."""
+@pytest.mark.parametrize("write_cache", [False, True])
+def test_fused_norm_rope_supports_large_token_count(write_cache):
+    """Cover warmup without cache slots and cache writes at the grid-y limit."""
     num_tokens = 65536
     dev = "cuda"
     dtype = torch.bfloat16
@@ -773,8 +862,8 @@ def test_fused_norm_rope_supports_large_token_count():
         EPS,
         None,
         topk,
-        slot_mapping=slot_mapping,
-        mla_kv_cache=mla_cache,
+        slot_mapping=slot_mapping if write_cache else None,
+        mla_kv_cache=mla_cache if write_cache else None,
         has_indexer=False,
     )
 
@@ -1047,7 +1136,7 @@ def test_fused_eh_norm(num_tokens: int, cfg: ModelConfig):
     ew = torch.randn(cfg.hidden, device=dev, dtype=torch.bfloat16)
     hw = torch.randn(cfg.hidden, device=dev, dtype=torch.bfloat16)
 
-    out = K.fused_eh_norm(pos, embeds, prev, ew, hw, EPS)
+    out = fused_eh_norm(pos, embeds, prev, ew, hw, EPS)
 
     masked = torch.where(pos.unsqueeze(-1) == 0, torch.zeros_like(embeds), embeds)
     ref = torch.cat([rms_norm(masked, ew), rms_norm(prev, hw)], dim=-1)

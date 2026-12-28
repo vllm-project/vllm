@@ -31,6 +31,7 @@ ReplaySSM's stored checkpoint is the full final state.
 import pytest
 import torch
 
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule_packed_decode,
@@ -129,7 +130,9 @@ def _run_gdn_teacher_equivalence(
         num_state_slots, HV, V, K, device=device, dtype=state_dtype
     )
     state_dec = torch.zeros(num_state_slots, HV, V, K, device=device, dtype=state_dtype)
-    cache_dtype = torch.float16 if act_dtype == torch.bfloat16 else act_dtype
+    cache_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        act_dtype, "auto", str(state_dtype).removeprefix("torch."), use_replayssm=True
+    )[2]
     d_cache = torch.zeros(
         num_state_slots, HV, max_cache_len, V, device=device, dtype=cache_dtype
     )

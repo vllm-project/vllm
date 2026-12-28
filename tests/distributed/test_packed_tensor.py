@@ -7,6 +7,7 @@ These utilities enable efficient batched tensor transfer over NCCL.
 """
 
 import weakref
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -407,6 +408,7 @@ class TestPackedBroadcastDeferredConsumer:
 @pytest.fixture
 def cpu_ipc_streams(monkeypatch):
     """Supply native CPU streams for the accelerator service boundary."""
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
     monkeypatch.setattr(
         torch.accelerator,
         "current_stream",
@@ -913,6 +915,7 @@ class TestPackedIpcRoundtrip:
         )
 
         c = chunks[0]
+        assert c.ipc_handle is not None
         fake_handle = {"fake-uuid-12345": c.ipc_handle[gpu_uuid]}
 
         with pytest.raises(ValueError, match="IPC handle not found"):

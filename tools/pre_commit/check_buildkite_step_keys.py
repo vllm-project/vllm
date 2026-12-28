@@ -20,6 +20,7 @@ import yaml
 BUILDKITE = Path(".buildkite")
 CONFIG_GLOB = "ci_config*.yaml"
 JOB_GLOB = "*.yaml"
+LEGACY_STEP_KEYS = (("num_gpus", "num_devices"), ("gpu", "device"))
 
 
 def job_dirs() -> list[Path]:
@@ -60,6 +61,19 @@ def scan(steps: object, source: Path) -> list[str]:
                 "no group step and drops the children without an error, so give "
                 "each one its own entry."
             )
+        targets = [("", step)] + [
+            (f" mirror `{name}`", cfg)
+            for name, cfg in (step.get("mirror") or {}).items()
+            if isinstance(cfg, dict)
+        ]
+        for suffix, cfg in targets:
+            for legacy, replacement in LEGACY_STEP_KEYS:
+                if legacy in cfg:
+                    raise SystemExit(
+                        f"{source}: `{label}`{suffix} uses `{legacy}:`, which the "
+                        f"pipeline generator silently ignores; use `{replacement}:` "
+                        "instead."
+                    )
         key = step.get("key")
         if not (isinstance(key, str) and key.strip()):
             keyless.append(label)

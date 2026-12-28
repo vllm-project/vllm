@@ -6,24 +6,26 @@
 //! Official Python reference:
 //! <https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/encoding/encoding_dsv4.py>
 
-mod writer;
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use llm_multimodal::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use serde_json_fmt::JsonFormat;
 
 use vllm_text::Prompt;
+use vllm_text::tokenizer::DynTokenizer;
 
-use self::writer::DsPromptWriter;
-pub(super) use self::writer::SpecialTokenizer;
 use super::MediaPartSource;
+use super::prompt_writer::{PromptWriter, SpecialTokenizer, control};
 use crate::EffortValue;
-use crate::error::{Error, Result, bail_invalid_messages};
+use crate::error::{Error, Result};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, OperatorRole, OperatorText,
+    ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
 const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -37,6 +39,45 @@ const ASSISTANT_SP_TOKEN: &str = "<｜Assistant｜>";
 const FIM_BEGIN_TOKEN: &str = "<｜fim▁begin｜>";
 const FIM_HOLE_TOKEN: &str = "<｜fim▁hole｜>";
 const FIM_END_TOKEN: &str = "<｜fim▁end｜>";
+
+/// Special tokens the V4 template writes.
+const V4_TEMPLATE_TOKENS: [&str; 7] = [
+    BOS_TOKEN,
+    EOS_TOKEN,
+    USER_SP_TOKEN,
+    ASSISTANT_SP_TOKEN,
+    THINKING_START_TOKEN,
+    THINKING_END_TOKEN,
+    DSML_TOKEN,
+];
+
+/// Special tokens the V4.1 template writes: V4's plus the system turn and the
+/// image placeholder, which V4's vocabulary lacks.
+const V41_TEMPLATE_TOKENS: [&str; 9] = [
+    BOS_TOKEN,
+    EOS_TOKEN,
+    SYSTEM_SP_TOKEN,
+    USER_SP_TOKEN,
+    ASSISTANT_SP_TOKEN,
+    THINKING_START_TOKEN,
+    THINKING_END_TOKEN,
+    DSML_TOKEN,
+    DEEPSEEK_V41_IMAGE_PLACEHOLDER,
+];
+
+/// Grounding tokens, the only special tokens replayed assistant text keeps,
+/// as deepseek-recipe's `ASSISTANT_SPECIAL_TOKENS`.
+const GROUNDING_TOKENS: [&str; 8] = [
+    "<｜ref｜>",
+    "<｜/ref｜>",
+    "<｜box｜>",
+    "<｜/box｜>",
+    "<｜point｜>",
+    "<｜/point｜>",
+    "<｜polygon｜>",
+    "<｜/polygon｜>",
+];
+
 const REASONING_EFFORT_HIGH: &str = concat!(
     "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
     "You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\n",
@@ -61,6 +102,13 @@ pub(super) enum DsDialect {
 }
 
 impl DsDialect {
+    fn template_tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::V4 => &V4_TEMPLATE_TOKENS,
+            Self::V41 => &V41_TEMPLATE_TOKENS,
+        }
+    }
+
     fn tool_calls_tag(self) -> &'static str {
         match self {
             Self::V4 => "tool_calls",
@@ -92,25 +140,24 @@ struct RenderedToolSchema<'a> {
     strict: Option<bool>,
 }
 
+/// Tokenizer for the dialect's template tokens and the grounding tokens.
+pub(super) fn special_tokenizer(
+    tokenizer: DynTokenizer,
+    dialect: DsDialect,
+) -> Result<SpecialTokenizer> {
+    SpecialTokenizer::new(tokenizer, dialect.template_tokens(), &GROUNDING_TOKENS)
+}
+
 /// Fill-in-the-middle prompt, as vLLM's Python `DeepseekV4Renderer` renders a
 /// completions `suffix`.
 pub(super) fn render_completion_suffix(prompt: &str, suffix: &str) -> String {
     format!("{FIM_BEGIN_TOKEN}{prompt}{FIM_HOLE_TOKEN}{suffix}{FIM_END_TOKEN}")
 }
 
-/// Render one chat request into the final prompt string.
-pub(super) fn render_request(
-    request: &ChatRequest,
-    dialect: DsDialect,
-    reasoning: &ReasoningControl,
-) -> Result<Prompt> {
-    render_request_with_media_order(request, dialect, reasoning, None).map(|(prompt, _)| prompt)
-}
-
 /// Render one chat request and record media in placeholder order. With a
 /// tokenizer, the prompt is token IDs in which only the template's special
 /// tokens, the image placeholders of image parts, and the grounding tokens of
-/// replayed assistant text are special, as in deepseek-recipe.
+/// replayed assistant text (in V4.1, tool-call arguments too) are special.
 pub(super) fn render_request_with_media_order(
     request: &ChatRequest,
     dialect: DsDialect,
@@ -123,36 +170,42 @@ pub(super) fn render_request_with_media_order(
         ThinkingMode::Chat
     };
     let reasoning_effort_prompt = reasoning_prompt(reasoning, dialect);
-    let request_tools = request.initial_tools();
-    let synthetic_tool_system = needs_synthetic_tool_system(request, request_tools);
+    let (messages, request_tools) = match dialect {
+        DsDialect::V4 => (v4_messages(&request.messages), request.listed_tools()),
+        DsDialect::V41 => (
+            Cow::Borrowed(request.messages.as_slice()),
+            request.initial_tools(),
+        ),
+    };
+    let messages = messages.as_ref();
+    let tool_context = &request.tool_context;
+    let synthetic_tool_system = needs_synthetic_tool_system(messages, request_tools);
     let drop_thinking = request.parse_template_bool("drop_thinking")?.unwrap_or(true)
-        && !rendered_tools_present(request, request_tools);
-    let drop_historical_developers = thinking_mode == ThinkingMode::Thinking && drop_thinking;
+        && !rendered_tools_present(messages, request_tools);
     if dialect == DsDialect::V41 {
         // As deepseek-recipe: V4.1 lists deferred tools only once a tool
         // search result references them, so at least one tool, request-level
         // or message-scoped, must be listed.
-        if !request.tools().is_empty() && request.tools().iter().all(is_deferred) {
+        if !request.listed_tools().is_empty() && request.listed_tools().iter().all(is_deferred) {
             return Err(Error::AllToolsDeferred);
         }
     }
-    let last_user_like_message_index = (0..request.messages.len())
-        .rev()
-        .find(|&index| starts_user_turn(&request.messages, index, index, dialect));
-    let last_user_render_index = find_last_user_render_index(
-        request.messages.as_slice(),
-        synthetic_tool_system,
-        drop_historical_developers,
-        last_user_like_message_index,
-        dialect,
-    );
-    let mut out = DsPromptWriter::new(tokenizer);
+    let last_user_render_index =
+        find_last_user_render_index(messages, synthetic_tool_system, dialect);
+    let mut out = PromptWriter::new(tokenizer);
     out.control(BOS_TOKEN);
     let mut media_order = Vec::new();
     if dialect == DsDialect::V41
         && (thinking_mode == ThinkingMode::Thinking
             || synthetic_tool_system
-            || matches!(request.messages.first(), Some(ChatMessage::System { .. })))
+            || matches!(
+                messages.first(),
+                Some(
+                    ChatMessage::System { .. }
+                        | ChatMessage::Developer { .. }
+                        | ChatMessage::ToolDeclaration { .. }
+                )
+            ))
     {
         out.control(SYSTEM_SP_TOKEN);
     }
@@ -160,23 +213,25 @@ pub(super) fn render_request_with_media_order(
         out.control(&reasoning_effort_prompt);
     }
 
-    let mut request_tools_attached = false;
+    // Whether the tool instructions are already in the prompt: request tools
+    // are listed before any later tool declaration.
+    let mut tools_introduced = !request_tools.is_empty();
     let mut render_index = 0isize;
     if synthetic_tool_system {
-        render_system_message(&mut out, None, request_tools, dialect, &mut media_order)?;
-        request_tools_attached = true;
+        render_system_message(
+            &mut out,
+            tool_context,
+            None,
+            request_tools,
+            dialect,
+            &mut media_order,
+        )?;
         render_index += 1;
     }
 
     let mut last_tool_call_order = HashMap::new();
-    for (message_index, message) in request.messages.iter().enumerate() {
-        if is_following_user_content(request.messages.as_slice(), message_index) {
-            continue;
-        }
-
-        if drop_historical_developers
-            && is_historical_developer(message, message_index, last_user_like_message_index)
-        {
+    for (message_index, message) in messages.iter().enumerate() {
+        if is_following_user_content(messages, message_index) {
             continue;
         }
 
@@ -184,38 +239,50 @@ pub(super) fn render_request_with_media_order(
         render_index += 1;
 
         match message {
-            ChatMessage::System { content } => {
+            ChatMessage::System { .. }
+            | ChatMessage::Developer { .. }
+            | ChatMessage::ToolDeclaration { .. } => {
+                // As deepseek-recipe, V4.1 renders a developer message as a
+                // system turn (V4 has none left: `v4_messages`). One that
+                // opens the conversation takes the request tools; otherwise
+                // the synthetic tool system took them.
                 if dialect == DsDialect::V41 && current_render_index > 0 {
                     out.control(SYSTEM_SP_TOKEN);
                 }
-                let tools = if !request_tools_attached {
-                    request_tools_attached = true;
+                let tools = if current_render_index == 0 {
                     request_tools
                 } else {
                     &[]
                 };
                 render_system_message(
                     &mut out,
-                    Some((message_index, content)),
+                    tool_context,
+                    message.content().map(|content| (message_index, content)),
                     tools,
                     dialect,
                     &mut media_order,
                 )?;
-            }
-            ChatMessage::Developer { content, tools } => {
-                render_developer_message(
-                    &mut out,
-                    message_index,
-                    content,
-                    tools.as_deref().unwrap_or(&[]),
-                    dialect,
-                    &mut media_order,
-                )?;
+                if let ChatMessage::ToolDeclaration { tools, .. } = message {
+                    // Deferred tools wait for a tool search result, as
+                    // request tools do.
+                    let listed = tools.iter().filter(|tool| !is_deferred(tool)).collect::<Vec<_>>();
+                    if !listed.is_empty() && tools_introduced {
+                        write_tool_schema_lines(&mut out, listed)?;
+                    } else if !listed.is_empty() {
+                        // With no request tools, the first declaration also
+                        // carries the tool instructions the tool parser
+                        // expects; deepseek-recipe always has request tools.
+                        out.control("\n\n");
+                        render_tools(&mut out, tools, dialect)?;
+                        tools_introduced = true;
+                    }
+                }
             }
             ChatMessage::User { .. } | ChatMessage::ToolResponse { .. } => {
                 render_user_content_block(
                     &mut out,
-                    request.messages.as_slice(),
+                    messages,
+                    tool_context,
                     message_index,
                     &last_tool_call_order,
                     dialect,
@@ -226,13 +293,26 @@ pub(super) fn render_request_with_media_order(
                 }
             }
             ChatMessage::Assistant { content } => {
+                // An assistant turn after another entry opens with the
+                // assistant token, as deepseek-recipe writes it, also after
+                // the synthetic tool system or another assistant turn (both
+                // appear when V4 drops a message). One that opens
+                // the conversation keeps Python's bare form.
+                if current_render_index > 0 {
+                    write_assistant_transition(
+                        &mut out,
+                        thinking_mode,
+                        drop_thinking,
+                        current_render_index > last_user_render_index,
+                    );
+                }
                 // Mirror Python: thinking block (reasoning + </think>) is
                 // emitted whenever thinking is active and reasoning isn't
                 // dropped - i.e. drop_thinking is off OR this turn lies
                 // strictly after the last user turn.
                 let emit_thinking_block = thinking_mode == ThinkingMode::Thinking
                     && (!drop_thinking || current_render_index > last_user_render_index);
-                let append_eos = !(message_index + 1 == request.messages.len()
+                let append_eos = !(message_index + 1 == messages.len()
                     && request.chat_options.continue_final_message());
                 render_assistant_message(
                     &mut out,
@@ -256,32 +336,15 @@ pub(super) fn render_request_with_media_order(
                 return Err(Error::UnsupportedChatRole { role: role.clone() });
             }
         }
+    }
 
-        if is_user_like_entry(message, current_render_index as usize, dialect)
-            || (dialect == DsDialect::V4 && matches!(message, ChatMessage::System { .. }))
-        {
-            // Skip the opener only at the last rendered entry when
-            // add_generation_prompt is off. Inspect the next rendered
-            // entry, not the raw index: V4 merges trailing tool results.
-            let should_write_transition = match next_rendered_entry(
-                request.messages.as_slice(),
-                message_index,
-                drop_historical_developers,
-                last_user_like_message_index,
-            ) {
-                Some(ChatMessage::Assistant { .. }) => true,
-                None => request.chat_options.add_generation_prompt(),
-                Some(_) => false,
-            };
-            if should_write_transition {
-                write_assistant_transition(
-                    &mut out,
-                    thinking_mode,
-                    drop_thinking,
-                    current_render_index >= last_user_render_index,
-                );
-            }
-        }
+    // The generation prompt follows any last message but an assistant turn.
+    // Check the request's own messages: a trailing message that V4 drops
+    // still asks for it.
+    if request.chat_options.add_generation_prompt()
+        && !matches!(request.messages.last(), Some(ChatMessage::Assistant { .. }))
+    {
+        write_assistant_transition(&mut out, thinking_mode, drop_thinking, true);
     }
 
     Ok((out.finish()?, media_order))
@@ -353,45 +416,79 @@ fn invalid_v41_reasoning_effort() -> Error {
     )
 }
 
-/// Return whether request tools need a synthetic leading system entry.
-fn needs_synthetic_tool_system(request: &ChatRequest, request_tools: &[ChatTool]) -> bool {
+/// V4 has no developer turn. As deepseek-recipe converts a developer message
+/// for V4, its content becomes user content, joined with the user content
+/// next to it. One with no content renders nothing. A tool declaration is
+/// converted as the message its text is, and renders nothing without text: its
+/// tools are listed up front with the request tools
+/// (`ResolvedToolContext::listed_tools`).
+/// The returned messages keep neither. Dropping one shifts the message
+/// indices after it, which is safe because V4 addresses nothing by
+/// message index: it renders no media, the only index-addressed input.
+fn v4_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
+    let is_converted = |message: &ChatMessage| {
+        matches!(
+            message,
+            ChatMessage::Developer { .. } | ChatMessage::ToolDeclaration { .. }
+        )
+    };
+    if !messages.iter().any(is_converted) {
+        return Cow::Borrowed(messages);
+    }
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::Developer { content } if content.is_empty() => None,
+            ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::Developer,
+                        content,
+                    }),
+                ..
+            } => Some(ChatMessage::User {
+                content: content.clone(),
+            }),
+            // System text stays a system message.
+            ChatMessage::ToolDeclaration { text, .. } => text.clone().map(ChatMessage::from),
+            message => Some(message.clone()),
+        })
+        .collect()
+}
+
+/// Return whether request tools need a synthetic leading system entry: no
+/// system or developer message opens the conversation to take them. As
+/// deepseek-recipe lists tools before the conversation, a later system message
+/// does not take them.
+fn needs_synthetic_tool_system(messages: &[ChatMessage], request_tools: &[ChatTool]) -> bool {
     !request_tools.is_empty()
-        && !request
-            .messages
-            .iter()
-            .any(|message| matches!(message, ChatMessage::System { .. }))
+        && !matches!(
+            messages.first(),
+            Some(
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
+            )
+        )
 }
 
 /// Return whether any rendered message carries tool schemas.
-fn rendered_tools_present(request: &ChatRequest, request_tools: &[ChatTool]) -> bool {
-    !request_tools.is_empty()
-        || request.messages.iter().any(|message| {
-            matches!(
-                message,
-                ChatMessage::Developer {
-                    tools: Some(tools),
-                    ..
-                } if !tools.is_empty()
-            )
-        })
+fn rendered_tools_present(messages: &[ChatMessage], request_tools: &[ChatTool]) -> bool {
+    !request_tools.is_empty() || messages.iter().any(|message| message.declared_tools().is_some())
 }
 
 /// Find the last user-like turn after inline tool-response merging.
 fn find_last_user_render_index(
     messages: &[ChatMessage],
     synthetic_tool_system: bool,
-    drop_historical_developers: bool,
-    last_user_like_message_index: Option<usize>,
     dialect: DsDialect,
 ) -> isize {
     let mut render_index = isize::from(synthetic_tool_system);
     let mut last_user_index = -1;
 
-    for (message_index, message) in messages.iter().enumerate() {
-        if is_following_user_content(messages, message_index)
-            || (drop_historical_developers
-                && is_historical_developer(message, message_index, last_user_like_message_index))
-        {
+    for message_index in 0..messages.len() {
+        if is_following_user_content(messages, message_index) {
             continue;
         }
 
@@ -420,14 +517,18 @@ fn is_user_content_entry(message: &ChatMessage) -> bool {
     )
 }
 
-/// Return whether one rendered entry should be treated as user-like.
+/// Return whether one rendered entry should be treated as user-like: user
+/// content, or in V4.1 a system or developer turn after the first entry.
 fn is_user_like_entry(message: &ChatMessage, message_index: usize, dialect: DsDialect) -> bool {
-    matches!(
-        message,
-        ChatMessage::Developer { .. } | ChatMessage::User { .. } | ChatMessage::ToolResponse { .. }
-    ) || (dialect == DsDialect::V41
-        && message_index > 0
-        && matches!(message, ChatMessage::System { .. }))
+    is_user_content_entry(message)
+        || (dialect == DsDialect::V41
+            && message_index > 0
+            && matches!(
+                message,
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
+            ))
 }
 
 /// Return whether an entry starts a new user turn. In V4.1, tool results
@@ -448,53 +549,13 @@ fn starts_user_turn(
     is_user_like_entry(message, render_index, dialect)
 }
 
-/// Return whether a developer entry precedes another user-like turn.
-fn is_historical_developer(
-    message: &ChatMessage,
-    message_index: usize,
-    last_user_like_message_index: Option<usize>,
-) -> bool {
-    matches!(message, ChatMessage::Developer { .. })
-        && last_user_like_message_index.is_some_and(|last_index| message_index < last_index)
-}
-
-/// Return the next rendered message after `message_index`.
-///
-/// Skips merged user-content tails and dropped historical developers so the
-/// caller can tell a following assistant turn apart from the end of the
-/// conversation.
-fn next_rendered_entry(
-    messages: &[ChatMessage],
-    message_index: usize,
-    drop_historical_developers: bool,
-    last_user_like_message_index: Option<usize>,
-) -> Option<&ChatMessage> {
-    let mut next_index = message_index + 1;
-    while next_index < messages.len()
-        && (is_following_user_content(messages, next_index)
-            || (drop_historical_developers
-                && is_historical_developer(
-                    &messages[next_index],
-                    next_index,
-                    last_user_like_message_index,
-                )))
-    {
-        next_index += 1;
-    }
-
-    messages.get(next_index)
-}
-
 /// Render the tool preamble shown to the model for one DeepSeek dialect.
-fn render_tools(
-    out: &mut DsPromptWriter<'_>,
-    tools: &[ChatTool],
-    dialect: DsDialect,
-) -> Result<()> {
+fn render_tools(out: &mut PromptWriter<'_>, tools: &[ChatTool], dialect: DsDialect) -> Result<()> {
     let tool_calls_tag = dialect.tool_calls_tag();
     let invoke_tag = dialect.invoke_tag();
     let parameter_tag = dialect.parameter_tag();
-    out.control(&format!(
+    control!(
+        out,
         r#"## Tools
 
 You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<｜DSML｜{tool_calls_tag}>" block like the following:
@@ -518,7 +579,7 @@ Otherwise, output directly after </think> with tool calls or final response.
 ### Available Tool Schemas
 
 "#,
-    ));
+    );
 
     // V4.1 leaves deferred tools out until a tool search result references
     // them (`write_updated_tool_schemas`); V4 lists every tool, as
@@ -538,7 +599,7 @@ Otherwise, output directly after </think> with tool calls or final response.
 }
 
 /// Serialize one typed tool schema into the JSON shape embedded in the prompt.
-fn render_tool_schema(out: &mut DsPromptWriter<'_>, tool: &ChatTool) -> Result<()> {
+fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()> {
     out.ordinary(&json_dumps(&RenderedToolSchema {
         name: &tool.name,
         description: tool.description.as_deref(),
@@ -557,7 +618,7 @@ fn is_deferred(tool: &ChatTool) -> bool {
 /// turn with the referenced tools' schemas, as deepseek-recipe does for tools
 /// found by tool search. References keep their order, duplicates included.
 fn write_updated_tool_schemas(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     request: &ChatRequest,
     message_index: usize,
 ) -> Result<()> {
@@ -578,6 +639,15 @@ fn write_updated_tool_schemas(
         return Ok(());
     }
     out.control(SYSTEM_SP_TOKEN);
+    write_tool_schema_lines(out, tools)
+}
+
+/// V4.1: write the `### Updated Tool Schemas` block of a system turn, one
+/// schema per line, as deepseek-recipe renders a system message's tools.
+fn write_tool_schema_lines<'a>(
+    out: &mut PromptWriter<'_>,
+    tools: impl IntoIterator<Item = &'a ChatTool>,
+) -> Result<()> {
     out.control("\n\n### Updated Tool Schemas\n\n");
     for (index, tool) in tools.into_iter().enumerate() {
         if index > 0 {
@@ -590,37 +660,23 @@ fn write_updated_tool_schemas(
 
 /// Render a system turn, optionally followed by the V4 tool preamble.
 fn render_system_message(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: Option<(usize, &ChatContent)>,
     tools: &[ChatTool],
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
     if let Some((message_index, content)) = content {
-        write_chat_content(out, content, dialect, message_index, media_order)?;
+        write_chat_content(
+            out,
+            tool_context,
+            content,
+            dialect,
+            message_index,
+            media_order,
+        )?;
     }
-    if !tools.is_empty() {
-        out.control("\n\n");
-        render_tools(out, tools, dialect)?;
-    }
-    Ok(())
-}
-
-/// Developer messages are rendered as user-like turns with optional tools.
-fn render_developer_message(
-    out: &mut DsPromptWriter<'_>,
-    message_index: usize,
-    content: &ChatContent,
-    tools: &[ChatTool],
-    dialect: DsDialect,
-    media_order: &mut Vec<MediaPartSource>,
-) -> Result<()> {
-    if content.is_empty() {
-        bail_invalid_messages!("invalid DeepSeek developer message: empty content");
-    }
-
-    out.control(USER_SP_TOKEN);
-    write_chat_content(out, content, dialect, message_index, media_order)?;
     if !tools.is_empty() {
         out.control("\n\n");
         render_tools(out, tools, dialect)?;
@@ -630,8 +686,9 @@ fn render_developer_message(
 
 /// Render contiguous user and tool-response messages as one V4 user turn.
 fn render_user_content_block(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     tool_call_order: &HashMap<String, usize>,
     dialect: DsDialect,
@@ -648,7 +705,14 @@ fn render_user_content_block(
         }
         match &messages[message_index] {
             ChatMessage::User { content } => {
-                write_chat_content(out, content, dialect, message_index, media_order)?;
+                write_chat_content(
+                    out,
+                    tool_context,
+                    content,
+                    dialect,
+                    message_index,
+                    media_order,
+                )?;
             }
             ChatMessage::ToolResponse { .. } => {
                 let sorted_index = sorted_tool_indices
@@ -657,7 +721,14 @@ fn render_user_content_block(
                 let ChatMessage::ToolResponse { content, .. } = &messages[sorted_index] else {
                     unreachable!("sorted tool response index should reference a tool message");
                 };
-                write_tool_result(out, content, dialect, sorted_index, media_order)?;
+                write_tool_result(
+                    out,
+                    tool_context,
+                    content,
+                    dialect,
+                    sorted_index,
+                    media_order,
+                )?;
             }
             _ => unreachable!("user content block should only contain user content messages"),
         }
@@ -705,21 +776,29 @@ fn sorted_tool_response_indices(
 
 /// Render one tool response payload inside a V4 `<tool_result>` block.
 fn write_tool_result(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
     out.control("<tool_result>");
-    write_chat_content(out, content, dialect, message_index, media_order)?;
+    write_chat_content(
+        out,
+        tool_context,
+        content,
+        dialect,
+        message_index,
+        media_order,
+    )?;
     out.control("</tool_result>");
     Ok(())
 }
 
 /// Append the assistant transition token after a user-like or system turn.
 fn write_assistant_transition(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     opens_thinking: bool,
@@ -735,7 +814,7 @@ fn write_assistant_transition(
 /// Render one assistant turn, including optional reasoning, DSML tool calls,
 /// and the trailing EOS marker.
 fn render_assistant_message(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     emit_thinking_block: bool,
     append_eos: bool,
     content: &[AssistantContentBlock],
@@ -754,14 +833,14 @@ fn render_assistant_message(
 
     if has_tool_calls {
         let tool_calls_tag = dialect.tool_calls_tag();
-        out.control(&format!("\n\n<{DSML_TOKEN}{tool_calls_tag}>\n"));
+        control!(out, "\n\n<{DSML_TOKEN}{tool_calls_tag}>\n");
         for (index, tool_call) in content.tool_calls().enumerate() {
             if index > 0 {
                 out.control("\n");
             }
             render_tool_call(out, tool_call, dialect)?;
         }
-        out.control(&format!("\n</{DSML_TOKEN}{tool_calls_tag}>"));
+        control!(out, "\n</{DSML_TOKEN}{tool_calls_tag}>");
     }
 
     if append_eos {
@@ -772,16 +851,16 @@ fn render_assistant_message(
 
 /// Render one assistant tool call in DSML XML-like format.
 fn render_tool_call(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     tool_call: &AssistantToolCall,
     dialect: DsDialect,
 ) -> Result<()> {
     let invoke_tag = dialect.invoke_tag();
-    out.control(&format!("<{DSML_TOKEN}{invoke_tag} name=\""));
+    control!(out, "<{DSML_TOKEN}{invoke_tag} name=\"");
     out.ordinary(&tool_call.name);
     out.control("\">\n");
     encode_arguments_to_dsml(out, tool_call, dialect)?;
-    out.control(&format!("\n</{DSML_TOKEN}{invoke_tag}>"));
+    control!(out, "\n</{DSML_TOKEN}{invoke_tag}>");
     Ok(())
 }
 
@@ -790,7 +869,7 @@ fn render_tool_call(
 /// String values are emitted raw with `string="true"`, while all other JSON
 /// values are rendered with JSON syntax and `string="false"`.
 fn encode_arguments_to_dsml(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     tool_call: &AssistantToolCall,
     dialect: DsDialect,
 ) -> Result<()> {
@@ -804,6 +883,13 @@ fn encode_arguments_to_dsml(
                 Value::String(tool_call.arguments.clone()),
             )])
         });
+    // V4.1's reference encoding keeps the grounding tokens in argument keys
+    // and values, as in other replayed assistant text; V4 writes them as
+    // plain text, as deepseek-recipe does for both.
+    let write_text = |out: &mut PromptWriter<'_>, text: &str| match dialect {
+        DsDialect::V4 => out.ordinary(text),
+        DsDialect::V41 => out.assistant(text),
+    };
 
     let mut wrote_parameter = false;
     for (key, value) in &arguments {
@@ -812,8 +898,8 @@ fn encode_arguments_to_dsml(
         }
 
         let is_string = matches!(value, Value::String(_));
-        out.control(&format!("<{DSML_TOKEN}{parameter_tag} name=\""));
-        out.ordinary(key);
+        control!(out, "<{DSML_TOKEN}{parameter_tag} name=\"");
+        write_text(out, key);
         out.control(if is_string {
             "\" string=\"true\">"
         } else {
@@ -821,11 +907,11 @@ fn encode_arguments_to_dsml(
         });
 
         match value {
-            Value::String(value) => out.ordinary(value),
-            value => out.ordinary(&json_dumps(value)?),
+            Value::String(value) => write_text(out, value),
+            value => write_text(out, &json_dumps(value)?),
         }
 
-        out.control(&format!("</{DSML_TOKEN}{parameter_tag}>"));
+        control!(out, "</{DSML_TOKEN}{parameter_tag}>");
         wrote_parameter = true;
     }
 
@@ -838,17 +924,27 @@ fn encode_arguments_to_dsml(
 /// Content parts are joined by a blank line for every role, as the reference
 /// Chat Completions conversion joins content blocks, and a tool reference is
 /// written as the tool's name, as deepseek-recipe's Messages conversion does.
+/// V4 names only tools it lists: a message referencing any other tool gets
+/// the referenced tools' schema lines instead, never both.
 /// The V4.1 dialect inlines the image placeholder at each image part's
 /// position unconditionally (matching the Python encoding's
 /// `IMAGE_PLACEHOLDER`); other dialects reject multimodal parts.
 fn write_chat_content(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    match content {
+    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
+    let content = match dialect {
+        DsDialect::V4 if !content.tool_references().all(listed) => {
+            content.tool_references_as_schema_lines(tool_context)
+        }
+        DsDialect::V4 | DsDialect::V41 => Cow::Borrowed(content),
+    };
+    match content.as_ref() {
         ChatContent::Text(text) => out.ordinary(text),
         ChatContent::Parts(parts) => {
             for (index, part) in parts.iter().enumerate() {
@@ -857,7 +953,7 @@ fn write_chat_content(
                 }
                 match part {
                     ChatContentPart::ImageUrl { .. } if dialect == DsDialect::V41 => {
-                        out.image();
+                        out.control(DEEPSEEK_V41_IMAGE_PLACEHOLDER);
                         media_order.push(MediaPartSource {
                             message_index,
                             content_part_index: index,
@@ -873,7 +969,7 @@ fn write_chat_content(
 }
 
 /// Write all reasoning blocks in encounter order.
-fn write_assistant_reasoning(out: &mut DsPromptWriter<'_>, content: &[AssistantContentBlock]) {
+fn write_assistant_reasoning(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     for block in content {
         if let AssistantContentBlock::Reasoning { text } = block {
             out.assistant(text);
@@ -883,9 +979,9 @@ fn write_assistant_reasoning(out: &mut DsPromptWriter<'_>, content: &[AssistantC
 
 /// Write all visible assistant text blocks in encounter order, joined by a
 /// blank line like any other content parts.
-fn write_assistant_text(out: &mut DsPromptWriter<'_>, content: &[AssistantContentBlock]) {
+fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     let texts = content.iter().filter_map(|block| match block {
-        AssistantContentBlock::Text { text } => Some(text.as_str()),
+        AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
         _ => None,
     });
     for (index, text) in texts.enumerate() {

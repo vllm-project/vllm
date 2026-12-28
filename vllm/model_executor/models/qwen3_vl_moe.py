@@ -35,7 +35,6 @@ from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import (
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -59,8 +58,6 @@ from .qwen3_vl import (
     mrope_positions_factor,
 )
 from .utils import PPMissingLayer, StageMissingLayer, maybe_prefix
-
-logger = init_logger(__name__)
 
 
 class Qwen3VLMoeProcessingInfo(Qwen3VLProcessingInfo):

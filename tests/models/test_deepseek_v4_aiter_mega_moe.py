@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -38,6 +39,7 @@ def _make_experts(
     swiglu_limit=None,
     fuse_shared_expert=False,
     num_logical_experts=None,
+    top_k=2,
 ):
     monkeypatch.setattr(
         mega_moe_module,
@@ -52,7 +54,7 @@ def _make_experts(
     return DeepseekV4AiterMegaMoEExperts(
         vllm_config,
         num_experts=num_experts,
-        top_k=2,
+        top_k=top_k,
         hidden_size=HIDDEN,
         intermediate_size=intermediate_size,
         swiglu_limit=swiglu_limit,
@@ -189,7 +191,216 @@ def test_runtime_selected_by_max_tokens_across_dp(
     )
     # Every rank must take the same runtime, so a small local batch still gets
     # the prefill runtime when another DP rank is over the decode capacity.
-    assert experts.select_runtime(4) == expected
+    runtime, max_tokens = experts.select_runtime(4)
+    assert runtime == expected
+    # The route hint is the EP-wide row count (the DP-group max), identical on
+    # every rank, not this rank's own local batch of 4.
+    assert max_tokens == max(tokens_across_dp)
+
+
+@pytest.mark.cpu_test
+def test_select_runtime_without_forward_context_passes_no_hint(monkeypatch):
+    # No forward context (TBO ubatch, plugin bridge, a step without DP
+    # metadata): select_runtime returns max_tokens=None, so forward keeps the
+    # staged route rather than guessing a row bound from the local batch.
+    experts = _make_experts(monkeypatch)
+    experts._runtimes = [(128, "decode"), (4096, "prefill")]
+    monkeypatch.setattr(mega_moe_module, "is_forward_context_available", lambda: False)
+    runtime, max_tokens = experts.select_runtime(64)
+    assert runtime == "decode"
+    assert max_tokens is None
+
+
+class _RouteRuntime:
+    """A MegaMoEV2 whose forward() picks its route from a max_tokens hint."""
+
+    small_m_mtpr = 512
+    large_m_available = True
+
+    def __init__(self):
+        self.selected_slot = None
+
+    def select_layer_state(self, slot):
+        self.selected_slot = slot
+
+    def forward(self, x, wts, ids, *, max_tokens=None, mask_invalid_slots=None):
+        self.forward_max_tokens = max_tokens
+        return x
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "max_tokens, capturing, expected",
+    [
+        # No row bound (no forward context): keep the staged route.
+        (None, False, {}),
+        # Decode-sized call, eager and captured: small-input route is captured.
+        (256, False, {"max_tokens": 256}),
+        (512, True, {"max_tokens": 512}),
+        # Prefill-sized call: hinted eagerly, but never while capturing a graph
+        # (the large-input route is not graph-captured).
+        (8192, False, {"max_tokens": 8192}),
+        (8192, True, {}),
+    ],
+)
+def test_route_hint(monkeypatch, max_tokens, capturing, expected):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    hint = DeepseekV4AiterMegaMoEExperts.route_hint(_RouteRuntime(), max_tokens)
+    assert hint == expected
+
+
+@pytest.mark.cpu_test
+def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
+    # forward() must pick this layer's large-input slot and pass the DP-group
+    # max row count as the route hint to the shared runtime.
+    experts = _make_experts(monkeypatch)
+    runtime = _RouteRuntime()
+    experts._capacities = [4096]
+    experts._runtimes = [(4096, runtime)]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mega_moe_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        mega_moe_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([8, 256]))
+        ),
+    )
+
+    hidden = torch.zeros(8, HIDDEN)
+    weights = torch.zeros(8, 2)
+    ids = torch.zeros(8, 2, dtype=torch.int32)
+    out = experts.forward(hidden, weights, ids)
+
+    assert out is hidden
+    assert runtime.selected_slot == experts.layer_slot
+    # Hint is the DP-group max (256), not this rank's local 8 rows.
+    assert runtime.forward_max_tokens == 256
+
+
+def _finalize_on_cpu(monkeypatch, experts):
+    """Run finalize_weights() on CPU: stub the AITER weight shuffles and the
+    fixed-slot config it imports, so only the capacity/runtime bookkeeping
+    under test runs."""
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_weight_a16w4",
+        lambda data, *a, **k: data,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_scale_a16w4",
+        lambda data, *a, **k: data,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        DeepseekV4AiterMegaMoEExperts, "_uses_fixed_slot", lambda self, cap: False
+    )
+    cfg = ModuleType("aiter.ops.flydsl.kernels.mega_moe.mega_moe_config")
+    cfg.FIXED_SLOT_MAX_MTPR = 255  # ty: ignore[missing-attribute]
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+        "aiter.ops.flydsl.kernels.mega_moe",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(
+        sys.modules, "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config", cfg
+    )
+    experts.finalize_weights()
+
+
+@pytest.mark.cpu_test
+def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
+    """The MTP/DSpark drafter's MoE layers are constructed -- and claim their
+    large-input slots -- only after the target's finalize_weights() has run,
+    but before any forward(). finalize_weights() must therefore not build the
+    shared runtime eagerly (which would freeze large_m_state_slots at the
+    target-only slot count); it is built lazily on first use instead."""
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_layer_slot_counts", {})
+    target = _make_experts(monkeypatch)
+    key = target._slot_group_key()
+    _finalize_on_cpu(monkeypatch, target)
+    # finalize_weights() only records capacities; it must not build a runtime,
+    # or the drafter's slot (claimed below) would be missed.
+    assert target._capacities == [target.max_num_tokens]
+    assert target._runtimes == []
+    slots_at_finalize = DeepseekV4AiterMegaMoEExperts._layer_slot_counts[key]
+
+    # Another layer of the same runtime shape is constructed, and claims a slot,
+    # after the target's weights are finalized but before the runtime is used.
+    drafter = _make_experts(monkeypatch)
+    assert drafter.layer_slot == target.layer_slot + 1
+    assert (
+        DeepseekV4AiterMegaMoEExperts._layer_slot_counts[key] == slots_at_finalize + 1
+    )
+
+    recorded_slot_counts = []
+    monkeypatch.setattr(
+        DeepseekV4AiterMegaMoEExperts,
+        "get_runtime",
+        lambda self, max_tok_per_rank: (
+            recorded_slot_counts.append(
+                (max_tok_per_rank, self._layer_slot_counts[self._slot_group_key()])
+            )
+            or "runtime"
+        ),
+    )
+    target._ensure_runtimes()
+    # Built lazily, the runtime sees the later layer's slot too -- not the
+    # frozen count from finalize time.
+    assert recorded_slot_counts == [(target.max_num_tokens, slots_at_finalize + 1)]
+    assert target._runtimes == [(target.max_num_tokens, "runtime")]
+
+    # A second call must not rebuild.
+    target._ensure_runtimes()
+    assert len(recorded_slot_counts) == 1
+
+
+@pytest.mark.cpu_test
+def test_get_runtime_passes_routed_and_slots(monkeypatch):
+    """get_runtime() must construct MegaMoEV2 with routed=True (else the fused
+    routes are never built) and large_m_state_slots sized from the shared-layer
+    count."""
+    calls = []
+
+    class FakeMegaMoEV2:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+    fake_mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe")
+    fake_mod.MegaMoEV2 = FakeMegaMoEV2  # ty: ignore[missing-attribute]
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.kernels.mega_moe", fake_mod)
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda: 0, raising=False
+    )
+
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_layer_slot_counts", {})
+    # Two layers share the runtime shape, so large_m_state_slots must be 2.
+    a = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    b = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    assert b.layer_slot == a.layer_slot + 1
+    # A drafter with a different runtime shape must NOT inflate the target's
+    # slot count (else its arena goes over budget and the route is dropped).
+    drafter = _make_experts(monkeypatch, num_experts=4, max_num_batched_tokens=128)
+    assert drafter.layer_slot == 0
+    b.get_runtime(128)
+
+    assert len(calls) == 1
+    assert calls[0]["routed"] is True
+    assert calls[0]["large_m_state_slots"] == 2
+    assert "small_m_mtprs" not in calls[0]
 
 
 @pytest.mark.cpu_test
@@ -258,9 +469,14 @@ def _eplb_reference(ids, l2p, replica_count, num_unpadded, record, num_physical)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
+# top_k 3 and 6 pad the [BLOCK_M, TOPK_P2] tile like the DSpark draft and target
+# layers of DeepSeek-V4.1-Flash.
+@pytest.mark.parametrize("top_k", [2, 3, 6])
 @pytest.mark.parametrize("fuse_shared_expert", [False, True])
 @pytest.mark.parametrize("record", [False, True])
-def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, record):
+def test_eplb_place_experts_matches_reference(
+    monkeypatch, fuse_shared_expert, record, top_k
+):
     # 384 logical + 16 redundant experts over 8 ranks: 50 routed slots a rank.
     num_logical, num_physical, ep_size, ep_rank = 384, 400, 8, 3
     experts = _make_experts(
@@ -270,6 +486,7 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
         num_experts=num_physical,
         num_logical_experts=num_logical,
         fuse_shared_expert=fuse_shared_expert,
+        top_k=top_k,
     )
     # Logical 0..15 have a second replica in the redundant slots 384..399.
     replica_count = torch.ones(num_logical, dtype=torch.int64, device="cuda")
@@ -278,16 +495,32 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
     l2p[:, 0] = torch.arange(num_logical, device="cuda")
     l2p[:16, 1] = torch.arange(384, 400, device="cuda")
     load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
+    assert experts.router_eplb_args() is None
     experts.set_eplb_state(0, load[None], l2p[None], replica_count[None])
     num_tokens, num_unpadded = 37, 30
-    experts.eplb_state.should_record_tensor = torch.tensor(record, device="cuda")
-    experts.eplb_state.num_unpadded_tokens_tensors = [
+    state = experts.eplb_state
+    state.should_record_tensor = torch.tensor(record, device="cuda")
+    state.num_unpadded_tokens_tensors = [
         torch.tensor(num_unpadded, dtype=torch.int32, device="cuda")
     ]
+    # The router may place the routes only where `place_experts` would do
+    # nothing but the mapping, with the current ubatch's unpadded count.
+    args = experts.router_eplb_args()
+    if fuse_shared_expert:
+        assert args is None
+    else:
+        expected_args = (
+            state.logical_to_physical_map,
+            state.logical_replica_count,
+            state.expert_load_view,
+            state.should_record_tensor,
+            state.num_unpadded_tokens_tensors[0],
+        )
+        assert all(a is b for a, b in zip(args, expected_args, strict=True))
 
-    ids = torch.randint(0, 16, (num_tokens, 2), device="cuda", dtype=torch.int32)
+    ids = torch.randint(0, 16, (num_tokens, top_k), device="cuda", dtype=torch.int32)
     ids[::5, 1] = -1
-    weights = torch.rand(num_tokens, 2, device="cuda")
+    weights = torch.rand(num_tokens, top_k, device="cuda")
     out_weights, out_ids = experts.place_experts(weights, ids)
 
     physical, expected_load = _eplb_reference(
@@ -308,6 +541,21 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
     torch.testing.assert_close(
         out_weights, torch.cat([weights, torch.ones(num_tokens, 1, device="cuda")], 1)
     )
+
+
+@pytest.mark.cpu_test
+def test_router_eplb_args_none_when_counting_experts(monkeypatch):
+    """Expert counting reads the logical ids `place_experts` receives, so the
+    router must not place the routes then."""
+    monkeypatch.setenv("VLLM_DSV41_EXPERT_COUNTS", "1")
+    experts = _make_experts(monkeypatch, num_experts=4, num_logical_experts=4)
+    experts.set_eplb_state(
+        0,
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.arange(4)[None, :, None],
+        torch.ones(1, 4, dtype=torch.int64),
+    )
+    assert experts.router_eplb_args() is None
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
@@ -346,7 +594,8 @@ def test_mega_moe_routing_matches_reference(
 
     captured = {}
 
-    def experts(x, topk_weights, topk_ids):
+    def experts(x, topk_weights, topk_ids, placed):
+        assert not placed
         captured["weights"], captured["ids"] = topk_weights, topk_ids
         return 2 * x
 
@@ -375,6 +624,7 @@ def test_mega_moe_routing_matches_reference(
 
     scores = torch.nn.functional.softplus(x.float() @ moe.gate.weight.t()).sqrt()
     if hash_routing:
+        assert moe.gate.tid2eid is not None
         expected_ids = moe.gate.tid2eid[input_ids].long()
     else:
         expected_ids = (scores + moe.gate.e_score_correction_bias).topk(top_k).indices
