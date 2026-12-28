@@ -228,7 +228,6 @@ else:
         timeout=90,
     )
     assert result.returncode == 0, result.stderr
-    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
