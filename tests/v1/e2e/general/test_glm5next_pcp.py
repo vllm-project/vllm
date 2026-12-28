@@ -7,10 +7,11 @@ import os
 import pytest
 
 from tests.models.utils import check_logprobs_close
-from tests.utils import create_new_process_for_each_test
+from tests.utils import multi_gpu_test
+from vllm.platforms import current_platform
 
 
-@pytest.mark.distributed(num_gpus=8)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Kpool PCP requires CUDA")
 @pytest.mark.parametrize(
     ("tp_size", "pcp_size", "graph_mode", "num_spec"),
     [
@@ -18,7 +19,7 @@ from tests.utils import create_new_process_for_each_test
         (2, 4, "FULL_AND_PIECEWISE", 3),
     ],
 )
-@create_new_process_for_each_test()
+@multi_gpu_test(num_gpus=8)
 def test_glm5next_pcp_matches_tp(
     vllm_runner, tp_size: int, pcp_size: int, graph_mode: str, num_spec: int
 ):
