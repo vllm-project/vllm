@@ -1034,3 +1034,317 @@ def test_parking_a_re_admitted_request_keeps_the_first_claim():
     assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before + len(
         recomputed
     )
+
+
+LOCAL_TOKENS = 1536
+MIXED_TOKENS = 3088
+MIXED_BLOCKS = 192
+EXTERNAL_START = 96
+
+
+def block_refs(scheduler: Scheduler) -> dict[int, int]:
+    pool = scheduler.kv_cache_manager.block_pool
+    return {block.block_id: block.ref_cnt for block in pool.blocks}
+
+
+def deliver_ranks(scheduler: Scheduler, *rank_kwargs: dict) -> None:
+    outputs = [rank_output(**kwargs) for kwargs in rank_kwargs]
+    step_output(scheduler, aggregated(*outputs).kv_connector_output)
+
+
+def deliver_terminal(scheduler: Scheduler, req_id: str, generation: int) -> None:
+    kv = {
+        "finished_recving": {req_id},
+        "finished_recving_generations": {req_id: generation},
+    }
+    deliver_ranks(scheduler, kv, kv)
+
+
+def mixed_async_hit(
+    scheduler: Scheduler,
+) -> tuple[Request, list[int], int]:
+    r0 = create_request(
+        request_id=0,
+        num_tokens=LOCAL_TOKENS,
+        common_prefix_len=LOCAL_TOKENS,
+        max_tokens=1,
+    )
+    hit_connector(scheduler, [])
+    scheduler.add_request(r0)
+    step_output(scheduler)
+    r1 = create_request(
+        request_id=1,
+        num_tokens=MIXED_TOKENS,
+        common_prefix_len=LOCAL_TOKENS,
+    )
+    hit_connector(scheduler, [(r1, LOCAL_TOKENS)])
+    scheduler.add_request(r1)
+    step_output(scheduler)
+    assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (blocks,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    assert len(blocks) == MIXED_BLOCKS
+    assert scheduler._req_transfer_claim[r1.request_id] == LOCAL_TOKENS
+    assert scheduler._req_transfer_claim_extent[r1.request_id] == 2 * LOCAL_TOKENS
+    return r1, list(blocks), scheduler._req_transfer_generation[r1.request_id]
+
+
+def retired_then_current_attempt(
+    scheduler: Scheduler,
+) -> tuple[Request, int, int]:
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    g1 = scheduler._req_transfer_generation[r1.request_id]
+    scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+    deliver_terminal(scheduler, r1.request_id, g1)
+    assert r1.request_id not in scheduler.requests
+    r2 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r2])
+    g2 = scheduler._req_transfer_generation[r2.request_id]
+    assert g2 > g1
+    return r2, g1, g2
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute", "repair"])
+def test_abort_after_mixed_hit_quarantines_only_the_external_extent(policy):
+    scheduler = make_scheduler(kv_load_failure_policy=policy)
+    r1, blocks, generation = mixed_async_hit(scheduler)
+    free_before = free_blocks(scheduler)
+    assert all(block_refs(scheduler)[bid] == 1 for bid in blocks)
+    scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+    assert r1.status == RequestStatus.FINISHED_ABORTED
+    assert r1.request_id in scheduler._aborted_kv_loads
+    assert table(scheduler, r1) == set(blocks)
+    assert free_blocks(scheduler) == free_before
+    deliver_ranks(
+        scheduler,
+        {"load_attestations": [non_terminal(r1, generation, 0, failed=1)]},
+        {},
+    )
+    parked = scheduler._parked_async_claims[r1.request_id]
+    assert parked.permanent
+    assert {block.block_id for block in parked.blocks} == set(blocks[EXTERNAL_START:])
+    assert parked.generation == generation
+    assert r1.request_id not in scheduler.requests
+    assert r1.request_id not in scheduler._aborted_kv_loads
+    after = block_refs(scheduler)
+    assert all(after[bid] == 0 for bid in blocks[:EXTERNAL_START])
+    assert all(after[bid] > 0 for bid in blocks[EXTERNAL_START:])
+    assert free_blocks(scheduler) == free_before + EXTERNAL_START
+    deliver_terminal(scheduler, r1.request_id, generation)
+    assert scheduler._parked_async_claims[r1.request_id] is parked
+    assert free_blocks(scheduler) == free_before + EXTERNAL_START
+
+
+def test_matching_terminal_after_abort_releases_the_mixed_claim_once():
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r1, blocks, generation = mixed_async_hit(scheduler)
+    free_before = free_blocks(scheduler)
+    scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+    deliver_terminal(scheduler, r1.request_id, generation + 100)
+    assert r1.request_id in scheduler._aborted_kv_loads
+    assert free_blocks(scheduler) == free_before
+    deliver_terminal(scheduler, r1.request_id, generation)
+    assert r1.request_id not in scheduler.requests
+    assert all(block_refs(scheduler)[bid] == 0 for bid in blocks)
+    assert free_blocks(scheduler) == free_before + MIXED_BLOCKS
+    deliver_terminal(scheduler, r1.request_id, generation)
+    assert free_blocks(scheduler) == free_before + MIXED_BLOCKS
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute", "repair"])
+def test_stale_nonterminal_after_abort_of_a_newer_attempt_is_ignored(caplog, policy):
+    scheduler = make_scheduler(
+        kv_load_failure_policy=policy, enable_prefix_caching=False
+    )
+    r2, g1, g2 = retired_then_current_attempt(scheduler)
+    claim = table(scheduler, r2)
+    free_before = free_blocks(scheduler)
+    scheduler.finish_requests(r2.request_id, RequestStatus.FINISHED_ABORTED)
+    with caplog.at_level(logging.WARNING, logger="vllm.v1.core.sched.scheduler"):
+        deliver_ranks(
+            scheduler,
+            {"load_attestations": [non_terminal(r2, g1, 0, failed=1)]},
+            {},
+        )
+    assert not scheduler._parked_async_claims
+    assert r2.request_id in scheduler._aborted_kv_loads
+    assert r2.request_id in scheduler.requests
+    assert free_blocks(scheduler) == free_before
+    assert all(block_refs(scheduler)[bid] == 1 for bid in claim)
+    assert "stale non-terminal" in caplog.text
+    deliver_terminal(scheduler, r2.request_id, g2)
+    assert r2.request_id not in scheduler.requests
+    assert all(block_refs(scheduler)[bid] == 0 for bid in claim)
+    assert free_blocks(scheduler) == free_before + len(claim)
+    deliver_terminal(scheduler, r2.request_id, g2)
+    deliver_terminal(scheduler, r2.request_id, g1)
+    assert free_blocks(scheduler) == free_before + len(claim)
+
+
+def test_absent_stale_report_does_not_change_matching_terminal_release():
+    scheduler = make_scheduler(
+        kv_load_failure_policy="recompute", enable_prefix_caching=False
+    )
+    r2, _, g2 = retired_then_current_attempt(scheduler)
+    claim = table(scheduler, r2)
+    free_before = free_blocks(scheduler)
+    scheduler.finish_requests(r2.request_id, RequestStatus.FINISHED_ABORTED)
+    deliver_terminal(scheduler, r2.request_id, g2)
+    assert r2.request_id not in scheduler.requests
+    assert all(block_refs(scheduler)[bid] == 0 for bid in claim)
+    assert free_blocks(scheduler) == free_before + len(claim)
+    deliver_terminal(scheduler, r2.request_id, g2)
+    assert free_blocks(scheduler) == free_before + len(claim)
+
+
+def test_stale_nonterminal_never_quarantines_a_parked_claim():
+    scheduler = make_scheduler(
+        kv_load_failure_policy="repair", enable_prefix_caching=False
+    )
+    r2, g1, g2 = retired_then_current_attempt(scheduler)
+    claim = table(scheduler, r2)
+    free_before = free_blocks(scheduler)
+    early_report(scheduler, r2)
+    pass_the_bound(scheduler, r2)
+    assert r2.request_id in scheduler._parked_async_claims
+    parked = scheduler._parked_async_claims[r2.request_id]
+    assert not parked.permanent and parked.generation == g2
+    assert free_blocks(scheduler) == free_before
+    scheduler.finish_requests(r2.request_id, RequestStatus.FINISHED_ABORTED)
+    assert r2.request_id not in scheduler._req_transfer_generation
+    deliver_ranks(
+        scheduler,
+        {"load_attestations": [non_terminal(r2, g1, 0, failed=1)]},
+        {},
+    )
+    assert scheduler._parked_async_claims[r2.request_id] is parked
+    assert not scheduler._parked_async_claims[r2.request_id].permanent
+    assert all(block_refs(scheduler)[bid] > 0 for bid in claim)
+    deliver_terminal(scheduler, r2.request_id, g2)
+    assert r2.request_id not in scheduler._parked_async_claims
+    assert all(block_refs(scheduler)[bid] == 0 for bid in claim)
+
+
+def test_future_generation_nonterminal_after_abort_is_ignored():
+    scheduler = make_scheduler(
+        kv_load_failure_policy="recompute", enable_prefix_caching=False
+    )
+    r2, _, g2 = retired_then_current_attempt(scheduler)
+    free_before = free_blocks(scheduler)
+    scheduler.finish_requests(r2.request_id, RequestStatus.FINISHED_ABORTED)
+    deliver_ranks(
+        scheduler,
+        {"load_attestations": [non_terminal(r2, g2 + 100, 0, failed=1)]},
+        {},
+    )
+    assert not scheduler._parked_async_claims
+    assert r2.request_id in scheduler._aborted_kv_loads
+    assert free_blocks(scheduler) == free_before
+    deliver_terminal(scheduler, r2.request_id, g2)
+    assert r2.request_id not in scheduler.requests
+
+
+def mixed_retired_then_current_attempt(
+    scheduler: Scheduler,
+) -> tuple[Request, list[int], int, int]:
+    r1, _, g1 = mixed_async_hit(scheduler)
+    scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+    deliver_terminal(scheduler, r1.request_id, g1)
+    assert r1.request_id not in scheduler.requests
+    r2 = create_request(
+        request_id=1, num_tokens=MIXED_TOKENS, common_prefix_len=LOCAL_TOKENS
+    )
+    hit_connector(scheduler, [(r2, LOCAL_TOKENS)])
+    scheduler.add_request(r2)
+    step_output(scheduler)
+    assert r2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (blocks,) = scheduler.kv_cache_manager.get_block_ids(r2.request_id)
+    assert len(blocks) == MIXED_BLOCKS
+    g2 = scheduler._req_transfer_generation[r2.request_id]
+    assert g2 > g1
+    return r2, list(blocks), g1, g2
+
+
+@pytest.mark.parametrize("order", ["g1_first", "g2_first"])
+def test_two_nonterminal_reports_for_live_g2_are_order_independent(order):
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r2, blocks, g1, g2 = mixed_retired_then_current_attempt(scheduler)
+    free_before = free_blocks(scheduler)
+    stale = non_terminal(r2, g1, 0, failed=1)
+    current = non_terminal(r2, g2, 1, failed=1)
+    if order == "g1_first":
+        deliver_ranks(
+            scheduler,
+            {"load_attestations": [stale]},
+            {"load_attestations": [current]},
+        )
+    else:
+        deliver_ranks(
+            scheduler,
+            {"load_attestations": [current]},
+            {"load_attestations": [stale]},
+        )
+    parked = scheduler._parked_async_claims[r2.request_id]
+    assert parked.permanent and parked.generation == g2
+    assert {block.block_id for block in parked.blocks} == set(blocks[EXTERNAL_START:])
+    after = block_refs(scheduler)
+    assert all(after[bid] == 0 for bid in blocks[:EXTERNAL_START])
+    assert all(after[bid] > 0 for bid in blocks[EXTERNAL_START:])
+    assert free_blocks(scheduler) == free_before + EXTERNAL_START
+
+
+def test_duplicate_nonterminal_reports_and_healthy_peer():
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r2, blocks, _, g2 = mixed_retired_then_current_attempt(scheduler)
+    r3 = create_request(request_id=3, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r3, PROMPT)])
+    scheduler.add_request(r3)
+    step_output(scheduler)
+    peer_blocks = table(scheduler, r3)
+    g3 = scheduler._req_transfer_generation[r3.request_id]
+    free_before = free_blocks(scheduler)
+    first = non_terminal(r2, g2, 0, failed=1)
+    first.source_rank = 1
+    second = non_terminal(r2, g2, 1, failed=1)
+    second.source_rank = 0
+    peer = {
+        "finished_recving": {r3.request_id},
+        "finished_recving_generations": {r3.request_id: g3},
+    }
+    deliver_ranks(
+        scheduler,
+        {"load_attestations": [first], **peer},
+        {"load_attestations": [second], **peer},
+    )
+    parked = scheduler._parked_async_claims[r2.request_id]
+    assert parked.permanent and parked.generation == g2
+    assert {block.block_id for block in parked.blocks} == set(blocks[EXTERNAL_START:])
+    after = block_refs(scheduler)
+    assert all(after[bid] == 0 for bid in blocks[:EXTERNAL_START])
+    assert all(after[bid] > 0 for bid in blocks[EXTERNAL_START:])
+    assert free_blocks(scheduler) == free_before + EXTERNAL_START
+    assert all(after[bid] > 0 for bid in peer_blocks)
+    assert table(scheduler, r3) == peer_blocks
+    step_output(scheduler)
+    assert r3.status == RequestStatus.RUNNING
+
+
+@pytest.mark.parametrize("identity", [None, True])
+def test_missing_or_malformed_generation_fails_closed_on_current(identity):
+    scheduler = make_scheduler(
+        kv_load_failure_policy="recompute", enable_prefix_caching=False
+    )
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    claim = table(scheduler, r1)
+    deliver_ranks(
+        scheduler,
+        {"load_attestations": [non_terminal(r1, identity, 0, failed=1)]},
+        {},
+    )
+    parked = scheduler._parked_async_claims[r1.request_id]
+    assert parked.permanent
+    assert {block.block_id for block in parked.blocks} == claim
+    deliver_terminal(scheduler, r1.request_id, generation)
+    assert scheduler._parked_async_claims[r1.request_id] is parked

@@ -216,6 +216,10 @@ class Scheduler(SchedulerInterface):
     # Transfer-attempt generation of an async load aborted while its claim
     # is held for the terminal record; read by _update_from_kv_xfer_finished.
     _aborted_kv_load_generations: dict[str, int | None] = {}
+    # The aborted attempt's external claim and absolute prefix extent: kept
+    # beside the held blocks so a late quarantine retains only the range the
+    # transport may still write, never the request's local prefix.
+    _aborted_kv_load_extents: dict[str, tuple[int, int]] = {}
 
     def __init__(
         self,
@@ -828,6 +832,7 @@ class Scheduler(SchedulerInterface):
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
         self._aborted_kv_load_generations: dict[str, int | None] = {}
+        self._aborted_kv_load_extents: dict[str, tuple[int, int]] = {}
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
@@ -4588,9 +4593,15 @@ class Scheduler(SchedulerInterface):
                 # Keep the aborted attempt's identity beside the delayed
                 # blocks so its terminal record can be matched after
                 # _free_request drops the per-request bookkeeping.
-                self._aborted_kv_load_generations[request.request_id] = (
-                    self._req_transfer_generation.get(request.request_id)
+                req_id = request.request_id
+                self._aborted_kv_load_generations[req_id] = (
+                    self._req_transfer_generation.get(req_id)
                 )
+                claim = self._req_transfer_claim.get(req_id)
+                extent = self._req_transfer_claim_extent.get(req_id)
+                self._aborted_kv_load_extents.pop(req_id, None)
+                if claim and extent:
+                    self._aborted_kv_load_extents[req_id] = (claim, extent)
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
@@ -4655,6 +4666,7 @@ class Scheduler(SchedulerInterface):
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
         self._aborted_kv_load_generations.pop(request.request_id, None)
+        self._aborted_kv_load_extents.pop(request.request_id, None)
 
     @property
     def pause_state(self) -> PauseState:
@@ -5170,6 +5182,10 @@ class Scheduler(SchedulerInterface):
         start = end = None
         claim = self._req_transfer_claim.get(req_id)
         extent = self._req_transfer_claim_extent.get(req_id)
+        if (claim is None or extent is None) and req_id in self._aborted_kv_loads:
+            saved = self._aborted_kv_load_extents.get(req_id)
+            if saved is not None:
+                claim, extent = saved
         if claim and extent and len(self.kv_cache_config.kv_cache_groups) == 1:
             # [start, end) are the claim's blocks: the local hit is a whole
             # number of blocks and the external tokens follow it.
@@ -5188,8 +5204,11 @@ class Scheduler(SchedulerInterface):
         if released:
             self.kv_cache_manager.free_blocks(reversed(released))
         if parked:
+            generation = self._req_transfer_generation.get(req_id)
+            if generation is None and req_id in self._aborted_kv_loads:
+                generation = self._aborted_kv_load_generations.get(req_id)
             self._parked_async_claims[req_id] = _ParkedClaim(
-                parked, self._req_transfer_generation.get(req_id), permanent
+                parked, generation, permanent
             )
             if permanent:
                 logger.error(
@@ -5240,6 +5259,77 @@ class Scheduler(SchedulerInterface):
             logger.info("Resuming async KV loads: no parked claim remains")
         return True
 
+    def _non_terminal_attempt_matches(
+        self,
+        req_id: str,
+        expected_generation: int | None,
+        attestation: KVLoadAttestation,
+        context: str,
+    ) -> bool:
+        """Whether a non-terminal receive statement belongs to the active
+        attempt. A valid attempt generation other than the tracked one is a
+        stale or never-issued statement and is ignored, so it cannot quarantine
+        a newer attempt. A statement without a usable identity cannot be
+        attributed to a retired attempt, so it fails closed against the active
+        claim."""
+        reported = attestation.transfer_generation
+        if reported is None:
+            if expected_generation is not None and (
+                self._connector_echoes_attempt_identity()
+            ):
+                logger.error(
+                    "Non-terminal receive attestation for req=%s (%s) carries "
+                    "no transfer-attempt identity under a connector that "
+                    "declares attempt identity support; failing closed on the "
+                    "active attempt (expected %d)",
+                    req_id,
+                    context,
+                    expected_generation,
+                )
+            return True
+        if not isinstance(reported, int) or isinstance(reported, bool):
+            logger.error(
+                "Malformed transfer-attempt identity %r in a non-terminal "
+                "receive attestation for req=%s (%s); failing closed on the "
+                "active attempt",
+                reported,
+                req_id,
+                context,
+            )
+            return True
+        if expected_generation is None:
+            logger.error(
+                "Ignoring non-terminal receive attestation for req=%s (%s): "
+                "it names transfer attempt %d but no attempt is tracked",
+                req_id,
+                context,
+                reported,
+            )
+            return False
+        if reported != expected_generation:
+            if reported > expected_generation:
+                logger.error(
+                    "Ignoring non-terminal receive attestation for req=%s (%s): "
+                    "it names transfer attempt %d but the tracked attempt is %d "
+                    "(an identity the scheduler never issued for this attempt)",
+                    req_id,
+                    context,
+                    reported,
+                    expected_generation,
+                )
+            else:
+                logger.warning(
+                    "Ignoring stale non-terminal receive attestation for req=%s "
+                    "(%s): it names transfer attempt %d but the tracked attempt "
+                    "is %d",
+                    req_id,
+                    context,
+                    reported,
+                    expected_generation,
+                )
+            return False
+        return True
+
     def _quarantine_non_terminal_loads(
         self, attestations: list[KVLoadAttestation]
     ) -> set[str]:
@@ -5253,24 +5343,48 @@ class Scheduler(SchedulerInterface):
         errored: set[str] = set()
         if not self._evidence_state_initialized:
             return errored
-        by_request: dict[str, KVLoadAttestation] = {}
+        # Keep every statement per request and validate them all before any
+        # state changes: one stale attempt's report must neither mask nor
+        # quarantine another attempt's claim.
+        by_request: dict[str, list[KVLoadAttestation]] = {}
         for attestation in attestations:
-            by_request.setdefault(attestation.request_id, attestation)
+            by_request.setdefault(attestation.request_id, []).append(attestation)
+        targets: list[tuple[str, _ParkedClaim | None, bool, Request]] = []
         for req_id in sorted(by_request):
-            generation = by_request[req_id].transfer_generation
-            current = self._req_transfer_generation.get(req_id)
-            if generation is not None and current is not None and generation != current:
-                # A statement of an attempt the request has left behind.
-                logger.warning(
-                    "Ignoring a non-terminal receive attestation of attempt %s "
-                    "for req=%s (latest attempt is %s)",
-                    generation,
-                    req_id,
-                    current,
-                )
-                continue
             parked = self._parked_async_claims.get(req_id)
+            aborted_in_flight = req_id in self._aborted_kv_loads
             request = self.requests.get(req_id)
+            if parked is not None:
+                expected = parked.generation
+                context = "parked claim"
+            elif aborted_in_flight:
+                expected = self._aborted_kv_load_generations.get(req_id)
+                context = "aborted in-flight load"
+            else:
+                expected = self._req_transfer_generation.get(req_id)
+                context = "waiting load"
+            if parked is None:
+                if request is None:
+                    continue
+                in_flight = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                if not in_flight and not aborted_in_flight:
+                    # No receive of the request is in flight: nothing to hold.
+                    logger.warning(
+                        "Ignoring a non-terminal receive attestation for req=%s: "
+                        "no load of the request is in flight",
+                        req_id,
+                    )
+                    continue
+            matched = False
+            for statement in by_request[req_id]:
+                if self._non_terminal_attempt_matches(
+                    req_id, expected, statement, context
+                ):
+                    matched = True
+            if matched:
+                assert request is not None or parked is not None
+                targets.append((req_id, parked, aborted_in_flight, request))
+        for req_id, parked, aborted_in_flight, request in targets:
             if parked is not None:
                 # Already off the allocator (the liveness bound got here
                 # first): the record it was waiting for will never come.
@@ -5285,18 +5399,7 @@ class Scheduler(SchedulerInterface):
                         len(parked.blocks),
                     )
                 continue
-            if request is None:
-                continue
-            in_flight = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-            aborted_in_flight = req_id in self._aborted_kv_loads
-            if not in_flight and not aborted_in_flight:
-                # No receive of the request is in flight: nothing to hold.
-                logger.warning(
-                    "Ignoring a non-terminal receive attestation for req=%s: no "
-                    "load of the request is in flight",
-                    req_id,
-                )
-                continue
+            assert request is not None
             self._park_async_claim(request, permanent=True)
             self._kv_transfer_req_ids.discard(req_id)
             self._req_transfer_attestations.pop(req_id, None)
@@ -5309,6 +5412,7 @@ class Scheduler(SchedulerInterface):
                 # Its blocks were kept for a record that will never come.
                 self._aborted_kv_loads.discard(req_id)
                 self._aborted_kv_load_generations.pop(req_id, None)
+                self._aborted_kv_load_extents.pop(req_id, None)
                 del self.requests[req_id]
                 continue
             # Exactly the bound's own transition, so the policy's disposition
