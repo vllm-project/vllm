@@ -127,7 +127,9 @@ def _run_init_ray(
         monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", env_value)
 
     parallel_config = ParallelConfig(
-        tensor_parallel_size=tp_size, placement_group=placement_group
+        tensor_parallel_size=tp_size,
+        distributed_executor_backend="ray",
+        placement_group=placement_group,
     )
     mock_pg = MagicMock()
     mock_ray = MagicMock()
