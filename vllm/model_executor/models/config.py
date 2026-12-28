@@ -1803,9 +1803,9 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             == "Qwen4MoeForConditionalGeneration"
             and _capture_sizes_unset(compilation_config)
         ):
-            from vllm.platforms.rocm import get_cdna_version
+            from vllm.platforms.rocm import on_gfx942
 
-            if get_cdna_version() == 3:
+            if on_gfx942():
                 compilation_config.max_prefill_cudagraph_capture_tokens = (
                     Qwen4ExpForConditionalGenerationConfig.GFX942_PREFILL_GRAPH_TOKENS
                 )

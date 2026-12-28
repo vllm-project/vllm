@@ -128,21 +128,21 @@ def test_qwen4_training_extraction_source(
 
 
 @pytest.mark.parametrize(
-    ("cdna_version", "user_limit", "expected"),
+    ("gfx942", "user_limit", "expected"),
     [
         pytest.param(
-            3,
+            True,
             None,
             Qwen4ExpForConditionalGenerationConfig.GFX942_PREFILL_GRAPH_TOKENS,
             id="gfx942",
         ),
-        pytest.param(4, None, None, id="gfx950"),
-        pytest.param(3, 1024, 1024, id="gfx942-user-limit"),
+        pytest.param(False, None, None, id="other-amd-gpu"),
+        pytest.param(True, 1024, 1024, id="gfx942-user-limit"),
     ],
 )
 def test_qwen4_moe_prefill_graph_limit(
     qwen4_model_config: ModelConfig,
-    cdna_version: int,
+    gfx942: bool,
     user_limit: int | None,
     expected: int | None,
 ) -> None:
@@ -157,7 +157,7 @@ def test_qwen4_moe_prefill_graph_limit(
         ),
     )
     # Importing the real module needs an AMD GPU.
-    rocm = SimpleNamespace(get_cdna_version=lambda: cdna_version)
+    rocm = SimpleNamespace(on_gfx942=lambda: gfx942)
     with (
         patch("vllm.platforms.current_platform.is_rocm", return_value=True),
         patch("vllm.platforms.current_platform.is_cpu", return_value=False),
