@@ -207,8 +207,8 @@ pytest -v -s tests/models/test_dsv41_mono_layers.py
 ```
 
 They give `11 passed, 11 skipped` and `14 passed, 12 skipped` there (the skips
-are gfx950's cases), in about 28 minutes and about an hour with a cold JIT
-cache. A node of fewer GPUs skips these twelve as "needs 8 GPUs":
+are gfx950's cases), in about 25 and 45 minutes with a cold JIT cache. A node
+of fewer GPUs skips these twelve as "needs 8 GPUs":
 
 - `test_mono_fast_build_matches_main_942`: the fast build against the
   256-CTA kernels on the same steps, digest by digest on every rank: every
