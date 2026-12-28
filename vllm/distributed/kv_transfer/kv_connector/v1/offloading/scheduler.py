@@ -575,8 +575,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         probe: _LookupProbe,
         results: dict[OffloadKey, LookupResult],
     ) -> int | None:
-        """End index of the hit run in `keys` from `first_needed_idx` on; chunks
-        below it are never stored. None if not converged."""
+        """Return the end of the hit run starting at `first_needed_idx`,
+        or None if the lookup has not converged."""
         if first_needed_idx >= len(keys):
             return len(keys)
         scan_keys = keys[first_needed_idx:]
@@ -603,6 +603,49 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     boundary = first_needed_idx + offset
                     break
         return None if defer_lookup else boundary
+
+    def _chunked_local_lookup(
+        self,
+        req_status: RequestOffloadState,
+        scan: _GroupScan,
+        group: GroupOffloadConfig,
+        req_context: ReqContext,
+        *,
+        fetch_gap: Callable[[int], None],
+        probe: _LookupProbe,
+        results: dict[OffloadKey, LookupResult],
+    ) -> int | None:
+        """Return the end index of the longest prefix with a nonempty load."""
+        end = len(scan.keys)
+        while end:
+            end_tokens = min(
+                scan.max_hit_size_tokens,
+                (scan.start_chunk_idx + end) * group.tokens_per_chunk,
+            )
+            window = group.load_window_size_in_chunks(end_tokens)
+            assert window is not None
+            if window == 0:
+                # A boundary is a hit only if another group has keys to load.
+                if any(
+                    start < cdiv(end_tokens, g.tokens_per_chunk)
+                    for g, _, start in self._load_ranges(req_status, end_tokens)
+                ):
+                    return end
+                end -= 1
+                continue
+
+            first = max(0, end - window)
+            if any(key not in results for key in scan.keys[first:end]):
+                fetch_gap(end_tokens)
+            hit = self._anchored_window_lookup(
+                scan.keys[:end], first, req_context, probe=probe, results=results
+            )
+            if hit is None or hit > first:
+                return hit
+            # The first offload chunk may straddle two attention chunks.
+            # Check the window at its left edge before accepting the shorter hit.
+            end = first
+        return 0
 
     def _initial_max_hit_size_tokens(
         self, req_status: RequestOffloadState, max_num_new_tokens: int | None
@@ -898,16 +941,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
         The first run may need a larger window for a partial rightmost chunk.
-        A zero initial window is a full hit.
         Returns 0 on miss, None if a lookup has not converged.
 
         `fetch_gap` fetches what a run ending at an index (in `keys`,
         exclusive) needs.
         """
-        if initial_window_size == 0:
-            # A chunked-local hit that ends on an attention chunk boundary
-            # reads none of these chunks.
-            return len(keys)
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
@@ -1089,6 +1127,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         probe=probe,
                         results=results,
                     )
+                elif issubclass(group_config.manager_cls, ChunkedLocalAttentionManager):
+                    num_hit_chunks = self._chunked_local_lookup(
+                        req_status,
+                        scan,
+                        group_config,
+                        req_context,
+                        fetch_gap=fetch_sliding_gap,
+                        probe=probe,
+                        results=results,
+                    )
                 else:
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
@@ -1099,41 +1147,24 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         candidate_end
                     )
                     assert initial_window is not None
-                    params = group_config.manager_config.params
-                    if (
-                        isinstance(params, ChunkedLocalAttentionManager.Params)
-                        and params.attention_chunk_size % tokens_per_chunk == 0
-                    ):
-                        # Only safe when attention_chunk_size is a multiple of
-                        # tokens_per_chunk: the loop does not revisit this group
-                        # after it shortens the hit, and alignment guarantees a
-                        # fallback still lands on an attention chunk boundary.
-                        num_hit_chunks = self._anchored_window_lookup(
-                            scan.keys,
-                            max(0, len(scan.keys) - initial_window),
-                            req_context,
-                            probe=probe,
-                            results=results,
-                        )
-                    else:
 
-                        def fetch_gap(
-                            end_idx: int,
-                            scan: _GroupScan = scan,
-                            tokens_per_chunk: int = tokens_per_chunk,
-                        ) -> None:
-                            fetch_sliding_gap(
-                                tokens_per_chunk * (scan.start_chunk_idx + end_idx)
-                            )
-
-                        num_hit_chunks = self._sliding_window_lookup(
-                            scan.keys,
-                            required_window,
-                            initial_window,
-                            fetch_gap=fetch_gap,
-                            probe=probe,
-                            results=results,
+                    def fetch_gap(
+                        end_idx: int,
+                        scan: _GroupScan = scan,
+                        tokens_per_chunk: int = tokens_per_chunk,
+                    ) -> None:
+                        fetch_sliding_gap(
+                            tokens_per_chunk * (scan.start_chunk_idx + end_idx)
                         )
+
+                    num_hit_chunks = self._sliding_window_lookup(
+                        scan.keys,
+                        required_window,
+                        initial_window,
+                        fetch_gap=fetch_gap,
+                        probe=probe,
+                        results=results,
+                    )
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary
 
