@@ -8,8 +8,8 @@ selection contract only (no GPU required):
 
 * `get_supported_head_sizes` advertises 512 so the backend is a candidate;
 * `supports_combination` admits 512 only on SM90, with a bf16 cache or an
-  fp8_ds_mla cache (zero RoPE slot), and `supports_mla_dims` only for rope-free
-  layers;
+  fp8_ds_mla cache (zero RoPE slot). That `supports_mla_dims` rejects 512 with
+  RoPE is tested in `test_attention_selector.py`;
 * adding 512 must NOT reorder the SM100 priority list for bf16, which is why
   the bf16 arm is restricted to SM90.
 """
@@ -18,7 +18,6 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
@@ -154,21 +153,6 @@ def test_quantized_ds_mla_formats_are_the_envelope_set():
 @pytest.mark.parametrize("kv_cache_dtype", NOPE_SM90_CACHE_DTYPES)
 def test_nope_512_sm90_accepted(kv_cache_dtype):
     assert _supports_combination(512, kv_cache_dtype, SM90) is None
-
-
-@pytest.mark.parametrize(
-    "kv_lora_rank,rope_dim,supported",
-    [(512, 0, True), (448, 64, False), (512, 64, True)],
-)
-def test_512_rows_only_when_rope_free(kv_lora_rank, rope_dim, supported):
-    dims = MLADims(
-        q_lora_rank=None,
-        kv_lora_rank=kv_lora_rank,
-        qk_nope_head_dim=256,
-        qk_rope_head_dim=rope_dim,
-        v_head_dim=256,
-    )
-    assert (FlashMLASparseBackend.supports_mla_dims(dims) is None) == supported
 
 
 @pytest.mark.parametrize("kv_cache_dtype", NOPE_SM90_CACHE_DTYPES)
