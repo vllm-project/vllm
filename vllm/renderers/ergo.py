@@ -218,6 +218,15 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         super().__init__(config, tokenizer)
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        return (
+            params.continue_final_message
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
