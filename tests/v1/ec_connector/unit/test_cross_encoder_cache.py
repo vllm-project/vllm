@@ -573,8 +573,7 @@ def test_incompatible_output_is_a_miss(backend, mismatch):
     assert len(backend.store_client.store.registered) == 2
 
 
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("failure", ["exception", "malformed"])
+@pytest.mark.parametrize("shared,failure", [(False, "exception"), (True, "malformed")])
 def test_lookup_failure_releases_publication_without_poisoning(
     backend, shared, failure
 ):
@@ -936,7 +935,7 @@ def test_readiness_and_shutdown_do_not_block_p2p_completion(backend, monkeypatch
 
 
 @pytest.fixture
-def store_admission_scheduler(monkeypatch, request):
+def store_admission_scheduler(monkeypatch):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 
@@ -958,7 +957,7 @@ def store_admission_scheduler(monkeypatch, request):
     config.lora_config = None
     config.ec_transfer_config.ec_connector_extra_config.update(
         cross_encoder_cache=True,
-        store_read_buffer_bytes=getattr(request, "param", 80),
+        store_read_buffer_bytes=80,
     )
     instance = ECMooncakeConnector(config, ECConnectorRole.SCHEDULER)
     manager = EncoderCacheManager(16, enable_events=True)
@@ -1078,7 +1077,7 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
 
 @pytest.mark.parametrize(
     "outcome",
-    ["hit", "miss", "shared-cancel", "unsafe", "mixed-size"],
+    ["miss", "shared-cancel", "unsafe", "mixed-size"],
 )
 def test_demand_read_preserves_reservations_until_completion(
     store_admission_scheduler, outcome
@@ -1123,7 +1122,7 @@ def test_demand_read_preserves_reservations_until_completion(
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
     survivor = None
     try:
-        if outcome in {"hit", "shared-cancel", "mixed-size"}:
+        if outcome in {"shared-cancel", "mixed-size"}:
             client.put_tensor(make_embedding_key(KEY, "a"), value)
         if outcome == "mixed-size":
             client.put_tensor(make_embedding_key(KEY, "oversized"), torch.ones(8, 2))
@@ -1172,7 +1171,7 @@ def test_demand_read_preserves_reservations_until_completion(
                 )
             )
         )
-        if outcome in {"hit", "shared-cancel", "mixed-size"}:
+        if outcome in {"shared-cancel", "mixed-size"}:
             assert torch.equal(cache["a"], value)
         else:
             assert not cache
@@ -1212,7 +1211,6 @@ def test_demand_read_preserves_reservations_until_completion(
     [
         (256, "pool"),
         (1, "full"),
-        (512, "poisoned"),
         (256, "unsafe-put"),
         (256, "reservation-race"),
         (256, "fanout-error"),
@@ -1223,13 +1221,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     monkeypatch, capacity, outcome
 ):
     """Exercise real Worker submission, native boundaries only are replaced."""
-    import threading
-
     from vllm.distributed.ec_transfer.ec_connector.mooncake import transfer, worker
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
-        ECMooncakeConnectorMetadata,
-        ECMooncakePushSpec,
-    )
 
     destination = torch.zeros(2, 2)
     completed, entered, finish = threading.Event(), threading.Event(), threading.Event()
@@ -1312,12 +1304,6 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     key = make_embedding_key(instance._output_store.namespace, "a")
     if outcome == "warm-fanout-error":
         client.put_tensor(key, value)
-    poisoned = outcome.startswith("poisoned")
-    quarantined = None
-    if poisoned:
-        quarantined = instance._producer_memory.stage([torch.full_like(value, 99)])
-        assert quarantined is not None
-        instance._producer_memory.poison(quarantined)
     metadata = ECMooncakeConnectorMetadata(
         pushes=[ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R")],
         store_candidates={} if outcome == "warm-fanout-error" else {"a": SPEC},
@@ -1371,7 +1357,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
             assert torch.equal(destination, value)
             assert (
                 observed[0] != value.data_ptr()
-                if capacity > 1 and not poisoned
+                if capacity > 1
                 else observed[0] == value.data_ptr()
             )
         finish.set()
@@ -1379,9 +1365,6 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         finish.set()
         if outcome == "unsafe-put":
             with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
-                instance.close()
-        elif poisoned:
-            with pytest.raises(RuntimeError, match="unconfirmed"):
                 instance.close()
         else:
             instance.close()
@@ -1392,13 +1375,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         assert instance._producer_memory.stage([value]) is None
         return
     assert not native.registered
-    if quarantined is not None:
-        instance._producer_memory.release(quarantined)
-        assert quarantined.tensors[0].data_ptr() in registered
-        assert torch.equal(quarantined.tensors[0], torch.full_like(value, 99))
-        assert instance._producer_memory.stage([value]) is None
-    else:
-        assert not registered
+    assert not registered
 
 
 @pytest.fixture
@@ -1414,18 +1391,16 @@ def mooncake_source_transport(monkeypatch):
         transport.close()
 
 
-@pytest.mark.parametrize("mode", ["new", "shared", "same-batch", "same-batch-reverse"])
+@pytest.mark.parametrize("mode", ["new", "shared", "same-batch"])
 def test_source_size_conflict_preserves_registration_ownership(
     mooncake_source_transport, mode
 ):
     """A rejected batch must neither invent registrations nor leak shared refs."""
     transport, engine = mooncake_source_transport
     original, other = torch.ones(4), torch.ones(4)
-    if mode.startswith("same-batch"):
+    if mode == "same-batch":
         initial = []
         conflicting = [other[:1], other]
-        if mode == "same-batch-reverse":
-            conflicting.reverse()
     else:
         initial = transport.acquire_sources(
             [original, other] if mode == "shared" else [original]

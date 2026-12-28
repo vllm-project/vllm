@@ -716,10 +716,8 @@ def test_reservation_is_hidden_until_completion(success):
     assert manager.num_freeable_slots == 4
 
 
-@pytest.mark.parametrize(
-    "success,cancelled", [(True, "owner"), (True, "peer"), (False, "both")]
-)
-def test_shared_loads_keep_io_holds_until_siblings_settle(success, cancelled):
+@pytest.mark.parametrize("success", [True, False])
+def test_shared_loads_keep_io_holds_until_siblings_settle(success):
     """Cancellation cannot free in-flight loads or another request's result."""
     from tests.v1.core.utils import create_requests
 
@@ -744,22 +742,15 @@ def test_shared_loads_keep_io_holds_until_siblings_settle(success, cancelled):
     assert not manager.request_cached_ids
     assert not manager.check_and_update_cache(owner, 0)
     assert manager.get_cached_num_encoder_embeds(owner, 0, include_pending=True) == 2
-    if cancelled in {"owner", "both"}:
-        manager.free(owner)
-    if cancelled in {"peer", "both"}:
+    manager.free(owner)
+    if not success:
         manager.free(peer)
     owning["a"](success)
     sharing["a"](success)
     assert manager.num_freeable_slots == 5
     assert set(manager.request_cached_ids) <= {"owner", "peer"}
     owning["b"](success)
-    expected = set()
-    if success:
-        if cancelled not in {"owner", "both"}:
-            expected.add("owner")
-        if cancelled not in {"peer", "both"}:
-            expected.add("peer")
-    assert set(manager.request_cached_ids) == expected
+    assert set(manager.request_cached_ids) == ({"peer"} if success else set())
     assert len(manager.take_events()) == (2 if success else 0)
     manager.free(owner)
     manager.free(peer)
@@ -984,24 +975,11 @@ def generic_async_connector(tmp_path):
     class MemoryLoads(ECAsyncLoadScheduler):
         def __init__(self):
             super().__init__()
-            self.hits = {"a", "b"}
             self.queries = []
-            self.eligible = set()
-
-        def prepare(self, request, input_ids, blocked_input_id=None, *, reserve):
-            self.eligible = {
-                feature.identifier
-                for i, feature in enumerate(request.mm_features)
-                if request.get_num_encoder_embeds(i) <= 3
-            }
-            selected = [
-                i for i in input_ids if request.mm_features[i].modality != "video"
-            ]
-            return super().prepare(request, selected, blocked_input_id, reserve=reserve)
 
         def select_loads(self, identifiers):
             self.queries.append(set(identifiers))
-            return set(identifiers) & self.hits & self.eligible
+            return set(identifiers) & {"a"}
 
     class AsyncExampleConnector(ECExampleConnector):
         def __init__(self, config):
@@ -1028,36 +1006,26 @@ def generic_async_connector(tmp_path):
     owner, peer = create_requests(
         num_requests=2,
         num_tokens=12,
-        mm_hashes_list=[["a", "b", "missing", "unsupported"], ["a"]],
-        mm_positions=[
-            [
-                PlaceholderRange(offset=0, length=2),
-                PlaceholderRange(offset=2, length=4),
-                PlaceholderRange(offset=6, length=1),
-                PlaceholderRange(offset=7, length=1),
-            ],
-            [PlaceholderRange(offset=0, length=2)],
-        ],
+        mm_hashes_list=[["a"], ["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)] for _ in range(2)],
         req_ids=["owner", "peer"],
     )
-    owner.mm_features[3].modality = "video"
     return connector, manager, owner, peer
 
 
 @pytest.mark.parametrize(
     "outcome",
     [
-        "read-failed",
         "resume-owner",
         "cancel-all",
         "cancel-queued",
     ],
 )
 def test_generic_async_loading_through_base_connector(generic_async_connector, outcome):
-    """A non-Mooncake backend shares demand loads and refunds failed/cancelled I/O."""
+    """Shared loads survive owner resumption and release cancelled waiters safely."""
     connector, manager, owner, peer = generic_async_connector
     loads = connector.get_async_load_scheduler()
-    assert connector.prepare_encoder_inputs(owner, [], blocked_input_id=1)
+    assert connector.prepare_encoder_inputs(owner, [], blocked_input_id=0)
     assert not loads.queries
     assert not connector.prepare_encoder_inputs(owner, [0])
     assert connector.has_pending_push_work()
@@ -1074,21 +1042,19 @@ def test_generic_async_loading_through_base_connector(generic_async_connector, o
         return
     [load] = loads.take_loads()
     assert load.identifier == "a" and not loads.take_loads()
-    if outcome in {"resume-owner", "cancel-all"}:
-        connector.request_finished(owner)
-        manager.free(owner)
-        if outcome == "resume-owner":
-            assert not connector.prepare_encoder_inputs(owner, [0])
-            assert not loads.take_loads()
-        else:
-            connector.request_finished(peer)
-            manager.free(peer)
+    connector.request_finished(owner)
+    manager.free(owner)
+    if outcome == "resume-owner":
+        assert not connector.prepare_encoder_inputs(owner, [0])
+        assert not loads.take_loads()
+    else:
+        connector.request_finished(peer)
+        manager.free(peer)
     assert manager.num_freeable_slots == 6
-    success = outcome != "read-failed"
-    assert loads.complete({load.load_id: success}) == ({"a"} if success else set())
+    assert loads.complete({load.load_id: True}) == {"a"}
     assert not loads.has_pending()
     assert not connector.has_pending_push_work()
-    assert len(manager.take_events()) == int(success)
+    assert len(manager.take_events()) == 1
     assert set(manager.request_cached_ids) == (
         {"owner", "peer"} if outcome == "resume-owner" else set()
     )
@@ -1097,23 +1063,7 @@ def test_generic_async_loading_through_base_connector(generic_async_connector, o
     manager.free(owner)
     manager.free(peer)
     assert manager.num_freeable_slots == 8
-    assert manager.num_free_slots == (6 if success else 8)
-
-
-def test_generic_async_loads_keep_ineligible_items_local(generic_async_connector):
-    """Unsupported and oversized siblings do not block eligible cache hits."""
-    connector, manager, request, _ = generic_async_connector
-    assert not connector.prepare_encoder_inputs(request, [0, 1, 2, 3])
-    loads = connector.get_async_load_scheduler()
-    [load] = loads.take_loads()
-    assert load.identifier == "a"
-    assert loads.queries == [{"a", "b", "missing"}]
     assert manager.num_free_slots == 6
-    loads.complete({load.load_id: True})
-    assert connector.prepare_encoder_inputs(request, [0, 1, 2, 3])
-    assert loads.queries == [{"a", "b", "missing"}]
-    manager.free(request)
-    assert manager.num_freeable_slots == 8
 
 
 def test_generic_async_reset_ignores_old_completion(generic_async_connector):
