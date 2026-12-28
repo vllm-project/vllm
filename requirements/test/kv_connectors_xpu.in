@@ -1,2 +1,4 @@
 # XPU KV connector test dependencies; NIXL itself is built into the XPU image.
-lmcache==0.5.8
+# The XPU build of lmcache (SYCL kernels, no CUDA dependencies) is not on PyPI.
+--find-links https://github.com/LMCache/LMCache/releases/expanded_assets/v0.5.8-xpu
+lmcache==0.5.8+xpu
