@@ -188,9 +188,12 @@ All related code is under `vllm/distributed/ec_transfer`.
 Connectors can reuse `ECAsyncLoadScheduler` from
 `vllm.distributed.ec_transfer.ec_connector.async_loading` without depending on
 Mooncake or SSD storage. Override `ECConnectorBase.get_async_load_scheduler()`
-to return the scheduler-side coordinator. Its backend implements
-`describe_input()` and `lookup()`, and may restrict admission with `can_load()`.
-Unsupported inputs and misses continue through local encoding.
+to return the scheduler-side coordinator. Implement `lookup(identifiers)` to
+return loadable hits. Input filtering, output specifications and transport
+limits belong to the connector; a connector may prepare private metadata before
+calling the coordinator's `prepare()`. Unsupported inputs and misses continue
+through local encoding. The common coordinator stores identifiers and task
+lifecycle state, without requiring tensor specifications.
 
 The Base implementation binds the EncoderCacheManager's query and reservation
 callbacks and prepares only core-selected inputs. The coordinator deduplicates

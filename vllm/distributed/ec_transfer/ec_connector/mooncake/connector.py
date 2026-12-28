@@ -105,7 +105,7 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
 
-    def get_async_load_scheduler(self) -> ECAsyncLoadScheduler[Any] | None:
+    def get_async_load_scheduler(self) -> ECAsyncLoadScheduler | None:
         assert self._scheduler is not None
         return self._scheduler.get_async_load_scheduler()
 

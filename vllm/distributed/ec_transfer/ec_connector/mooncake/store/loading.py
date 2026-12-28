@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+    ECAsyncLoad,
     ECAsyncLoadScheduler,
     ECAsyncLoadWorker,
 )
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
-class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
+class StoreLoadScheduler(ECAsyncLoadScheduler):
     """Fit admitted Store reads into the registered CPU staging buffer."""
 
     def __init__(
@@ -41,19 +42,47 @@ class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
         self._buffer_bytes = buffer_bytes
         self._describe = describe
         self._lookup = lookup
+        self._specs: dict[str, TensorSpec] = {}
         self._ranges: dict[str, StoreLoadSpec] = {}
 
-    def describe_input(self, request: Request, input_id: int) -> TensorSpec | None:
-        return self._describe(request, input_id)
+    def prepare(
+        self,
+        request: Request,
+        input_ids: list[int],
+        blocked_input_id: int | None = None,
+    ) -> bool:
+        if blocked_input_id is not None and (
+            request.mm_features[blocked_input_id].identifier in self._entries
+        ):
+            input_ids = [*input_ids, blocked_input_id]
+        selected = []
+        try:
+            for i in input_ids:
+                spec = self._describe(request, i)
+                if spec is None:
+                    continue
+                key = request.mm_features[i].identifier
+                if key in self._specs and self._specs[key] != spec:
+                    raise ValueError("Conflicting encoder output specifications")
+                self._specs[key] = spec
+                selected.append(i)
+            return super().prepare(request, selected)
+        finally:
+            self._specs = {
+                key: spec for key, spec in self._specs.items() if key in self._entries
+            }
 
-    def lookup(self, expected: Mapping[str, TensorSpec]) -> set[str]:
-        return self._lookup(expected)
+    def lookup(self, identifiers: list[str]) -> set[str]:
+        expected = {key: self._specs[key] for key in identifiers}
+        return {
+            key
+            for key in self._lookup(expected)
+            if _MOONCAKE_TENSOR_HEADER.size + expected[key].nbytes <= self._buffer_bytes
+        }
 
-    def can_load(self, spec: TensorSpec) -> bool:
-        return _MOONCAKE_TENSOR_HEADER.size + spec.nbytes <= self._buffer_bytes
-
-    def discard_load(self, load_id: str) -> None:
-        self._ranges.pop(load_id, None)
+    def discard_load(self, load: ECAsyncLoad) -> None:
+        self._ranges.pop(load.load_id, None)
+        self._specs.pop(load.identifier, None)
 
     def metadata(self) -> dict[str, StoreLoadSpec]:
         active = sorted(self._ranges.values(), key=lambda spec: spec.offset)
@@ -61,7 +90,8 @@ class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
         for entry in self._entries.values():
             if entry.dispatched:
                 continue
-            size = _MOONCAKE_TENSOR_HEADER.size + entry.spec.nbytes
+            output = self._specs[entry.identifier]
+            size = _MOONCAKE_TENSOR_HEADER.size + output.nbytes
             offset = 0
             for other in active:
                 if offset + size <= other.offset:
@@ -71,7 +101,7 @@ class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
                 )
             if offset + size > self._buffer_bytes:
                 break
-            spec = StoreLoadSpec(entry.identifier, entry.spec, offset, entry.request_id)
+            spec = StoreLoadSpec(entry.identifier, output, offset, entry.request_id)
             self._ranges[entry.load_id] = starts[entry.load_id] = spec
             entry.dispatched = True
             active.append(spec)
@@ -80,6 +110,7 @@ class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
 
     def reset(self) -> None:
         super().reset()
+        self._specs.clear()
         self._ranges.clear()
 
 

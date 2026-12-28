@@ -845,10 +845,6 @@ def test_late_load_completion_does_not_restore_cancelled_request(reset):
 
 @pytest.fixture
 def generic_async_connector(tmp_path):
-    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
-        ECExampleConnector,
-    )
-
     from tests.config_utils import create_test_vllm_config
     from tests.v1.core.utils import create_requests
     from vllm.config import ECTransferConfig
@@ -859,24 +855,31 @@ def generic_async_connector(tmp_path):
         ECConnectorBase,
         ECConnectorRole,
     )
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import (
+        ECExampleConnector,
+    )
 
-    class MemoryLoads(ECAsyncLoadScheduler[int]):
+    class MemoryLoads(ECAsyncLoadScheduler):
         def __init__(self):
             super().__init__()
             self.hits = {"a", "b"}
             self.queries = []
+            self.eligible = set()
 
-        def describe_input(self, request, input_id):
-            if request.mm_features[input_id].modality == "video":
-                return None
-            return request.get_num_encoder_embeds(input_id)
+        def prepare(self, request, input_ids, blocked_input_id=None):
+            self.eligible = {
+                feature.identifier
+                for i, feature in enumerate(request.mm_features)
+                if request.get_num_encoder_embeds(i) <= 3
+            }
+            selected = [
+                i for i in input_ids if request.mm_features[i].modality != "video"
+            ]
+            return super().prepare(request, selected, blocked_input_id)
 
-        def lookup(self, expected):
-            self.queries.append(set(expected))
-            return expected.keys() & self.hits
-
-        def can_load(self, spec):
-            return spec <= 3
+        def lookup(self, identifiers):
+            self.queries.append(set(identifiers))
+            return set(identifiers) & self.hits & self.eligible
 
     class AsyncExampleConnector(ECExampleConnector):
         def __init__(self, config):

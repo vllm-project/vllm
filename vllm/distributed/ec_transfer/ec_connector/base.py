@@ -302,7 +302,7 @@ class ECConnectorBase(ABC):
         if (loads := self.get_async_load_scheduler()) is not None:
             loads.bind_encoder_cache_reservation(reserve)
 
-    def get_async_load_scheduler(self) -> "ECAsyncLoadScheduler[Any] | None":
+    def get_async_load_scheduler(self) -> "ECAsyncLoadScheduler | None":
         """Opt into shared async loading; report completion through this object.
 
         Call its `request_finished` on cancellation/finish and `reset` only after
