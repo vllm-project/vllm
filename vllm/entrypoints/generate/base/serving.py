@@ -257,12 +257,7 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
     async def _with_kv_transfer_rejection_cleanup(
         self,
         awaitable: Awaitable[_T],
-        request: (
-            ChatCompletionRequest
-            | CompletionRequest
-            | ResponsesRequest
-            | GenerateRequest
-        ),
+        request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
         raw_request: Request | None,
     ) -> _T:
         """Wrap a `create_*` coroutine so that, if it raises or returns an
