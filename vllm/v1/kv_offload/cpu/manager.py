@@ -222,7 +222,8 @@ class CPUOffloadingManager(OffloadingManager):
                 removed_keys.append(key)
             else:
                 chunk.invalidated = True
-                self._invalidation_epoch += 1
+                if chunk.is_ready:
+                    self._invalidation_epoch += 1
         self._add_removed_event(removed_keys)
         self._count_hint_keys(
             INVALIDATE_ACTION_TYPE,
