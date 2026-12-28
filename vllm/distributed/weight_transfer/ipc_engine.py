@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     PackedIpcConsumer,
+    local_rebuild_args,
     packed_ipc_producer,
 )
 from vllm.platforms import current_platform
@@ -148,16 +149,12 @@ class IPCWeightTransferEngine(
         """Return the physical-device key used in the trainer's handle map."""
         return str(current_platform.get_device_properties(self.device.index).uuid)
 
-    def _rebuild_ipc_tensor(self, args: tuple) -> torch.Tensor:
-        """Import a CUDA tensor on this worker's assigned device.
-
-        Plugins supply their native reconstruction and argument remapping here.
-        """
+    @staticmethod
+    def _rebuild_ipc_tensor(*args) -> torch.Tensor:
+        """Rebuild from IPC arguments already mapped to the worker's device."""
         from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
-        local_args = list(args)
-        local_args[6] = self.device.index
-        return rebuild_cuda_tensor(*local_args)
+        return rebuild_cuda_tensor(*args)
 
     def init_transfer_engine(self, init_info: IPCWeightTransferInitInfo) -> None:
         """Initialize the weight transfer mechanism. No data-plane rendezvous is
@@ -235,20 +232,13 @@ class IPCWeightTransferEngine(
         else:
             assert isinstance(update_info.ipc_handles, list)
             weights = []
-            physical_device_id, _ = self._local_gpu()
+            gpu_uuid, device_index = self._local_gpu()
             for name, ipc_handle in zip(
                 update_info.names,
                 update_info.ipc_handles,
             ):
-                if physical_device_id not in ipc_handle:
-                    raise ValueError(
-                        f"IPC handle not found for device key "
-                        f"{physical_device_id}. "
-                        f"Available UUIDs: {list(ipc_handle.keys())}"
-                    )
-
-                weight = self._rebuild_ipc_tensor(ipc_handle[physical_device_id])
-                weights.append((name, weight))
+                args = local_rebuild_args(ipc_handle, gpu_uuid, device_index)
+                weights.append((name, self._rebuild_ipc_tensor(*args)))
 
         self.model.load_weights(weights)
 

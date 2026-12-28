@@ -2358,15 +2358,15 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
     native_reduce = reductions.reduce_tensor
     exports: list[tuple] = []
 
-    def rebuild(args):
-        kind, index = args
-        assert kind == "cpu-handle"
-        fn, native_args = exports[index]
+    def rebuild(*args):
+        assert args[6] == 1
+        fn, native_args = exports[args[0]]
         return fn(*native_args)
 
     def registered_reduce(tensor):
+        # Keep storage out of the payload and put storage_device at offset 6.
         exports.append(native_reduce(tensor))
-        return rebuild, ("cpu-handle", len(exports) - 1)
+        return rebuild, (len(exports) - 1, None, None, None, None, None, 0)
 
     monkeypatch.setattr(reductions, "reduce_tensor", registered_reduce)
     monkeypatch.setattr(packed_tensor, "reduce_tensor", registered_reduce)
@@ -2378,23 +2378,13 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
         "current_stream",
         lambda device=None: torch.Stream(device="cpu"),
     )
-    native_record_stream = torch.Tensor.record_stream
-    monkeypatch.setattr(
-        torch.Tensor,
-        "record_stream",
-        lambda tensor, stream: (
-            None
-            if tensor.device.type == "cpu"
-            else native_record_stream(tensor, stream)
-        ),
-    )
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
 
     class Worker(IPCWeightTransferEngine):
+        _rebuild_ipc_tensor = staticmethod(rebuild)
+
         def _get_device_key(self):
             return "cpu-plugin"
-
-        def _rebuild_ipc_tensor(self, args):
-            return rebuild(args)
 
     class Trainer(IPCTrainerWeightTransferEngine):
         def _get_device_key(self):
@@ -2405,12 +2395,8 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
             torch.cpu.synchronize()
 
     class Recorder(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.received = {}
-
         def load_weights(self, weights):
-            self.received.update(weights)
+            received.update(weights)
 
     class Client(RecordingClient):
         def init_weight_transfer_engine(self, init_info):
@@ -2419,7 +2405,7 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
 
         def start_weight_update(self):
             super().start_weight_update()
-            model.received.clear()
+            received.clear()
             worker.start_weight_update()
 
         def update_weights(self, update_info):
@@ -2431,12 +2417,12 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
             worker.finish_weight_update()
 
     source_module = _module_with(("w", torch.arange(4, dtype=torch.float32)))
-    model = Recorder()
+    received = {}
     worker = Worker(
         WeightTransferConfig(backend="ipc"),
         VllmConfig(device_config=DeviceConfig(device="cpu")),
-        torch.device("cpu"),
-        model,
+        torch.device("cpu:1"),
+        Recorder(),
     )
     client = Client()
     trainer = Trainer.trainer_init(
@@ -2449,9 +2435,8 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
         with torch.no_grad():
             source_module.w.copy_(expected + delta)
         trainer.send_weights()
-        assert model.received.keys() == {"w"}
-        assert torch.equal(model.received["w"], expected + delta)
-        assert model.received["w"].device.type == "cpu"
+        assert received.keys() == {"w"}
+        assert torch.equal(received["w"], expected + delta)
     assert client.order == ["init"] + ["start", "update", "finish"] * 2
     assert client.last_init_info == {"packed": packed}
     worker.shutdown()

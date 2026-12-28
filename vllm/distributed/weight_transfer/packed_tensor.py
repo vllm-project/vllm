@@ -406,14 +406,16 @@ def packed_nccl_broadcast_consumer(
 def local_rebuild_args(
     ipc_handle: dict[str, tuple], gpu_uuid: str, device_index: int
 ) -> list:
-    """`rebuild_cuda_tensor` args of this GPU's entry, on `device_index`."""
+    """Return the local IPC rebuild arguments with the receiver's storage device."""
     if gpu_uuid not in ipc_handle:
         raise ValueError(
             f"IPC handle not found for GPU UUID {gpu_uuid}. "
             f"Available UUIDs: {list(ipc_handle.keys())}"
         )
     args = list(ipc_handle[gpu_uuid])
-    args[6] = device_index  # the exporter's device index
+    if len(args) <= 6:
+        raise ValueError("IPC rebuild arguments do not contain a device index")
+    args[6] = device_index  # storage_device in the PyTorch IPC reducer
     return args
 
 
@@ -531,7 +533,8 @@ class PackedIpcConsumer:
 
     The first chunk of a transfer maps the producer's buffer, if it has bytes;
     `close()` releases it and raises if a transfer did not reach its last
-    chunk. Non-CUDA handles require a native `rebuild_tensor` callback."""
+    chunk. Non-CUDA handles require a native `rebuild_tensor(*args)` callback
+    with the same storage device argument position as CUDA."""
 
     def __init__(
         self,
@@ -539,11 +542,13 @@ class PackedIpcConsumer:
         gpu_uuid: str,
         *,
         device: torch.device | None = None,
-        rebuild_tensor: Callable[[tuple], torch.Tensor] | None = None,
+        rebuild_tensor: Callable[..., torch.Tensor] | None = None,
     ) -> None:
         self._device_index = device_index
         self._gpu_uuid = gpu_uuid
         self._device = _resolve_device(device, device_index)
+        if rebuild_tensor is None and self._device.type == "cuda":
+            rebuild_tensor = rebuild_cuda_tensor
         self._rebuild_tensor = rebuild_tensor
         self._buf: torch.Tensor | None = None
         self._unpacker: _Unpacker | None = None  # of the transfer in progress
@@ -575,22 +580,13 @@ class PackedIpcConsumer:
             assert chunk_capacity is not None
             if ipc_handle:
                 if self._rebuild_tensor is None:
-                    if self._device.type != "cuda":
-                        raise ValueError(
-                            "rebuild_tensor is required for IPC on device "
-                            f"{self._device}."
-                        )
-                    args = local_rebuild_args(
-                        ipc_handle, self._gpu_uuid, self._device_index
+                    raise ValueError(
+                        f"rebuild_tensor is required for IPC on device {self._device}."
                     )
-                    self._buf = rebuild_cuda_tensor(*args)
-                else:
-                    if self._gpu_uuid not in ipc_handle:
-                        raise ValueError(
-                            f"IPC handle not found for device key {self._gpu_uuid}. "
-                            f"Available keys: {list(ipc_handle.keys())}"
-                        )
-                    self._buf = self._rebuild_tensor(ipc_handle[self._gpu_uuid])
+                args = local_rebuild_args(
+                    ipc_handle, self._gpu_uuid, self._device_index
+                )
+                self._buf = self._rebuild_tensor(*args)
             else:  # no bytes
                 self._buf = torch.empty(0, dtype=torch.uint8, device=self._device)
             self._unpacker = _Unpacker(chunk_capacity, views=False)
