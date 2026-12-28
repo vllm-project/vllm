@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -153,9 +152,8 @@ class XPUPlatformBase(Platform):
 
     @classmethod
     def import_kernels(cls) -> None:
-        # Do not import vllm._C
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C  # noqa: F401
+        # vllm_xpu_kernels registers XPU ops at module import.
+        pass
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
