@@ -49,7 +49,7 @@ def test_profile_items_follow_processed_dummy(
 def test_multimodal_budget_sorts_modality_order_deterministically(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Modality dicts must use deterministic sorted order regardless of set hash order."""
+    """Modality dicts must stay sorted regardless of set hash order."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
