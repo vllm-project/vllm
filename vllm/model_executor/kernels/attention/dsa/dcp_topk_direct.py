@@ -19,7 +19,7 @@ import time
 
 import torch
 
-import vllm.envs as envs
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.dcp_topk_shrink import (
@@ -135,11 +135,11 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
         if send_k:
             world_size = group.size()
             assert 0 < send_k < candidates_per_rank and send_k & (send_k - 1) == 0, (
-                f"VLLM_DCP_TOPK_SEND_K must be a power of two below "
+                f"indexer_dcp_topk_candidates must be a power of two below "
                 f"{candidates_per_rank}, got {send_k}"
             )
             assert world_size * send_k > candidates_per_rank, (
-                f"VLLM_DCP_TOPK_SEND_K={send_k} x {world_size} ranks "
+                f"indexer_dcp_topk_candidates={send_k} x {world_size} ranks "
                 f"must exceed {candidates_per_rank} candidates per rank"
             )
             assert world_size * send_k % 512 == 0, (
@@ -308,7 +308,8 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
                 logger.warning(
                     "DCP top-k shrink (send_k=%d): %d of %d rows (%.2f%%) fell "
                     "back to the full candidates since the last check; set "
-                    "VLLM_DCP_TOPK_SEND_K=0 to disable shrunk exchange.",
+                    "indexer_dcp_topk_candidates=0 in --attention-config to "
+                    "disable the shrunk exchange.",
                     self.send_k,
                     fell_back,
                     rows,
@@ -320,6 +321,22 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
         self._next_stats_log = now + _SHRINK_STATS_LOG_INTERVAL_S
 
 
+def dcp_topk_merge_candidates(vllm_config: VllmConfig, topk: int) -> int:
+    """Candidates each DCP rank sends in the direct top-k merge, or 0 to send
+    all `topk` of them."""
+    send_k = vllm_config.attention_config.indexer_dcp_topk_candidates
+    if send_k is not None:
+        return send_k
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.decode_context_parallel_size >= 8
+        and parallel_config.cp_kv_cache_interleave_size == 1
+        and topk > 512
+    ):
+        return 512
+    return 0
+
+
 @functools.cache
 def get_direct_dcp_topk_workspace(
     group: GroupCoordinator,
@@ -327,28 +344,20 @@ def get_direct_dcp_topk_workspace(
     max_rows: int,
     candidates_per_rank: int,
     use_direct: bool | None,
-    cp_interleave: int = 1,
 ) -> DirectDCPTopKWorkspace | None:
     """Collective on first call (symmetric-memory rendezvous): every DCP rank
-    must call it with the same arguments, outside CUDA graph capture."""
+    must call it with the same arguments, during model construction."""
     if not direct_cp_enabled(group, torch.float32, use_direct):
         return None
     assert group.device_group is not None
-    send_k = envs.VLLM_DCP_TOPK_SEND_K
-    if send_k is None:
-        send_k = 0
-        if (
-            group.world_size >= 8
-            and cp_interleave == 1
-            and 512 < candidates_per_rank < group.world_size * 512
-        ):
-            send_k = 512
     workspace = DirectDCPTopKWorkspace(
         group.device_group,
         device,
         max_rows,
         candidates_per_rank,
-        send_k=send_k,
+        send_k=dcp_topk_merge_candidates(
+            get_current_vllm_config(), candidates_per_rank
+        ),
     )
     logger.info_once(
         "Using symmetric-memory direct DCP top-k candidate exchange "

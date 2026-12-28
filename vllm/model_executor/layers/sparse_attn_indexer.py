@@ -130,10 +130,7 @@ def _assert_cutedsl_dcp_merge_supported(
 
 
 def _get_direct_dcp_topk_workspace(
-    device: torch.device,
-    max_rows: int,
-    topk_tokens: int,
-    cp_interleave: int = 1,
+    device: torch.device, max_rows: int, topk_tokens: int
 ) -> "DirectDCPTopKWorkspace | None":
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         get_direct_dcp_topk_workspace,
@@ -146,7 +143,6 @@ def _get_direct_dcp_topk_workspace(
         max_rows,
         topk_tokens,
         envs.VLLM_USE_DIRECT_DCP_A2A,
-        cp_interleave=cp_interleave,
     )
 
 
@@ -161,6 +157,7 @@ def _merge_dcp_topk_global(
     logits_dtype: torch.dtype = torch.float32,
     num_positions: int | None = None,
     direct_max_rows: int = 0,
+    threshold_min_rows: int = 0,
 ) -> None:
     """Merge each DCP rank's local top-K into the global top-K.
 
@@ -179,7 +176,10 @@ def _merge_dcp_topk_global(
 
     Batches of at most `direct_max_rows` rows exchange the candidates over
     symmetric memory instead of an NCCL all-gather (the workspace was created
-    by `SparseAttnIndexer`).
+    by `SparseAttnIndexer`). Batches of at least `threshold_min_rows` rows
+    (0 disables it) instead search the global threshold
+    (`DCPTopKThresholdMerge`) and keep only this rank's own tokens of the
+    global top-K, which the consumers must accept: they drop non-owned ids.
     """
     if dcp_world_size <= 1:
         return
@@ -213,7 +213,7 @@ def _merge_dcp_topk_global(
     rows = topk_indices.shape[0]
     if 0 < rows <= direct_max_rows:
         workspace = _get_direct_dcp_topk_workspace(
-            topk_indices.device, direct_max_rows, topk_tokens, cp_interleave
+            topk_indices.device, direct_max_rows, topk_tokens
         )
         assert workspace is not None
         workspace.merge(
@@ -221,16 +221,7 @@ def _merge_dcp_topk_global(
         )
         return
 
-    threshold_min_rows = envs.VLLM_DCP_TOPK_THRESHOLD_MIN_ROWS
-    if threshold_min_rows is None:
-        # 7 serial all-reduces pay off once candidate all-gather traffic exceeds
-        # the round-trip floor (~3072 rows at DCP8, ~4096 rows at DCP4).
-        threshold_min_rows = 3072 if dcp_world_size >= 8 else 4096
-    if (
-        envs.VLLM_DCP_TOPK_THRESHOLD_MERGE
-        and num_positions is not None
-        and rows >= max(direct_max_rows + 1, threshold_min_rows)
-    ):
+    if 0 < threshold_min_rows <= rows and num_positions is not None:
         comm = getattr(get_dcp_group().device_communicator, "pynccl_comm", None)
         if comm is not None and not comm.disabled:
             from vllm.model_executor.kernels.attention.dsa.dcp_topk_threshold import (
@@ -680,6 +671,7 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    dcp_threshold_merge_min_rows: int = 0,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -1189,6 +1181,7 @@ def sparse_attn_indexer(
                     logits_dtype=logits_dtype,
                     num_positions=max_model_len,
                     direct_max_rows=dcp_direct_topk_max_rows,
+                    threshold_min_rows=dcp_threshold_merge_min_rows,
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
@@ -1494,6 +1487,7 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    dcp_threshold_merge_min_rows: int = 0,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1594,13 +1588,15 @@ class SparseAttnIndexer(CustomOp):
             # Rendezvous now, while every rank is constructing the model.
             max_rows = get_dcp_workspace_max_num_tokens(vllm_config)
             workspace = _get_direct_dcp_topk_workspace(
-                topk_indices_buffer.device,
-                max_rows,
-                topk_tokens,
-                parallel_config.cp_kv_cache_interleave_size,
+                topk_indices_buffer.device, max_rows, topk_tokens
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
+        self.dcp_threshold_merge_min_rows = 0
+        if self.dcp_world_size > 1 and not self.use_pcp and current_platform.is_cuda():
+            self.dcp_threshold_merge_min_rows = (
+                vllm_config.attention_config.indexer_dcp_threshold_merge_min_rows or 0
+            )
         if current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
@@ -1608,12 +1604,7 @@ class SparseAttnIndexer(CustomOp):
             )
 
         if vllm_config.kernel_config.enable_jit_warmup:
-            if (
-                self.dcp_world_size > 1
-                and not self.use_pcp
-                and envs.VLLM_DCP_TOPK_THRESHOLD_MERGE
-                and current_platform.is_cuda()
-            ):
+            if self.dcp_threshold_merge_min_rows:
                 from vllm.model_executor.kernels.attention.dsa.dcp_topk_threshold import (  # noqa: E501
                     register_threshold_merge_warmup,
                 )
@@ -1727,6 +1718,7 @@ class SparseAttnIndexer(CustomOp):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
             dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
+            dcp_threshold_merge_min_rows=self.dcp_threshold_merge_min_rows,
         )
 
     def forward_xpu(

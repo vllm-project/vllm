@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shrunk DCP top-k candidate exchange with an exactness certificate.
 
-Sized by `VLLM_DCP_TOPK_SEND_K`. Each DCP rank pushes at
-most `send_k` of its `topk` local candidates to every peer instead of all
+Sized by `AttentionConfig.indexer_dcp_topk_candidates`. Each DCP rank pushes
+at most `send_k` of its `topk` local candidates to every peer instead of all
 of them: every candidate at or above a boundary key, or all of them (boundary
 0) if it held at most `send_k` valid candidates. Every rank also keeps its
 full local list in its own symmetric buffer. Keys order candidates as the
