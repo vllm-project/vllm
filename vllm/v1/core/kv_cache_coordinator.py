@@ -665,11 +665,10 @@ class KVCacheCoordinator(ABC):
                 rep = self.single_type_managers[rep_idx]
                 if type(rep) is FullAttentionManager:
                     continue
-                free_before = rep.block_pool.get_num_free_blocks()
-                rep.remove_skipped_blocks(
+                removed = rep.remove_skipped_blocks(
                     request_id, processed_computed_tokens, num_prompt_tokens
                 )
-                if twin_idxs and rep.block_pool.get_num_free_blocks() != free_before:
+                if twin_idxs and removed:
                     for twin_idx in twin_idxs:
                         self.single_type_managers[twin_idx].remove_skipped_blocks(
                             request_id, processed_computed_tokens, num_prompt_tokens

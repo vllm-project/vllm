@@ -190,7 +190,13 @@ def _run_partial_tail_trace(disable_twins: bool):
     )
     computed1, num_hit1 = mgr.get_computed_blocks(r1)[:2]
     assert num_hit1 == 0
-    assert mgr.allocate_slots(r1, len(prompt), num_hit1, computed1) is not None
+    # Split prefill at hash_block_size (16) then the remaining 4 tokens so
+    # Mamba align checkpoints at 16 and FullAttention twins register their
+    # partial tail entry at 16 without changing num_cached_block.
+    assert mgr.allocate_slots(r1, hash_block_size, num_hit1, computed1) is not None
+    r1.num_computed_tokens = hash_block_size
+    mgr.new_step_starts()
+    assert mgr.allocate_slots(r1, len(prompt) - hash_block_size) is not None
     r1.num_computed_tokens = len(prompt)
     events_after_prefill = mgr.take_events()
     full_group_events = [e for e in events_after_prefill if e.group_idx in (0, 1, 2)]
@@ -236,3 +242,59 @@ def test_kv_twin_groups_partial_tail_block_caching():
     assert _run_partial_tail_trace(disable_twins=False) == _run_partial_tail_trace(
         disable_twins=True
     )
+
+
+def _run_shared_prefix_swa_free_blocks(disable_twins: bool) -> list[int]:
+    init_none_hash(sha256)
+    bs = 16
+    spec = AttentionSpec(
+        block_size=bs, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    swa = SlidingWindowManager.config(sliding_window=64)
+    groups = [new_kv_cache_group(["full"], spec)]
+    groups += [new_kv_cache_group([f"swa_{i}"], spec, swa) for i in range(3)]
+    mgr = KVCacheManager(
+        KVCacheConfig(num_blocks=200, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=512,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    if disable_twins:
+        mgr.coordinator._twin_groups = None
+    else:
+        assert mgr.coordinator._twin_groups == ((0, ()), (1, (2, 3)))
+
+    hasher = get_request_block_hasher(bs, sha256)
+    reqs = [
+        Request(
+            rid,
+            list(range(129)),
+            SamplingParams(max_tokens=99),
+            None,
+            block_hasher=hasher,
+        )
+        for rid in ("A", "B")
+    ]
+    for r in reqs:
+        blocks, hit = mgr.get_computed_blocks(r)[:2]
+        assert mgr.allocate_slots(r, r.num_tokens - hit, hit, blocks) is not None
+        r.num_computed_tokens = r.num_tokens
+
+    free: list[int] = []
+    for step in range(96):
+        mgr.new_step_starts()
+        for i, r in enumerate(reqs):
+            r.append_output_token_ids(1000 * (i + 1) + step)
+            assert mgr.allocate_slots(r, 1) is not None
+            r.num_computed_tokens += 1
+        free.append(mgr.block_pool.get_num_free_blocks())
+    for r in reqs:
+        mgr.free(r)
+    return free
+
+
+def test_kv_twin_groups_remove_skipped_blocks_shared_prefix():
+    assert _run_shared_prefix_swa_free_blocks(
+        disable_twins=False
+    ) == _run_shared_prefix_swa_free_blocks(disable_twins=True)
