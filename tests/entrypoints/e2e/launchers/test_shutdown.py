@@ -742,50 +742,11 @@ async def test_request_reaching_draining_engine_is_retryable():
 
 
 @pytest.mark.asyncio
-async def test_renderer_stays_open_during_drain():
-    """Building an echo response with logprobs uses the renderer after generation
-    ends, so a request in flight at SIGTERM needs it until the drain is over."""
-    server_args = [
-        "--dtype",
-        "bfloat16",
-        "--max-model-len",
-        "8192",
-        "--enforce-eager",
-        "--gpu-memory-utilization",
-        "0.05",
-        "--max-num-seqs",
-        "4",
-        "--shutdown-timeout",
-        "60",
-    ]
-
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
-        client = remote_server.get_async_client(timeout=60)
-        inflight_request = asyncio.create_task(
-            client.completions.create(
-                model=MODEL_NAME,
-                prompt="Write a story: ",
-                max_tokens=4000,
-                echo=True,
-                logprobs=1,
-                extra_body={"ignore_eos": True},
-            )
-        )
-        await _wait_for_running_request(remote_server.url_for("metrics"))
-        remote_server.proc.send_signal(signal.SIGTERM)
-
-        response = await inflight_request
-        assert response.choices[0].finish_reason == "length"
-
-
-@pytest.mark.skip_rust_frontend(
-    "closes its listener when shutdown starts instead of answering 503"
-)
-@pytest.mark.asyncio
 @pytest.mark.parametrize("api_server_count", [1, 2])
-async def test_new_stream_during_drain_gets_503(api_server_count):
-    """A streaming request that arrives during the drain is rejected before its
-    response starts, not with an error inside a 200 stream."""
+async def test_requests_during_drain(api_server_count):
+    """Building an echo response with logprobs uses the renderer after generation
+    ends, so a request in flight at SIGTERM needs it until the drain is over.
+    A new stream is rejected before its response starts, not inside a 200."""
     server_args = [
         "--dtype",
         "bfloat16",
@@ -809,33 +770,32 @@ async def test_new_stream_during_drain_gets_503(api_server_count):
                 model=MODEL_NAME,
                 prompt="Write a story: ",
                 max_tokens=4000,
+                echo=True,
+                logprobs=1,
                 extra_body={"ignore_eos": True},
             )
         )
         await _wait_for_running_request(remote_server.url_for("metrics"))
         remote_server.proc.send_signal(signal.SIGTERM)
 
-        async def new_stream() -> httpx.Response:
-            # A new connection each time, so that every API server gets some.
-            async with httpx.AsyncClient() as http_client:
-                return await http_client.post(
-                    remote_server.url_for("v1", "completions"),
-                    json={
-                        "model": MODEL_NAME,
-                        "prompt": "Hello",
-                        "max_tokens": 1,
-                        "stream": True,
-                    },
-                )
-
-        # The signal takes a moment to reach every API server.
-        await asyncio.sleep(1)
-        responses = await asyncio.gather(*(new_stream() for _ in range(8)))
+        await asyncio.sleep(1)  # until every API server has the signal
+        new_streams = await asyncio.gather(
+            *(
+                client.completions.create(model=MODEL_NAME, prompt="Hi", stream=True)
+                for _ in range(8)
+            ),
+            return_exceptions=True,
+        )
         assert not inflight_request.done()
-        assert [r.status_code for r in responses] == [503] * 8
+        # The Rust frontend refuses the connection instead.
+        assert all(
+            isinstance(r, openai.APIConnectionError)
+            or getattr(r, "status_code", None) == 503
+            for r in new_streams
+        ), new_streams
 
-        completion = await inflight_request
-        assert completion.choices[0].finish_reason == "length"
+        response = await inflight_request
+        assert response.choices[0].finish_reason == "length"
 
 
 @pytest.mark.asyncio

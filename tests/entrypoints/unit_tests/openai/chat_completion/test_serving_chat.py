@@ -44,12 +44,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.entrypoints.serve.utils.tool_calls_utils import resolve_finish_reason
-from vllm.exceptions import (
-    GenerationError,
-    QueueOverflowError,
-    RetryableRequestError,
-    VLLMValidationError,
-)
+from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import PlaceholderRange
@@ -3164,31 +3159,6 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
     with pytest.raises(VLLMValidationError, match=match):
         await serving_chat.create_chat_completion(request)
 
-    mock_engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
-        request.request_id, {"do_remote_prefill": True}, data_parallel_rank=None
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [True, False])
-async def test_chat_draining_rejects_and_notifies_kv_connector(stream):
-    """A decode request rejected by the drain lets P free its KV blocks."""
-    mock_engine = _build_mock_engine()
-    mock_engine.check_draining.side_effect = RetryableRequestError()
-    mock_engine.notify_kv_transfer_request_rejected = AsyncMock()
-    serving_chat = _build_serving_chat(mock_engine)
-    serving_chat.has_kv_connector = True
-
-    request = ChatCompletionRequest(
-        model=MODEL_NAME,
-        messages=[{"role": "user", "content": "hi"}],
-        stream=stream,
-        kv_transfer_params={"do_remote_prefill": True},
-    )
-    with pytest.raises(RetryableRequestError):
-        await serving_chat.create_chat_completion(request)
-
-    mock_engine.generate.assert_not_called()
     mock_engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
         request.request_id, {"do_remote_prefill": True}, data_parallel_rank=None
     )

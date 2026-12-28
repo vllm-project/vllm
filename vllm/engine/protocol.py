@@ -12,6 +12,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
+from vllm.exceptions import RetryableRequestError
 from vllm.inputs import EngineInput, PromptType
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -47,6 +48,9 @@ class StreamingInput:
 
 class EngineClient(ABC):
     """Protocol class for Clients to Engine."""
+
+    draining: bool = False
+    """Set once shutdown starts."""
 
     vllm_config: VllmConfig
     model_config: ModelConfig
@@ -95,19 +99,12 @@ class EngineClient(ABC):
 
         """
 
-    def start_draining(self) -> None:  # noqa: B027
-        """Make `check_draining` reject new requests from now on."""
-
-    def check_draining(self) -> None:  # noqa: B027
-        """Reject a new request if the server is shutting down.
-
-        Called before a response is started, like `check_admission`. A request
-        that passes just before the drain starts is left to the engine.
-
-        Raises:
-            RetryableRequestError: If the server is shutting down.
-
-        """
+    def check_draining(self) -> None:
+        """Reject a new request with a 503, before its response is started."""
+        if self.draining:
+            raise RetryableRequestError(
+                "Server is shutting down. Please retry on another instance."
+            )
 
     @abstractmethod
     def generate(

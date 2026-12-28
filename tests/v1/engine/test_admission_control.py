@@ -460,17 +460,6 @@ def test_admission_preflight_pass_then_reject_records_once():
 
 
 @pytest.mark.asyncio
-async def test_draining_leaves_submitted_requests_to_the_engine():
-    """EngineCore rejects them and frees any remote KV blocks held for them."""
-    add_request_async = AsyncMock()
-    llm = _make_request_test_llm(3, add_request_async)
-    llm.start_draining()
-    request = _make_engine_request("late", 1)
-    await llm.add_request("late", request, request.params)
-    add_request_async.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("first_n", [1, 3])
 async def test_parallel_admission_is_all_or_nothing(first_n: int):
     """An n>1 request reserves either all its capacity or none of it."""

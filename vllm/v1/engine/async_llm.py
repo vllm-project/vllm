@@ -36,7 +36,6 @@ from vllm.exceptions import (
     MaxQueuedTokensError,
     ProfilerAlreadyActiveError,
     QueueOverflowError,
-    RetryableRequestError,
     VLLMClientError,
     VLLMValidationError,
 )
@@ -110,8 +109,6 @@ class InputStreamError(Exception):
 
 class AsyncLLM(EngineClient):
     """An asynchronous wrapper for the vLLM engine."""
-
-    _draining = False
 
     def __init__(
         self,
@@ -332,7 +329,7 @@ class AsyncLLM(EngineClient):
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown, cleaning up the background proc and IPC."""
-        self.start_draining()
+        self.draining = True
         shutdown_prometheus()
 
         if engine_core := getattr(self, "engine_core", None):
@@ -358,15 +355,6 @@ class AsyncLLM(EngineClient):
 
     def get_num_queued_tokens(self) -> int:
         return self.output_processor.get_num_queued_tokens()
-
-    def start_draining(self) -> None:
-        self._draining = True
-
-    def check_draining(self) -> None:
-        if self._draining:
-            raise RetryableRequestError(
-                "Server is shutting down. Please retry on another instance."
-            )
 
     def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
         """Reject the request if it would exceed queue limits.
