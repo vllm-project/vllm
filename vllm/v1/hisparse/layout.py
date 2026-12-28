@@ -360,6 +360,7 @@ def create_hisparse_layout(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
             for spec in gqa_host_specs
         )
+    host_only_block_bytes = logical_block_bytes
     gpu_block_size = host_group.block_size
     # The host pool and a vLLM-managed offload tier share the byte budget. The
     # tier gets enough blocks to cover the host pool's tokens once, each sized
@@ -416,14 +417,19 @@ def create_hisparse_layout(
             offload_block_size * host_pool_copies,
         )
     host_num_blocks = host_budget // logical_block_bytes
-    offload_tier_bytes = (
-        cdiv(host_num_blocks * gpu_block_size, offload_block_size)
-        * offload_chunk_bytes
-        * offload_copies
-        // host_pool_copies
-        if offload_block_size
-        else 0
-    )
+    offload_tier_bytes = 0
+    if offload_block_size:
+        # The tier allocates whole slots, so the last one can overshoot the
+        # per-block share; leave room for it by shrinking the host pool.
+        slot_bytes = cdiv(offload_chunk_bytes * offload_copies, host_pool_copies)
+        num_slots = cdiv(host_num_blocks * gpu_block_size, offload_block_size)
+        host_num_blocks = min(
+            host_num_blocks,
+            (host_budget - num_slots * slot_bytes) // host_only_block_bytes,
+        )
+        offload_tier_bytes = (
+            cdiv(host_num_blocks * gpu_block_size, offload_block_size) * slot_bytes
+        )
     if host_num_blocks <= 0:
         raise ValueError("HiSparse has no allocatable host blocks.")
     # Every computed page needs a host block, so one request at max_model_len

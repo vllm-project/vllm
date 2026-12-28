@@ -596,11 +596,14 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     assert offloading_config.default_num_blocks == expected
 
 
+# 17_077_189 leaves the tier's last slot partly filled, which must still fit.
+@pytest.mark.parametrize("budget", [1 << 24, 17_077_189])
 @pytest.mark.parametrize("length,slots_per_prefix", [(64, 4), (128, 6)])
 def test_hisparse_hybrid_offload_budget(
-    monkeypatch, tmp_path, length, slots_per_prefix
+    monkeypatch, tmp_path, length, slots_per_prefix, budget
 ):
-    """Auto mode keeps the host pool and the tier inside one byte budget.
+    """Auto mode keeps the host pool and the tier's whole slots inside one byte
+    budget.
 
     Each independent prefix needs its own state in each recurrent group, so the
     tier's token capacity follows from its real slot count, not the host pool's.
@@ -633,7 +636,6 @@ def test_hisparse_hybrid_offload_budget(
         _mamba_group(["state1"]),
         _mamba_group(["state2"]),
     ]
-    budget = 1 << 24
     layout = create_hisparse_layout(config, groups, host_budget=budget)
     cache = KVCacheConfig(
         num_blocks=64,
