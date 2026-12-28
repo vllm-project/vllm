@@ -588,7 +588,8 @@ async def download_bytes_from_url(
     elif parsed.scheme in ("http", "https"):
         if allowed_media_domains is not None:
             url_spec = parse_url(url)
-            if url_spec.hostname not in allowed_media_domains:
+            allowed_hosts = {domain.strip().lower() for domain in allowed_media_domains}
+            if url_spec.hostname not in allowed_hosts:
                 raise VLLMValidationError(
                     f"The URL must be from one of the allowed domains: "
                     f"{allowed_media_domains}. Input URL domain: "

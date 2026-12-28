@@ -9,6 +9,7 @@ class LoadLoRAAdapterRequest(BaseModel):
     lora_path: str
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    lora_version: str | None = None
 
 
 class UnloadLoRAAdapterRequest(BaseModel):
