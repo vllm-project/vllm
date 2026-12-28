@@ -26,24 +26,31 @@ def test_gamma_survival_integer_shape():
     assert _gamma_survival_integer_shape(2.0, 1) == pytest.approx(0.1353352832)
 
 
-def test_detector_deduplicates_repeated_prf_inputs_by_default():
+def test_detector_skips_partial_context_then_deduplicates_by_default():
+    """The first context_width positions are partial (-1 padded) and are not
+    scored; after that, repeated contexts deduplicate (same as SBW detector).
+    """
     detection = GumbelWatermarkDetector(key=42, context_width=1).detect([1, 1, 1, 1, 1])
 
-    assert detection.num_scored_tokens == 2
+    assert detection.num_scored_tokens == 1
 
 
-def test_detector_can_score_repeated_prf_inputs():
+def test_detector_can_score_full_contexts_without_deduplication():
+    """With dedup off, every position with a full context scores: the first
+    position is still partial and stays excluded."""
     detection = GumbelWatermarkDetector(
         key=42, context_width=1, deduplicate_contexts=False
     ).detect([1, 1, 1, 1, 1])
 
-    assert detection.num_scored_tokens == 5
+    assert detection.num_scored_tokens == 4
 
 
 def test_detector_deduplicates_context_even_when_target_differs():
+    """Position 0 is partial; positions 1-2 score; position 3 repeats the
+    context of position 1 and deduplicates away."""
     detection = GumbelWatermarkDetector(key=42, context_width=1).detect([1, 2, 1, 3])
 
-    assert detection.num_scored_tokens == 3
+    assert detection.num_scored_tokens == 2
 
 
 def test_watermarker_respects_filtered_token_support():

@@ -1323,13 +1323,14 @@ class EngineCore:
             lora_config.validate_prompt_logprobs(params)
 
         watermark_config = self.vllm_config.watermark_config
-        # Greedy decoding and trace replay cannot be watermarked; leave their
-        # flag as the frontend resolved it.
+        # Trace replay cannot be watermarked; leave the flag as the frontend
+        # resolved it. Greedy requests are enforced only for algorithms that
+        # can watermark them (logit-bias watermarkers).
         if (
             watermark_config
             and watermark_config.enforce
             and params
-            and params.temperature != 0
+            and (params.temperature != 0 or watermark_config.supports_greedy)
             and params.trace_decode_token_ids is None
         ):
             if params.watermarking is False:
