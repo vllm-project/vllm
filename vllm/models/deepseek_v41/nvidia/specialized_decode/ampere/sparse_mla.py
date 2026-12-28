@@ -20,9 +20,10 @@ Two kernels compute it:
   into a BF16 tile in shared memory (codecs.py: two codes at a time, exact),
   multiplies `S^T = K Q^T` for its 8 or 16 heads on `mma.sync` BF16
   tensor cores (`ldmatrix` operands, FP32 accumulation), takes the online
-  softmax of each head, and accumulates `O^T += V^T P^T` with `P` rounded
-  to BF16. It stores its FP32 output and the heads' running (max, sum) to a
-  workspace.
+  softmax of each head, and accumulates `O^T += V^T P^T` with `P` split into
+  two BF16 terms, `BF16(P) + BF16(P - BF16(P))`: one alone keeps 8 bits of `P`,
+  the kernel's largest rounding error. It stores its FP32 output and the heads'
+  running (max, sum) to a workspace.
 * `SparseMlaMerge` (grid `(tokens, heads)`, 128 threads) combines the
   splits with the sink, divides, rounds to BF16, inverse-RoPEs and rounds.
   With one split per token the partial kernel finishes its rows itself with
@@ -222,6 +223,9 @@ class SparseMlaPartial:
             q: cute.struct.Align[cute.struct.MemRange[BFloat16, head_rows * DIM], 1024]
             k: cute.struct.Align[cute.struct.MemRange[BFloat16, KEYS * DIM], 1024]
             p: cute.struct.Align[cute.struct.MemRange[BFloat16, head_rows * KEYS], 1024]
+            p_residual: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, head_rows * KEYS], 1024
+            ]
             s: cute.struct.Align[
                 cute.struct.MemRange[Float32, 2 * head_rows * (KEYS + 4)], 16
             ]
@@ -441,6 +445,7 @@ class SparseMlaPartial:
         sQ = storage.q.get_tensor(q_layout)
         sK = storage.k.get_tensor(k_layout)
         sP = storage.p.get_tensor(p_layout)
+        sP_residual = storage.p_residual.get_tensor(p_layout)
         sS = storage.s.get_tensor(s_layout)
         stages = cute.make_layout((2, KEYS), stride=(KEYS, 1))
         sRecord = storage.record.get_tensor(stages)
@@ -529,6 +534,7 @@ class SparseMlaPartial:
         tOsVt = thr_copy_vt.partition_S(sVt)
         tOrVt_view = thr_copy_vt.retile(tOrVt)
         tOsP = thr_copy_p.partition_S(sP)
+        tOsP_residual = thr_copy_p.partition_S(sP_residual)
         tOrP_view = thr_copy_p.retile(tOrP)
 
         # ---- key decoding: thread (r, c) decodes dims 8c..8c+7 of keys r + 4m
@@ -720,8 +726,15 @@ class SparseMlaPartial:
                     base = Float32(0.0)
                 p0 = cute.math.exp2(s0 - base, fastmath=True)
                 p1 = cute.math.exp2(s1 - base, fastmath=True)
-                sP[head, lane] = p0.to(BFloat16)
-                sP[head, lane + 32] = p1.to(BFloat16)
+                p0_rounded = p0.to(BFloat16)
+                p1_rounded = p1.to(BFloat16)
+                sP[head, lane] = p0_rounded
+                sP[head, lane + 32] = p1_rounded
+                # The subtractions are exact in FP32.
+                sP_residual[head, lane] = (p0 - p0_rounded.to(Float32)).to(BFloat16)
+                sP_residual[head, lane + 32] = (p1 - p1_rounded.to(Float32)).to(
+                    BFloat16
+                )
                 total = p0 + p1
                 for offset in cutlass.range_constexpr(5):
                     total = total + cute.arch.shuffle_sync_bfly(
@@ -741,6 +754,12 @@ class SparseMlaPartial:
             for k in cutlass.range_constexpr(cute.size(tOsP.shape[2])):
                 cute.copy(copy_vt, tOsVt[None, None, k], tOrVt_view[None, None, k])
                 cute.copy(copy_p, tOsP[None, None, k], tOrP_view[None, None, k])
+                cute.gemm(
+                    mma_o, acc_O, tOrVt[None, None, k], tOrP[None, None, k], acc_O
+                )
+                cute.copy(
+                    copy_p, tOsP_residual[None, None, k], tOrP_view[None, None, k]
+                )
                 cute.gemm(
                     mma_o, acc_O, tOrVt[None, None, k], tOrP[None, None, k], acc_O
                 )
