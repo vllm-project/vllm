@@ -58,6 +58,14 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
+        # Target tuning can change the shared prefill grid after draft setup.
+        if (
+            self.use_breakable_cg
+            and self.compilation_config.autotune_cudagraph_capture_sizes
+        ):
+            self.init_candidates()
+
+        capture_descs = None
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
@@ -75,7 +83,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 if k > 1
             }
             widths = sorted(set(dense_schedule), reverse=True)
-            self._capture_descs = {
+            capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
@@ -130,4 +138,6 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(
+            create_forward_fn, progress_bar_desc, capture_descs=capture_descs
+        )

@@ -97,12 +97,9 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         # and the event that ends it.
         self._staged_lookback: tuple[InputBatch, torch.cuda.Event] | None = None
 
-    def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
-    ) -> None:
-        super().initialize_kv_cache(kv_cache_config, block_tables)
-        # Memory profiling's recordings wrote the builders of its KV cache.
+    def release_inner_cudagraphs(self) -> None:
         self.graphs.release()
+        super().release_inner_cudagraphs()
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         # Decode steps upload only zeros; the capture's zeroing is the only
@@ -205,11 +202,12 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        *,
+        for_tuning: bool = False,
     ) -> None:
-        # Record the metadata build of every decode step the FULL decode graphs
-        # serve, on dummy batches of that step's shape.
+        # Only FULL decode steps use the metadata graphs.
         self.graphs.release()
-        if self.graphs.can_record(attn_groups):
+        if not for_tuning and self.graphs.can_record(attn_groups):
             for key in self.graphs.capture_keys():
                 self._recording = key
                 try:
@@ -224,7 +222,12 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
                 finally:
                     self._recording = None
         super().capture_inner_cudagraphs(
-            input_buffers, block_tables, attn_groups, kv_cache_config, stream
+            input_buffers,
+            block_tables,
+            attn_groups,
+            kv_cache_config,
+            stream,
+            for_tuning=for_tuning,
         )
 
 

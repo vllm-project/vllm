@@ -10,6 +10,10 @@ import torch.nn as nn
 
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config.compilation import (
+    CUDAGRAPH_TUNING_SIZES,
+    cudagraph_tuning_decode_shape,
+)
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
 from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
@@ -719,6 +723,31 @@ class DeepseekV41ModelState(DefaultModelState):
             num_padded if self.pcp_size > 1 else None,
         )
 
+    def release_inner_cudagraphs(self) -> None:
+        if self.replay_cudagraphs is not None:
+            self.replay_cudagraphs.release_graphs()
+        if self.decoder_replay_layers is not None:
+            self.decoder_replay_layers.replay_batch = None
+            self.decoder_replay_layers._break_outputs = None
+            self._replay_attn_groups = None
+
+    def _tuning_replay_rows(self) -> set[int]:
+        """Keep the tail of one complete prompt and each decode query per step."""
+        layers = self.decoder_replay_layers
+        assert layers is not None
+        num_decode, query_len = cudagraph_tuning_decode_shape(self.vllm_config)
+        window = layers.window
+        keep_all = self.vllm_config.aux_output_config.enable_return_routed_experts
+        row_counts = set()
+        for width in CUDAGRAPH_TUNING_SIZES:
+            prompt_len = width - num_decode * query_len
+            rows = width
+            if not keep_all:
+                rows = num_decode * min(query_len, window) + min(prompt_len, window)
+            if rows < width or layers.graph_uses_replay_batch(width):
+                row_counts.add(rows)
+        return row_counts
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -726,6 +755,8 @@ class DeepseekV41ModelState(DefaultModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        *,
+        for_tuning: bool = False,
     ) -> None:
         def prepare(desc: BatchExecutionDescriptor) -> None:
             # Capture reuses the runtime path on a dummy batch, so the graph reads
@@ -742,11 +773,26 @@ class DeepseekV41ModelState(DefaultModelState):
                 capture_desc=desc,
             )
 
-        if self.decoder_replay_layers is not None:
-            # profile_only captures use pre-KV-cache groups: rebuild the copies.
+        if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
-        if self.replay_cudagraphs is not None:
-            self.replay_cudagraphs.capture_replay_graphs(prepare, stream)
+        if self.replay_cudagraphs is None:
+            return
+
+        # Tuning can lower the default replay bound after the manager copied it.
+        config = self.vllm_config.compilation_config
+        old_max = self.replay_cudagraphs.compilation_config.max_cudagraph_capture_size
+        if (
+            not config.decoder_replay_cudagraph_capture_sizes
+            and config.max_cudagraph_capture_size < old_max
+        ):
+            layers = self.replay_cudagraphs.layers
+            self.replay_cudagraphs = None  # Free the old static inputs first.
+            self.replay_cudagraphs = DecoderReplayCudaGraphManager(
+                self.vllm_config, self.device, layers
+            )
+
+        rows = self._tuning_replay_rows() if for_tuning else None
+        self.replay_cudagraphs.capture_replay_graphs(prepare, stream, row_counts=rows)
 
     def _kept_input_batch(
         self,

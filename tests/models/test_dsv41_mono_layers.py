@@ -453,7 +453,7 @@ class MonoProbe:
         )
         both(
             "draft",
-            mr.speculator.query_cudagraph_manager,
+            mr.speculator.cudagraph_manager,
             lambda desc, out, off: [_draft_out[off, desc.num_tokens]],
         )
 

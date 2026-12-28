@@ -125,6 +125,7 @@ class SingleForwardSpeculator(DraftModelSpeculator):
         self._sf_prefetch_stream: torch.cuda.Stream | None = None
         self._sf_prefetch_start_evt: torch.cuda.Event | None = None
         self._sf_prefetch_done_evt: torch.cuda.Event | None = None
+        self._graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph] = {}
         self._sf_prefetch_outs: dict[int, torch.Tensor] = {}
         self._sf_prefetch_eager_out: torch.Tensor | None = None
         self._sf_prefetch_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -140,7 +141,7 @@ class SingleForwardSpeculator(DraftModelSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # The whole proposal (for double-forward drafting, the draft forward too)
         # replays a full graph per decode batch size
-        self._graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph] = {}
+        self.release_graphs()
         self._use_graphs = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         n = self.max_num_reqs
         self._num_sampled = torch.zeros(n, dtype=torch.int32, device=self.device)
@@ -151,12 +152,6 @@ class SingleForwardSpeculator(DraftModelSpeculator):
         self._sample_sequential = (
             make(n, self.device, self.use_fp64_gumbel) if make is not None else None
         )
-        self._sf_prefetch_outs = {}
-        self._sf_prefetch_eager_out = None
-        self._sf_prefetch_graphs = {}
-        self._sf_prefetched_propose_graphs = {}
-        self._sf_prefetch_active_n = 0
-        self._sf_prefetch_req_count = 0
 
     def _can_use_tf_overlap(self) -> bool:
         return _HAS_CUTEDSL_PREP and self.device.type == "cuda" and self._ar_seed
@@ -242,6 +237,14 @@ class SingleForwardSpeculator(DraftModelSpeculator):
             self._sf_prefetch_active_n = num_reqs
         self._sf_prefetch_req_count = num_reqs
         self._sf_prefetch_done_evt.record(self._sf_prefetch_stream)
+
+    def release_graphs(self) -> None:
+        self._graphs.clear()
+        self._sf_prefetch_graphs.clear()
+        self._sf_prefetched_propose_graphs.clear()
+        self._sf_prefetch_outs.clear()
+        self._sf_prefetch_eager_out = None
+        self._sf_prefetch_active_n = self._sf_prefetch_req_count = 0
 
     def capture(self) -> None:
         if not self._use_graphs:

@@ -421,6 +421,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
         max_query_len=max_query_len,
     )
     manager = SpeculatorCudaGraphManager.__new__(SpeculatorCudaGraphManager)
+    manager.use_breakable_cg = False
     manager.max_num_reqs = num_reqs
     manager.decode_query_len = uniform_token_count or max_query_len or num_tokens
     manager.vllm_config = SimpleNamespace(
@@ -440,7 +441,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
 
-    def capture(self, create_forward_fn, progress_bar_desc):
+    def capture(self, create_forward_fn, progress_bar_desc, *, capture_descs):
         for mode in (CUDAGraphMode.NONE, desc.cg_mode):
             create_forward_fn(desc)(mode)
 
@@ -1414,8 +1415,10 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     forward = MagicMock()
     replayed_widths: list[int] = []
 
-    def capture(manager, create_forward_fn, progress_bar_desc):
-        for desc in manager._capture_descs[CUDAGraphMode.FULL]:
+    def capture(manager, create_forward_fn, progress_bar_desc, *, capture_descs):
+        if capture_descs is None:
+            capture_descs = manager._capture_descs
+        for desc in capture_descs[CUDAGraphMode.FULL]:
             create_forward_fn(desc)(CUDAGraphMode.FULL)
             k = forward.call_args.kwargs["num_speculative_steps"]
             graph = MagicMock()
