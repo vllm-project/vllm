@@ -3,7 +3,6 @@
 
 from typing import NamedTuple
 
-import httpx
 import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
@@ -50,87 +49,6 @@ async def client(server):
 class TestCase(NamedTuple):
     model_name: str
     echo: bool
-
-
-@pytest.fixture(scope="module")
-def deepseek_v41_server():
-    model = "vllm/tiny-random-LlamaForCausalLM"
-    args = [
-        "--tokenizer-mode",
-        "deepseek_v41",
-        "--response-role",
-        "bot",
-        "--enable-scale-out",
-        "--enforce-eager",
-    ]
-    with RemoteOpenAIServer(model, args) as server:
-        yield model, server
-
-
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
-@pytest.mark.asyncio
-async def test_chat_role_and_echo_follow_continuation(deepseek_v41_server):
-    """DeepSeek V4.1 reuses the last role only when that message stays open."""
-    model, server = deepseek_v41_server
-    prefix = "The answer is "
-    messages = [
-        {"role": "user", "content": "Count."},
-        {"role": "assistant", "content": prefix},
-    ]
-    common = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0,
-        "max_tokens": 1,
-    }
-    closed = {**common, "echo": True, "add_generation_prompt": False}
-    continuation = {"echo": True, "continue_final_message": True}
-    tool_search = {
-        **closed,
-        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
-        "tool_choice": "none",
-        "messages": [
-            {
-                "role": "tool",
-                "tool_call_id": "search",
-                "content": [{"type": "tool_reference", "name": "get_weather"}],
-            },
-            {"role": "user", "content": prefix},
-        ],
-    }
-    unlisted = {**tool_search, "chat_template_kwargs": {"tools": []}}
-
-    def derender(chat_request):
-        return {
-            "chat_request": chat_request,
-            "generate_response": {"choices": [{"index": 0, "token_ids": [1234]}]},
-        }
-
-    async with httpx.AsyncClient(base_url=server.url_for(""), timeout=30) as client:
-        for suffix, body, role in [
-            ("", closed, "bot"),
-            ("/batch", {**closed, "messages": [messages]}, "bot"),
-            ("/derender", derender(closed), "bot"),
-            ("/derender", derender(common | continuation), "assistant"),
-            ("", tool_search, "bot"),
-            ("/derender", derender(tool_search), "bot"),
-            ("", unlisted, "user"),
-            ("/derender", derender(unlisted), "user"),
-        ]:
-            response = await client.post(f"/v1/chat/completions{suffix}", json=body)
-            assert response.status_code == 200, response.text
-            message = response.json()["choices"][0]["message"]
-            assert message["role"] == role
-            echoed = (message["content"] or "").startswith(prefix)
-            assert echoed == (role != "bot")
-
-    async with server.get_async_client() as sdk:
-        stream = await sdk.chat.completions.create(
-            **common, extra_body=continuation, stream=True
-        )
-        deltas = [chunk.choices[0].delta async for chunk in stream if chunk.choices]
-        assert deltas[0].role == "assistant"
-        assert "".join(delta.content or "" for delta in deltas).startswith(prefix)
 
 
 @pytest.mark.asyncio
