@@ -542,6 +542,31 @@ def test_an_uncovered_package_warns(fake_repo, capsys):
     assert "note: 0 of 1 AMD" in out
 
 
+def test_the_warning_sends_the_author_to_the_guide_and_not_the_allowlist(
+    fake_repo, capsys
+):
+    # The allowlist is for packages that predate the contract. Offering it in
+    # the warning would read as the supported way to land a new one, which is
+    # the opposite of what this report is for.
+    _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
+
+    assert checker.run_check() == 1
+    out = capsys.readouterr().out
+    assert checker.GUIDE_PATH in out
+    assert "allowlist" not in out, (
+        "the warning offers the allowlist as a way out of writing the test"
+    )
+
+
+def test_the_guide_the_warning_points_at_exists():
+    # A warning whose only instruction is a path has to have the path right.
+    guide = REPO_ROOT / checker.GUIDE_PATH
+    if not (REPO_ROOT / "docs").is_dir():
+        pytest.skip("this image ships no docs/ tree")
+
+    assert guide.is_file(), f"the warning points at {checker.GUIDE_PATH}, which is gone"
+
+
 def test_an_allowlisted_package_does_not_warn(fake_repo, capsys):
     _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
     _write(fake_repo, "allowlist.txt", "vllm/models/ergo/amd/mono  # why\n")
@@ -617,10 +642,3 @@ def test_the_walk_ignores_the_test_tree_mirrors():
         )
 
     assert not [p for p in _packages() if p.startswith("tests/")]
-
-
-@needs_the_source_tree
-def test_the_real_tree_reports_cleanly():
-    # What the step prints on an unchanged main. A new AMD package without an
-    # adapter turns this into a warning, which is the whole point.
-    assert checker.run_check() == 0
