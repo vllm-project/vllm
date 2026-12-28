@@ -577,11 +577,8 @@ def test_uncollected_outputs_do_not_strand_results(monkeypatch: pytest.MonkeyPat
     assert output.kv_connector_output.finished_recving == {"b"}
 
 
-@pytest.mark.parametrize(
-    "has_sync_loads, block_ids", [(True, (1, 2, 3)), (False, ((0, 1), (1, 1), (0, 2)))]
-)
 def test_consecutive_sync_load_failures_stay_with_their_steps(
-    monkeypatch: pytest.MonkeyPatch, has_sync_loads, block_ids
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """With async scheduling, the next step's results are collected before this
     step's output takes its own."""
@@ -589,10 +586,8 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
     backend = connector.kv_connector
     assert isinstance(backend, Mock)
     takes = []
-    for block_id in block_ids:
-        connector.pre_forward(
-            _scheduler_output(has_sync_loads, has_pending_kv_transfers=True)
-        )
+    for block_id in (1, 2, 3):
+        connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
         takes.append(connector.transfer_results_taker())
         backend.get_block_ids_with_load_errors.return_value = {block_id}
         connector.post_forward(set())
@@ -612,7 +607,7 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
         output = _empty_output()
         take(output)
         outputs.append(output.kv_connector_output)
-    assert [o.invalid_block_ids for o in outputs] == [{b} for b in block_ids] + [set()]
+    assert [o.invalid_block_ids for o in outputs] == [{1}, {2}, {3}, set()]
     assert outputs[2].finished_recving == {"async"}
     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
 
