@@ -46,8 +46,8 @@ have their operation order written out in `mono/stages/seam.py`, and the
 package sets no fast-math flag, so no multiply is contracted into a following
 add. All four are replayed operation for operation, which makes the declared
 error on `res_out` zero at every width. Roundings that are not replayed are
-emulated instead (`bounds.nearer`), carrying only the chance that the kernel's value
-fell on the other side of a tie.
+emulated instead (`bounds.nearer`), carrying only the chance that the kernel's
+value fell on the other side of a tie.
 
 **The collapse's pre-mix is an exact operand, not a declared one.**
 `stage_gate` stores the same fp32 `pre` both to `pre_out`, which `forward`
@@ -75,8 +75,7 @@ DeepSeek-V4.1's adapter gives at length: `out` is two FP8 GEMVs with an FP8
 requantization between them whose step is wider than the first GEMV's error
 envelope, so it can be neither emulated nor charged without the bound
 exceeding the answer it bounds. `test_the_moe_output_is_live` holds it to what
-can be asserted without a tolerance, finite and no all-zero token row, which
-an all-NaN expert path or a combine that never ran would fail.
+can be asserted without a tolerance instead.
 
 Deliberate limits, each with its reason:
 
@@ -596,14 +595,11 @@ def _pend(view: Any, tp: int) -> B.Bounded:
     was summed from (`MonoRunner.attn_view`).
 
     `common/ops.sum_partials`: fp32, rank order 0 .. tp - 1, then bf16. Every
-    partial sum is emulated rather than charged (`bounds.emulated_rounding`,
-    which reproduces the rounding into the reference instead of charging it),
-    because every operand is a bf16 the kernel receives bit for bit: the
-    reduce is reproduced exactly, down to the tie-break of the bf16 store, and
-    `pend` comes out carrying no error at all. Charging the fp32 roundings
-    instead would cost roughly one element in ten a whole bf16 step, since a
-    sum of eight bf16s lands on a bf16 tie about that often, and the RMSNorm
-    below would spread that over every element.
+    partial sum is emulated rather than charged, because every operand is a
+    bf16 the kernel receives bit for bit: the reduce is reproduced exactly,
+    down to the tie-break of the bf16 store, and `pend` comes out carrying no
+    error at all. What charging instead would cost a sum of bf16s, and why, is
+    `bounds.nearer`.
 
     Past `dims.TWO_HOP_ROWS` the all-reduce takes two hops and a rank holds
     partials only for the columns it owns; the rest arrive already summed and
@@ -638,13 +634,11 @@ def _fold(
     streams. -> `res_out`, declared.
 
     The fold applies the mixes the *previous* seam handed out, which is what
-    "delayed" means: the mixes this seam publishes feed the next launch, not
-    this one, so no Sinkhorn lies on the path to `res_out` or to the router,
-    and none is declared. Output stream by output stream: `post pend +
-    comb_0 r_0`, then the two middle terms added one at a time, then the last
-    folded in by the one explicit `fma` in the routine, which rounds its
-    product and its sum together and so is written as one `f32_rne` of the whole
-    expression."""
+    "delayed" means, and is why nothing here declares a Sinkhorn. Output stream
+    by output stream: `post pend + comb_0 r_0`, then the two middle terms added
+    one at a time, then the last folded in by the one explicit `fma` in the
+    routine, which rounds its product and its sum together and so is written as
+    one `f32_rne` of the whole expression."""
     post = post_mix.double().unsqueeze(-1)  # [M, HC out, 1]
     comb = res_mix.double().transpose(-1, -2)  # [M, HC out, HC source]
     streams = residual.double()  # [M, HC source, HIDDEN]
@@ -676,11 +670,10 @@ def _collapse(folded: B.Bounded, pre: torch.Tensor) -> B.Bounded:
     """`seam.collapse_chunk` replayed: the four bf16 streams the fold just
     stored, by the pre-mix, summed **pairwise**. -> the RMSNorm's input, fp32.
 
-    `pre` is an exact operand rather than a declared one: `seam.stage_gate`
-    stores the same fp32 value both to `pre_out`, which `forward` returns, and
-    to the `prem` mailbox this stage polls. So the Sinkhorn and the gate's own
-    transcendentals stay out of the declaration entirely, which is the whole
-    reason the read-back is worth having."""
+    `pre` is an exact operand rather than a declared one, which keeps the
+    Sinkhorn and the gate's own transcendentals out of the declaration
+    entirely; the module docstring says how, and it is the whole reason the
+    read-back is worth having."""
     streams = folded.value  # [M, HC, HIDDEN]
     mix = pre.double().unsqueeze(-1)  # [M, HC, 1]
     low = R.f32_rne(
@@ -700,26 +693,21 @@ def _normed(collapsed: B.Bounded, norm_weight: torch.Tensor) -> B.Bounded:
     """`seam.stage_norm` replayed on the collapsed row `[M, HIDDEN]`:
     `bf16((bf16(x) w) rsq(x.x / H + eps))`. -> the router's input, declared.
 
-    The sum of squares is not a reduction whose order has to be guessed. 256
-    threads each take 32 columns, `8 tt + 2048 ch`, square and accumulate them
-    in series; a 6-step lane butterfly reduces the wave, four wave totals go
-    through a 2-step butterfly, and `common/ops.butterfly` applies its offsets
-    in the order it is given, which that routine's docstring names as the
-    numerical contract. All of it is replayed, so wherever the collapse settled
-    the sum is the kernel's own and not a bound on it. Note which value goes
-    where: the squares are taken
-    on the fp32 collapse, while the row that is scaled and stored is its bf16
-    rounding.
+    The sum of squares is not a reduction whose order has to be guessed: the
+    per-thread series, the lane butterfly and the wave butterfly are the
+    constants above, and `common/ops.butterfly` applies its offsets in the
+    order it is given. All of it is replayed, so the sum is the kernel's. Note
+    which value goes where: the squares are taken on the fp32 collapse, while
+    the row that is scaled and stored is its bf16 rounding.
 
     The mean is a `div_rn`, Markstein's correctly-rounded divide, so the
     float64 quotient rounded to fp32 is the same number the hardware returns.
     What is left is `hw_rsq`, one ulp, and the two fp32 multiplies that apply
-    it, which are charged rather than replayed: an error already the size of an
-    fp32 step cannot be emulated through an fp32 rounding (the step the two
-    values may disagree by is wider than the roundoff being avoided), so
-    emulating there would cost more than it saves. The final store to bf16 is
-    emulated again, because by then the error is four orders below a bf16
-    step."""
+    it. Those two are *charged* rather than replayed, which `bounds.mul` does
+    for itself: an error already the size of an fp32 step cannot be emulated
+    through an fp32 rounding, since the step the two values may disagree by is
+    wider than the roundoff being avoided. The final store to bf16 is emulated
+    again, because by then the error is four orders below a bf16 step."""
     value, device = collapsed.value, collapsed.value.device
     width = value.shape[0]
     thread = torch.arange(NORM_THREADS, device=device)
@@ -956,11 +944,8 @@ class DSV4MonoFFN:
 
     def run(self, inputs: FFNInputs) -> torch.Tensor:
         """The launch's `res_out`, the folded mHC streams the next layer reads.
-
-        `out` is the one thing this file does not *bound*, for the reason the
-        module docstring gives. It is still held to being finite and written,
-        by `test_the_moe_output_is_live`, which reads it through
-        `moe_output`."""
+        `out` is the one result this file does not bound; `moe_output` hands it
+        to `test_the_moe_output_is_live` instead."""
         return self._launch(inputs)[1]
 
     def moe_output(self, inputs: FFNInputs) -> torch.Tensor:
@@ -1079,17 +1064,11 @@ class DSV4MonoFFNNumerics(N.DecodeNumerics):
         )
 
     def test_the_moe_output_is_live(self, spec: "DSV4MonoFFN", width: int):
-        """`out` cannot be bounded, for the reason the module docstring gives,
-        but it is still two FP8 GEMVs, a requantization, the top-6 combine and
-        an all-reduce that no other check here reaches. Left unexamined, that
-        whole expert path could return NaN or never be written with this suite
-        green. Being unable to say how close `out` is to right is not a reason
-        to decline to notice it is missing.
-
-        `_sentinel_outs` hands the launch an `out` of NaNs, which is what gives
-        the finite check its teeth: without it an unwritten row holds recycled
-        allocator memory, which is finite and non-zero and would pass both
-        halves of this."""
+        """Being unable to say how close `out` is to right is not a reason to
+        decline to notice it is missing. No other check here reaches the expert
+        path, so left unexamined it could return NaN, or never be written at
+        all, with this suite green. `_sentinel_outs` is what gives the finite
+        half its teeth."""
         out = spec.moe_output(spec.build(width, seed=width))
         assert out.shape == (width, HIDDEN), (
             f"width {width}: the MoE output is {tuple(out.shape)}, not "
