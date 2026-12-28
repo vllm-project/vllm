@@ -1561,7 +1561,9 @@ class TieringOffloadingManager(OffloadingManager):
             LookupResult.HIT_PENDING
             if result is LookupResult.MISS and key in self._inflight_promotion_keys
             else result
-            for key, result in zip(keys, self.primary_tier.lookup(keys, req_context))
+            for key, result in zip(
+                keys, self.primary_tier.lookup(keys, req_context), strict=True
+            )
         ]
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
