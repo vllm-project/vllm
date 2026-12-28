@@ -141,6 +141,18 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+### Prefill Hold for Higher-Priority Requests
+
+The steps that compute a request's first tokens also carry prefill chunks of other requests, which make those steps longer. With `--scheduling-policy priority`, `--priority-prefill-hold-tokens N` holds lower-priority prefills back while the first `N` output tokens of a higher-priority request are due. Decodes are never held back, and neither are waiting requests that already hold KV cache (a finished KV load, the next turn of a session). Nothing is held back while another request of that priority or a higher one waits for a running slot (`--max-num-seqs`) or KV cache space, since a held prefill would keep its own. For the same reason, no prefill that has a LoRA slot (`--max-loras`) is held back while one waits for such a slot. A request that makes no progress for another reason soon holds prefills back only in every second step. It is off by default (`0`).
+
+Use it when the first tokens of some requests matter more than the throughput of the others, and set `N` to the output that your application acts on first: `1` for the time to first token (TTFT) alone, a few dozen for the first sentence of a voice agent. The lower-priority requests pay for it with a longer TTFT, and their prefill makes no progress while higher-priority requests arrive back to back.
+
+```bash
+vllm serve <model> --scheduling-policy priority --priority-prefill-hold-tokens 48
+```
+
+If higher-priority requests also wait for KV cache space, combine it with [`--max-priority-preemptions-per-step`](#preemption-for-higher-priority-requests). The [cross-DP prefill hold](../serving/data_parallel_deployment.md#cross-dp-prefill-hold) is a separate feature: it aligns prefills across data-parallel ranks.
+
 ## Prefill Progress
 
 `--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.

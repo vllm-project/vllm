@@ -1518,6 +1518,10 @@ class Scheduler(SchedulerInterface):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
+                elif admission is not None and admission.holds_back(
+                    request, effective_computed_tokens
+                ):
+                    break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:

@@ -730,6 +730,7 @@ class EngineArgs:
     max_priority_preemptions_per_step: int = (
         SchedulerConfig.max_priority_preemptions_per_step
     )
+    priority_prefill_hold_tokens: int = SchedulerConfig.priority_prefill_hold_tokens
 
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -1887,6 +1888,10 @@ class EngineArgs:
             **scheduler_kwargs["max_priority_preemptions_per_step"],
         )
         scheduler_group.add_argument(
+            "--priority-prefill-hold-tokens",
+            **scheduler_kwargs["priority_prefill_hold_tokens"],
+        )
+        scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
         )
@@ -2866,6 +2871,7 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             max_priority_preemptions_per_step=self.max_priority_preemptions_per_step,
+            priority_prefill_hold_tokens=self.priority_prefill_hold_tokens,
             prefill_schedule_interval=self.prefill_schedule_interval,
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,

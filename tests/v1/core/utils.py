@@ -102,6 +102,7 @@ def create_scheduler(
     prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
     max_priority_preemptions_per_step: int = 0,
+    priority_prefill_hold_tokens: int = 0,
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
     lora_config: LoRAConfig | None = None,
@@ -171,6 +172,7 @@ def create_scheduler(
         watermark=0.0,
         policy=scheduling_policy,
         max_priority_preemptions_per_step=max_priority_preemptions_per_step,
+        priority_prefill_hold_tokens=priority_prefill_hold_tokens,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(

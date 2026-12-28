@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for `max_priority_preemptions_per_step`: under the priority policy, the step
-after one in which the KV cache had no room for a waiting request preempts running
-requests of a lower priority for it."""
+"""Tests for `max_priority_preemptions_per_step` and `priority_prefill_hold_tokens`:
+under the priority policy, the step after one in which the KV cache had no room for a
+waiting request preempts running requests of a lower priority for it, and prefills of
+a lower priority sit out the steps of a request's first tokens."""
 
 import itertools
 from collections import deque
@@ -10,7 +11,8 @@ from collections.abc import Collection
 
 import pytest
 
-from vllm.config import ModelConfig
+from vllm.config import LoRAConfig, ModelConfig
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -108,9 +110,13 @@ class _Engine:
         return output.num_scheduled_tokens
 
 
-def test_requires_the_priority_policy():
+_OPTIONS = ["max_priority_preemptions_per_step", "priority_prefill_hold_tokens"]
+
+
+@pytest.mark.parametrize("option", _OPTIONS)
+def test_requires_the_priority_policy(option):
     with pytest.raises(ValueError, match="the priority scheduling policy"):
-        create_scheduler(max_priority_preemptions_per_step=1)
+        create_scheduler(**{option: 1})
 
 
 @pytest.mark.parametrize(
@@ -171,11 +177,12 @@ def test_the_room_is_for_the_request():
     assert engine.preempted == ["late"]
 
 
-def test_only_a_higher_priority_passes_a_session_without_room():
+@pytest.mark.parametrize("option", _OPTIONS)
+def test_only_a_higher_priority_passes_a_session_without_room(option):
     """The session is tried first, as it holds KV blocks, and lacks 4 for its next
     chunk. "peer" and "hi" would fit."""
     bg = [_request("bg-0", 20, 2), _request("bg-1", 6, 2)]
-    engine = _Engine(_session(4, 1), *bg, max_priority_preemptions_per_step=1)
+    engine = _Engine(_session(4, 1), *bg, **{option: 1})
     engine.add(_session(6, 1), _request("peer", 1, 1), _request("hi", 1))
     assert engine.step() == {"bg-0": 1, "bg-1": 1, "hi": 8}
 
@@ -290,3 +297,212 @@ def test_the_kv_connector_has_a_say(monkeypatch, method, answer, victims):
     engine.step()
     assert "late" in engine.step()
     assert engine.preempted == victims
+
+
+# Prefill held back for first tokens. The KV cache is large.
+_HOLD: dict = dict(
+    priority_prefill_hold_tokens=4,
+    long_prefill_token_threshold=128,
+    max_model_len=2048,
+    num_blocks=1000,
+)
+
+
+def test_prefill_of_a_lower_priority_sits_out_the_first_tokens():
+    """Four chunks of 128 tokens would fill the budget of 512 tokens and leave none to
+    "hi". Those that run and those that wait sit out until it has its first 4 tokens.
+    "decode" goes on."""
+    engine = _Engine(_request("decode", 3, 2), **_HOLD)
+    prefills = [f"prefill-{i}" for i in range(4)]
+    engine.add(*(_request(request_id, 120, 2) for request_id in prefills))
+    engine.step()
+    engine.add(_request("late", 20, 2), _request("hi", 7))
+    steps = [engine.step() for _ in range(5)]
+    assert steps[:4] == [{"decode": 1, "hi": 104}] + [{"decode": 1, "hi": 1}] * 3
+    assert steps[4].keys() == {"decode", *prefills}
+
+
+@pytest.mark.parametrize(
+    ("depth", "options", "num_steps"),
+    [
+        # Its 3 draft tokens may be rejected.
+        (
+            2,
+            dict(
+                async_scheduling=True,
+                num_speculative_tokens=3,
+                speculative_method="ngram_gpu",
+            ),
+            20,
+        ),
+        # A request runs in every fourth step only, and is not idle in the others.
+        (4, dict(pipeline_parallel_size=4), 80),
+    ],
+)
+def test_a_step_in_flight_counts_as_one_token(depth, options, num_steps):
+    engine = _Engine(
+        depth=depth, **_HOLD | options | dict(priority_prefill_hold_tokens=20)
+    )
+    engine.add(_request("prefill", 120, 2))
+    engine.step()
+    engine.add(_request("hi", 1, prompt_token=9))
+    steps = [engine.step() for _ in range(num_steps + 1)]
+    assert ["prefill" in step for step in steps] == [False] * num_steps + [True]
+
+
+def test_requests_that_load_kv():
+    """The KV connector loads 64 tokens of each. Request "hi" holds prefills back in
+    the step that starts its load and once that is done. "late", with its own done, is
+    not held back in the waiting loop, and the load of "low" starts meanwhile."""
+    engine = _Engine(
+        use_kv_connector=mock_kv(matched_tokens=64, is_async=True), **_HOLD
+    )
+    engine.add(_request("prefill", 120, 2))
+    engine.step(loaded={"prefill"})
+    engine.add(_request("late", 40, 2))
+    engine.step(loaded={"late"})
+    engine.add(_request("hi", 7))
+    steps = [engine.step(), engine.step(loaded={"hi"})]
+    low = _request("low", 40, 2)
+    engine.add(low)
+    steps.append(engine.step())
+    assert steps == [{"late": 128}, {"prefill": 128, "late": 128}, {"hi": 40}]
+    assert low.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_a_request_with_one_token_left_is_not_held_back():
+    """The KV connector has the others of both."""
+    connector = mock_kv(matched_tokens=103, is_async=False)
+    engine = _Engine(use_kv_connector=connector, **_HOLD)
+    engine.add(_request("hi", 7), _request("low", 7, 2))
+    assert engine.step() == {"hi": 1, "low": 1}
+
+
+def test_nothing_is_held_for_a_request_that_the_kv_cache_has_no_room_for():
+    """The step that finds out holds "prefill" back for "hi". The next ones do not, nor
+    for the first 4 tokens of "mid", and no budget is left to try "hi" again until
+    "decode" is done, which leaves the room."""
+    engine = _Engine(
+        _request("decode", 16, 2, max_tokens=9),
+        priority_prefill_hold_tokens=4,
+        max_num_batched_tokens=18,
+        long_prefill_token_threshold=BLOCK_SIZE,
+    )
+    engine.add(_request("prefill", 12, 2))
+    engine.step()
+    engine.add(_request("mid", 1, 1))
+    assert engine.step() == {"decode": 1, "mid": 8}
+    engine.add(_request("hi", 18))
+    steps = [engine.step() for _ in range(7)]
+    assert steps[0] == {"decode": 1, "mid": 1}
+    assert steps[1:6] == [{"decode": 1, "mid": 1, "prefill": 16}] * 5
+    assert steps[6] == {"mid": 1, "hi": 16}
+
+
+def test_room_waits_until_the_request_is_no_longer_held_back():
+    """The KV cache has no room for "mid". Before the next step "hi" arrives, whose
+    first 4 tokens go first."""
+    engine = _Engine(
+        _request("low", 16, 2),
+        max_priority_preemptions_per_step=1,
+        priority_prefill_hold_tokens=4,
+    )
+    engine.add(_request("mid", 20, 1))
+    engine.step()
+    engine.add(_request("hi", 1))
+    steps = [engine.step() for _ in range(5)]
+    assert [step.keys() for step in steps] == [{"low", "hi"}] * 4 + [{"hi", "mid"}]
+    assert engine.preempted == ["low"]
+
+
+def test_nothing_is_held_for_a_request_that_starts_again_with_its_first_tokens():
+    engine = _Engine(_request("old", 3), **_HOLD)
+    for _ in range(4):
+        engine.step()
+    engine.add(_request("prefill", 120, 2))
+    engine.step()
+    engine.scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert engine.step().keys() == {"old", "prefill"}
+
+
+def test_nothing_is_held_for_a_request_without_a_free_running_slot():
+    """A session keeps its own until its next chunk."""
+    engine = _Engine(_session(4, 2), _request("decode", 3, 2), max_num_seqs=3, **_HOLD)
+    engine.add(_request("prefill", 120, 2))
+    engine.step()
+    engine.add(_request("hi", 1))
+    assert engine.step() == {"decode": 1, "prefill": 128}
+
+
+@pytest.mark.parametrize("priority", [0, 1])
+@pytest.mark.parametrize(
+    ("options", "go_on"),
+    [
+        (dict(max_num_seqs=3), ["prefill-a", "prefill"]),
+        (dict(num_blocks=131), ["prefill-a", "prefill"]),
+        (dict(lora_config=LoRAConfig(max_loras=1)), ["prefill-a"]),
+    ],
+)
+def test_no_prefill_keeps_what_a_peer_waits_for(options, go_on, priority):
+    """While the first tokens of "hi" are due, "next" waits for a running slot, for KV
+    blocks or for the LoRA slot that "hi" shares with "prefill-a"."""
+    lora_a, lora_b = LoRARequest("a", 1, "/a"), LoRARequest("b", 2, "/b")
+    engine = _Engine(**_HOLD | options)
+    engine.scheduler.scheduler_reserve_full_isl = True
+    engine.add(_request("prefill-a", 120, 2, lora_request=lora_a))
+    engine.add(_request("prefill", 120, 2))
+    engine.step()
+    engine.add(_request("hi", 1, lora_request=lora_a))
+    assert engine.step() == {"hi": 8}
+    engine.add(_request("next", 120, priority, lora_request=lora_b))
+    engine.step()
+    assert [*engine.step()] == (go_on if priority == 0 else []) + ["hi"]
+
+
+def _engine_with_slow_lookups() -> _Engine:
+    """Its KV connector needs long to look up what it has of a request, which cannot
+    start before. Only "decode" and "prefill" have started. Steps have held nothing back
+    since "decode" got its first 4 tokens."""
+    connector = mock_kv(matched_tokens=0, is_async=False)
+    engine = _Engine(_request("decode", 1, 2), use_kv_connector=connector, **_HOLD)
+    for _ in range(8):
+        engine.step()
+    engine.add(_request("prefill", 120, 2))
+    engine.step()
+    engine.scheduler.connector.config = mock_kv(0, False, num_defers_before_matching=99)
+    return engine
+
+
+def _held_steps(engine: _Engine, num_steps: int) -> list[int]:
+    """Those of the next `num_steps` in which "prefill" is scheduled nothing."""
+    return [step for step in range(num_steps) if "prefill" not in engine.step()]
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_every_second_step_holds_once_16_were_in_vain(aborted):
+    """In each step a newcomer of a higher priority takes over. The count goes on, also
+    when the one before is aborted."""
+    engine = _engine_with_slow_lookups()
+    held = []
+    for i in range(24):
+        engine.add(_request(f"{i}", 1, -i))
+        if aborted and i:
+            engine.scheduler.finish_requests(f"{i - 1}", RequestStatus.FINISHED_ABORTED)
+        held += [i] * len(_held_steps(engine, 1))
+    assert held == [*range(16), 17, 19, 21, 23]
+
+
+@pytest.mark.parametrize(
+    ("priority", "held"),
+    [(-1, [*range(20), 21, 23]), (0, [*range(16), 17, 19, 21, 23])],
+)
+def test_progress_makes_up_for_no_step_in_vain(priority, held):
+    """After 10 steps in vain, "hi" gets its first 4 tokens in the next 4. They count as
+    in vain, too, if the request that cannot start goes before it."""
+    engine = _engine_with_slow_lookups()
+    engine.add(_request("slow", 1))
+    steps = _held_steps(engine, 10)
+    engine.scheduler.connector.config = mock_kv(matched_tokens=0, is_async=False)
+    engine.add(_request("hi", 1, priority))
+    steps += [10 + step for step in _held_steps(engine, 14)]
+    assert steps == held
