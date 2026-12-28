@@ -7,7 +7,6 @@ import time
 import warnings
 from collections.abc import Collection
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
 from typing import Any, assert_never
 
 import torch
@@ -215,16 +214,6 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
             )
 
 
-_model_reloads_directly: ContextVar[bool | None] = ContextVar(
-    "model_reloads_directly", default=None
-)
-
-
-def current_model_reloads_directly() -> bool | None:
-    """Return whether the current model reloads directly, if known."""
-    return _model_reloads_directly.get()
-
-
 def process_weights_after_loading(
     model: nn.Module,
     model_config: ModelConfig,
@@ -246,7 +235,6 @@ def process_weights_after_loading(
     from vllm.model_executor.model_loader.reload.direct import (
         direct_reload_enabled,
         record_checkpoint_layout,
-        reloads_directly,
     )
 
     maybe_retie_word_embeddings(model, model_config)
@@ -304,11 +292,7 @@ def process_weights_after_loading(
             # the caching allocator, which starves the OS on UMA devices.
             release_device_memory_under_pressure(target_device)
 
-    token = _model_reloads_directly.set(reloads_directly(model))
-    try:
-        finalize_model_weights(model, target_device)
-    finally:
-        _model_reloads_directly.reset(token)
+    finalize_model_weights(model, target_device)
 
 
 @contextmanager

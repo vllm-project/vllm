@@ -19,13 +19,19 @@ from vllm.platforms import current_platform
 
 
 def _gated_attention(
-    *, bias=True, gate=True, deinterleave=True, quant_config=None, **kwargs
+    *,
+    hidden_size=128,
+    bias=True,
+    gate=True,
+    deinterleave=True,
+    quant_config=None,
+    **kwargs,
 ):
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
     config = Qwen3NextConfig(
         architectures=["Qwen3NextForCausalLM"],
-        hidden_size=128,
+        hidden_size=hidden_size,
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=32,
@@ -67,6 +73,54 @@ def test_deinterleaved_q_gate_matches_interleaved_projection(dist_init, scale):
         finalize_model_weights(attn)
     qkv, actual = project()
     assert proj.weight.data_ptr() == ptr
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual[-1].untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize("square", [False, True])
+@pytest.mark.parametrize("scale", [None, "weight_scale", "scalar"])
+@torch.no_grad()
+def test_deinterleaved_q_gate_tpu_flipped_layout(dist_init, square, scale):
+    # hidden_size=384 matches rows=2*(4+2)*32=384 (square weight matrix).
+    attn = _gated_attention(hidden_size=384 if square else 128, bias=scale is not None)
+    proj = attn.qkv_proj
+    rng = torch.Generator().manual_seed(42)
+    proj.weight.normal_(generator=rng)
+    rows = proj.weight.size(0)
+    if scale:
+        proj.bias.normal_(generator=rng)
+        size = () if scale == "scalar" else (rows,)
+        proj.register_buffer("weight_scale", torch.rand(size, generator=rng))
+    x = torch.randn(8, attn.hidden_size, generator=rng)
+    positions = torch.arange(x.size(0))
+
+    # Reference output before TPU transpose and de-interleaving.
+    ref_weight = proj.weight
+    if scale:
+        ref_weight = ref_weight * proj.weight_scale.reshape(-1, 1)
+    ref_qkv = x @ ref_weight.t()
+    if proj.bias is not None:
+        ref_qkv = ref_qkv + proj.bias
+    expected = attn._project_qkv_gate(ref_qkv, positions)
+
+    # Simulate vllm-torchtpu's [hidden, rows] transpose and marker.
+    proj.weight.data = proj.weight.data.transpose(0, 1).contiguous()
+    proj._tpu_weight_flipped = True
+    ptr = proj.weight.data_ptr()
+
+    finalize_model_weights(attn)
+    with weights_already_processed():
+        finalize_model_weights(attn)
+    assert attn.use_deinterleaved_q_gate
+    assert proj.weight.data_ptr() == ptr
+
+    weight = proj.weight
+    if scale:
+        weight = weight * proj.weight_scale.reshape(1, -1)
+    qkv = x @ weight
+    if proj.bias is not None:
+        qkv = qkv + proj.bias
+    actual = attn._project_qkv_gate(qkv, positions)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual[-1].untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
 
@@ -118,17 +172,28 @@ def test_q_gate_reload(dist_init, monkeypatch, mode, online_expert, update_qkv):
 
 @pytest.mark.parametrize(
     "case",
-    ["default", "off", "no_gate", "fused", "packed", "block", "lora", "partial"],
+    [
+        "default",
+        "off",
+        "no_gate",
+        "fused",
+        "packed",
+        "block",
+        "lora",
+        "weight_transfer",
+        "transposed",
+    ],
 )
 def test_q_gate_activation_policy(dist_init, case):
     from vllm.model_executor.parameter import PackedvLLMParameter
 
-    partial = WeightTransferConfig(allow_partial_updates=True)
     attn = _gated_attention(
         gate=case != "no_gate",
         deinterleave=None if case == "default" else case != "off",
         lora_config=LoRAConfig() if case == "lora" else None,
-        weight_transfer_config=partial if case == "partial" else None,
+        weight_transfer_config=(
+            WeightTransferConfig() if case == "weight_transfer" else None
+        ),
     )
     proj = attn.qkv_proj
     if case == "fused":
@@ -144,10 +209,13 @@ def test_q_gate_activation_policy(dist_init, case):
         )
     elif case == "block":
         proj.register_buffer("weight_scale_inv", torch.ones(3, 1))
+    elif case == "transposed":
+        proj.weight.data = proj.weight.data.transpose(0, 1).contiguous()
+        proj.processed_weight_dims = (0, 1)
     proj.weight.normal_(generator=torch.Generator().manual_seed(42))
     original = proj.weight.clone()
     finalize_model_weights(attn)
-    expected = case == "default" and current_platform.is_tpu()
+    expected = case in ("default", "transposed") and current_platform.is_tpu()
     assert attn.use_deinterleaved_q_gate == expected
     if not expected:
         assert torch.equal(proj.weight, original)

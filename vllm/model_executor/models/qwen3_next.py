@@ -69,7 +69,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
-from vllm.model_executor.model_loader.utils import current_model_reloads_directly
+from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import is_weights_pre_processed, kernel_parameters
@@ -423,12 +423,12 @@ class Qwen3NextAttention(nn.Module):
             deinterleave_q_gate = current_platform.is_tpu()
         if deinterleave_q_gate and self.attn_output_gate:
             vllm_config = get_current_vllm_config_or_none()
-            transfer = vllm_config.weight_transfer_config if vllm_config else None
-            # Layerwise reloads and partial updates can reuse reordered weights.
+            # Layerwise reloads and RL weight transfers can reuse or write
+            # checkpoint-layout weights directly.
             self._can_deinterleave_q_gate = (
                 vllm_config is not None
                 and vllm_config.lora_config is None
-                and (transfer is None or not transfer.allow_partial_updates)
+                and vllm_config.weight_transfer_config is None
                 and direct_reload_enabled()
             )
 
@@ -436,24 +436,41 @@ class Qwen3NextAttention(nn.Module):
         # kernel post-construction (see Qwen3_5DecoderLayer).
         self.use_fused_output_gate = False
 
-    def _get_q_gate_channels(self) -> list[torch.Tensor] | None:
-        """Collect the output-channel tensors of an unpacked QKV projection."""
+    def _get_q_gate_channels(self) -> list[tuple[torch.Tensor, int]] | None:
+        """Collect (tensor, output_dim) pairs for an unpacked QKV projection."""
         proj = self.qkv_proj
+        if hasattr(proj, "base_layer"):
+            return None
         rows = 2 * (self.q_size + self.kv_size)
         params = {**kernel_parameters(proj), **dict(proj.named_buffers(recurse=False))}
         weight = params.pop("weight", None)
         if weight is None:
             return None
+
+        # TPU linear methods transpose dense/FP8 weights to [hidden, rows] and
+        # tag `_tpu_weight_flipped` without updating `processed_weight_dims`;
+        # checking it first also guards square weights (`rows == hidden_size`).
+        tpu_flipped = bool(getattr(proj, "_tpu_weight_flipped", False))
+        processed_dims = getattr(proj, "processed_weight_dims", (1, 0))
+        if tpu_flipped or (processed_dims == (0, 1) and current_platform.is_tpu()):
+            expected_shape = (self.hidden_size, rows)
+            weight_out_dim = 1
+        elif processed_dims == (1, 0):
+            expected_shape = (rows, self.hidden_size)
+            weight_out_dim = 0
+        else:
+            return None
+
         if (
-            weight.shape != (rows, self.hidden_size)
+            weight.shape != expected_shape
             or not weight.is_contiguous()
             or getattr(weight, "output_dim", 0) != 0
             or getattr(weight, "packed_dim", None) is not None
-            or getattr(proj, "processed_weight_dims", (1, 0)) != (1, 0)
+            or getattr(weight, "is_shuffled", False)
         ):
             return None
 
-        channels = [weight]
+        channels: list[tuple[torch.Tensor, int]] = [(weight, weight_out_dim)]
         for name, param in params.items():
             if param.numel() == 1:
                 continue
@@ -463,7 +480,7 @@ class Qwen3NextAttention(nn.Module):
                 or not param.is_contiguous()
             ):
                 return None
-            channels.append(param)
+            channels.append((param, 0))
         return channels
 
     @torch.no_grad()
@@ -474,8 +491,15 @@ class Qwen3NextAttention(nn.Module):
             return
 
         pre_processed = is_weights_pre_processed()
-        if not pre_processed and current_model_reloads_directly() is False:
-            # Remember the fallback for layerwise reloads without this context.
+        if (
+            not pre_processed
+            and self.qkv_proj in LAYERWISE_INFO
+            and not any(
+                hasattr(p, "_ckpt") for p in self.qkv_proj.parameters(recurse=False)
+            )
+        ):
+            # Model fell back to layerwise reload (no direct-reload `_ckpt`
+            # record); remember to skip on subsequent reloads.
             self._can_deinterleave_q_gate = False
             return
 
@@ -484,11 +508,14 @@ class Qwen3NextAttention(nn.Module):
             return
 
         if not pre_processed:
-            for param in channels:
-                # [heads, 2, head_dim, ...] -> [2, heads, head_dim, ...]
-                q_gate = param[: 2 * self.q_size]
-                heads = q_gate.unflatten(0, (self.num_heads, 2, self.head_dim))
-                q_gate.copy_(heads.transpose(0, 1).flatten(0, 2))
+            for param, dim in channels:
+                # [..., heads, 2, head_dim, ...] -> [..., 2, heads, head_dim, ...]
+                q_gate = param.narrow(dim, 0, 2 * self.q_size)
+                heads = q_gate.unflatten(dim, (self.num_heads, 2, self.head_dim))
+                reordered = (
+                    heads.transpose(dim, dim + 1).flatten(dim, dim + 2).contiguous()
+                )
+                q_gate.copy_(reordered)
         self.use_deinterleaved_q_gate = True
 
     def _project_qkv_gate(
