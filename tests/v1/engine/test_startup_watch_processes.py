@@ -544,14 +544,16 @@ def test_process_input_sockets_waits_for_dp_coordinator_ready():
     assert not thread_error
 
 
+@pytest.mark.parametrize("failing", ["model_executor", "scheduler"])
 def test_inproc_shutdown_cleans_up_and_can_be_retried_after_an_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, failing: str
 ):
     engine_core = object.__new__(EngineCore)
     engine_core.structured_output_manager = MagicMock()
-    engine_core.model_executor = None
+    engine_core.model_executor = MagicMock()
     engine_core.scheduler = MagicMock()
-    engine_core.scheduler.shutdown.side_effect = [TimeoutError, None]
+    shutdown = getattr(engine_core, failing).shutdown
+    shutdown.side_effect = [TimeoutError, None]
     monkeypatch.setattr(
         core_client_module, "EngineCore", lambda *args, **kwargs: engine_core
     )
@@ -566,6 +568,6 @@ def test_inproc_shutdown_cleans_up_and_can_be_retried_after_an_error(
     cleanup.assert_called_once()
 
     client.shutdown()
-    assert engine_core.scheduler.shutdown.call_count == 2
+    assert shutdown.call_count == 2
     client.shutdown()
-    assert engine_core.scheduler.shutdown.call_count == 2
+    assert shutdown.call_count == 2

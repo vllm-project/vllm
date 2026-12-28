@@ -902,10 +902,10 @@ class EngineCore:
 
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
-        self.structured_output_manager.clear_backend()
-        if self.model_executor:
-            self.model_executor.shutdown()
         try:
+            self.structured_output_manager.clear_backend()
+            if self.model_executor:
+                self.model_executor.shutdown()
             if self.scheduler:
                 self.scheduler.shutdown()
         finally:
