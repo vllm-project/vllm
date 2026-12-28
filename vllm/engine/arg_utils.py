@@ -939,6 +939,8 @@ class EngineArgs:
         # CompilationConfig object
         if isinstance(self.compilation_config, dict):
             self.compilation_config = CompilationConfig(**self.compilation_config)
+        if isinstance(self.reasoning_config, dict):
+            self.reasoning_config = ReasoningConfig(**self.reasoning_config)
         if isinstance(self.attention_config, dict):
             self.attention_config = AttentionConfig(**self.attention_config)
         if isinstance(self.aux_output_config, dict):
