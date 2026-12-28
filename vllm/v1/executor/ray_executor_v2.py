@@ -8,14 +8,13 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
-from torch.distributed import TCPStore
-
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.device_communicators.shm_broadcast import (
     Handle,
     MessageQueue,
 )
+from vllm.distributed.utils import create_tcp_store
 from vllm.logger import configure_logging, init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import (
@@ -129,8 +128,8 @@ class RayWorkerProc(WorkerProc):
 
     def create_dist_init_method(self) -> str:
         host = ray.util.get_node_ip_address()
-        store = TCPStore(
-            host_name=host,
+        store = create_tcp_store(
+            host=host,
             port=0,
             world_size=self._parallel_config.world_size,
             is_master=True,

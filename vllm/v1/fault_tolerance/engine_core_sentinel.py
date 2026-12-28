@@ -496,10 +496,10 @@ class EngineCoreSentinel:
 
         if hasattr(engine, "dp_store"):
             del engine.dp_store
-        engine.dp_store = TCPStore(
+        engine.dp_store = create_tcp_store(
             host,
             port,
-            num_clients,
+            world_size=num_clients,
             is_master=is_master,
             timeout=timeout,
         )
