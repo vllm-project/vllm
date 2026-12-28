@@ -95,6 +95,8 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
+        # The runner refreshes this buffer in place before each draft step.
+        self.input_slot_mapping = common_attn_metadata.slot_mapping
         slot_mapping = get_compressed_slot_mapping(
             common_attn_metadata.num_actual_tokens,
             common_attn_metadata.slot_mapping,
@@ -136,7 +138,7 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         assert metadata.block_table is not None
         get_compressed_slot_mapping(
             n,
-            self.arange_buffer[:n],
+            self.input_slot_mapping[:n],
             self.arange_buffer[: n + 1],
             metadata.seq_lens[:n],
             metadata.block_table[:n],
