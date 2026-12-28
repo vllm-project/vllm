@@ -1270,6 +1270,67 @@ def test_reasoning_adapter_count_short_circuits_unreachable_reasoning():
     tokenizer.decode.assert_not_called()
 
 
+def test_reasoning_adapter_count_resets_when_validator_rejects():
+    cfg = dataclasses.replace(
+        _combined_config(),
+        complete_tool_call_validator=lambda text: "reject" not in text,
+    )
+
+    class _ValidatedEngine(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(tokenizer, tools, parser_engine_config=cfg, **kwargs)
+
+    reasoning_adapter_cls, _ = make_adapters(_ValidatedEngine)
+    parser = reasoning_adapter_cls(make_mock_tokenizer(_VOCAB))
+
+    assert parser.count_reasoning_tokens([ord("a"), ord("b"), 201, ord("c")]) == 2
+    # Rejected output must reset the counting engine rather than leak the prior count.
+    assert parser.count_reasoning_tokens([ord(c) for c in "reject"]) == 0
+
+
+def test_reasoning_adapter_count_respects_custom_counter_and_transition_events():
+    # Subclass overriding count_reasoning_tokens must not be short-circuited
+    # even when the config itself has no reachable REASONING state.
+    no_reasoning_cfg = dataclasses.replace(
+        _combined_config(),
+        initial_state=ParserState.CONTENT,
+        transitions={},
+    )
+
+    class _CustomCounterEngine(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(
+                tokenizer, tools, parser_engine_config=no_reasoning_cfg, **kwargs
+            )
+
+        def count_reasoning_tokens(self, token_ids):
+            return len(token_ids)
+
+    custom_adapter_cls, _ = make_adapters(_CustomCounterEngine)
+    custom_parser = custom_adapter_cls(make_mock_tokenizer(_VOCAB))
+    assert custom_parser.count_reasoning_tokens([ord("a"), ord("b")]) == 2
+
+    # Transition emitting REASONING_CHUNK directly is treated as reachable.
+    event_cfg = dataclasses.replace(
+        _combined_config(),
+        initial_state=ParserState.CONTENT,
+        content_events={ParserState.CONTENT: EventType.TEXT_CHUNK},
+        transitions={
+            (ParserState.CONTENT, "THINK_START"): Transition(
+                ParserState.CONTENT, (EventType.REASONING_CHUNK,)
+            )
+        },
+    )
+
+    class _TransitionEventEngine(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(tokenizer, tools, parser_engine_config=event_cfg, **kwargs)
+
+    assert ParserEngineReasoningAdapter._is_reasoning_reachable(
+        _TransitionEventEngine(make_mock_tokenizer(_VOCAB))
+    )
+
+
 def _make_delegating_request():
     req = MagicMock(spec=ChatCompletionRequest)
     req.tools = []

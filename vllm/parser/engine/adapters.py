@@ -156,8 +156,8 @@ class ParserEngineReasoningAdapter(ReasoningParser):
 
     @staticmethod
     def _is_reasoning_reachable(engine: ParserEngine) -> bool:
-        """Whether the streaming engine config can reach any state emitting
-        ``REASONING_CHUNK``."""
+        """Whether the streaming engine config can reach any state or
+        transition emitting ``REASONING_CHUNK``."""
         config = engine.parser_engine_config
         emitting = {
             state
@@ -165,14 +165,22 @@ class ParserEngineReasoningAdapter(ReasoningParser):
             if event == EventType.REASONING_CHUNK
         }
         seen = {config.initial_state, ParserState.CONTENT}
+        if not emitting.isdisjoint(seen):
+            return True
         todo = list(seen)
         while todo:
             state = todo.pop()
             for (src, _terminal), transition in config.transitions.items():
-                if src == state and transition.next_state not in seen:
+                if src != state:
+                    continue
+                if EventType.REASONING_CHUNK in transition.events:
+                    return True
+                if transition.next_state not in seen:
+                    if transition.next_state in emitting:
+                        return True
                     seen.add(transition.next_state)
                     todo.append(transition.next_state)
-        return not emitting.isdisjoint(seen)
+        return False
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         if self._streaming_count_valid:
@@ -189,19 +197,27 @@ class ParserEngineReasoningAdapter(ReasoningParser):
             self._counting_reasoning_reachable = None
         engine = self._counting_parser_engine
         from vllm.parser.engine.parser_engine import ParserEngine
+        from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 
         if type(engine)._single_pass_parse is not ParserEngine._single_pass_parse:
             engine._single_pass_parse(self.model_tokenizer.decode(token_ids), token_ids)
             return engine.count_reasoning_tokens(token_ids)
-        if self._counting_reasoning_reachable is None:
-            self._counting_reasoning_reachable = self._is_reasoning_reachable(engine)
-        if not self._counting_reasoning_reachable:
-            return 0
+        can_short_circuit = (
+            type(engine).count_reasoning_tokens is ParserEngine.count_reasoning_tokens
+            and type(engine)._streaming_engine_cls is StreamingParserEngine
+        )
+        if can_short_circuit:
+            if self._counting_reasoning_reachable is None:
+                self._counting_reasoning_reachable = self._is_reasoning_reachable(
+                    engine
+                )
+            if not self._counting_reasoning_reachable:
+                return 0
         text = self.model_tokenizer.decode(token_ids)
         validator = engine._complete_tool_call_validator
+        engine._reset()
         if validator is None or validator(text) is not False:
             # Run only reset/feed/finish; discard unused deltas and tool calls.
-            engine._reset()
             engine._feed(text, token_ids)
             engine._engine.finish()
         return engine.count_reasoning_tokens(token_ids)
