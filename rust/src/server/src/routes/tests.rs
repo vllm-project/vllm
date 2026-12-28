@@ -6283,6 +6283,78 @@ async fn openai_watermarking_defaults_and_opt_out_reach_engine_core() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn thinking_loop_break_reaches_engine_core() {
+    for endpoint in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/inference/v1/generate",
+    ] {
+        for (value, expected) in [
+            (None, None),
+            (Some(json!(null)), None),
+            (Some(json!(true)), Some(json!(true))),
+            (Some(json!(false)), Some(json!(false))),
+            (Some(json!("force")), Some(json!("force"))),
+            (Some(json!("ramp")), Some(json!("ramp"))),
+        ] {
+            // Assert after the response drains, so a mismatch fails the test
+            // instead of stalling the mock engine mid-request.
+            let (params_tx, params_rx) = std::sync::mpsc::channel();
+            let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+                b"engine-thinking-loop-break",
+                |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+                move |request| {
+                    let params = request.sampling_params.as_ref().expect("sampling params");
+                    params_tx.send(params.thinking_loop_break).expect("send params");
+                },
+                Arc::new(FakeChatBackend::new()),
+            )
+            .await;
+            let mut app = build_router_with_gates(
+                Arc::new(AppState::new(vec!["model".to_string()], chat)),
+                RouteGates {
+                    scale_out: true,
+                    ..RouteGates::default()
+                },
+            );
+
+            let mut params = json!({"max_tokens": 2});
+            if let Some(value) = value {
+                params["thinking_loop_break"] = value;
+            }
+            let body = match endpoint {
+                "/v1/chat/completions" => {
+                    params["messages"] = json!([{"role": "user", "content": "hi"}]);
+                    params
+                }
+                "/v1/completions" => {
+                    params["prompt"] = json!("hi");
+                    params
+                }
+                _ => json!({"token_ids": [11, 22], "sampling_params": params}),
+            };
+            let response = app
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+            to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
+            engine_task.await.expect("mock engine task");
+            let sent = params_rx.recv().expect("engine request");
+            assert_eq!(sent.map(|value| json!(value)), expected, "{endpoint}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn openai_bad_words_reach_engine_core_as_token_ids() {
     for endpoint in ["/v1/chat/completions", "/v1/completions"] {
         let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(

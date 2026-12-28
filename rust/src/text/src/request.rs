@@ -10,7 +10,7 @@ use serde_json::Value;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
+use vllm_engine_core_client::protocol::sampling::{RepetitionDetectionParams, ThinkingLoopBreak};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::MmInputs;
 
@@ -92,6 +92,9 @@ pub struct SamplingParams {
     /// here; `-1` is normalized to `None` (and other negatives rejected) during
     /// lowering (see `lower_sampling_params`).
     pub thinking_token_budget: Option<i64>,
+    /// Per-request control of server-configured reasoning loop breaking. `None`
+    /// follows the server configuration.
+    pub thinking_loop_break: Option<ThinkingLoopBreak>,
     /// Number of log probabilities to return per generated token.
     ///
     /// `None` disables sample logprobs. `-1` requests the full vocabulary.
@@ -176,6 +179,7 @@ impl Default for SamplingParams {
             max_tokens: None,
             min_tokens: None,
             thinking_token_budget: None,
+            thinking_loop_break: None,
             logprobs: None,
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,

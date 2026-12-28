@@ -11,7 +11,7 @@ use serde_json::Value;
 use serde_with::{DefaultOnNull, SerializeDisplay};
 use vllm_chat::ChatDocument;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
-use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
+use vllm_engine_core_client::protocol::sampling::{RepetitionDetectionParams, ThinkingLoopBreak};
 use vllm_llm::WeightVersionSpan;
 use vllm_text::TruncationSide;
 
@@ -20,8 +20,8 @@ use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestM
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
-    StreamOptions, StreamResponseEnvelope, StringOrArray, ThinkingLoopBreak, Tool, ToolCall,
-    ToolCallDelta, ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
+    StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
+    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.

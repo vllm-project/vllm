@@ -54,6 +54,33 @@ impl RepetitionDetectionParams {
     }
 }
 
+/// Per-request control of server-configured reasoning loop breaking
+/// (`thinking_loop_break`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected a boolean, \"force\", or \"ramp\"")]
+pub enum ThinkingLoopBreak {
+    /// `true` follows the server configuration, like an absent field; `false`
+    /// opts the request out.
+    Enabled(bool),
+    /// Picks the release in place of the server's `loop_break_release`.
+    Release(ThinkingLoopBreakRelease),
+}
+
+impl ThinkingLoopBreak {
+    /// Whether the request leaves loop breaking to the server configuration.
+    pub fn follows_server_config(self) -> bool {
+        self == Self::Enabled(true)
+    }
+}
+
+/// How a loop break releases the forced end of the reasoning section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLoopBreakRelease {
+    Force,
+    Ramp,
+}
+
 /// Engine-core-facing sampling parameters for text generation.
 ///
 /// This is the normalized southbound subset used by the Rust frontend when it
@@ -95,6 +122,9 @@ pub struct EngineCoreSamplingParams {
     /// reaching this DTO, so only non-negative values are sent. Enforced
     /// engine-side (and only when a reasoning parser is configured).
     pub thinking_token_budget: Option<u64>,
+    /// Per-request control of server-configured reasoning loop breaking. `None`
+    /// follows the server configuration. Applied engine-side.
+    pub thinking_loop_break: Option<ThinkingLoopBreak>,
     /// Number of log probabilities to return per generated token.
     ///
     /// `None` disables sample logprobs. `-1` requests the full vocabulary.
@@ -195,6 +225,7 @@ impl EngineCoreSamplingParams {
             max_tokens: 65536,
             min_tokens: 0,
             thinking_token_budget: None,
+            thinking_loop_break: None,
             logprobs: None,
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
@@ -224,9 +255,9 @@ impl EngineCoreSamplingParams {
 mod tests {
     use rmpv::Value;
 
-    use super::RepetitionDetectionParams;
-    use crate::protocol::decode_msgpack;
+    use super::{EngineCoreSamplingParams, RepetitionDetectionParams};
     use crate::protocol::request::EngineCoreRequest;
+    use crate::protocol::{decode_msgpack, encode_msgpack};
 
     /// Like Python, omitted fields default to 0, and `null` is still rejected.
     #[test]
@@ -243,6 +274,39 @@ mod tests {
         assert_eq!(parse(r#"{"min_count": 3}"#).unwrap(), params(0, 3));
         parse(r#"{"max_pattern_size": null}"#).unwrap_err();
         parse(r#"{"min_count": "3"}"#).unwrap_err();
+    }
+
+    /// Python types the field `bool | Literal["force", "ramp"] | None`.
+    #[test]
+    fn thinking_loop_break_is_a_scalar_on_the_wire() {
+        let parse = |value: &serde_json::Value| {
+            serde_json::from_value::<EngineCoreSamplingParams>(
+                serde_json::json!({"thinking_loop_break": value}),
+            )
+        };
+
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!("force"),
+            serde_json::json!("ramp"),
+        ] {
+            let params = parse(&value).unwrap();
+            let bytes = encode_msgpack(&params).unwrap();
+            let wire: serde_json::Value = decode_msgpack(&bytes).unwrap();
+            assert_eq!(wire["thinking_loop_break"], value);
+            assert_eq!(
+                decode_msgpack::<EngineCoreSamplingParams>(&bytes).unwrap(),
+                params
+            );
+        }
+        assert_eq!(
+            parse(&serde_json::Value::Null).unwrap().thinking_loop_break,
+            None
+        );
+        for value in [serde_json::json!("Force"), serde_json::json!(1)] {
+            assert!(parse(&value).is_err(), "{value}");
+        }
     }
 
     /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields

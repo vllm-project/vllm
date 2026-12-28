@@ -390,6 +390,7 @@ pub fn validate_beam_search_request(
         seed,
         min_tokens,
         thinking_token_budget,
+        thinking_loop_break,
         prompt_logprobs,
         prompt_logprob_token_ids,
         prompt_logprob_start,
@@ -417,6 +418,10 @@ pub fn validate_beam_search_request(
         (
             "thinking_token_budget",
             thinking_token_budget.is_some_and(|value| value != -1),
+        ),
+        (
+            "thinking_loop_break",
+            thinking_loop_break.is_some_and(|value| !value.follows_server_config()),
         ),
         ("prompt_logprobs", prompt_logprobs.is_some()),
         (
@@ -751,6 +756,7 @@ mod tests {
     use std::assert_matches;
 
     use expect_test::expect;
+    use vllm_engine_core_client::protocol::sampling::ThinkingLoopBreak;
 
     use super::*;
 
@@ -1086,6 +1092,7 @@ mod tests {
             top_p: Some(1.0),
             repetition_penalty: Some(1.0),
             stop_token_ids: Some(vec![]),
+            thinking_loop_break: Some(ThinkingLoopBreak::Enabled(true)),
             ..SamplingParams::default()
         };
         validate_beam_search_request(&request.sampling_params, &request.decode_options)
@@ -1095,6 +1102,15 @@ mod tests {
         let error = validate_beam_search_request(&request.sampling_params, &request.decode_options)
             .unwrap_err();
         expect!["`top_p` is not supported with beam search."].assert_eq(&error.to_string());
+
+        request.sampling_params.top_p = None;
+        request.sampling_params.thinking_loop_break = Some(ThinkingLoopBreak::Enabled(false));
+        assert!(matches!(
+            validate_beam_search_request(&request.sampling_params, &request.decode_options),
+            Err(Error::UnsupportedWithBeamSearch {
+                param: "thinking_loop_break"
+            })
+        ));
 
         let mut request = TextRequest::for_test();
         request.decode_options.stop_strings = Some(vec!["x".to_string()]);

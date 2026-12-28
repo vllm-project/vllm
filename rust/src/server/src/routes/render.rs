@@ -169,7 +169,6 @@ fn lower_render_request(
             trace_decode_token_ids: None,
             aux_output_start: None,
             aux_output_end: None,
-            thinking_loop_break: None,
             inner: text_request.sampling_params,
         },
         stream,
