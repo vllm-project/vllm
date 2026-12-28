@@ -136,7 +136,7 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
         .expect("prompt logprobs require at least one prompt token");
     let new_decoder = |context: &[u32]| -> Box<dyn IncrementalDecoder + '_> {
         match tokenizer {
-            Some(tokenizer) => tokenizer.create_decode_stream(context, false, 0),
+            Some(tokenizer) => tokenizer.create_decode_stream(context, false),
             None => Box::new(TokenOnlyDecoder),
         }
     };
@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn position_previews_every_candidate_without_pushing() {
         let tokenizer = TestTokenizer::new();
-        let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+        let mut decoder = tokenizer.create_decode_stream(&[], false);
         let position = PositionLogprobs {
             entries: vec![
                 TokenLogprob {
@@ -204,7 +204,7 @@ mod tests {
                 ],
             }
         );
-        assert_eq!(decoder.output(), "");
+        assert!(decoder.next_chunk().is_none());
     }
 
     /// Candidates carry their own raw bytes where the backend has them,
@@ -225,7 +225,7 @@ mod tests {
         };
         let decoded = |tokenizer: Option<&TestTokenizer>| {
             let mut decoder: Box<dyn IncrementalDecoder> = match tokenizer {
-                Some(tokenizer) => tokenizer.create_decode_stream(&[0xe4], false, 0),
+                Some(tokenizer) => tokenizer.create_decode_stream(&[0xe4], false),
                 None => Box::new(TokenOnlyDecoder),
             };
             let decoded = decode_position_logprobs(tokenizer, &mut *decoder, &position).unwrap();
@@ -323,7 +323,7 @@ mod tests {
             assert_eq!(tokenizer.decode(&[2], false).unwrap(), "the");
             assert_eq!(tokenizer.decode(&[3], false).unwrap(), "");
 
-            let mut decoder = tokenizer.create_decode_stream(&[1], false, 0);
+            let mut decoder = tokenizer.create_decode_stream(&[1], false);
             let sample =
                 decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap();
             let prompt = decode_prompt_logprobs(

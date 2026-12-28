@@ -20,7 +20,6 @@ const MAX_INCOMPLETE_LEN: usize = 3;
 pub(crate) struct ByteDecodeStream<'a, T: Tokenizer + ?Sized> {
     tokenizer: &'a T,
     skip_special_tokens: bool,
-    min_bytes_to_buffer: usize,
     /// The bytes of a character not yet complete, then those of the token being
     /// pushed.
     bytes: Vec<u8>,
@@ -35,12 +34,10 @@ impl<'a, T: Tokenizer + ?Sized> ByteDecodeStream<'a, T> {
         tokenizer: &'a T,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
     ) -> Self {
         let mut this = Self {
             tokenizer,
             skip_special_tokens,
-            min_bytes_to_buffer,
             bytes: Vec::new(),
             prompt_tail_only: true,
             decoded: AttributedTextBuffer::default(),
@@ -125,10 +122,10 @@ fn decode_complete(bytes: &[u8], byte_index: Option<usize>) -> Decoded {
 }
 
 impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
-    fn push_token(&mut self, token_id: u32) -> Result<usize> {
+    fn push_token(&mut self, token_id: u32) -> Result<()> {
         let Some(token_bytes) = self.token_bytes(token_id) else {
             self.decoded.record_zero_width_token(token_id);
-            return Ok(0);
+            return Ok(());
         };
         let token_start = self.bytes.len();
         self.bytes.extend_from_slice(&token_bytes);
@@ -158,7 +155,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
                 self.decoded.record_pending_token(token_id);
             }
         }
-        Ok(text.len())
+        Ok(())
     }
 
     fn preview_token(&mut self, token_id: u32) -> Result<String> {
@@ -173,35 +170,23 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
-        let cutoff = self.decoded.len().saturating_sub(self.min_bytes_to_buffer);
-        // Ensure we split at a utf-8 char boundary.
-        let cutoff = self.decoded.text().floor_char_boundary(cutoff);
-        self.decoded.take_ready(cutoff)
+        self.decoded.take_ready()
     }
 
-    fn flush(
-        &mut self,
-        truncate_output_to: Option<usize>,
-    ) -> Result<(Option<DecodedText>, DecodedText)> {
+    fn flush(&mut self) -> Result<(Option<DecodedText>, DecodedText)> {
         if !self.bytes.is_empty() && !self.prompt_tail_only {
             self.decoded.append_visible_text(&String::from_utf8_lossy(&self.bytes));
         }
         self.bytes.clear();
         self.decoded.resolve_pending_zero_width();
-        if let Some(truncate_output_to) = truncate_output_to {
-            self.decoded.truncate(truncate_output_to);
-        }
         Ok(self.decoded.finish())
-    }
-
-    fn output(&self) -> &str {
-        self.decoded.text()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incremental::tests::push_text;
     use crate::{AddedTokens, TokenAnchor};
 
     const SPECIAL: u32 = 7;
@@ -259,16 +244,16 @@ mod tests {
         }
     }
 
-    /// Push `token_ids` after `prompt`, returning the new byte counts and the
-    /// flushed text with each token's anchor offset.
+    /// Push `token_ids` after `prompt`, returning how many bytes each releases
+    /// and the flushed text with each token's anchor offset.
     fn decode(
         prompt: &[u32],
         token_ids: &[u32],
         skip_special_tokens: bool,
     ) -> (Vec<usize>, String, Vec<TokenAnchor>) {
-        let mut decoder = ByteDecodeStream::new(&BytePieceBackend, prompt, skip_special_tokens, 0);
-        let new_bytes = token_ids.iter().map(|&id| decoder.push_token(id).unwrap()).collect();
-        let (_, full) = decoder.flush(None).unwrap();
+        let mut decoder = ByteDecodeStream::new(&BytePieceBackend, prompt, skip_special_tokens);
+        let new_bytes = token_ids.iter().map(|&id| push_text(&mut decoder, id).len()).collect();
+        let (_, full) = decoder.flush().unwrap();
         let anchors = full.attributions.iter().map(|attribution| attribution.anchor).collect();
         (new_bytes, full.text, anchors)
     }
@@ -404,28 +389,26 @@ mod tests {
             for prompt in alphabet.clone() {
                 for token_ids in &sequences {
                     let mut decoder =
-                        ByteDecodeStream::new(&BytePieceBackend, &[prompt], skip_special_tokens, 0);
+                        ByteDecodeStream::new(&BytePieceBackend, &[prompt], skip_special_tokens);
                     let mut chunks = String::new();
                     for (i, &token_id) in token_ids.iter().enumerate() {
                         // A preview is the text pushing the token releases.
                         let preview = decoder.preview_token(token_id).unwrap();
-                        let before = decoder.output().len();
-                        decoder.push_token(token_id).unwrap();
+                        let released = push_text(&mut decoder, token_id);
                         if !(skip_special_tokens && token_id == SPECIAL) {
-                            assert_eq!(decoder.output()[before..], preview);
+                            assert_eq!(released, preview);
                         }
-                        chunks.extend(decoder.next_chunk().map(|chunk| chunk.text));
+                        chunks.push_str(&released);
                         let so_far =
                             expected_text(&[prompt], &token_ids[..=i], skip_special_tokens);
-                        let pending = so_far.strip_prefix(decoder.output());
+                        let pending = so_far.strip_prefix(&chunks);
                         assert!(
                             matches!(pending, Some("" | "\u{FFFD}")),
-                            "prompt={prompt} ids={:?} output={:?} expected={so_far:?}",
+                            "prompt={prompt} ids={:?} output={chunks:?} expected={so_far:?}",
                             &token_ids[..=i],
-                            decoder.output(),
                         );
                     }
-                    let (last_chunk, full) = decoder.flush(None).unwrap();
+                    let (last_chunk, full) = decoder.flush().unwrap();
                     chunks.extend(last_chunk.map(|chunk| chunk.text));
                     let expected = expected_text(&[prompt], token_ids, skip_special_tokens);
                     assert_eq!(full.text, expected, "prompt={prompt} ids={token_ids:?}");

@@ -13,6 +13,7 @@ pub use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
 
 mod decoded;
 mod logprobs;
+mod stop_string;
 
 use std::sync::Arc;
 

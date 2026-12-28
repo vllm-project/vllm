@@ -6,7 +6,7 @@ use std::sync::Arc;
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tracing::{Level, debug, trace};
+use tracing::{debug, trace};
 use vllm_engine_core_client::AbortCause;
 use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics, StopReason};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
@@ -20,6 +20,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
 use super::logprobs::{
     DecodedLogprobs, DecodedPromptLogprobs, decode_position_logprobs, decode_prompt_logprobs,
 };
+use super::stop_string::StopStringMatcher;
 use crate::error::Error;
 
 /// Request-neutral options for incremental text decoding.
@@ -85,21 +86,6 @@ impl TextDecodeOptions {
             }
         }
         Ok(())
-    }
-
-    /// If we are excluding stop strings from output, we need to buffer
-    /// the output so that we don't return the beginning of a stop string
-    /// when streaming the outputs.
-    fn min_bytes_to_buffer(&self) -> usize {
-        match self.include_stop_str_in_output {
-            true => 0,
-            false => self
-                .stop_strings
-                .as_ref()
-                .and_then(|stops| stops.iter().map(|ss| ss.len()).max())
-                .unwrap_or(1)
-                .saturating_sub(1),
-        }
     }
 }
 
@@ -196,8 +182,8 @@ pub enum DecodedTextEvent {
 pub(super) struct TokenOnlyDecoder;
 
 impl IncrementalDecoder for TokenOnlyDecoder {
-    fn push_token(&mut self, _token_id: u32) -> vllm_tokenizer::Result<usize> {
-        Ok(0)
+    fn push_token(&mut self, _token_id: u32) -> vllm_tokenizer::Result<()> {
+        Ok(())
     }
 
     fn preview_token(&mut self, _token_id: u32) -> vllm_tokenizer::Result<String> {
@@ -208,15 +194,8 @@ impl IncrementalDecoder for TokenOnlyDecoder {
         None
     }
 
-    fn flush(
-        &mut self,
-        _truncate_output_to: Option<usize>,
-    ) -> vllm_tokenizer::Result<(Option<DecodedText>, DecodedText)> {
+    fn flush(&mut self) -> vllm_tokenizer::Result<(Option<DecodedText>, DecodedText)> {
         Ok((None, DecodedText::default()))
-    }
-
-    fn output(&self) -> &str {
-        ""
     }
 }
 
@@ -243,6 +222,14 @@ pub async fn decoded_text_event_stream(
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
     let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
+    let mut stop_matcher = decode_options
+        .stop_strings
+        .take()
+        .filter(|stops| !stops.is_empty())
+        .map(|stops| StopStringMatcher::new(stops, decode_options.include_stop_str_in_output));
+    // Released text not emitted yet, and the length of all released text.
+    let mut decoded = DecodedText::default();
+    let mut output_text_len = 0_usize;
 
     while let Some(next) = raw_stream.next().await {
         let mut output = next?;
@@ -270,7 +257,6 @@ pub async fn decoded_text_event_stream(
                 Some(tokenizer) => tokenizer.create_decode_stream(
                     prompt_token_ids,
                     decode_options.skip_special_tokens.unwrap_or(true),
-                    decode_options.min_bytes_to_buffer(),
                 ),
                 None => Box::new(TokenOnlyDecoder),
             };
@@ -312,8 +298,6 @@ pub async fn decoded_text_event_stream(
             &output.token_ids
         };
 
-        let mut decoded = DecodedText::default();
-        let mut truncate_output_to = None;
         let mut truncate_tokens_to = None;
         let raw_positions = output.logprobs.as_ref().map(|logprobs| &logprobs.positions[..]);
         let mut positions = Vec::new();
@@ -326,21 +310,21 @@ pub async fn decoded_text_event_stream(
                     position,
                 )?);
             }
-            let new_bytes = decoder.push_token(token_id)?;
-            if output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
-                && let Some(stops) = decode_options.stop_strings.as_mut()
-                && let Some((idx, off)) = matches_stop_string(stops, decoder.output(), new_bytes)
+            decoder.push_token(token_id)?;
+            if let Some(matcher) = &mut stop_matcher
+                && let Some(chunk) = decoder.next_chunk()
             {
-                let stop_str = stops.swap_remove(idx);
-                truncate_output_to = match decode_options.include_stop_str_in_output {
-                    true => Some(off + stop_str.len()),
-                    false => Some(off),
-                };
-                finish_reason = Some(FinishReason::Stop(Some(StopReason::Text(stop_str))));
-                truncate_tokens_to = Some(tok_idx + 1);
-                stop_str_matched = true;
+                let can_match =
+                    output_token_count + tok_idx + 1 > decode_options.min_tokens as usize;
+                let (released, matched) = matcher.push(chunk, can_match);
+                decoded.append(released);
+                if let Some(stop_str) = matched {
+                    finish_reason = Some(FinishReason::Stop(Some(StopReason::Text(stop_str))));
+                    truncate_tokens_to = Some(tok_idx + 1);
+                    stop_str_matched = true;
 
-                break;
+                    break;
+                }
             }
         }
         // A suppressed terminal stop token adds no text: its candidates are
@@ -417,30 +401,34 @@ pub async fn decoded_text_event_stream(
             let weight_versions = std::mem::take(&mut weight_versions).spans();
             let routed_experts = std::mem::take(&mut routed_experts).concat()?;
             // Flush any remaining buffered text.
-            let (last_chunk, full_decoded) = decoder.flush(truncate_output_to)?;
-            let text_len = full_decoded.text.len();
-            let full_text = tracing::enabled!(Level::TRACE).then(|| full_decoded.text.clone());
-            let decoded = if intermediate {
-                if let Some(chunk) = last_chunk {
-                    decoded.append(chunk);
+            let (last_chunk, full_decoded) = decoder.flush()?;
+            if let Some(matcher) = &mut stop_matcher {
+                decoded.append(matcher.flush());
+            }
+            if let Some(mut chunk) = last_chunk {
+                // Past the cut, only the token records are kept.
+                if stop_str_matched {
+                    chunk.truncate(0);
                 }
+                decoded.append(chunk);
+            }
+            output_text_len += decoded.text.len();
+            if intermediate {
                 sampled_token_ids = new_token_ids;
                 sampled_logprobs = decoded_logprobs;
                 sampled_sampling_mask = new_sampling_mask;
-                decoded
-            } else {
-                full_decoded
-            };
+            }
 
             debug!(
                 finish_reason = ?reason,
-                text_length_bytes = text_len,
+                text_length_bytes = output_text_len,
                 output_token_count = output_token_count,
                 "request finished with terminal output"
             );
-            if let Some(full_text) = full_text {
-                trace!(full_text, "request finished with terminal decoded text");
-            }
+            trace!(
+                full_text = &full_decoded.text[..output_text_len],
+                "request finished with terminal decoded text"
+            );
 
             // Intentionally drop the stream with explicit cause, so that the engine core
             // can distinguish between such normal completion vs an unexpected
@@ -478,8 +466,9 @@ pub async fn decoded_text_event_stream(
         }
 
         if intermediate {
+            output_text_len += decoded.text.len();
             y.yield_ok(DecodedTextEvent::TextDelta {
-                decoded,
+                decoded: decoded.take(),
                 sampled: SampledDelta {
                     timestamp: output.timestamps.last_token_ts,
                     token_ids: new_token_ids,
@@ -493,37 +482,6 @@ pub async fn decoded_text_event_stream(
     }
 
     Err(Error::StreamClosedBeforeTerminalOutput { request_id })
-}
-
-/// If stop string matches, returns tuple
-/// (index into stop string vec, byte index of first byte of stop string in
-/// output)
-///
-/// When several stop strings match within the newly generated text (for example
-/// when a step appends multiple tokens, or one token decodes to several
-/// characters), the stop string that completes earliest in the text is selected,
-/// so the result matches appending one character at a time. Ties are broken by
-/// stop-list order.
-fn matches_stop_string(stops: &[String], output: &str, new_bytes: usize) -> Option<(usize, usize)> {
-    // We compare byte subslices to avoid utf8 boundary problem
-    let output = output.as_bytes();
-    let next_off = (output.len() + 1) - new_bytes;
-    stops
-        .iter()
-        .map(|ss| (ss.as_bytes(), ss.len(), next_off.saturating_sub(ss.len())))
-        .enumerate()
-        .filter_map(|(ss_idx, (ss, len, start_off))| {
-            if len == 0 {
-                return None;
-            }
-            output[start_off..]
-                .windows(len)
-                .position(|w| w == ss)
-                .map(|pos| (ss_idx, start_off + pos, start_off + pos + len))
-        })
-        // `min_by_key` keeps the first minimum, so ties fall back to stop-list order.
-        .min_by_key(|&(_, _, end)| end)
-        .map(|(ss_idx, start, _)| (ss_idx, start))
 }
 
 #[cfg(test)]
@@ -1440,6 +1398,57 @@ mod tests {
         assert!(output.finish_reason.is_stop());
     }
 
+    /// Text is held only while it may begin a stop string.
+    #[tokio::test]
+    async fn stream_stop_string_holds_only_a_possible_beginning() {
+        // Output decoded one byte per update, and the text each update releases.
+        for (stops, include, output, deltas, stopped) in [
+            (&["</block>"][..], false, "no</block>", "n|o||||||||", true),
+            // A false start is released once it cannot continue.
+            (&["</block>"], false, "a<b>", "a||<b|>|", false),
+            // Multibyte characters are held whole, only when they match.
+            (&["끝"], false, "AB끝", "A|B|||", true),
+            (&["끝!"], false, "A끝?", "A||||끝?|", false),
+            // A longer false start gives way to a shorter one inside it.
+            (&["aab"], false, "aaab", "||a|", true),
+            (&["abcd", "bcxy"], false, "abcx!", "|||a|bcx!|", false),
+            (&["abcd", "bce"], false, "abce", "|||a", true),
+            // The rest of the held text is released at the end.
+            (&["</block>"], false, "a</b", "a||||</b", false),
+            (&["ab"], true, "xab", "x|a|b", true),
+        ] {
+            let mut outputs = vec![GenerateOutput::for_test(Some(Arc::from([])), vec![], None)];
+            outputs.extend(
+                ascii_tokens(output)
+                    .into_iter()
+                    .map(|id| GenerateOutput::for_test(None, vec![id], None)),
+            );
+            outputs.push(GenerateOutput::for_test(
+                None,
+                vec![],
+                Some(FinishReason::Length),
+            ));
+            let options = TextDecodeOptions {
+                include_stop_str_in_output: include,
+                ..opts(stops, 0)
+            };
+
+            let mut actual = Vec::new();
+            let mut finish_reason = None;
+            for event in run_intermediate(outputs, options).await {
+                if let DecodedTextEvent::TextDelta {
+                    decoded, finished, ..
+                } = event
+                {
+                    actual.push(decoded.text);
+                    finish_reason = finished.map(|finished| finished.finish_reason);
+                }
+            }
+            assert_eq!(actual[1..].join("|"), deltas, "{stops:?} {output:?}");
+            assert_eq!(finish_reason.unwrap().is_stop(), stopped, "{stops:?}");
+        }
+    }
+
     /// A backend that matched a stop string itself, like a remote server given
     /// the stop strings, ends on the token that completes the string. The text
     /// keeps that token, so it is cut where the backend stopped.
@@ -1493,142 +1502,5 @@ mod tests {
         let output = run_to_completion(ascii_tokens("hello"), opts(&["e"], 0)).await;
         assert_eq!(output.text, "h");
         assert!(output.finish_reason.is_stop());
-    }
-
-    #[test]
-    fn stop_string_matches_at_end() {
-        let stops = vec!["wor".to_string()];
-        // Output: "say wor", last byte 'r' was just added (new_bytes=1)
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, Some((0, 4)));
-    }
-
-    #[test]
-    fn stop_string_no_match() {
-        let stops = vec!["xyz".to_string()];
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn stop_string_matches_first_of_multiple() {
-        let stops = vec!["wor".to_string(), "say".to_string()];
-        // Only "wor" can complete in the 1-new-byte window; the "say" at index 0
-        // is behind the window start and is not a candidate.
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, Some((0, 4)));
-    }
-
-    /// Several stop strings can land in the same window when a step appends
-    /// multiple tokens (speculative decoding) or when one token decodes to
-    /// several characters. The earliest-completing one must win over stop-list
-    /// order, so that a batched step agrees with character-at-a-time appending.
-    #[test]
-    fn stop_string_earliest_completing_wins_regardless_of_list_order() {
-        // " The user is a": " is a" (5 bytes) was appended in one step. Both
-        // "is" (index 10, completes at 12) and " a" (index 12, completes at 14)
-        // land in the window. "is" completes earlier, so it wins either order.
-        for stops in [vec!["a", "is"], vec!["is", "a"]] {
-            let owned: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
-            let is_idx = stops.iter().position(|s| *s == "is").unwrap();
-            let result = matches_stop_string(&owned, " The user is a", " is a".len());
-            assert_eq!(result, Some((is_idx, 10)), "stop list order {stops:?}");
-        }
-    }
-
-    /// Both stops complete at the same offset, so stop-list order decides. This
-    /// pins `min_by_key`'s first-minimum behavior, which is what implements the
-    /// tie-break.
-    #[test]
-    fn stop_string_ties_broken_by_list_order() {
-        for (stops, expected) in [(vec!["ab", "b"], (0, 0)), (vec!["b", "ab"], (0, 1))] {
-            let owned: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
-            let result = matches_stop_string(&owned, "ab", "ab".len());
-            assert_eq!(result, Some(expected), "stop list order {stops:?}");
-        }
-    }
-
-    #[test]
-    fn stop_string_completion_position_not_start_position() {
-        // "b" starts later than "abc" but completes earlier, so it must win.
-        let stops = vec!["abc".to_string(), "b".to_string()];
-        let result = matches_stop_string(&stops, "abc", 3);
-        assert_eq!(result, Some((1, 1)));
-    }
-
-    #[test]
-    fn stop_string_matches_second_of_multiple() {
-        let stops = vec!["xyz".to_string(), "wor".to_string()];
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, Some((1, 4)));
-    }
-
-    #[test]
-    fn stop_string_matches_with_multiple_new_bytes() {
-        let stops = vec!["wor".to_string()];
-        // "say wor" where last 3 bytes "wor" were added at once
-        let result = matches_stop_string(&stops, "say wor", 3);
-        assert_eq!(result, Some((0, 4)));
-    }
-
-    #[test]
-    fn stop_string_matches_leftmost_with_multiple_new_bytes() {
-        let stops = vec!["\n".to_string()];
-        let result = matches_stop_string(&stops, "Answer\n\n", 2);
-        assert_eq!(result, Some((0, 6)));
-    }
-
-    #[test]
-    fn stop_string_matches_at_beginning() {
-        let stops = vec!["say".to_string()];
-        let result = matches_stop_string(&stops, "say wor", 7);
-        assert_eq!(result, Some((0, 0)));
-    }
-
-    #[test]
-    fn stop_string_exact_output() {
-        let stops = vec!["abc".to_string()];
-        let result = matches_stop_string(&stops, "abc", 3);
-        assert_eq!(result, Some((0, 0)));
-    }
-
-    #[test]
-    fn stop_string_single_char() {
-        let stops = vec!["!".to_string()];
-        let result = matches_stop_string(&stops, "hello!", 1);
-        assert_eq!(result, Some((0, 5)));
-    }
-
-    #[test]
-    fn stop_string_not_in_new_bytes_region() {
-        let stops = vec!["say".to_string()];
-        // "say" is in the output but before the new byte region.
-        // new_bytes=1 means only 'r' was added; "say" ended at byte 3,
-        // but the search window starts at next_off - stop_len = 7+1-1 - 3 = 4.
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn stop_string_empty_list() {
-        let stops: Vec<String> = vec![];
-        let result = matches_stop_string(&stops, "hello", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn empty_stop_string_is_ignored_by_matcher() {
-        let stops = vec!["".to_string(), "world".to_string()];
-        let result = matches_stop_string(&stops, "hello", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn stop_string_multibyte_utf8() {
-        let stops = vec!["世界".to_string()];
-        // "你好世界" is 12 bytes: 你(3) + 好(3) + 世(3) + 界(3)
-        // "世界" starts at byte 6
-        let result = matches_stop_string(&stops, "你好世界", 3);
-        assert_eq!(result, Some((0, 6)));
     }
 }

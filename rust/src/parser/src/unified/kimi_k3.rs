@@ -977,11 +977,11 @@ mod tests {
     /// input, exactly as the frontend does.
     fn decode_ids(ids: &[u32]) -> DecodedText {
         let tokenizer = tokenizer();
-        let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+        let mut decoder = tokenizer.create_decode_stream(&[], false);
         for &id in ids {
             decoder.push_token(id).unwrap();
         }
-        decoder.flush(None).unwrap().1
+        decoder.flush().unwrap().1
     }
 
     /// Encode with the special tokens, so markers are structural.

@@ -114,11 +114,11 @@ pub fn collect_stream<T: ToolParser + ?Sized>(parser: &mut T, chunks: &[&str]) -
 /// output, as the frontend does.
 #[cfg(test)]
 pub fn decode_ids(tokenizer: &dyn Tokenizer, ids: &[u32]) -> DecodedText {
-    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    let mut decoder = tokenizer.create_decode_stream(&[], false);
     for &id in ids {
         decoder.push_token(id).unwrap();
     }
-    decoder.flush(None).unwrap().1
+    decoder.flush().unwrap().1
 }
 
 /// The piece the real decoder emits for a special token it skips: no text,
@@ -128,7 +128,7 @@ pub fn skipped_special_token() -> DecodedText {
     const ID: u32 = 0xF000;
     let tokenizer =
         vllm_tokenizer::test_utils::TestTokenizer::new().with_special_token("<|skipped|>", ID);
-    let mut decoder = tokenizer.create_decode_stream(&[], true, 0);
+    let mut decoder = tokenizer.create_decode_stream(&[], true);
     decoder.push_token(ID).unwrap();
     let piece = decoder.next_chunk().expect("a piece for the skipped token");
     assert_eq!(piece.text, "");

@@ -374,20 +374,17 @@ impl Tokenizer for HuggingFaceTokenizer {
         &self,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
     ) -> Box<dyn IncrementalDecoder + '_> {
         match self.backend {
             Backend::FastokensByteLevel { .. } => Box::new(ByteDecodeStream::new(
                 self,
                 prompt_token_ids,
                 skip_special_tokens,
-                min_bytes_to_buffer,
             )),
             Backend::Hf { .. } | Backend::Fastokens(_) => Box::new(DecodeStream::new(
                 self,
                 prompt_token_ids,
                 skip_special_tokens,
-                min_bytes_to_buffer,
             )),
         }
     }
@@ -1067,11 +1064,11 @@ mod tests {
             super::Backend::FastokensByteLevel { .. }
         ));
 
-        let mut stream = wrapper.create_decode_stream(&[], false, 0);
+        let mut stream = wrapper.create_decode_stream(&[], false);
         for id in [999, 1, 999, 2] {
             stream.push_token(id).expect("push token");
         }
-        let (_, full) = stream.flush(None).expect("flush");
+        let (_, full) = stream.flush().expect("flush");
         assert_eq!(full.text, "He");
         assert_eq!(
             full.attributions.as_slice(),
@@ -1152,11 +1149,11 @@ mod tests {
         prompt: &[u32],
         generated: &[u32],
     ) -> String {
-        let mut stream = tokenizer.create_decode_stream(prompt, true, 0);
+        let mut stream = tokenizer.create_decode_stream(prompt, true);
         for &id in generated {
             stream.push_token(id).expect("push token");
         }
-        stream.flush(None).expect("flush").1.text
+        stream.flush().expect("flush").1.text
     }
 
     /// A prompt can end partway through a character. With byte fallback, the

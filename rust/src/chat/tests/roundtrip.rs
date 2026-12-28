@@ -1484,7 +1484,7 @@ fn incremental_decode_chunks(
     token_ids: &[u32],
     chunk_size: usize,
 ) -> Result<Vec<DecodedCompletionChunk>> {
-    let mut decoder = tokenizer.create_decode_stream(prompt_token_ids, false, 0);
+    let mut decoder = tokenizer.create_decode_stream(prompt_token_ids, false);
     let mut chunks = Vec::new();
     for chunk_token_ids in split_by_count(token_ids, chunk_size) {
         let mut delta = vllm_text::DecodedText::default();
@@ -1500,7 +1500,7 @@ fn incremental_decode_chunks(
         });
     }
 
-    let (last_chunk, _) = decoder.flush(None)?;
+    let (last_chunk, _) = decoder.flush()?;
     if let Some(last_chunk) = last_chunk {
         if let Some(delta) = chunks.last_mut() {
             delta.delta.append(last_chunk);

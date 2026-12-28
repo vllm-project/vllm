@@ -13,7 +13,6 @@ use crate::{Result, Tokenizer};
 pub(crate) struct DecodeStream<'a, T: Tokenizer + ?Sized> {
     tokenizer: &'a T,
     skip_special_tokens: bool,
-    min_bytes_to_buffer: usize,
     // mutated state
     ids: Vec<u32>,
     prefix: String,
@@ -31,12 +30,10 @@ impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
         tokenizer: &'a T,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
     ) -> Self {
         Self {
             tokenizer,
             skip_special_tokens,
-            min_bytes_to_buffer,
             ids: prompt_token_ids.to_vec(),
             prefix: String::new(),
             prefix_index: 0,
@@ -236,7 +233,7 @@ fn determined_len(string: &str) -> usize {
 }
 
 impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
-    fn push_token(&mut self, token_id: u32) -> Result<usize> {
+    fn push_token(&mut self, token_id: u32) -> Result<()> {
         self.ensure_seeded()?;
 
         self.ids.push(token_id);
@@ -257,7 +254,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
                 self.decoded.record_pending_token(token_id);
                 self.pending_string = Some(string);
             }
-            return Ok(0);
+            return Ok(());
         }
 
         let release = release.expect("text was produced");
@@ -285,7 +282,6 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
                 self.decoded.append_visible_text(new_chunk);
             }
         }
-        let new_bytes = new_chunk.len();
         if release.end == string.len() {
             self.ids.drain(..self.prefix_index);
             self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
@@ -307,7 +303,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
                 self.pending_string = Some(string);
             }
         }
-        Ok(new_bytes)
+        Ok(())
     }
 
     fn preview_token(&mut self, token_id: u32) -> Result<String> {
@@ -326,16 +322,10 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
-        let cutoff = self.decoded.len().saturating_sub(self.min_bytes_to_buffer);
-        // Ensure we split at a utf-8 char boundary.
-        let cutoff = self.decoded.text().floor_char_boundary(cutoff);
-        self.decoded.take_ready(cutoff)
+        self.decoded.take_ready()
     }
 
-    fn flush(
-        &mut self,
-        truncate_output_to: Option<usize>,
-    ) -> Result<(Option<DecodedText>, DecodedText)> {
+    fn flush(&mut self) -> Result<(Option<DecodedText>, DecodedText)> {
         // Only pushed tokens leave text pending. Without them `ids` holds only
         // prompt context, and decoding it would re-emit prompt text.
         if self.pending_string.is_some() {
@@ -353,14 +343,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         self.prefix.clear();
         self.prefix_index = 0;
         self.prefix_seeded = true;
-        if let Some(truncate_output_to) = truncate_output_to {
-            self.decoded.truncate(truncate_output_to);
-        }
         Ok(self.decoded.finish())
-    }
-
-    fn output(&self) -> &str {
-        self.decoded.text()
     }
 }
 
@@ -371,6 +354,7 @@ mod tests {
     use super::*;
     use crate::AddedTokens;
     use crate::incremental::TokenAnchor;
+    use crate::incremental::tests::push_text;
     use crate::test_utils::TestTokenizer;
 
     /// Backend whose tokens are byte pieces, as in byte-level BPE, where one
@@ -420,11 +404,11 @@ mod tests {
     #[test]
     fn releases_each_character_a_straddling_token_completes() {
         let backend = BytePieceBackend::default();
-        let mut decoder = backend.create_decode_stream(&[], false, 0);
+        let mut decoder = backend.create_decode_stream(&[], false);
 
-        let new_bytes = [1, 2, 2, 3].map(|id| decoder.push_token(id).unwrap());
+        let new_bytes = [1, 2, 2, 3].map(|id| push_text(&mut *decoder, id).len());
         assert_eq!(new_bytes, [0, 3, 3, 3]);
-        let (_, full) = decoder.flush(None).unwrap();
+        let (_, full) = decoder.flush().unwrap();
         assert_eq!(full.text, "ធធធ");
         // Each token is anchored at the character holding its first byte.
         let anchors = full.attributions.iter().map(|attribution| attribution.anchor);
@@ -439,12 +423,12 @@ mod tests {
     #[test]
     fn straddling_run_keeps_decode_window_short() {
         let backend = BytePieceBackend::default();
-        let mut decoder = backend.create_decode_stream(&[], false, 0);
+        let mut decoder = backend.create_decode_stream(&[], false);
 
         decoder.push_token(1).unwrap();
         for _ in 0..100 {
             decoder.preview_token(2).unwrap();
-            assert_eq!(decoder.push_token(2).unwrap(), "ធ".len());
+            assert_eq!(push_text(&mut *decoder, 2), "ធ");
         }
         assert!(backend.longest_decode.load(Ordering::Relaxed) <= 3);
     }
@@ -454,14 +438,16 @@ mod tests {
     #[test]
     fn replacement_run_is_released_as_it_grows() {
         let backend = BytePieceBackend::default();
-        let mut decoder = backend.create_decode_stream(&[], false, 0);
+        let mut decoder = backend.create_decode_stream(&[], false);
 
         for i in 0..100 {
             assert!(decoder.preview_token(5).unwrap().len() <= "\u{FFFD}\u{FFFD}\u{FFFD}!".len());
-            let new_bytes = decoder.push_token(4).unwrap();
-            assert_eq!(new_bytes, if i < 3 { 0 } else { "\u{FFFD}".len() });
+            assert_eq!(
+                push_text(&mut *decoder, 4),
+                if i < 3 { "" } else { "\u{FFFD}" }
+            );
         }
-        assert_eq!(decoder.flush(None).unwrap().1.text, "\u{FFFD}".repeat(100));
+        assert_eq!(decoder.flush().unwrap().1.text, "\u{FFFD}".repeat(100));
     }
 
     /// Byte fallback: ids are bytes, and a byte run decodes as one U+FFFD per
@@ -498,13 +484,13 @@ mod tests {
     #[test]
     fn byte_fallback_run_releases_only_complete_characters() {
         let backend = ByteFallbackBackend;
-        let mut decoder = backend.create_decode_stream(&[], false, 0);
+        let mut decoder = backend.create_decode_stream(&[], false);
 
         // 鑫 = E9 91 AB, twice.
         let new_bytes =
-            [0xe9, 0x91, 0xab, 0xe9, 0x91, 0xab].map(|id| decoder.push_token(id).unwrap());
+            [0xe9, 0x91, 0xab, 0xe9, 0x91, 0xab].map(|id| push_text(&mut *decoder, id).len());
         assert_eq!(new_bytes, [0, 0, 3, 0, 0, 3]);
-        assert_eq!(decoder.flush(None).unwrap().1.text, "鑫鑫");
+        assert_eq!(decoder.flush().unwrap().1.text, "鑫鑫");
     }
 
     #[test]
@@ -542,13 +528,8 @@ mod tests {
         ];
 
         for &(name, prompt, token_id, output) in cases {
-            let mut decoder = tokenizer.create_decode_stream(prompt, false, 0);
-            assert_eq!(
-                decoder.push_token(token_id).unwrap(),
-                output.len(),
-                "{name}"
-            );
-            assert_eq!(decoder.output(), output, "{name}");
+            let mut decoder = tokenizer.create_decode_stream(prompt, false);
+            assert_eq!(push_text(&mut *decoder, token_id), output, "{name}");
         }
     }
 
@@ -558,7 +539,7 @@ mod tests {
         assert_eq!(tokenizer.id_to_token(10_000), None);
 
         let prompt = &[10_000, b'H' as u32, b'i' as u32];
-        let mut decoder = tokenizer.create_decode_stream(prompt, false, 0);
+        let mut decoder = tokenizer.create_decode_stream(prompt, false);
 
         let error = decoder.push_token(10_000).unwrap_err();
         assert!(
@@ -611,14 +592,13 @@ mod tests {
     #[test]
     fn non_monotonic_decode_does_not_panic() {
         let backend = NonMonotonicBackend;
-        let mut decoder = backend.create_decode_stream(&[], false, 0);
+        let mut decoder = backend.create_decode_stream(&[], false);
 
         // Token 1: "abc", prefix="abc"
-        assert_eq!(decoder.push_token(1).unwrap(), 3);
+        assert_eq!(push_text(&mut *decoder, 1), "abc");
         // Token 2: "ab" (shorter), no emit
-        assert_eq!(decoder.push_token(2).unwrap(), 0);
+        assert_eq!(push_text(&mut *decoder, 2), "");
         // Token 3: "🎉d" — prefix_len=3 is mid-emoji. Without fix this panics.
-        let added = decoder.push_token(3).unwrap();
-        assert!(added > 0);
+        assert!(!push_text(&mut *decoder, 3).is_empty());
     }
 }
