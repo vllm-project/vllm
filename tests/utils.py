@@ -764,6 +764,9 @@ class RemoteOpenAIServer(RemoteVLLMServer):
         # the current process might initialize cuda,
         # to be safe, we should use spawn method
         env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # Keep the Rust frontend off transparent huge pages: on CI hosts with
+        # fragmented memory, faulting them in can stall it for minutes.
+        env.setdefault("MIMALLOC_ALLOW_THP", "0")
         if env_dict is not None:
             env.update(env_dict)
         _sanitize_pythonpath_env(env)
@@ -1488,6 +1491,9 @@ def multi_process_parallel(
     # declare the available GPUs explicitly to avoid that dependency.
     if current_platform.is_xpu():
         ray_init_kwargs["num_gpus"] = current_platform.device_count()
+    # Ray's metrics export thread outlives ray.shutdown() and can crash the
+    # process at exit (ray-project/ray#69152); these clusters do not need it.
+    monkeypatch.setenv("RAY_enable_open_telemetry", "0")
     ray.init(runtime_env={"env_vars": env_vars}, **ray_init_kwargs)
 
     distributed_init_port = get_open_port()

@@ -104,9 +104,17 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         self,
         image_io: ImageMediaIO,
         num_frames: int = 32,
+        *,
+        max_filesize_mb: int | float | None = None,
         **kwargs,
     ) -> None:
-        super().__init__()
+        super().__init__(
+            max_filesize_mb=(
+                envs.VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB
+                if max_filesize_mb is None
+                else max_filesize_mb
+            )
+        )
 
         self.image_io = image_io
         self.num_frames = num_frames
@@ -145,6 +153,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_bytes(
         self, data: bytes
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_encoded_size(len(data))
         budget = getattr(self.image_io, "decoded_budget", None)
         # Decoders charge the sampled frames before decoding them, so an
         # oversized sample is rejected before its frames are allocated.
@@ -169,6 +178,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_base64(
         self, media_type: str, data: str
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_base64_size(data)
         if media_type.lower() == "video/jpeg":
             load_frame = partial(
                 self.image_io.load_base64,
@@ -262,6 +272,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_file(
         self, filepath: Path
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_encoded_size(filepath.stat().st_size)
         with filepath.open("rb") as f:
             data = f.read()
 
