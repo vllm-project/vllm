@@ -505,7 +505,7 @@ class CuMemAllocator:
                     self._python_free_callback(allocation["address"])
                 )
 
-    def _create_graph_pool(self) -> tuple[object, object]:
+    def _create_graph_pool(self) -> tuple[Any, Any]:
         """Return the device graph pool and its allocator lifetime guard."""
         allocator = self._get_pluggable_allocator()
         return torch.cuda.memory.MemPool(allocator._allocator), allocator

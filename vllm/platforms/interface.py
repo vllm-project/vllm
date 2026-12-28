@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.inputs import EngineInput
     from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
     from vllm.pooling_params import PoolingParams
@@ -254,6 +255,29 @@ class Platform:
             return False
 
         return cumem_available
+
+    def is_sleep_mode_graph_offload_available(self) -> bool:
+        """Whether sleep mode can offload captured graphs into the platform
+        memory allocator pool."""
+        return self.is_cuda_alike()
+
+    def get_mem_allocator_instance(self) -> "MemAllocator":
+        """Return the platform's sleep-mode memory allocator singleton."""
+        if self.is_cuda_alike():
+            from vllm.device_allocator.cumem import CuMemAllocator
+
+            return CuMemAllocator.get_instance()
+
+        if self.is_xpu():
+            from vllm.device_allocator.xpumem import XpuMemAllocator
+
+            return XpuMemAllocator.get_instance()
+
+        raise RuntimeError(
+            "Sleep mode allocator is not available on platform "
+            f"{type(self).__name__} "
+            f"(device_type={self.device_type})."
+        )
 
     def defer_lora_linear_bias(self) -> bool:
         """Whether row-parallel LoRA adds bias after the TP all-reduce.

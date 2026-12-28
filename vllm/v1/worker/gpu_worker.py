@@ -302,7 +302,13 @@ class Worker(WorkerBase):
     @property
     def sleep_mode_backend(self) -> "SleepModeBackend":
         if self._sleep_mode_backend is None:
-            self._sleep_mode_backend = self.vllm_config.sleep_mode_backend
+            from vllm.device_allocator.sleep_mode_backend import (
+                SleepModeBackendFactory,
+            )
+
+            self._sleep_mode_backend = SleepModeBackendFactory.create_backend(
+                self.vllm_config.model_config
+            )
         return self._sleep_mode_backend
 
     def _get_sleep_parameters(self, model: nn.Module) -> dict[str, nn.Parameter]:
