@@ -360,23 +360,24 @@ def test_replicated_layout_run_config_tp_invariant():
     assert tp2.get_run_config() == tp4.get_run_config()
 
 
-def test_canonical_layout_unifies_replicated_and_non_replicated_mla_namespaces():
+def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
     shared = dict(
         model_name="mla-model",
         groups=((64, "mla_layer"),),
         tokens_per_hash=64,
         canonical_layout=True,
+        replicated_layout=False,
         kv_cache_layout="LBHNC",
         is_parallelism_agnostic=True,
         parallel_agnostic=True,
     )
-    mp_dcp1 = make_mapper_from_offloading_spec(
-        tp_size=4, dcp_size=1, world_size=4, replicated_layout=True, **shared
+    dcp1 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=1, world_size=4, **shared
     )
     dcp2 = make_mapper_from_offloading_spec(
-        tp_size=4, dcp_size=2, world_size=4, replicated_layout=False, **shared
+        tp_size=4, dcp_size=2, world_size=4, **shared
     )
-    assert mp_dcp1.base_path == dcp2.base_path
-    assert mp_dcp1.get_run_config() == dcp2.get_run_config()
-    assert "replicated_layout" not in mp_dcp1.fields
-    assert mp_dcp1.fields["canonical_format"] == "v3-hnd"
+    assert dcp1.base_path == dcp2.base_path
+    assert dcp1.get_run_config() == dcp2.get_run_config()
+    assert "replicated_layout" not in dcp1.fields
+    assert dcp1.fields["canonical_format"] == "v3-hnd"

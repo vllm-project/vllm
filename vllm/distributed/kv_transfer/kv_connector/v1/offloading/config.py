@@ -4,6 +4,9 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    certify_canonical_layer,
+)
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -16,13 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheGroupRole,
-    KVCacheSpec,
-    MLAAttentionSpec,
-    SparseCacheRole,
-)
+from vllm.v1.kv_cache_interface import KVCacheGroupRole
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -239,73 +236,29 @@ def build_offloading_config(
     is_parallelism_agnostic = False
     canonical_kv_replicas = 1
     if canonical_layout:
+        replicated_layout = False
         tp_size = parallel_config.tensor_parallel_size
         dcp_size = parallel_config.max_dcp_size
+        pcp_size = parallel_config.prefill_context_parallel_size
         interleave = parallel_config.cp_kv_cache_interleave_size
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        raw_layout = vllm_config.cache_config.kv_cache_layout
+        kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
 
-        def certified_num_writers(
-            group: "KVCacheGroup", spec: KVCacheSpec
-        ) -> int | None:
-            """Replica count per layer, conservatively mirroring _layer_mapping."""
-            if not isinstance(spec, AttentionSpec):
-                return None
-            if (
-                spec.kv_quant_mode.is_per_token_head
-                or spec.page_size_bytes != spec.real_page_size_bytes
-            ):
-                return None
-            if dcp_size > 1 and (
-                not spec.dcp_sharded
-                or interleave > spec.block_size
-                or spec.block_size % interleave != 0
-            ):
-                return None
-            if type(spec) is MLAAttentionSpec and issubclass(
-                group.manager_cls, FullAttentionManager
-            ):
-                if (
-                    spec.tokens_per_state != 1
-                    or spec.real_page_size_bytes % spec.block_size != 0
-                    or tp_size % dcp_size != 0
-                    or (
-                        dcp_size > 1
-                        and (
-                            spec.cache_role is SparseCacheRole.INDEXER
-                            or spec.alignment is not None
-                        )
-                    )
-                ):
-                    return None
-                return tp_size // dcp_size
-            if isinstance(spec, MLAAttentionSpec):
-                return None
-            if not (
-                issubclass(group.manager_cls, FullAttentionManager)
-                or issubclass(group.manager_cls, SlidingWindowManager)
-            ):
-                return None
-            if total_kv_heads <= 0 or spec.num_kv_heads != max(
-                1, total_kv_heads // tp_size
-            ):
-                return None
-            if total_kv_heads >= tp_size:
-                if total_kv_heads % tp_size != 0:
-                    return None
-                replication = 1
-            else:
-                if tp_size % total_kv_heads != 0:
-                    return None
-                replication = tp_size // total_kv_heads
-            if replication % dcp_size != 0:
-                return None
-            return replication // dcp_size
-
-        # Certify per layer, as the mapping derivation does. A single
-        # canonical_kv_replicas divisor sizes the shared row invariant of
-        # (tp_size, dcp_size) only when all layers share one replica count.
+        # Certify per layer, as the mapping derivation does. Shared CPU rows
+        # use one canonical_kv_replicas divisor and need uniform writer counts
+        # across layers.
         writers_per_layer = [
-            certified_num_writers(group, spec)
+            certify_canonical_layer(
+                spec,
+                group.manager_cls,
+                tp_size=tp_size,
+                dcp_size=dcp_size,
+                pcp_size=pcp_size,
+                interleave=interleave,
+                total_kv_heads=total_kv_heads,
+                kv_cache_layout=kv_cache_layout,
+            )
             for group in kv_cache_config.kv_cache_groups
             for spec in group.kv_cache_specs.values()
         ]
@@ -314,25 +267,10 @@ def build_offloading_config(
             len(writers_per_layer) > 0
             and None not in unique_writers
             and len(unique_writers) == 1
-            and parallel_config.prefill_context_parallel_size == 1
+            and pcp_size == 1
             and parallel_config.world_size == tp_size
         )
-
-        replicated_layout = (
-            is_parallelism_agnostic
-            and all(
-                type(spec) is MLAAttentionSpec
-                for _, group in selected_groups
-                for spec in group.kv_cache_specs.values()
-            )
-            and dcp_size == 1
-            and parallel_config.nnodes_within_dp == 1
-            and (
-                parallel_config.world_size == 1
-                or parallel_config.distributed_executor_backend == "mp"
-            )
-        )
-        if is_parallelism_agnostic and not replicated_layout:
+        if is_parallelism_agnostic:
             (num_writers,) = unique_writers
             assert num_writers is not None
             canonical_kv_replicas = num_writers

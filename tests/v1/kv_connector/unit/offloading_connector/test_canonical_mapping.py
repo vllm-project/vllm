@@ -16,9 +16,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
+    certify_canonical_layer,
     derive_canonical_mappings,
 )
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
@@ -758,6 +761,66 @@ def test_fail_closed_cases():
     )
     assert aligned_unpadded.page_size_bytes == aligned_unpadded.real_page_size_bytes
     assert _try_mapping(aligned_unpadded, None, _ctx(0, tp=2, dcp=2)) is None
+    # Padded MLA remains portable at DCP=1, fails closed under DCP > 1
+    padded_mla = _mla_spec(alignment=512)
+    assert padded_mla.page_size_bytes != padded_mla.real_page_size_bytes
+    assert _try_mapping(padded_mla, None, _ctx(0, tp=2, dcp=1)) is not None
+    assert _try_mapping(padded_mla, None, _ctx(0, tp=2, dcp=2)) is None
+    # Sliding-window MLA fails closed on manager class
+    assert (
+        certify_canonical_layer(
+            _mla_spec(), SlidingWindowManager, tp_size=2, dcp_size=1
+        )
+        is None
+    )
+    # Custom head slots, packed state_content_bytes, asymmetric K/V head sizes,
+    # and kernel-split MultipleOf alignments fail closed
+    split_slot_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+        state_content_bytes=2 * 64,
+    )
+    split_slot_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 64, dtype=torch.int8)
+    assert (
+        _try_mapping(split_slot_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    slot_only_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+    )
+    assert (
+        _try_mapping(slot_only_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    packed_content_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        state_content_bytes=2 * 64,
+    )
+    assert (
+        _try_mapping(packed_content_spec, _packed_hnd_cache(spec), _ctx(0, tp=4))
+        is None
+    )
+    asym_kv_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=128,
+        dtype=torch.int8,
+    )
+    asym_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
+    assert _try_mapping(asym_kv_spec, asym_cache, _ctx(0, tp=4, total=8)) is None
+    kernel_split_spec = _full_spec(block_stride_alignment=MultipleOf(2))
+    assert _try_mapping(kernel_split_spec, nhd, _ctx(0, tp=4)) is None
+    unsplit_spec = _full_spec(block_stride_alignment=MultipleOf(8))
+    assert _try_mapping(unsplit_spec, nhd, _ctx(0, tp=4)) is not None
     # Unrecognized physical layouts
     swapped = torch.zeros(
         NUM_BLOCKS,

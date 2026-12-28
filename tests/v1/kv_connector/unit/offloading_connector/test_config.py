@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -1370,12 +1371,9 @@ def test_canonical_mla_rows_are_tp_and_dcp_independent(tp_size, dcp_size, backen
     offloading_config = build_offloading_config(
         config, as_single_stage(kv_cache_config)
     )
-    expect_replicated = dcp_size == 1 and (tp_size == 1 or backend == "mp")
     assert offloading_config.parallel.is_parallelism_agnostic
-    assert offloading_config.replicated_layout is expect_replicated
-    assert offloading_config.canonical_kv_replicas == (
-        1 if expect_replicated else tp_size // dcp_size
-    )
+    assert not offloading_config.replicated_layout
+    assert offloading_config.canonical_kv_replicas == tp_size // dcp_size
     spec = TieringOffloadingSpec(offloading_config)
     assert spec.kv_bytes_per_chunk == expected_row
     assert spec.num_chunks == 8
@@ -1565,16 +1563,18 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
 
 def test_canonical_dcp_certification_gates():
     """Static certification fails closed on unsharded DCP layers, bad interleave,
-    PCP, mixed layer replica counts, or per-worker padded pages."""
+    PCP, mixed layer replica counts, packed/head-slot/kernel-split layers, or
+    per-worker padded pages under DCP > 1."""
 
     def _certifies(
-        specs: list[KVCacheSpec],
+        specs: list[KVCacheSpec | KVCacheLayerConfig],
         *,
         tp: int = 2,
         dcp: int = 1,
         pcp: int = 1,
         interleave: int = 1,
         total_kv_heads: int = 1,
+        kv_cache_layout: str | None = None,
     ) -> bool:
         cfg = _make_vllm_config(
             tensor_parallel_size=tp,
@@ -1585,7 +1585,10 @@ def test_canonical_dcp_certification_gates():
         get_kv_heads = cfg.model_config.get_total_num_kv_heads
         assert isinstance(get_kv_heads, MagicMock)
         get_kv_heads.return_value = total_kv_heads
-        cfg.cache_config.block_size = specs[0].block_size
+        first = specs[0].spec if isinstance(specs[0], KVCacheLayerConfig) else specs[0]
+        cfg.cache_config.block_size = first.block_size
+        if kv_cache_layout is not None:
+            cfg.cache_config.kv_cache_layout = kv_cache_layout
         cfg.parallel_config.cp_kv_cache_interleave_size = interleave
         groups = [make_kv_cache_group([f"l{i}"], s) for i, s in enumerate(specs)]
         kv_cfg = KVCacheConfig(
@@ -1610,7 +1613,7 @@ def test_canonical_dcp_certification_gates():
     assert not _certifies(
         [_mla_spec(block_size=8), attn_2h], tp=2, dcp=1, total_kv_heads=4
     )
-    # Padded MLA page whose worker page_size_bytes != real_page_size_bytes
+    # Padded MLA page stays portable across TP at DCP=1, rejected under DCP > 1
     padded_mla = MLAAttentionSpec(
         block_size=8,
         num_kv_heads=1,
@@ -1620,6 +1623,7 @@ def test_canonical_dcp_certification_gates():
         alignment=1024,
     )
     assert padded_mla.page_size_bytes != padded_mla.real_page_size_bytes
+    assert _certifies([padded_mla], tp=2, dcp=1)
     assert not _certifies([padded_mla], tp=2, dcp=2)
     # Unpadded aligned MLA (e.g. DSv4 indexer when bs*head_dim % 512 == 0)
     aligned_unpadded_mla = MLAAttentionSpec(
@@ -1634,7 +1638,39 @@ def test_canonical_dcp_certification_gates():
         aligned_unpadded_mla.page_size_bytes
         == aligned_unpadded_mla.real_page_size_bytes
     )
+    assert _certifies([aligned_unpadded_mla], tp=2, dcp=1)
     assert not _certifies([aligned_unpadded_mla], tp=2, dcp=2)
+    # Packed MLA row blob (e.g. fp8_ds_mla state_content_bytes) remains valid
+    ds_mla = MLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=576,
+        dtype=torch.uint8,
+        state_content_bytes=656,
+    )
+    assert _certifies([ds_mla], tp=2, dcp=2)
+    # Sliding-window MLA is rejected across both DCP=1 and DCP > 1
+    swa_mla = SlidingWindowManager.layer_config(
+        _mla_spec(block_size=8, head_size=576), sliding_window=128
+    )
+    assert not _certifies([swa_mla], tp=2, dcp=2)
+    # Custom head slots, packed state_content_bytes, asymmetric K/V head dims,
+    # kernel-split blocks, and packed/head-split KV layouts fail closed at DCP >= 1
+    for dcp in (1, 2):
+        assert not _certifies([replace(attn_1h, num_head_slots=2)], tp=2, dcp=dcp)
+        assert not _certifies(
+            [replace(attn_1h, state_content_bytes=512)], tp=2, dcp=dcp
+        )
+        assert not _certifies([replace(attn_1h, head_size_v=64)], tp=2, dcp=dcp)
+        assert not _certifies(
+            [replace(attn_1h, block_stride_alignment=MultipleOf(4))], tp=2, dcp=dcp
+        )
+        assert _certifies(
+            [replace(attn_1h, block_stride_alignment=MultipleOf(16))], tp=2, dcp=dcp
+        )
+        assert not _certifies([attn_1h], tp=2, dcp=dcp, kv_cache_layout="BLHNC")
+        assert not _certifies([attn_1h], tp=2, dcp=dcp, kv_cache_layout="LHBNC")
 
 
 def test_parallelism_agnostic_disabled_on_v2_model_runner():
