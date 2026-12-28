@@ -23,6 +23,7 @@ from vllm.envs import disable_envs_cache
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
 
 
 def get_test_models():
@@ -298,6 +299,28 @@ def test_piecewise_backend_empty_sym_shape_indices(vllm_runner):
         assert len(result) > 0, "Should generate non-empty output on second run"
 
 
+def _unbacked_compile_config() -> VllmConfig:
+    return VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=128,
+            max_model_len=512,
+            max_num_seqs=8,
+            is_encoder_decoder=False,
+        ),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            backend="inductor",
+            cudagraph_mode=CUDAGraphMode.NONE,
+            splitting_ops=[],
+            compile_sizes=[],
+            custom_ops=["none"],
+            dynamic_shapes_config=DynamicShapesConfig(
+                type=DynamicShapesType.UNBACKED, evaluate_guards=False
+            ),
+        ),
+    )
+
+
 def _rope_query_key(
     input_ids: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -339,25 +362,7 @@ def test_unbacked_bare_decorator_shares_inferred_token_shape(
             query, key = _rope_query_key(input_ids)
             return self.rotary_emb(positions, query, key)
 
-    vllm_config = VllmConfig(
-        scheduler_config=SchedulerConfig(
-            max_num_batched_tokens=128,
-            max_model_len=512,
-            max_num_seqs=8,
-            is_encoder_decoder=False,
-        ),
-        compilation_config=CompilationConfig(
-            mode=CompilationMode.VLLM_COMPILE,
-            backend="inductor",
-            cudagraph_mode=CUDAGraphMode.NONE,
-            splitting_ops=[],
-            compile_sizes=[],
-            custom_ops=["none"],
-            dynamic_shapes_config=DynamicShapesConfig(
-                type=DynamicShapesType.UNBACKED, evaluate_guards=False
-            ),
-        ),
-    )
+    vllm_config = _unbacked_compile_config()
     input_ids = torch.arange(4, device=device)
     positions = torch.zeros((3, 4), dtype=torch.long, device=device)
 
@@ -369,3 +374,63 @@ def test_unbacked_bare_decorator_shares_inferred_token_shape(
 
     torch.testing.assert_close(actual_query, expected_query, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(actual_key, expected_key, atol=1e-5, rtol=1e-5)
+
+
+def test_unbacked_inferred_token_shape_skips_mismatched_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+    disable_vllm_compile_cache,
+):
+    """Token shape sharing must not equate a sharded intermediate tensor size."""
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "0")
+    disable_envs_cache()
+    device = current_platform.device_type
+    marked: dict[tuple[tuple[int, ...], int], str | None] = {}
+    mark_unbacked = torch._dynamo.decorators.mark_unbacked
+
+    def record_mark_unbacked(tensor, dim, **kwargs):
+        marked[(tuple(tensor.shape), dim)] = kwargs.get("shape_id")
+        return mark_unbacked(tensor, dim, **kwargs)
+
+    monkeypatch.setattr(torch._dynamo.decorators, "mark_unbacked", record_mark_unbacked)
+
+    @support_torch_compile
+    class Model(torch.nn.Module):
+        def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            super().__init__()
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            intermediate_tensors: IntermediateTensors,
+        ) -> torch.Tensor:
+            return (
+                input_ids.float()
+                + positions.float()
+                + intermediate_tensors["hidden_states"].sum()
+            )
+
+    vllm_config = _unbacked_compile_config()
+    input_ids = torch.arange(4, device=device)
+    positions = torch.zeros((3, 4), dtype=torch.long, device=device)
+    intermediate_tensors = IntermediateTensors(
+        {
+            "hidden_states": torch.ones((2, 8), device=device),
+            "residual": torch.zeros((2, 8), device=device),
+        }
+    )
+
+    with set_current_vllm_config(vllm_config), set_forward_context({}, vllm_config):
+        model = Model(vllm_config=vllm_config).to(device)
+        actual = model(input_ids, positions, intermediate_tensors)
+
+    expected = (
+        input_ids.float()
+        + positions.float()
+        + intermediate_tensors["hidden_states"].sum()
+    )
+    torch.testing.assert_close(actual, expected)
+    assert marked[((4,), 0)] == "b"
+    assert marked[((3, 4), 1)] == "b"
+    assert marked[((2, 8), 0)] is None
