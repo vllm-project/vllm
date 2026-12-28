@@ -366,6 +366,7 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
         compress_ratio=1,
         scale=0.1,
         attn_sink=sink,
+        tp_weights=None,
         topk_indices_buffer=torch.zeros(4, 4, dtype=torch.int32, device="xpu"),
     )
     loc = torch.tensor([0, 4], dtype=torch.int32)
@@ -405,6 +406,20 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
     )
     assert seen["attn_sink"] is not None
     assert seen["attn_sink"] is sink
+
+    local_sink = sink[:_H]
+    layer.tp_weights = SimpleNamespace(attn_sink=local_sink)
+    seen.clear()
+    layer._forward_prefill(
+        q,
+        None,
+        None,
+        torch.zeros(1, device="xpu"),
+        torch.empty_like(q),
+        None,
+        swa_metadata,
+    )
+    assert seen["attn_sink"] is local_sink
 
 
 @requires_xpu
