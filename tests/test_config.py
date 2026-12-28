@@ -564,7 +564,7 @@ def _multi_connector(*names: str) -> KVTransferConfig:
         ),
         pytest.param(
             KVTransferConfig(kv_connector="OffloadingConnector", kv_role="kv_both"),
-            "got OffloadingConnector",
+            "got OffloadingConnector.*VLLM_USE_SIMPLE_KV_OFFLOAD=1",
             id="offloading-connector",
         ),
         pytest.param(

@@ -18,11 +18,12 @@ from tests.v1.kv_connector.unit.utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
     maybe_update_block_size,
     set_mtp_config,
 )
 from vllm import LLM, SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -60,6 +61,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu import kv_connector as gpu_kv_connector
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
 
@@ -2620,6 +2622,43 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     )
     assert scheduler.connector is not None
     assert scheduler.connector.has_unordered_loads is expected
+
+
+@pytest.mark.parametrize("parent_role", [None, "kv_producer", "kv_both"])
+@pytest.mark.parametrize("kv_role", ["kv_both", "kv_consumer", "kv_producer"])
+def test_simple_cpu_loads_wait_for_inflight_steps(monkeypatch, parent_role, kv_role):
+    """SimpleCPU loads CPU hits in every role, so with overlapping batches a page
+    must not be reused while an earlier step can still write it."""
+    # Async scheduling is off on CPU, so force overlapping batches.
+    monkeypatch.setattr(VllmConfig, "max_concurrent_batches", 2)
+    connector = "SimpleCPUOffloadConnector"
+    extra_config: dict[str, Any] = {"num_cpu_blocks": 8}
+    if parent_role is not None:
+        child = {
+            "kv_connector": connector,
+            "kv_role": kv_role,
+            "kv_connector_extra_config": extra_config,
+        }
+        connector = "MultiConnector"
+        extra_config = {"connectors": [child]}
+    config = create_vllm_config(
+        kv_connector=connector,
+        kv_role=parent_role or kv_role,
+        kv_connector_extra_config=extra_config,
+    )
+    scheduler = create_scheduler(config)
+    assert scheduler.defer_block_free
+    assert not scheduler.requires_kv_delivery
+
+    kv_cache_config = scheduler.kv_cache_config
+    worker = KVConnectorFactory.create_connector(
+        config, KVConnectorRole.WORKER, kv_cache_config
+    )
+    monkeypatch.setattr(gpu_kv_connector, "get_kv_transfer_group", lambda: worker)
+    active = gpu_kv_connector.ActiveKVConnector(
+        config, kv_cache_config, kv_cache_views(kv_cache_config, {}), MagicMock()
+    )
+    assert active.requires_step_completion
 
 
 @pytest.mark.skipif(

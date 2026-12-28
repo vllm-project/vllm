@@ -741,82 +741,42 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
 
 
 @pytest.mark.parametrize("use_replayssm_trackers", [False, True])
-def test_sample_tokens_defers_kv_finalize_for_replayssm_trackers(
+def test_sample_tokens_saves_kv_after_replayssm_postprocess(
     monkeypatch: pytest.MonkeyPatch,
     use_replayssm_trackers: bool,
 ):
-    """Without a speculator (e.g. FlashInfer ReplaySSM STP), sample_tokens must
-    still defer KV save finalization past postprocess_sampled so ReplaySSM
-    materialization completes before wait_for_save copies pages."""
+    """Without a speculator, postprocess still writes ReplaySSM pages, so the
+    save and the output's completion must come after it. Otherwise the save
+    keeps its place before postprocess and no extra wait is added."""
     events: list[str] = []
     connector = _make_connector(monkeypatch, events)
     connector.requires_step_completion = True
     connector.pre_forward(_scheduler_output(False))
+    events.clear()
 
-    waited_streams: list[object] = []
-
-    class FakeAsyncOutput:
-        def __init__(self, **_kwargs):
-            pass
-
-        def wait_for_stream(self, stream):
-            waited_streams.append(stream)
-
-    monkeypatch.setattr(model_runner_module, "AsyncOutput", FakeAsyncOutput)
-
-    runner = object.__new__(GPUModelRunner)
-    runner.vllm_config = SimpleNamespace(use_replayssm_trackers=use_replayssm_trackers)
-    runner.kv_connector = connector
-    runner.is_last_pp_rank = True
-    runner.pcp_manager = None
-    runner.pp_handler = None
-    runner.aux_output_connector = None
-    runner.speculator = None
-    runner.num_speculative_steps = 0
-    runner.check_ep_fault = False
-    runner.main_stream = object()
-    runner.output_copy_stream = object()
-    runner.eplb = SimpleNamespace(step=lambda **_: None)
-    runner.model = SimpleNamespace(compute_logits=Mock())
-    runner.req_states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(gpu=None),
-        num_computed_tokens=SimpleNamespace(gpu=None),
-        prompt_len=SimpleNamespace(np=None),
-    )
-    runner.prompt_logprobs_worker = SimpleNamespace(
-        compute_prompt_logprobs=lambda *_args: None,
-        compute_prompt_token_id_logprobs=lambda *_args: None,
-    )
-    runner.execute_model_state = SimpleNamespace(
-        input_batch=SimpleNamespace(
-            req_ids=["r0"],
-            idx_mapping=torch.tensor([0]),
-            query_start_loc=torch.tensor([0, 1]),
-            num_draft_tokens_per_req=None,
-        ),
-        attn_metadata={},
-        slot_mappings_by_layer={},
-        hidden_states=torch.zeros(1, 1),
-        aux_hidden_states=None,
-        dp_sync_state=None,
-        finished_req_ids=set(),
-        ec_connector_output=None,
-        cudagraph_stats=None,
-        num_spec_tokens_to_schedule=0,
-    )
-    sampler_output = SimpleNamespace(sampled_token_ids=torch.tensor([[1]]))
+    async_output = Mock()
+    async_output.wait_for_stream.side_effect = lambda _: events.append("complete")
     monkeypatch.setattr(
-        runner, "sample", lambda *_args: (sampler_output, torch.tensor([1]), None)
+        model_runner_module, "AsyncOutput", Mock(return_value=async_output)
     )
-    monkeypatch.setattr(
-        runner, "postprocess_sampled", lambda *_args: events.append("postprocess")
+    runner = Mock(
+        kv_connector=connector,
+        vllm_config=SimpleNamespace(use_replayssm_trackers=use_replayssm_trackers),
+        pcp_manager=None,
+        pp_handler=None,
+        speculator=None,
+        aux_output_connector=None,
+        num_speculative_steps=0,
     )
+    runner.sample.return_value = (Mock(), Mock(), None)
+    runner._get_num_drafted_and_verified.return_value = (None, None)
+    runner.postprocess_sampled.side_effect = lambda *_: events.append("postprocess")
 
-    runner.sample_tokens(None)
+    GPUModelRunner.sample_tokens(runner, None)
 
     if use_replayssm_trackers:
-        assert events == ["bind", "start", "results", "postprocess", "wait", "clear"]
-        assert waited_streams == [runner.main_stream]
+        expected = "start results postprocess wait clear complete"
+        async_output.wait_for_stream.assert_called_once_with(runner.main_stream)
     else:
-        assert events == ["bind", "start", "wait", "results", "clear", "postprocess"]
-        assert waited_streams == []
+        expected = "start wait results clear postprocess"
+    assert events == expected.split()

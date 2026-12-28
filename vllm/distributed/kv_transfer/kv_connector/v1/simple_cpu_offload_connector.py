@@ -74,6 +74,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @property
+    def has_unordered_loads(self) -> bool:
+        # CPU hits load in every role, on a stream that does not wait for the
+        # compute stream.
+        return True
+
+    @property
     def supports_transfer_polling(self) -> bool:
         return True
 

@@ -95,8 +95,8 @@ else:
 
 logger = init_logger(__name__)
 
-# KV connectors that move ReplaySSM Mamba pages whole, only for hashed blocks
-# whose step finished.
+# KV connectors that copy only whole, hashed Mamba pages, after all KV writes to
+# them, including ReplaySSM materialization and tracker updates.
 _REPLAYSSM_KV_CONNECTORS = ("SimpleCPUOffloadConnector",)
 
 _QWEN3_5_ARCHITECTURES = frozenset(
@@ -4392,11 +4392,17 @@ class VllmConfig:
                     if unsupported
                     else (self.kv_transfer_config.kv_connector or "none")
                 )
+                hint = (
+                    ". For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1"
+                    if "OffloadingConnector" in unsupported
+                    else ""
+                )
                 raise ValueError(
                     "--use-replayssm supports only "
                     f"{', '.join(_REPLAYSSM_KV_CONNECTORS)} among KV connectors "
                     "(no P/D disaggregation or other KV cache offload); got "
-                    f"{got}"
+                    f"{got}{hint}"
                 )
         return self
 
