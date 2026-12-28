@@ -21,12 +21,14 @@ import torch.distributed as dist
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.distributed.parallel_state import in_the_same_node_as
-from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.self_dispatching import (
+    max_num_tokens_across_dp,
 )
 from vllm.v1.worker.ubatching import dbo_enabled
 
@@ -157,12 +159,9 @@ class FusedEpMxfp8Moe:
         global _launch
         if _launch is None:  # the profile run, before any graph capture
             _launch = self._create_launch()
-        dp_metadata = get_forward_context().dp_metadata
         # A forward has no DP sizes on any rank, or has them on all.
-        if dp_metadata is None or dbo_enabled():
-            return None
-        rows = int(dp_metadata.num_tokens_across_dp_cpu.max())
-        if rows > _MAX_ROWS:
+        rows = max_num_tokens_across_dp()
+        if rows is None or rows > _MAX_ROWS or dbo_enabled():
             return None
         # vLLM's routers leave CUDA graph and DP padding rows to the kernels on
         # this path; the launch skips rows without an expert.

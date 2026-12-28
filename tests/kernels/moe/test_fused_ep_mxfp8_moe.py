@@ -10,7 +10,12 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.forward_context import DPMetadata, ForwardContext, override_forward_context
+from vllm.forward_context import (
+    DPMetadata,
+    ForwardContext,
+    get_forward_context,
+    override_forward_context,
+)
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts import fused_ep_mxfp8_moe as fep
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
@@ -122,7 +127,7 @@ def test_padding_rows_go_to_no_expert(launch):
     layer = _make()
     ids = torch.arange(8, dtype=torch.int32).repeat(4, 1)
     with _dp_context([4] * 8):
-        fep.get_forward_context().is_padding = torch.tensor([False, False, True, True])
+        get_forward_context().is_padding = torch.tensor([False, False, True, True])
         layer.maybe_apply(torch.zeros(4, 6144), torch.zeros(4, 8), ids)
     assert torch.equal(launch.topk_ids[:2], ids[:2])
     assert (launch.topk_ids[2:] == -1).all()
