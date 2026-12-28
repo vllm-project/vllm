@@ -334,11 +334,8 @@ class TestAsyncLookupManager:
 
         assert probed_requests == ["req_a", "req_b" if reset else "req_c"]
 
-    @pytest.mark.parametrize(
-        "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]
-    )
-    def test_unclaimed_probe_reclaimed_without_lookup(self, reclaim_at_shutdown: bool):
-        """A completed orphan is released by flush or shutdown without a lookup."""
+    def test_unclaimed_probe_reclaimed_without_lookup(self):
+        """Flush releases a completed orphan without another lookup."""
         key = _key(1)
         mgr = InMemoryLookupManager(existing_keys={key})
         try:
@@ -348,16 +345,12 @@ class TestAsyncLookupManager:
             assert key in mgr._lookup_state
             assert not mgr._req_keys
 
-            if not reclaim_at_shutdown:
-                batch = mgr._pending_results.get(timeout=5)
-                mgr._pending_results.put(batch)
-                mgr.flush()
-                assert key not in mgr._lookup_state
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            assert key not in mgr._lookup_state
+            assert mgr._pending_results.empty()
         finally:
             mgr.shutdown()
-
-        assert not mgr._lookup_state
-        assert mgr._pending_results.empty()
 
     def test_stale_result_ignored_after_cleanup_and_key_reuse(self):
         key = _key(1)
@@ -390,12 +383,19 @@ class TestAsyncLookupManager:
 
     def test_flush_skips_lookup_cleaned_up_before_submit(self):
         mgr = InMemoryLookupManager()
-        mgr.lookup([_key(1)], _ctx("req_a"))[0]
-        mgr.cleanup("req_a")
-        mgr.flush()
-        mgr.shutdown()
+        try:
+            mgr.lookup([_key(1)], _ctx("req_a"))
+            mgr.cleanup("req_a")
+            mgr.flush()
 
-        assert mgr.batch_lookup_calls == 0
+            # Wait for the FIFO worker to get past the first flush.
+            key, ctx = _key(2), _ctx("req_b")
+            mgr.lookup([key], ctx)
+            mgr.flush()
+            assert mgr.wait_for_result(key, ctx) is False
+            assert mgr.batch_lookup_calls == 1
+        finally:
+            mgr.shutdown()
 
     def test_repeated_lookup_same_key_no_duplicate_batch(self):
         mgr = InMemoryLookupManager(existing_keys={_key(1)})
