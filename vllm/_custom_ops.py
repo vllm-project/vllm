@@ -2379,6 +2379,7 @@ def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
         and hidden_size % 64 == 0
         and hidden_size <= 8192
         and hasattr(torch.ops._C, "ihc_boundary")
+        and current_platform.has_device_capability(90)
     )
 
 
@@ -2594,7 +2595,7 @@ def grouped_topk(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "grouped_topk"):
+if hasattr(torch.ops._moe_C, "grouped_topk"):
 
     @register_fake("_moe_C::grouped_topk")
     def _grouped_topk_fake(
@@ -2671,7 +2672,7 @@ def moe_wna16_marlin_gemm(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
+if hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
 
     @register_fake("_moe_C::moe_wna16_marlin_gemm")
     def moe_wna16_marlin_gemm_fake(

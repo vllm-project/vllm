@@ -345,6 +345,16 @@ def _fused_wide_write_read_rms_norm(
         else num_tokens
     )
     block_size = triton.next_power_of_2(hidden_size)
+    num_warps = min(max(block_size // 256, 4), 16)
+    launch_kwargs: dict[str, int] = {}
+    if current_platform.is_cuda() and current_platform.is_device_capability(103):
+        if hidden_size <= 3072:
+            if num_tokens > 256:
+                num_warps = 4
+                launch_kwargs = {"num_stages": 2}
+        elif read2:
+            num_warps = 8
+            launch_kwargs = {"num_stages": 3}
     _fused_wide_read_rms_norm_kernel[(num_rows,)](
         streams,
         read_logit,
@@ -382,8 +392,9 @@ def _fused_wide_write_read_rms_norm(
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
         launch_pdl=current_platform.is_arch_support_pdl(),
-        num_warps=min(max(block_size // 256, 4), 16),
+        num_warps=num_warps,
         enable_fp_fusion=False,
+        **launch_kwargs,
     )
     return outputs
 
