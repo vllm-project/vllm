@@ -1549,32 +1549,37 @@ class EchoQueryAttention(nn.Module):
     layout the real layer returns. It ignores the other inputs (keys and values, or
     MLA's latent and rope key), so the test passes stand-ins for them."""
 
-    def __init__(self, v_head_dim: int):
+    def __init__(self, v_head_dim: int, num_output_heads: int):
         super().__init__()
         self.v_head_dim = v_head_dim
+        self.num_output_heads = num_output_heads
 
     def forward(self, query, *args, output_shape=None):
         if output_shape is None:  # `Attention`, at the query head size
-            return query
+            return query[:, : self.num_output_heads * 16]
         return query[..., : self.v_head_dim].reshape(output_shape)  # `MLAAttention`
 
 
 @pytest.mark.parametrize(
-    "forward,v_head_dim",
+    "forward,v_head_dim,num_output_heads",
     [
-        (vllm_attention_forward, 16),
-        (vllm_attention_forward, 8),
-        (vllm_mla_attention_forward, 8),
+        (vllm_attention_forward, 16, 4),
+        (vllm_attention_forward, 16, 2),  # `-tp.q_proj`: more heads in the query
+        (vllm_attention_forward, 8, 4),
+        (vllm_mla_attention_forward, 8, 4),
     ],
 )
-def test_attention_output_is_per_head(forward: Callable, v_head_dim: int):
+def test_attention_output_is_per_head(
+    forward: Callable, v_head_dim: int, num_output_heads: int
+):
     """Like eager, the interfaces return `[batch, tokens, heads, v_head_dim]`."""
     query = torch.randn(1, 4, 5, 16)  # [batch, heads, tokens, head_dim]
     value = torch.randn(1, 4, 5, v_head_dim)
     module = nn.Module()
-    setattr(module, VLLM_ATTN_ATTR, EchoQueryAttention(v_head_dim))
+    setattr(module, VLLM_ATTN_ATTR, EchoQueryAttention(v_head_dim, num_output_heads))
     output, _ = forward(module, query, query, value, None)
-    torch.testing.assert_close(output, query.transpose(1, 2)[..., :v_head_dim])
+    expected = query.transpose(1, 2)[:, :, :num_output_heads, :v_head_dim]
+    torch.testing.assert_close(output, expected)
 
 
 class _ImageOnlyMRoPEModel:
