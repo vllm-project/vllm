@@ -882,16 +882,23 @@ def test_low_latency_table_capability_routing(
 def test_qwen4_exp_hopper_plans_are_valid() -> None:
     plans = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS
 
-    assert len(plans) == 18
-    assert sum(map(len, plans.values())) == 76
+    assert len(plans) == 31
+    assert sum(map(len, plans.values())) == 124
     assert (320, 10240) in plans
     assert (10240, 320) not in plans
+    assert (2048, 512) not in plans
+    assert (512, 2048) not in plans
+    assert (128, 2048) not in plans
     for (n, k), shape_plans in plans.items():
         for num_tokens, config in shape_plans.items():
             assert config.num_rows == num_tokens
+            assert config.block_size % 32 == 0
             assert n % config.outputs_per_block == 0
-            assert k % (config.block_size * config.vector_width) == 0
+            k_tile = config.block_size * config.vector_width
+            assert k % k_tile == 0
             assert config.static_k in (None, k)
+            if config.static_k is not None:
+                assert config.static_k >= 2 * k_tile
 
 
 def test_qwen4_exp_ada_plans_are_valid() -> None:

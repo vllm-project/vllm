@@ -99,10 +99,11 @@ QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
     },
 }
 
-# H200 plans selected by exhaustive CUDA graph replay measurements over
-# M={1, 2, 4, 8, 16}. Only points that beat the standard linear implementation
-# in both hot-cache and L2-flush measurements are retained; other token counts
-# keep the standard implementation and its GEMM heuristics.
+# Hopper (H200 / H20) plans selected by exhaustive CUDA graph replay
+# measurements over M={1, 2, 3, 4, 8, 12, 16}. Only points that beat the
+# standard linear implementation in both hot-cache and L2-flush measurements
+# are retained; other token counts keep the standard implementation and its
+# GEMM heuristics.
 QWEN4_EXP_SM90_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # GDN fused QKVZ projection, TP=4.
     (4096, 2560): {
@@ -235,6 +236,97 @@ QWEN4_EXP_SM90_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         2: SkinnyGemmConfig(2, 64, 4, k_unroll=2),
         3: SkinnyGemmConfig(3, 32, 4, k_unroll=2),
         4: SkinnyGemmConfig(4, 32, 4, k_unroll=2, vector_width=4),
+    },
+    # Qwen4-35B-A3B TP=2, TP=4, and TP=8 sharded main-stream shapes (measured
+    # on H20). Sharded shared_expert projections — including (2048, 512),
+    # (512, 2048), and (128, 2048) — are omitted because their aux-stream
+    # grids compete with fused_moe for SMs during multi-request decode.
+    # linear_attn.in_proj_ba (TP=2).
+    (32, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 256, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=2).
+    (6144, 2048): {
+        1: SkinnyGemmConfig(1, 64, 8, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 32, 4, k_unroll=6, vector_width=4, static_k=2048),
+    },
+    # self_attn.qkv_proj + index_qk (TP=2).
+    (5248, 2048): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 4, vector_width=4, static_k=2048),
+    },
+    # lm_head (TP=2).
+    (124160, 2048): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=2),
+    },
+    # linear_attn.in_proj_ba (TP=4).
+    (16, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=4).
+    (3072, 2048): {
+        1: SkinnyGemmConfig(1, 64, 4, k_unroll=2),
+        2: SkinnyGemmConfig(2, 64, 4, k_unroll=4, vector_width=4),
+        3: SkinnyGemmConfig(3, 64, 4, k_unroll=6, vector_width=4, static_k=2048),
+    },
+    # self_attn.qkv_proj + index_qk (TP=4).
+    (3200, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 4, k_unroll=4, vector_width=4, static_k=2048),
+    },
+    # GDN and QSA out_proj (TP=4).
+    (2048, 1024): {
+        1: SkinnyGemmConfig(1, 128, 4, vector_width=4, static_k=1024),
+        2: SkinnyGemmConfig(2, 64, 2, vector_width=4, static_k=1024),
+        3: SkinnyGemmConfig(3, 64, 2, k_unroll=4, vector_width=4, static_k=1024),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=4, vector_width=4, static_k=1024),
+    },
+    # lm_head (TP=4).
+    (62080, 2048): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=4),
+        2: SkinnyGemmConfig(2, 32, 4, k_unroll=6, vector_width=4, static_k=2048),
+    },
+    # linear_attn.in_proj_ba (TP=8).
+    (8, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, static_k=2048),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=8).
+    (1536, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=2),
+        3: SkinnyGemmConfig(3, 64, 2, k_unroll=2),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2),
+    },
+    # self_attn.qkv_proj + index_qk (TP=8).
+    (2176, 2048): {
+        1: SkinnyGemmConfig(1, 128, 4, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=4, vector_width=4),
+        3: SkinnyGemmConfig(3, 64, 2, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 64, 4, k_unroll=6, vector_width=4, static_k=2048),
+    },
+    # lm_head (TP=8).
+    (31040, 2048): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=2),
+        2: SkinnyGemmConfig(2, 32, 2, k_unroll=6, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 4, k_unroll=6, vector_width=4, static_k=2048),
     },
 }
 
