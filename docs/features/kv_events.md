@@ -147,3 +147,39 @@ recorder compares them once a store states them.
 - Use incremental KV event reporting. Per-request `full` reporting re-announces
   existing blocks as new stores, and reference counts cannot tell the two
   apart.
+
+## Measure the overhead
+
+Publishing KV cache events adds work to the engine loop. To measure it on your
+workload, run the same sweep with events off and on, then compare the two.
+Create `kv_events_params.json`:
+
+```json
+{
+    "kv_events_off": {"kv_events_config.enable_kv_cache_events": false},
+    "kv_events_on": {
+        "kv_events_config.enable_kv_cache_events": true,
+        "kv_events_config.endpoint": "tcp://127.0.0.1:5557"
+    }
+}
+```
+
+```bash
+vllm bench sweep serve \
+    --serve-cmd 'vllm serve Qwen/Qwen3-0.6B' \
+    --bench-cmd 'vllm bench serve --model Qwen/Qwen3-0.6B --dataset-name random --num-prompts 200' \
+    --serve-params kv_events_params.json \
+    --warmup-num-prompts 20 \
+    -o benchmarks/results -e kv_events
+
+vllm bench sweep compare benchmarks/results/kv_events \
+    --compare-by kv_events_config.enable_kv_cache_events --baseline false
+```
+
+The comparison reports throughput, TTFT, TPOT, ITL and end-to-end latency
+with events on relative to events off; see
+[Compare Against a Baseline](../benchmarking/sweeps.md#compare-against-a-baseline).
+Without a subscriber, the measurement covers the engine side only: event
+creation, serialization and the ZMQ send. Run a subscriber such as the
+example above during the sweep to include a consumer, and add entries with
+`snapshot_endpoint` or `replay_endpoint` set to measure those options.

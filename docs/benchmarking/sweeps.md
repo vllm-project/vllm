@@ -207,6 +207,27 @@ vllm bench sweep startup \
     By default, unsupported parameters in `--serve-params` or `--startup-params` are ignored with a warning.
     Use `--strict-params` to fail fast on unknown keys.
 
+## Compare Against a Baseline
+
+`vllm bench sweep compare` reports how much each setting of one parameter changes the results of a sweep, relative to a baseline setting. Use it to quantify the overhead of an optional feature, for example [KV cache events](../features/kv_events.md#measure-the-overhead).
+
+1. Run `vllm bench sweep serve` (or `serve_workload`) with `--serve-params` entries that differ only in the parameter to compare.
+2. Pass the parameter to `--compare-by` and its baseline value to `--baseline`. Use `None` for runs that do not set the parameter.
+3. (Optional) Pass `--group-by` to compare within each workload, e.g. `_benchmark_name,max_concurrency`.
+
+Example command:
+
+```bash
+vllm bench sweep compare benchmarks/results/demo \
+    --compare-by kv_events_config.enable_kv_cache_events \
+    --baseline false \
+    --max-overhead-pct 5
+```
+
+For each metric in `--metrics`, the command averages the measured runs and reports the baseline, the value, `delta_pct` and `overhead_pct`. `overhead_pct` is positive when the setting is worse than the baseline: lower throughput or higher latency. The table is saved as `compare.csv` in the experiment directory.
+
+With `--max-overhead-pct`, the command exits with an error when any metric is worse than the baseline by more than that percentage, when a metric cannot be compared (e.g. a baseline of 0), or when no run other than the baseline has results.
+
 ## Visualization
 
 ### Basic
