@@ -3508,9 +3508,12 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
             imported_pages = cdiv(total_computed_tokens, self.block_size)
             existing = len(self.req_to_blocks.get(request_id, ()))
             needs_tail = self.get_device_page(request_id, imported_pages - 1) is None
-            return int(needs_tail) + max(
+            required = int(needs_tail) + max(
                 cdiv(num_tokens, self.block_size) - max(imported_pages, existing), 0
             )
+            if apply_admission_cap:
+                required = min(required, self.max_admission_blocks_per_request)
+            return required
         existing = len(self.req_to_blocks.get(request_id, ()))
         host_pages = cdiv(num_local_computed_tokens, self.block_size)
         required = cdiv(num_tokens, self.block_size)
