@@ -131,6 +131,27 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
         return True
 
     @property
+    def fast_prefill_aux_layers(self) -> tuple[int, ...]:
+        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+            get_eagle3_aux_layers_from_config,
+        )
+
+        if (
+            type(self) is not DFlashSpeculatorConfig
+            or self.spec_config.enable_adaptive_verification
+            or self.spec_config.uses_dynamic_speculative_decoding()
+        ):
+            return ()
+        layers = get_eagle3_aux_layers_from_config(self.spec_config)
+        if (
+            not layers
+            or any(not isinstance(i, int) or i <= 0 for i in layers)
+            or layers != tuple(sorted(set(layers)))
+        ):
+            return ()
+        return layers
+
+    @property
     def sample_from_anchor(self) -> bool:
         """Whether the anchor query also predicts a draft token.
 
