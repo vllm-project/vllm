@@ -11,6 +11,8 @@ from tests.tool_parsers.utils import (
     run_tool_extraction_streaming,
 )
 from vllm.entrypoints.generate.base.protocol import FunctionCall
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser import ParserManager
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers import ToolParser, ToolParserManager
 
@@ -450,3 +452,44 @@ def test_streaming_false_prefix_not_dropped(
     )
     assert reconstructor.other_content == expected_content
     assert len(reconstructor.tool_calls) == 0
+
+
+@pytest.mark.parametrize(
+    "chunks, expected_flushed",
+    [
+        pytest.param(["function"], "function", id="only_function_prefix"),
+        pytest.param(["func", "tion"], "function", id="split_function_prefix"),
+        pytest.param(["I'll check <|func"], "<|func", id="trailing_bracket_prefix"),
+    ],
+)
+def test_streaming_flushes_trailing_prefix_on_finish(
+    chunks: list[str],
+    expected_flushed: str,
+    gigachat_tokenizer: TokenizerLike,
+):
+    """Held prefix text must be released when stream ends without a full tool marker."""
+    tool_parser = ToolParserManager.get_tool_parser("gigachat3")(gigachat_tokenizer)
+    reconstructor = run_tool_extraction_streaming(
+        tool_parser, chunks, assert_one_tool_per_delta=False
+    )
+    flushed = tool_parser.finish_streaming()
+    assert flushed is not None
+    assert flushed.content == expected_flushed
+    assert tool_parser.finish_streaming() is None
+    assert len(reconstructor.tool_calls) == 0
+
+    # End-to-end check via DelegatingParser.parse_delta(finished=True)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="gigachat3", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    unified_parser = parser_cls(gigachat_tokenizer)
+    request = ChatCompletionRequest(messages=[], model="test-model")
+    collected = ""
+    for i, chunk in enumerate(chunks):
+        delta = unified_parser.parse_delta(
+            chunk, [], request, finished=(i == len(chunks) - 1)
+        )
+        if delta and delta.content:
+            collected += delta.content
+    assert collected == "".join(chunks)

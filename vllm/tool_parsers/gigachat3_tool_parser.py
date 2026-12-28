@@ -72,6 +72,8 @@ def _longest_trailing_marker_prefix(text: str, at_start: bool) -> int:
 
 
 class GigaChat3ToolParser(ToolParser):
+    engine_based_streaming: bool = True
+
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
         self.tool_started: bool = False
@@ -80,6 +82,7 @@ class GigaChat3ToolParser(ToolParser):
         self.prev_tool_call_arr: list[dict] = []
         self.end_content: bool = False
         self.content_pos: int = 0
+        self._stream_buffer: str = ""
         self.streamed_args_for_tool: list[str] = []
 
     def _record_streamed_args(self, cur_args: str) -> None:
@@ -168,8 +171,14 @@ class GigaChat3ToolParser(ToolParser):
         func_name = None
         cur_args = None
 
+        if delta_text:
+            self._stream_buffer += delta_text
+        elif len(current_text) > len(self._stream_buffer):
+            self._stream_buffer = current_text
+        text = self._stream_buffer
+
         if not self.end_content:
-            unemitted = current_text[self.content_pos :]
+            unemitted = text[self.content_pos :]
             stop_positions = [
                 idx
                 for marker in _CONTENT_STOP_MARKERS
@@ -190,7 +199,7 @@ class GigaChat3ToolParser(ToolParser):
                     content = unemitted[:emit_len]
                     self.content_pos += emit_len
 
-        m_func = REGEX_FUNCTION_CALL.search(current_text)
+        m_func = REGEX_FUNCTION_CALL.search(text)
         if m_func:
             self.tool_started = True
         if not m_func:
@@ -261,3 +270,11 @@ class GigaChat3ToolParser(ToolParser):
                 )
             ],
         )
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        if self.end_content or self.content_pos >= len(self._stream_buffer):
+            return None
+        remaining = self._stream_buffer[self.content_pos :]
+        self.content_pos = len(self._stream_buffer)
+        self.end_content = True
+        return DeltaMessage(content=remaining) if remaining else None
