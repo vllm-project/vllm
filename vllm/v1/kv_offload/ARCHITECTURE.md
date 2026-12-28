@@ -17,9 +17,10 @@ Connector adapter
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
-  config, factory, async lookup
+  config, factory, async lookup, stats
         ├─ cpu/ primary tier
-        │     spec / manager / policy / transfer worker / shared region
+        │     spec / manager / policy / transfer worker / shared region /
+        │     manager process / async manager
         │        │  ParentManager / SecondaryTierManager
         │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
         │              all via the CPU primary
@@ -40,6 +41,8 @@ Native offload core
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
+| `ManagerProcessClient` | A child process that runs one `OffloadingManager`, and the ordered channel to it. Never blocks a scheduler step. | Cache state, what a call means for a request. |
+| `AsyncCPUOffloadingManager` | The connector's view of a CPU manager in a child process: calls not answered yet, and which commits stay pinned meanwhile. | Eviction, the channel's transport. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |

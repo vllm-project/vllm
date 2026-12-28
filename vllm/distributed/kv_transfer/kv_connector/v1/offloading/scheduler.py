@@ -86,6 +86,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -201,7 +202,7 @@ class _ManagerResults:
     # until the first one, so the engine steps once to ask the manager.
     pending: bool = True
     events: list[OffloadingEvent] = field(default_factory=list)
-    stats: OffloadingConnectorStats | None = None
+    stats: OffloadingStats | None = None
     # Whether the cached events / stats need a new StepResult: before the first
     # one, after take_events() / take_stats() consumes them, or after a
     # schedule() runs so what is cached predates it.
@@ -224,7 +225,7 @@ class _ManagerResults:
         self.events_stale = True
         return events
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
+    def take_stats(self) -> OffloadingStats | None:
         stats, self.stats = self.stats, None
         self.stats_stale = True
         return stats
@@ -2515,6 +2516,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            paused_req_ids=tuple(
+                req_id
+                for req_id, req_status in self._req_status.items()
+                if req_status.req.status is RequestStatus.WAITING_FOR_STREAMING_REQ
+            ),
         )
 
         # Flush jobs for preempted requests.
@@ -2624,10 +2630,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
 
-        A drain keeps it stepping when a transfer completed while it was
-        pending, since a completion can free room for it.
+        A drain keeps it stepping until its chunks are stored or abandoned.
         """
-        return self._retry_drains or self._has_pending_work()
+        return self._has_pending_work() or bool(self._draining_req_ids)
 
     def _has_pending_work(self) -> bool:
         return (
@@ -2816,7 +2821,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         manager_stats = self._manager_results.take_stats()
         if manager_stats is not None:
             if stats is None:
-                stats = manager_stats
+                stats = OffloadingConnectorStats(data=manager_stats.data)
             else:
                 stats.aggregate(manager_stats)
 
