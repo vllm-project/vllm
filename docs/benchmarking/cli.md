@@ -934,6 +934,10 @@ Total num prompt tokens:  5000
 Total num output tokens:  1500
 ```
 
+With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
+attention mask is passed to the model. If the tokenizer has no padding token,
+the benchmark uses its end-of-sequence token for padding.
+
 #### VisionArena Benchmark for Vision Language Models
 
 ```bash

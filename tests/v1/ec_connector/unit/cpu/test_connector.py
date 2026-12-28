@@ -100,3 +100,33 @@ def test_request_finished_forwards_to_scheduler(monkeypatch):
     req = MagicMock()
     assert c.request_finished(req) == (False, {"h1": {"peer_port": 1}})
     fake_sched.request_finished.assert_called_once_with(req)
+
+
+def test_set_collect_stats_forwards_to_scheduler_and_worker(monkeypatch):
+    fake_sched = MagicMock()
+    monkeypatch.setattr(ECCPUConnector, "_make_scheduler", lambda self, cfg: fake_sched)
+    sched_conn = ECCPUConnector(_cfg(), ECConnectorRole.SCHEDULER)
+    sched_conn.set_collect_stats(False)
+    fake_sched.set_collect_stats.assert_called_once_with(False)
+
+    fake_worker = MagicMock()
+    monkeypatch.setattr(ECCPUConnector, "_make_worker", lambda self, cfg: fake_worker)
+    worker_conn = ECCPUConnector(_cfg(), ECConnectorRole.WORKER)
+    worker_conn.set_collect_stats(False)
+    fake_worker.set_collect_stats.assert_called_once_with(False)
+
+
+def test_bind_connector_metadata_propagates_collect_stats_to_worker(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUConnectorMetadata,
+    )
+
+    fake_worker = MagicMock()
+    monkeypatch.setattr(ECCPUConnector, "_make_worker", lambda self, cfg: fake_worker)
+    worker_conn = ECCPUConnector(_cfg(), ECConnectorRole.WORKER)
+
+    worker_conn.bind_connector_metadata(ECCPUConnectorMetadata(collect_stats=False))
+    fake_worker.set_collect_stats.assert_called_once_with(False)
+
+    worker_conn.bind_connector_metadata(ECCPUConnectorMetadata(collect_stats=True))
+    assert fake_worker.set_collect_stats.call_args_list[-1].args == (True,)

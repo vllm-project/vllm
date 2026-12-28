@@ -3,6 +3,7 @@
 
 """Tests for the /render endpoints that expose prompt preprocessing."""
 
+import json
 from http import HTTPStatus
 
 import httpx
@@ -103,6 +104,47 @@ async def test_responses_render_basic(client):
     assert data["request_id"].startswith("resp_")
     assert data["sampling_params"]["max_tokens"] == 7
     assert data["token_ids"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", [None, "other", "search"])
+async def test_responses_render_references_only_template_tools(client, tool_name):
+    search = {
+        "type": "function",
+        "name": "search",
+        "defer_loading": True,
+        "parameters": {"type": "object", "properties": {}},
+    }
+    tools = [{"type": "function", "function": {"name": tool_name}}] if tool_name else []
+    template = (
+        "{% for message in messages if message.role == 'tool' %}"
+        "{% if message.content is string %}{{ message.content }}{% else %}"
+        "{% for part in message.content %}"
+        "{{ part.name if part.type == 'tool_reference' else part.text }}"
+        "{% endfor %}{% endif %}{% endfor %}"
+    )
+    response = await client.post(
+        "/v1/responses/render",
+        json={
+            "model": MODEL_NAME,
+            "input": [
+                {"type": "tool_search_call", "call_id": "c1", "arguments": {}},
+                {"type": "tool_search_output", "call_id": "c1", "tools": [search]},
+            ],
+            "tools": [{"type": "tool_search", "execution": "client"}, search],
+            "chat_template_kwargs": {"chat_template": template, "tools": tools},
+        },
+    )
+    assert response.status_code == 200
+    prompt = get_tokenizer(MODEL_NAME).decode(
+        response.json()["token_ids"], skip_special_tokens=True
+    )
+    if tool_name == "search":
+        assert prompt == "search"
+    else:
+        schema = json.loads(prompt)
+        assert schema["name"] == "search"
+        assert schema["parameters"] == search["parameters"]
 
 
 @pytest.mark.asyncio
