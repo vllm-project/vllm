@@ -121,7 +121,7 @@ def _check_fp8_ag_gemm(
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
     from vllm.models.common.ops.xpu.ag_gemm import (
         DeepSymmQuantAgGemm,
-        Fp8BlockAgGemm,
+        TorchSymmFp8BlockAgGemm,
         get_ag_gemm,
     )
     from vllm.utils.import_utils import has_deepsymm
@@ -162,7 +162,7 @@ def _check_fp8_ag_gemm(
     expected_cls = (
         DeepSymmQuantAgGemm
         if has_deepsymm() and strict_quant_scheme
-        else Fp8BlockAgGemm
+        else TorchSymmFp8BlockAgGemm
     )
     assert isinstance(ag_gemm, expected_cls)
     min_fuse_tokens = 128 if isinstance(ag_gemm, DeepSymmQuantAgGemm) else 512
@@ -173,7 +173,7 @@ def _check_fp8_ag_gemm(
         num_tokens = tokens_per_rank * tp_size - 3
         assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank >= min_fuse_tokens)
         expected, _ = linear(sp_all_gather(x)[:num_tokens])
-        if tokens_per_rank == 1024 and isinstance(ag_gemm, Fp8BlockAgGemm):
+        if tokens_per_rank == 1024 and isinstance(ag_gemm, TorchSymmFp8BlockAgGemm):
             params = FP8BlockParams.from_layer(linear)
             assert ag_gemm._use_scaled_mm_out(params, tokens_per_rank) == (
                 strict_quant_scheme
@@ -248,13 +248,14 @@ def _check_mxfp8_ag_gemm(
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsConfig,
     )
+    from vllm.model_executor.layers.quantization.inc.inc import INCConfig
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
     from vllm.models.common.ops.xpu.ag_gemm import (
         DeepSymmQuantAgGemm,
-        Mxfp8AgGemm,
+        TorchSymmMxfp8AgGemm,
         get_ag_gemm,
     )
     from vllm.utils.import_utils import has_deepsymm
@@ -264,11 +265,18 @@ def _check_mxfp8_ag_gemm(
     init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
 
     torch.set_default_dtype(torch.bfloat16)
-    quant_config = (
-        OnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
-        if mode == "online"
-        else CompressedTensorsConfig.from_config(MXFP8_CONFIG)
-    )
+    if mode == "online":
+        quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
+    elif mode == "inc":
+        quant_config = INCConfig(
+            weight_bits=8,
+            group_size=32,
+            data_type="mx_fp",
+            packing_format="auto_round:llm_compressor",
+            act_bits=8,
+        )
+    else:
+        quant_config = CompressedTensorsConfig.from_config(MXFP8_CONFIG)
     vllm_config = VllmConfig(
         model_config=ModelConfig(dtype="bfloat16"),
         kernel_config=KernelConfig(
@@ -301,18 +309,22 @@ def _check_mxfp8_ag_gemm(
 
     ag_gemm = get_ag_gemm(linear)
     expected_cls = (
-        DeepSymmQuantAgGemm if has_deepsymm() and mode != "torch" else Mxfp8AgGemm
+        DeepSymmQuantAgGemm
+        if has_deepsymm() and mode != "torch"
+        else TorchSymmMxfp8AgGemm
     )
     assert isinstance(ag_gemm, expected_cls)
     # The XPU kernel keeps [N, K]; the Torch kernel stores [K, N].
     n, k = linear.output_size_per_partition, HIDDEN_SIZE
-    if isinstance(ag_gemm, Mxfp8AgGemm):
+    if isinstance(ag_gemm, TorchSymmMxfp8AgGemm):
         assert ag_gemm._fp8_gemm_layout == (mode != "torch")
     assert tuple(linear.weight.shape) == ((n, k) if mode != "torch" else (k, n))
     # Below the fused threshold and above it, with a ragged token count.
     for tokens_per_rank in (256, 640):
         x = torch.randn(tokens_per_rank, HIDDEN_SIZE, device=device).bfloat16()
         num_tokens = tokens_per_rank * tp_size - 3
+        if isinstance(ag_gemm, TorchSymmMxfp8AgGemm):
+            assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank >= 512)
         expected, _ = linear(sp_all_gather(x)[:num_tokens])
         actual = ag_gemm(x, num_tokens)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -323,8 +335,9 @@ def _check_mxfp8_ag_gemm(
     not current_platform.is_xpu(), reason="Qwen3.5 AG+GEMM is XPU-only."
 )
 @multi_gpu_test(num_gpus=2)
-@pytest.mark.parametrize("mode", ["xpu", "torch", "online"])
+@pytest.mark.parametrize("mode", ["xpu", "torch", "online", "inc"])
 def test_mxfp8_ag_gemm_matches_linear(mode: str):
     """The MXFP8 AG+GEMM, fused and unfused, matches the plain linear on the
-    gathered input for both XPU MXFP8 kernels and online MXFP8 quantization."""
+    gathered input for both XPU MXFP8 kernels and online and INC MXFP8
+    quantization."""
     mp.spawn(_check_mxfp8_ag_gemm, args=(2, str(get_open_port()), mode), nprocs=2)

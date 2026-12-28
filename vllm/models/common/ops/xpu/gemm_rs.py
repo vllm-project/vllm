@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
-import torch.nn.functional as F
 
-from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     LinearBase,
@@ -15,28 +14,10 @@ from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deepsymm
 
-from .ag_gemm import (
-    _DEEPSYMM_MIN_TOKENS_PER_RANK,
-    _is_deepsymm_quant_supported,
-    _linear_bias,
-    _prepare_scaled_inputs,
-)
+from . import deep_symm
+from .collective_gemm import row_parallel_bias
 
 logger = init_logger(__name__)
-
-
-def _pad_for_sp(x: torch.Tensor) -> torch.Tensor:
-    tp_size = get_tensor_model_parallel_world_size()
-    sp_pad = (-x.shape[0]) % tp_size
-    if sp_pad > 0:
-        x = F.pad(x, (0, 0, 0, sp_pad))
-    return x
-
-
-def _row_parallel_bias(linear: LinearBase) -> torch.Tensor | None:
-    if linear.tp_rank > 0 or linear.skip_bias_add:
-        return None
-    return linear.bias
 
 
 class GemmRs:
@@ -67,13 +48,11 @@ class GemmRs:
         """The GEMM, then a reduce-scatter; the fallback for any input."""
         # As in `RowParallelLinear.forward`: only rank 0 adds the bias.
         linear = self.linear
-        bias = _row_parallel_bias(linear)
+        bias = row_parallel_bias(linear)
         return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias=bias))
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        if self._can_fuse(x):
-            return self._fused(x)
-        return self._unfused(x)
+        return self._fused(x) if self._can_fuse(x) else self._unfused(x)
 
 
 class DeepSymmBF16GemmRs(GemmRs):
@@ -94,24 +73,14 @@ class DeepSymmBF16GemmRs(GemmRs):
         tp_size = get_tensor_model_parallel_world_size()
         weight = self.linear.weight
         return (
-            x.shape[0] // tp_size >= _DEEPSYMM_MIN_TOKENS_PER_RANK
+            x.shape[0] // tp_size >= deep_symm.MIN_TOKENS_PER_RANK
             and x.dtype == weight.dtype == torch.bfloat16
             and weight.ndim == 2
             and not current_platform.is_current_stream_capturing()
         )
 
     def _fused(self, x: torch.Tensor) -> torch.Tensor:
-        from deep_symm import async_tp
-
-        x_padded = _pad_for_sp(x).contiguous()
-        group_name = get_tp_group().device_group.group_name
-        out = async_tp.fused_matmul_reduce_scatter(
-            x_padded, self.linear.weight.t(), "sum", 0, group_name
-        )
-        bias = _linear_bias(self.linear)
-        if bias is not None:
-            out = out + bias
-        return out
+        return deep_symm.bf16_gemm_reduce_scatter(self.linear, x)
 
 
 class DeepSymmQuantGemmRs(GemmRs):
@@ -127,41 +96,17 @@ class DeepSymmQuantGemmRs(GemmRs):
             return False, "deep_symm is not installed"
         if type(linear.quant_method) is UnquantizedLinearMethod:
             return False, "requires a quantized linear"
-        return _is_deepsymm_quant_supported(linear)
+        return deep_symm.is_quant_supported(linear)
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
         tp_size = get_tensor_model_parallel_world_size()
         return (
-            x.shape[0] // tp_size >= _DEEPSYMM_MIN_TOKENS_PER_RANK
+            x.shape[0] // tp_size >= deep_symm.MIN_TOKENS_PER_RANK
             and not current_platform.is_current_stream_capturing()
         )
 
     def _fused(self, x: torch.Tensor) -> torch.Tensor:
-        from deep_symm import async_tp
-
-        x_padded = _pad_for_sp(x)
-        a_q, b_q, a_scale, b_scale, recipe_a, recipe_b, _ = _prepare_scaled_inputs(
-            self.linear, x_padded
-        )
-        group_name = get_tp_group().device_group.group_name
-        output_shape = [a_q.shape[0], b_q.shape[1]]
-        return async_tp.fused_scaled_matmul_v2_reduce_scatter(
-            a_q,
-            b_q,
-            a_scale,
-            b_scale,
-            recipe_a,
-            recipe_b,
-            "sum",
-            0,
-            0,
-            group_name,
-            output_shape,
-            _row_parallel_bias(self.linear),
-            None,
-            torch.bfloat16,
-            False,
-        )
+        return deep_symm.quant_gemm_reduce_scatter(self.linear, x)
 
 
 # in priority order; the unfused GemmRs is the last resort
@@ -181,7 +126,9 @@ def get_gemm_rs(linear: LinearBase) -> GemmRs:
         ok, reason = gemm_cls.can_implement(linear)
         if ok:
             logger.info_once(
-                "Using %s for GEMM reduce-scatter of %s", gemm_cls.__name__, linear_desc
+                "Using %s for GEMM reduce-scatter of %s",
+                gemm_cls.__name__,
+                linear_desc,
             )
             return gemm_cls(linear)
         failure_reason_list.append(f"{gemm_cls.__name__} {reason}")
