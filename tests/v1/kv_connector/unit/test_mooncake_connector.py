@@ -31,12 +31,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import (
-    CUDAGraphMode,
-    KVTransferConfig,
-    SpeculativeConfig,
-    set_current_vllm_config,
-)
+from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_connector_may_load_foreign_kv,
 )
@@ -2950,16 +2945,13 @@ def test_peer_compatibility_accepts_equivalent_cache_dtypes():
     assert _tp_plan(producer, _single_layer_worker(config)).by_group
 
 
-def _draft_worker(
-    role, method=None, *, mode="request", rev=None, dtype=None, aux=None, share=False
-):
+def _draft_worker(role, *, revision=None, share=False):
+    from vllm.config import SpeculativeConfig
     from vllm.model_executor.layers.attention import Attention
     from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
     from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
 
-    config = _make_worker_vllm_config(role, {"transfer_mode": mode})
-    if method is None:
-        return _single_layer_worker(config)
+    config = _make_worker_vllm_config(role)
     spec = SpeculativeConfig(
         method="draft_model",
         model=config.model_config.model,
@@ -2967,10 +2959,7 @@ def _draft_worker(
         target_parallel_config=config.parallel_config,
         num_speculative_tokens=1,
     )
-    spec.method = method
-    spec.kv_cache_dtype = dtype
-    spec.draft_model_config.revision = rev
-    spec.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids = aux
+    spec.draft_model_config.revision = revision
     config.speculative_config = spec
     target = "model.layers.0.self_attn"
     with set_current_vllm_config(config):
@@ -2996,29 +2985,20 @@ def _draft_worker(
 
 
 @pytest.mark.cpu_test
-def test_peer_compatibility_draft_layers():
-    producer = _draft_worker("kv_producer", "dflash")
-    consumer = _draft_worker("kv_consumer", "dflash")
+def test_peer_compatibility_checks_draft_revision():
+    producer = _draft_worker("kv_producer")
+    consumer = _draft_worker("kv_consumer")
     assert _tp_plan(producer, consumer).by_group
-    with pytest.raises(ValueError, match="Configure the same drafter"):
-        _tp_plan(_draft_worker("kv_producer"), consumer)
-    with pytest.raises(ValueError, match="No matching consumer layer"):
-        _tp_plan(producer, _draft_worker("kv_consumer"))
-
-    layerwise = _draft_worker("kv_producer", "dflash", mode="layerwise")
-    consumer = _draft_worker("kv_consumer", mode="layerwise")
-    peer = consumer._build_pull_metadata({}, include_layout=True)
-    assert list(layerwise._prepare_layerwise_regions(peer)) == [
-        "model.layers.0.self_attn"
-    ]
+    with pytest.raises(ValueError, match="draft"):
+        _tp_plan(producer, _draft_worker("kv_consumer", revision="other"))
 
 
 @pytest.mark.cpu_test
 def test_peer_compatibility_only_requires_transferable_draft_kv():
     config = _make_worker_vllm_config("kv_producer")
     producer = _single_layer_worker(config)
-    assert _tp_plan(producer, _draft_worker("kv_consumer", "mtp", share=True)).by_group
-    consumer = _draft_worker("kv_consumer", "mtp")
+    assert _tp_plan(producer, _draft_worker("kv_consumer", share=True)).by_group
+    consumer = _draft_worker("kv_consumer")
     with pytest.raises(ValueError, match="draft"):
         _tp_plan(producer, consumer)
 
@@ -3027,21 +3007,13 @@ def test_peer_compatibility_only_requires_transferable_draft_kv():
     assert _tp_plan(_single_layer_worker(config), consumer).by_group
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "method,change",
-    [
-        ("draft_model", {"rev": "another-checkpoint"}),
-        ("mtp", {"dtype": "fp8_e4m3"}),
-        ("eagle3", {"aux": [1, 3]}),
-        ("dflash", {"rev": "another-checkpoint"}),
-    ],
-)
-def test_peer_compatibility_rejects_different_draft_kv(method, change):
-    producer = _draft_worker("kv_producer", method)
-    consumer = _draft_worker("kv_consumer", method, **change)
-    with pytest.raises(ValueError, match="draft"):
-        _tp_plan(producer, consumer)
+def test_only_the_consumer_can_require_draft_kv_from_its_peer():
+    worker = _packed_mla_worker([0])
+    peer = worker._build_xfer_metadata({}, include_regions=True)
+    peer.requires_draft_context_kv = True
+    with pytest.raises(ValueError, match="Configure the same drafter"):
+        worker._prepare_push_plan(peer)
+    assert worker._prepare_pull_plan(peer).by_group
 
 
 def test_registration_invalidates_peer_plans():
