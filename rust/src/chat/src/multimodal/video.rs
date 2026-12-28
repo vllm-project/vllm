@@ -102,10 +102,15 @@ impl MultimodalModelInfo {
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
-        // keeps the spec's per-grid synthetic stamps, and a spec without
-        // a media-aware hook ignores this entirely.
+        // gets synthetic stamps, from its effective rate where the spec
+        // reads it, and a spec without a media-aware hook ignores this
+        // entirely.
         let media = [MediaItemInfo {
             video_sampling: clip.sampling.clone(),
+            video_sample_fps: Some(clip.sample_fps),
+            video_frame_count: Some(
+                clip.rgb_video().map_or(clip.frames.len(), |rgb| rgb.frames.len()),
+            ),
         }];
         let mut clip_replacements = support.spec.prompt_replacements_with_media(
             &self.context,
