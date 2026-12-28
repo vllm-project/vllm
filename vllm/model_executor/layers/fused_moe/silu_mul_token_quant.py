@@ -154,10 +154,7 @@ def silu_mul_token_quant(
     # in the kernel). ROCm keeps the single-block launch. Thresholds from
     # sm_120 benchmarks by @pduy395 in #72036, confirmed on H100.
     split = match_cuda and H > 8192
-    if match_cuda and H > 4096:
-        num_warps = 16
-    else:
-        num_warps = 4 if H <= 1024 else 8
+    num_warps = 16 if match_cuda and H > 4096 else 4 if H <= 1024 else 8
     _silu_mul_token_quant_kernel[(rows,)](
         x,
         q,
