@@ -47,7 +47,7 @@ class Qwen35PCPManager(PCPManager):
             or not model.enforce_eager
             or model.quantization is not None
             or parallel.tensor_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
+            or parallel.max_dcp_size != 1
             or vllm_config.speculative_config is not None
             or vllm_config.kv_transfer_config is not None
             or vllm_config.attention_config.backend
