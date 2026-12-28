@@ -107,7 +107,6 @@ def test_bert_model_runner_v2(hf_runner, vllm_runner) -> None:
 
 
 def _save_tiny_cross_encoder(arch: str, path) -> None:
-    from safetensors.torch import save_file
     from transformers import (
         BertTokenizer,
         ElectraConfig,
@@ -132,52 +131,19 @@ def _save_tiny_cross_encoder(arch: str, path) -> None:
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(123)
         if arch == "electra":
-            config = ElectraConfig(**common)
-            ElectraForSequenceClassification(config).save_pretrained(path)
+            ElectraForSequenceClassification(ElectraConfig(**common)).save_pretrained(
+                path
+            )
             return
 
         assert arch == "gte"
-        config = GteConfig(
-            architectures=["GteNewForSequenceClassification"],
-            **common,
-        )
-        config.save_pretrained(path)
-        hf_sd = GteForSequenceClassification(config).state_dict()
+        model = GteForSequenceClassification(GteConfig(**common))
 
-    sd = {
-        "new.embeddings.word_embeddings.weight": hf_sd[
-            "gte.embeddings.word_embeddings.weight"
-        ],
-        "new.embeddings.token_type_embeddings.weight": hf_sd[
-            "gte.embeddings.token_type_embeddings.weight"
-        ],
-        "new.embeddings.LayerNorm.weight": hf_sd["gte.embeddings.LayerNorm.weight"],
-        "new.embeddings.LayerNorm.bias": hf_sd["gte.embeddings.LayerNorm.bias"],
-        "new.pooler.dense.weight": hf_sd["gte.pooler.dense.weight"],
-        "new.pooler.dense.bias": hf_sd["gte.pooler.dense.bias"],
-        "classifier.weight": hf_sd["classifier.weight"],
-        "classifier.bias": hf_sd["classifier.bias"],
-    }
-    for i in range(config.num_hidden_layers):
-        src, dst = f"gte.layers.{i}", f"new.encoder.layer.{i}"
-        sd[f"{dst}.attention.qkv_proj.weight"] = torch.cat(
-            [hf_sd[f"{src}.self_attn.{k}_proj.weight"] for k in ("q", "k", "v")]
-        )
-        sd[f"{dst}.attention.qkv_proj.bias"] = torch.cat(
-            [hf_sd[f"{src}.self_attn.{k}_proj.bias"] for k in ("q", "k", "v")]
-        )
-        sd[f"{dst}.attention.o_proj.weight"] = hf_sd[f"{src}.self_attn.o_proj.weight"]
-        sd[f"{dst}.attention.o_proj.bias"] = hf_sd[f"{src}.self_attn.o_proj.bias"]
-        sd[f"{dst}.attn_ln.weight"] = hf_sd[f"{src}.post_attention_layernorm.weight"]
-        sd[f"{dst}.attn_ln.bias"] = hf_sd[f"{src}.post_attention_layernorm.bias"]
-        sd[f"{dst}.mlp.up_gate_proj.weight"] = torch.cat(
-            [hf_sd[f"{src}.mlp.up_proj.weight"], hf_sd[f"{src}.mlp.gate_proj.weight"]]
-        )
-        sd[f"{dst}.mlp.down_proj.weight"] = hf_sd[f"{src}.mlp.down_proj.weight"]
-        sd[f"{dst}.mlp.down_proj.bias"] = hf_sd[f"{src}.mlp.down_proj.bias"]
-        sd[f"{dst}.mlp_ln.weight"] = hf_sd[f"{src}.post_mlp_layernorm.weight"]
-        sd[f"{dst}.mlp_ln.bias"] = hf_sd[f"{src}.post_mlp_layernorm.bias"]
-    save_file(sd, path / "model.safetensors")
+    # GteNew uses the original fused checkpoint format with a "new." prefix.
+    weights = {k.replace("gte.", "new."): v for k, v in model.state_dict().items()}
+    model.save_pretrained(path, state_dict=weights, save_original_format=True)
+    model.config.architectures = ["GteNewForSequenceClassification"]
+    model.config.save_pretrained(path)
 
 
 @pytest.mark.core_model

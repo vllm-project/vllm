@@ -103,24 +103,14 @@ class EncoderOnlyModelState(DefaultModelState):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
         self.token_type_ids: dict[str, torch.Tensor] = {}
-        inner_model = getattr(model, "model", None)
-        supports_token_type_ids = supports_kw(
+        self.token_type_ids_buffer: torch.Tensor | None = None
+        if getattr(model, "supports_token_type_ids", False) or supports_kw(
             model.forward, "token_type_ids", allow_var_kwargs=False
-        ) or (
-            isinstance(inner_model, nn.Module)
-            and supports_kw(model.forward, "token_type_ids", allow_var_kwargs=True)
-            and supports_kw(
-                inner_model.forward, "token_type_ids", allow_var_kwargs=False
+        ):
+            # Use the same address for warmup, capture and replay.
+            self.token_type_ids_buffer = torch.zeros(
+                self.max_num_tokens, dtype=torch.int32, device=device
             )
-        )
-        # Keep a fixed device address across torch.compile warmup and CUDA graph
-        # capture/replay when the encoder accepts segment IDs.
-        self.token_type_ids_buffer: torch.Tensor | None = (
-            torch.zeros(self.max_num_tokens, dtype=torch.int32, device=device)
-            if supports_token_type_ids
-            else None
-        )
-        self._token_type_ids_dirty = False
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
@@ -143,14 +133,14 @@ class EncoderOnlyModelState(DefaultModelState):
 
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)
-        self.token_type_ids.pop(req_id, None)
+        removed = self.token_type_ids.pop(req_id, None)
+        if removed is not None and not self.token_type_ids:
+            assert self.token_type_ids_buffer is not None
+            self.token_type_ids_buffer.zero_()
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         if self.token_type_ids_buffer is not None:
-            if self._token_type_ids_dirty:
-                self.token_type_ids_buffer.zero_()
-                self._token_type_ids_dirty = False
             model_inputs["token_type_ids"] = self.token_type_ids_buffer[:num_tokens]
         return model_inputs
 
@@ -162,11 +152,8 @@ class EncoderOnlyModelState(DefaultModelState):
             return model_inputs
 
         out = self.token_type_ids_buffer[: input_batch.num_tokens_after_padding]
+        model_inputs["token_type_ids"] = out
         if not self.token_type_ids:
-            if self._token_type_ids_dirty:
-                self.token_type_ids_buffer.zero_()
-                self._token_type_ids_dirty = False
-            model_inputs["token_type_ids"] = out
             return model_inputs
 
         token_type_ids_cpu = torch.zeros(
@@ -184,10 +171,7 @@ class EncoderOnlyModelState(DefaultModelState):
                     request_token_type_ids[start : start + num_tokens]
                 )
             offset += num_tokens
-        self._token_type_ids_dirty = True
-        model_inputs["token_type_ids"] = async_tensor_h2d(
-            token_type_ids_cpu, device=self.device, out=out
-        )
+        async_tensor_h2d(token_type_ids_cpu, out=out)
         return model_inputs
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:

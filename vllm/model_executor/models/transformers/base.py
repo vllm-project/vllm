@@ -426,7 +426,10 @@ class Base(
             inputs_embeds=1,  # shape: [1, seq_len, hidden_size]
             position_ids=-1,  # shape: [1, seq_len] or [dims, 1, seq_len] for mrope
         )
-        if supports_kw(decoder_cls.forward, "token_type_ids", allow_var_kwargs=False):
+        self.supports_token_type_ids = supports_kw(
+            decoder_cls.forward, "token_type_ids", allow_var_kwargs=False
+        )
+        if self.supports_token_type_ids:
             dynamic_arg_dims["token_type_ids"] = 1  # shape: [1, seq_len]
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
@@ -1066,9 +1069,8 @@ class Base(
             # [dims, seq_len] -> [dims, 1, seq_len], contiguous and at a fixed address
             buffer = self.mrope_positions[: positions.numel()]
             positions = buffer.view(len(positions), 1, -1).copy_(positions[:, None])
-        if (
-            token_type_ids := kwargs.get("token_type_ids")
-        ) is not None and token_type_ids.ndim == 1:
+        token_type_ids = kwargs.get("token_type_ids")
+        if token_type_ids is not None and token_type_ids.ndim == 1:
             # [seq_len] -> [1, seq_len]
             kwargs["token_type_ids"] = token_type_ids[None, ...]
 
