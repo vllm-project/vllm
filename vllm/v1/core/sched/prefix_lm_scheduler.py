@@ -103,17 +103,25 @@ class PrefixLMScheduler(Scheduler):
         request.block_hashes.clear()
         request.update_block_hashes()
 
-    def _get_local_prefix_cache_hit(
-        self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple[KVCacheBlocks, int, int, bool]:
+    def _cap_prefix_lm_hit(
+        self, request: Request, max_cache_hit_length: int | None
+    ) -> tuple[int | None, int | None]:
         prefix_len = _request_prefix_lm_len(request)
         if prefix_len is None:
-            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+            return None, max_cache_hit_length
         # KV past the prefix depends on the rest of the prompt, and a hit keeps
         # the last prompt token to compute.
         cap = min(prefix_len, request.num_tokens - 1)
         if max_cache_hit_length is not None:
             cap = min(cap, max_cache_hit_length)
+        return prefix_len, cap
+
+    def _get_local_prefix_cache_hit(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int, bool]:
+        prefix_len, cap = self._cap_prefix_lm_hit(request, max_cache_hit_length)
+        if prefix_len is None:
+            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
         blocks, num_tokens, _, diverged = super()._get_local_prefix_cache_hit(
             request, cap
         )
@@ -121,6 +129,20 @@ class PrefixLMScheduler(Scheduler):
         # sliding-window blocks before it; Mamba alignment would end a step there.
         junction = 0 if self.has_mamba_layers else prefix_len
         return blocks, num_tokens, junction, diverged
+
+    def _get_local_prefix_cache_hit_per_group(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, tuple[int, ...], int]:
+        prefix_len, cap = self._cap_prefix_lm_hit(request, max_cache_hit_length)
+        if prefix_len is None:
+            return super()._get_local_prefix_cache_hit_per_group(
+                request, max_cache_hit_length
+            )
+        blocks, num_tokens, by_group, _ = super()._get_local_prefix_cache_hit_per_group(
+            request, cap
+        )
+        junction = 0 if self.has_mamba_layers else prefix_len
+        return blocks, num_tokens, by_group, junction
 
 
 class PrefixLMAsyncScheduler(PrefixLMScheduler, AsyncScheduler): ...

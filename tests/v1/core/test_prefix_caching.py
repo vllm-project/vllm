@@ -226,9 +226,10 @@ def make_hisparse_kv_cache_config(
     *,
     transfer_device_cache: bool = False,
     num_device_groups: int = 1,
+    block_size: int = HISPARSE_BLOCK_SIZE,
 ) -> KVCacheConfig:
     source_spec = AttentionSpec(
-        block_size=HISPARSE_BLOCK_SIZE,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
@@ -251,8 +252,8 @@ def make_hisparse_kv_cache_config(
         new_kv_cache_group(
             ["device"],
             HiSparsePageSpec(
-                block_size=HISPARSE_BLOCK_SIZE,
-                page_size=HISPARSE_BLOCK_SIZE * 4,
+                block_size=block_size,
+                page_size=block_size * 4,
             ),
             HiSparseDeviceManager.config(),
             enable_kv_transfer=transfer_device_cache,
@@ -262,8 +263,8 @@ def make_hisparse_kv_cache_config(
         new_kv_cache_group(
             ["hot"],
             HiSparsePageSpec(
-                block_size=HISPARSE_BLOCK_SIZE,
-                page_size=HISPARSE_BLOCK_SIZE * 4,
+                block_size=block_size,
+                page_size=block_size * 4,
             ),
             HiSparseHotManager.config(blocks_per_request=2),
             enable_kv_transfer=False,

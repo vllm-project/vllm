@@ -40,6 +40,8 @@ The class provides the following primitives:
 """
 
 import enum
+import math
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
@@ -48,7 +50,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.kv_transfer import KVCacheAccess, KVLoadFailurePolicy
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -82,6 +84,31 @@ CopyBlocksOp = Callable[
     ],
     None,
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class KVDelivery:
+    """Scheduler-local confirmation of a required producer handoff.
+
+    Bind poll to this admission and publication version. It must not block:
+    return None while pending, True once readable, or False on failure.
+    The absolute time.monotonic() deadline also bounds missing receipts.
+    """
+
+    deadline: float
+    poll: Callable[[], bool | None]
+
+    def check(self) -> bool | None:
+        if not math.isfinite(self.deadline) or time.monotonic() >= self.deadline:
+            return False
+        try:
+            result = self.poll()
+        except Exception:
+            logger.exception("KV delivery confirmation failed")
+            return False
+        if result is None:
+            return None
+        return result is True and time.monotonic() < self.deadline
 
 
 @dataclass(frozen=True)
@@ -237,6 +264,31 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    @property
+    def supports_per_group_prefix_lookup(self) -> bool:
+        """Whether this connector combines per-group local prefix hits with
+        external KV coverage via `get_num_new_matched_tokens_per_group` and
+        writes only each group's missing suffix `[local_g, target)`.
+
+        Note: single-group layouts (or layouts without per-group prefix
+        allocation) call `get_num_new_matched_tokens` directly instead, so
+        connectors enabling this property must implement both methods.
+
+        Defaults to False.
+        """
+        return False
+
+    def uses_per_group_local_hits(self, request: "Request") -> bool:
+        """Whether the selected external load for `request` respects per-group
+        local prefix hits rather than overwriting all groups from the scalar
+        reconciled boundary.
+
+        Called after `get_num_new_matched_tokens_per_group` returns a positive
+        match. Composite connectors (e.g., `MultiConnector`) override this to
+        report whether the winning child supports per-group loads.
+        """
+        return self.supports_per_group_prefix_lookup
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
@@ -266,6 +318,21 @@ class KVConnectorBase_V1(ABC):
         return False, as a dropped save is just a future cache miss.
         """
         return self._kv_transfer_config.is_kv_producer
+
+    def get_kv_delivery(self, request: "Request") -> KVDelivery | None:
+        """Optionally hold a successful terminal output before request_finished.
+
+        Called once for reliable producers. The scheduler keeps the blocks and
+        polls after update_connector_output, including on empty steps. On abort
+        or failure request_finished must cancel outstanding work and may still
+        delay block release. Never wait for a consumer that needs this response.
+        """
+        return None
+
+    @property
+    def requires_deferred_block_free(self) -> bool:
+        """Whether blocks must wait for step completion even with one batch."""
+        return False
 
     @property
     def has_unordered_loads(self) -> bool:
@@ -646,6 +713,53 @@ class KVConnectorBase_V1(ABC):
         """Groups restored at the adopted endpoint, before block allocation."""
         return self.get_loaded_kv_cache_group_ids(request)
 
+    def get_kv_load_failure_policy(
+        self, request: "Request", end_token: int
+    ) -> KVLoadFailurePolicy | None:
+        """Override the failure policy for an admitted sync or async load.
+
+        The scheduler queries before block allocation and
+        `update_state_after_alloc`, and skips loads with zero external tokens.
+        It may be called again if a step cannot allocate blocks.
+        `MultiConnector` may short-circuit child queries. The policy covers all
+        assigned groups, including any sliding windows. `end_token` is the
+        highest exclusive token covered by this source, including any assigned
+        sliding window endpoint.
+
+        Return `"fail"` for a required handoff, `"recompute"` for a best-effort
+        load, or `None` to inherit the instance policy. Do not consume load
+        hints.
+        """
+        return None
+
+    def get_max_recompute_tokens(self, request: "Request") -> int | None:
+        """Maximum tokens the scheduler may compute locally for `request`, or
+        `None` for no limit.
+
+        Checked after external prefix lookup settles (not pending) and before
+        block allocation, and again if a failed asynchronous KV load leaves a
+        partial prefix. The scheduler compares `request.num_tokens -
+        effective_computed_tokens` against this bound (accounting for local
+        and external hits, any sliding-window replay rewind, and partial
+        async-load failure truncation) and fails the request at admission when
+        it is exceeded.
+
+        Notes:
+            Local and synchronous external hits always leave at least one token
+            to compute for logits (and block alignment may leave a partial
+            tail), while a full-prompt asynchronous P/D handoff has 0 tokens
+            left to compute at admission (its single-token logit rewind runs
+            after the transfer completes and does not re-trigger this check).
+            Return `0` only for full-prompt async handoffs, `1` to allow
+            last-token replay, or the tail size (e.g., `block_size`) when a
+            partial tail block is recomputed locally. This hook may be called
+            multiple times for a request (for example, on post-preemption
+            re-entry or partial async load failure) and should be cheap and
+            side-effect free.
+
+        """
+        return None
+
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
@@ -693,6 +807,39 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
+
+    def get_num_new_matched_tokens_per_group(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        local_computed_tokens_by_group: tuple[int, ...],
+    ) -> tuple[int | None, bool]:
+        """Get number of new tokens beyond `num_computed_tokens` that can be
+        loaded when combining `local_computed_tokens_by_group` with external
+        KV coverage.
+
+        Args:
+            request (Request): the request object.
+            num_computed_tokens (int): block-aligned reconciled scalar local
+                prefix hit across all cacheable KV cache groups.
+            local_computed_tokens_by_group (tuple[int, ...]): block-aligned
+                local prefix hit length per KV cache group (independent for
+                downward-closed full-attention groups, reconciled for
+                recurrent/windowed groups, 0 for non-cacheable groups).
+
+        Returns:
+            `(num_new_matched_tokens, load_kv_async)` using the same delta
+            convention as `get_num_new_matched_tokens`. The proposal is an
+            upper bound. For the adopted endpoint use the original base plus
+            `num_external_tokens` passed to `update_state_after_alloc`.
+            With `target = num_computed_tokens + num_external_tokens`:
+            After `allocate_slots`, each group `g` retains its local prefix
+            `[0, min(local_g, target))` and the connector MUST write ONLY
+            `[min(local_g, target), target)` (never overwriting shared local
+            prefix-cache blocks).
+
+        """
+        return self.get_num_new_matched_tokens(request, num_computed_tokens)
 
     def get_external_cache_hit_sources(
         self,
@@ -873,6 +1020,10 @@ class KVConnectorBase_V1(ABC):
         """
         return ()
 
+    def should_defer_preemption(self) -> bool:
+        """Whether to wait for another step before preempting for KV space."""
+        return self.has_pending_block_frees()
+
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""
         return False
@@ -1009,3 +1160,31 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+
+def resolve_kv_load_failure_policy(
+    connector: KVConnectorBase_V1, request: "Request", end_token: int
+) -> KVLoadFailurePolicy | None:
+    """Validate a connector's override before combining it with other sources."""
+    policy = connector.get_kv_load_failure_policy(request, end_token)
+    if policy not in (None, "fail", "recompute"):
+        raise ValueError(
+            f"{type(connector).__name__}.get_kv_load_failure_policy "
+            f"returned invalid policy: {policy!r}"
+        )
+    return policy
+
+
+def resolve_max_recompute_tokens(
+    connector: KVConnectorBase_V1, request: "Request"
+) -> int | None:
+    """Resolve and validate a connector's per-request recompute limit."""
+    limit = connector.get_max_recompute_tokens(request)
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(
+            f"{type(connector).__name__}.get_max_recompute_tokens() must return "
+            f"a non-negative int or None, got {limit!r}."
+        )
+    return limit

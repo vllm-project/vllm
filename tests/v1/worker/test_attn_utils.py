@@ -18,6 +18,7 @@ import torch
 
 import vllm.v1.hisparse.binding as attn_utils_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
+from tests.config_utils import create_test_vllm_config
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
@@ -33,6 +34,7 @@ from tests.v1.core.utils import (
 from vllm.config import ModelConfig, ParallelConfig, ParallelGroup, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
 from vllm.v1.attention.backend import (
@@ -52,8 +54,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
+from vllm.v1.hisparse.host_pool_provider import HostKVBinding
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
+    HiSparseHostPool,
     HiSparseRuntime,
     _has_hisparse_ops,
 )
@@ -1316,8 +1320,7 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
     )
 
 
-def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
-    """The row copy data plane sees all heads' K/V without copying host storage."""
+def _full_kv_config():
     spec = AttentionSpec(
         block_size=2,
         num_kv_heads=2,
@@ -1334,7 +1337,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     ):
         page_spec = page_spec_cls(block_size=2, page_size=32)
         pages.append((f"layer.hisparse_{suffix}", page_spec, manager_config, False))
-    config = KVCacheConfig(
+    return KVCacheConfig(
         num_blocks=4,
         hisparse_host_num_blocks=3,
         kv_cache_tensors=[
@@ -1352,21 +1355,15 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
             for name, page_spec, manager, host in pages
         ],
     )
-    host_backing = torch.zeros(96, dtype=torch.int8)
-    host_pool = SimpleNamespace(
-        allocate=lambda size: host_backing,
-        registered=host_backing,
-        shared_region=None,
-    )
-    caches = allocate_hisparse_kv_caches(
-        config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2, 2], host_pool
-    )
+
+
+def _full_kv_handle(backend):
     # Exercise the real bind methods on CPU without starting GPU streams.
     runtime = object.__new__(HiSparseRuntime)
     runtime.row_width = 8
     runtime.rows_per_unit = 1
     runtime.kv_dtype = torch.bfloat16
-    runtime.backend = CUDAHiSparseBackend()
+    runtime.backend = backend
     runtime.is_group_leader = True
     runtime.index_group = SimpleNamespace(
         followers=[],
@@ -1374,16 +1371,15 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
         lru_slots=torch.arange(2),
         swap_stats=torch.zeros(2),
     )
-    handle = HiSparseCacheHandle(runtime)
-    # Distinct block/token/head/K/V values in the canonical attention view
-    # detect a silent head/token transpose in the row-copy view.
-    tagged_rows = torch.arange(48, dtype=torch.float32).view(3, 2, 2, 4)
-    caches["layer"].copy_(tagged_rows.to(torch.bfloat16).transpose(1, 2))
+    return HiSparseCacheHandle(runtime)
 
+
+def _bind_full_kv(config, host_pool, context):
+    caches = allocate_hisparse_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2, 2], host_pool
+    )
     attn_utils_module.bind_hisparse_kv_caches(
-        forward_context={
-            "layer": SimpleNamespace(hisparse_cache=handle, is_draft_layer=False)
-        },
+        forward_context=context,
         kv_cache_config=config,
         kv_caches=caches,
         block_tables=SimpleNamespace(
@@ -1392,9 +1388,95 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
         ),
         host_pool=host_pool,
     )
+    return caches
 
+
+def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
+    """The row copy data plane sees all heads' K/V without copying host storage."""
+    host_backing = torch.zeros(96, dtype=torch.int8)
+    host_pool = SimpleNamespace(
+        allocate=lambda size: host_backing,
+        registered=host_backing,
+        shared_region=None,
+    )
+    handle = _full_kv_handle(CUDAHiSparseBackend())
+    caches = _bind_full_kv(
+        _full_kv_config(), host_pool, {"layer": _SharingLayer(handle=handle)}
+    )
+    # Distinct block/token/head/K/V values in the canonical attention view
+    # detect a silent head/token transpose in the row-copy view.
+    tagged_rows = torch.arange(48, dtype=torch.float32).view(3, 2, 2, 4)
+    caches["layer"].copy_(tagged_rows.to(torch.bfloat16).transpose(1, 2))
+    runtime = handle.runtime
     assert runtime.host_cache.data_ptr() == caches["layer"].data_ptr()
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
+
+
+class _SharingLayer(AttentionLayerBase):
+    def __init__(self, target=None, handle=None):
+        self.kv_sharing_target_layer_name = target
+        self.hisparse_cache = handle
+
+    def get_attn_backend(self):
+        raise NotImplementedError
+
+    def get_kv_cache_config(self, vllm_config):
+        raise NotImplementedError
+
+
+@pytest.mark.cpu_test
+def test_bind_hisparse_address_only_reader():
+    """Both layers use the owner's addresses without a host tensor alias."""
+
+    class Binding(HostKVBinding):
+        def resolve_rows(self, layer_name, rows, counts):
+            raise AssertionError("Binding a layer should not access rows")
+
+    class AddressPool(HiSparseHostPool):
+        def allocate(self, size):
+            self.binding = Binding()
+            return self.binding
+
+    class Backend(CUDAHiSparseBackend):
+        def bind_host_addresses(self, runtime, layer_name, binding, kv_caches):
+            assert layer_name == "layer"
+            return binding
+
+    vllm_config = create_test_vllm_config()
+    config = _full_kv_config()
+    host_pool = AddressPool(vllm_config, config)
+    backend = Backend()
+    owner, reader = _full_kv_handle(backend), _full_kv_handle(backend)
+    context = vllm_config.compilation_config.static_forward_context
+    context["layer"] = _SharingLayer(handle=owner)
+    context["reader"] = _SharingLayer("layer", reader)
+    caches = _bind_full_kv(config, host_pool, context)
+    attn_utils.bind_kv_caches(caches, context, config, vllm_config)
+    # Extensible KV cache rebinds device views without the host-resident owner.
+    attn_utils.bind_kv_caches(
+        caches, {"reader": context["reader"]}, config, vllm_config
+    )
+    assert "reader" not in caches and "layer" not in caches
+    assert reader.runtime.cache_ops is owner.runtime.cache_ops is host_pool.binding
+    assert reader.view.cache.data_ptr() == owner.view.cache.data_ptr()
+
+    context["unbound"] = _SharingLayer("layer")
+    with pytest.raises(KeyError, match="layer"):
+        attn_utils.bind_kv_caches(caches, context, config, vllm_config)
+
+
+@pytest.mark.cpu_test
+def test_bind_shared_kv_requires_target_tensor():
+    vllm_config = create_test_vllm_config()
+    config = _full_kv_config()
+    context = vllm_config.compilation_config.static_forward_context
+    context["layer"] = _SharingLayer()
+    context["reader"] = _SharingLayer("layer")
+    with pytest.raises(KeyError, match="layer"):
+        attn_utils.bind_kv_caches({}, context, config, vllm_config)
+    tensor = torch.empty(1)
+    attn_utils.bind_kv_caches({"layer": tensor}, context, config, vllm_config)
+    assert context["reader"].kv_cache is context["layer"].kv_cache is tensor
 
 
 class _TableBuilder:

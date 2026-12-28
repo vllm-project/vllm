@@ -273,7 +273,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         )
 
     def stage_prefill_rows(
-        self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
+        self, layer_index: int, kv_cache: torch.Tensor | None, attn_metadata: Any
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cache = self.cache(layer_index)
         prefill = attn_metadata.prefill

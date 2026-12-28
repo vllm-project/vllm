@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
@@ -14,10 +15,19 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
     SingleTypeKVCacheManager,
+)
+from vllm.v1.hisparse.host_pool_provider import (
+    HostPageRef,
+    HostPageSource,
+    HostPoolFailure,
+    HostViewProvider,
+    ProviderHostBlockPool,
+    SchedulerHostPoolProvider,
 )
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
@@ -29,10 +39,30 @@ from vllm.v1.hisparse.types import (
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+
+@dataclass(frozen=True, slots=True)
+class HostPublication:
+    """A snapshot for a connector while it holds the request's blocks.
+
+    Only full pages in [start_token, end_token) may enter a prefix index.
+    The optional tail (logical ID, valid rows) is for a designated consumer.
+    Storage owns pinning, versioning and the acknowledgement of each write.
+    """
+
+    start_token: int
+    end_token: int
+    block_ids: tuple[int, ...]
+    private_tail: tuple[int, int] | None = None
+    # Aligned with block_ids only. A snapshot is local to this admission,
+    # even if a retry reuses the request object and the same cached pages.
+    generations: tuple[int, ...] = ()
+    _admission: object | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -62,6 +92,8 @@ class _HiSparseRequestState:
     num_host_synced_prefix_pages: int = 0
     in_flight_transfers: dict[int, int] = field(default_factory=dict)
     pending_publication: _PendingPublication | None = None
+    owner: Request | None = None
+    publication_admission: object | None = None
     gpu_copies_recorded_up_to: int = 0
     pinned_host_synced_pages: set[int] = field(default_factory=set)
     released_pages: set[int] = field(default_factory=set)
@@ -105,9 +137,23 @@ class HiSparseCoordinator:
         max_model_len: int,
         *,
         num_reprefillable_tokens: int,
+        provider: SchedulerHostPoolProvider | None = None,
     ) -> None:
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
+        self._prefix_replay = max((g.prefix_replay_tokens for g in groups), default=0)
+        if provider is not None:
+            # Reject groups that recycle slots before the admission gate.
+            supported = (
+                HiSparseHostManager,
+                HiSparseDeviceManager,
+                HiSparseHotManager,
+                FullAttentionManager,
+            )
+            if any(type(m) not in supported for m in managers):
+                raise ValueError(
+                    "Unsupported cache group for a HiSparse host pool provider"
+                )
 
         device_managers: list[HiSparseDeviceManager] = []
         hot_managers: list[HiSparseHotManager] = []
@@ -126,6 +172,8 @@ class HiSparseCoordinator:
         self.hot_managers = tuple(hot_managers)
         self.host_manager: HiSparseHostManager | None = None
         self.host_group_id: int | None = None
+        self.provider_block_pool: ProviderHostBlockPool | None = None
+        self.retry_next_step = False
         self.max_transfers_per_step = 0
         for group_id, manager in enumerate(managers):
             if isinstance(manager, HiSparseHostManager):
@@ -137,7 +185,15 @@ class HiSparseCoordinator:
                 self.host_group_id = group_id
                 self.host_manager = manager
                 manager.coordinator = self
-                manager.bind_host_pool(num_host_blocks)
+                if provider is None:
+                    manager.bind_host_pool(num_host_blocks)
+                else:
+                    manager.bind_host_pool(
+                        num_host_blocks,
+                        partial(ProviderHostBlockPool, provider=provider),
+                    )
+                    assert isinstance(manager.block_pool, ProviderHostBlockPool)
+                    self.provider_block_pool = manager.block_pool
         self.read_from_host_watermark = 0
         if self.device_managers:
             assert self.host_manager is not None
@@ -173,6 +229,8 @@ class HiSparseCoordinator:
         self._import_pages: dict[str, int] = {}
         self._import_reservations: dict[str, int] = {}
         self._num_reserved_import_pages = 0
+        # Provider-backed pages held for later chunks, outside the live block table.
+        self._reserved_host_blocks: dict[str, list[KVCacheBlock]] = {}
         # The import the admission gate last sized, kept for its allocation.
         self._sized_import: tuple[str, int] | None = None
         # Requests whose device pages were all non-null when last scanned.
@@ -239,6 +297,8 @@ class HiSparseCoordinator:
             return ()
         pairs = self.host_manager.take_host_cow_copies()
         for source_block, cow_block in pairs:
+            if self.is_read_only(cow_block.block_id):
+                raise RuntimeError("Cannot copy into a read-only host page")
             self._retained_cow_copies[cow_block.block_id] = (source_block, cow_block)
         return tuple(
             KVCacheBlockCopy(
@@ -511,11 +571,138 @@ class HiSparseCoordinator:
             for block in blocks
         )
 
+    def is_read_only(self, block_id: int) -> bool:
+        pool = self.provider_block_pool
+        return pool is not None and pool.is_read_only(block_id)
+
+    def get_host_copy_ranges(
+        self, request_id: str, start_token: int, end_token: int
+    ) -> tuple[tuple[int, int], ...]:
+        """Return the writable runs of an adopted host load, in token units.
+
+        Called by the selected connector after allocation. The caller supplies
+        the host group's own start, excluding local hits, and the adopted end.
+        """
+        host = self.host_manager
+        assert host is not None
+        blocks = host.req_to_blocks[request_id]
+        size = host.block_size
+        if not 0 <= start_token <= end_token <= len(blocks) * size:
+            raise ValueError("Host load outside the allocated block table")
+        ranges = []
+        start = start_token
+        for page in range(start_token // size, cdiv(end_token, size)):
+            if self.is_read_only(blocks[page].block_id):
+                if start < page * size:
+                    ranges.append((start, page * size))
+                start = (page + 1) * size
+        if start < end_token:
+            ranges.append((start, end_token))
+        return tuple(ranges)
+
+    def reserve_block_capacity(
+        self,
+        request: Request,
+        needs_reclaim: bool,
+        full_tokens: int,
+        source: "KVConnectorBase_V1 | None" = None,
+    ) -> Callable[[bool], None] | None:
+        request_id = request.request_id
+        host = self.host_manager
+        pool = self.provider_block_pool
+        assert host is not None and pool is not None
+        demand, host.step_demand = host.step_demand, None
+        if demand is None or demand[0] != request_id:
+            raise RuntimeError("Missing HiSparse host demand for this allocation")
+        if self.retry_next_step:
+            return None
+        _, hits, current, covered, imported = demand
+        reserve = current + max(0, cdiv(full_tokens, host.block_size) - covered)
+        reserved_blocks = self._reserved_host_blocks.get(request_id, [])
+        views: dict[int, HostPageRef] = {}
+        import_pages = 0
+        if (
+            imported
+            and isinstance(source, HostPageSource)
+            and isinstance(pool.provider, HostViewProvider)
+            and not reserved_blocks
+            and not host.req_to_blocks.get(request_id)
+        ):
+            # The last token of a full hit and any bounded replay must be
+            # writable. A partial page always uses a private destination.
+            safe_end = min(imported - self._prefix_replay, request.num_tokens - 1)
+            start, end = len(hits), safe_end // host.block_size
+            import_pages = cdiv(imported, host.block_size) - start
+            if start < end and import_pages <= current:
+                refs = source.get_host_page_refs(request, start, end)
+                for page, ref in refs.items():
+                    if (
+                        type(page) is not int
+                        or not start <= page < end
+                        or not isinstance(ref, HostPageRef)
+                    ):
+                        raise ValueError("Invalid host page in the adopted prefix")
+                    views[page - start] = ref
+        mapped = pool.reserve_blocks(
+            reserved_blocks=reserved_blocks,
+            new_computed_blocks=hits,
+            num_blocks_to_reserve=reserve,
+            num_blocks_to_allocate=current,
+            import_pages=import_pages,
+            views=views,
+        )
+        if isinstance(mapped, HostPoolFailure):
+            self.retry_next_step = mapped is HostPoolFailure.RETRY
+            return None
+
+        def finish(allocated: bool) -> None:
+            if not allocated:
+                pool.abort_allocation(mapped)
+                return
+            try:
+                if views:
+                    pool.check_import(
+                        host.req_to_blocks[request_id][len(hits) :], views, mapped
+                    )
+                extra = reserve - current - len(reserved_blocks)
+                if extra > 0:
+                    reserved_blocks.extend(pool.get_new_blocks(extra))
+                if reserved_blocks:
+                    self._reserved_host_blocks[request_id] = reserved_blocks
+                else:
+                    self._reserved_host_blocks.pop(request_id, None)
+                self._get_request_state(request_id).owner = request
+            except BaseException:
+                pool.abort_allocation(mapped)
+                raise
+
+        try:
+            if needs_reclaim:
+                self._preallocate_hot(request_id)
+            return finish
+        except BaseException:
+            pool.abort_allocation(mapped)
+            raise
+
+    def _cancel_host_reservation(self, request_id: str) -> None:
+        if blocks := self._reserved_host_blocks.pop(request_id, None):
+            assert self.provider_block_pool is not None
+            self.provider_block_pool.free_blocks(blocks)
+
     def try_preallocate_hot(
         self, request_id: str, shortfall: int, available: int
     ) -> bool:
-        """Fund this allocation only if the hot buffer fits and releasing covers
-        the shortfall."""
+        if not self._can_reclaim(request_id, shortfall, available):
+            return False
+        self._preallocate_hot(request_id)
+        return True
+
+    def _preallocate_hot(self, request_id: str) -> None:
+        for manager in self.hot_managers:
+            manager.preallocate(request_id)
+        self.update_residency(request_id)
+
+    def _can_reclaim(self, request_id: str, shortfall: int, available: int) -> bool:
         if not self.device_managers:
             return False
         upfront = 0
@@ -526,14 +713,10 @@ class HiSparseCoordinator:
             # after it has been requested. Charge any additional hot groups here.
             if request_id not in manager.hot_buffer_requests:
                 shortfall += missing
-        if not upfront or upfront > available:
-            return False
-        if self.get_num_releasable_blocks(request_id) < shortfall:
-            return False
-        for manager in self.hot_managers:
-            manager.preallocate(request_id)
-        self.update_residency(request_id)
-        return True
+        return (
+            0 < upfront <= available
+            and self.get_num_releasable_blocks(request_id) >= shortfall
+        )
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
@@ -570,6 +753,8 @@ class HiSparseCoordinator:
         once the step completes. Multi-module MTP may still rewrite the last
         `num_reprefillable_tokens`, so they are not written back yet.
         """
+        # Admission is over even when this step scheduled no requests.
+        self.retry_next_step = False
         if not self.device_managers:
             return
         for request_id, num_tokens in requests:
@@ -601,6 +786,121 @@ class HiSparseCoordinator:
                 ),
                 budget,
             )
+
+    def get_host_publication(
+        self,
+        request: Request,
+        *,
+        published_tokens: int,
+        completed_tokens: int,
+        include_private_tail: bool = False,
+    ) -> HostPublication:
+        """Plan an incremental save after target and delayed draft writes drain.
+
+        The connector supplies an acknowledged, page-aligned cursor and the
+        exclusive end confirmed by the worker for this request incarnation.
+        The cursor includes any already published imported pages. Re-querying
+        before sealing is idempotent. This does not pin blocks.
+        """
+        host = self.host_manager
+        assert host is not None
+        size = host.block_size
+        if published_tokens < 0 or published_tokens % size or completed_tokens < 0:
+            raise ValueError("Invalid host publication boundary")
+        empty = HostPublication(published_tokens, published_tokens, ())
+        rid = request.request_id
+        state = self.request_states.get(rid)
+        if (
+            state is None
+            or (state.owner is not None and state.owner is not request)
+            or rid in self._pending_import_tokens
+            or request.status
+            in (RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR)
+        ):
+            return empty
+        # num_computed_tokens alone can include speculative / in-flight rows.
+        end = min(completed_tokens, request.num_tokens, request.num_computed_tokens)
+        if end <= published_tokens:
+            return empty
+        blocks = host.req_to_blocks[rid]
+        first = published_tokens // size
+        last = min(state.num_host_synced_prefix_pages, end // size)
+        if last < first:
+            return empty
+        pages = blocks[first:last]
+        if any(b.is_null or self.is_read_only(b.block_id) for b in pages):
+            raise ValueError("Host publication includes an unowned page")
+        tail = None
+        if (
+            include_private_tail
+            and end == request.num_prompt_tokens
+            and last == end // size
+            and end % size
+        ):
+            block = blocks[last]
+            if not block.is_null and not self.is_read_only(block.block_id):
+                tail = (block.block_id, end % size)
+        ids = tuple(b.block_id for b in pages)
+        pool = self.provider_block_pool
+        if pool is None or not ids:
+            return HostPublication(published_tokens, last * size, ids, tail)
+        if state.publication_admission is None:
+            state.publication_admission = object()
+        return HostPublication(
+            published_tokens,
+            last * size,
+            ids,
+            tail,
+            pool.mapping_generations(ids),
+            state.publication_admission,
+        )
+
+    def seal_host_publication(
+        self,
+        request: Request,
+        publication: HostPublication,
+        refs: Mapping[int, HostPageRef],
+    ) -> None:
+        """Permanently revoke local writes to this snapshot's full pages.
+
+        Call on the scheduler thread while holding the request's pages, after
+        all writes drain and before advertising these versions. Supply one
+        reference per absolute page index, excluding the private tail. Storage
+        must protect the bytes and enforce worker write protection independently
+        of the local mapping's lifetime. Never unseal on a lost publish reply.
+        """
+        pool = self.provider_block_pool
+        host = self.host_manager
+        if pool is None or host is None:
+            raise ValueError("Sealing requires a host pool provider")
+        first = publication.start_token // host.block_size
+        ids = publication.block_ids
+        pages = range(first, first + len(ids))
+        if (
+            not ids
+            or refs.keys() != set(pages)
+            or any(type(p) is not int for p in refs)
+            or not all(isinstance(ref, HostPageRef) for ref in refs.values())
+        ):
+            raise ValueError("Expected one reference per full host page")
+        current = self.get_host_publication(
+            request,
+            published_tokens=publication.start_token,
+            completed_tokens=publication.end_token,
+        )
+        state = self.request_states.get(request.request_id)
+        if (
+            state is None
+            or state.owner is not request
+            or current._admission is not publication._admission
+            or current.block_ids != ids
+            or current.end_token != publication.end_token
+            or current.generations != publication.generations
+            or any(p in state.in_flight_transfers for p in pages)
+            or any(i in self._retained_cow_copies for i in ids)
+        ):
+            raise ValueError("Stale or unfinished host publication")
+        pool.seal_blocks({i: refs[p] for p, i in zip(pages, ids)})
 
     def publish_when_host_synced(
         self,
@@ -642,6 +942,9 @@ class HiSparseCoordinator:
         publication = state.pending_publication
         if publication is None:
             return
+        if publication.request.status == RequestStatus.FINISHED_ERROR:
+            state.pending_publication = None
+            return
         assert self.host_manager is not None
         num_tokens = min(
             publication.num_computed_tokens,
@@ -657,6 +960,13 @@ class HiSparseCoordinator:
         if state.num_host_synced_prefix_pages >= publication.num_pages:
             state.pending_publication = None
 
+    def commit_import_reservation(self, request_id: str, num_held_pages: int) -> None:
+        """Commit the full-sequence host-page reservation sized at admission."""
+        if self._sized_import is not None and self._sized_import[0] == request_id:
+            self._import_pages[request_id] = self._sized_import[1]
+        self._sized_import = None
+        self.update_import_reservation(request_id, num_held_pages)
+
     def record_pending_host_import(self, request_id: str, num_tokens: int) -> None:
         """Note a prefix an external load is populating in host pages."""
         self._on_device_requests.discard(request_id)
@@ -665,13 +975,41 @@ class HiSparseCoordinator:
             self._import_pages[request_id] = self._sized_import[1]
         self._sized_import = None
 
+    def record_sync_host_import(self, request_id: str, num_tokens: int) -> None:
+        """Mark synchronously imported host pages as host-synced immediately."""
+        self._on_device_requests.discard(request_id)
+        if not self.device_managers or self.host_manager is None:
+            return
+        if num_tokens % self.host_manager.block_size != 0:
+            raise ValueError(
+                "Synchronous HiSparse host import must be page-aligned: "
+                f"num_tokens={num_tokens}, block_size={self.host_manager.block_size}"
+            )
+        num_pages = num_tokens // self.host_manager.block_size
+        if num_pages == 0:
+            return
+        state = self._get_request_state(request_id)
+        state.host_synced_pages.update(range(num_pages))
+        state.num_host_synced_prefix_pages = max(
+            num_pages, state.num_host_synced_prefix_pages
+        )
+        # Synchronously imported host pages have no GPU copies to index.
+        state.gpu_copies_recorded_up_to = max(
+            state.gpu_copies_recorded_up_to, num_pages
+        )
+
+    def clear_sized_import(self, request_id: str) -> None:
+        """Discard any pending admission size recorded for `request_id`."""
+        if self._sized_import is not None and self._sized_import[0] == request_id:
+            self._sized_import = None
+
     def size_import(self, request_id: str, num_pages: int) -> None:
         """Note the full-sequence host pages of an import being admitted.
 
         The admission gate runs in the same `allocate_slots` call as the
-        allocation, so the next `record_pending_host_import` is this
-        request's if it is admitted; a size left by a rejected admission is
-        discarded.
+        allocation; if a subsequent group fails GPU admission, the next
+        `apply_admission_cap=True` retry overwrites or clears it and `free()`
+        discards it on abort/finish.
         """
         self._sized_import = (request_id, num_pages)
 
@@ -704,6 +1042,8 @@ class HiSparseCoordinator:
         published, but nothing is restored to the GPU.
         """
         num_computed_tokens = self._pending_import_tokens.pop(request_id, None)
+        if failed and num_computed_tokens is not None:
+            self._cancel_host_reservation(request_id)
         if num_computed_tokens is None or failed or not self.device_managers:
             return
         block_size = self.device_managers[0].block_size
@@ -749,6 +1089,7 @@ class HiSparseCoordinator:
             page_idx
             for page_idx in range(num_pages)
             if not host_blocks[page_idx].is_null
+            and not self.is_read_only(host_blocks[page_idx].block_id)
             and page_idx not in state.in_flight_transfers
         ]
         columns = [
@@ -799,6 +1140,7 @@ class HiSparseCoordinator:
             if page_idx < num_pages
             and page_idx not in state.in_flight_transfers
             and not host_blocks[page_idx].is_null
+            and not self.is_read_only(host_blocks[page_idx].block_id)
         )
         deferred_free_host_blocks: list[KVCacheBlock] = []
         deferred_free_blocks: list[KVCacheBlock] = []
@@ -879,7 +1221,7 @@ class HiSparseCoordinator:
                     token_position += num_rows
                     continue
                 host_block = host_blocks[page_idx]
-                if host_block.is_null:
+                if host_block.is_null or self.is_read_only(host_block.block_id):
                     token_position += num_rows
                     continue
                 mirrors.append(
@@ -972,6 +1314,11 @@ class HiSparseCoordinator:
 
     def has_pending_block_frees(self) -> bool:
         """Whether an in-flight transfer will free GPU or host blocks on completion."""
+        if (
+            self.provider_block_pool is not None
+            and self.provider_block_pool.has_pending_block_frees()
+        ):
+            return True
         return any(
             pending.host_block.ref_cnt == 1
             or (
@@ -986,6 +1333,10 @@ class HiSparseCoordinator:
             self.transfers_to_send
             or self.pending_transfers
             or self._retained_cow_copies
+            or (
+                self.provider_block_pool is not None
+                and self.provider_block_pool.has_pending_work()
+            )
         )
 
     def update_transfers(
@@ -1036,6 +1387,9 @@ class HiSparseCoordinator:
             self.pending_transfers.pop(pending.transfer_id, None)
             request_id, page_idx = pending.page
             pending.request_state.in_flight_transfers.pop(page_idx, None)
+            # Let publication drop the last references in reverse page order.
+            assert self.host_manager is not None
+            self.host_manager.block_pool.free_blocks([pending.host_block])
             if self.request_states.get(request_id) is pending.request_state:
                 if not pending.is_restore:
                     pending.request_state.host_synced_pages.add(page_idx)
@@ -1052,8 +1406,6 @@ class HiSparseCoordinator:
                 if not pending.is_restore:
                     pending.request_state.host_synced_pages.add(page_idx)
                 self._publish_finished_prefix(pending.request_state)
-            assert self.host_manager is not None
-            self.host_manager.block_pool.free_blocks([pending.host_block])
         for request_id, pages in host_synced_runs:
             if self._can_read_from_host(request_id):
                 self._release_pages(request_id, self.request_states[request_id], pages)
@@ -1063,6 +1415,34 @@ class HiSparseCoordinator:
                 state.num_host_synced_prefix_pages += 1
             self._publish_if_host_synced(request_id)
 
+    def cancel_sync_failed_publications(self, failed_request_ids: set[str]) -> None:
+        """Cancel pending or deferred host publications for failed sync loads."""
+        if not failed_request_ids:
+            return
+        seen_states: set[int] = set()
+        candidates: list[_HiSparseRequestState] = []
+        for request_id in failed_request_ids:
+            if (state := self.request_states.get(request_id)) is not None:
+                seen_states.add(id(state))
+                candidates.append(state)
+        for pending in self.pending_transfers.values():
+            req_id = pending.page[0]
+            state = pending.request_state
+            if req_id in failed_request_ids and id(state) not in seen_states:
+                seen_states.add(id(state))
+                candidates.append(state)
+        for state in candidates:
+            publication = state.pending_publication
+            if publication is None:
+                continue
+            if publication.deferred_free_host_blocks is not None:
+                assert self.host_manager is not None
+                self.host_manager.block_pool.free_blocks(
+                    reversed(publication.deferred_free_host_blocks)
+                )
+                publication.deferred_free_host_blocks = None
+            state.pending_publication = None
+
     def _publish_finished_prefix(self, state: _HiSparseRequestState) -> None:
         publication = state.pending_publication
         if publication is None or state.in_flight_transfers:
@@ -1071,6 +1451,11 @@ class HiSparseCoordinator:
         if blocks is None:
             return
         assert self.host_manager is not None
+        if publication.request.status == RequestStatus.FINISHED_ERROR:
+            self.host_manager.block_pool.free_blocks(reversed(blocks))
+            publication.deferred_free_host_blocks = None
+            state.pending_publication = None
+            return
         while state.num_host_synced_prefix_pages in state.host_synced_pages:
             state.num_host_synced_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
@@ -1091,9 +1476,12 @@ class HiSparseCoordinator:
     def free(self, request_id: str) -> None:
         """Detach the request; its host-synced pages stay readable GPU copies."""
         self._on_device_requests.discard(request_id)
+        self._cancel_host_reservation(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
         self._set_import_reservation(request_id, 0)
+        if self._sized_import is not None and self._sized_import[0] == request_id:
+            self._sized_import = None
         state = self.request_states.pop(request_id, None)
         if state is None:
             return
@@ -1101,6 +1489,7 @@ class HiSparseCoordinator:
         if (
             publication is not None
             and publication.request.is_finished()
+            and publication.request.status != RequestStatus.FINISHED_ERROR
             and state.in_flight_transfers
         ):
             assert self.host_manager is not None
@@ -1158,6 +1547,7 @@ def get_hisparse_coordinator(
     kv_cache_manager: "KVCacheManager",
     *,
     num_reprefillable_tokens: int | None = None,
+    provider: SchedulerHostPoolProvider | None = None,
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
 
@@ -1169,6 +1559,10 @@ def get_hisparse_coordinator(
         coordinator = getattr(manager, "coordinator", None)
         if coordinator is not None:
             assert isinstance(coordinator, HiSparseCoordinator)
+            if provider is not None:
+                raise ValueError(
+                    "Host pool provider must be configured before admission"
+                )
             assert num_reprefillable_tokens in (
                 None,
                 coordinator.num_reprefillable_tokens,
@@ -1179,8 +1573,14 @@ def get_hisparse_coordinator(
         managers,
         kv_cache_manager.max_model_len,
         num_reprefillable_tokens=num_reprefillable_tokens or 0,
+        provider=provider,
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    if coordinator.provider_block_pool is None:
+        kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    else:
+        # Check device capacity now, but reclaim only after the provider grants.
+        kv_cache_manager.reclaim_blocks = coordinator._can_reclaim
+        kv_cache_manager.reserve_block_capacity = coordinator.reserve_block_capacity
     return coordinator

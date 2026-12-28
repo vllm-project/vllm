@@ -44,6 +44,25 @@ def test_logprobs_tensors_cat():
     assert LogprobsTensors.cat([first]) is first
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("with_packed", [False, True])
+def test_append_logprobs_requests(with_packed):
+    """Request boundaries survive gaps, multiple positions and different widths."""
+    narrow = LogprobsLists(
+        np.array([[1], [2]]), np.array([[-1.0], [-2.0]]), np.array([3, 4])
+    )
+    wide = LogprobsLists(np.array([[5, 6]]), np.array([[-3.0, -4.0]]), np.array([7]))
+    packed = narrow.gather_requests([(1, 0, 2)], 5) if with_packed else None
+    rows = [(3, wide)] if with_packed else [(1, narrow), (3, wide)]
+    result = LogprobsLists.append_requests(packed, rows, 5)
+
+    assert result.cu_num_generated_tokens == [0, 0, 2, 2, 3]
+    assert result.slice_request(1).logprob_token_ids.tolist() == [[1, 0], [2, 0]]
+    assert result.slice_request(1).logprobs.tolist() == [[-1, -np.inf], [-2, -np.inf]]
+    assert result.slice_request(3).logprobs.tolist() == [[-3, -4]]
+    assert result.sampled_token_ranks.tolist() == [3, 4, 7]
+
+
 def test_logprobs_tensors_tolists_with_tensor_boundaries():
     """Adaptive verification hands over the request boundaries as a tensor
     (they only exist on device); tolists() must materialize it as a plain

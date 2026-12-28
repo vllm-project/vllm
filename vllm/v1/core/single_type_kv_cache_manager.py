@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -68,6 +68,14 @@ class SingleTypeKVCacheManager(ABC):
 
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
+
+    # Whether any shorter prefix of a cached hit in this group is also valid
+    # (True for full-attention groups, False for recurrent/windowed groups).
+    is_downward_closed: ClassVar[bool] = False
+
+    # Opt in to the is_async_external_load keyword on sizing and allocation.
+    # Most managers use identical layouts for both kinds of external load.
+    needs_external_load_mode: ClassVar[bool] = False
 
     @classmethod
     def config(cls, **params: Any) -> ManagerConfig:
@@ -292,6 +300,11 @@ class SingleTypeKVCacheManager(ABC):
         return self._has_partial_local_hit(
             new_computed_blocks, num_local_computed_tokens
         ) and self.block_pool.is_block_unmaterialized(new_computed_blocks[-1])
+
+    @property
+    def local_hit_group_id(self) -> int:
+        """KV cache group ID whose local prefix-hit length governs this manager."""
+        return self.kv_cache_group_id
 
     def get_num_blocks_to_allocate(
         self,
@@ -906,6 +919,7 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    is_downward_closed: ClassVar[bool] = True
 
     @classmethod
     def find_longest_cache_hit(
@@ -1859,6 +1873,8 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
     ) -> None:
+        if num_external_computed_tokens <= 0:
+            return
         self._claim_ring_block(request_id, record_for_zeroing)
 
     @classmethod
@@ -3157,8 +3173,10 @@ class HiSparseHostManager(FullAttentionManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
+    needs_external_load_mode: ClassVar[bool] = True
 
     coordinator: "HiSparseCoordinator | None" = None
+    step_demand: tuple[str, Sequence[KVCacheBlock], int, int, int] | None = None
     # The host tier keeps prefixes the device groups have already lost.
     retains_longer_hit = True
 
@@ -3170,10 +3188,16 @@ class HiSparseHostManager(FullAttentionManager):
         self.new_block_ids = []
         return []
 
-    def bind_host_pool(self, num_blocks: int) -> None:
+    def bind_host_pool(
+        self,
+        num_blocks: int,
+        block_pool_factory: Callable[
+            ..., SharedEventQueueBlockPool
+        ] = SharedEventQueueBlockPool,
+    ) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        self.block_pool = block_pool_factory(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -3210,12 +3234,31 @@ class HiSparseHostManager(FullAttentionManager):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        is_async_external_load: bool | None = None,
     ) -> int:
         assert self.coordinator is not None
+        if (
+            is_async_external_load is False
+            and total_computed_tokens > num_local_computed_tokens
+            and total_computed_tokens % self.block_size != 0
+        ):
+            raise ValueError(
+                "Synchronous HiSparse host import must be page-aligned: "
+                f"total_tokens={total_computed_tokens}, block_size={self.block_size}"
+            )
+        provider = self.coordinator.provider_block_pool
+        if provider is not None and apply_admission_cap:
+            return 0
         available = self.block_pool.get_num_free_blocks()
-        if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
+        needs_import_reservation = apply_admission_cap and (
+            is_async_external_load is True
+            or (
+                is_async_external_load is None
+                and total_computed_tokens > num_local_computed_tokens
+            )
+        )
+        if needs_import_reservation:
             available -= self.coordinator.reserved_import_pages
-            self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
         required = super().get_num_blocks_to_allocate(
             request_id,
             num_tokens,
@@ -3224,11 +3267,31 @@ class HiSparseHostManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
+        if provider is not None:
+            hits = new_computed_blocks
+            # Idle hits leave the free queue but already own their mappings.
+            if hits:
+                required -= self._get_num_evictable_blocks(hits)
+            existing = len(self.req_to_blocks.get(request_id, ())) + len(hits)
+            covered = max(existing, cdiv(num_tokens, self.block_size))
+            imported = (
+                total_computed_tokens
+                if total_computed_tokens > num_local_computed_tokens
+                else 0
+            )
+            self.step_demand = (request_id, hits, required, covered, imported)
+            return 0
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
         if required > available:
+            if apply_admission_cap:
+                self.coordinator.clear_sized_import(request_id)
             assert self.coordinator.gpu_pool is not None
             return self.coordinator.gpu_pool.num_gpu_blocks + 1
+        if needs_import_reservation:
+            self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
+        elif apply_admission_cap:
+            self.coordinator.clear_sized_import(request_id)
         return 0
 
     def allocate_external_computed_blocks(
@@ -3238,15 +3301,25 @@ class HiSparseHostManager(FullAttentionManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        is_async_external_load: bool = True,
     ) -> None:
         if num_external_computed_tokens <= 0:
+            if is_async_external_load and self.coordinator is not None:
+                self.coordinator.commit_import_reservation(
+                    request_id, len(self.req_to_blocks[request_id])
+                )
             return
         # The connector writes these pages; only a successful receive makes
         # them readable, not advancing the request's computed-token count.
         assert self.coordinator is not None
-        self.coordinator.record_pending_host_import(
-            request_id, num_local_computed_tokens + num_external_computed_tokens
-        )
+        total_tokens = num_local_computed_tokens + num_external_computed_tokens
+        if is_async_external_load:
+            self.coordinator.record_pending_host_import(request_id, total_tokens)
+        elif total_tokens % self.block_size != 0:
+            raise ValueError(
+                "Synchronous HiSparse host import must be page-aligned: "
+                f"total_tokens={total_tokens}, block_size={self.block_size}"
+            )
         super().allocate_external_computed_blocks(
             request_id,
             num_local_computed_tokens,
@@ -3254,9 +3327,12 @@ class HiSparseHostManager(FullAttentionManager):
             record_for_zeroing,
             num_tokens_main_model,
         )
-        self.coordinator.update_import_reservation(
-            request_id, len(self.req_to_blocks[request_id])
-        )
+        if is_async_external_load:
+            self.coordinator.update_import_reservation(
+                request_id, len(self.req_to_blocks[request_id])
+            )
+        else:
+            self.coordinator.record_sync_host_import(request_id, total_tokens)
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -3313,6 +3389,12 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
 
     coordinator: "HiSparseCoordinator | None" = None
     zeroes_new_blocks: ClassVar[bool] = False
+
+    @property
+    def local_hit_group_id(self) -> int:
+        if self.coordinator is not None and self.coordinator.host_group_id is not None:
+            return self.coordinator.host_group_id
+        return self.kv_cache_group_id
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -3445,6 +3527,8 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
     ) -> None:
+        if num_external_computed_tokens <= 0:
+            return
         self.request_hot_buffer(request_id)
 
     def allocate_new_blocks(
@@ -3473,6 +3557,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
 class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
     """Track device pages for otherwise host-backed KV."""
 
+    needs_external_load_mode: ClassVar[bool] = True
     max_admission_blocks_per_request: int
 
     @classmethod
@@ -3499,15 +3584,20 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        is_async_external_load: bool | None = None,
     ) -> int:
         del num_tokens_main_model
         assert not new_computed_blocks
         if total_computed_tokens > num_local_computed_tokens:
-            # Keep the last imported page writable, including the last-token
-            # replay on a full prompt hit. Only earlier pages stay host-only.
+            # Keep the last imported page writable on async imports, including
+            # the last-token replay on a full prompt hit. Sync host imports
+            # stay host-backed without allocating an uninitialized device tail.
             imported_pages = cdiv(total_computed_tokens, self.block_size)
             existing = len(self.req_to_blocks.get(request_id, ()))
-            needs_tail = self.get_device_page(request_id, imported_pages - 1) is None
+            needs_tail = (
+                is_async_external_load is not False
+                and self.get_device_page(request_id, imported_pages - 1) is None
+            )
             return int(needs_tail) + max(
                 cdiv(num_tokens, self.block_size) - max(imported_pages, existing), 0
             )
@@ -3525,15 +3615,33 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        is_async_external_load: bool = True,
     ) -> None:
         """Reserve a writable final page; earlier imported pages stay on host."""
-        assert num_external_computed_tokens > 0
+        if num_external_computed_tokens <= 0:
+            return
         num_tokens = num_local_computed_tokens + num_external_computed_tokens
+        if not is_async_external_load and num_tokens % self.block_size != 0:
+            raise ValueError(
+                "Synchronous HiSparse host import must be page-aligned: "
+                f"num_tokens={num_tokens}, block_size={self.block_size}"
+            )
         blocks = self.req_to_blocks[request_id]
         tail_page = (num_tokens - 1) // self.block_size
         if len(blocks) <= tail_page:
             blocks.extend([self._null_block] * (tail_page + 1 - len(blocks)))
-        if self.get_device_page(request_id, tail_page) is None:
+        if (
+            is_async_external_load
+            and self.get_device_page(request_id, tail_page) is None
+        ):
+            # The host group is allocated first. A borrowed full page stays
+            # host-only; installing an unfilled device copy would hide it.
+            if self.coordinator is not None and self.coordinator.provider_block_pool:
+                host = self.coordinator.host_manager
+                assert host is not None
+                block = host.req_to_blocks[request_id][tail_page]
+                if self.coordinator.is_read_only(block.block_id):
+                    return
             blocks[tail_page] = self.block_pool.get_new_blocks(1)[0]
 
     def add_local_computed_blocks(

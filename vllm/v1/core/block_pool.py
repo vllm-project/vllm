@@ -728,6 +728,7 @@ class BlockPool:
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+                    block.alloc_gen += 1
                     self.metrics_collector.on_block_allocated(block)
             else:
                 for block in ret:
@@ -736,10 +737,12 @@ class BlockPool:
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+                    block.alloc_gen += 1
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
+                block.alloc_gen += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         # Return blocks in ascending block_id order so P/D KV transfers
@@ -894,6 +897,9 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
 
+    def _get_num_used_blocks(self) -> int:
+        return self.num_gpu_blocks - self.get_num_free_blocks()
+
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
@@ -904,7 +910,7 @@ class BlockPool:
             False otherwise.
 
         """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+        num_used_blocks = self._get_num_used_blocks()
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
                 "Failed to reset prefix cache because some "

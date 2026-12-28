@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.config.kv_transfer import (
+    KVCacheAccess,
+    KVLoadFailurePolicy,
+    KVTransferConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -21,8 +25,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVDelivery,
     KVLoadRange,
     SupportsHMA,
+    resolve_kv_load_failure_policy,
+    resolve_max_recompute_tokens,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -246,6 +253,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
+        self._supports_per_group_prefix_lookup = not self._range_load and any(
+            c.supports_per_group_prefix_lookup for c in self._connectors
+        )
         self._scheduler_block_size = None
         if self._range_load:
             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -280,6 +290,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return bool(self._connectors) and all(
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
+
+    @property
+    def supports_per_group_prefix_lookup(self) -> bool:
+        return self._supports_per_group_prefix_lookup
+
+    def uses_per_group_local_hits(self, request: "Request") -> bool:
+        source = self._get_load_connector(request)
+        return source is not None and source.uses_per_group_local_hits(request)
+
+    def _get_load_connector(self, request: "Request") -> KVConnectorBase_V1 | None:
+        """Only a single, selected loader can offer bindings for this allocation."""
+        if self._range_load:
+            return None
+        chosen = self._requests_to_connector.get(request.request_id)
+        return self._connectors[chosen] if chosen is not None else None
 
     @property
     def supports_transfer_polling(self) -> bool:
@@ -332,6 +357,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
+
+    def get_kv_delivery(self, request: "Request") -> KVDelivery | None:
+        pending = [
+            delivery
+            for c in self._connectors
+            if c.requires_kv_delivery
+            and (delivery := c.get_kv_delivery(request)) is not None
+        ]
+        if len(pending) <= 1:
+            return pending[0] if pending else None
+
+        def poll() -> bool | None:
+            for index in reversed(range(len(pending))):
+                ready = pending[index].check()
+                if ready is False:
+                    return False
+                if ready:
+                    pending.pop(index)
+            return None if pending else True
+
+        return KVDelivery(max(d.deadline for d in pending), poll)
+
+    @property
+    def requires_deferred_block_free(self) -> bool:
+        return any(c.requires_deferred_block_free for c in self._connectors)
 
     @property
     def has_unordered_loads(self) -> bool:
@@ -412,6 +462,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         for connector in self._connectors:
             connector.bind_kv_cache_manager(kv_cache_manager)
+        if kv_cache_manager.reserve_block_capacity is not None:
+            kv_cache_manager.get_load_connector = self._get_load_connector
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         for c in self._connectors:
@@ -655,6 +707,41 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return child.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
         return self._resolve_plan_for_prefix(request, end_token).loaded_group_ids
 
+    def get_kv_load_failure_policy(
+        self, request: "Request", end_token: int
+    ) -> KVLoadFailurePolicy | None:
+        if not self._range_load:
+            child = self._get_load_connector(request)
+            if child is None:
+                return None
+            return resolve_kv_load_failure_policy(child, request, end_token)
+
+        plan = self._load_plans.get(request.request_id)
+        if plan is None or end_token <= plan.assignments[0].load_range.start_token:
+            return None
+        plan = self._resolve_plan_for_prefix(request, end_token)
+        can_recompute = bool(plan.assignments)
+        for assignment in plan.assignments:
+            child = self._connectors[assignment.connector_index]
+            child_end = (
+                assignment.load_range.window_end_token
+                or assignment.load_range.end_token
+            )
+            policy = resolve_kv_load_failure_policy(child, request, child_end)
+            if policy == "fail":
+                return "fail"
+            if policy != "recompute":
+                can_recompute = False
+        return "recompute" if can_recompute else None
+
+    def get_max_recompute_tokens(self, request: "Request") -> int | None:
+        min_limit: int | None = None
+        for child in self._connectors:
+            limit = resolve_max_recompute_tokens(child, request)
+            if limit is not None and (min_limit is None or limit < min_limit):
+                min_limit = limit
+        return min_limit
+
     def _resolve_plan_for_prefix(
         self, request: "Request", end_token: int
     ) -> RequestLoadPlan:
@@ -791,25 +878,59 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return lcm(self._scheduler_block_size, connector_alignment)
 
+    def _first_hit_lookup(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        local_computed_tokens_by_group: tuple[int, ...] | None = None,
+    ) -> tuple[int | None, bool]:
+        req_id = request.request_id
+        to_return: tuple[int | None, bool] = (0, False)
+        for i, c in enumerate(self._connectors):
+            if (
+                local_computed_tokens_by_group is not None
+                and c.supports_per_group_prefix_lookup
+            ):
+                toks, load_async = c.get_num_new_matched_tokens_per_group(
+                    request,
+                    num_computed_tokens,
+                    local_computed_tokens_by_group,
+                )
+            else:
+                toks, load_async = c.get_num_new_matched_tokens(
+                    request, num_computed_tokens
+                )
+            if toks is None:
+                self._requests_to_connector.pop(req_id, None)
+                return (None, False)
+            if to_return[0] == 0 and toks > 0:
+                self._requests_to_connector[req_id] = i
+                to_return = (toks, load_async)
+        if not to_return[0]:
+            self._requests_to_connector.pop(req_id, None)
+        return to_return
+
+    def get_num_new_matched_tokens_per_group(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        local_computed_tokens_by_group: tuple[int, ...],
+    ) -> tuple[int | None, bool]:
+        if self._range_load:
+            return self.get_num_new_matched_tokens(request, num_computed_tokens)
+        return self._first_hit_lookup(
+            request, num_computed_tokens, local_computed_tokens_by_group
+        )
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
         if not self._range_load:
-            to_return = (0, False)
-            for i, c in enumerate(self._connectors):
-                toks, load_async = c.get_num_new_matched_tokens(
-                    request, num_computed_tokens
-                )
-                if toks is None:
-                    return (None, False)
-                if to_return[0] == 0 and toks > 0:
-                    self._requests_to_connector[request.request_id] = i
-                    to_return = (toks, load_async)
-            return to_return
-
+            return self._first_hit_lookup(request, num_computed_tokens)
         req_id = request.request_id
+
         self._load_plans.pop(req_id, None)
         raw_matches = [
             c.get_num_new_matched_tokens(request, num_computed_tokens)
@@ -1130,6 +1251,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def take_events(self) -> Iterable["KVCacheEvent"]:
         for c in self._connectors:
             yield from c.take_events()
+
+    def should_defer_preemption(self) -> bool:
+        return any(c.should_defer_preemption() for c in self._connectors)
 
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
