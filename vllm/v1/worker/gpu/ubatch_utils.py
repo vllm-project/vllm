@@ -350,7 +350,7 @@ class UBatchRunner:
         self.vllm_config = vllm_config
         self.parallel_config = vllm_config.parallel_config
         self.num_ubatches = self.parallel_config.num_ubatches
-        self.dcp_size = self.parallel_config.decode_context_parallel_size
+        self.dcp_size = self.parallel_config.max_dcp_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         self.device = device

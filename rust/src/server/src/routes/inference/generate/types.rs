@@ -50,6 +50,9 @@ pub struct GenerateSamplingParams {
     /// Decode token IDs to replay instead of sampling, gated by
     /// `--enable-trace-replay` in Python. Not supported.
     pub trace_decode_token_ids: Option<Vec<u32>>,
+    /// Auxiliary collection bounds are not supported by this frontend yet.
+    pub aux_output_start: Option<usize>,
+    pub aux_output_end: Option<usize>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,
