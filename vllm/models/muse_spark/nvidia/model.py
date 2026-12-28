@@ -6,6 +6,7 @@ import inspect
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 
@@ -125,111 +126,50 @@ from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from vllm.models.muse_spark.nvidia.specialized_decode.runtime.decode import (
         SpecializedDecode,
     )
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
-    gated_residual_next_rmsnorm: Any
-    supports_gated_residual_next_rmsnorm: Callable[..., bool]
-    dual_norm_router: Any
-    HAS_ROUTER_OUTPUT: bool
-    o_norm_sigmoid_gate: Any
-    supports_o_norm_sigmoid_gate: Callable[..., bool]
-    _FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT: bool
-
 logger = init_logger(__name__)
 
-_FLASHINFER_NORMS_CACHE: dict[str, Any] | None = None
-_FLASHINFER_NORM_ATTRS = frozenset(
-    (
-        "gated_residual_next_rmsnorm",
-        "supports_gated_residual_next_rmsnorm",
-        "dual_norm_router",
-        "HAS_ROUTER_OUTPUT",
-        "o_norm_sigmoid_gate",
-        "supports_o_norm_sigmoid_gate",
-        "_FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT",
+
+@lru_cache(maxsize=1)
+def _get_flashinfer_dual_norm() -> tuple[Any, Any, bool]:
+    try:
+        from flashinfer.norm import (
+            gated_residual_next_rmsnorm,
+            supports_gated_residual_next_rmsnorm,
+        )
+
+        has_post_weight = (
+            "post_weight"
+            in inspect.signature(supports_gated_residual_next_rmsnorm).parameters
+        )
+    except (
+        ImportError,
+        AttributeError,
+    ):  # pragma: no cover - optional FlashInfer API
+        return None, None, False
+    return (
+        gated_residual_next_rmsnorm,
+        supports_gated_residual_next_rmsnorm,
+        has_post_weight,
     )
-)
 
 
-def _load_flashinfer_norms() -> dict[str, Any]:
-    global _FLASHINFER_NORMS_CACHE
-    if _FLASHINFER_NORMS_CACHE is None:
-        try:
-            from flashinfer.norm import (
-                gated_residual_next_rmsnorm as _gated_residual_next_rmsnorm,
-            )
-            from flashinfer.norm import (
-                supports_gated_residual_next_rmsnorm as _supports_dual_norm,
-            )
-        except (
-            ImportError,
-            AttributeError,
-        ):  # pragma: no cover - optional FlashInfer API
-            _gated_residual_next_rmsnorm = None
+@lru_cache(maxsize=1)
+def _get_flashinfer_dual_norm_router() -> Any:
+    try:
+        from flashinfer.norm.kernels.gated_residual_next_rmsnorm import (
+            run as dual_norm_router,
+        )
 
-            def _supports_dual_norm(*_args: object, **_kwargs: object) -> bool:
-                return False
-
-        try:
-            from flashinfer.norm.kernels.gated_residual_next_rmsnorm import (
-                run as _dual_norm_router,
-            )
-
-            _has_router_output = (
-                "router_input" in inspect.signature(_dual_norm_router).parameters
-            )
-        except ImportError:
-            _dual_norm_router = None
-            _has_router_output = False
-
-        try:
-            from flashinfer.norm import rmsnorm_sigmoid_gate as _o_norm_sigmoid_gate
-            from flashinfer.norm import (
-                supports_rmsnorm_sigmoid_gate as _supports_o_norm_sigmoid_gate,
-            )
-        except (
-            ImportError,
-            AttributeError,
-        ):  # pragma: no cover - optional FlashInfer API
-            _o_norm_sigmoid_gate = None
-
-            def _supports_o_norm_sigmoid_gate(
-                *_args: object, **_kwargs: object
-            ) -> bool:
-                return False
-
-        _FLASHINFER_NORMS_CACHE = {
-            "gated_residual_next_rmsnorm": _gated_residual_next_rmsnorm,
-            "supports_gated_residual_next_rmsnorm": _supports_dual_norm,
-            "dual_norm_router": _dual_norm_router,
-            "HAS_ROUTER_OUTPUT": _has_router_output,
-            "o_norm_sigmoid_gate": _o_norm_sigmoid_gate,
-            "supports_o_norm_sigmoid_gate": _supports_o_norm_sigmoid_gate,
-            "_FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT": (
-                "post_weight" in inspect.signature(_supports_dual_norm).parameters
-            ),
-        }
-    return _FLASHINFER_NORMS_CACHE
-
-
-def _ensure_flashinfer_norms() -> dict[str, Any]:
-    g = globals()
-    if not _FLASHINFER_NORM_ATTRS.issubset(g):
-        for name, value in _load_flashinfer_norms().items():
-            g.setdefault(name, value)
-    return g
-
-
-def __getattr__(name: str) -> object:
-    if name in _FLASHINFER_NORM_ATTRS:
-        _ensure_flashinfer_norms()
-        return globals()[name]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        if "router_input" in inspect.signature(dual_norm_router).parameters:
+            return dual_norm_router
+    except (ImportError, AttributeError):
+        pass
+    return None
 
 
 _ROUTER_MULTI_STREAM_TOKEN_THRESHOLD = 256
@@ -372,32 +312,23 @@ def norm_residual_then_norm(
     )
     pre_weight = pre_norm.weight
     post_weight_args = {"post_weight": post_norm.weight} if post_norm.has_weight else {}
-    try:
-        _gated_residual_next_rmsnorm = gated_residual_next_rmsnorm
-        _supports_gated_residual_next_rmsnorm = supports_gated_residual_next_rmsnorm
-        _dual_norm_has_post_weight = _FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT
-        _has_router_output = HAS_ROUTER_OUTPUT
-        _dual_norm_router = dual_norm_router
-    except NameError:
-        _norms = _ensure_flashinfer_norms()
-        _gated_residual_next_rmsnorm = _norms["gated_residual_next_rmsnorm"]
-        _supports_gated_residual_next_rmsnorm = _norms[
-            "supports_gated_residual_next_rmsnorm"
-        ]
-        _dual_norm_has_post_weight = _norms["_FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT"]
-        _has_router_output = _norms["HAS_ROUTER_OUTPUT"]
-        _dual_norm_router = _norms["dual_norm_router"]
+    (
+        gated_residual_next_rmsnorm,
+        supports_gated_residual_next_rmsnorm,
+        dual_norm_has_post_weight,
+    ) = _get_flashinfer_dual_norm()
     if (
         can_fuse_boundary
-        and _gated_residual_next_rmsnorm is not None
+        and gated_residual_next_rmsnorm is not None
+        and supports_gated_residual_next_rmsnorm is not None
         and (
             router_input is not None
             or branch.shape[0] < _FLASHINFER_DUAL_NORM_MAX_TOKENS
             or not supports_norm_residual_norm(branch, stream)
         )
         and _uses_flashinfer_dual_norm(post_norm, connection, pre_norm, out_dtype)
-        and (not post_norm.has_weight or _dual_norm_has_post_weight)
-        and _supports_gated_residual_next_rmsnorm(
+        and (not post_norm.has_weight or dual_norm_has_post_weight)
+        and supports_gated_residual_next_rmsnorm(
             branch,
             stream,
             pre_weight,
@@ -406,10 +337,13 @@ def norm_residual_then_norm(
             **post_weight_args,
         )
     ):
-        if router_input is not None and _has_router_output:
+        if (
+            router_input is not None
+            and (dual_norm_router := _get_flashinfer_dual_norm_router()) is not None
+        ):
             new_stream = torch.empty_like(stream)
             out = torch.empty_like(branch)
-            _dual_norm_router(
+            dual_norm_router(
                 branch,
                 stream,
                 connection.alpha,
@@ -426,7 +360,7 @@ def norm_residual_then_norm(
                 enable_pdl=True,
             )
             return out, new_stream
-        new_stream, out = _gated_residual_next_rmsnorm(
+        new_stream, out = gated_residual_next_rmsnorm(
             branch,
             stream,
             pre_weight,
@@ -539,10 +473,7 @@ class MuseSparkMoE(nn.Module):
         self.n_shared_experts = config.num_shared_experts
 
         self.fp32_router_input = torch.backends.cuda.matmul.allow_tf32
-        if (
-            self.fp32_router_input
-            and not _ensure_flashinfer_norms()["HAS_ROUTER_OUTPUT"]
-        ):
+        if self.fp32_router_input and _get_flashinfer_dual_norm_router() is None:
             raise RuntimeError(
                 "FP32 router input requires FlashInfer dual-norm router output"
             )
@@ -1224,12 +1155,19 @@ class MuseSparkAttention(nn.Module):
         )
         self.fuse_o_norm_gate = self.use_o_norm and self.use_o_gate
         self.rms_norm_eps = config.rms_norm_eps
+        self.cute_o_norm_gate = False
         if self.fuse_o_norm_gate:
-            self.cute_o_norm_gate = _ensure_flashinfer_norms()[
-                "supports_o_norm_sigmoid_gate"
-            ](torch.get_default_dtype(), self.head_dim)
-        else:
-            self.cute_o_norm_gate = False
+            try:
+                from flashinfer.norm import (
+                    rmsnorm_sigmoid_gate,  # noqa: F401
+                    supports_rmsnorm_sigmoid_gate,
+                )
+
+                self.cute_o_norm_gate = supports_rmsnorm_sigmoid_gate(
+                    torch.get_default_dtype(), self.head_dim
+                )
+            except (ImportError, AttributeError):
+                pass
 
         self.scale_query_by = (
             (
@@ -1471,14 +1409,9 @@ class MuseSparkAttention(nn.Module):
             attn_output = attn_output.reshape(-1, self.num_heads, self.head_dim)
             og = og.reshape(-1, self.num_heads, self.head_dim)
             if self.cute_o_norm_gate:
-                try:
-                    _o_norm_sigmoid_gate = o_norm_sigmoid_gate
-                except NameError:
-                    _o_norm_sigmoid_gate = _ensure_flashinfer_norms()[
-                        "o_norm_sigmoid_gate"
-                    ]
-                assert _o_norm_sigmoid_gate is not None
-                _o_norm_sigmoid_gate(
+                from flashinfer.norm import rmsnorm_sigmoid_gate
+
+                rmsnorm_sigmoid_gate(
                     attn_output, og, self.rms_norm_eps, enable_pdl=True
                 )
             else:

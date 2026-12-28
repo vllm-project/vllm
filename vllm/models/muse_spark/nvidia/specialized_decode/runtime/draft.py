@@ -922,10 +922,9 @@ def _attention(
     og = og.reshape(-1, attn.num_heads, attn.head_dim)
     # (The front needs the o-gate, so the o-norm is fused with it if set.)
     if attn.cute_o_norm_gate:
-        assert muse_model.o_norm_sigmoid_gate is not None
-        muse_model.o_norm_sigmoid_gate(
-            attn_output, og, attn.rms_norm_eps, enable_pdl=True
-        )
+        from flashinfer.norm import rmsnorm_sigmoid_gate
+
+        rmsnorm_sigmoid_gate(attn_output, og, attn.rms_norm_eps, enable_pdl=True)
     elif attn.fuse_o_norm_gate:
         attn_output = muse_model.rms_norm_gated(
             attn_output, og, None, None, "sigmoid", eps=attn.rms_norm_eps

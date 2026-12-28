@@ -22,7 +22,7 @@ requires_cuda = pytest.mark.skipif(
 )
 requires_b300_dual_norm = pytest.mark.skipif(
     not current_platform.is_device_capability(103)
-    or model_ops.gated_residual_next_rmsnorm is None,
+    or model_ops._get_flashinfer_dual_norm()[0] is None,
     reason="the FlashInfer dual norm requires CuTe DSL on B300",
 )
 
@@ -166,7 +166,9 @@ def test_triton_residual_boundary_matches_native(monkeypatch, rows, post_input_s
     torch.manual_seed(0)
     boundary, pre_norm = make_residual_boundary(rows, post_input_scale=post_input_scale)
 
-    monkeypatch.setattr(model_ops, "gated_residual_next_rmsnorm", None)
+    monkeypatch.setattr(
+        model_ops, "_get_flashinfer_dual_norm", lambda: (None, None, False)
+    )
     actual_out, actual_stream = model_ops.norm_residual_then_norm(
         boundary, pre_norm, out_dtype=torch.bfloat16
     )
@@ -187,12 +189,16 @@ def test_flashinfer_residual_boundary_matches_triton(
     monkeypatch, rows, post_input_scale
 ):
     """Both attention and FFN boundaries dispatch to FlashInfer with the same math."""
-    if post_input_scale and not model_ops._FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT:
+    candidate, supports_dual_norm, has_post_weight = (
+        model_ops._get_flashinfer_dual_norm()
+    )
+    if post_input_scale and not has_post_weight:
         pytest.skip("FlashInfer does not support the post-norm input scale")
     torch.manual_seed(1000 + rows)
     boundary, pre_norm = make_residual_boundary(rows, post_input_scale=post_input_scale)
     assert pre_norm.weight is not None
-    assert model_ops.supports_gated_residual_next_rmsnorm(
+    assert supports_dual_norm is not None
+    assert supports_dual_norm(
         boundary.branch,
         boundary.stream,
         pre_norm.weight,
@@ -200,7 +206,6 @@ def test_flashinfer_residual_boundary_matches_triton(
         boundary.connection.beta,
     )
 
-    candidate = model_ops.gated_residual_next_rmsnorm
     assert candidate is not None
     called = False
 
@@ -209,13 +214,19 @@ def test_flashinfer_residual_boundary_matches_triton(
         called = True
         return candidate(*args, **kwargs)
 
-    monkeypatch.setattr(model_ops, "gated_residual_next_rmsnorm", tracked_candidate)
+    monkeypatch.setattr(
+        model_ops,
+        "_get_flashinfer_dual_norm",
+        lambda: (tracked_candidate, supports_dual_norm, has_post_weight),
+    )
     actual_out, actual_stream = model_ops.norm_residual_then_norm(
         boundary, pre_norm, out_dtype=torch.bfloat16
     )
     assert called
 
-    monkeypatch.setattr(model_ops, "gated_residual_next_rmsnorm", None)
+    monkeypatch.setattr(
+        model_ops, "_get_flashinfer_dual_norm", lambda: (None, None, False)
+    )
     expected_out, expected_stream = model_ops.norm_residual_then_norm(
         boundary, pre_norm, out_dtype=torch.bfloat16
     )
@@ -229,13 +240,14 @@ def test_unsupported_flashinfer_post_norm_uses_triton(monkeypatch):
     """Keep weighted post-norms on Triton when FlashInfer lacks the post weight."""
     boundary, pre_norm = make_residual_boundary(17)
     boundary.post_norm = make_norm(MuseSparkRMSNormWithInputScale)
-    monkeypatch.setattr(model_ops, "_FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT", False)
 
     def unexpected_flashinfer_call(*args, **kwargs):
         pytest.fail("unsupported post-norm dispatched to FlashInfer")
 
     monkeypatch.setattr(
-        model_ops, "gated_residual_next_rmsnorm", unexpected_flashinfer_call
+        model_ops,
+        "_get_flashinfer_dual_norm",
+        lambda: (unexpected_flashinfer_call, lambda *_, **__: True, False),
     )
     actual_out, actual_stream = model_ops.norm_residual_then_norm(
         boundary, pre_norm, out_dtype=torch.bfloat16
@@ -276,32 +288,40 @@ def postnorm(inputs, mode: int):
 
 @pytest.fixture
 def requires_postnorm_gated_residual():
-    if (
-        not current_platform.is_cuda()
-        or fused_rmsnorm_ops.postnorm_gated_residual is None
-    ):
+    if not current_platform.is_cuda():
         pytest.skip("FlashInfer CuTe DSL on CUDA is required")
-    if not fused_rmsnorm_ops.supports_gated_residual_rmsnorm(*postnorm_inputs(1, 1)):
+    try:
+        from flashinfer.norm import (
+            gated_residual_rmsnorm,
+            supports_gated_residual_rmsnorm,
+        )
+    except (ImportError, AttributeError):
+        pytest.skip("FlashInfer CuTe DSL on CUDA is required")
+    if gated_residual_rmsnorm is None or not supports_gated_residual_rmsnorm(
+        *postnorm_inputs(1, 1)
+    ):
         pytest.skip("installed FlashInfer does not support this device")
 
 
 @pytest.mark.usefixtures("requires_postnorm_gated_residual")
 @pytest.mark.parametrize("mode", [0, 1])
 def test_postnorm_gated_residual_matches_triton(monkeypatch, mode):
-    candidate = fused_rmsnorm_ops.postnorm_gated_residual
+    import flashinfer.norm as flashinfer_norm
+
+    candidate = flashinfer_norm.gated_residual_rmsnorm
     calls = []
 
-    def tracked_candidate(*args):
+    def tracked_candidate(*args, **kwargs):
         calls.append(True)
-        return candidate(*args)
+        return candidate(*args, **kwargs)
 
-    monkeypatch.setattr(fused_rmsnorm_ops, "postnorm_gated_residual", tracked_candidate)
+    monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", tracked_candidate)
     torch.manual_seed(1017 + 10 * mode)
     inputs = postnorm_inputs(17, mode)
     got = postnorm(inputs, mode)
     assert len(calls) == 1
 
-    monkeypatch.setattr(fused_rmsnorm_ops, "postnorm_gated_residual", None)
+    monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", None)
     expected = postnorm(inputs, mode)
     torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
 
@@ -315,6 +335,8 @@ def test_postnorm_gated_residual_empty_input():
 
 @pytest.mark.usefixtures("requires_postnorm_gated_residual")
 def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch):
+    import flashinfer.norm as flashinfer_norm
+
     mode = 1
     torch.manual_seed(2001)
     inputs = list(postnorm_inputs(17, mode))
@@ -325,7 +347,7 @@ def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch)
     with torch.cuda.graph(graph):
         got = postnorm(inputs, mode)
 
-    candidate = fused_rmsnorm_ops.postnorm_gated_residual
+    candidate = flashinfer_norm.gated_residual_rmsnorm
     for seed in (3001, 4001):
         torch.manual_seed(seed)
         for static, fresh in zip(inputs, postnorm_inputs(17, mode)):
@@ -334,9 +356,9 @@ def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch)
         torch.accelerator.synchronize()
         replayed = got.clone()
 
-        monkeypatch.setattr(fused_rmsnorm_ops, "postnorm_gated_residual", None)
+        monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", None)
         expected = postnorm(inputs, mode)
-        monkeypatch.setattr(fused_rmsnorm_ops, "postnorm_gated_residual", candidate)
+        monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", candidate)
         torch.testing.assert_close(replayed, expected, rtol=1e-5, atol=1e-5)
 
 
@@ -344,9 +366,14 @@ def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch)
 def test_o_norm_gate_reads_the_strided_gate_slice(tokens):
     """The gate is a non-contiguous view into the QKV-gate projection."""
     head_dim, num_heads, num_kv_heads, eps = 64, 32, 2, 1e-5
-    if model_ops.o_norm_sigmoid_gate is None or not (
-        model_ops.supports_o_norm_sigmoid_gate(torch.bfloat16, head_dim)
-    ):
+    try:
+        from flashinfer.norm import (
+            rmsnorm_sigmoid_gate,
+            supports_rmsnorm_sigmoid_gate,
+        )
+    except (ImportError, AttributeError):
+        pytest.skip("installed FlashInfer has no O-norm gate for this device")
+    if not supports_rmsnorm_sigmoid_gate(torch.bfloat16, head_dim):
         pytest.skip("installed FlashInfer has no O-norm gate for this device")
 
     generator = torch.Generator(device="cuda").manual_seed(919 + tokens)
@@ -369,7 +396,7 @@ def test_o_norm_gate_reads_the_strided_gate_slice(tokens):
     expected = (values * inv_rms * torch.sigmoid(gate.float())).bfloat16()
     output_ptr = x.data_ptr()
 
-    model_ops.o_norm_sigmoid_gate(x, gate, eps)
+    rmsnorm_sigmoid_gate(x, gate, eps)
 
     assert x.data_ptr() == output_ptr
     torch.testing.assert_close(x, expected, atol=0.015625, rtol=0.015625)

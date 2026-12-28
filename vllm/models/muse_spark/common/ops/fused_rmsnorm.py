@@ -2,66 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton RMSNorm for Muse Spark, optionally fused with the gated residual add."""
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
-
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-
-if TYPE_CHECKING:
-    postnorm_gated_residual: Any
-    supports_gated_residual_rmsnorm: Callable[..., bool]
-
-_FLASHINFER_POSTNORM_CACHE: tuple[Any, Callable[..., bool]] | None = None
-_FLASHINFER_POSTNORM_ATTRS = frozenset(
-    ("postnorm_gated_residual", "supports_gated_residual_rmsnorm")
-)
-
-
-def _load_flashinfer_postnorm() -> tuple[Any, Callable[..., bool]]:
-    global _FLASHINFER_POSTNORM_CACHE
-    if _FLASHINFER_POSTNORM_CACHE is None:
-        try:
-            from flashinfer.norm import (
-                gated_residual_rmsnorm,
-                supports_gated_residual_rmsnorm,
-            )
-        except (
-            ImportError,
-            AttributeError,
-        ):  # pragma: no cover - optional FlashInfer API
-            gated_residual_rmsnorm = None
-
-            def supports_gated_residual_rmsnorm(
-                *_args: object, **_kwargs: object
-            ) -> bool:
-                return False
-
-        _FLASHINFER_POSTNORM_CACHE = (
-            gated_residual_rmsnorm,
-            supports_gated_residual_rmsnorm,
-        )
-    return _FLASHINFER_POSTNORM_CACHE
-
-
-def _ensure_flashinfer_postnorm() -> tuple[Any, Callable[..., bool]]:
-    g = globals()
-    if not _FLASHINFER_POSTNORM_ATTRS.issubset(g):
-        gated_residual_rmsnorm, supports_gated_residual_rmsnorm = (
-            _load_flashinfer_postnorm()
-        )
-        g.setdefault("postnorm_gated_residual", gated_residual_rmsnorm)
-        g.setdefault("supports_gated_residual_rmsnorm", supports_gated_residual_rmsnorm)
-    return g["postnorm_gated_residual"], g["supports_gated_residual_rmsnorm"]
-
-
-def __getattr__(name: str) -> object:
-    if name in _FLASHINFER_POSTNORM_ATTRS:
-        _ensure_flashinfer_postnorm()
-        return globals()[name]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @triton.jit
@@ -332,37 +276,45 @@ def fused_rmsnorm_fwd(
             alpha_scalar = float(alpha)
         per_channel = beta.numel() > 1
 
-    if residual_stream is not None:
+    if (
+        residual_stream is not None
+        and current_platform.is_cuda()
+        and out is None
+        and (out_dtype is None or out_dtype == torch.float32)
+        and D == 8192
+        and x.dtype == torch.bfloat16
+        and residual_stream.dtype == torch.float32
+        and isinstance(alpha, torch.Tensor)
+        and alpha.dtype == torch.float32
+        and alpha.numel() == D
+        and beta is not None
+        and beta.dtype == torch.float32
+        and beta.numel() == D
+        and ((w is None and not input_scale) or (w is not None and input_scale))
+        and (w is None or w.dtype == torch.bfloat16)
+    ):
         try:
-            _postnorm_gated_residual = postnorm_gated_residual
-            _supports_gated_residual_rmsnorm = supports_gated_residual_rmsnorm
-        except NameError:
-            _postnorm_gated_residual, _supports_gated_residual_rmsnorm = (
-                _ensure_flashinfer_postnorm()
+            from flashinfer.norm import (
+                gated_residual_rmsnorm,
+                supports_gated_residual_rmsnorm,
             )
+        except (
+            ImportError,
+            AttributeError,
+        ):  # pragma: no cover - optional FlashInfer API
+            gated_residual_rmsnorm = None
+            supports_gated_residual_rmsnorm = None
+        # Cake's PDL programs read `branch` before griddepcontrol.wait and can
+        # emit NaN; use CuTe until https://github.com/flashinfer-ai/flashinfer/issues/9343
+        # is fixed.
         if (
-            _postnorm_gated_residual is not None
-            and out is None
-            and (out_dtype is None or out_dtype == torch.float32)
-            and D == 8192
-            and x.dtype == torch.bfloat16
-            and residual_stream.dtype == torch.float32
-            and isinstance(alpha, torch.Tensor)
-            and alpha.dtype == torch.float32
-            and alpha.numel() == D
-            and beta is not None
-            and beta.dtype == torch.float32
-            and beta.numel() == D
-            and ((w is None and not input_scale) or (w is not None and input_scale))
-            and (w is None or w.dtype == torch.bfloat16)
-            # Cake's PDL programs read `branch` before griddepcontrol.wait and can
-            # emit NaN; use CuTe until https://github.com/flashinfer-ai/flashinfer/issues/9343
-            # is fixed.
-            and _supports_gated_residual_rmsnorm(
+            gated_residual_rmsnorm is not None
+            and supports_gated_residual_rmsnorm is not None
+            and supports_gated_residual_rmsnorm(
                 x, residual_stream, w, alpha, beta, backend="cute"
             )
         ):
-            return _postnorm_gated_residual(
+            return gated_residual_rmsnorm(
                 x,
                 residual_stream,
                 w,
