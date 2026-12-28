@@ -5,9 +5,7 @@
 
 """CuTeDSL stable top-k selector for the direct DCP top-k candidate exchange."""
 
-from collections.abc import Callable
 from functools import cache
-from typing import Any
 
 import cutlass
 import cutlass.cute as cute
@@ -31,16 +29,8 @@ def stable_topk_from_pingpong_candidates_cutedsl(
 ) -> None:
     """`score_bits`: high score-key bits that rank (16 for upcast BF16 scores).
     `id_bits`: low bits that hold every token id. When `kth_keys` ([max_rows, 2]
-    int32) is passed, exports each row's top-k threshold lower bound for the
-    shrunk exchange exactness certificate."""
-    if kth_keys is not None:
-        _ThresholdExportingTopKKernel.compile(
-            topk,
-            inboxes.shape[2],
-            inboxes.shape[1],
-            use_pdl,
-        )(inboxes, write_seq, out, kth_keys)
-        return
+    int32) is passed, exports each row's lower bound on its selected keys
+    (`(score key << 32) | token id key`, 0 when every candidate is selected)."""
     StableTopKFromPingPongCandidatesKernel.compile(
         topk,
         inboxes.shape[2],
@@ -48,7 +38,8 @@ def stable_topk_from_pingpong_candidates_cutedsl(
         use_pdl,
         score_bits,
         id_bits,
-    )(inboxes, write_seq, out)
+        kth_keys is not None,
+    )(inboxes, write_seq, out, kth_keys)
 
 
 @cute.jit
@@ -328,7 +319,8 @@ class StableTopKFromPingPongCandidatesKernel:
         tid: Int32,
         use_token_id_key: bool,
         score_threshold: Uint32,
-    ):
+    ) -> Uint32:
+        """Returns a lower bound on the keys selected by these passes."""
         step = Int32(0)
         finished = Int32(0)
         radix_passes, final_radix_bits = self.score_passes, self.score_final_bits
@@ -349,7 +341,11 @@ class StableTopKFromPingPongCandidatesKernel:
             )
             step += Int32(1)
 
+        last_shift = Int32(self.key_bits) - step * Int32(self.radix_bits)
         if finished == Int32(0):
+            last_shift = Int32(self.key_bits) - Int32(
+                self.radix_bits * (radix_passes - 1) + final_radix_bits
+            )
             self._radix_pass(
                 score_keys,
                 token_ids,
@@ -362,247 +358,21 @@ class StableTopKFromPingPongCandidatesKernel:
                 use_token_id_key,
                 score_threshold,
             )
+        # The prefix holds the bits resolved before the last pass (and its bin
+        # too after a tie break); the last pass selected its bins at or above
+        # `threshold_bin`.
+        return storage.prefix_s.data_ptr().load() | (
+            Uint32(storage.threshold_bin.data_ptr().load()) << Uint32(last_shift)
+        )
 
     @cute.jit
     def _select_row(
         self,
         input_row: cute.Tensor,
         output_row: cute.Tensor,
+        kth_row: cute.Tensor | None,
         tid: Int32,
     ):
-        score_keys = cute.make_rmem_tensor((self.keys_per_thread,), Uint32)
-        token_ids = cute.make_rmem_tensor((self.keys_per_thread,), Int32)
-
-        smem = cutlass.utils.SmemAllocator()
-        storage = smem.allocate(self.shared_storage, 8)
-        committed_count_smem = storage.committed_count.data_ptr()
-        running_count_smem = storage.running_count.data_ptr()
-        prefix_smem = storage.prefix_s.data_ptr()
-        needs_tie_break_smem = storage.needs_tie_break.data_ptr()
-        warp_totals_smem = storage.warp_totals.get_tensor(
-            cute.make_layout((1, self.warps_per_block))
-        )
-        valid_count = Int32(0)
-        for key_idx in cutlass.range_constexpr(self.keys_per_thread):
-            col = tid + Int32(key_idx * self.tb_size)
-            token_id = Int32(input_row[col, 1])
-            token_ids[key_idx] = token_id
-            if token_id >= Int32(0):
-                valid_count += Int32(1)
-
-        if tid == Int32(0):
-            committed_count_smem.store(Int32(0))
-            prefix_smem.store(Uint32(0))
-            needs_tie_break_smem.store(Int32(0))
-        cute.arch.sync_threads()
-
-        lane = cute.arch.lane_idx()
-        warp_id = cute.arch.warp_idx()
-        valid_prefix = _block_scan_inclusive_i32(
-            valid_count,
-            lane,
-            warp_id,
-            warp_totals_smem,
-            self.warps_per_block,
-        )
-        if tid == Int32(self.tb_size - 1):
-            running_count_smem.store(valid_prefix)
-        cute.arch.sync_threads()
-
-        total_valid = running_count_smem.load()
-        if total_valid <= Int32(self.topk):
-            if total_valid < Int32(self.topk):
-                for i in range(tid, self.topk, self.tb_size):
-                    if i >= total_valid:
-                        output_row[i] = Int32(-1)
-            dst = valid_prefix - valid_count
-            for key_idx in cutlass.range_constexpr(self.keys_per_thread):
-                token_id = token_ids[key_idx]
-                if token_id >= Int32(0):
-                    output_row[dst] = token_id
-                    dst += Int32(1)
-        else:
-            for key_idx in cutlass.range_constexpr(self.keys_per_thread):
-                col = tid + Int32(key_idx * self.tb_size)
-                score = Float32(input_row[col, 0])
-                score_keys[key_idx] = self._score_key(score, token_ids[key_idx])
-
-            self._run_radix_passes(
-                score_keys,
-                token_ids,
-                output_row,
-                storage,
-                tid,
-                False,
-                Uint32(0),
-            )
-            # Only exact score ties at the top-k boundary need token-id radix.
-            if needs_tie_break_smem.load() != Int32(0):
-                score_threshold = prefix_smem.load()
-                # Every warp must retain the threshold before the shared slot is
-                # reused as the token-id radix prefix.
-                cute.arch.sync_threads()
-                if tid == Int32(0):
-                    prefix_smem.store(Uint32(0))
-                cute.arch.sync_threads()
-
-                self._run_radix_passes(
-                    score_keys,
-                    token_ids,
-                    output_row,
-                    storage,
-                    tid,
-                    True,
-                    score_threshold,
-                )
-
-    @cute.jit
-    def __call__(
-        self,
-        inboxes: cute.Tensor,
-        write_seq: cute.Tensor,
-        out: cute.Tensor,
-        stream: CUstream,
-    ):
-        grid = (out.shape[0], 1, 1)
-        self.kernel(inboxes, write_seq, out).launch(
-            grid=grid,
-            block=(self.tb_size, 1, 1),
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        inboxes: cute.Tensor,
-        write_seq: cute.Tensor,
-        out: cute.Tensor,
-    ):
-        row, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        # The predecessor releases this grid after all inbox slices are ready.
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-        epoch = Int32(write_seq[0])
-        slot = (epoch - Int32(1)) & Int32(1)
-        input_row = inboxes[slot, row, None, None]
-        output_row = out[row, None]
-        self._select_row(input_row, output_row, tid)
-
-    @cache
-    @staticmethod
-    def compile(
-        topk: int,
-        num_candidates: int,
-        max_rows: int,
-        use_pdl: bool,
-        score_bits: int = 32,
-        id_bits: int = 32,
-    ):
-        num_rows = cute.sym_int()
-        inboxes = cute.runtime.make_fake_tensor(
-            Float32,
-            (2, max_rows, num_candidates, 2),
-            stride=(
-                max_rows * num_candidates * 2,
-                num_candidates * 2,
-                2,
-                1,
-            ),
-            assumed_align=8,
-        )
-        write_seq = make_fake_tensor(Int64, (1,), divisibility=1)
-        out = make_fake_tensor(Int32, (num_rows, topk), divisibility=1)
-
-        kernel = StableTopKFromPingPongCandidatesKernel(
-            topk, num_candidates, use_pdl, score_bits, id_bits
-        )
-        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
-            kernel,
-            inboxes,
-            write_seq,
-            out,
-            stream,
-            options="--enable-tvm-ffi",
-        )
-
-
-class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
-    """Upstream ping-pong selector extended to export each row's k-th key
-    lower bound for `vllm.model_executor.kernels.attention.dsa.dcp_topk_shrink`."""
-
-    @cute.jit
-    def _run_radix_passes_with_kth(
-        self,
-        score_keys: cute.Tensor,
-        token_ids: cute.Tensor,
-        output: cute.Tensor,
-        storage: Any,
-        tid: Int32,
-        use_token_id_key: bool,
-        score_threshold: Uint32,
-    ) -> Uint32:
-        step = Int32(0)
-        finished = Int32(0)
-        last_shift = Int32(0)
-        radix_passes, final_radix_bits = self.score_passes, self.score_final_bits
-        if cutlass.const_expr(use_token_id_key):
-            radix_passes, final_radix_bits = self.id_passes, self.id_final_bits
-        while finished == Int32(0) and step < Int32(radix_passes - 1):
-            finished = self._radix_pass(
-                score_keys,
-                token_ids,
-                output,
-                storage,
-                tid,
-                step,
-                self.radix_bits,
-                False,
-                use_token_id_key,
-                score_threshold,
-            )
-            last_shift = (
-                Int32(self.key_bits)
-                - step * Int32(self.radix_bits)
-                - Int32(self.radix_bits)
-            )
-            step += Int32(1)
-
-        if finished == Int32(0):
-            self._radix_pass(
-                score_keys,
-                token_ids,
-                output,
-                storage,
-                tid,
-                Int32(radix_passes - 1),
-                final_radix_bits,
-                True,
-                use_token_id_key,
-                score_threshold,
-            )
-            last_shift = (
-                Int32(self.key_bits)
-                - Int32(radix_passes - 1) * Int32(self.radix_bits)
-                - Int32(final_radix_bits)
-            )
-        # `_radix_pass` updates `prefix_s` when continuing or starting a tie
-        # break, and leaves `threshold_bin` holding the last pass's bin;
-        # bitwise OR is idempotent when `prefix_s` already includes it.
-        return storage.prefix_s.data_ptr().load() | (
-            Uint32(storage.threshold_bin.data_ptr().load()) << Uint32(last_shift)
-        )
-
-    @cute.jit
-    def _select_row_with_kth(
-        self,
-        input_row: cute.Tensor,
-        output_row: cute.Tensor,
-        kth_row: cute.Tensor,
-        tid: Int32,
-    ) -> None:
         score_keys = cute.make_rmem_tensor((self.keys_per_thread,), Uint32)
         token_ids = cute.make_rmem_tensor((self.keys_per_thread,), Int32)
 
@@ -647,7 +417,6 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
         # the first radix pass's running count, else a lagging warp takes the
         # copy branch and its keys miss the histogram.
         cute.arch.sync_threads()
-        # Every selected key is >= (kth_hi << 32 | kth_lo); 0 when all are.
         kth_hi = Uint32(0)
         kth_lo = Uint32(0)
         if total_valid <= Int32(self.topk):
@@ -667,7 +436,7 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
                 score = Float32(input_row[col, 0])
                 score_keys[key_idx] = self._score_key(score, token_ids[key_idx])
 
-            kth_hi = self._run_radix_passes_with_kth(
+            kth_hi = self._run_radix_passes(
                 score_keys,
                 token_ids,
                 output_row,
@@ -686,7 +455,7 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
                     prefix_smem.store(Uint32(0))
                 cute.arch.sync_threads()
 
-                kth_lo = self._run_radix_passes_with_kth(
+                kth_lo = self._run_radix_passes(
                     score_keys,
                     token_ids,
                     output_row,
@@ -695,10 +464,10 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
                     True,
                     score_threshold,
                 )
-                kth_hi = Uint32(score_threshold)
-        if tid == Int32(0):
-            kth_row[0] = recast_val(kth_lo, Int32)
-            kth_row[1] = recast_val(kth_hi, Int32)
+        if cutlass.const_expr(kth_row is not None):  # noqa: SIM102
+            if tid == Int32(0):
+                kth_row[0] = recast_val(kth_lo, Int32)
+                kth_row[1] = recast_val(kth_hi, Int32)
 
     @cute.jit
     def __call__(
@@ -706,9 +475,9 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
         inboxes: cute.Tensor,
         write_seq: cute.Tensor,
         out: cute.Tensor,
-        kth_keys: cute.Tensor,
+        kth_keys: cute.Tensor | None,
         stream: CUstream,
-    ) -> None:
+    ):
         grid = (out.shape[0], 1, 1)
         self.kernel(inboxes, write_seq, out, kth_keys).launch(
             grid=grid,
@@ -723,8 +492,8 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
         inboxes: cute.Tensor,
         write_seq: cute.Tensor,
         out: cute.Tensor,
-        kth_keys: cute.Tensor,
-    ) -> None:
+        kth_keys: cute.Tensor | None,
+    ):
         row, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         # The predecessor releases this grid after all inbox slices are ready.
@@ -734,7 +503,10 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
         slot = (epoch - Int32(1)) & Int32(1)
         input_row = inboxes[slot, row, None, None]
         output_row = out[row, None]
-        self._select_row_with_kth(input_row, output_row, kth_keys[row, None], tid)
+        kth_row = None
+        if cutlass.const_expr(kth_keys is not None):
+            kth_row = kth_keys[row, None]
+        self._select_row(input_row, output_row, kth_row, tid)
 
     @cache
     @staticmethod
@@ -743,7 +515,10 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
         num_candidates: int,
         max_rows: int,
         use_pdl: bool,
-    ) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None]:
+        score_bits: int = 32,
+        id_bits: int = 32,
+        export_kth: bool = False,
+    ):
         num_rows = cute.sym_int()
         inboxes = cute.runtime.make_fake_tensor(
             Float32,
@@ -758,9 +533,15 @@ class _ThresholdExportingTopKKernel(StableTopKFromPingPongCandidatesKernel):
         )
         write_seq = make_fake_tensor(Int64, (1,), divisibility=1)
         out = make_fake_tensor(Int32, (num_rows, topk), divisibility=1)
-        kth_keys = make_fake_tensor(Int32, (max_rows, 2), divisibility=1)
+        kth_keys = (
+            make_fake_tensor(Int32, (max_rows, 2), divisibility=1)
+            if export_kth
+            else None
+        )
 
-        kernel = _ThresholdExportingTopKKernel(topk, num_candidates, use_pdl)
+        kernel = StableTopKFromPingPongCandidatesKernel(
+            topk, num_candidates, use_pdl, score_bits, id_bits
+        )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
             kernel,

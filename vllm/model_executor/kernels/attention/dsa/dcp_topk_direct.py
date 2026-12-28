@@ -222,6 +222,8 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
                 self.rank,
                 self.world_size,
                 self.send_k,
+                score_bits,
+                id_bits,
                 self.use_pdl,
             )
             _publish_and_wait_kernel[(1,)](
@@ -238,6 +240,8 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
                 self.candidates_per_rank,
                 out=topk_indices,
                 use_pdl=self.use_pdl,
+                score_bits=score_bits,
+                id_bits=id_bits,
                 kth_keys=self.kth_keys,
             )
             certify_and_fallback(
@@ -247,6 +251,8 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
                 self.write_seq,
                 topk_indices,
                 self.stats,
+                score_bits,
+                id_bits,
                 self.use_pdl,
             )
             self._maybe_log_stats()
