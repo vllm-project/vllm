@@ -168,6 +168,9 @@ If using the [LLM.chat](../models/generative_models.md#llmchat) method, you can 
         print(generated_text)
     ```
 
+For offline `LLM.chat` with Inkling or Inkling 2, you can omit `type` for image parts.
+Use `{"image_url": image_url}` for a URL or `{"image_pil": image_pil}` for a Pillow image.
+
 Multi-image input can be extended to perform video captioning. We show this with [Qwen2-VL](https://huggingface.co/Qwen/Qwen2-VL-2B-Instruct) as it supports videos:
 
 ??? code

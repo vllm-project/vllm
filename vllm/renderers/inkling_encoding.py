@@ -313,6 +313,13 @@ def _append_message(
     input_ids.append(tokenizer.encode_special(END_MESSAGE))
 
 
+def _part_type(part: Mapping[str, Any]) -> str | None:
+    kind = part.get("type")
+    if kind is None and ("image_pil" in part or "image_url" in part):
+        return "image"
+    return kind
+
+
 def _iter_render_parts(content: Any) -> Iterator[tuple[str, str]]:
     """Yield (kind, text) per content part: kind in {text, image, audio}."""
     if content is None:
@@ -329,7 +336,7 @@ def _iter_render_parts(content: Any) -> Iterator[tuple[str, str]]:
             continue
         if not isinstance(part, Mapping):
             raise TypeError(f"content part must be mapping, got {type(part).__name__}")
-        ptype = part.get("type")
+        ptype = _part_type(part)
         if ptype in (None, "text", "input_text"):
             text = part.get("text", "")
             yield ("text", text if isinstance(text, str) else "")
@@ -665,7 +672,7 @@ def _iter_inkling2_parts(content: Any) -> Iterator[tuple[str, str]]:
             continue
         if not isinstance(part, Mapping):
             raise TypeError(f"content part must be mapping, got {type(part).__name__}")
-        ptype = part.get("type")
+        ptype = _part_type(part)
         if ptype in (None, "text", "input_text"):
             yield ("text", part.get("text") or "")
         elif ptype == "thinking":

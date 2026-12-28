@@ -680,6 +680,29 @@ def render_inkling2_text(messages, **kwargs):
     )
 
 
+@pytest.mark.parametrize("inkling2", [False, True], ids=["inkling", "inkling2"])
+@pytest.mark.parametrize(
+    "image",
+    [
+        {"image_pil": Image.new("RGB", (2, 2))},
+        {"image_url": "https://example.com/image.png"},
+        {"image_url": {"url": "https://example.com/image.png"}},
+    ],
+    ids=["pil", "url", "nested_url"],
+)
+def test_shorthand_image_preserves_marker_position(inkling_tokenizer, inkling2, image):
+    messages = [{"role": "user", "content": ["before", image, "after"]}]
+    text = (
+        render_inkling2_text(messages)
+        if inkling2
+        else render_text(inkling_tokenizer, messages)
+    )
+    assert text.count("<|content_image|>") == 1
+    before, after = text.split("<|content_image|>")
+    assert "before" in before
+    assert "after" in after
+
+
 class TestInkling2Rendering:
     def test_system_and_user_without_generation_prefix(self):
         assert render_inkling2_text(
