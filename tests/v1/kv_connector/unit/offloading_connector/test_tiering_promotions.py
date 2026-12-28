@@ -99,18 +99,23 @@ class AnswersNextStepTier(ExampleSecondaryTierManager):
 
 
 class FixedWindowTier(ExampleSecondaryTierManager):
-    """Answers a lookup of a sliding-window chunk in `results` with that result."""
+    """Answers a lookup of a sliding-window chunk in `results` with that result,
+    for `max_answers` lookups if set."""
 
     results: dict[bytes, LookupResult] = {}
+    max_answers: int | None = None
 
     def lookup(self, keys, req_context):
         found = super().lookup(keys, req_context)
-        return [
-            self.results.get(get_offload_block_hash(key), result)
-            if get_offload_group_idx(key) == 1
-            else result
-            for key, result in zip(keys, found)
-        ]
+        for i, key in enumerate(keys):
+            if get_offload_group_idx(key) != 1 or self.max_answers == 0:
+                continue
+            fixed = self.results.get(get_offload_block_hash(key))
+            if fixed is not None:
+                found[i] = fixed
+                if self.max_answers is not None:
+                    self.max_answers -= 1
+        return found
 
 
 def _groups(layout):
@@ -351,26 +356,68 @@ def test_refused_hit_waits_for_lookups_of_smaller_windows():
     )
 
 
-def test_refused_hit_ignores_lookups_of_windows_that_miss_a_chunk(monkeypatch):
-    """The lookup of chunk 9 never resolves. Both windows that read it also miss
-    chunk 8 or 10, so the search must not wait for it."""
+def _fix_window_lookups(monkeypatch, results, max_answers=None):
+    """Make FixedWindowTier answer lookups of these window chunks."""
     num_tokens = 16 * BS + 1
     hashes = create_request(
         num_tokens=num_tokens, common_prefix_len=num_tokens, block_size=BS
     ).block_hashes
-    results = {
-        hashes[8]: LookupResult.MISS,
-        hashes[9]: LookupResult.RETRY,
-        hashes[10]: LookupResult.MISS,
-    }
-    monkeypatch.setattr(FixedWindowTier, "results", results)
+    monkeypatch.setattr(
+        FixedWindowTier, "results", {hashes[i]: r for i, r in results.items()}
+    )
+    monkeypatch.setattr(FixedWindowTier, "max_answers", max_answers)
+
+
+def _run_with_fixed_window_lookups(cpu_chunks, expected_hit_chunks):
+    """Every window is stored. The windows of 2 chunks that read chunk i end at
+    chunks i + 1 and i + 2."""
     _run(
         "full/swa2",
         16,
-        14 * BS,
+        expected_hit_chunks * BS,
         resend=True,
-        cpu_chunks=16,
+        cpu_chunks=cpu_chunks,
         empty_cpu_tier=True,
         retention_interval=None,
         tier={"type": "FixedWindowTier", "module_path": __name__},
     )
+
+
+def test_refused_hit_ignores_lookups_of_windows_that_miss_a_chunk(monkeypatch):
+    """The lookup of chunk 9 never resolves. Both windows that read it also miss
+    chunk 8 or 10, so the search must not wait for it."""
+    _fix_window_lookups(
+        monkeypatch,
+        {8: LookupResult.MISS, 9: LookupResult.RETRY, 10: LookupResult.MISS},
+    )
+    _run_with_fixed_window_lookups(cpu_chunks=16, expected_hit_chunks=14)
+
+
+@pytest.mark.parametrize(
+    "open_chunk,cpu_chunks,expected_hit_chunks",
+    [(9, 16, 14), (13, 12, 10)],
+    ids=["below_the_winner", "past_a_refused_boundary"],
+)
+def test_refused_hit_ignores_lookups_that_cannot_enlarge_the_load(
+    monkeypatch, open_chunk, cpu_chunks, expected_hit_chunks
+):
+    """The lookup of `open_chunk` never resolves. A larger boundary commits, or a
+    smaller one is refused for room, so the request does not wait for it."""
+    _fix_window_lookups(monkeypatch, {open_chunk: LookupResult.RETRY})
+    _run_with_fixed_window_lookups(cpu_chunks, expected_hit_chunks)
+
+
+def test_refused_hit_waits_for_a_lookup_that_may_enlarge_the_load(monkeypatch):
+    """9 chunks would load while the lookup of chunk 9 is open. The request waits,
+    promotes nothing meanwhile, and then loads 10."""
+    promoted = []
+    submit_load = FixedWindowTier.submit_load
+
+    def record_load(self, job):
+        promoted.append(len(job.requested_keys))
+        submit_load(self, job)
+
+    monkeypatch.setattr(FixedWindowTier, "submit_load", record_load)
+    _fix_window_lookups(monkeypatch, {9: LookupResult.RETRY}, max_answers=3)
+    _run_with_fixed_window_lookups(cpu_chunks=12, expected_hit_chunks=10)
+    assert promoted == [12]

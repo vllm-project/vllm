@@ -2647,6 +2647,26 @@ def test_refused_commit_loads_the_primary_tier_hit():
 
 
 @pytest.mark.cpu_test
+def test_smaller_load_registers_its_recurrent_state_for_events():
+    """After a refused commit, the search looks up recurrent states that the walk
+    did not. The removal event of the one it loads needs its metadata."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_real_partial_tail_request(scheduler, "req", num_tokens=50)
+    manager = scheduler.manager
+    _as_mock(manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
+    _as_mock(manager.commit_hits).side_effect = lambda keys, *_: (
+        CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
+        if len(keys) <= 3
+        else None
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    state = make_offload_key(request.block_hashes[7], 1)
+    assert state in scheduler._req_status["req"].load_sources
+    assert state in scheduler._events_tracker._pending_event_metadata
+
+
+@pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the plan is then committed again, not re-walked, until the

@@ -1791,9 +1791,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Plan the largest load below a refused hit that the manager commits.
 
         The floor is the hit primary-tier chunks give, whose commit needs no
-        promotion. Boundaries every group can load, between the floor and the
-        refused hit, are bisected with `commit_hits` as the oracle. Exact while
-        smaller boundaries keep committing.
+        promotion. Boundaries every sparse group can load, between the floor and
+        the refused hit, are bisected with `commit_hits` as the oracle; the hit
+        covers the full-attention groups at each of them. Exact while smaller
+        boundaries keep committing.
         """
         primary_only = _LookupProbe(
             scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
@@ -1807,7 +1808,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._mamba_align_size or 1,
             *(group.tokens_per_chunk for group in self.config.kv_group_configs),
         )
-        boundaries = self._loadable_boundaries(
+        boundaries, unresolved = self._loadable_boundaries(
             req_status,
             range(
                 round_down(local_tokens + floor, unit) + unit,
@@ -1816,13 +1817,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             ),
             probe,
         )
-        if boundaries is None:
-            self._release_plan(req_status)
-            return None
         # Indices in `boundaries`: `lo` commits; `hi` is refused or past the last.
         lo = floor_idx = -1
         hi = len(boundaries)
-        if hi - lo <= 1:
+        if not boundaries and not unresolved:
             return floor
 
         floor_tail = req_status.partial_tail_boundary
@@ -1843,6 +1841,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor
+        if any(
+            boundary > num_cached_tokens
+            and (hi == len(boundaries) or boundary < boundaries[hi])
+            for boundary in unresolved
+        ):
+            # A larger load may still commit once its lookups converge. One past
+            # a refused boundary would be refused too.
+            if committed is not None:
+                req_status.load_sources = dict(committed.sources)
+            self._release_plan(req_status)
+            return None
         if committed is None and num_cached_tokens > local_tokens:
             # The refused probe released the plan; commit the winner again.
             keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
@@ -1871,10 +1880,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status: RequestOffloadState,
         boundaries: Sequence[int],
         probe: _LookupProbe,
-    ) -> list[int] | None:
-        """Return the chunk-aligned `boundaries` at which every sparse group has a
-        window, or None while a lookup has not converged and one of them could
-        still load.
+    ) -> tuple[list[int], list[int]]:
+        """Return the chunk-aligned `boundaries` at which every sparse group has
+        a window, and those at which one may, as a lookup has not converged.
 
         They lie below a hit, which covers the full-attention groups.
         """
@@ -1923,6 +1931,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 match results[key]:
                     case LookupResult.HIT:
                         probe.readable_keys.add(key)
+                        if probe.scheduling:
+                            self._events_tracker.record_lookup(
+                                req_status.req, group_config, chunk_idx, key
+                            )
+                    case LookupResult.HIT_PENDING:
+                        # Loadable once its store lands or a commit promotes it.
+                        pass
                     case LookupResult.MISS:
                         missing.append(chunk_idx)
                     case LookupResult.RETRY:
@@ -1934,7 +1949,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     if bisect_left(retry, start) < bisect_left(retry, end):
                         unresolved.add(boundary)
             loadable = complete
-        return None if unresolved.intersection(loadable) else loadable
+        return (
+            [boundary for boundary in loadable if boundary not in unresolved],
+            [boundary for boundary in loadable if boundary in unresolved],
+        )
 
     def _confirm_readable(
         self,
