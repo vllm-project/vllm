@@ -869,7 +869,7 @@ def _resample_kernel(
     # [num_reqs, num_blocks]
     resampled_local_argmax_ptr,
     resampled_local_argmax_stride,
-    # [num_reqs, num_blocks]
+    # [num_reqs, 2 * num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
     # [num_logits, V]
@@ -952,18 +952,22 @@ def _resample_kernel(
         other=float("-inf"),
     ).to(tl.float32)
 
-    # Per block, two output slots: the draw from the residual, then the draw
-    # from the target if the block's residual is empty.
-    num_blocks = tl.num_programs(1)
-    argmax_row = resampled_local_argmax_ptr + req_idx * resampled_local_argmax_stride
-    max_row = resampled_local_max_ptr + req_idx * resampled_local_max_stride
+    # Per block, one token and two slots for its value: the first if it is drawn
+    # from the residual, the second if the block's residual is empty and it is
+    # drawn from the target. The other slot holds -inf.
+    local_argmax_ptr = (
+        resampled_local_argmax_ptr + req_idx * resampled_local_argmax_stride + block_idx
+    )
+    residual_max_ptr = (
+        resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx
+    )
+    target_max_ptr = residual_max_ptr + tl.num_programs(1)
     if SKIP_MASKED_BLOCKS and tl.max(target_logits, axis=0) == float("-inf"):
         # No target token survives in this block (e.g. top-k/top-p masked it),
         # so neither does the residual: skip the draft load and the Gumbel draw.
-        tl.store(argmax_row + block_idx, block_idx * BLOCK_SIZE)
-        tl.store(argmax_row + num_blocks + block_idx, block_idx * BLOCK_SIZE)
-        tl.store(max_row + block_idx, float("-inf"))
-        tl.store(max_row + num_blocks + block_idx, float("-inf"))
+        tl.store(local_argmax_ptr, block_idx * BLOCK_SIZE)
+        tl.store(residual_max_ptr, float("-inf"))
+        tl.store(target_max_ptr, float("-inf"))
         return
 
     # Compute the residual logits to resample the rejected token from.
@@ -1097,17 +1101,9 @@ def _resample_kernel(
             vocab_size,
             USE_FP64=USE_FP64,
         )
-    token_id = block_idx * BLOCK_SIZE + idx
-    tl.store(argmax_row + block_idx, token_id)
-    tl.store(argmax_row + num_blocks + block_idx, token_id)
-    tl.store(
-        max_row + block_idx + tl.where(residual_empty, num_blocks, 0),
-        value,
-    )
-    tl.store(
-        max_row + block_idx + tl.where(residual_empty, 0, num_blocks),
-        float("-inf"),
-    )
+    tl.store(local_argmax_ptr, block_idx * BLOCK_SIZE + idx)
+    tl.store(residual_max_ptr, tl.where(residual_empty, float("-inf"), value))
+    tl.store(target_max_ptr, tl.where(residual_empty, value, float("-inf")))
 
 
 @triton.jit
@@ -1120,7 +1116,7 @@ def _insert_resampled_kernel(
     # [num_reqs, num_blocks]
     resampled_local_argmax_ptr,
     resampled_local_argmax_stride,
-    # [num_reqs, num_blocks]
+    # [num_reqs, 2 * num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
     resample_num_blocks,
@@ -1157,16 +1153,14 @@ def _insert_resampled_kernel(
         mask=mask,
         other=float("-inf"),
     )
-    first = 0
     if tl.max(resampled_local_max, axis=0) == float("-inf"):
         # No residual mass in any block (q covers p to FP32 precision, where the
         # residual is undefined): take the blocks' draws from p, which keeps the
         # token in the target's support.
-        first = resample_num_blocks
         resampled_local_max = tl.load(
             resampled_local_max_ptr
             + req_idx * resampled_local_max_stride
-            + first
+            + resample_num_blocks
             + block,
             mask=mask,
             other=float("-inf"),
@@ -1183,7 +1177,6 @@ def _insert_resampled_kernel(
     resampled = tl.load(
         resampled_local_argmax_ptr
         + req_idx * resampled_local_argmax_stride
-        + first
         + resampled_max_block_idx,
     )
     tl.store(
@@ -1481,7 +1474,7 @@ def rejection_sample(
     resample_num_blocks = triton.cdiv(vocab_size, RESAMPLE_BLOCK_SIZE)
     padded_resample_num_blocks = triton.next_power_of_2(resample_num_blocks)
     resampled_local_argmax = target_logits.new_empty(
-        num_reqs, 2 * resample_num_blocks, dtype=torch.int64
+        num_reqs, resample_num_blocks, dtype=torch.int32
     )
     resampled_local_max = target_logits.new_empty(
         num_reqs,

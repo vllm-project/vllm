@@ -1070,6 +1070,7 @@ def test_synthetic_rejection_sample(
         )
 
 
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
 @pytest.mark.parametrize("use_fp64", [False, True])
 @pytest.mark.parametrize("has_draft_logits", [False, True])
 @pytest.mark.parametrize(
@@ -1078,11 +1079,16 @@ def test_synthetic_rejection_sample(
     ids=["one_token", "two_tokens", "draft_is_target"],
 )
 def test_recovery_with_empty_residual_samples_the_target(
-    kept: list[int], peaked_draft: bool, has_draft_logits: bool, use_fp64: bool
+    kept: list[int],
+    peaked_draft: bool,
+    has_draft_logits: bool,
+    use_fp64: bool,
+    skip_masked_vocab_blocks: bool,
 ):
     """A rejected draft whose probability covers the target's everywhere leaves
-    max(p - q, 0) empty in FP32. The recovered token is then drawn from p, so it
-    stays in the target's support; otherwise the residual decides as before."""
+    max(p - q, 0) empty in FP32. The recovered token is then drawn from p;
+    otherwise the residual decides."""
+    torch.manual_seed(0)
     num_trials, num_speculative_steps = 64, 2
     # The sampler's top-k/top-p masks every token outside `kept`.
     target = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
@@ -1108,17 +1114,29 @@ def test_recovery_with_empty_residual_samples_the_target(
         # Reject the first draft of every request.
         synthetic_conditional_rates=torch.zeros(num_speculative_steps, device=DEVICE),
         use_fp64=use_fp64,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
     )
     assert (num_sampled == 1).all()
-    if peaked_draft:
-        assert (inputs["draft_sampled"].view(num_trials, -1)[:, 1] == kept[0]).all()
-        # One kept token: the residual is empty and p is that token. Two: the
-        # residual is the second token's mass alone.
-        assert (sampled[:, 0] == kept[-1]).all(), sampled[:, 0].unique()
-    else:
-        assert torch.isin(sampled[:, 0], torch.tensor(kept, device=DEVICE)).all(), (
-            sampled[:, 0].unique()
+    if has_draft_logits and not peaked_draft:
+        # Every residual is empty: the same draw as sampling the target.
+        first = slice(None, None, num_speculative_steps + 1)
+        expected = gumbel_sample(
+            inputs["target_logits"][first],
+            inputs["expanded_idx_mapping"][first],
+            inputs["temperature"],
+            inputs["seed"],
+            inputs["pos"][first],
+            apply_temperature=False,
+            is_drafting=False,
+            use_fp64=use_fp64,
         )
+        assert expected.unique().tolist() == kept
+    else:
+        # The draft is kept[0]. If that is the only kept token, the residual is
+        # empty and p is that token; if not, the residual is the other one.
+        assert (inputs["draft_sampled"].view(num_trials, -1)[:, 1] == kept[0]).all()
+        expected = torch.full((num_trials,), kept[-1], device=DEVICE)
+    torch.testing.assert_close(sampled[:, 0], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
