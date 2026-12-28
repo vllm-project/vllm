@@ -454,7 +454,6 @@ def render_with_media(request, monkeypatch):
         allowed_local_media_path="",
         allowed_media_domains=None,
         enable_prompt_embeds=False,
-        is_multimodal_model=True,
         hf_config=SimpleNamespace(),
     )
     renderer.tokenizer = _TOK

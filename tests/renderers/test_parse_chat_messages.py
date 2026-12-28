@@ -15,7 +15,7 @@ class _Parsed(Exception):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("renderer_mode", sorted(_VLLM_RENDERERS))
 async def test_renderers_parse_with_their_own_mm_processor(renderer_mode):
-    """Calling `parse_chat_messages` directly can build a processor per request."""
+    """Calling `parse_chat_messages` without the processor rejects all media."""
     renderer_cls = RENDERER_REGISTRY.load_renderer_cls(renderer_mode)
     renderer = MagicMock(spec=renderer_cls)
     renderer.model_config = MagicMock(enable_prompt_embeds=False)

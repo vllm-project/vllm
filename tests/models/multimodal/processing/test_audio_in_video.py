@@ -241,15 +241,16 @@ def test_audio_in_video_metadata_only(
                 "uuid": "image-source",
             },
         )
+    parse_kwargs: Any = {"mm_processor_kwargs": kwargs, "mm_processor": processor}
     if is_async:
         conversation, metadata, remote_uuids = asyncio.run(
             parse_chat_messages_async(
-                messages, ctx.model_config, "openai", mm_processor_kwargs=kwargs
+                messages, ctx.model_config, "openai", **parse_kwargs
             )
         )
     else:
         conversation, metadata, remote_uuids = parse_chat_messages(
-            messages, ctx.model_config, "openai", mm_processor_kwargs=kwargs
+            messages, ctx.model_config, "openai", **parse_kwargs
         )
     assert conversation[0]["content"] == (
         ([{"type": "image"}] if has_image else []) + [{"type": "video"}] * num_videos

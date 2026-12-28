@@ -106,7 +106,7 @@ def test_pooling_rejects_media_before_fetching_on_text_model(
             timeout=10,
         )
         assert response.status_code == 400
-        assert "not a multimodal model" in response.text
+        assert "need a multi-modal processor" in response.text
         assert not requested.is_set()
     finally:
         media_server.shutdown()

@@ -17,9 +17,11 @@ import regex as re
 import torch
 from transformers import AutoTokenizer
 
+from vllm.config import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import parse_chat_messages, parse_chat_messages_async
 from vllm.renderers.chat_utils.chat_message import (
@@ -106,7 +108,6 @@ def _make_mock_model_config(*, enable_prompt_embeds: bool = True) -> mock.MagicM
     mc.multimodal_config = None
     mc.allowed_local_media_path = None
     mc.allowed_media_domains = None
-    # Test text-only code path in `MultiModalItemTracker.resolve_items`.
     mc.is_multimodal_model = False
     # `safe_load_prompt_embeds` pins each tensor to the model's hidden_size
     # and dtype, so the mock must return concrete values.
@@ -175,6 +176,25 @@ def test_parse_chat_messages_openai_format():
     embeds = mm_data["prompt_embeds"]
     assert isinstance(embeds, list)
     assert torch.equal(embeds[0], t)
+
+
+@pytest.mark.asyncio
+async def test_text_only_mode_builds_no_mm_processor(parse_fn, monkeypatch):
+    """Neither `prompt_embeds` nor rejected media make the parser build one."""
+    mc = ModelConfig(
+        "Qwen/Qwen2-VL-2B-Instruct", language_model_only=True, enable_prompt_embeds=True
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_REGISTRY, "create_processor", lambda *_: pytest.fail("built one")
+    )
+    data = _encode_tensor(torch.ones(2, mc.get_hidden_size()))
+    messages = [{"role": "user", "content": [{"type": "prompt_embeds", "data": data}]}]
+    _, mm_data, _ = await _maybe_await(parse_fn, messages, mc, "openai")
+    assert len(mm_data["prompt_embeds"]) == 1
+
+    messages[0]["content"] = [{"type": "image_url", "image_url": None, "uuid": "0"}]
+    with pytest.raises(VLLMValidationError, match="need a multi-modal processor"):
+        await _maybe_await(parse_fn, messages, mc, "openai")
 
 
 @pytest.mark.asyncio
