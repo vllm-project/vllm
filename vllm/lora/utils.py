@@ -384,7 +384,12 @@ def get_adapter_absolute_path(lora_path: str) -> str:
     # If the path does not exist locally.
     # The repo may also hold merged weights, GGUF files, or training checkpoints,
     # so only download the files that the LoRA loader reads.
-    allow_patterns = ["adapter_config.json", "adapter_model.*"]
+    allow_patterns = [
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "adapter_model.bin",
+        "adapter_model.pt",
+    ]
     if envs.VLLM_USE_MODELSCOPE:
         # If using ModelScope, we assume the path is a ModelScope repo.
         from modelscope.hub.snapshot_download import InvalidParameter, snapshot_download

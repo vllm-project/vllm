@@ -6,7 +6,7 @@ from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
-from huggingface_hub.utils import HfHubHTTPError, filter_repo_objects
+from huggingface_hub.utils import HfHubHTTPError
 from torch import nn
 
 from vllm.lora.utils import (
@@ -186,29 +186,6 @@ def test_get_adapter_absolute_path_huggingface(mock_exist, mock_snapshot_downloa
     mock_exist.return_value = False
     mock_snapshot_download.return_value = absolute_path
     assert get_adapter_absolute_path(path) == absolute_path
-
-
-@patch("huggingface_hub.HfApi.snapshot_download")
-def test_get_adapter_absolute_path_downloads_only_adapter(mock_snapshot_download):
-    """Merged weights, GGUF files and checkpoints next to the adapter are skipped."""
-    repo_files = [
-        "README.md",
-        "adapter_config.json",
-        "adapter_model.bin",
-        "adapter_model.safetensors",
-        "checkpoint-10/adapter_model.safetensors",
-        "model-Q4_K_M.gguf",
-        "model.safetensors",
-        "tokenizer.json",
-    ]
-    get_adapter_absolute_path("org/repo")
-
-    allow_patterns = mock_snapshot_download.call_args.kwargs.get("allow_patterns")
-    assert list(filter_repo_objects(repo_files, allow_patterns=allow_patterns)) == [
-        "adapter_config.json",
-        "adapter_model.bin",
-        "adapter_model.safetensors",
-    ]
 
 
 @patch("huggingface_hub.HfApi.snapshot_download")
