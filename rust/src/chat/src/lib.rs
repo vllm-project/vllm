@@ -677,9 +677,9 @@ impl ChatLlm {
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
-    pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
-        self.text.abort(external_ids).await?;
-        Ok(())
+    /// Returns the number of engine requests aborted.
+    pub async fn abort(&self, external_ids: &[String]) -> Result<usize> {
+        Ok(self.text.abort(external_ids).await?)
     }
 
     /// Shut down the underlying LLM client and its background tasks.
