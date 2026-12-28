@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import pytest
 
 from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -1244,7 +1245,9 @@ def test_invalidated_write_pending_chunk_is_not_retained_on_finish(
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_mixed_keys_retain_and_invalidate_all_rank_slots(policy):
-    mgr = CPUOffloadingManager(5, cache_policy=policy, group_slot_counts={0: 1, 1: 4})
+    mgr = CPUOffloadingManager(
+        5, cache_policy=policy, group_slot_layouts=slot_layouts({0: 1, 1: 4})
+    )
     replica = _key(1)
     split = make_offload_key(b"split", 1)
     _store(mgr, [replica, split], retain="L1")

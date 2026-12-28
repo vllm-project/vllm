@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 
 import torch
@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.cpu.common import GroupSlotLayout
 from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -158,7 +159,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         runtime: DeviceRuntime | None = None,
         groups: tuple[OffloadingGroupConfig, ...] = (),
         rank: int = 0,
-        slot_size: int | None = None,
+        slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
@@ -201,28 +202,24 @@ class LocalCPUEndpoint(CPUEndpoint):
                 if canonical_layout
                 else None
             )
-            logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
+            logger.info(
+                "Allocating %d CPU tensors...",
+                sum(map(len, kv_caches.group_data_refs))
+                if groups
+                else len(kv_caches.tensors),
+            )
             cpu_refs = kv_caches.group_data_refs
             if groups:
                 # Groups can share a device tensor but need different CPU offsets.
                 assert mmap_region is not None and not canonical_layout
                 assert len(groups) == len(cpu_refs)
+                assert slot_layouts is not None
                 cpu_refs = []
-                slot_size = (
-                    slot_size
-                    or max(g.kv_bytes_per_block for g in groups) * blocks_per_chunk
-                )
                 for group, refs in zip(groups, kv_caches.group_data_refs):
                     assert (
                         sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
                     )
-                    group_slice_size = group.kv_bytes_per_block * blocks_per_chunk
-                    slices_per_slot = max(1, slot_size // group_slice_size)
-                    offset = (
-                        0
-                        if group.replicated_layout
-                        else (rank % slices_per_slot) * group_slice_size
-                    )
+                    offset = slot_layouts[group.group_id].rank_offsets[rank]
                     group_refs = []
                     for ref in refs:
                         group_refs.append(

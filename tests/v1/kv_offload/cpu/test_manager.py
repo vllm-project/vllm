@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -267,7 +268,7 @@ def test_on_step_end_reports_the_stored_events_and_stats():
 
 @pytest.mark.parametrize("num_slots", [1, 2, 4])
 def test_on_step_end_quarantines_a_fatal_store(num_slots):
-    manager = CPUOffloadingManager(4, group_slot_counts={0: num_slots})
+    manager = CPUOffloadingManager(4, group_slot_layouts=slot_layouts({0: num_slots}))
     stored = to_keys([1])
     manager.prepare_store(stored, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
     stored_chunk_id = manager._policy.get(stored[0]).chunk_id
@@ -459,7 +460,7 @@ def test_drain_store_does_not_evict_the_requests_own_prefix(num_slots):
     prefix to make room: without it the stored suffix cannot be hit. It stores
     what fits and retries the rest."""
     manager = CPUOffloadingManager(
-        3 * num_slots, "lru", group_slot_counts={0: num_slots}
+        3 * num_slots, "lru", group_slot_layouts=slot_layouts({0: num_slots})
     )
     ctx = make_req_context("drain")
 
@@ -939,7 +940,7 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
 
 
 def test_mixed_cpu_eviction_metric_counts_physical_slots():
-    manager = CPUOffloadingManager(5, group_slot_counts={0: 1, 1: 4})
+    manager = CPUOffloadingManager(5, group_slot_layouts=slot_layouts({0: 1, 1: 4}))
     trigger = StoreTrigger.ON_COMPUTE
     replica = make_offload_key(b"replica", 0)
     split = make_offload_key(b"split", 1)
@@ -4058,8 +4059,7 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
     manager = CPUOffloadingManager(
         3,
         cache_policy,
-        group_slot_counts={0: 1, 9: 2},
-        group_rank_slot_ids={9: (0, 0, 0, 1)},
+        group_slot_layouts=slot_layouts({0: 1, 9: 2}, {9: (0, 0, 0, 1)}),
     )
     ctx = make_req_context("initial")
     trigger = StoreTrigger.ON_COMPUTE
@@ -4088,11 +4088,12 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
     )
     assert out is not None and out.evicted_keys == [split]
     assert isinstance(out.store_spec, CPULoadStoreSpec)
-    assert isinstance(load, CPULoadStoreSpec) and load.rank_chunk_ids is not None
+    # The replica has one slot, so every rank reads its block id.
+    assert isinstance(load, CPULoadStoreSpec) and load.rank_chunk_ids is None
     assert manager.lookup([split], ctx)[0] is LookupResult.MISS
     assert out.store_spec.block_ids[0] in slots[:, 1]
     assert manager.get_num_available_chunks() == 1
-    assert load.rank_chunk_ids[:, 0].tolist() == slots[:, 0].tolist()
+    assert load.block_ids.tolist() == [slots[0, 0]]
     manager.complete_load([replicated], ctx)
     manager.complete_store([replacement], [32], ctx, trigger=trigger)
     manager.reset_cache()
@@ -4108,7 +4109,9 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
 def test_mixed_partial_admission_preserves_each_groups_retry_cut(cache_policy):
-    manager = CPUOffloadingManager(4, cache_policy, group_slot_counts={0: 1, 1: 2})
+    manager = CPUOffloadingManager(
+        4, cache_policy, group_slot_layouts=slot_layouts({0: 1, 1: 2})
+    )
     trigger = StoreTrigger.ON_COMPUTE
     replica = [make_offload_key(bytes([i]), 0) for i in range(3)]
     split = [make_offload_key(bytes([i]), 1) for i in range(2)]

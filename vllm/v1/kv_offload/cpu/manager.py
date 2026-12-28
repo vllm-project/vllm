@@ -34,6 +34,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPULoadStoreSpec,
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
+    GroupSlotLayout,
 )
 from vllm.v1.kv_offload.cpu.hints import (
     DEFAULT_RETENTION_TTL_S,
@@ -98,8 +99,7 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
-        group_slot_counts: Mapping[int, int] | None = None,
-        group_rank_slot_ids: Mapping[int, Sequence[int]] | None = None,
+        group_slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
         default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
     ):
         self.medium: Medium = Medium.CPU
@@ -109,12 +109,7 @@ class CPUOffloadingManager(OffloadingManager):
         )
         self._num_allocated_chunks: int = 0
         self._free_list: list[int] = []
-        self._group_slot_counts = dict(group_slot_counts or {})
-        self._group_rank_slot_ids = dict(group_rank_slot_ids or {})
-        self._num_ranks = max(
-            (len(slots) for slots in self._group_rank_slot_ids.values()),
-            default=max(self._group_slot_counts.values(), default=1),
-        )
+        self._group_slot_layouts = dict(group_slot_layouts or {})
         self._chunk_slots: dict[int, list[int]] = {}
         self.events: list[OffloadingEvent] | None = [] if enable_events else None
         policy_cls = CachePolicyFactory.get_cache_policy_cls(
@@ -175,7 +170,8 @@ class CPUOffloadingManager(OffloadingManager):
         return chunks
 
     def _slots_per_key(self, key: OffloadKey) -> int:
-        return self._group_slot_counts.get(get_offload_group_idx(key), 1)
+        layout = self._group_slot_layouts.get(get_offload_group_idx(key))
+        return layout.num_slots if layout else 1
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
@@ -242,19 +238,22 @@ class CPUOffloadingManager(OffloadingManager):
         keys, chunks = list(keys), list(chunks)
         assert len(keys) == len(chunks)
         rank_chunk_ids = None
-        if self._num_ranks > 1:
+        if any(chunk.num_slots > 1 for chunk in chunks):
+            rank_slots = [
+                self._group_slot_layouts[get_offload_group_idx(key)].rank_slot_ids
+                if chunk.num_slots > 1
+                else None
+                for key, chunk in zip(keys, chunks)
+            ]
+            num_ranks = len(next(s for s in rank_slots if s is not None))
             rank_chunk_ids = [
                 [
-                    self._chunk_slots[chunk.chunk_id][
-                        self._group_rank_slot_ids.get(
-                            get_offload_group_idx(key), tuple(range(chunk.num_slots))
-                        )[rank]
-                    ]
-                    if chunk.num_slots > 1
+                    self._chunk_slots[chunk.chunk_id][slots[rank]]
+                    if slots is not None
                     else chunk.chunk_id
-                    for key, chunk in zip(keys, chunks)
+                    for chunk, slots in zip(chunks, rank_slots)
                 ]
-                for rank in range(self._num_ranks)
+                for rank in range(num_ranks)
             ]
         return CPULoadStoreSpec(
             [chunk.chunk_id for chunk in chunks], rank_chunk_ids=rank_chunk_ids

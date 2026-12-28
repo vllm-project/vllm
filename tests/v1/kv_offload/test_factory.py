@@ -34,7 +34,6 @@ from vllm.v1.kv_offload.config import (
 )
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
-from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -282,7 +281,9 @@ def test_cpu_mixed_groups_size_slots_for_one_copy(
     assert spec.num_chunks == (1 << 20) // expected
     assert spec.replicated_layout is shared_region
     slots_per_request = cdiv(4096, 16 * blocks_per_chunk) * (
-        sum(spec._group_slot_counts.values()) if shared_region else 2
+        sum(layout.num_slots for layout in spec._group_slot_layouts.values())
+        if shared_region
+        else 2
     )
     assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
 
@@ -305,24 +306,20 @@ def test_cpu_mixed_groups_pack_split_slices_into_aligned_slots(monkeypatch):
     assert spec.kv_bytes_per_chunk == 8192
     assert spec.cpu_page_size_per_worker == 8192
     # Two 4 KiB slices fit in one 8 KiB slot, so four ranks need two slots.
-    assert spec._group_slot_counts == {0: 1, 1: 2}
-    assert spec._group_rank_slot_ids == {1: (0, 0, 1, 1)}
+    layouts = spec._group_slot_layouts
+    assert {g: layout.num_slots for g, layout in layouts.items()} == {0: 1, 1: 2}
+    assert layouts[1].rank_slot_ids == (0, 0, 1, 1)
+    assert layouts[1].rank_offsets == (0, 4096, 0, 4096)
 
 
-class KeyCountingPolicy(LRUCachePolicy):
-    """A subclass that does not set counts_slots, so it may evict by keys."""
+def test_cpu_mixed_groups_without_chunks_use_the_tensor_path(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
-
-def test_cpu_mixed_groups_need_a_slot_counting_policy(monkeypatch):
     _install_runtime(monkeypatch, shared_region=True)
     spec = _create_spec(
-        cpu_bytes_to_use=1 << 20,
+        cpu_bytes_to_use=1,
         worker_kv_bytes_per_block=8192,
         world_size=4,
-        extra_config={
-            "eviction_policy": "KeyCountingPolicy",
-            "cache_policy_module_path": __name__,
-        },
         groups=(
             OffloadingGroupConfig(
                 16, ("replicated",), 0, kv_bytes_per_block=8192, replicated_layout=True
@@ -331,9 +328,18 @@ def test_cpu_mixed_groups_need_a_slot_counting_policy(monkeypatch):
         ),
     )
     assert isinstance(spec, CPUOffloadingSpec)
-    assert not spec.replicated_layout
-    assert spec._group_slot_counts == {}
-    assert spec.kv_bytes_per_chunk == 4 * round_up(8192, spec.BLOCK_SIZE_ALIGNMENT)
+    assert spec.num_chunks == 0
+    endpoint_calls: list[dict[str, Any]] = []
+
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    spec.create_worker(MagicMock())
+    assert endpoint_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["groups"] == ()
 
 
 @pytest.mark.parametrize("group_count", [1, 2])

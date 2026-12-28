@@ -23,7 +23,11 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import (
+    CPULoadStoreSpec,
+    GroupSlotLayout,
+    get_group_slot_layouts,
+)
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint, pin_mmap_region
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -31,7 +35,6 @@ from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.spec import _group_slot_layout
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
@@ -300,17 +303,13 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
         ),
         OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=2 * split_page_size),
     )
-    group_slot_counts, group_rank_slot_ids = _group_slot_layout(
+    layouts = get_group_slot_layouts(
         groups,
         world_size,
         max(g.kv_bytes_per_block for g in groups) * blocks_per_chunk,
         blocks_per_chunk,
     )
-    manager = CPUOffloadingManager(
-        10,
-        group_slot_counts=group_slot_counts,
-        group_rank_slot_ids=group_rank_slot_ids,
-    )
+    manager = CPUOffloadingManager(10, group_slot_layouts=layouts)
     ctx = ReqContext("roundtrip")
     keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
     store = manager.prepare_store(
@@ -320,7 +319,9 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
     cpu_spec = store.store_spec
     assert isinstance(cpu_spec, CPULoadStoreSpec)
     rank_chunk_ids = cpu_spec.rank_chunk_ids
-    assert rank_chunk_ids is not None
+    if rank_chunk_ids is None:
+        # Every key fits one slot, so all ranks use the block ids.
+        rank_chunk_ids = np.tile(cpu_spec.block_ids, (world_size, 1))
     workers = []
     caches = []
     regions = []
@@ -360,6 +361,7 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
                         region,
                         groups=groups,
                         rank=rank,
+                        slot_layouts=layouts,
                         runtime=runtime,
                     )
                 )
@@ -444,6 +446,12 @@ def test_packed_group_slot_layout(
         ),
         OffloadingGroupConfig(1, ("split",), 1, kv_bytes_per_block=slice_size),
     )
-    counts, rank_slots = _group_slot_layout(groups, world_size, slot_size, 1)
-    assert counts == {0: 1, 1: expected_slots}
-    assert rank_slots == {1: expected_ranks}
+    layouts = get_group_slot_layouts(groups, world_size, slot_size, 1)
+    assert layouts[0] == GroupSlotLayout(1, (0,) * world_size, (0,) * world_size)
+    assert layouts[1].num_slots == expected_slots
+    assert layouts[1].rank_slot_ids == expected_ranks
+    # Ranks that share a slot take consecutive slices of it.
+    slices_per_slot = max(1, slot_size // slice_size)
+    assert layouts[1].rank_offsets == tuple(
+        rank % slices_per_slot * slice_size for rank in range(world_size)
+    )

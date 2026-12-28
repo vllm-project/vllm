@@ -1768,7 +1768,6 @@ def test_replicated_groups_all_mla_preserve_layout():
     kv_cache_config = _make_mla_kv_cache_config()
     offload = build_offloading_config(config, as_single_stage(kv_cache_config))
     assert offload.replicated_layout
-    assert all(group.replicated_layout for group in offload.groups)
     assert offload.worker_kv_bytes_per_block == 2 * _MLA_PAGE
     mapper = FileMapper.from_offloading_spec(
         "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
@@ -1800,13 +1799,15 @@ def test_replicated_groups_single_head_attention(total_heads, max_tp_shards):
         )
     ]
     offload = build_offloading_config(config, as_single_stage(kv_cache_config))
-    expected = max_tp_shards == 1 or (max_tp_shards is None and total_heads == 1)
+    # Only max_tp_shards marks a layer replicated: the model's head total may
+    # not be the layer's own, as for a draft layer.
+    expected = max_tp_shards == 1
     assert offload.replicated_layout is expected
     assert offload.groups[0].replicated_layout is expected
 
 
 @pytest.mark.parametrize("padded", ["attention", "state"])
-def test_replicated_groups_accept_only_mamba_padding(padded):
+def test_replicated_groups_accept_padding(padded):
     config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
     config.parallel_config.distributed_executor_backend = "mp"
     specs = {"attention": _mla_spec(), "state": _mamba_spec()}
@@ -1823,25 +1824,21 @@ def test_replicated_groups_accept_only_mamba_padding(padded):
     )
     offload = build_offloading_config(config, as_single_stage(kv_cache_config))
     assert not offload.replicated_layout
-    assert [group.replicated_layout for group in offload.groups] == [
-        padded == "state",
-        False,
+    assert [group.replicated_layout for group in offload.groups] == [True, False]
+    assert [group.kv_bytes_per_block for group in offload.groups] == [
+        _MLA_PAGE,
+        _mamba_spec().page_size_bytes,
     ]
-    if padded == "state":
-        assert [group.kv_bytes_per_block for group in offload.groups] == [
-            _MLA_PAGE,
-            _mamba_spec().page_size_bytes,
-        ]
 
 
-def test_replicated_groups_exclude_padded_mla():
+def test_replicated_groups_keep_padded_mla():
     kv_cache_config = _make_mla_kv_cache_config()
     kv_cache_config.kv_cache_groups = [
         make_kv_cache_group(
             ["layer"], replace(_mla_spec(), page_size_padded=2 * _MLA_PAGE)
         )
     ]
-    assert not _replicated_layout(kv_cache_config)
+    assert _replicated_layout(kv_cache_config)
 
 
 @pytest.mark.parametrize("case", ["host", "multi-node", "canonical"])

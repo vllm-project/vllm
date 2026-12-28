@@ -23,15 +23,17 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import (
     OffloadingConfig,
-    OffloadingGroupConfig,
     get_bool_option,
 )
-from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.common import (
+    CPUOffloadingInfo,
+    CPUOffloadingMetrics,
+    get_group_slot_layouts,
+)
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.hints import DEFAULT_RETENTION_TTL_S, MAX_RETENTION_TTL_S
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
-from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -41,35 +43,6 @@ from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
-
-
-def _group_slot_layout(
-    groups: tuple[OffloadingGroupConfig, ...],
-    world_size: int,
-    slot_bytes: int,
-    blocks_per_chunk: int,
-) -> tuple[dict[int, int], dict[int, tuple[int, ...]]]:
-    """Return packed slot counts and rank-to-slot indices for mixed layouts.
-
-    `slot_bytes` is the aligned slot size, so slices also fill its padding.
-    """
-    slot_counts: dict[int, int] = {}
-    rank_slot_ids: dict[int, tuple[int, ...]] = {}
-    for group in groups:
-        if group.replicated_layout:
-            slot_counts[group.group_id] = 1
-            continue
-        assert group.kv_bytes_per_block > 0
-        slices_per_slot = max(
-            1, slot_bytes // (group.kv_bytes_per_block * blocks_per_chunk)
-        )
-        slot_counts[group.group_id] = (
-            world_size + slices_per_slot - 1
-        ) // slices_per_slot
-        rank_slot_ids[group.group_id] = tuple(
-            rank // slices_per_slot for rank in range(world_size)
-        )
-    return slot_counts, rank_slot_ids
 
 
 def _all_workers_barrier() -> None:
@@ -97,6 +70,7 @@ def _all_workers_barrier() -> None:
 
 
 class CPUOffloadingSpec(OffloadingSpec):
+    supports_per_group_layout = True
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
     _shared_region_barrier = staticmethod(_all_workers_barrier)
@@ -276,19 +250,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.num_chunks = 0
         self.kv_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
-        # Mixed groups give some keys several slots. Use this layout only with
-        # a cache policy that evicts by slots.
         mixed_layout = not config.replicated_layout and any(
             g.replicated_layout for g in config.groups
         )
-        if mixed_layout:
-            policy_cls = CachePolicyFactory.get_cache_policy_cls(
-                self.extra_config.get("eviction_policy", "lru"),
-                self.extra_config.get("cache_policy_module_path"),
-            )
-            mixed_layout = (
-                "counts_slots" in vars(policy_cls) and policy_cls.counts_slots
-            )
         self.replicated_layout = (
             config.replicated_layout or mixed_layout
         ) and self._uses_shared_region()
@@ -344,21 +308,21 @@ class CPUOffloadingSpec(OffloadingSpec):
                 # Split slices can use the padding of the aligned slot.
                 self.cpu_page_size_per_worker = self.kv_bytes_per_chunk
 
-        self._group_slot_counts, self._group_rank_slot_ids = (
-            _group_slot_layout(
+        self._group_slot_layouts = (
+            get_group_slot_layouts(
                 config.groups,
                 world_size,
                 self.kv_bytes_per_chunk,
                 self.blocks_per_chunk,
             )
             if self.replicated_layout and not config.replicated_layout
-            else ({}, {})
+            else {}
         )
         self.cpu_info = CPUOffloadingInfo.from_config(
             config,
             self.num_chunks,
             self.kv_bytes_per_chunk * region_copies,
-            group_slot_counts=self._group_slot_counts,
+            group_slot_layouts=self._group_slot_layouts,
         )
 
         # scheduler-side
@@ -407,8 +371,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not self._manager:
             self._manager = CPUOffloadingManager(
                 num_chunks=self.num_chunks,
-                group_slot_counts=self._group_slot_counts,
-                group_rank_slot_ids=self._group_rank_slot_ids,
+                group_slot_layouts=self._group_slot_layouts,
                 **self._cpu_manager_kwargs(),
             )
         return self._manager
@@ -495,13 +458,12 @@ class CPUOffloadingSpec(OffloadingSpec):
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
             runtime=runtime,
-            groups=(
-                self.config.groups
-                if self.replicated_layout and not self.config.replicated_layout
-                else ()
-            ),
+            # With no CPU chunks there is no shared region; keep empty tensors.
+            groups=self.config.groups
+            if self._group_slot_layouts and mmap_region is not None
+            else (),
             rank=self.config.parallel.rank,
-            slot_size=self.kv_bytes_per_chunk,
+            slot_layouts=self._group_slot_layouts,
         )
         try:
             return CPUOffloadingWorker(endpoint=endpoint)

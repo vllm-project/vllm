@@ -7,7 +7,7 @@ import numpy as np
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.base import BlockIDsLoadStoreSpec, ConfigInfo
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, OffloadingGroupConfig
 
 
 class CPUOffloadingMetrics:
@@ -72,6 +72,49 @@ class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
 
 
 @dataclass(frozen=True, slots=True)
+class GroupSlotLayout:
+    """Where a key of one group keeps its KV in a mixed CPU layout.
+
+    The key owns `num_slots` slots. Rank r stores its copy in the key's slot
+    `rank_slot_ids[r]`, at byte `rank_offsets[r]` of that slot.
+    """
+
+    num_slots: int
+    rank_slot_ids: tuple[int, ...]
+    rank_offsets: tuple[int, ...]
+
+
+def get_group_slot_layouts(
+    groups: Sequence[OffloadingGroupConfig],
+    world_size: int,
+    slot_bytes: int,
+    blocks_per_chunk: int,
+) -> dict[int, GroupSlotLayout]:
+    """Lay out each group of a mixed layout in slots of `slot_bytes` bytes.
+
+    A replicated group uses one slot that every rank shares. A split group
+    packs as many rank slices into each slot as fit.
+    """
+    layouts: dict[int, GroupSlotLayout] = {}
+    for group in groups:
+        if group.replicated_layout:
+            layouts[group.group_id] = GroupSlotLayout(
+                1, (0,) * world_size, (0,) * world_size
+            )
+            continue
+        slice_bytes = group.kv_bytes_per_block * blocks_per_chunk
+        assert slice_bytes > 0
+        slices_per_slot = max(1, slot_bytes // slice_bytes)
+        ranks = range(world_size)
+        layouts[group.group_id] = GroupSlotLayout(
+            num_slots=cdiv(world_size, slices_per_slot),
+            rank_slot_ids=tuple(rank // slices_per_slot for rank in ranks),
+            rank_offsets=tuple(rank % slices_per_slot * slice_bytes for rank in ranks),
+        )
+    return layouts
+
+
+@dataclass(frozen=True, slots=True)
 class CPUOffloadingInfo(ConfigInfo):
     """Static facts about the CPU offload tier."""
 
@@ -91,14 +134,14 @@ class CPUOffloadingInfo(ConfigInfo):
         config: OffloadingConfig,
         num_chunks: int,
         kv_bytes_per_chunk: int,
-        group_slot_counts: Mapping[int, int] | None = None,
+        group_slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
     ) -> "CPUOffloadingInfo":
         return cls(
             cpu_num_chunks=num_chunks,
             cpu_blocks_per_chunk=config.cache.blocks_per_chunk,
             cpu_kv_cache_size_bytes=num_chunks * kv_bytes_per_chunk,
             cpu_kv_cache_size_tokens=_kv_cache_size_tokens(
-                config, num_chunks, group_slot_counts
+                config, num_chunks, group_slot_layouts
             ),
         )
 
@@ -106,7 +149,7 @@ class CPUOffloadingInfo(ConfigInfo):
 def _kv_cache_size_tokens(
     config: OffloadingConfig,
     num_chunks: int,
-    group_slot_counts: Mapping[int, int] | None = None,
+    group_slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
 ) -> int | None:
     """KV tokens the tier holds at max_model_len, like GPU kv_cache_size_tokens."""
     max_model_len = config.model.max_model_len
@@ -119,7 +162,6 @@ def _kv_cache_size_tokens(
         )
         if group.sliding_window_size_in_chunks is not None:
             group_chunks = min(group_chunks, group.sliding_window_size_in_chunks)
-        chunks_per_request += group_chunks * (group_slot_counts or {}).get(
-            group.group_id, 1
-        )
+        layout = (group_slot_layouts or {}).get(group.group_id)
+        chunks_per_request += group_chunks * (layout.num_slots if layout else 1)
     return num_chunks * max_model_len // chunks_per_request

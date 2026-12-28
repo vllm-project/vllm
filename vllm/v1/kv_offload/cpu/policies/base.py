@@ -3,7 +3,6 @@
 import ctypes
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
-from typing import ClassVar
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
@@ -60,11 +59,6 @@ class CachePolicy(ABC):
     ARC's ghost lists and target_t1_size live at the intersection of storage
     and eviction, so they cannot be separated cleanly.
     """
-
-    # True if evict(n) frees at least n slots, where a key can own several
-    # slots. Otherwise the CPU tier uses one slot per key. Each class sets it
-    # itself, because a subclass does not inherit it.
-    counts_slots: ClassVar[bool] = False
 
     def __init__(self, cache_capacity: int) -> None:
         self.cache_capacity = cache_capacity
