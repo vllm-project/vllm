@@ -16,15 +16,22 @@ use serde::{Deserialize, Serialize};
 // Using typed deserialization avoids building a full serde_json::Value tree.
 // Only the fields we need are extracted; everything else is skipped by serde.
 
-/// Completions API streaming chunk (minimal fields).
+/// Completions or chat API streaming chunk (minimal fields).
 #[derive(Deserialize)]
-pub struct CompletionChunk {
-    #[serde(default)]
-    pub choices: Vec<CompletionChoice>,
+pub struct StreamChunk<C> {
+    #[serde(default = "Vec::new")]
+    pub choices: Vec<C>,
     pub usage: Option<ChunkUsage>,
     pub metrics: Option<serde_json::Value>,
     #[serde(flatten)]
     pub stream_error: StreamError,
+}
+
+/// A choice of a streaming chunk.
+pub trait StreamChoice {
+    /// The text this choice adds if it carries a generated token, which can be
+    /// empty, or `None` if it carries no token.
+    fn streamed_text(&self) -> Option<&str>;
 }
 
 #[derive(Deserialize)]
@@ -32,15 +39,10 @@ pub struct CompletionChoice {
     pub text: Option<String>,
 }
 
-/// Chat API streaming chunk (minimal fields).
-#[derive(Deserialize)]
-pub struct ChatChunk {
-    #[serde(default)]
-    pub choices: Vec<ChatChoice>,
-    pub usage: Option<ChunkUsage>,
-    pub metrics: Option<serde_json::Value>,
-    #[serde(flatten)]
-    pub stream_error: StreamError,
+impl StreamChoice for CompletionChoice {
+    fn streamed_text(&self) -> Option<&str> {
+        Some(self.text.as_deref().unwrap_or(""))
+    }
 }
 
 /// The error fields of a streaming chunk. An error chunk is either nested
@@ -87,6 +89,14 @@ pub fn finish_stream(
 #[derive(Deserialize)]
 pub struct ChatChoice {
     pub delta: Option<ChatDelta>,
+}
+
+impl StreamChoice for ChatChoice {
+    /// The opening role chunk and empty deltas carry no token.
+    fn streamed_text(&self) -> Option<&str> {
+        let delta = self.delta.as_ref().filter(|d| d.has_streamed_output())?;
+        Some(delta.content.as_deref().unwrap_or(""))
+    }
 }
 
 #[derive(Deserialize)]
@@ -363,7 +373,7 @@ mod tests {
 
     #[test]
     fn test_update_server_metrics_converts_ms_to_seconds() {
-        let chunk: CompletionChunk = serde_json::from_value(serde_json::json!({
+        let chunk: StreamChunk<CompletionChoice> = serde_json::from_value(serde_json::json!({
             "metrics": {
                 "queue_time_ms": 0.0,
                 "time_to_first_token_ms": 1250.0,
@@ -386,7 +396,7 @@ mod tests {
             serde_json::json!({"metrics": "invalid"}),
             serde_json::json!({"metrics": {"queue_time_ms": null}}),
         ] {
-            let chunk: ChatChunk = serde_json::from_value(value).unwrap();
+            let chunk: StreamChunk<ChatChoice> = serde_json::from_value(value).unwrap();
             let mut output = RequestFuncOutput::default();
 
             update_server_metrics(&mut output, chunk.metrics.as_ref());
@@ -553,8 +563,12 @@ mod tests {
             ..Default::default()
         };
         match backend {
-            "openai" => openai_completions::read_stream(body, &mut output, st).await,
-            "openai-chat" => openai_chat::read_stream(body, &mut output, st).await,
+            "openai" => {
+                streaming::read_stream::<CompletionChoice, _, _, _>(body, &mut output, st).await
+            }
+            "openai-chat" => {
+                streaming::read_stream::<ChatChoice, _, _, _>(body, &mut output, st).await
+            }
             "openai-responses" => output = openai_responses::read_stream(body, &input, st).await,
             other => panic!("unknown backend {other}"),
         }
