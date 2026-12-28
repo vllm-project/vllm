@@ -3,7 +3,7 @@
 """Adaptive verification for DSpark speculative decoding."""
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -28,14 +28,10 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_varlen_cudagraph_unsupported_backend,
 )
 from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
-    _CF_BETA_CLAMP,
-    _CF_D0_PRIOR,
-    _CF_PROB_EPS,
     AsyncChainConfidenceRing,
     AVProbeBatch,
     emit_chain_l0_probes,
     emit_chain_l1_probes,
-    estimate_counterfactual_survival,
     fill_undrafted,
     fill_unobserved_survival,
     max_probe_ctx_for_query,
@@ -87,6 +83,8 @@ _SKIP_DRAFTS_PROBE_INTERVAL_MAX = DEFAULT_PROBE_INTERVAL_MAX
 _COLD_PRIOR_BASE = 0.8
 _SURVIVAL_EMA_HALF_SAMPLES = 64.0
 _B1_EMA_BLEND_WEIGHT = 0.5
+_MAX_MODE_OBS_AGE = 8
+_SKIP_TIMING_PROBE_COMPETITIVE_MULT = 1.15
 _RATE_EPS = 1e-6
 
 if TYPE_CHECKING:
@@ -157,7 +155,9 @@ def _assign_draft_token_budget_kernel(
             )
             # Sanitize non-finite / out-of-range confidences and canonicalize
             # -0.0 -> +0.0 so int32 bit-order binary search stays in [0, 1.0].
-            prob = tl.where((prob == prob) & (prob > 0.0), tl.minimum(prob, 1.0), 0.0)
+            prob = tl.where(
+                (prob > 0.0) & (prob < float("inf")), tl.minimum(prob, 1.0), 0.0
+            )
             # Tree mode passes pre-multiplied ancestor-closed cumulative
             # arrival probabilities S(u) ordered non-increasingly.
             survival = prob + 0.0 if IS_CUMULATIVE else survival * prob + 0.0
@@ -263,6 +263,7 @@ class _LiveTimingSlot:
     pred_draft_ctx_ms: float = 0.0
     commit_num_reqs: int = 0
     skipped_drafts: bool = False
+    shortened_draft: bool = False
     verify_recorded: bool = False
     commit_recorded: bool = False
     armed: bool = False
@@ -426,7 +427,6 @@ class AdaptiveVerificationManager:
         supports_chain_mode: bool = False,
         chain_num_drafts: int = 0,
         supports_mixed_prefill_tree_verify: bool = True,
-        temperature_np: np.ndarray | None = None,
     ) -> None:
         """Initialize all host-side runtime/calibration fields cleanly."""
         self.is_tree_mode = bool(is_tree_mode)
@@ -437,7 +437,6 @@ class AdaptiveVerificationManager:
         self.supports_mixed_prefill_tree_verify = bool(
             supports_mixed_prefill_tree_verify
         )
-        self._temperature_np: np.ndarray | None = temperature_np
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         self._cost_surface: CostSurface2D | None = None
         self._cudagraph_limit = 0
@@ -509,30 +508,14 @@ class AdaptiveVerificationManager:
         self._last_completed_stale_seq = 0
         self._last_completed_stale_conf: np.ndarray | None = None
         self._last_completed_stale_obs: np.ndarray | None = None
-        self._last_completed_stale_obs_round: np.ndarray | None = None
         self._last_completed_stale_num_drafted: np.ndarray | None = None
         self._last_completed_stale_valid_steps: np.ndarray | None = None
         self._mean_survival_ema: np.ndarray | None = None
         self._mean_survival_ema_count: np.ndarray | None = None
         self._mean_survival_ema_seq = 0
-        self._mean_survival_ema_stoch: np.ndarray | None = None
-        self._mean_survival_ema_stoch_count: np.ndarray | None = None
-        self._mean_survival_ema_stoch_seq = 0
         self._chain_mean_survival_ema: np.ndarray | None = None
         self._chain_mean_survival_ema_count: np.ndarray | None = None
         self._chain_mean_survival_ema_seq = 0
-        self._chain_mean_survival_ema_stoch: np.ndarray | None = None
-        self._chain_mean_survival_ema_stoch_count: np.ndarray | None = None
-        self._chain_mean_survival_ema_stoch_seq = 0
-        # Per-temperature-bank paired structural counterfactual calibration:
-        # bank 0 = greedy (T == 0), bank 1 = stochastic (T > 0).
-        self._paired_d0_sum: list[float] = [0.0, 0.0]
-        self._paired_d0_cnt: list[float] = [0.0, 0.0]
-        self._paired_beta_num: list[np.ndarray | None] = [None, None]
-        self._paired_beta_den: list[np.ndarray | None] = [None, None]
-        self._paired_beta_cnt: list[np.ndarray | None] = [None, None]
-        self._paired_last_seqs: tuple[int, int] = (0, 0)
-        self._paired_last_pair_round: int = -1
         self._cold_prior: np.ndarray | None = None
         self._cold_prior_gpu: torch.Tensor | None = None
         self._chain_cold_prior: np.ndarray | None = None
@@ -542,15 +525,15 @@ class AdaptiveVerificationManager:
         self._tie_step = 0
         self._available_draft_slots: np.ndarray = np.empty(0, dtype=np.int32)
         self._copy_events: list[torch.Event] | None = None
-        self._pending_resets: list[list[int]] = []
+        self._pending_resets: list[set[int]] = []
         self._stale_synced: list[bool] = []
         self._stale_write_seq: list[int] = []
         self._stale_seq_counter = 0
         self._gpu_confidence_observed: np.ndarray = np.empty(0, dtype=np.bool_)
         self._stale_observed: list[np.ndarray] = []
-        self._gpu_obs_round: np.ndarray = np.empty(0, dtype=np.int64)
-        self._stale_obs_round: list[np.ndarray] = []
-        self._active_draft_round = 0
+        self._draft_step_seq = 0
+        self._last_tree_draft_round = 0
+        self._last_chain_draft_round = 0
         self._gpu_valid_steps: np.ndarray = np.empty(0, dtype=np.int32)
         self._stale_valid_steps: list[np.ndarray] = []
         self._early_exit: DraftEarlyExit | None = None
@@ -657,17 +640,9 @@ class AdaptiveVerificationManager:
         self._deferred_early_exit_updated = False
         self._consecutive_zero_verify_steps = 0
         self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
-        self._active_draft_round = 0
-        self._paired_last_seqs = (0, 0)
-        self._paired_last_pair_round = -1
-        if len(self._gpu_obs_round) > 0:
-            self._gpu_obs_round.fill(-1)
-        for arr in self._stale_obs_round:
-            arr.fill(-1)
-        if self._last_completed_stale_obs_round is not None:
-            self._last_completed_stale_obs_round.fill(-1)
-        if self._chain_ring is not None:
-            self._chain_ring.clear_obs_rounds()
+        self._draft_step_seq = 0
+        self._last_tree_draft_round = 0
+        self._last_chain_draft_round = 0
 
     def clear_cost_surface(self) -> None:
         """Drop calibrated cost tables/surface before a coordinated recapture."""
@@ -699,7 +674,6 @@ class AdaptiveVerificationManager:
         supports_chain_mode: bool = False,
         chain_num_drafts: int = 0,
         supports_mixed_prefill_tree_verify: bool = True,
-        temperature_np: np.ndarray | None = None,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -720,7 +694,6 @@ class AdaptiveVerificationManager:
             supports_chain_mode=supports_chain_mode,
             chain_num_drafts=chain_num_drafts,
             supports_mixed_prefill_tree_verify=supports_mixed_prefill_tree_verify,
-            temperature_np=temperature_np,
         )
         if self.is_tree_mode and self.num_speculative_steps > 0:
             # Tree slots store cumulative arrival probabilities S(u) for depth>=1
@@ -783,17 +756,13 @@ class AdaptiveVerificationManager:
         self._copy_events = [
             torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
-        self._pending_resets = [[] for _ in range(num_slots)]
+        self._pending_resets = [set() for _ in range(num_slots)]
         self._stale_synced = [True] * num_slots
         self._stale_write_seq = [0] * num_slots
         self._stale_seq_counter = 0
         self._gpu_confidence_observed = np.zeros(max_num_reqs, dtype=np.bool_)
         self._stale_observed = [
             np.zeros(max_num_reqs, dtype=np.bool_) for _ in range(num_slots)
-        ]
-        self._gpu_obs_round = np.full(max_num_reqs, -1, dtype=np.int64)
-        self._stale_obs_round = [
-            np.full(max_num_reqs, -1, dtype=np.int64) for _ in range(num_slots)
         ]
         self._gpu_valid_steps = np.full(
             max_num_reqs, self.num_speculative_steps, dtype=np.int32
@@ -904,28 +873,27 @@ class AdaptiveVerificationManager:
     def _finalize_stale_slot(self, slot_idx: int) -> None:
         """Apply deferred resets and publish a landed D2H confidence slot."""
         resets = self._pending_resets[slot_idx]
+        reset_ids = list(resets) if resets else []
         if self._undrafted is not None:
             slots = self._stale_slots[slot_idx]
             if len(slots) > 0:
                 # A slot reset since that proposal now belongs to a new request.
-                if resets:
-                    slots = slots[~np.isin(slots, resets)]
+                if reset_ids:
+                    slots = slots[~np.isin(slots, reset_ids)]
                 self._undrafted.update(
                     self._stale_confidences[slot_idx].np,
                     self._stale_num_drafted[slot_idx].np,
                     slots,
                 )
                 self._stale_slots[slot_idx] = np.zeros(0, dtype=np.intp)
-        if resets:
-            self._stale_confidences[slot_idx].np[resets] = self._cold_prior_val()
+        if reset_ids:
+            self._stale_confidences[slot_idx].np[reset_ids] = self._cold_prior_val()
             if self._undrafted is not None:
-                self._stale_num_drafted[slot_idx].np[resets] = (
+                self._stale_num_drafted[slot_idx].np[reset_ids] = (
                     self.num_speculative_steps
                 )
-            self._stale_observed[slot_idx][resets] = False
-            if slot_idx < len(self._stale_obs_round):
-                self._stale_obs_round[slot_idx][resets] = -1
-            self._stale_valid_steps[slot_idx][resets] = self.num_speculative_steps
+            self._stale_observed[slot_idx][reset_ids] = False
+            self._stale_valid_steps[slot_idx][reset_ids] = self.num_speculative_steps
             resets.clear()
         self._stale_synced[slot_idx] = True
         if (
@@ -937,11 +905,6 @@ class AdaptiveVerificationManager:
                 slot_idx
             ].np.copy()
             self._last_completed_stale_obs = self._stale_observed[slot_idx].copy()
-            self._last_completed_stale_obs_round = (
-                self._stale_obs_round[slot_idx].copy()
-                if slot_idx < len(self._stale_obs_round)
-                else None
-            )
             self._last_completed_stale_num_drafted = (
                 self._stale_num_drafted[slot_idx].np.copy()
                 if self._undrafted is not None
@@ -989,17 +952,16 @@ class AdaptiveVerificationManager:
                 best_seq = seq
         return best_idx if best_idx >= 0 else None
 
-    def _read_stale_tree_snapshot_with_round(
+    def _read_stale_tree_snapshot_with_seq(
         self, slots: np.ndarray
     ) -> tuple[
-        np.ndarray,
         np.ndarray,
         np.ndarray,
         np.ndarray | None,
         np.ndarray | None,
         int,
     ]:
-        """Read `(conf, obs, obs_round, num_drafted, valid_steps, seq)` non-blocking."""
+        """Non-blocking read of `(conf, obs, num_drafted, valid_steps, seq)`."""
         read_idx = self._latest_ready_stale_slot()
         read_seq = (
             self._stale_write_seq[read_idx]
@@ -1013,82 +975,46 @@ class AdaptiveVerificationManager:
             assert self._last_completed_stale_obs is not None
             conf = self._last_completed_stale_conf[slots]
             obs = self._last_completed_stale_obs[slots]
-            obs_rnd = (
-                self._last_completed_stale_obs_round[slots]
-                if self._last_completed_stale_obs_round is not None
-                else np.full(len(slots), -1, dtype=np.int64)
-            )
             nd = (
                 self._last_completed_stale_num_drafted[slots]
                 if self._last_completed_stale_num_drafted is not None
                 else None
             )
             vs = self._last_completed_stale_valid_steps
-            return conf, obs, obs_rnd, nd, vs, self._last_completed_stale_seq
+            return conf, obs, nd, vs, self._last_completed_stale_seq
         if read_idx is not None:
             conf = self._stale_confidences[read_idx].np[slots]
             obs = self._stale_observed[read_idx][slots]
-            obs_rnd = (
-                self._stale_obs_round[read_idx][slots]
-                if read_idx < len(self._stale_obs_round)
-                else np.full(len(slots), -1, dtype=np.int64)
-            )
             nd = (
                 self._stale_num_drafted[read_idx].np[slots]
                 if self._undrafted is not None
                 else None
             )
             vs = self._stale_valid_steps[read_idx]
-            return conf, obs, obs_rnd, nd, vs, read_seq
+            return conf, obs, nd, vs, read_seq
         if self._last_completed_stale_conf is not None:
             assert self._last_completed_stale_obs is not None
             conf = self._last_completed_stale_conf[slots]
             obs = self._last_completed_stale_obs[slots]
-            obs_rnd = (
-                self._last_completed_stale_obs_round[slots]
-                if self._last_completed_stale_obs_round is not None
-                else np.full(len(slots), -1, dtype=np.int64)
-            )
             nd = (
                 self._last_completed_stale_num_drafted[slots]
                 if self._last_completed_stale_num_drafted is not None
                 else None
             )
             vs = self._last_completed_stale_valid_steps
-            return conf, obs, obs_rnd, nd, vs, self._last_completed_stale_seq
+            return conf, obs, nd, vs, self._last_completed_stale_seq
         # No completed async copy yet: return cold-prior snapshot with zero sync.
         cold = self._cold_prior_val()
         conf = np.broadcast_to(
             cold[None, :], (len(slots), self.num_speculative_steps)
         ).copy()
         obs = np.zeros(len(slots), dtype=np.bool_)
-        obs_rnd = np.full(len(slots), -1, dtype=np.int64)
         nd = (
             np.full(len(slots), self.num_speculative_steps, dtype=np.int32)
             if self._undrafted is not None
             else None
         )
-        return conf, obs, obs_rnd, nd, None, 0
-
-    def _read_stale_tree_snapshot_with_seq(
-        self, slots: np.ndarray
-    ) -> tuple[
-        np.ndarray,
-        np.ndarray,
-        np.ndarray | None,
-        np.ndarray | None,
-        int,
-    ]:
-        """Non-blocking read of `(conf, obs, num_drafted, valid_steps, seq)`."""
-        conf, obs, _, nd, vs, seq = self._read_stale_tree_snapshot_with_round(slots)
-        return conf, obs, nd, vs, seq
-
-    def _read_stale_chain_snapshot_with_round(
-        self, slots: np.ndarray, width: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-        """Non-blocking read of `(chain_conf[B, width], obs[B], obs_round[B], seq)`."""
-        assert self._chain_ring is not None
-        return self._chain_ring.read_snapshot_with_round(slots, width)
+        return conf, obs, nd, None, 0
 
     def _read_stale_chain_snapshot_with_seq(
         self, slots: np.ndarray, width: int
@@ -1111,8 +1037,6 @@ class AdaptiveVerificationManager:
     def add_request(self, req_idx: int) -> None:
         self._slot_ledger.reset_slot(req_idx)
         self._gpu_confidence_observed[req_idx] = False
-        if len(self._gpu_obs_round) > req_idx:
-            self._gpu_obs_round[req_idx] = -1
         self._gpu_valid_steps[req_idx] = self.num_speculative_steps
         if self._undrafted is not None:
             self._undrafted.reset(req_idx)
@@ -1123,18 +1047,14 @@ class AdaptiveVerificationManager:
                 if self._undrafted is not None:
                     self._stale_num_drafted[i].np[req_idx] = self.num_speculative_steps
                 self._stale_observed[i][req_idx] = False
-                if i < len(self._stale_obs_round):
-                    self._stale_obs_round[i][req_idx] = -1
                 self._stale_valid_steps[i][req_idx] = self.num_speculative_steps
             else:
-                self._pending_resets[i].append(req_idx)
+                self._pending_resets[i].add(req_idx)
         if self._last_completed_stale_conf is not None:
             assert self._last_completed_stale_obs is not None
             assert self._last_completed_stale_valid_steps is not None
             self._last_completed_stale_conf[req_idx] = cold
             self._last_completed_stale_obs[req_idx] = False
-            if self._last_completed_stale_obs_round is not None:
-                self._last_completed_stale_obs_round[req_idx] = -1
             if self._last_completed_stale_num_drafted is not None:
                 self._last_completed_stale_num_drafted[req_idx] = (
                     self.num_speculative_steps
@@ -1160,6 +1080,12 @@ class AdaptiveVerificationManager:
         kv_block_size: int = 16,
         kv_group_capacities: (
             list[tuple[int, int]] | list[tuple[int, int, int]] | None
+        ) = None,
+        kv_cap_resolver: (
+            Callable[[int, int], Sequence[tuple[int, ...]]] | None
+        ) = None,
+        kv_skip_cap_resolver: (
+            Callable[[int, int], Sequence[tuple[int, ...]]] | None
         ) = None,
         max_model_len: int | None = None,
         max_swa_window: int = 0,
@@ -1218,6 +1144,7 @@ class AdaptiveVerificationManager:
             *,
             cap_to_decode: bool,
             width: int = decode_width,
+            skip_drafts: bool = False,
         ) -> int:
             return max_probe_query_len(
                 num_reqs,
@@ -1227,6 +1154,12 @@ class AdaptiveVerificationManager:
                 max_num_tokens=max_num_tokens,
                 eff_max_model_len=eff_max_model_len,
                 caps=caps,
+                kv_cap_resolver=(
+                    (kv_skip_cap_resolver or kv_cap_resolver)
+                    if skip_drafts
+                    else kv_cap_resolver
+                ),
+                skip_drafts=skip_drafts,
             )
 
         def _legal_graph_intervals(
@@ -1243,7 +1176,7 @@ class AdaptiveVerificationManager:
                 rows: list[tuple[int, int, int]] = []
                 for b in range(b_start, b_end + 1):
                     q = _max_query_len(b, ctx_len, cap_to_decode=True)
-                    if q < 1:
+                    if q < 1 or (not self.is_tree_mode and q < decode_width):
                         break
                     lo = max(b, prev + 1)
                     hi = min(cap, b * q, max_num_tokens)
@@ -1283,8 +1216,20 @@ class AdaptiveVerificationManager:
                 or num_tokens > max_num_tokens
             ):
                 return
-            q_lim = _max_query_len(num_reqs, ctx_len, cap_to_decode=False)
-            if num_tokens > num_reqs * q_lim:
+            is_full = (
+                cg_limit > 0
+                and num_tokens <= cg_limit
+                and num_tokens <= num_reqs * decode_width
+            )
+            q_staged = (
+                decode_width
+                if (is_full and not self.is_tree_mode)
+                else cdiv(num_tokens, num_reqs)
+            )
+            q_lim = _max_query_len(
+                num_reqs, ctx_len, cap_to_decode=False, skip_drafts=allow_skip_drafts
+            )
+            if q_staged > q_lim or num_tokens > num_reqs * q_lim:
                 return
             emitted.add(key)
             batch: AVProbeBatch = {
@@ -1422,20 +1367,30 @@ class AdaptiveVerificationManager:
                     for t in capture_sizes
                     if t <= max_num_reqs
                     and (t == max_num_reqs or (t & (t - 1)) == 0)
-                    and _max_query_len(t, l0_skip, cap_to_decode=True) >= 1
+                    and _max_query_len(t, l0_skip, cap_to_decode=True, skip_drafts=True)
+                    >= 1
                 }
                 | (
                     {max_num_reqs}
                     if max_num_reqs <= max_num_tokens
-                    and _max_query_len(max_num_reqs, l0_skip, cap_to_decode=True) >= 1
+                    and _max_query_len(
+                        max_num_reqs, l0_skip, cap_to_decode=True, skip_drafts=True
+                    )
+                    >= 1
                     else set()
                 )
                 or {capture_sizes[0]}
             )
             for num_tokens in skip_tokens:
                 b_skip = min(num_tokens, max_num_reqs)
-                while b_skip >= 1 and num_tokens > b_skip * _max_query_len(
-                    b_skip, l0_skip, cap_to_decode=True
+                while b_skip >= 1 and (
+                    (
+                        q_skip := _max_query_len(
+                            b_skip, l0_skip, cap_to_decode=True, skip_drafts=True
+                        )
+                    )
+                    < (1 if self.is_tree_mode else decode_width)
+                    or num_tokens > b_skip * q_skip
                 ):
                     b_skip -= 1
                 if b_skip >= 1:
@@ -1486,6 +1441,7 @@ class AdaptiveVerificationManager:
                     max_swa_window=max_swa_window,
                     has_full_attn=has_full_attn,
                     require_full_width=True,
+                    kv_cap_resolver=kv_cap_resolver,
                 )
             )
             is not None
@@ -1539,6 +1495,7 @@ class AdaptiveVerificationManager:
                                 t_l1,
                                 eff_max_model_len=eff_max_model_len,
                                 caps=caps,
+                                kv_cap_resolver=kv_cap_resolver,
                             ),
                         )
                         if ctx_hi < min_ctx_hi:
@@ -1561,6 +1518,7 @@ class AdaptiveVerificationManager:
                 max_swa_window=max_swa_window,
                 has_full_attn=has_full_attn,
                 require_full_width=False,
+                kv_cap_resolver=kv_cap_resolver,
             )
             if chain_ctx is not None:
                 c_l1, c_l_mid, c_l1_serial = chain_ctx
@@ -1585,6 +1543,7 @@ class AdaptiveVerificationManager:
                         c_l1,
                         eff_max_model_len=eff_max_model_len,
                         caps=caps,
+                        kv_cap_resolver=kv_cap_resolver,
                     ),
                 )
 
@@ -1594,6 +1553,7 @@ class AdaptiveVerificationManager:
         *,
         ctx_windows: CtxWindows = (),
         draft_ctx_windows: CtxWindows = (),
+        has_kv_attn: bool = True,
     ) -> None:
         draft_curve: list[tuple[int, float]] = []
         verify_curve: list[tuple[int, float]] = []
@@ -1639,6 +1599,7 @@ class AdaptiveVerificationManager:
                     ctx_windows=ctx_windows,
                     draft_ctx_windows=draft_ctx_windows,
                     capture_sizes=self._capture_sizes or None,
+                    has_kv_attn=has_kv_attn,
                 )
                 if self._is_tp_rank_0
                 else None
@@ -1717,7 +1678,8 @@ class AdaptiveVerificationManager:
                 if not (self._chain_full_timed or self._zero_full_timed):
                     self._kappa_ctx_chain = kc_s
                 if is_zero_verify:
-                    if not self._zero_full_timed:
+                    first_zero = not self._zero_full_timed
+                    if first_zero:
                         self._kappa_verify_zero = kv_s
                     self._zero_full_timed = True
                     self._kappa_verify_zero, self._kappa_ctx_chain = (
@@ -1726,6 +1688,7 @@ class AdaptiveVerificationManager:
                             self._kappa_ctx_chain,
                             actual_v,
                             slot,
+                            alpha=0.5 if first_zero else None,
                         )
                     )
                 else:
@@ -1778,17 +1741,27 @@ class AdaptiveVerificationManager:
                 )
             )
             self._kappa_commit = update_kappa_ema(self._kappa_commit, actual_c, pred_c)
-        if (
+        if slot.shortened_draft:
+            # Positive-width shortened draft timing matches neither full nor SKIP cost.
+            pass
+        elif (
             slot_p_mode == ProposalMode.SKIP
             and self._cost_surface is not None
             and self._cost_surface.has_skip_draft_probes
             and slot.pred_draft_ms > 0.0
         ):
-            if not self._skip_draft_timed:
+            first_skip_d = not self._skip_draft_timed
+            if first_skip_d:
                 self._kappa_draft_skip = kds_s
             self._skip_draft_timed = True
-            self._kappa_draft_skip = update_kappa_ema(
-                self._kappa_draft_skip, actual_d, slot.pred_draft_ms
+            self._kappa_draft_skip = (
+                update_kappa_ema(
+                    self._kappa_draft_skip, actual_d, slot.pred_draft_ms, alpha=0.5
+                )
+                if first_skip_d
+                else update_kappa_ema(
+                    self._kappa_draft_skip, actual_d, slot.pred_draft_ms
+                )
             )
         elif (
             self.supports_chain_mode
@@ -1833,15 +1806,31 @@ class AdaptiveVerificationManager:
         ctx_k: float,
         actual_v: float,
         slot: _LiveTimingSlot,
+        *,
+        alpha: float | None = None,
     ) -> tuple[float, float]:
         """Update base/context verify kappa EMA pair from one timing slot."""
         if slot.pred_verify_ctx_ms > 0.0:
+            if alpha is not None:
+                return update_kappa_pair_ema(
+                    base_k,
+                    ctx_k,
+                    actual_v,
+                    slot.pred_verify_base_ms,
+                    slot.pred_verify_ctx_ms,
+                    alpha=alpha,
+                )
             return update_kappa_pair_ema(
                 base_k,
                 ctx_k,
                 actual_v,
                 slot.pred_verify_base_ms,
                 slot.pred_verify_ctx_ms,
+            )
+        if alpha is not None:
+            return (
+                update_kappa_ema(base_k, actual_v, slot.pred_verify_ms, alpha=alpha),
+                ctx_k,
             )
         return update_kappa_ema(base_k, actual_v, slot.pred_verify_ms), ctx_k
 
@@ -1956,15 +1945,10 @@ class AdaptiveVerificationManager:
             ),
             tree_c_full,
         )
-        zero_v_full = _first_timed(
-            (
-                (self._zero_full_timed, self._kappa_verify_zero),
-                (self._chain_full_timed, self._kappa_verify_chain),
-                (self._tree_full_timed, self._kappa_verify),
-                (self._chain_eager_timed, self._kappa_verify_chain_eager),
-                (self._tree_eager_timed, self._kappa_verify_eager),
-            ),
-            self._kappa_verify_zero,
+        # Do not let untimed 1-token SKIP (`ORDINARY_ZERO`) inherit an inflated
+        # multi-token/eager verify or draft kappa > 1.0 before SKIP is timed.
+        zero_v_full = (
+            self._kappa_verify_zero if self._zero_full_timed else min(1.0, chain_v_full)
         )
         if self.supports_chain_mode and eff_layout == VerifyLayout.ORDINARY_ZERO:
             kappa_v = zero_v_full
@@ -1996,14 +1980,15 @@ class AdaptiveVerificationManager:
         kappa_d_skip = (
             self._kappa_draft_skip
             if self._skip_draft_timed
-            else (
+            else min(
+                1.0,
                 self._kappa_draft_chain
                 if self._chain_draft_timed
                 else (
                     self._kappa_draft
                     if self._tree_draft_timed
                     else self._kappa_draft_skip
-                )
+                ),
             )
         )
         return (
@@ -2083,6 +2068,7 @@ class AdaptiveVerificationManager:
         mean_context_len: float = 0.0,
         skipped_drafts: bool = False,
         *,
+        shortened_draft: bool = False,
         context_lens: np.ndarray | None = None,
         draft_context_lens: np.ndarray | None = None,
         tree_verify: bool | None = None,
@@ -2190,7 +2176,6 @@ class AdaptiveVerificationManager:
                     mean_context_len,
                     proposal_mode=eff_prop_mode,
                     context_lens=d_ctx,
-                    num_target_tokens=num_tokens,
                 )
                 slot.pred_draft_base_ms = d_base
                 slot.pred_draft_ctx_ms = d_ctx_ms
@@ -2219,6 +2204,7 @@ class AdaptiveVerificationManager:
             slot.pred_draft_ctx_ms = 0.0
         slot.commit_num_reqs = 0
         slot.skipped_drafts = skipped_drafts
+        slot.shortened_draft = bool(shortened_draft)
         slot.is_full_cudagraph = is_full_cudagraph
         slot.verify_layout = eff_layout
         slot.proposal_mode = eff_prop_mode
@@ -2322,8 +2308,18 @@ class AdaptiveVerificationManager:
         if slot is None:
             return
         eff_prop_mode = verification_plan.proposal_mode
+        full_mode_steps = (
+            self.chain_num_drafts
+            if (eff_prop_mode == ProposalMode.CHAIN and self.supports_chain_mode)
+            else self.num_speculative_steps
+        )
+        shortened_draft = (
+            eff_prop_mode != ProposalMode.SKIP
+            and 0 <= int(num_spec_tokens_to_schedule) < full_mode_steps
+        )
         slot.proposal_mode = eff_prop_mode
         slot.skipped_drafts = verification_plan.skip_drafts
+        slot.shortened_draft = shortened_draft
         if (surface := self._cost_surface) is not None:
             num_non_draft = _non_draft_scheduled_tokens(input_batch)
             draft_ctx_lens = input_batch.num_computed_tokens_np + num_non_draft
@@ -2332,7 +2328,6 @@ class AdaptiveVerificationManager:
                 0.0,
                 proposal_mode=eff_prop_mode,
                 context_lens=draft_ctx_lens,
-                num_target_tokens=getattr(input_batch, "num_tokens", None),
             )
             slot.pred_draft_base_ms = d_base
             slot.pred_draft_ctx_ms = d_ctx_ms
@@ -2361,7 +2356,6 @@ class AdaptiveVerificationManager:
         use_ordinary_zero: bool | None = None,
         verify_layout: VerifyLayout | None = None,
         proposal_mode: ProposalMode | None = None,
-        draft_target_tokens: int | float | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Return (verify_ms[0..max_draft_budget], draft_active_ms, draft_skip_ms)."""
         eff_layout = self._resolve_verify_layout(verify_layout, None)
@@ -2424,7 +2418,6 @@ class AdaptiveVerificationManager:
                 kappa_draft=kappa_d,
                 kappa_draft_ctx=kappa_dc,
                 context_lens=d_ctx,
-                num_target_tokens=draft_target_tokens,
             )
             draft_skip = surface.estimate_draft_ms_for_mode(
                 d_reqs,
@@ -2445,283 +2438,16 @@ class AdaptiveVerificationManager:
         )
         return verify_ms, float(draft_cost_ms[req_idx]) * kappa_d, 0.0
 
-    def _slot_temp_banks(self, slots: np.ndarray) -> np.ndarray | None:
-        """Return bool mask (`True` = stochastic `T > 0`, `False` = greedy `T == 0`)."""
-        if self._temperature_np is None or len(slots) == 0:
-            return None
-        return self._temperature_np[slots] > 0.0
-
-    def _mode_ema_for_bank(
-        self, mode: ProposalMode, *, stoch: bool
-    ) -> np.ndarray | None:
-        if mode == ProposalMode.CHAIN and self.supports_chain_mode:
-            if stoch and self._chain_mean_survival_ema_stoch is not None:
-                return self._chain_mean_survival_ema_stoch
-            return self._chain_mean_survival_ema
-        if stoch and self._mean_survival_ema_stoch is not None:
-            return self._mean_survival_ema_stoch
-        return self._mean_survival_ema
-
-    def _is_obs_fresh(self, obs_mask: np.ndarray, obs_round: np.ndarray) -> np.ndarray:
-        """Mask out slot snapshots older than the active-draft freshness window."""
-        max_age = max(4, len(self._stale_confidences) + 1)
-        cur_round = (
-            self._active_draft_round
-            if self._active_draft_round > 0
-            else max(
-                self._mode_policy_state.serving_round,
-                self._slot_ledger.last_completed_round,
-            )
+    def _is_mode_snapshot_stale(self, mode: ProposalMode) -> bool:
+        """Return whether `mode` has not drafted within `_MAX_MODE_OBS_AGE`."""
+        if not self.supports_chain_mode or self._draft_step_seq <= 0:
+            return False
+        last_rnd = (
+            self._last_chain_draft_round
+            if mode == ProposalMode.CHAIN
+            else self._last_tree_draft_round
         )
-        age = cur_round - obs_round
-        return obs_mask & ((obs_round < 0) | ((age >= 0) & (age <= max_age)))
-
-    def _draft_overflow_cost_vec(
-        self,
-        num_non_draft: int,
-        max_g: int,
-        verify_layout: VerifyLayout,
-        proposal_mode: ProposalMode,
-    ) -> np.ndarray | None:
-        """Per-budget drafter overflow cost for `T = num_non_draft + 0..max_g`."""
-        surface = self._cost_surface
-        if (
-            surface is None
-            or surface.draft_tok_slope_ms <= 0.0
-            or max_g <= 0
-            or (
-                surface.cudagraph_limit > 0
-                and num_non_draft + max_g <= surface.cudagraph_limit
-            )
-        ):
-            return None
-        _, _, _, _, k_d_mode, _, _ = self._resolve_kappas(
-            verify_layout, proposal_mode, True
-        )
-        ts = np.arange(num_non_draft, num_non_draft + max_g + 1, dtype=np.float64)
-        base_ex = float(surface.draft_overflow_tokens(float(num_non_draft)))
-        delta_ex = (
-            np.asarray(surface.draft_overflow_tokens(ts), dtype=np.float64) - base_ex
-        )
-        return (surface.draft_tok_slope_ms * k_d_mode) * np.maximum(0.0, delta_ex)
-
-    def _update_paired_counterfactual_stats(
-        self,
-        slots: np.ndarray,
-        tree_raw: np.ndarray,
-        tree_fresh: np.ndarray,
-        tree_round: np.ndarray,
-        tree_seq: int,
-        chain_raw: np.ndarray,
-        chain_fresh: np.ndarray,
-        chain_round: np.ndarray,
-        chain_seq: int,
-        *,
-        tree_valid_steps: np.ndarray | None = None,
-    ) -> None:
-        """Update per-bank `(d0, beta)` from overlapping fresh `(TREE, CHAIN)` rows."""
-        if (
-            not self.supports_chain_mode
-            or len(slots) == 0
-            or (tree_seq == 0 and chain_seq == 0)
-            or (tree_seq, chain_seq) == self._paired_last_seqs
-        ):
-            return
-        # Pair only disjoint back-to-back steps across a probe or mode switch so
-        # no probe snapshot (e.g. C11 in T10 -> C11 -> T12) is ever reused.
-        pair_min = np.minimum(tree_round, chain_round)
-        pair_max = np.maximum(tree_round, chain_round)
-        both = (
-            tree_fresh
-            & chain_fresh
-            & (tree_round >= 0)
-            & (chain_round >= 0)
-            & (np.abs(tree_round - chain_round) <= 1)
-            & (pair_min > self._paired_last_pair_round)
-        )
-        if not np.any(both):
-            return
-        self._paired_last_seqs = (tree_seq, chain_seq)
-        self._paired_last_pair_round = int(pair_max[both].max())
-        full_k_t = self.num_speculative_steps
-        k_t_in = min(tree_raw.shape[1], full_k_t)
-        k_c = chain_raw.shape[1]
-        if full_k_t <= 0 or k_t_in <= 0 or k_c <= 0:
-            return
-        slot_valid = (
-            np.minimum(tree_valid_steps[slots], k_t_in)
-            if tree_valid_steps is not None
-            else np.full(len(slots), k_t_in, dtype=np.int32)
-        )
-        col_idx = np.arange(full_k_t)[None, :]
-        stoch_mask = self._slot_temp_banks(slots)
-        for bank in (0, 1):
-            if stoch_mask is None:
-                if bank == 1:
-                    continue
-                sel = both
-            else:
-                sel = both & (stoch_mask if bank == 1 else ~stoch_mask)
-            n = int(np.count_nonzero(sel))
-            if n <= 0:
-                continue
-            t_rows = np.zeros((n, full_k_t), dtype=np.float64)
-            t_rows[:, :k_t_in] = tree_raw[sel, :k_t_in]
-            c_rows = chain_raw[sel].astype(np.float64, copy=False)
-            valid_t = col_idx < slot_valid[sel, None]
-            has_col0 = valid_t[:, 0]
-            n0 = int(np.count_nonzero(has_col0))
-            if n0 > 0:
-                decay0 = math.exp(-float(n0) / _SURVIVAL_EMA_HALF_SAMPLES)
-                t0 = np.clip(t_rows[has_col0, 0], _CF_PROB_EPS, 1.0 - _CF_PROB_EPS)
-                c0 = np.clip(c_rows[has_col0, 0], _CF_PROB_EPS, 1.0 - _CF_PROB_EPS)
-                d0_rows = np.log(c0 / (1.0 - c0)) - np.log(t0 / (1.0 - t0))
-                self._paired_d0_sum[bank] = self._paired_d0_sum[bank] * decay0 + float(
-                    d0_rows.sum()
-                )
-                self._paired_d0_cnt[bank] = self._paired_d0_cnt[bank] * decay0 + float(
-                    n0
-                )
-
-            p0 = 0.5 * (t_rows[:, 0] + c_rows[:, 0])
-            phi = np.clip(p0, 0.0, 1.0) * (1.0 - np.clip(p0, 0.0, 1.0))
-            c_ext = np.zeros((n, full_k_t), dtype=np.float64)
-            copy_w = min(k_c, full_k_t)
-            c_ext[:, :copy_w] = c_rows[:, :copy_w]
-            diff = np.where(valid_t, t_rows - c_ext, 0.0)
-            gap = np.where(diff >= 0.0, 1.0 - c_ext, c_ext)
-            num_add = diff.sum(axis=0)
-            den_add = np.where(valid_t, phi[:, None] * gap, 0.0).sum(axis=0)
-            col_counts = valid_t.sum(axis=0).astype(np.float64)
-            col_decay = np.exp(-col_counts / _SURVIVAL_EMA_HALF_SAMPLES)
-            prev_num = self._paired_beta_num[bank]
-            prev_den = self._paired_beta_den[bank]
-            prev_cnt = self._paired_beta_cnt[bank]
-            if (
-                prev_num is None
-                or prev_den is None
-                or prev_cnt is None
-                or len(prev_num) != full_k_t
-            ):
-                self._paired_beta_num[bank] = num_add
-                self._paired_beta_den[bank] = den_add
-                self._paired_beta_cnt[bank] = col_counts
-            else:
-                self._paired_beta_num[bank] = prev_num * col_decay + num_add
-                self._paired_beta_den[bank] = prev_den * col_decay + den_add
-                self._paired_beta_cnt[bank] = prev_cnt * col_decay + col_counts
-
-    def _estimate_paired_counterfactual(
-        self,
-        slots: np.ndarray,
-        obs_surv: np.ndarray,
-        target_width: int,
-        *,
-        to_tree: bool,
-    ) -> np.ndarray | None:
-        """Apply paired structural counterfactual transfer per temperature bank."""
-        has_b0 = self._paired_d0_cnt[0] > 0.0 and self._paired_beta_num[0] is not None
-        has_b1 = self._paired_d0_cnt[1] > 0.0 and self._paired_beta_num[1] is not None
-        if not has_b0 and not has_b1:
-            return None
-
-        def _bank_params(bank: int) -> tuple[float, np.ndarray]:
-            use_b = (
-                bank
-                if (
-                    self._paired_d0_cnt[bank] > 0.0
-                    and self._paired_beta_num[bank] is not None
-                )
-                else (1 - bank)
-            )
-            num = self._paired_beta_num[use_b]
-            den = self._paired_beta_den[use_b]
-            cnt = self._paired_beta_cnt[use_b]
-            assert num is not None and den is not None and cnt is not None
-            d0 = self._paired_d0_sum[use_b] / (
-                self._paired_d0_cnt[use_b] + _CF_D0_PRIOR
-            )
-            raw_beta = np.where(den > 0.0, num / np.maximum(den, 1e-3), 0.0)
-            beta = np.clip(
-                raw_beta * (cnt / (cnt + 1.0)), -_CF_BETA_CLAMP, _CF_BETA_CLAMP
-            )
-            return d0, beta
-
-        stoch_mask = self._slot_temp_banks(slots)
-        if stoch_mask is None or not bool(np.any(stoch_mask)):
-            d0, beta = _bank_params(0)
-            return estimate_counterfactual_survival(
-                obs_surv, target_width, to_tree=to_tree, d0=d0, beta=beta
-            )
-        if bool(np.all(stoch_mask)):
-            d0, beta = _bank_params(1)
-            return estimate_counterfactual_survival(
-                obs_surv, target_width, to_tree=to_tree, d0=d0, beta=beta
-            )
-        out = np.empty((len(slots), target_width), dtype=np.float32)
-        for bank, sel in ((0, ~stoch_mask), (1, stoch_mask)):
-            d0, beta = _bank_params(bank)
-            out[sel] = estimate_counterfactual_survival(
-                obs_surv[sel], target_width, to_tree=to_tree, d0=d0, beta=beta
-            )
-        return out
-
-    def _fill_and_blend_bank_aware(
-        self,
-        raw: np.ndarray,
-        eff_obs: np.ndarray,
-        slots: np.ndarray,
-        mode: ProposalMode,
-        cold_prior: np.ndarray,
-        *,
-        valid_cols: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, int]:
-        """Fill unobserved rows and blend B=1 using temperature-bank EMAs."""
-        stoch_mask = self._slot_temp_banks(slots)
-        is_mixed = (
-            stoch_mask is not None
-            and bool(np.any(stoch_mask))
-            and not bool(np.all(stoch_mask))
-        )
-        if not is_mixed:
-            is_stoch = stoch_mask is not None and bool(stoch_mask[0])
-            ema = self._mode_ema_for_bank(mode, stoch=is_stoch)
-            surv, num_obs = fill_unobserved_survival(
-                raw, eff_obs, ema, cold_prior, valid_cols=valid_cols, monotone=True
-            )
-            if valid_cols is not None:
-                surv = np.where(valid_cols, surv, 0.0)
-            if len(slots) == 1 and ema is not None:
-                ema_mono = np.minimum.accumulate(ema[: surv.shape[1]])
-                blended = (
-                    _B1_EMA_BLEND_WEIGHT * surv
-                    + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema_mono[None, :]
-                )
-                surv = (
-                    np.where(valid_cols, blended, 0.0)
-                    if valid_cols is not None
-                    else blended
-                ).astype(np.float32)
-            return surv, num_obs
-        assert stoch_mask is not None
-        out = np.empty_like(raw, dtype=np.float32)
-        total_obs = 0
-        for is_stoch, sel in ((False, ~stoch_mask), (True, stoch_mask)):
-            ema = self._mode_ema_for_bank(mode, stoch=is_stoch)
-            vc_sub = valid_cols[sel] if valid_cols is not None else None
-            sub_surv, sub_obs = fill_unobserved_survival(
-                raw[sel],
-                eff_obs[sel],
-                ema,
-                cold_prior,
-                valid_cols=vc_sub,
-                monotone=True,
-            )
-            if vc_sub is not None:
-                sub_surv = np.where(vc_sub, sub_surv, 0.0)
-            out[sel] = sub_surv
-            total_obs += sub_obs
-        return out, total_obs
+        return (self._draft_step_seq - last_rnd) > _MAX_MODE_OBS_AGE
 
     def _get_mode_survival_matrix(
         self,
@@ -2729,60 +2455,101 @@ class AdaptiveVerificationManager:
         mode: ProposalMode,
         width: int,
         *,
-        require_fresh: bool = False,
+        mode_stale: bool = False,
     ) -> tuple[np.ndarray, int]:
-        """Return read-only `(survival[B, width], num_observed_slots)` matching
-        admission's masking, unobserved imputation, and B=1 EMA blending."""
+        """Return `(survival[B, width], num_observed_slots)` matching
+        admission's masking, unobserved imputation, and B=1 EMA blending,
+        folding any newly completed async D2H snapshot into the mode EMA."""
         if width <= 0 or len(slots) == 0:
             return np.zeros((len(slots), max(0, width)), dtype=np.float32), 0
         if mode == ProposalMode.CHAIN and self.supports_chain_mode:
-            raw_src, obs_mask, obs_round, _ = (
-                self._read_stale_chain_snapshot_with_round(slots, width)
+            raw_src, obs_mask, snap_seq = self._read_stale_chain_snapshot_with_seq(
+                slots, width
             )
             raw = sanitize_probabilities(raw_src)
-            eff_obs = (
-                self._is_obs_fresh(obs_mask, obs_round) if require_fresh else obs_mask
-            )
             c_cold = (
                 self._chain_cold_prior
                 if self._chain_cold_prior is not None
                 else _COLD_PRIOR_BASE ** np.arange(1, width + 1, dtype=np.float32)
             )
-            return self._fill_and_blend_bank_aware(
-                raw, eff_obs, slots, ProposalMode.CHAIN, c_cold
+            if (
+                not mode_stale
+                and snap_seq > self._chain_mean_survival_ema_seq
+                and width == self.chain_num_drafts
+                and obs_mask.any()
+            ):
+                (
+                    self._chain_mean_survival_ema,
+                    self._chain_mean_survival_ema_count,
+                    self._chain_mean_survival_ema_seq,
+                ) = self._fold_survival_ema(
+                    raw,
+                    np.broadcast_to(obs_mask[:, None], raw.shape),
+                    self._chain_mean_survival_ema,
+                    self._chain_mean_survival_ema_count,
+                    self._chain_mean_survival_ema_seq,
+                    snap_seq,
+                    c_cold,
+                )
+            eff_obs = np.zeros(len(slots), dtype=np.bool_) if mode_stale else obs_mask
+            surv, num_obs = fill_unobserved_survival(
+                raw, eff_obs, self._chain_mean_survival_ema, c_cold, monotone=True
             )
+            if len(slots) == 1 and self._chain_mean_survival_ema is not None:
+                ema_mono = np.minimum.accumulate(self._chain_mean_survival_ema[:width])
+                surv = (
+                    _B1_EMA_BLEND_WEIGHT * surv
+                    + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema_mono[None, :]
+                ).astype(np.float32)
+            return surv, num_obs
 
-        raw_tree, obs_opt, obs_round, nd_opt, vs_entry, _ = (
-            self._read_stale_tree_snapshot_with_round(slots)
+        surv, obs_opt, slot_valid, _, snap_seq = self._prepare_tree_survival_with_seq(
+            slots, max_steps=width
         )
-        eff_cap = min(int(width), self.num_speculative_steps)
-        if vs_entry is None:
-            slot_valid = np.full(len(slots), eff_cap, dtype=np.int32)
-        else:
-            slot_valid = np.minimum(vs_entry[slots], eff_cap)
-        eff_w = int(slot_valid.max(initial=0))
-        eff_obs = self._is_obs_fresh(obs_opt, obs_round) if require_fresh else obs_opt
-        if eff_w <= 0:
+        eff_w = surv.shape[1]
+        if eff_w == 0:
+            eff_obs = np.zeros(len(slots), dtype=np.bool_) if mode_stale else obs_opt
             return np.zeros((len(slots), width), dtype=np.float32), int(
                 np.count_nonzero(eff_obs)
             )
-        clean = sanitize_probabilities(raw_tree[:, :eff_w])
-        if self._undrafted is not None and nd_opt is not None:
-            clean = fill_undrafted(
-                clean, nd_opt, self._undrafted.mean(slots)[:, :eff_w]
-            )
         valid_cols = np.arange(eff_w)[None, :] < slot_valid[:, None]
-        clean = np.where(valid_cols, clean, 0.0)
-        if not self.is_tree_mode:
-            clean = np.cumprod(clean, axis=1, dtype=np.float32)
-        surv, num_obs = self._fill_and_blend_bank_aware(
-            clean,
+        if (
+            not mode_stale
+            and snap_seq > self._mean_survival_ema_seq
+            and eff_w == self.num_speculative_steps
+            and obs_opt.any()
+        ):
+            (
+                self._mean_survival_ema,
+                self._mean_survival_ema_count,
+                self._mean_survival_ema_seq,
+            ) = self._fold_survival_ema(
+                surv,
+                valid_cols & obs_opt[:, None],
+                self._mean_survival_ema,
+                self._mean_survival_ema_count,
+                self._mean_survival_ema_seq,
+                snap_seq,
+                self._cold_prior_val(),
+            )
+        eff_obs = np.zeros(len(slots), dtype=np.bool_) if mode_stale else obs_opt
+        surv, num_obs = fill_unobserved_survival(
+            surv,
             eff_obs,
-            slots,
-            ProposalMode.TREE,
+            self._mean_survival_ema,
             self._cold_prior_val(),
             valid_cols=valid_cols,
+            monotone=True,
         )
+        surv = np.where(valid_cols, surv, 0.0)
+        if len(slots) == 1 and self._mean_survival_ema is not None:
+            ema_mono = np.minimum.accumulate(self._mean_survival_ema[:eff_w])
+            surv = np.where(
+                valid_cols,
+                _B1_EMA_BLEND_WEIGHT * surv
+                + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema_mono[None, :],
+                0.0,
+            ).astype(np.float32)
         if eff_w < width:
             padded = np.zeros((len(slots), width), dtype=np.float32)
             padded[:, :eff_w] = surv
@@ -3126,13 +2893,6 @@ class AdaptiveVerificationManager:
                 use_ordinary_zero=(True if is_chain else not force_tree_zero),
                 verify_layout=eff_layout,
                 proposal_mode=proposal_mode,
-                draft_target_tokens=ctx.verify_non_draft,
-            )
-            d_overflow = self._draft_overflow_cost_vec(
-                ctx.verify_non_draft, max_g, eff_layout, proposal_mode
-            )
-            d_ms_arg: float | np.ndarray = (
-                d_ms + d_overflow if d_overflow is not None else d_ms
             )
             if (
                 not is_chain
@@ -3173,7 +2933,7 @@ class AdaptiveVerificationManager:
                 ctx.num_sampling_reqs,
                 max_g,
                 v_score_ms,
-                d_ms_arg,
+                d_ms,
                 commit_fn=commit_fn,
                 compute_rate_ub=self._dp_size == 1 and compute_rate_ub,
             )
@@ -3194,7 +2954,6 @@ class AdaptiveVerificationManager:
                 kappa_draft=k_d_mode,
                 kappa_draft_ctx=k_dc_mode,
                 context_lens=ctx.draft_ctx_lens,
-                num_target_tokens=ctx.verify_non_draft,
             )
         else:
             _, d_ms, _ = self._estimate_step_costs(
@@ -3217,12 +2976,16 @@ class AdaptiveVerificationManager:
         legal_mask: int,
         need_cold_chain_probe: bool,
         need_cold_tree_probe: bool,
+        need_cold_skip_probe: bool = False,
+        inc_mode: ProposalMode = ProposalMode.TREE,
         max_chain_g: int,
         max_tree_g: int,
         y_chain: float,
         w_chain: float,
         y_tree: float,
         w_tree: float,
+        y_skip: float = 0.0,
+        w_skip: float = 0.0,
         max_chain_rate_ub: float,
         max_tree_rate_ub: float,
     ) -> int:
@@ -3258,6 +3021,17 @@ class AdaptiveVerificationManager:
             )
         ):
             return int(ProposalMode.TREE)
+        if need_cold_skip_probe and (legal_mask & MODE_BIT_SKIP) and w_skip > 0.0:
+            inc_rate = (
+                (y_tree / w_tree)
+                if inc_mode == ProposalMode.TREE and w_tree > 0.0
+                else ((y_chain / w_chain) if w_chain > 0.0 else 0.0)
+            )
+            r_skip = y_skip / w_skip
+            if inc_rate <= 0.0 or (
+                r_skip * _SKIP_TIMING_PROBE_COMPETITIVE_MULT >= inc_rate
+            ):
+                return int(ProposalMode.SKIP)
         return -1
 
     def prepare_mode_forecast(
@@ -3365,41 +3139,14 @@ class AdaptiveVerificationManager:
         k_tree_eff = min(
             self.num_speculative_steps, int(ctx.num_spec_tokens_to_schedule)
         )
-        # 2) CHAIN and 3) TREE — read fresh survival snapshots, fold any
-        # overlapping fresh `(TREE, CHAIN)` rows into paired structural
-        # calibration, and transfer live batch difficulty onto an unobserved or
-        # stale sibling for all `B >= 1` without incumbent bias.
-        raw_tree_obs = 0
-        raw_chain_obs = 0
-        if self.supports_chain_mode:
-            t_raw, t_obs, t_rnd, _, t_vs, t_seq = (
-                self._read_stale_tree_snapshot_with_round(ctx.samp_slots)
-            )
-            c_raw, c_obs, c_rnd, c_seq = self._read_stale_chain_snapshot_with_round(
-                ctx.samp_slots, self.chain_num_drafts
-            )
-            raw_tree_obs = int(np.count_nonzero(t_obs))
-            raw_chain_obs = int(np.count_nonzero(c_obs))
-            if self.num_speculative_steps > 0 and self.chain_num_drafts > 0:
-                self._update_paired_counterfactual_stats(
-                    ctx.samp_slots,
-                    sanitize_probabilities(t_raw),
-                    self._is_obs_fresh(t_obs, t_rnd),
-                    t_rnd,
-                    t_seq,
-                    sanitize_probabilities(c_raw),
-                    self._is_obs_fresh(c_obs, c_rnd),
-                    c_rnd,
-                    c_seq,
-                    tree_valid_steps=t_vs,
-                )
-
+        chain_stale = self._is_mode_snapshot_stale(ProposalMode.CHAIN)
+        tree_stale = self._is_mode_snapshot_stale(ProposalMode.TREE)
         chain_surv_obs = (
             self._get_mode_survival_matrix(
                 ctx.samp_slots,
                 ProposalMode.CHAIN,
                 k_chain_eff,
-                require_fresh=self.supports_chain_mode,
+                mode_stale=chain_stale,
             )
             if chain_legal
             else None
@@ -3409,85 +3156,32 @@ class AdaptiveVerificationManager:
                 ctx.samp_slots,
                 ProposalMode.TREE,
                 k_tree_eff,
-                require_fresh=self.supports_chain_mode,
+                mode_stale=tree_stale,
             )
             if tree_legal
             else None
         )
-        chain_well_obs = (
-            chain_surv_obs is not None and chain_surv_obs[1] * 2 >= num_sampling_reqs
-        )
-        tree_well_obs = (
-            tree_surv_obs is not None and tree_surv_obs[1] * 2 >= num_sampling_reqs
-        )
-        if chain_surv_obs is not None and tree_surv_obs is not None:
-            # Always evaluate the inactive mode counterfactually from the live
-            # active mode once paired calibration is populated; never pit a live
-            # incumbent snapshot against an out-of-phase frozen probe snapshot.
-            if inc_mode == ProposalMode.TREE and tree_well_obs:
-                cf_chain = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    tree_surv_obs[0],
-                    k_chain_eff,
-                    to_tree=False,
+        if (
+            chain_surv_obs is not None
+            and tree_surv_obs is not None
+            and num_sampling_reqs > 1
+        ):
+            chain_well_obs = chain_surv_obs[1] * 2 >= num_sampling_reqs
+            tree_well_obs = tree_surv_obs[1] * 2 >= num_sampling_reqs
+            if tree_well_obs and not chain_well_obs:
+                chain_surv_obs = (
+                    self._transfer_dispersion_mean_preserving(
+                        tree_surv_obs[0], chain_surv_obs[0]
+                    ),
+                    chain_surv_obs[1],
                 )
-                if cf_chain is not None:
-                    chain_surv_obs = (cf_chain, chain_surv_obs[1])
-                elif not chain_well_obs and num_sampling_reqs > 1:
-                    chain_surv_obs = (
-                        self._transfer_dispersion_mean_preserving(
-                            tree_surv_obs[0], chain_surv_obs[0]
-                        ),
-                        chain_surv_obs[1],
-                    )
-            elif inc_mode == ProposalMode.CHAIN and chain_well_obs:
-                cf_tree = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    chain_surv_obs[0],
-                    k_tree_eff,
-                    to_tree=True,
-                )
-                if cf_tree is not None:
-                    tree_surv_obs = (cf_tree, tree_surv_obs[1])
-                elif not tree_well_obs and num_sampling_reqs > 1:
-                    tree_surv_obs = (
-                        self._transfer_dispersion_mean_preserving(
-                            chain_surv_obs[0], tree_surv_obs[0]
-                        ),
-                        tree_surv_obs[1],
-                    )
-            elif tree_well_obs and not chain_well_obs:
-                cf_chain = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    tree_surv_obs[0],
-                    k_chain_eff,
-                    to_tree=False,
-                )
-                if cf_chain is not None:
-                    chain_surv_obs = (cf_chain, chain_surv_obs[1])
-                elif num_sampling_reqs > 1:
-                    chain_surv_obs = (
-                        self._transfer_dispersion_mean_preserving(
-                            tree_surv_obs[0], chain_surv_obs[0]
-                        ),
-                        chain_surv_obs[1],
-                    )
             elif chain_well_obs and not tree_well_obs:
-                cf_tree = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    chain_surv_obs[0],
-                    k_tree_eff,
-                    to_tree=True,
+                tree_surv_obs = (
+                    self._transfer_dispersion_mean_preserving(
+                        chain_surv_obs[0], tree_surv_obs[0]
+                    ),
+                    tree_surv_obs[1],
                 )
-                if cf_tree is not None:
-                    tree_surv_obs = (cf_tree, tree_surv_obs[1])
-                elif num_sampling_reqs > 1:
-                    tree_surv_obs = (
-                        self._transfer_dispersion_mean_preserving(
-                            chain_surv_obs[0], tree_surv_obs[0]
-                        ),
-                        tree_surv_obs[1],
-                    )
 
         y_chain, w_chain, max_chain_rate_ub, chain_obs, max_chain_g = (
             self._score_forecast_mode(
@@ -3512,37 +3206,58 @@ class AdaptiveVerificationManager:
 
         # Do not skip cold prompts before at least one active mode has observed
         # acceptance data (unless explicitly forced via VLLM_SPEC_DECODE_MODE
-        # or SKIP is the sole remaining executable mode). Use ever-observed
-        # slot coverage so freshness expiration never evicts an active SKIP.
-        ever_obs = (
-            max(raw_tree_obs, raw_chain_obs, tree_obs, chain_obs)
-            if self.supports_chain_mode
-            else max(tree_obs, chain_obs)
-        )
+        # or SKIP is the sole remaining executable mode).
         if (
             self._forced_proposal_mode != ProposalMode.SKIP
-            and ever_obs * 2 < num_sampling_reqs
+            and max(tree_obs, chain_obs) * 2 < num_sampling_reqs
             and (legal_mask & ~MODE_BIT_SKIP) != 0
         ):
             legal_mask &= ~MODE_BIT_SKIP
 
+        has_skip_draft_probes = bool(
+            self._cost_surface is not None and self._cost_surface.has_skip_draft_probes
+        )
+        skip_probe_ready = (
+            (self._mode_policy_state.cold_probed_mask & MODE_BIT_SKIP) == 0
+            or self._mode_policy_state.steps_in_incumbent + 1
+            >= self._mode_policy_state.probe_interval
+        )
+        need_cold_skip_probe = (
+            self.supports_chain_mode
+            and inc_mode != ProposalMode.SKIP
+            and skip_probe_ready
+            and not (
+                self._zero_full_timed
+                and (self._skip_draft_timed or not has_skip_draft_probes)
+            )
+            and self._live_step_count > _LIVE_EMA_WARMUP_STEPS
+            and ctx.verify_use_cg
+            and (
+                self._cudagraph_limit <= 0
+                or ctx.verify_non_draft <= self._cudagraph_limit
+            )
+        )
         probe_req = self._select_cold_start_probe_mode(
             legal_mask=legal_mask,
             need_cold_chain_probe=need_cold_chain_probe,
             need_cold_tree_probe=need_cold_tree_probe,
+            need_cold_skip_probe=need_cold_skip_probe,
+            inc_mode=inc_mode,
             max_chain_g=max_chain_g,
             max_tree_g=max_tree_g,
             y_chain=y_chain,
             w_chain=w_chain,
             y_tree=y_tree,
             w_tree=w_tree,
+            y_skip=ctx.y_skip,
+            w_skip=ctx.w_skip,
             max_chain_rate_ub=max_chain_rate_ub,
             max_tree_rate_ub=max_tree_rate_ub,
         )
         # Gate futile steady-state periodic probes: if every legal non-SKIP
         # alternative's 100%-acceptance rate_ub cannot clear hysteresis against
         # the incumbent, emit PROBE_REQUEST_DOMINATED to skip wasted probe steps.
-        if probe_req == -1 and self._dp_size == 1:
+        if probe_req == -1:
             inc_rate = (
                 (y_tree / w_tree)
                 if inc_mode == ProposalMode.TREE and w_tree > 0.0
@@ -3558,11 +3273,47 @@ class AdaptiveVerificationManager:
             if tree_legal and inc_mode != ProposalMode.TREE:
                 alt_ubs.append(max_tree_rate_ub)
             if (
-                alt_ubs
+                self._dp_size == 1
+                and alt_ubs
                 and inc_rate > 0.0
                 and max(alt_ubs) <= _SKIP_DRAFTS_HYSTERESIS * inc_rate
             ):
                 probe_req = PROBE_REQUEST_DOMINATED
+            elif num_sampling_reqs > 1 and self.supports_chain_mode:
+                # When a brand-new multi-request batch arrives with zero slots
+                # ever observed in the alternative mode, request a refresh so
+                # backed-off B=1 probe intervals do not starve regime switches.
+                if (
+                    inc_mode == ProposalMode.TREE
+                    and chain_legal
+                    and max_chain_g > 0
+                    and self._chain_graded
+                    and chain_obs == 0
+                    and tree_obs * 2 >= num_sampling_reqs
+                    and self._chain_ring is not None
+                    and not bool(self._chain_ring.gpu_observed[ctx.samp_slots].any())
+                    and y_chain * w_tree <= _SKIP_DRAFTS_HYSTERESIS * y_tree * w_chain
+                    and (
+                        self._dp_size > 1
+                        or max_chain_rate_ub > _SKIP_DRAFTS_HYSTERESIS * inc_rate
+                    )
+                ):
+                    probe_req = int(ProposalMode.CHAIN)
+                elif (
+                    inc_mode == ProposalMode.CHAIN
+                    and tree_legal
+                    and max_tree_g > 0
+                    and self._tree_graded
+                    and tree_obs == 0
+                    and chain_obs * 2 >= num_sampling_reqs
+                    and not bool(self._gpu_confidence_observed[ctx.samp_slots].any())
+                    and y_tree * w_chain <= _SKIP_DRAFTS_HYSTERESIS * y_chain * w_tree
+                    and (
+                        self._dp_size > 1
+                        or max_tree_rate_ub > _SKIP_DRAFTS_HYSTERESIS * inc_rate
+                    )
+                ):
+                    probe_req = int(ProposalMode.TREE)
         return _finish(
             (
                 1,
@@ -3665,7 +3416,9 @@ class AdaptiveVerificationManager:
             else (budget.is_probe_verify if budget is not None else False)
         )
         req_sched_width = max(0, int(num_spec_tokens_to_schedule))
-        if agreed_mode == ProposalMode.SKIP:
+        if agreed_mode == ProposalMode.SKIP or (
+            self._dp_size == 1 and req_sched_width == 0
+        ):
             eff_mode = ProposalMode.SKIP
             proposal_width = 0
             publish_width = 0
@@ -3850,29 +3603,46 @@ class AdaptiveVerificationManager:
                 and batch_desc.cg_mode != CUDAGraphMode.NONE
                 else input_batch.num_reqs
             )
+            plan_prop_mode = (
+                verification_plan.proposal_mode
+                if verification_plan is not None
+                else None
+            )
+            full_mode_steps = (
+                self.chain_num_drafts
+                if (plan_prop_mode == ProposalMode.CHAIN and self.supports_chain_mode)
+                else self.num_speculative_steps
+            )
+            eff_skipped = (
+                verification_plan.skip_drafts
+                if verification_plan is not None
+                else (
+                    dp_sync_state.skip_drafts
+                    if dp_sync_state is not None
+                    else (
+                        scheduler_skip_drafts
+                        or av_skip_drafts
+                        or int(num_spec_tokens_to_schedule) <= 0
+                    )
+                )
+            )
+            shortened_draft = (
+                not eff_skipped
+                and plan_prop_mode != ProposalMode.SKIP
+                and 0 < int(num_spec_tokens_to_schedule) < full_mode_steps
+            )
             self.record_live_verify_start(
                 num_reqs=live_num_reqs,
                 num_tokens=live_num_tokens,
-                skipped_drafts=(
-                    verification_plan.skip_drafts
-                    if verification_plan is not None
-                    else (
-                        dp_sync_state.skip_drafts
-                        if dp_sync_state is not None
-                        else (scheduler_skip_drafts or av_skip_drafts)
-                    )
-                ),
+                skipped_drafts=eff_skipped,
+                shortened_draft=shortened_draft,
                 context_lens=input_batch.num_computed_tokens_np,
                 draft_context_lens=(
                     input_batch.num_computed_tokens_np + self.num_bonus_tokens
                 ),
                 tree_verify=tree_verify,
                 verify_layout=plan_layout,
-                proposal_mode=(
-                    verification_plan.proposal_mode
-                    if verification_plan is not None
-                    else None
-                ),
+                proposal_mode=plan_prop_mode,
                 is_full_cudagraph=is_full_cg,
                 defer_proposal_plan=defer_proposal_plan,
             )
@@ -3923,13 +3693,16 @@ class AdaptiveVerificationManager:
         self.set_draft_availability(slots_np, eff_width)
         if eff_width > 0:
             assert confidence_probs is not None
-            self._active_draft_round += 1
+            self._draft_step_seq += 1
+            if eff_mode == ProposalMode.CHAIN and self.supports_chain_mode:
+                self._last_chain_draft_round = self._draft_step_seq
+            else:
+                self._last_tree_draft_round = self._draft_step_seq
             self.record_confidences(
                 confidence_probs,
                 input_batch,
                 num_written_steps=eff_width,
                 proposal_mode=eff_mode,
-                serving_round=self._active_draft_round,
             )
 
     def should_skip_next_drafts(
@@ -4039,20 +3812,14 @@ class AdaptiveVerificationManager:
         if max_valid <= 0:
             return False, self._skip_enter_streak, 1, False, False, False
         valid_cols = np.arange(max_valid)[None, :] < slot_valid[:, None]
-        if len(slots) == 1:
-            stoch_mask = self._slot_temp_banks(slots)
-            ema_src = self._mode_ema_for_bank(
-                ProposalMode.TREE,
-                stoch=bool(stoch_mask is not None and stoch_mask[0]),
+        if len(slots) == 1 and self._mean_survival_ema is not None:
+            ema = np.minimum.accumulate(self._mean_survival_ema[:max_valid])
+            survival = np.where(
+                valid_cols,
+                _B1_EMA_BLEND_WEIGHT * survival
+                + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema[None, :],
+                0.0,
             )
-            if ema_src is not None:
-                ema = np.minimum.accumulate(ema_src[:max_valid])
-                survival = np.where(
-                    valid_cols,
-                    _B1_EMA_BLEND_WEIGHT * survival
-                    + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema[None, :],
-                    0.0,
-                )
         num_obs = int(np.count_nonzero(obs_mask))
         if num_obs * 2 < len(slots):
             return (
@@ -4129,7 +3896,6 @@ class AdaptiveVerificationManager:
         *,
         num_written_steps: int | None = None,
         proposal_mode: ProposalMode | None = None,
-        serving_round: int | None = None,
     ) -> None:
         """Publish this step's raw confidences and kick off async D2H copy."""
         num_reqs = input_batch.num_reqs
@@ -4139,11 +3905,6 @@ class AdaptiveVerificationManager:
             + _non_draft_scheduled_tokens(input_batch)
             >= input_batch.prefill_len_np
         ]
-        eff_round = (
-            int(serving_round)
-            if serving_round is not None
-            else (self._active_draft_round if self._active_draft_round > 0 else -1)
-        )
 
         if self.supports_chain_mode and proposal_mode == ProposalMode.CHAIN:
             assert self._chain_ring is not None
@@ -4157,7 +3918,6 @@ class AdaptiveVerificationManager:
                 obs_idx,
                 self._copy_stream,
                 self.req_states.device,
-                serving_round=eff_round,
             )
             return
 
@@ -4167,10 +3927,6 @@ class AdaptiveVerificationManager:
             if num_written_steps is None
             else max(0, min(int(num_written_steps), self.num_speculative_steps))
         )
-        self._gpu_valid_steps[idx_np] = written
-        self._gpu_confidence_observed[obs_idx] = True
-        if eff_round >= 0 and len(self._gpu_obs_round) > 0:
-            self._gpu_obs_round[obs_idx] = eff_round
 
         n_slots = len(self._stale_confidences)
         write_idx = -1
@@ -4185,8 +3941,11 @@ class AdaptiveVerificationManager:
                 break
         if write_idx < 0:
             # All ring slots are still in flight on the copy stream; skip this
-            # advisory host copy instead of stalling the host on GPU work.
+            # advisory host copy instead of stalling the host on GPU work, and
+            # leave observed markers unchanged until a copy is scheduled.
             return
+        self._gpu_valid_steps[idx_np] = written
+        self._gpu_confidence_observed[obs_idx] = True
         self._stale_idx = (write_idx + 1) % n_slots
 
         write_slot = self._stale_confidences[write_idx]
@@ -4198,8 +3957,6 @@ class AdaptiveVerificationManager:
             self._stale_slots[write_idx] = idx_np.copy()
         self._stale_valid_steps[write_idx][:] = self._gpu_valid_steps
         self._stale_observed[write_idx][:] = self._gpu_confidence_observed
-        if write_idx < len(self._stale_obs_round) and len(self._gpu_obs_round) > 0:
-            self._stale_obs_round[write_idx][:] = self._gpu_obs_round
 
         current_stream = torch.accelerator.current_stream(self.req_states.device)
         self._copy_stream.wait_stream(current_stream)
@@ -4215,6 +3972,48 @@ class AdaptiveVerificationManager:
         if write_idx < len(self._stale_write_seq):
             self._stale_write_seq[write_idx] = self._stale_seq_counter
 
+    @staticmethod
+    def _fold_survival_ema(
+        survival: np.ndarray,
+        valid_obs: np.ndarray,
+        ema: np.ndarray | None,
+        ema_count: np.ndarray | None,
+        last_ema_seq: int,
+        snap_seq: int,
+        cold_prior: np.ndarray,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, int]:
+        """Fold fresh observed survival rows into a sample-count-weighted EMA."""
+        is_fresh = snap_seq == 0 or snap_seq > last_ema_seq
+        if not (is_fresh and survival.shape[0] > 0 and valid_obs.any()):
+            return ema, ema_count, last_ema_seq
+        col_counts = valid_obs.sum(axis=0).astype(np.float64)
+        col_sums = np.where(valid_obs, survival, 0.0).sum(axis=0, dtype=np.float64)
+        if ema is None or ema_count is None:
+            new_count = col_counts
+            new_ema = np.where(
+                col_counts > 0.0,
+                col_sums / np.maximum(col_counts, 1.0),
+                cold_prior,
+            )
+        else:
+            # Sample-count exponential forgetting prevents a few draining B=1
+            # straggler steps from erasing a large-batch population average
+            # while still adapting immediately when a fresh large batch lands.
+            decay = np.exp(-col_counts / _SURVIVAL_EMA_HALF_SAMPLES)
+            decayed_n = ema_count * decay
+            new_count = decayed_n + col_counts
+            new_ema = np.where(
+                col_counts > 0.0,
+                (decayed_n * ema.astype(np.float64) + col_sums)
+                / np.maximum(new_count, 1.0),
+                ema.astype(np.float64),
+            )
+        return (
+            new_ema.astype(np.float32),
+            new_count,
+            max(last_ema_seq, snap_seq),
+        )
+
     def _update_survival_ema_and_blend(
         self,
         survival: np.ndarray,
@@ -4229,34 +4028,15 @@ class AdaptiveVerificationManager:
         obs_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, int]:
         """Update sample-count-weighted survival EMA, fill unobserved, blend B=1."""
-        is_fresh = snap_seq == 0 or snap_seq > last_ema_seq
-        if is_fresh and survival.shape[0] > 0 and valid_obs.any():
-            col_counts = valid_obs.sum(axis=0).astype(np.float64)
-            col_sums = np.where(valid_obs, survival, 0.0).sum(axis=0, dtype=np.float64)
-            if ema is None or ema_count is None:
-                new_count = col_counts
-                new_ema = np.where(
-                    col_counts > 0.0,
-                    col_sums / np.maximum(col_counts, 1.0),
-                    cold_prior,
-                )
-            else:
-                # Sample-count exponential forgetting prevents a few draining B=1
-                # straggler steps from erasing a large-batch population average
-                # while still adapting immediately when a fresh large batch lands.
-                decay = np.exp(-col_counts / _SURVIVAL_EMA_HALF_SAMPLES)
-                decayed_n = ema_count * decay
-                new_count = decayed_n + col_counts
-                new_ema = np.where(
-                    col_counts > 0.0,
-                    (decayed_n * ema.astype(np.float64) + col_sums)
-                    / np.maximum(new_count, 1.0),
-                    ema.astype(np.float64),
-                )
-            ema = new_ema.astype(np.float32)
-            ema_count = new_count
-            if snap_seq > last_ema_seq:
-                last_ema_seq = snap_seq
+        ema, ema_count, last_ema_seq = self._fold_survival_ema(
+            survival,
+            valid_obs,
+            ema,
+            ema_count,
+            last_ema_seq,
+            snap_seq,
+            cold_prior,
+        )
         # Replace unobserved rows whenever real observations, a calibrated EMA,
         # or a recorded ring snapshot (`snap_seq > 0`) exist; skip when
         # `snap_seq == 0` with no observations/EMA (fresh buffer already holds
@@ -4328,77 +4108,29 @@ class AdaptiveVerificationManager:
             # forecast routes subsequent steps to legal ORDINARY_CHAIN / SKIP.
             scheduled_drafts = np.zeros_like(scheduled_drafts)
             incoming_layout = VerifyLayout.ORDINARY_ZERO
+        elif incoming_layout == VerifyLayout.ORDINARY_CHAIN:
+            # Cap linear/fallback chain drafts by deterministic remaining output
+            # tokens (never applied to branching TREE width, where total nodes
+            # exceed tree depth).
+            min_out_arr = getattr(self.req_states, "min_num_output_tokens", None)
+            max_seq_arr = getattr(self.req_states, "max_seq_len", None)
+            prompt_len_buf = getattr(self.req_states, "prompt_len", None)
+            if (
+                min_out_arr is not None
+                and max_seq_arr is not None
+                and prompt_len_buf is not None
+            ):
+                max_tokens = max_seq_arr[slots] - prompt_len_buf.np[slots]
+                remaining_output = np.maximum(0, max_tokens - min_out_arr[slots])
+                max_useful_drafts = np.maximum(
+                    0, remaining_output - self.num_bonus_tokens
+                )
+                scheduled_drafts = np.minimum(
+                    scheduled_drafts, max_useful_drafts
+                ).astype(np.int32, copy=False)
+                if int(scheduled_drafts.sum()) == 0:
+                    incoming_layout = VerifyLayout.ORDINARY_ZERO
         return scheduled_drafts, incoming_layout
-
-    def _update_mode_bank_ema(
-        self,
-        *,
-        is_chain: bool,
-        is_stoch: bool,
-        survival: np.ndarray,
-        valid_obs: np.ndarray,
-        valid_cols: np.ndarray,
-        num_draft_reqs: int,
-        snap_seq: int,
-        cold_prior: np.ndarray,
-        obs_mask: np.ndarray,
-    ) -> np.ndarray:
-        """Update one `(mode, temp_bank)` survival EMA and return filled matrix."""
-        if is_chain:
-            if is_stoch:
-                ema, cnt, seq = (
-                    self._chain_mean_survival_ema_stoch,
-                    self._chain_mean_survival_ema_stoch_count,
-                    self._chain_mean_survival_ema_stoch_seq,
-                )
-            else:
-                ema, cnt, seq = (
-                    self._chain_mean_survival_ema,
-                    self._chain_mean_survival_ema_count,
-                    self._chain_mean_survival_ema_seq,
-                )
-        elif is_stoch:
-            ema, cnt, seq = (
-                self._mean_survival_ema_stoch,
-                self._mean_survival_ema_stoch_count,
-                self._mean_survival_ema_stoch_seq,
-            )
-        else:
-            ema, cnt, seq = (
-                self._mean_survival_ema,
-                self._mean_survival_ema_count,
-                self._mean_survival_ema_seq,
-            )
-        out, new_ema, new_cnt, new_seq = self._update_survival_ema_and_blend(
-            survival,
-            valid_obs,
-            valid_cols,
-            num_draft_reqs,
-            ema,
-            cnt,
-            seq,
-            snap_seq,
-            cold_prior,
-            obs_mask=obs_mask,
-        )
-        if is_chain:
-            if is_stoch:
-                self._chain_mean_survival_ema_stoch = new_ema
-                self._chain_mean_survival_ema_stoch_count = new_cnt
-                self._chain_mean_survival_ema_stoch_seq = new_seq
-            else:
-                self._chain_mean_survival_ema = new_ema
-                self._chain_mean_survival_ema_count = new_cnt
-                self._chain_mean_survival_ema_seq = new_seq
-        elif is_stoch:
-            self._mean_survival_ema_stoch = new_ema
-            self._mean_survival_ema_stoch_count = new_cnt
-            self._mean_survival_ema_stoch_seq = new_seq
-        else:
-            self._mean_survival_ema = new_ema
-            self._mean_survival_ema_count = new_cnt
-            self._mean_survival_ema_seq = new_seq
-        return out
 
     def _load_and_update_survival_matrix(
         self,
@@ -4406,64 +4138,75 @@ class AdaptiveVerificationManager:
         scheduled_drafts: np.ndarray,
         *,
         is_chain_step: bool,
+        is_decode_req: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, int]:
         """Read stale CHAIN/TREE survival scores, update mode EMA, return mask."""
         num_reqs = scheduled_drafts.shape[0]
         num_draft_reqs = int(np.count_nonzero(scheduled_drafts > 0))
         if is_chain_step:
             k_chain = self.chain_num_drafts
-            chain_raw, obs_mask, snap_seq = self._read_stale_chain_snapshot_with_seq(
+            chain_raw, chain_obs, snap_seq = self._read_stale_chain_snapshot_with_seq(
                 slots, k_chain
             )
-            survival_raw = sanitize_probabilities(chain_raw)
+            stale_confidences = sanitize_probabilities(chain_raw)
             col_idx = np.arange(k_chain)[None, :]
             valid_cols = np.ones((num_reqs, k_chain), dtype=bool)
+            valid = col_idx < scheduled_drafts[:, None]
+            # Fold the full newly-landed CHAIN snapshot for all decode rows
+            # (matching forecast's sampling-cohort eligibility even when
+            # remaining-output caps narrow or zero `scheduled_drafts`), while
+            # excluding non-decode prefill rows from both EMA and imputation.
+            decode_mask = (
+                (scheduled_drafts > 0) if is_decode_req is None else is_decode_req
+            )
+            eff_chain_obs = chain_obs & decode_mask
+            ema_obs = eff_chain_obs[:, None] & valid_cols
             assert self._chain_cold_prior is not None
-            cold_prior = self._chain_cold_prior
-        else:
-            survival_raw, obs_mask, slot_valid_1d, _, snap_seq = (
-                self._prepare_tree_survival_with_seq(slots)
+            c_cold = self._chain_cold_prior
+            (
+                survival_probability,
+                self._chain_mean_survival_ema,
+                self._chain_mean_survival_ema_count,
+                self._chain_mean_survival_ema_seq,
+            ) = self._update_survival_ema_and_blend(
+                stale_confidences,
+                ema_obs,
+                valid_cols,
+                num_draft_reqs,
+                self._chain_mean_survival_ema,
+                self._chain_mean_survival_ema_count,
+                self._chain_mean_survival_ema_seq,
+                snap_seq,
+                c_cold,
+                obs_mask=eff_chain_obs,
             )
-            col_idx = np.arange(self.num_speculative_steps)[None, :]
-            valid_cols = col_idx < slot_valid_1d[:, None]
-            cold_prior = self._cold_prior_val()
+            return survival_probability, valid, num_draft_reqs
 
-        valid = col_idx < scheduled_drafts[:, None]
-        valid_obs = valid & valid_cols & obs_mask[:, None]
-        stoch_mask = self._slot_temp_banks(slots)
-        is_mixed = (
-            stoch_mask is not None
-            and bool(np.any(stoch_mask))
-            and not bool(np.all(stoch_mask))
+        survival_probability, tree_obs, slot_valid_1d, _, snap_seq = (
+            self._prepare_tree_survival_with_seq(slots)
         )
-        if not is_mixed:
-            is_stoch = stoch_mask is not None and bool(stoch_mask[0])
-            survival_probability = self._update_mode_bank_ema(
-                is_chain=is_chain_step,
-                is_stoch=is_stoch,
-                survival=survival_raw,
-                valid_obs=valid_obs,
-                valid_cols=valid_cols,
-                num_draft_reqs=num_draft_reqs,
-                snap_seq=snap_seq,
-                cold_prior=cold_prior,
-                obs_mask=obs_mask,
-            )
-        else:
-            assert stoch_mask is not None
-            survival_probability = survival_raw.copy()
-            for is_stoch, sel in ((False, ~stoch_mask), (True, stoch_mask)):
-                survival_probability[sel] = self._update_mode_bank_ema(
-                    is_chain=is_chain_step,
-                    is_stoch=is_stoch,
-                    survival=survival_raw[sel],
-                    valid_obs=valid_obs[sel],
-                    valid_cols=valid_cols[sel],
-                    num_draft_reqs=int(np.count_nonzero(scheduled_drafts[sel] > 0)),
-                    snap_seq=snap_seq,
-                    cold_prior=cold_prior,
-                    obs_mask=obs_mask[sel],
-                )
+        col_idx = np.arange(self.num_speculative_steps)[None, :]
+        valid_cols = col_idx < slot_valid_1d[:, None]
+        valid = col_idx < scheduled_drafts[:, None]
+        eff_tree_obs = tree_obs & (scheduled_drafts > 0)
+        ema_obs = valid & valid_cols & eff_tree_obs[:, None]
+        (
+            survival_probability,
+            self._mean_survival_ema,
+            self._mean_survival_ema_count,
+            self._mean_survival_ema_seq,
+        ) = self._update_survival_ema_and_blend(
+            survival_probability,
+            ema_obs,
+            valid_cols,
+            num_draft_reqs,
+            self._mean_survival_ema,
+            self._mean_survival_ema_count,
+            self._mean_survival_ema_seq,
+            snap_seq,
+            self._cold_prior_val(),
+            obs_mask=eff_tree_obs,
+        )
         return survival_probability, valid, num_draft_reqs
 
     def _should_force_tree_zero(
@@ -4554,16 +4297,7 @@ class AdaptiveVerificationManager:
                 use_ordinary_zero=(False if force_tree_zero else None),
                 verify_layout=incoming_layout,
                 proposal_mode=eff_prop_for_cost,
-                draft_target_tokens=num_sampling_requests,
             )
-            dec_overflow = self._draft_overflow_cost_vec(
-                num_sampling_requests,
-                max_draft_budget,
-                incoming_layout,
-                eff_prop_for_cost,
-            )
-            if dec_overflow is not None:
-                dec_verify_ms = dec_verify_ms + dec_overflow
             dec_costs = dec_draft_ms + dec_verify_ms
             marginal_ms = np.maximum(0.0, verify_ms - verify_ms[0])
             if is_tree_verify_step and self._cost_surface is not None:
@@ -4737,7 +4471,10 @@ class AdaptiveVerificationManager:
         )
         survival_probability, valid, num_draft_reqs = (
             self._load_and_update_survival_matrix(
-                slots, scheduled_drafts, is_chain_step=is_chain_step
+                slots,
+                scheduled_drafts,
+                is_chain_step=is_chain_step,
+                is_decode_req=is_decode_req,
             )
         )
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
@@ -4787,16 +4524,7 @@ class AdaptiveVerificationManager:
             use_ordinary_zero=(False if suppress_ordinary_zero else None),
             verify_layout=incoming_layout,
             proposal_mode=eff_prop_for_cost,
-            draft_target_tokens=num_non_draft_tokens_total,
         )
-        d_overflow = self._draft_overflow_cost_vec(
-            num_non_draft_tokens_total,
-            max_draft_budget,
-            incoming_layout,
-            eff_prop_for_cost,
-        )
-        if d_overflow is not None:
-            verify_ms = verify_ms + d_overflow
         if (
             has_prefill
             and is_tree_verify_step
@@ -4972,7 +4700,6 @@ class AdaptiveVerificationManager:
                 proposal_mode=(
                     ProposalMode.TREE if is_tree_refill else ProposalMode.CHAIN
                 ),
-                draft_target_tokens=num_non_draft_tokens,
             )
             gain_slice = batch_budget.draft_cum_gain[budget : max_graph_budget + 1]
             if has_active_verify:
@@ -5247,7 +4974,6 @@ def maybe_create_adaptive_verification_manager(
     supports_chain_mode: bool = False,
     chain_num_drafts: int = 0,
     supports_mixed_prefill_tree_verify: bool = True,
-    temperature_np: np.ndarray | None = None,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -5307,5 +5033,4 @@ def maybe_create_adaptive_verification_manager(
         supports_chain_mode=supports_chain_mode,
         chain_num_drafts=chain_num_drafts,
         supports_mixed_prefill_tree_verify=supports_mixed_prefill_tree_verify,
-        temperature_np=temperature_np,
     )

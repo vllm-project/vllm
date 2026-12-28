@@ -1887,10 +1887,17 @@ def test_cudagraph_ordinary_query_len_and_mixed_regime_memory_extrapolation():
             512,
         ],
     )
-    with mock.patch.object(
-        cgu,
-        "get_pp_group",
-        return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    with (
+        mock.patch.object(
+            cgu,
+            "get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        mock.patch.object(
+            cgu.current_platform,
+            "get_global_graph_pool",
+            return_value=None,
+        ),
     ):
         mgr = cgu.CudaGraphManager(
             vllm_cfg,  # type: ignore[arg-type]
@@ -3512,8 +3519,8 @@ def test_pr5_symmetric_kappa_inheritance_and_tree_eager_ctx_slope():
         assert kv_c == pytest.approx(1.30)
         assert kc_c == pytest.approx(1.25)
         assert kd_c == pytest.approx(1.20)
-        assert kv_z == pytest.approx(1.30)
-        assert kd_skip == pytest.approx(1.20)
+        assert kv_z == pytest.approx(1.0)
+        assert kd_skip == pytest.approx(1.0)
 
         # Timing ORDINARY_ZERO shares FA3/ordinary drift with unvisited CHAIN
         # ahead of TREE's Triton drift without marking CHAIN itself as timed.
@@ -4203,13 +4210,21 @@ def test_continuing_prefill_with_placeholder_drafts_excluded_from_sampling_masks
         assert bool(mgr._chain_ring.gpu_observed[1]) is False
 
 
-def test_pr5_paired_counterfactual_survival_roundtrip_and_b1_freshness():
-    """Verify paired counterfactual survival roundtrip, precision shrinkage,
-    obs_round expiration, and 2-bank B=1 counterfactual forecasting."""
+def test_pr5_precision_shrinkage_fresh_probe_preserved_and_c8_t0_no_chain_inflation():
+    """Verify:
+    1. Precision shrinkage (1 pseudo-obs) in `fill_unobserved_survival` + non-tree
+       ordinary CHAIN `dp_size > 1` `np.cumprod` guard.
+    2. Freshly probed `tree_surv_obs` / `chain_surv_obs` is NEVER overwritten by a
+       counterfactual estimate.
+    3. `c8_t0`-like `T=0` greedy `B=8` batch NEVER inflates `Y_chain` toward
+       multi-branch `Y_tree` (both when freshly probed and when stale).
+    4. Consecutive `SKIP` steps do not evict `MODE_BIT_SKIP`, and `on_dp_reconfigured`
+       resets scalar mode-round counters cleanly.
+    """
     from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
-        estimate_counterfactual_survival,
         fill_unobserved_survival,
     )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
 
     # 1. Precision shrinkage: 1 straggler shrinks 50/50 toward prior instead of
     #    overwriting an entire fresh batch.
@@ -4223,91 +4238,173 @@ def test_pr5_paired_counterfactual_survival_roundtrip_and_b1_freshness():
     assert float(filled[1, 0]) == pytest.approx(0.5, abs=1e-5)
     assert float(filled[1, 1]) == pytest.approx(0.35, abs=1e-5)
 
-    # 2. Exact C -> T -> C roundtrip on interior survival rows + zero preservation.
-    c_in = np.array(
-        [[0.85, 0.72, 0.60, 0.48], [0.45, 0.22, 0.10, 0.04], [0.0, 0.0, 0.0, 0.0]],
-        dtype=np.float32,
-    )
-    beta = np.array([0.0, 0.25, 0.40, 0.55, 0.30, 0.20], dtype=np.float64)
-    d0 = -0.15
-    t_hat = estimate_counterfactual_survival(c_in, 6, to_tree=True, d0=d0, beta=beta)
-    assert t_hat.shape == (3, 6)
-    assert np.all(t_hat[2] == 0.0)
-    assert np.all(np.diff(t_hat, axis=1) <= 1e-6)
-    c_back = estimate_counterfactual_survival(t_hat, 4, to_tree=False, d0=d0, beta=beta)
-    assert np.allclose(c_back, c_in, atol=1e-4)
-
-    # 3. obs_round expiration + B=1 paired counterfactual prevents stale EMA
-    #    ping-pong when active TREE dips on a hard token.
-    temps = np.array([0.0, 0.8, 0.0, 0.0], dtype=np.float32)
+    # Non-tree ordinary CHAIN DP>1 unified forecast applies cumprod to conditional
+    # confidences (matching admission's survival definition).
     with _make_cpu_av_manager(
         max_num_reqs=4,
-        max_num_batched_tokens=128,
-        num_speculative_steps=6,
-        chain_num_drafts=4,
-    ) as mgr:
-        mgr._temperature_np = temps
-        assert mgr._chain_ring is not None
-        # Stamp overlapping fresh observations at round 10 -> learns paired (d0, beta).
-        mgr._mode_policy_state.serving_round = 10
-        mgr._stale_confidences[0].np[0] = np.array(
-            [0.80, 0.68, 0.56, 0.45, 0.20, 0.12], dtype=np.float32
+        max_num_batched_tokens=64,
+        num_speculative_steps=4,
+        is_tree_mode=False,
+        supports_chain_mode=False,
+        dp_size=2,
+    ) as lin_mgr:
+        lin_mgr._stale_confidences[0].np[0] = np.array(
+            [0.5, 0.5, 0.5, 0.5], dtype=np.float32
         )
-        mgr._stale_observed[0][0] = True
-        mgr._stale_obs_round[0][0] = 10
+        lin_mgr._stale_observed[0][0] = True
+        lin_mgr._stale_write_seq[0] = 1
+        lin_mgr._stale_seq_counter = 1
+        surv, n_obs_lin = lin_mgr._get_mode_survival_matrix(
+            np.array([0], dtype=np.intp), ProposalMode.CHAIN, 4
+        )
+        assert n_obs_lin == 1
+        assert surv[0].tolist() == pytest.approx([0.5, 0.25, 0.125, 0.0625])
+
+    # 2 & 3. Freshly probed observations are never overwritten, and a c8_t0-like
+    #        T=0 greedy B=8 batch never inflates Y_chain toward multi-branch Y_tree.
+    req_grid = np.array([1.0, 8.0], dtype=np.float64)
+    tok_grid = np.array([1.0, 8.0, 64.0, 128.0], dtype=np.float64)
+    v_grid = np.full((2, 4), 5.0, dtype=np.float64)
+    surf = CostSurface2D(
+        req_grid=req_grid,
+        token_grid=tok_grid,
+        base_grid_ms=v_grid,
+        chain_verify=ChainVerifySurface(
+            base_grid=(req_grid, tok_grid, v_grid, 0.0),
+            eager_grid=(req_grid, tok_grid, v_grid, 0.0),
+            ref_context_len=64.0,
+            ctx_slope_per_req_tok_ms=0.0,
+        ),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.full(9, 1.5, dtype=np.float64),
+        draft_chain_ms=np.full(9, 1.4, dtype=np.float64),
+        draft_skip_ms=np.full(9, 0.2, dtype=np.float64),
+        cudagraph_limit=128,
+    )
+    with _make_cpu_av_manager(
+        max_num_reqs=8,
+        max_num_batched_tokens=256,
+        num_speculative_steps=15,
+        chain_num_drafts=7,
+    ) as mgr:
+        assert mgr._chain_ring is not None
+        mgr._cost_surface = surf
+        mgr.cost_tables = (surf.draft_active_ms, np.full(257, 5.0, dtype=np.float64))
+
+        # Multi-branch TREE arrival probabilities across 15 nodes (high sum ~5.6/req)
+        # vs single-path greedy CHAIN survival across 7 steps (sum ~1.95/req).
+        tree_row = np.array(
+            [
+                0.92,
+                0.55,
+                0.35,
+                0.78,
+                0.48,
+                0.32,
+                0.62,
+                0.38,
+                0.25,
+                0.42,
+                0.22,
+                0.14,
+                0.10,
+                0.06,
+                0.03,
+            ],
+            dtype=np.float32,
+        )
+        chain_probed_row = np.array(
+            [0.92, 0.50, 0.26, 0.14, 0.07, 0.04, 0.02], dtype=np.float32
+        )
+        slots = np.arange(8, dtype=np.intp)
+        for s in range(8):
+            scale = 1.0 - 0.02 * s
+            mgr._stale_confidences[0].np[s] = tree_row * scale
+            mgr._stale_observed[0][s] = True
+            mgr._chain_ring.stale_confidences[0].np[s] = chain_probed_row * scale
+            mgr._chain_ring.stale_observed[0][s] = True
         mgr._stale_write_seq[0] = 1
         mgr._stale_seq_counter = 1
-        mgr._chain_ring.stale_confidences[0].np[0] = np.array(
-            [0.80, 0.64, 0.50, 0.38], dtype=np.float32
-        )
-        mgr._chain_ring.stale_observed[0][0] = True
-        mgr._chain_ring.stale_obs_round[0][0] = 10
         mgr._chain_ring.stale_write_seq[0] = 1
         mgr._chain_ring.stale_seq_counter = 1
         mgr._chain_mean_survival_ema = np.array(
-            [0.95, 0.90, 0.85, 0.80], dtype=np.float32
+            [0.88, 0.45, 0.22, 0.11, 0.05, 0.02, 0.01], dtype=np.float32
         )
-        mgr._mean_survival_ema = np.array(
-            [0.40, 0.25, 0.15, 0.08, 0.04, 0.02], dtype=np.float32
-        )
-        slots = np.array([0], dtype=np.intp)
-        t_raw, t_obs, t_rnd, _, _, t_seq = mgr._read_stale_tree_snapshot_with_round(
-            slots
-        )
-        c_raw, c_obs, c_rnd, c_seq = mgr._read_stale_chain_snapshot_with_round(slots, 4)
-        mgr._update_paired_counterfactual_stats(
-            slots,
-            t_raw,
-            mgr._is_obs_fresh(t_obs, t_rnd),
-            t_rnd,
-            t_seq,
-            c_raw,
-            mgr._is_obs_fresh(c_obs, c_rnd),
-            c_rnd,
-            c_seq,
-        )
-        assert mgr._paired_d0_cnt[0] > 0.0
+        mgr._mean_survival_ema = tree_row.copy()
 
-        # Advance 10 rounds: TREE refreshed at round 20 with hard token (0.30),
-        # while CHAIN snapshot from round 10 is now expired (age = 10 > 4).
-        mgr._mode_policy_state.serving_round = 20
-        mgr._stale_confidences[0].np[0] = np.array(
-            [0.30, 0.18, 0.10, 0.05, 0.03, 0.02], dtype=np.float32
+        # Both TREE (round 10) and freshly probed CHAIN (round 11) are fresh.
+        mgr._draft_step_seq = 12
+        mgr._last_tree_draft_round = 12
+        mgr._last_chain_draft_round = 11
+        mgr._mode_policy_state.incumbent = ProposalMode.TREE
+
+        expected_y_tree = 8.0 + float(mgr._stale_confidences[0].np[:8].sum())
+        expected_y_chain_fresh = 8.0 + float(
+            mgr._chain_ring.stale_confidences[0].np[:8, :7].sum()
         )
-        mgr._stale_obs_round[0][0] = 20
-        _, c_fresh_n = mgr._get_mode_survival_matrix(
-            slots, ProposalMode.CHAIN, 4, require_fresh=True
+        fc_fresh = mgr.prepare_mode_forecast(
+            num_reqs=8,
+            slots=slots,
+            num_non_draft_tokens=np.ones(8, dtype=np.int32),
+            ctx_lens_np=np.full(8, 64, dtype=np.int32),
+            prefill_lens_np=np.full(8, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
         )
-        t_surv, t_fresh_n = mgr._get_mode_survival_matrix(
-            slots, ProposalMode.TREE, 6, require_fresh=True
+        # Freshly probed CHAIN & TREE yields match exact probed matrices.
+        assert fc_fresh.y_for(ProposalMode.TREE) == pytest.approx(
+            expected_y_tree, rel=1e-4
         )
-        assert c_fresh_n == 0 and t_fresh_n == 1
-        cf_c = mgr._estimate_paired_counterfactual(slots, t_surv, 4, to_tree=False)
-        assert cf_c is not None
-        # Counterfactual CHAIN drops with the hard token (<= TREE top-4), NOT
-        # jumping up to the stale high CHAIN EMA (0.95)!
-        assert float(cf_c[0, 0]) <= float(t_surv[0, 0]) + 1e-4
-        assert float(cf_c.sum()) <= float(t_surv.sum()) + 1e-4
+        assert fc_fresh.y_for(ProposalMode.CHAIN) == pytest.approx(
+            expected_y_chain_fresh, rel=1e-4
+        )
+        assert (
+            fc_fresh.y_for(ProposalMode.CHAIN)
+            < fc_fresh.y_for(ProposalMode.TREE) - 20.0
+        )
+
+        # Advance active TREE rounds past _MAX_MODE_OBS_AGE so CHAIN probe ages out:
+        # stale CHAIN falls back to _chain_mean_survival_ema + mean-preserving
+        # dispersion transfer and STILL never inflates toward multi-branch Y_tree!
+        mgr._draft_step_seq = 30
+        mgr._last_tree_draft_round = 30
+        expected_y_chain_ema = 8.0 + 8.0 * float(mgr._chain_mean_survival_ema.sum())
+        fc_stale = mgr.prepare_mode_forecast(
+            num_reqs=8,
+            slots=slots,
+            num_non_draft_tokens=np.ones(8, dtype=np.int32),
+            ctx_lens_np=np.full(8, 64, dtype=np.int32),
+            prefill_lens_np=np.full(8, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert fc_stale.y_for(ProposalMode.CHAIN) == pytest.approx(
+            expected_y_chain_ema, rel=1e-4
+        )
+        assert (
+            fc_stale.y_for(ProposalMode.CHAIN)
+            < fc_stale.y_for(ProposalMode.TREE) - 20.0
+        )
+
+        # 4. Consecutive SKIP steps do not advance _draft_step_seq or strip SKIP.
+        mgr._mode_policy_state.incumbent = ProposalMode.SKIP
+        mgr._mode_policy_state.serving_round = 100
+        fc_skip = mgr.prepare_mode_forecast(
+            num_reqs=8,
+            slots=slots,
+            num_non_draft_tokens=np.ones(8, dtype=np.int32),
+            ctx_lens_np=np.full(8, 64, dtype=np.int32),
+            prefill_lens_np=np.full(8, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert fc_skip.legal_mode_mask & MODE_BIT_SKIP
+
+        mgr.on_dp_reconfigured(2)
+        assert mgr._draft_step_seq == 0
+        assert mgr._last_tree_draft_round == 0
+        assert mgr._last_chain_draft_round == 0
 
 
 def test_pr5_illegal_incumbent_adopts_best_rate_mode():
@@ -4345,9 +4442,16 @@ def test_pr5_illegal_incumbent_adopts_best_rate_mode():
     assert agreed_tie == ProposalMode.TREE
 
 
-def test_pr5_kappa_drift_seeding_and_full_eager_fallback():
-    """Unvisited eager kappas inherit timed FULL drift, and first-timed slots
-    seed from inherited drift instead of jumping down to cold 1.0."""
+def test_pr5_untimed_skip_rejects_inflated_kvc_and_allows_competitive_skip_timing():
+    """Verify:
+    1. Active TREE/CHAIN unvisited eager/full kappas inherit sibling drift and
+       seed first-timed transitions cleanly.
+    2. Untimed SKIP (`not _zero_full_timed`) NEVER inherits inflated `kvc > 1.0`
+       or `kd > 1.0` (preventing `rs` depression at `c256_fixed`).
+    3. Competitive untimed SKIP emits a 1-step timing probe (`probe_hold_steps == 0`)
+       once past `_LIVE_EMA_WARMUP_STEPS` so `kvz` calibration is never starved.
+    """
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
 
     class _FakeEvent:
         def __init__(self, ms: float):
@@ -4359,36 +4463,61 @@ def test_pr5_kappa_drift_seeding_and_full_eager_fallback():
         def elapsed_time(self, _end) -> float:
             return self._ms
 
-    with _make_cpu_av_manager(max_num_reqs=4, chain_num_drafts=4) as mgr:
+    with _make_cpu_av_manager(
+        max_num_reqs=4, num_speculative_steps=6, chain_num_drafts=4
+    ) as mgr:
         mgr._tree_full_timed = True
         mgr._kappa_verify = 1.30
         mgr._kappa_ctx = 1.20
+        mgr._chain_full_timed = True
+        mgr._kappa_verify_chain = 1.35
         mgr._tree_draft_timed = True
         mgr._kappa_draft = 1.15
-        # Unvisited eager inherits timed FULL drift.
+        mgr._chain_draft_timed = True
+        mgr._kappa_draft_chain = 1.25
+
+        # Active TREE unvisited eager inherits timed FULL drift.
         _, _, kve, kce, _, _, _ = mgr._resolve_kappas(
             VerifyLayout.TREE, ProposalMode.TREE, True
         )
         assert kve == pytest.approx(1.30)
         assert kce == pytest.approx(1.20)
 
-        # First-timed ORDINARY_ZERO with actual/pred = 1.40 must seed from
-        # inherited 1.30 and move UP (> 1.30), never dropping to ~1.02!
+        # Untimed SKIP (ORDINARY_ZERO) MUST stay capped at 1.0 (not 1.35 / 1.25)!
+        kvz_untimed, _, _, _, _, _, kds_untimed = mgr._resolve_kappas(
+            VerifyLayout.ORDINARY_ZERO, ProposalMode.SKIP, True
+        )
+        assert kvz_untimed == pytest.approx(1.0)
+        assert kds_untimed == pytest.approx(1.0)
+
+        # Sub-unit drift (< 1.0) still passes through min(1.0, chain_v_full).
+        mgr._kappa_verify_chain = 0.90
+        kvz_fast, _, _, _, _, _, _ = mgr._resolve_kappas(
+            VerifyLayout.ORDINARY_ZERO, ProposalMode.SKIP, True
+        )
+        assert kvz_fast == pytest.approx(0.90)
+        mgr._kappa_verify_chain = 1.35
+
+        # First-timed active ORDINARY_CHAIN with actual/pred = 1.45 seeds from
+        # sibling 1.30 when untimed and moves UP (> 1.30).
+        mgr._chain_full_timed = False
+        mgr._kappa_verify_chain = 1.0
         mgr._live_step_count = 100
-        slot = SimpleNamespace(
+        slot_chain = SimpleNamespace(
             armed=True,
             commit_recorded=False,
             verify_recorded=True,
-            verify_start=_FakeEvent(14.0),
+            verify_start=_FakeEvent(14.5),
             verify_end=_FakeEvent(0.0),
             commit_start=_FakeEvent(0.0),
             commit_end=_FakeEvent(0.0),
             draft_start=_FakeEvent(1.2),
             draft_end=_FakeEvent(0.0),
-            verify_layout=VerifyLayout.ORDINARY_ZERO,
+            verify_layout=VerifyLayout.ORDINARY_CHAIN,
             proposal_mode=ProposalMode.CHAIN,
             is_full_cudagraph=True,
             skipped_drafts=False,
+            shortened_draft=False,
             pred_verify_ms=10.0,
             pred_verify_base_ms=10.0,
             pred_verify_ctx_ms=0.0,
@@ -4398,55 +4527,75 @@ def test_pr5_kappa_drift_seeding_and_full_eager_fallback():
             commit_num_reqs=0,
             actual_commit_tokens_cpu=torch.zeros(1, dtype=torch.int32),
         )
-        mgr._poll_live_timing_slot(slot)  # type: ignore[arg-type]
-        assert mgr._zero_full_timed is True
-        assert mgr._kappa_verify_zero > 1.30
-        assert mgr._chain_draft_timed is True
-        assert mgr._kappa_draft_chain > 1.15
+        mgr._poll_live_timing_slot(slot_chain)  # type: ignore[arg-type]
+        assert mgr._chain_full_timed is True
+        assert mgr._kappa_verify_chain > 1.30
 
-
-def test_pr5_draft_tok_slope_and_tree_eager_l1_probes():
-    """CostSurface2D fits within-B target-token drafter slope, and
-    batches_to_profile emits eager TREE L1 pairs with b_hi < num_tokens."""
-    from vllm.v1.worker.gpu.async_utils import StepTimingSample
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import build_cost_surface_2d
-
-    samples = [
-        StepTimingSample(
-            forward_ms=4.0,
-            drafter_ms=1.0 + 0.002 * max(0, t - 64),
-            num_target_tokens=t,
-            num_reqs=b,
-            full_cudagraph=t <= 64,
-            context_len=64,
-            tree_verify=True,
-            proposal_mode=ProposalMode.TREE,
-            draft_full_cudagraph=True,
+        # Competitive untimed SKIP requests a 1-step timing probe (`hold_steps == 0`).
+        req_grid = np.array([1.0, 4.0], dtype=np.float64)
+        tok_grid = np.array([1.0, 4.0, 16.0, 32.0], dtype=np.float64)
+        v_grid = np.full((2, 4), 10.0, dtype=np.float64)
+        mgr._cost_surface = CostSurface2D(
+            req_grid=req_grid,
+            token_grid=tok_grid,
+            base_grid_ms=v_grid,
+            chain_verify=ChainVerifySurface(
+                base_grid=(req_grid, tok_grid, v_grid, 0.0),
+                eager_grid=(req_grid, tok_grid, v_grid, 0.0),
+                ref_context_len=64.0,
+                ctx_slope_per_req_tok_ms=0.0,
+            ),
+            ref_context_len=64.0,
+            ctx_slope_per_req_tok_ms=0.0,
+            draft_active_ms=np.full(5, 3.0, dtype=np.float64),
+            draft_chain_ms=np.full(5, 2.5, dtype=np.float64),
+            draft_skip_ms=np.full(5, 0.2, dtype=np.float64),
+            cudagraph_limit=32,
         )
-        for b, ts in ((4, (32, 64)), (16, (64, 128, 256)))
-        for t in ts
-    ]
-    surf = build_cost_surface_2d(
-        samples,
-        np.ones(33, dtype=np.float64),
-        max_num_reqs=32,
-        cudagraph_limit=64,
-        capture_sizes=[32, 64],
-    )
-    assert surf is not None
-    assert surf.draft_tok_slope_ms == pytest.approx(0.002, rel=1e-3)
-    d_in_cg = surf.estimate_draft_ms_for_mode(
-        16, 64.0, proposal_mode=ProposalMode.TREE, num_target_tokens=32
-    )
-    d_edge = surf.estimate_draft_ms_for_mode(
-        16, 64.0, proposal_mode=ProposalMode.TREE, num_target_tokens=64
-    )
-    d_high = surf.estimate_draft_ms_for_mode(
-        16, 64.0, proposal_mode=ProposalMode.TREE, num_target_tokens=256
-    )
-    assert d_in_cg == pytest.approx(d_edge, abs=1e-6)
-    assert d_high - d_edge == pytest.approx(0.002 * 192, rel=1e-3)
+        mgr.cost_tables = (
+            mgr._cost_surface.draft_active_ms,
+            np.full(65, 10.0, dtype=np.float64),
+        )
+        assert mgr._chain_ring is not None
+        mgr._tree_graded = True
+        mgr._chain_graded = True
+        mgr._zero_full_timed = False
+        mgr._mode_policy_state.incumbent = ProposalMode.CHAIN
+        # Low acceptance so CHAIN rate (~4.8 / 16.0 = 0.30) and untimed SKIP rate
+        # (4.0 / 10.2 = 0.39 -> or moderate acceptance where SKIP is within 15%)
+        # is competitive without immediately clearing hysteresis.
+        for s in range(4):
+            mgr._stale_confidences[0].np[s] = np.array(
+                [0.20, 0.10, 0.05, 0.02, 0.01, 0.01], dtype=np.float32
+            )
+            mgr._stale_observed[0][s] = True
+            mgr._chain_ring.stale_confidences[0].np[s] = np.array(
+                [0.45, 0.15, 0.05, 0.02], dtype=np.float32
+            )
+            mgr._chain_ring.stale_observed[0][s] = True
+        mgr._stale_write_seq[0] = 1
+        mgr._stale_seq_counter = 1
+        mgr._chain_ring.stale_write_seq[0] = 1
+        mgr._chain_ring.stale_seq_counter = 1
 
+        fc_comp = mgr.prepare_mode_forecast(
+            num_reqs=4,
+            slots=np.arange(4, dtype=np.intp),
+            num_non_draft_tokens=np.ones(4, dtype=np.int32),
+            ctx_lens_np=np.full(4, 64, dtype=np.int32),
+            prefill_lens_np=np.full(4, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=6,
+        )
+        assert fc_comp.probe_request == int(ProposalMode.SKIP)
+        agreed_p, probe_p = resolve_dp_mode_consensus([fc_comp], mgr._mode_policy_state)
+        assert agreed_p == ProposalMode.SKIP and probe_p == ProposalMode.SKIP
+        # 1-step timing probe: probe_hold_steps MUST be 0 (not 1).
+        assert mgr._mode_policy_state.probe_hold_steps == 0
+
+
+def test_pr5_tree_eager_l1_probes():
+    """batches_to_profile emits matched eager TREE L0/L1 pairs with b_hi < T."""
     with _make_cpu_av_manager(
         max_num_reqs=128,
         max_num_batched_tokens=2048,
@@ -4475,270 +4624,6 @@ def test_pr5_draft_tok_slope_and_tree_eager_l1_probes():
     assert all(b < t for b, t in tree_eager_l0)
     assert any(b == 64 and t == 513 for b, t in tree_eager_l0)
     assert len(tree_eager_l1) >= 1
-
-
-def test_pr5_skip_persists_across_obs_round_dp_reconfig_and_valid_steps():
-    """Verify:
-    1. Consecutive SKIP steps freeze `_active_draft_round` and keep ever-observed
-       coverage so SKIP is never evicted after `max_age` steps.
-    2. `on_dp_reconfigured` clears `obs_round` buffers and `_active_draft_round`.
-    3. Transient `k_tree_eff` shrink preserves full-width `_paired_beta_*` tail.
-    4. `_decide_skip_next_drafts_rank0` blends B=1 T>0 rows with the stochastic EMA.
-    """
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
-
-    req_grid = np.array([1.0, 2.0])
-    token_grid = np.array([1.0, 4.0, 8.0, 16.0])
-    v_grid = np.array([[10.0, 10.5, 11.0, 11.5], [10.5, 11.0, 11.5, 12.0]])
-    surf = CostSurface2D(
-        req_grid=req_grid,
-        token_grid=token_grid,
-        base_grid_ms=v_grid,
-        chain_verify=ChainVerifySurface(
-            base_grid=(req_grid, token_grid, v_grid, 0.0),
-            eager_grid=(req_grid, token_grid, v_grid, 0.0),
-            ref_context_len=64.0,
-            ctx_slope_per_req_tok_ms=0.0,
-        ),
-        ref_context_len=64.0,
-        ctx_slope_per_req_tok_ms=0.0,
-        draft_active_ms=np.full(4, 3.0),
-        draft_chain_ms=np.full(4, 3.0),
-        draft_skip_ms=np.zeros(4),
-        cudagraph_limit=16,
-    )
-    with _make_cpu_av_manager(
-        max_num_reqs=4,
-        max_num_batched_tokens=64,
-        num_speculative_steps=6,
-        chain_num_drafts=4,
-    ) as mgr:
-        mgr._cost_surface = surf
-        mgr.cost_tables = (np.full(4, 3.0), np.full(32, 10.0))
-        assert mgr._chain_ring is not None
-        mgr._active_draft_round = 1
-        mgr._stale_confidences[0].np[0] = np.full(6, 0.05, dtype=np.float32)
-        mgr._stale_observed[0][0] = True
-        mgr._stale_obs_round[0][0] = 1
-        mgr._stale_write_seq[0] = 1
-        mgr._stale_seq_counter = 1
-        mgr._chain_ring.stale_confidences[0].np[0] = np.full(4, 0.05, dtype=np.float32)
-        mgr._chain_ring.stale_observed[0][0] = True
-        mgr._chain_ring.stale_obs_round[0][0] = 1
-        mgr._chain_ring.stale_write_seq[0] = 1
-        mgr._chain_ring.stale_seq_counter = 1
-        mgr._mode_policy_state.incumbent = ProposalMode.SKIP
-        # Advance serving_round well past max_age (20 SKIP steps) without drafting.
-        mgr._mode_policy_state.serving_round = 25
-        fc = mgr.prepare_mode_forecast(
-            num_reqs=1,
-            slots=np.array([0], dtype=np.intp),
-            num_non_draft_tokens=np.array([1], dtype=np.int32),
-            ctx_lens_np=np.array([64], dtype=np.int32),
-            prefill_lens_np=np.array([16], dtype=np.int32),
-            scheduler_skip_drafts=False,
-            num_spec_tokens_to_schedule=6,
-        )
-        assert fc.legal_mode_mask & MODE_BIT_SKIP
-        assert mgr._paired_beta_num[0] is not None
-        assert len(mgr._paired_beta_num[0]) == 6
-        saved_tail = float(mgr._paired_beta_num[0][5])
-
-        # Transient short schedule must NOT resize/wipe paired beta tail.
-        mgr._stale_write_seq[0] = 2
-        mgr._stale_seq_counter = 2
-        mgr._stale_valid_steps[0][0] = 3
-        mgr.prepare_mode_forecast(
-            num_reqs=1,
-            slots=np.array([0], dtype=np.intp),
-            num_non_draft_tokens=np.array([1], dtype=np.int32),
-            ctx_lens_np=np.array([64], dtype=np.int32),
-            prefill_lens_np=np.array([16], dtype=np.int32),
-            scheduler_skip_drafts=False,
-            num_spec_tokens_to_schedule=3,
-        )
-        assert len(mgr._paired_beta_num[0]) == 6
-        assert float(mgr._paired_beta_num[0][5]) == pytest.approx(saved_tail, abs=1e-6)
-
-        # on_dp_reconfigured clears obs_round stamps and _active_draft_round.
-        mgr.on_dp_reconfigured(2)
-        assert mgr._active_draft_round == 0
-        assert int(mgr._stale_obs_round[0][0]) == -1
-        assert int(mgr._chain_ring.stale_obs_round[0][0]) == -1
-
-        # _decide_skip_next_drafts_rank0 uses stochastic EMA for T > 0 slots.
-        mgr._temperature_np = np.array([0.8, 0.0, 0.0, 0.0], dtype=np.float32)
-        mgr._mean_survival_ema = np.full(6, 0.95, dtype=np.float32)
-        mgr._mean_survival_ema_stoch = np.full(6, 0.02, dtype=np.float32)
-        mgr._stale_valid_steps[0][0] = 6
-        mgr._stale_confidences[0].np[0] = np.full(6, 0.05, dtype=np.float32)
-        mgr._skip_enter_streak = 10
-        skip, _, action, _, _, _ = mgr._decide_skip_next_drafts_rank0(
-            1, np.array([0], dtype=np.intp), 1, 6, False
-        )
-        assert action == 0 and skip is True
-
-
-def test_pr5_phase_lag_probe_and_nonadjacent_pairing_eliminated():
-    """Non-adjacent snapshots never fold into paired counterfactuals, and a
-    frozen probe snapshot cannot outvote live incumbent survival via phase lag."""
-    with _make_cpu_av_manager(
-        max_num_reqs=4,
-        max_num_batched_tokens=128,
-        num_speculative_steps=6,
-        chain_num_drafts=4,
-    ) as mgr:
-        assert mgr._chain_ring is not None
-        from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
-
-        req_grid = np.array([1.0, 2.0])
-        token_grid = np.array([1.0, 4.0, 8.0, 16.0])
-        v_grid = np.full((2, 4), 6.5, dtype=np.float64)
-        mgr._cost_surface = CostSurface2D(
-            req_grid=req_grid,
-            token_grid=token_grid,
-            base_grid_ms=v_grid,
-            chain_verify=ChainVerifySurface(
-                base_grid=(req_grid, token_grid, v_grid, 0.0),
-                eager_grid=(req_grid, token_grid, v_grid, 0.0),
-                ref_context_len=64.0,
-                ctx_slope_per_req_tok_ms=0.0,
-            ),
-            ref_context_len=64.0,
-            ctx_slope_per_req_tok_ms=0.0,
-            draft_active_ms=np.full(5, 1.8),
-            draft_chain_ms=np.full(5, 1.7),
-            draft_skip_ms=np.full(5, 0.2),
-            cudagraph_limit=16,
-        )
-        mgr.cost_tables = (
-            mgr._cost_surface.draft_active_ms,
-            np.full(129, 6.5, dtype=np.float64),
-        )
-        # 1. Adjacent pair at rounds (10, 11) calibrates paired (d0, beta) once.
-        mgr._active_draft_round = 11
-        mgr._mode_policy_state.serving_round = 11
-        mgr._mode_policy_state.incumbent = ProposalMode.TREE
-        mgr._stale_confidences[0].np[0] = np.array(
-            [0.85, 0.75, 0.65, 0.55, 0.30, 0.20], dtype=np.float32
-        )
-        mgr._stale_observed[0][0] = True
-        mgr._stale_obs_round[0][0] = 10
-        mgr._stale_write_seq[0] = 1
-        mgr._stale_seq_counter = 1
-        mgr._chain_ring.stale_confidences[0].np[0] = np.array(
-            [0.85, 0.70, 0.55, 0.42], dtype=np.float32
-        )
-        mgr._chain_ring.stale_observed[0][0] = True
-        mgr._chain_ring.stale_obs_round[0][0] = 11
-        mgr._chain_ring.stale_write_seq[0] = 1
-        mgr._chain_ring.stale_seq_counter = 1
-        slots = np.array([0], dtype=np.intp)
-        mgr.prepare_mode_forecast(
-            num_reqs=1,
-            slots=slots,
-            num_non_draft_tokens=np.array([1], dtype=np.int32),
-            ctx_lens_np=np.array([64], dtype=np.int32),
-            prefill_lens_np=np.array([16], dtype=np.int32),
-            scheduler_skip_drafts=False,
-            num_spec_tokens_to_schedule=6,
-        )
-        assert mgr._paired_d0_cnt[0] == pytest.approx(1.0)
-
-        # 1b. Round 12 (T12 alongside consumed C11) is still adjacent (|12-11|==1),
-        #     but C11 was already consumed in (T10, C11) and must NOT be re-paired.
-        mgr._active_draft_round = 12
-        mgr._mode_policy_state.serving_round = 12
-        mgr._stale_obs_round[0][0] = 12
-        mgr._stale_write_seq[0] = 2
-        mgr._stale_seq_counter = 2
-        mgr.prepare_mode_forecast(
-            num_reqs=1,
-            slots=slots,
-            num_non_draft_tokens=np.array([1], dtype=np.int32),
-            ctx_lens_np=np.array([64], dtype=np.int32),
-            prefill_lens_np=np.array([16], dtype=np.int32),
-            scheduler_skip_drafts=False,
-            num_spec_tokens_to_schedule=6,
-        )
-        assert mgr._paired_d0_cnt[0] == pytest.approx(1.0)
-
-        # 2. Two steps later (round 14), TREE dips on a hard token while the
-        #    frozen CHAIN probe at round 11 is still within freshness age <= 4
-        #    with stale high survival (0.85..0.42). Neither re-pairing nor a
-        #    phase-lag false CHAIN win may occur!
-        mgr._active_draft_round = 14
-        mgr._mode_policy_state.serving_round = 14
-        mgr._stale_confidences[0].np[0] = np.array(
-            [0.35, 0.22, 0.14, 0.08, 0.04, 0.02], dtype=np.float32
-        )
-        mgr._stale_obs_round[0][0] = 14
-        mgr._stale_write_seq[0] = 3
-        mgr._stale_seq_counter = 3
-        fc = mgr.prepare_mode_forecast(
-            num_reqs=1,
-            slots=slots,
-            num_non_draft_tokens=np.array([1], dtype=np.int32),
-            ctx_lens_np=np.array([64], dtype=np.int32),
-            prefill_lens_np=np.array([16], dtype=np.int32),
-            scheduler_skip_drafts=False,
-            num_spec_tokens_to_schedule=6,
-        )
-        # Non-adjacent |14 - 11| = 3 > 1 must NOT re-fold into paired stats.
-        assert mgr._paired_d0_cnt[0] == pytest.approx(1.0)
-        # Live counterfactual CHAIN yield must remain <= live TREE yield.
-        assert fc.y_for(ProposalMode.CHAIN) <= fc.y_for(ProposalMode.TREE)
-
-        # 3. Scale-invariant shrinkage: at B=1 with high p0=0.90 (small phi*gap),
-        #    1 paired observation preserves 50% of measured branching lift instead
-        #    of collapsing to near-zero under an unnormalized additive ridge.
-        mgr._paired_d0_sum = [0.0, 0.0]
-        mgr._paired_d0_cnt = [0.0, 0.0]
-        mgr._paired_beta_num = [None, None]
-        mgr._paired_beta_den = [None, None]
-        mgr._paired_beta_cnt = [None, None]
-        mgr._paired_last_seqs = (0, 0)
-        mgr._paired_last_pair_round = -1
-        t_hi = np.array([[0.90, 0.84, 0.78, 0.70, 0.62, 0.54]], dtype=np.float32)
-        c_hi = np.array([[0.90, 0.74, 0.60, 0.48]], dtype=np.float32)
-        mgr._update_paired_counterfactual_stats(
-            slots=slots,
-            tree_raw=t_hi,
-            tree_fresh=np.array([True]),
-            tree_round=np.array([20]),
-            tree_seq=10,
-            chain_raw=c_hi,
-            chain_fresh=np.array([True]),
-            chain_round=np.array([21]),
-            chain_seq=10,
-        )
-        cf_c = mgr._estimate_paired_counterfactual(slots, t_hi, 4, to_tree=False)
-        assert cf_c is not None
-        # Predicted CHAIN survival must clearly stay below TREE (not flattened to TREE).
-        assert float(cf_c[0, 1:].sum()) < float(t_hi[0, 1:4].sum()) - 0.15
-
-    # 4. Non-tree ordinary CHAIN DP>1 unified forecast must apply cumprod to raw
-    #    conditional confidences (matching admission's survival definition).
-    with _make_cpu_av_manager(
-        max_num_reqs=4,
-        max_num_batched_tokens=64,
-        num_speculative_steps=4,
-        is_tree_mode=False,
-        supports_chain_mode=False,
-        dp_size=2,
-    ) as lin_mgr:
-        lin_mgr._stale_confidences[0].np[0] = np.array(
-            [0.5, 0.5, 0.5, 0.5], dtype=np.float32
-        )
-        lin_mgr._stale_observed[0][0] = True
-        lin_mgr._stale_obs_round[0][0] = 1
-        lin_mgr._stale_write_seq[0] = 1
-        lin_mgr._stale_seq_counter = 1
-        surv, n_obs = lin_mgr._get_mode_survival_matrix(
-            np.array([0], dtype=np.intp), ProposalMode.CHAIN, 4
-        )
-        assert n_obs == 1
-        assert surv[0].tolist() == pytest.approx([0.5, 0.25, 0.125, 0.0625])
 
 
 def test_pr5_measured_prefill_tree_excess_routes_heavy_mixed_prefill_to_ordinary():
@@ -4941,3 +4826,333 @@ def test_pr5_measured_prefill_tree_excess_routes_heavy_mixed_prefill_to_ordinary
     assert surf_pure_swa.estimate_prefill_tree_excess_ms(
         np.array([2048]), np.array([4096])
     ) == pytest.approx(1e-6 * 2048.0 * 1024.0)
+
+
+def test_completed_probe_snapshot_folds_ema_and_unstarves_fresh_batch():
+    """Completed 1-step probe D2H updates mode EMA during forecast, and a fresh
+    multi-request batch with zero alternative observations is not starved by a
+    backed-off probe interval."""
+    from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
+        AsyncChainConfidenceRing,
+    )
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+
+    mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr._init_runtime_state(is_tp_rank_0=True, supports_skip_drafts=True)
+    mgr.num_speculative_steps = 8
+    mgr.chain_num_drafts = 4
+    mgr.supports_chain_mode = True
+    mgr._chain_cold_prior = np.array([0.8, 0.64, 0.512, 0.4096], dtype=np.float32)
+    mgr._chain_ring = AsyncChainConfidenceRing(
+        max_num_reqs=4,
+        width=4,
+        num_slots=1,
+        device=torch.device("cpu"),
+        cold_prior=mgr._chain_cold_prior,
+    )
+    # Seed stale low CHAIN EMA, then simulate a completed probe D2H snapshot
+    # landing with seq=2 while TREE is incumbent.
+    mgr._chain_mean_survival_ema = np.full(4, 0.1, dtype=np.float32)
+    mgr._chain_mean_survival_ema_count = np.full(4, 4.0, dtype=np.float64)
+    mgr._chain_mean_survival_ema_seq = 1
+    mgr._chain_ring.last_completed_seq = 2
+    mgr._chain_ring.last_completed_conf = np.full((4, 4), 0.85, dtype=np.float32)
+    mgr._chain_ring.last_completed_obs = np.ones(4, dtype=np.bool_)
+
+    slots = np.arange(4, dtype=np.intp)
+    surv, n_obs = mgr._get_mode_survival_matrix(slots, ProposalMode.CHAIN, 4)
+    assert n_obs == 4
+    assert mgr._chain_mean_survival_ema_seq == 2
+    assert float(mgr._chain_mean_survival_ema[0]) > 0.45
+    assert float(surv[0, 0]) == pytest.approx(0.85, abs=1e-5)
+
+    # Backed-off probe_interval=256 still triggers at DEFAULT_PROBE_INTERVAL_MIN
+    # once a fresh batch requests calibration via probe_request.
+    state = ModePolicyState(
+        incumbent=ProposalMode.TREE,
+        probe_interval=256,
+        steps_in_incumbent=DEFAULT_PROBE_INTERVAL_MIN - 1,
+        cold_probed_mask=MODE_BIT_CHAIN | MODE_BIT_TREE | MODE_BIT_SKIP,
+    )
+    f_fresh = DPModeForecast(
+        is_active_demand=1,
+        legal_mode_mask=ALL_MODES_MASK,
+        y_skip_bits=DPModeForecast.encode_y(8.0),
+        y_chain_bits=DPModeForecast.encode_y(24.0),
+        y_tree_bits=DPModeForecast.encode_y(32.0),
+        w_skip_bits=DPModeForecast.encode_w(10.0),
+        w_chain_bits=DPModeForecast.encode_w(15.0),
+        w_tree_bits=DPModeForecast.encode_w(16.0),
+        probe_request=int(ProposalMode.CHAIN),
+    )
+    mode, probe = resolve_dp_mode_consensus([f_fresh], state)
+    assert mode == ProposalMode.CHAIN and probe == ProposalMode.CHAIN
+
+
+def test_run_chain_head_with_confidence_head_no_double_cumprod():
+    """use_confidence_head=True writes exact single torch.cumprod(cond) into
+    draft_token_confidence_probs[:B, :K_chain] without a second cumprod pass."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+    from vllm.v1.worker.gpu.spec_decode.tree_core import TreeSpecConfig
+
+    num_reqs, k_chain, n_tree, hidden, vocab = 2, 7, 15, 8, 16
+    cond_expected = torch.tensor(
+        [
+            [0.8, 0.5, 0.5, 0.9, 0.7, 0.6, 0.5],
+            [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3],
+        ],
+        dtype=torch.float32,
+    )
+
+    class _FakeEst:
+        def predict_from_probs(
+            self, probs, idx_mapping, out_cond, temperature, *, cumprod_out=None
+        ):
+            out_cond.copy_(cond_expected)
+            if cumprod_out is not None:
+                cumprod_out.copy_(torch.cumprod(cond_expected, dim=1))
+
+    spec = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec.model = SimpleNamespace(
+        compute_draft_logits=lambda h: torch.zeros((h.shape[0], vocab))
+    )
+    spec.tree_spec_config = TreeSpecConfig(
+        tree_num_drafts=n_tree, beam_widths=(2, 2, 2, 2)
+    )
+    spec._num_draft_positions = k_chain
+    spec.chain_num_drafts = k_chain
+    spec.enable_adaptive_verification = True
+    spec.use_confidence_head = True
+    spec.chain_acceptance_estimator = _FakeEst()
+    spec._chain_cond_probs = torch.zeros((num_reqs, k_chain), dtype=torch.float32)
+    spec._shared_sample_hidden = torch.zeros((num_reqs * k_chain, hidden))
+    spec.sample_idx_mapping = (
+        torch.arange(num_reqs, dtype=torch.int64)
+        .unsqueeze(1)
+        .expand(num_reqs, k_chain)
+        .reshape(-1)
+    )
+    spec.sample_pos = torch.arange(num_reqs * k_chain, dtype=torch.int64)
+    spec._anchor_idx = torch.arange(num_reqs, dtype=torch.int64) * k_chain
+    spec.input_buffers = SimpleNamespace(
+        input_ids=torch.zeros((num_reqs * k_chain,), dtype=torch.int64)
+    )
+    spec.temperature = torch.zeros(num_reqs, dtype=torch.float32)
+    spec.draft_tokens = torch.zeros((num_reqs, n_tree), dtype=torch.int64)
+    spec.draft_token_confidence_probs = torch.full(
+        (num_reqs, n_tree), -1.0, dtype=torch.float32
+    )
+    spec._sample_markov_chain = lambda *args, **kwargs: cond_expected.clone()
+
+    spec._run_chain_head_from_staged(num_reqs)
+
+    expected_cumprod = torch.cumprod(cond_expected, dim=1)
+    assert torch.allclose(
+        spec.draft_token_confidence_probs[:, :k_chain], expected_cumprod, atol=1e-6
+    )
+    assert torch.all(spec.draft_token_confidence_probs[:, k_chain:n_tree] == 0.0)
+
+
+def test_v13b_policy_cold_target_ring_drop_ema_and_linear_cap():
+    """Verify v13b policy invariants: cold probe does not preempt active
+    challenger, dropped ring copy preserves gpu_observed=False, narrow steps
+    fold full snapshot into EMA, linear cap applies only to ORDINARY_CHAIN,
+    and homogeneous bank count uses ceil(budget / max_k)."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
+        AsyncChainConfidenceRing,
+    )
+
+    # 1) Cold target probe must not preempt an active SKIP challenger streak.
+    state = ModePolicyState(
+        incumbent=ProposalMode.TREE,
+        challenger=ProposalMode.SKIP,
+        challenger_streak=1,
+        cold_probed_mask=MODE_BIT_TREE | MODE_BIT_SKIP,
+    )
+    f_skip_wins = DPModeForecast(
+        is_active_demand=1,
+        legal_mode_mask=ALL_MODES_MASK,
+        y_skip_bits=DPModeForecast.encode_y(20.0),
+        y_chain_bits=DPModeForecast.encode_y(18.0),
+        y_tree_bits=DPModeForecast.encode_y(16.0),
+        w_skip_bits=DPModeForecast.encode_w(10.0),
+        w_chain_bits=DPModeForecast.encode_w(10.0),
+        w_tree_bits=DPModeForecast.encode_w(10.0),
+        probe_request=int(ProposalMode.CHAIN),
+    )
+    mode, probe = resolve_dp_mode_consensus(
+        [f_skip_wins], state, hysteresis_bps=200, enter_streak=2
+    )
+    assert mode == ProposalMode.SKIP and probe is None
+
+    # 2) Dropped ring copy (all slots in flight) must not mark gpu_observed.
+    ring = AsyncChainConfidenceRing(
+        max_num_reqs=4,
+        width=4,
+        num_slots=1,
+        device=torch.device("cpu"),
+        cold_prior=np.full(4, 0.5, dtype=np.float32),
+    )
+    ring.stale_synced[0] = False
+    ring.copy_events[0] = SimpleNamespace(query=lambda: False)
+    ring.record(
+        torch.ones((4, 4), dtype=torch.float32),
+        np.array([0, 1], dtype=np.intp),
+        None,
+        torch.device("cpu"),
+    )
+    assert not bool(ring.gpu_observed.any())
+
+    # 3) Linear remaining-output cap applies to ORDINARY_CHAIN, never TREE.
+    with _make_cpu_av_manager(
+        max_num_reqs=4,
+        num_speculative_steps=11,
+        is_tree_mode=True,
+        supports_chain_mode=True,
+        chain_num_drafts=5,
+    ) as mgr:
+        mgr.req_states.prompt_len = SimpleNamespace(np=np.full(4, 10, dtype=np.int32))
+        mgr.req_states.max_seq_len = np.full(4, 13, dtype=np.int32)
+        mgr.req_states.min_num_output_tokens = np.zeros(4, dtype=np.int32)
+        slots = np.array([0, 1], dtype=np.intp)
+        is_decode = np.array([True, True], dtype=np.bool_)
+
+        mgr._slot_ledger.publish(
+            slots, 1, ProposalMode.CHAIN, np.full(len(slots), 5, dtype=np.int32)
+        )
+        chain_elig, chain_layout = mgr._resolve_eligible_drafts_and_layout(
+            slots, np.array([5, 5], dtype=np.int32), is_decode
+        )
+        assert chain_layout == VerifyLayout.ORDINARY_CHAIN
+        # max_tokens=3, min_output=0, bonus=1 -> max_useful_drafts=2.
+        assert chain_elig.tolist() == [2, 2]
+
+        mgr._slot_ledger.publish(
+            slots, 2, ProposalMode.TREE, np.full(len(slots), 11, dtype=np.int32)
+        )
+        tree_elig, tree_layout = mgr._resolve_eligible_drafts_and_layout(
+            slots, np.array([11, 11], dtype=np.int32), is_decode
+        )
+        assert tree_layout == VerifyLayout.TREE
+        assert tree_elig.tolist() == [11, 11]
+
+        # 4) Decoupled EMA fold: narrow scheduled_drafts=2 folds full K_chain=5.
+        assert mgr._chain_ring is not None
+        mgr._chain_ring.last_completed_seq = 5
+        mgr._chain_ring.last_completed_conf = np.full((4, 5), 0.7, dtype=np.float32)
+        mgr._chain_ring.last_completed_obs = np.ones(4, dtype=np.bool_)
+        _, valid_mask, _ = mgr._load_and_update_survival_matrix(
+            slots, np.array([2, 2], dtype=np.int32), is_chain_step=True
+        )
+        assert valid_mask.sum() == 4
+        assert mgr._chain_mean_survival_ema is not None
+        assert mgr._chain_mean_survival_ema_count is not None
+        assert float(mgr._chain_mean_survival_ema_count[4]) == pytest.approx(2.0)
+        assert float(mgr._chain_mean_survival_ema[4]) == pytest.approx(0.7, abs=1e-5)
+
+        # 5) End-to-end SKIP timing probe: fires cold once, does NOT starve
+        # cooldown steps if aborted, retries cleanly after probe_interval, and
+        # stops permanently once both _zero_full_timed & _skip_draft_timed land.
+        samples = _make_dual_mode_samples(max_b=16)
+        mgr.set_initial_cost_curves(samples)
+        assert mgr._cost_surface is not None
+        assert mgr._cost_surface.has_skip_draft_probes
+        mgr._live_step_count = 100
+        mgr._tree_graded = True
+        mgr._chain_graded = True
+        mgr._zero_full_timed = True
+        mgr._skip_draft_timed = False
+        mgr._mode_policy_state.incumbent = ProposalMode.CHAIN
+        mgr._mode_policy_state.cold_probed_mask = MODE_BIT_CHAIN | MODE_BIT_TREE
+        for s in range(4):
+            mgr._stale_confidences[0].np[s] = np.full(11, 0.05, dtype=np.float32)
+            mgr._stale_observed[0][s] = True
+            mgr._chain_ring.stale_confidences[0].np[s] = np.full(
+                5, 0.05, dtype=np.float32
+            )
+            mgr._chain_ring.stale_observed[0][s] = True
+        mgr._stale_write_seq[0] = 6
+        mgr._stale_seq_counter = 6
+        mgr._chain_ring.stale_write_seq[0] = 6
+        mgr._chain_ring.stale_seq_counter = 6
+        fc_kw = dict(
+            num_reqs=4,
+            slots=np.arange(4, dtype=np.intp),
+            num_non_draft_tokens=np.ones(4, dtype=np.int32),
+            ctx_lens_np=np.full(4, 64, dtype=np.int32),
+            prefill_lens_np=np.full(4, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=5,
+        )
+        fc1 = mgr.prepare_mode_forecast(**fc_kw)
+        assert fc1.probe_request == int(ProposalMode.SKIP)
+        agreed1, probe1 = resolve_dp_mode_consensus([fc1], mgr._mode_policy_state)
+        assert agreed1 == ProposalMode.SKIP and probe1 == ProposalMode.SKIP
+
+        # Simulate aborted SKIP timing: during cooldown, forecast must NOT
+        # keep emitting SKIP (which would starve fresh_batch / DOMINATED).
+        mgr._mode_policy_state.probe_warmup_steps = 0
+        mgr._mode_policy_state.steps_in_incumbent = 0
+        fc_mid = mgr.prepare_mode_forecast(**fc_kw)
+        assert fc_mid.probe_request != int(ProposalMode.SKIP)
+
+        # Once cooldown elapses with timing still missing, bounded retry fires.
+        mgr._mode_policy_state.steps_in_incumbent = (
+            mgr._mode_policy_state.probe_interval - 1
+        )
+        fc_retry = mgr.prepare_mode_forecast(**fc_kw)
+        assert fc_retry.probe_request == int(ProposalMode.SKIP)
+        # Keep incumbent competitive so consensus exercises retry rather than switch.
+        f_retry_comp = DPModeForecast(
+            is_active_demand=1,
+            legal_mode_mask=ALL_MODES_MASK,
+            y_skip_bits=DPModeForecast.encode_y(99.0),
+            y_chain_bits=DPModeForecast.encode_y(100.0),
+            y_tree_bits=DPModeForecast.encode_y(90.0),
+            w_skip_bits=DPModeForecast.encode_w(100.0),
+            w_chain_bits=DPModeForecast.encode_w(100.0),
+            w_tree_bits=DPModeForecast.encode_w(100.0),
+            probe_request=fc_retry.probe_request,
+        )
+        agreed2, probe2 = resolve_dp_mode_consensus(
+            [f_retry_comp], mgr._mode_policy_state
+        )
+        assert agreed2 == ProposalMode.SKIP and probe2 == ProposalMode.SKIP
+
+        # Once both sides are timed, SKIP probe stops permanently.
+        mgr._skip_draft_timed = True
+        mgr._mode_policy_state.steps_in_incumbent = (
+            mgr._mode_policy_state.probe_interval
+        )
+        fc_done_skip = mgr.prepare_mode_forecast(**fc_kw)
+        assert fc_done_skip.probe_request != int(ProposalMode.SKIP)
+
+        # DP=1 req_sched_width=0 routes cleanly to ProposalMode.SKIP (no wasted draft).
+        plan_k0 = mgr.build_step_verification_plan(
+            agreed_mode=ProposalMode.TREE,
+            probe_mode=None,
+            serving_round=10,
+            local_skip_drafts=False,
+            num_spec_tokens_to_schedule=0,
+        )
+        assert plan_k0.proposal_mode == ProposalMode.SKIP
+        assert plan_k0.proposal_width == 0 and plan_k0.publish_width == 0
+
+    # 6) Homogeneous temperature bank count uses ceil(budget / max_k).
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.adaptive_verification = None
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(
+            temperature=SimpleNamespace(np=np.zeros(8, dtype=np.float32))
+        )
+    )
+    batch = SimpleNamespace(
+        is_prefilling_np=np.zeros(8, dtype=np.bool_),
+        idx_mapping_np=np.arange(8, dtype=np.intp),
+        num_draft_tokens_per_req=np.full(8, 7, dtype=np.int32),
+        num_draft_tokens=4,
+    )
+    assert runner._count_decode_temperature_banks(batch, 4) == (1, 0)

@@ -3914,7 +3914,6 @@ class VllmConfig:
                 bool(self.compilation_config.has_explicit_decode_request_cap)
                 or not varlen_sizes
             )
-            and cudagraph_mode.separate_routine()
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         ):
             # Its step costs are profiled by replaying the decode graphs.
@@ -3935,24 +3934,37 @@ class VllmConfig:
                 "with pipeline parallelism"
             )
 
-        if self.parallel_config.prefill_context_parallel_size > 1:
+        from vllm.config.parallel import ParallelGroup
+
+        pc = self.parallel_config
+        pcp_groups = getattr(pc, "prefill_context_parallel_group_sizes", None) or {}
+        if (
+            getattr(pc, "prefill_context_parallel_size", 1) > 1
+            or pcp_groups.get(ParallelGroup.Q_PROJ, 1) > 1
+        ):
             raise ValueError(
                 "Adaptive verification is not currently compatible "
-                "with prefill context parallelism (PCP > 1)."
+                "with prefill context parallelism (PCP > 1 or -pcp.q_proj > 1)."
             )
 
-        from vllm.v1.worker.ubatch_utils import get_num_ubatches
-
-        if (
-            self.parallel_config.use_ubatching
-            and get_num_ubatches(self.parallel_config) > 1
-        ):
+        if getattr(pc, "use_ubatching", False) and getattr(pc, "num_ubatches", 1) > 1:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with dual-batch overlap / microbatching (num_ubatches > 1)."
             )
 
-        if not spec_config.speculator_config.supports_adaptive_verification:
+        mc = getattr(self, "model_config", None)
+        if mc is not None and getattr(mc, "is_encoder_decoder", False):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with encoder-decoder models."
+            )
+
+        speculator_cfg = getattr(spec_config, "speculator_config", None)
+        if (
+            speculator_cfg is not None
+            and not speculator_cfg.supports_adaptive_verification
+        ):
             raise ValueError(
                 "Adaptive verification is not supported with speculative method "
                 f"{spec_config.custom_method or spec_config.method!r}."

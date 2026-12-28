@@ -26,6 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -266,6 +267,10 @@ class SpecTreeInputs:
         """Broadcast `parents` (or linear chain) into `parents_by_req`."""
         row = self._chain_row if parents is None else parents
         self.parents_by_req.copy_(row.unsqueeze(0).expand_as(self.parents_by_req))
+
+    def reset_request(self, req_index: int) -> None:
+        """Reset a reused request slot back to linear chain parents."""
+        self.parents_by_req[req_index].copy_(self._chain_row)
 
     def scratch_bytes(
         self,
@@ -654,13 +659,21 @@ def compact_accepted_tree_path_states(
 def validate_tree_runner_config(vllm_config: VllmConfig) -> None:
     """Fail-closed runner-level checks before model/drafter setup."""
     pc = vllm_config.parallel_config
+    pcp_groups = getattr(pc, "prefill_context_parallel_group_sizes", {})
+    from vllm.config.parallel import ParallelGroup
+
     kv_tc = vllm_config.kv_transfer_config
     kv_connector = kv_tc.kv_connector if kv_tc is not None else None
     checks = (
+        (not current_platform.is_cuda(), "non-CUDA platforms (CUDA only)"),
         (pc.pipeline_parallel_size > 1, "pipeline parallelism (PP > 1)"),
         (pc.num_ubatches > 1, "dual-batch overlap / microbatching (num_ubatches > 1)"),
-        (pc.prefill_context_parallel_size > 1, "prefill context parallelism (PCP > 1)"),
-        (pc.decode_context_parallel_size > 1, "decode context parallelism (DCP > 1)"),
+        (
+            pc.prefill_context_parallel_size > 1
+            or pcp_groups.get(ParallelGroup.Q_PROJ, 1) > 1,
+            "prefill context parallelism (PCP > 1 or -pcp.q_proj > 1)",
+        ),
+        (pc.max_dcp_size > 1, "decode context parallelism (DCP > 1)"),
         (
             kv_tc is not None and kv_tc.is_kv_transfer_instance,
             f"KV transfer connectors ({kv_connector!r})",
@@ -748,9 +761,14 @@ def validate_tree_target_attention_layers(
             dtype,
             is_mm_prefix_lm=bool(vllm_config.model_config.is_mm_prefix_lm),
         )
-        if id(impl) not in seen_impl_ids:
-            seen_impl_ids.add(id(impl))
-            distinct_impls.append(impl)
+        if id(impl) in seen_impl_ids:
+            raise ValueError(
+                f"Target attention layer {layer_name!r} shares mutable "
+                f"attention impl {type(impl).__name__} with another layer, "
+                "which is not supported for per-layer tree KV scratch."
+            )
+        seen_impl_ids.add(id(impl))
+        distinct_impls.append(impl)
     return distinct_impls
 
 

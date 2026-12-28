@@ -102,7 +102,6 @@ class DSparkSpeculator(DFlashSpeculator):
         self.hidden_states = torch.zeros(
             self.max_num_tokens, draft_hidden, dtype=self.dtype, device=device
         )
-        self._chain_cumprod_src: torch.Tensor | None = None
 
         self._step_cols = torch.arange(
             self.num_speculative_steps, dtype=torch.int32, device=device
@@ -618,8 +617,14 @@ class DSparkSpeculator(DFlashSpeculator):
         idx_map: torch.Tensor,
         sample_pos: torch.Tensor,
         out_tokens: torch.Tensor,
-    ) -> torch.Tensor | None:
+        *,
+        cumprod_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, bool]:
         """Sample the ordinary-chain head from staged backbone hidden states.
+
+        Returns `(scores, already_cumulative)`. When `cumprod_out` is populated
+        in-place by `predict_from_probs`, returns `(cumprod_out, True)` so the
+        caller never applies a second cumulative product.
 
         Protected hook so backend/TP-sharded subclasses can run a fused
         vocab-sharded chain sampler without materializing full-vocab logits.
@@ -653,28 +658,21 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.chain_acceptance_estimator is not None
         ):
             assert self._chain_cond_probs is not None
-            cumprod_dst = (
-                self.draft_token_confidence_probs[:num_reqs, :k_chain]
-                if (
-                    self.enable_adaptive_verification
-                    and self.draft_token_confidence_probs is not None
-                )
-                else None
-            )
             out_cond = self._chain_cond_probs[:num_reqs, :k_chain]
             self.chain_acceptance_estimator.predict_from_probs(
                 confidence,
                 idx_map[:, 0],
                 out_cond,
                 self.temperature,
-                cumprod_out=cumprod_dst,
+                cumprod_out=cumprod_out,
             )
-            self._chain_cumprod_src = out_cond if cumprod_dst is not None else None
-            return out_cond
+            if cumprod_out is not None:
+                return cumprod_out, True
+            return out_cond, False
         if confidence is None and self.chain_acceptance_estimator is not None:
             assert self._chain_cond_probs is not None
-            return self._chain_cond_probs[:num_reqs, :k_chain]
-        return confidence
+            return self._chain_cond_probs[:num_reqs, :k_chain], False
+        return confidence, False
 
     def _run_chain_head_from_staged(self, num_reqs: int) -> None:
         assert self.tree_spec_config is not None
@@ -693,22 +691,26 @@ class DSparkSpeculator(DFlashSpeculator):
             :, :k_chain
         ]
         out_tokens = self.draft_tokens[:num_reqs, :k_chain]
-        self._chain_cumprod_src = None
-        confidence = self._sample_chain_from_staged(
-            num_reqs, sample_hidden, idx_map, sample_pos, out_tokens
+        cumprod_dst: torch.Tensor | None = None
+        if self.enable_adaptive_verification:
+            assert self.draft_token_confidence_probs is not None
+            cumprod_dst = self.draft_token_confidence_probs[:num_reqs, :k_chain]
+        confidence, already_cumulative = self._sample_chain_from_staged(
+            num_reqs,
+            sample_hidden,
+            idx_map,
+            sample_pos,
+            out_tokens,
+            cumprod_out=cumprod_dst,
         )
-        cumprod_fused = confidence is not None and confidence is self._chain_cumprod_src
-        self._chain_cumprod_src = None
         if k_chain < n_tree:
             self.draft_tokens[:num_reqs, k_chain:n_tree].fill_(-1)
         if self.enable_adaptive_verification:
+            assert cumprod_dst is not None
             assert self.draft_token_confidence_probs is not None
             if confidence is not None:
-                if not cumprod_fused:
-                    _cumulative_product_last_dim(
-                        confidence,
-                        self.draft_token_confidence_probs[:num_reqs, :k_chain],
-                    )
+                if not already_cumulative:
+                    _cumulative_product_last_dim(confidence, cumprod_dst)
             elif (
                 self.use_confidence_head or self.chain_acceptance_estimator is not None
             ):
@@ -719,7 +721,7 @@ class DSparkSpeculator(DFlashSpeculator):
                     "scoring is enabled, but received None."
                 )
             else:
-                self.draft_token_confidence_probs[:num_reqs, :k_chain].fill_(1.0)
+                cumprod_dst.fill_(1.0)
             if k_chain < n_tree:
                 self.draft_token_confidence_probs[:num_reqs, k_chain:n_tree].zero_()
 

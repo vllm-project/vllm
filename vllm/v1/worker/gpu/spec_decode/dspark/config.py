@@ -412,7 +412,11 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
         trained_width_for_omni = spec.num_speculative_tokens
         if spec.dspark_tree_num_drafts is not None:
+            target_pc = getattr(spec, "target_parallel_config", None)
+            from vllm.config.parallel import ParallelGroup
+
             tree_checks = (
+                (not current_platform.is_cuda(), "non-CUDA platforms (CUDA only)"),
                 (
                     dspark_draft_topk is not None,
                     f"dspark_draft_topk={dspark_draft_topk}",
@@ -424,6 +428,21 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 (
                     spec.rejection_sample_method != "standard",
                     f"rejection_sample_method={spec.rejection_sample_method!r}",
+                ),
+                (
+                    target_pc is not None
+                    and (
+                        target_pc.prefill_context_parallel_size > 1
+                        or getattr(
+                            target_pc, "prefill_context_parallel_group_sizes", {}
+                        ).get(ParallelGroup.Q_PROJ, 1)
+                        > 1
+                    ),
+                    "prefill context parallelism (PCP > 1 or -pcp.q_proj > 1)",
+                ),
+                (
+                    target_pc is not None and target_pc.max_dcp_size > 1,
+                    "decode context parallelism (DCP > 1)",
                 ),
             )
             for bad, reason in tree_checks:
@@ -486,7 +505,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
         if self.spec_config.dspark_tree_num_drafts is not None:
             return "DSpark tree speculation does not support PCP > 1 yet."
-        dcp_size = parallel_config.decode_context_parallel_size
+        dcp_size = parallel_config.max_dcp_size
         pcp_size = parallel_config.prefill_context_parallel_size
         if (
             dcp_size not in (1, pcp_size)

@@ -33,12 +33,11 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_softcap,
+    find_seq_idx,
     resolve_seq_and_query_len,
     softmax_step,
-    split_k_segment_layout,
     store_segm_reduce_scalars,
 )
-from vllm.v1.attention.ops.triton_unified_attention import reduce_segments
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -46,6 +45,7 @@ if TYPE_CHECKING:
 
 MIN_TREE_LAUNCH_GRID_SIZE_2D = 128
 NUM_TREE_PAR_SOFTMAX_SEGMENTS = 16
+MIN_TREE_3D_SPLIT_KV_TOKENS = 512
 
 
 @triton.jit
@@ -110,15 +110,20 @@ def _estimate_tree_attn_smem_bytes(
 ) -> int:
     """Empirical shared-memory estimate for `_triton_dual_plane_tree_attn_kernel`.
 
-    Models Triton's pipelined `(Q, P, K/V)` tile allocation (`Q = block_m *
-    head_dim_p`, `P = block_m * block_kv`, and `2 * (num_stages - 1)` KV tiles
-    for `num_stages >= 2`, or 1 shared KV tile at `num_stages == 1`).
+    Models both Triton's `(Q, P, K/V)` live footprint and the full `num_stages`
+    `cp.async` KV ring buffer (`2 * num_stages` tiles for `num_stages >= 2`) so
+    99 KiB GPUs (e.g. SM86/SM89/SM120) do not launch 3-stage pipelines over
+    hardware shared memory limits.
     """
     q_bytes = block_m * head_dim_p * elem_bytes
     p_bytes = block_m * block_kv * elem_bytes
     kv_tile_bytes = block_kv * head_dim_p * elem_bytes
     kv_tiles = 1 if num_stages <= 1 else 2 * (num_stages - 1)
-    return q_bytes + p_bytes + kv_tiles * kv_tile_bytes
+    ring_kv_tiles = 2 if num_stages <= 1 else 2 * num_stages
+    return max(
+        q_bytes + p_bytes + kv_tiles * kv_tile_bytes,
+        ring_kv_tiles * kv_tile_bytes,
+    )
 
 
 def _select_tree_attn_tile_and_stages(
@@ -197,6 +202,33 @@ def _attend_tile(
     return m_i, l_i, acc
 
 
+@triton.jit
+def _tree_split_k_layout(
+    prefix_len,
+    sliding_window,
+    USE_SLIDING_WINDOW: tl.constexpr,
+    NUM_SEGMENTS: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    MIN_TILES_PER_SEG: tl.constexpr,
+):
+    """Split-KV layout over Plane-1 committed prefix tiles.
+
+    Requires at least `MIN_TILES_PER_SEG` prefix tiles per segment so short
+    contexts (`effective_prefix <= MIN_TREE_3D_SPLIT_KV_TOKENS`) collapse to
+    `act_num_seg == 1` and store directly to `out_ptr` without FP32 scratch
+    round-trips, while long contexts utilize all `NUM_SEGMENTS` segments.
+    """
+    kv_begin = tl.maximum(prefix_len - sliding_window, 0) if USE_SLIDING_WINDOW else 0
+    effective_prefix = tl.maximum(prefix_len - kv_begin, 0)
+    num_tiles = (effective_prefix + BLOCK_KV - 1) // BLOCK_KV
+    tiles_per_seg = tl.maximum(
+        MIN_TILES_PER_SEG,
+        (num_tiles + NUM_SEGMENTS - 1) // NUM_SEGMENTS,
+    )
+    act_num_seg = tl.maximum(1, (num_tiles + tiles_per_seg - 1) // tiles_per_seg)
+    return kv_begin, tiles_per_seg, act_num_seg
+
+
 @triton.jit(do_not_specialize=["num_seqs", "sliding_window"])
 def _triton_dual_plane_tree_attn_kernel(
     q_ptr,  # [num_tokens, num_q_heads, head_dim]
@@ -243,6 +275,7 @@ def _triton_dual_plane_tree_attn_kernel(
     BLOCK_Q: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_KV: tl.constexpr,
+    MIN_TILES_PER_SEG: tl.constexpr,
     USE_SOFTCAP: tl.constexpr,
     USE_SLIDING_WINDOW: tl.constexpr,
     IS_3D: tl.constexpr,
@@ -277,12 +310,22 @@ def _triton_dual_plane_tree_attn_kernel(
     prefix_len = tl.maximum(seq_len - qlen, 0)
 
     tiles_per_seg = 0
+    act_num_seg = 1
     if IS_3D:
-        _, tiles_per_seg, act_num_seg = split_k_segment_layout(
-            seq_len, NUM_SEGMENTS, 0, BLOCK_KV, False
+        kv_begin, tiles_per_seg, act_num_seg = _tree_split_k_layout(
+            prefix_len,
+            sliding_window,
+            USE_SLIDING_WINDOW,
+            NUM_SEGMENTS,
+            BLOCK_KV,
+            MIN_TILES_PER_SEG,
         )
         if segm_idx >= act_num_seg:
             return
+    else:
+        kv_begin = (
+            tl.maximum(prefix_len - sliding_window, 0) if USE_SLIDING_WINDOW else 0
+        )
 
     # Pack GQA_RATIO query heads per KV head into BLOCK_M so each KV tile is
     # read from HBM once per KV head rather than once per Q head.
@@ -313,28 +356,26 @@ def _triton_dual_plane_tree_attn_kernel(
     # Compute exact per-node tree depth from ancestor bitmask popcount - 1
     # so sliding-window bounds match each node's logical RoPE position.
     is_tree = qlen <= MAX_TREE_NODES
-    anc_masks = tl.load(
+    ancestor_mask = tl.load(
         ancestor_masks_ptr + b * am_stride_r + q_offs,
         mask=q_mask & is_tree,
         other=0,
     ).to(tl.int64)
 
-    kv_begin = 0
     node_depth = tl.zeros([BLOCK_M], dtype=tl.int32)
     node_win_min = tl.zeros([BLOCK_M], dtype=tl.int32)
     if USE_SLIDING_WINDOW:
-        popc = _popcount64(anc_masks)
+        popc = _popcount64(ancestor_mask)
         node_depth = tl.where(is_tree, tl.maximum(popc - 1, 0), q_offs)
         # sliding_window == window_size - 1 (vLLM Triton convention; 0 = self-only).
         node_win_min = tl.maximum(prefix_len + node_depth - sliding_window, 0)
-        kv_begin = tl.maximum(prefix_len - sliding_window, 0)
 
     # ------------------------------------------------------------------
     # Plane 1: Committed Paged Prefix [kv_lo, kv_hi)
     # ------------------------------------------------------------------
     if IS_3D:
-        kv_lo = tl.maximum(kv_begin, segm_idx * tiles_per_seg * BLOCK_KV)
-        kv_hi = tl.minimum(prefix_len, (segm_idx + 1) * tiles_per_seg * BLOCK_KV)
+        kv_lo = kv_begin + segm_idx * tiles_per_seg * BLOCK_KV
+        kv_hi = tl.minimum(prefix_len, kv_lo + tiles_per_seg * BLOCK_KV)
     else:
         kv_lo = kv_begin
         kv_hi = prefix_len
@@ -424,14 +465,14 @@ def _triton_dual_plane_tree_attn_kernel(
                 bit = tl.full([1, BLOCK_KV], 1, dtype=tl.int64) << tl.minimum(
                     v_offs[None, :].to(tl.int64), 62
                 )
-                allowed = ((anc_masks[:, None] & bit) != 0) & v_valid[None, :]
+                allowed = ((ancestor_mask[:, None] & bit) != 0) & v_valid[None, :]
                 if USE_SLIDING_WINDOW:
-                    v_anc_masks = tl.load(
+                    v_ancestor_mask = tl.load(
                         ancestor_masks_ptr + b * am_stride_r + v_offs,
                         mask=v_valid,
                         other=0,
                     ).to(tl.int64)
-                    v_depth = tl.maximum(_popcount64(v_anc_masks) - 1, 0)
+                    v_depth = tl.maximum(_popcount64(v_ancestor_mask) - 1, 0)
                     allowed = allowed & (
                         v_depth[None, :] >= node_depth[:, None] - sliding_window
                     )
@@ -455,7 +496,7 @@ def _triton_dual_plane_tree_attn_kernel(
                 USE_SOFTCAP,
             )
 
-    if IS_3D:
+    if IS_3D and act_num_seg > 1:
         segm_out_ptrs = (
             segm_output_ptr
             + tok_offs[:, None].to(tl.int64) * (NUM_Q_HEADS * NUM_SEGMENTS * HEAD_DIM_P)
@@ -488,6 +529,101 @@ def _triton_dual_plane_tree_attn_kernel(
             + d_offs[None, :]
         )
         tl.store(out_ptrs, out_tile, mask=q_mask[:, None] & d_mask[None, :])
+
+
+@triton.jit(do_not_specialize=["num_seqs", "sliding_window"])
+def reduce_segments(
+    output_ptr,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    seq_lens_ptr,
+    query_start_len_ptr,
+    num_seqs,
+    sliding_window,
+    output_stride_0: tl.int64,
+    output_stride_1: tl.int64,
+    NUM_QUERY_HEADS: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    MIN_TILES_PER_SEG: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    USE_SLIDING_WINDOW: tl.constexpr,
+):
+    """Merge multi-segment 3D tree softmax outputs; no-op when `act_num_seg <= 1`."""
+    query_token_idx = tl.program_id(0)
+    query_head_idx = tl.program_id(1)
+
+    if query_token_idx >= tl.load(query_start_len_ptr + num_seqs):
+        return
+
+    seq_idx = find_seq_idx(
+        query_start_len_ptr, query_token_idx, num_seqs, BLOCK_Q, False
+    )
+    bos = tl.load(query_start_len_ptr + seq_idx).to(tl.int32)
+    eos = tl.load(query_start_len_ptr + seq_idx + 1).to(tl.int32)
+    qlen = eos - bos
+    seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
+    if qlen <= 0 or seq_len <= 0:
+        return
+    prefix_len = tl.maximum(seq_len - qlen, 0)
+
+    _, _, act_num_segments = _tree_split_k_layout(
+        prefix_len,
+        sliding_window,
+        USE_SLIDING_WINDOW,
+        NUM_SEGMENTS_PER_SEQ,
+        TILE_SIZE,
+        MIN_TILES_PER_SEG,
+    )
+    if act_num_segments <= 1:
+        return
+
+    segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < act_num_segments
+    dim_mask = tl.arange(0, HEAD_SIZE_PADDED) < HEAD_SIZE
+
+    segm_offset = (
+        query_token_idx.to(tl.int64) * (NUM_QUERY_HEADS * NUM_SEGMENTS_PER_SEQ)
+        + query_head_idx * NUM_SEGMENTS_PER_SEQ
+        + tl.arange(0, NUM_SEGMENTS_PER_SEQ)
+    )
+    segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
+    segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
+    valid_segment = segm_mask & (segm_expsum > 0.0) & (segm_max != float("-inf"))
+    segm_max = tl.where(valid_segment, segm_max, float("-inf"))
+    overall_max = tl.max(segm_max)
+    overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
+
+    segment_scale = tl.where(valid_segment, tl.exp(segm_max - overall_max), 0.0)
+    overall_expsum = tl.sum(segm_expsum * segment_scale)
+
+    segm_output_offset = (
+        query_token_idx.to(tl.int64)
+        * (NUM_QUERY_HEADS * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+        + query_head_idx * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+        + tl.arange(0, NUM_SEGMENTS_PER_SEQ)[:, None] * HEAD_SIZE_PADDED
+        + tl.arange(0, HEAD_SIZE_PADDED)[None, :]
+    )
+    segm_output = tl.load(
+        segm_output_ptr + segm_output_offset,
+        mask=segm_mask[:, None] & dim_mask[None, :],
+        other=0.0,
+    )
+    acc_sum = tl.sum(segm_output * segment_scale[:, None], axis=0)
+    acc = tl.where(overall_expsum == 0.0, 0.0, acc_sum / overall_expsum)
+
+    output_offset = (
+        query_token_idx.to(tl.int64) * output_stride_0
+        + query_head_idx.to(tl.int64) * output_stride_1
+        + tl.arange(0, HEAD_SIZE_PADDED)
+    )
+    tl.store(
+        output_ptr + output_offset,
+        acc.to(output_ptr.dtype.element_ty),
+        mask=dim_mask,
+    )
 
 
 def _resolve_tensor_max_smem_bytes(t: torch.Tensor) -> int | None:
@@ -562,6 +698,7 @@ def triton_dual_plane_tree_attention(
         and q.shape[0] <= softmax_segm_output.shape[0]
         and q.shape[0] <= softmax_segm_max.shape[0]
         and q.shape[0] <= softmax_segm_expsum.shape[0]
+        and head_dim_p <= softmax_segm_output.shape[-1]
     )
     num_segments = num_par_softmax_segments if use_3d else 1
     assert num_segments is not None
@@ -572,6 +709,8 @@ def triton_dual_plane_tree_attention(
     else:
         grid = (num_kv_heads * num_q_blks, num_segments, num_reqs_padded)
 
+    min_tiles_per_seg = max(1, MIN_TREE_3D_SPLIT_KV_TOKENS // block_kv)
+    use_sliding_window = win_left >= 0
     launch_kwargs: dict[str, int] = {}
     if launch_num_stages is not None:
         launch_kwargs["num_stages"] = launch_num_stages
@@ -621,8 +760,9 @@ def triton_dual_plane_tree_attention(
         BLOCK_Q=block_q,
         BLOCK_M=block_m,
         BLOCK_KV=block_kv,
+        MIN_TILES_PER_SEG=min_tiles_per_seg,
         USE_SOFTCAP=softcap > 0.0,
-        USE_SLIDING_WINDOW=win_left >= 0,
+        USE_SLIDING_WINDOW=use_sliding_window,
         IS_3D=use_3d,
         NUM_SEGMENTS=num_segments,
         FLAT_Q_GRID=flat_q_grid,
@@ -635,21 +775,19 @@ def triton_dual_plane_tree_attention(
             segm_max_ptr=softmax_segm_max,
             segm_expsum_ptr=softmax_segm_expsum,
             seq_lens_ptr=seq_lens,
+            query_start_len_ptr=query_start_loc,
             num_seqs=num_reqs_padded,
-            num_query_heads=num_q_heads,
-            out_scale_inv=1.0,
+            sliding_window=int(win_left),
             output_stride_0=out.stride(0),
             output_stride_1=out.stride(1),
-            block_table_stride=block_table.stride(0),
+            NUM_QUERY_HEADS=num_q_heads,
             TILE_SIZE=block_kv,
+            MIN_TILES_PER_SEG=min_tiles_per_seg,
             HEAD_SIZE=head_dim,
             HEAD_SIZE_PADDED=head_dim_p,
-            query_start_len_ptr=query_start_loc,
             BLOCK_Q=block_q,
             NUM_SEGMENTS_PER_SEQ=num_segments,
-            WINDOW_SEGMENTS=False,
-            SLIDING_WINDOW=0,
-            USE_FP8=False,
+            USE_SLIDING_WINDOW=use_sliding_window,
         )
 
 
@@ -981,7 +1119,7 @@ def allocate_tree_3d_softmax_scratch(
                 NUM_TREE_PAR_SOFTMAX_SEGMENTS * num_heads_kv
             )
 
-    headdim_padded = next_power_of_2(headdim)
+    headdim_padded = max(16, next_power_of_2(headdim))
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     assert speculative_config.tree_num_drafts is not None

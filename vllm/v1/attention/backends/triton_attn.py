@@ -173,9 +173,14 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 self.max_seqs_64_segments = (
                     2 * current_platform.num_compute_units() - 1
                 ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
-        headdim_padded = next_power_of_2(self.headdim)
-        max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
+        headdim_padded = next_power_of_2(self.headdim)
+        if (
+            speculative_config is not None
+            and speculative_config.tree_num_drafts is not None
+        ):
+            headdim_padded = max(16, headdim_padded)
+        max_query_len_3d = 1
         # The INT4 launcher runs multi-query batches in 2D only.
         if (
             speculative_config is not None

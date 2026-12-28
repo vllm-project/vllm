@@ -1002,7 +1002,7 @@ def test_skip_drafts_probe_wake_flushes_confidence_ring(monkeypatch):
         _Slot(np.full((4, 2), 0.01, dtype=np.float32)),  # type: ignore[list-item]
     ]
     manager._copy_events = [_ReadyEvent(), _ReadyEvent()]  # type: ignore[list-item]
-    manager._pending_resets = [[], []]
+    manager._pending_resets = [set(), set()]
     manager._stale_synced = [True, True]
     manager._stale_observed = [
         np.ones(4, dtype=np.bool_),
@@ -1626,7 +1626,7 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
         _FakeSlot(np.ones((4, 4), dtype=np.float32)),  # type: ignore[list-item]
     ]
     manager._copy_events = [_FakeEvent(0), _FakeEvent(1)]  # type: ignore[list-item]
-    manager._pending_resets = [[], []]
+    manager._pending_resets = [set(), set()]
     manager._stale_synced = [True, True]
     manager._stale_observed = [np.ones(4, dtype=np.bool_), np.ones(4, dtype=np.bool_)]
     manager._gpu_valid_steps = np.full(4, 4, dtype=np.int32)
@@ -1642,13 +1642,13 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     # queues nothing, so a later fresh sample in slot 1 is never overwritten.
     manager._stale_confidences[1].np[2].fill(0.2)
     manager.add_request(2)
-    assert manager._pending_resets == [[], []]
+    assert manager._pending_resets == [set(), set()]
     assert np.all(manager._stale_confidences[1].np[2] == 1.0)
 
     # Case 2: Slot 1 has an in-flight copy -> add_request queues reset for slot 1.
     manager._stale_synced = [True, False]
     manager.add_request(3)
-    assert manager._pending_resets == [[], [3]]
+    assert manager._pending_resets == [set(), {3}]
 
     # record_confidences reuses synced slot 0 (0 syncs) and advances to slot 1
     # without eagerly synchronizing slot 1.
@@ -1679,7 +1679,7 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     # skips blocking synchronize() while still applying queued resets.
     manager._copy_events[0].ready = True  # type: ignore[attr-defined]
     manager._stale_synced[0] = False
-    manager._pending_resets[0].append(2)
+    manager._pending_resets[0].add(2)
     manager._stale_confidences[0].np[2].fill(0.25)
     manager._ensure_stale_synced(0)
     assert sync_calls == [1]
@@ -2214,7 +2214,7 @@ def test_bypass_cohort_turnover_dynamic_k_and_swa_per_req_clamping(monkeypatch):
         _Slot(np.ones((3, 4), dtype=np.float32))
     ]
     obs_mgr._copy_events = [_Ev()]  # type: ignore[list-item]
-    obs_mgr._pending_resets = [[]]
+    obs_mgr._pending_resets = [set()]
     obs_mgr._stale_synced = [True]
     obs_mgr._gpu_confidence_observed = np.zeros(3, dtype=np.bool_)
     obs_mgr._stale_observed = [np.zeros(3, dtype=np.bool_)]

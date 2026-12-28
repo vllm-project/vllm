@@ -451,10 +451,11 @@ def _fire_exploration_probe(
         policy_state.probe_interval = min(
             policy_state.probe_interval * 2, DEFAULT_PROBE_INTERVAL_MAX
         )
-    policy_state.probe_hold_mode = probe_target
-    policy_state.probe_hold_steps = 1
+    is_skip_probe = probe_target == ProposalMode.SKIP
+    policy_state.probe_hold_mode = None if is_skip_probe else probe_target
+    policy_state.probe_hold_steps = 0 if is_skip_probe else 1
     policy_state.probe_warmup_steps = DEFAULT_PROBE_WARMUP_STEPS
-    policy_state.just_probed_mode = probe_target
+    policy_state.just_probed_mode = None if is_skip_probe else probe_target
     policy_state.challenger = None
     policy_state.challenger_streak = 0
     return probe_target, probe_target
@@ -632,6 +633,7 @@ def resolve_dp_mode_consensus(
     # 3) Steady-state periodic exploration skips when every active rank reports
     #    that even 100%-acceptance rate_ub cannot beat the incumbent.
     alternatives = [m for m in legal_modes if m != inc and m != ProposalMode.SKIP]
+    requested: list[ProposalMode] = []
     if alternatives:
         requested = sorted(
             {
@@ -645,12 +647,32 @@ def resolve_dp_mode_consensus(
         cold_targets = [
             m for m in requested if (policy_state.cold_probed_mask & m.bit) == 0
         ]
-        if cold_targets:
+        if cold_targets and (
+            policy_state.challenger_streak == 0 or best_mode in cold_targets
+        ):
             probe_target = cold_targets[0]
             policy_state.cold_probed_mask |= probe_target.bit
             return _fire_exploration_probe(
                 policy_state, probe_target, advance_backoff=False
             )
+
+    skip_requested = (
+        ProposalMode.SKIP in legal_modes
+        and inc != ProposalMode.SKIP
+        and any(
+            f.is_active_demand and f.probe_request == int(ProposalMode.SKIP)
+            for f in forecasts
+        )
+    )
+    if (
+        skip_requested
+        and (policy_state.cold_probed_mask & ProposalMode.SKIP.bit) == 0
+        and (policy_state.challenger_streak == 0 or best_mode == ProposalMode.SKIP)
+    ):
+        policy_state.cold_probed_mask |= ProposalMode.SKIP.bit
+        return _fire_exploration_probe(
+            policy_state, ProposalMode.SKIP, advance_backoff=False
+        )
 
     agreed = _maybe_commit_hysteresis_switch(
         policy_state, best_mode, group_y, group_w, hysteresis_bps, enter_streak
@@ -658,20 +680,34 @@ def resolve_dp_mode_consensus(
     if agreed != inc:
         return agreed, None
 
-    if alternatives and policy_state.challenger_streak == 0:
+    can_explore_skip = ProposalMode.SKIP in legal_modes and inc != ProposalMode.SKIP
+    if (alternatives or can_explore_skip) and policy_state.challenger_streak == 0:
         active_forecasts = [f for f in forecasts if f.is_active_demand]
         all_dominated = bool(active_forecasts) and all(
             int(f.probe_request) == PROBE_REQUEST_DOMINATED for f in active_forecasts
         )
         policy_state.steps_in_incumbent += 1
         if (
-            not all_dominated
+            skip_requested
             and policy_state.steps_in_incumbent >= policy_state.probe_interval
         ):
-            probe_target = alternatives[policy_state.probe_cursor % len(alternatives)]
-            policy_state.probe_cursor += 1
-            return _fire_exploration_probe(policy_state, probe_target)
-    elif not alternatives:
+            return _fire_exploration_probe(
+                policy_state, ProposalMode.SKIP, advance_backoff=True
+            )
+        if alternatives:
+            eff_interval = (
+                DEFAULT_PROBE_INTERVAL_MIN if requested else policy_state.probe_interval
+            )
+            if not all_dominated and policy_state.steps_in_incumbent >= eff_interval:
+                if requested:
+                    probe_target = requested[0]
+                else:
+                    probe_target = alternatives[
+                        policy_state.probe_cursor % len(alternatives)
+                    ]
+                    policy_state.probe_cursor += 1
+                return _fire_exploration_probe(policy_state, probe_target)
+    elif not alternatives and not can_explore_skip:
         policy_state.steps_in_incumbent = 0
 
     return agreed, None

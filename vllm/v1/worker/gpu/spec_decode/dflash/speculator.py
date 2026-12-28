@@ -123,13 +123,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
 
-        # Cap the captured FULL draft graph's context rows to the target's
-        # varlen decode graph ceiling when target tree width exceeds drafter
-        # query width (overflow rows still spill cleanly in _prepare_graph_replay).
-        self._graph_context_token_cap = self._resolve_graph_context_token_cap(
-            vllm_config
-        )
-
         self.last_draft_cg_mode: CUDAGraphMode = CUDAGraphMode.NONE
 
         # Fixed-address inputs of the FULL graph's context step: the target's aux
@@ -484,11 +477,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
-        # Context rows a captured draft step stores, bounded by the target
-        # decode graph ceiling when tree width exceeds drafter query width.
+        # Context rows a captured draft step stores: one full verify per request.
         return min(
             num_reqs * (self.num_speculative_steps + 1),
-            self._graph_context_token_cap,
+            self.max_num_tokens,
         )
 
     def _precompute_context_kv(
@@ -572,31 +564,6 @@ class DFlashSpeculator(DraftModelSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         # PCPManager.sync_drafts indexes draft logits by request slot.
         return not self._has_target_pcp
-
-    def _resolve_graph_context_token_cap(self, vllm_config: VllmConfig) -> int:
-        if not (
-            self.enable_adaptive_verification
-            and self.num_speculative_steps > self._num_draft_positions
-        ):
-            return self.max_num_tokens
-        target_cg_cap = 0
-        if (
-            vllm_config.compilation_config.max_decode_cudagraph_capture_requests
-            is not None
-        ):
-            varlen_sizes = vllm_config.get_varlen_decode_cudagraph_token_sizes(
-                vllm_config.uniform_decode_query_len
-            )
-            target_cg_cap = max(varlen_sizes, default=0)
-        if target_cg_cap <= 0:
-            target_cg_cap = int(
-                vllm_config.compilation_config.max_decode_cudagraph_capture_tokens
-                or vllm_config.compilation_config.max_cudagraph_capture_size
-                or 0
-            )
-        if target_cg_cap > 0:
-            return min(self.max_num_tokens, target_cg_cap)
-        return self.max_num_tokens
 
     @property
     def _has_sample_indexed_estimator(self) -> bool:
@@ -778,6 +745,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                     block_stride=block_stride,
                 )
             )
+        skip_query_pass = num_speculative_tokens == 0
         if groups:
             shared: dict[str, Any] = dict(
                 input_buffers=self.input_buffers,
@@ -798,8 +766,10 @@ class DFlashSpeculator(DraftModelSpeculator):
                 cp_size=self.dcp_size,
                 cp_interleave=self.block_tables.cp_interleave,
                 parallel_drafting_token_id=self.parallel_drafting_token_id,
-                num_query_per_req=self.num_query_per_req,
-                num_speculative_steps=self._num_draft_positions,
+                num_query_per_req=0 if skip_query_pass else self.num_query_per_req,
+                num_speculative_steps=(
+                    0 if skip_query_pass else self._num_draft_positions
+                ),
                 max_num_reqs=self.max_num_reqs,
                 max_num_tokens=self.max_num_tokens,
                 max_model_len=self.max_model_len,
@@ -809,10 +779,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             if not self.model_state.prepare_draft_inputs(shared, groups):
                 for group_args in groups:
                     prepare_dflash_inputs(**shared, **group_args)
-        if dummy_run and self._has_sample_indexed_estimator:
+        if dummy_run and self._has_sample_indexed_estimator and not skip_query_pass:
             self.sample_idx_mapping[: num_reqs * self._num_draft_positions].fill_(-1)
 
-        if num_speculative_tokens == 0:
+        if skip_query_pass:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
             self._store_hidden_states(
@@ -1064,7 +1034,7 @@ def _prepare_dflash_inputs_kernel(
     req_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
     if req_idx >= num_reqs:
-        if block_idx == 0:
+        if block_idx == 0 and num_query_per_req > 0:
             _pad_dflash_inputs(
                 out_input_ids_ptr,
                 out_query_positions_ptr,
@@ -1109,8 +1079,12 @@ def _prepare_dflash_inputs_kernel(
     j = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     is_ctx = j < num_ctx
     is_valid_ctx = j < num_valid_ctx
-    is_query = (j >= num_valid_ctx) & (j < num_valid_ctx + num_query_per_req)
     query_off = j - num_valid_ctx
+    is_query = (
+        (j >= num_valid_ctx)
+        & (j < num_valid_ctx + num_query_per_req)
+        & (query_base + query_off < max_num_tokens)
+    )
 
     # --- Context positions / slots ---
     ctx_pos_idx = ctx_start + tl.where(is_ctx, j, 0)
@@ -1202,7 +1176,7 @@ def _prepare_dflash_inputs_kernel(
     tl.store(out_sample_pos_ptr + sample_idx, sample_pos, mask=is_sample)
     tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx, mask=is_sample)
 
-    if block_idx == 0:
+    if block_idx == 0 and num_query_per_req > 0:
         tl.store(out_query_start_loc_ptr + req_idx, query_base)
         # seq_lens is the absolute sequence length the draft attention
         # reads up to (context + query), not just the count of accepted
