@@ -120,6 +120,7 @@ def get_checkpoint_quant_keys(
             prefix, layer_type
         )
         return weight_key, activation_key
+    algo = None
     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
         if quant_config.is_layer_excluded(prefix):
             return None, None
@@ -139,13 +140,14 @@ def get_checkpoint_quant_keys(
     if isinstance(quant_config, ModelOptNvFp4Config):
         if quant_config.is_layer_excluded(prefix):
             return None, None
-        spec, _, _ = resolve(quant_config.quant_method, quant_config, prefix)
+        spec, _, _ = resolve(algo or quant_config.quant_method, quant_config, prefix)
         if issubclass(layer_type, RoutedExperts) and spec.activation is not None:
             # ModelOptNvFp4FusedMoE runs W4A4 experts with this override.
             return spec.weight, quant_config.moe_activation_override or spec.activation
         return spec.weight, spec.activation
     raise NotImplementedError(
-        f"Cannot determine the checkpoint format of {type(quant_config).__name__}."
+        "Cannot determine the checkpoint format of "
+        f"{algo or type(quant_config).__name__}."
     )
 
 
