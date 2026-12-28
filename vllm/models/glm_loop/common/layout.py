@@ -172,21 +172,52 @@ def _expand_quantization_exclusions(config, layout: GlmLoopLayout) -> None:
     if quant_config is None:
         return
     quant_config = deepcopy(quant_config)
-    layer_re = re.compile(r"^(model\.)?layers\.(\d+)(\..*)?$")
-    for key in ("ignored_layers", "modules_to_not_convert"):
+    # Any module prefix, so multimodal shells ("model.language_model.layers.N")
+    # expand like text-only checkpoints ("model.layers.N").
+    layer_re = re.compile(r"^(|.*\.)layers\.(\d+)(\..*)?$")
+
+    def expand_name(name: str) -> list[str] | None:
+        """Slot-space names for one physical-space name, or None to keep as-is."""
+        match = layer_re.match(name)
+        if match is None:
+            return None
+        prefix, physical, suffix = match.groups()
+        physical_id = int(physical)
+        if physical_id >= layout.physical_layers:
+            # Target-side MTP/NextN layer: no effective slot owns it.
+            return None
+        return [
+            f"{prefix}layers.{slot}{suffix or ''}"
+            for slot, source in enumerate(layout.effective_to_physical)
+            if source == physical_id
+        ]
+
+    for key in (
+        "ignored_layers",
+        "modules_to_not_convert",
+        "ignore",
+        "exclude_modules",
+    ):
         if not quant_config.get(key):
             continue
-        expanded = []
+        expanded: list[str] = []
         for name in quant_config[key]:
-            match = layer_re.match(name)
-            if match is None:
-                expanded.append(name)
-                continue
-            prefix, physical, suffix = match.groups()
-            for slot, source in enumerate(layout.effective_to_physical):
-                if source == int(physical):
-                    expanded.append(f"{prefix or ''}layers.{slot}{suffix or ''}")
+            names = expand_name(name)
+            expanded.extend([name] if names is None else names)
         quant_config[key] = list(dict.fromkeys(expanded))
+
+    # Per-layer recipes (ModelOpt MIXED_PRECISION) are keyed by module name and
+    # must follow the same physical -> slot fan-out, or later-cycle and coda
+    # slots silently fall back to the unquantized path.
+    quantized_layers = quant_config.get("quantized_layers")
+    if quantized_layers:
+        expanded_layers: dict = {}
+        for name, recipe in quantized_layers.items():
+            names = expand_name(name)
+            for slot_name in [name] if names is None else names:
+                expanded_layers[slot_name] = recipe
+        quant_config["quantized_layers"] = expanded_layers
+
     config.quantization_config = quant_config
 
 

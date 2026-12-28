@@ -109,6 +109,60 @@ def test_nested_loop_config_expands_before_quantization(tmp_path, loop_config):
     ]
 
 
+def test_nested_loop_config_expands_per_layer_quant_recipes(tmp_path, loop_config):
+    """Per-layer recipes must fan out to every slot sharing a physical layer.
+
+    ModelOpt MIXED_PRECISION keys `quantized_layers` by module name, and a
+    multimodal checkpoint prefixes those with `model.language_model.`. Without
+    the fan-out the coda slots find no recipe and silently fall back to the
+    unquantized MoE path.
+    """
+    recipe = {"group_size": 16, "quant_algo": "NVFP4"}
+    config = GlmLoopConfig(
+        text_config=loop_config.to_dict(),
+        architectures=["GlmLoopForConditionalGeneration"],
+        quantization_config={
+            "quant_method": "modelopt_mixed",
+            "quant_algo": "MIXED_PRECISION",
+            "group_size": 16,
+            "kv_cache_quant_algo": None,
+            "ignore": [
+                "model.language_model.layers.0.*",
+                "model.language_model.layers.10.*",
+                "*visual*",
+            ],
+            "quantized_layers": {
+                f"model.language_model.layers.{physical}.mlp.experts.0.down_proj": (
+                    recipe
+                )
+                for physical in range(2, 10)
+            },
+        },
+    )
+    config.save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+    )
+    quant_config = model_config.hf_config.quantization_config
+
+    def key(slot: int) -> str:
+        return f"model.language_model.layers.{slot}.mlp.experts.0.down_proj"
+
+    # Cycle-0 slots 2..5 and later-cycle slots 6..9 share physical 2..5; coda
+    # slots 10..13 carry physical 6..9.
+    assert set(quant_config["quantized_layers"]) == {key(s) for s in range(2, 14)}
+    assert all(v == recipe for v in quant_config["quantized_layers"].values())
+    # Exclusions fan out the same way. Physical layer 10 is the MTP head, which
+    # no slot owns, so it is left alone rather than dropped.
+    assert quant_config["ignore"] == [
+        "model.language_model.layers.0.*",
+        "model.language_model.layers.10.*",
+        "*visual*",
+    ]
+
+
 def test_loop_window_uses_sequence_offsets_for_mixed_prefill_decode():
     from vllm.models.glm_loop.nvidia.attention import GlmLoopLaterCycleAttention
     from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
