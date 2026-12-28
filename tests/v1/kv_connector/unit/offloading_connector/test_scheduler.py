@@ -5722,6 +5722,79 @@ def test_short_hit_probes_a_bounded_slice(request_runner):
     assert len(calls) <= 2
 
 
+def _answer_one_call_later(runner, resident: set[OffloadKey]) -> set[OffloadKey]:
+    """Make the manager answer as a tier with a lookup thread does: RETRY the
+    first time a key is asked for. Returns the set of keys asked for so far."""
+    asked: set[OffloadKey] = set()
+
+    def lookup(batch, req_context):
+        results = []
+        for key in batch:
+            if key not in asked:
+                results.append(LookupResult.RETRY)
+            elif key in resident:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        asked.update(batch)
+        return results
+
+    runner.manager.lookup.side_effect = lookup
+    return asked
+
+
+@pytest.mark.parametrize("hit_chunks", [0, 4, 256])
+def test_unanswered_first_chunk_holds_back_the_other_lookups(
+    request_runner, hit_chunks: int
+):
+    """While a lower tier has no answer for the first chunk, only the samples
+    are asked for. A miss then costs about log2(N) keys instead of N, and a hit
+    waits one step more."""
+    num_chunks = 256
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        kv_cache_groups=_full_and_swa_groups(4, 4, sliding_window=8),
+    )
+    runner.new_request(token_ids=list(range(num_chunks * 4)), req_id="cold")
+    request = runner.scheduler.requests["cold"]
+    connector = runner.connector_scheduler
+    groups = connector._req_status["cold"].group_states
+    asked = _answer_one_call_later(
+        runner, {key for group in groups for key in group.offload_keys[:hit_chunks]}
+    )
+    keys = list(groups[connector._full_attention_groups[0]].offload_keys)
+    samples = {keys[i] for i in scheduler_module._probe_samples(num_chunks)}
+
+    assert connector.get_num_new_matched_tokens(request, 0)[0] is None
+    assert asked == samples
+
+    num_hit_tokens = connector.get_num_new_matched_tokens(request, 0)[0]
+    if hit_chunks == 0:
+        assert num_hit_tokens == 0
+        assert asked == samples
+        return
+    assert num_hit_tokens is None
+    assert connector.get_num_new_matched_tokens(request, 0)[0] is not None
+
+
+def test_first_chunk_in_the_primary_tier_does_not_wait(request_runner):
+    """A prompt whose first chunk is a hit already asks for the rest at once."""
+    num_chunks = 256
+    runner = request_runner(block_size=4, num_gpu_blocks=100, async_scheduling=False)
+    runner.new_request(token_ids=list(range(num_chunks * 4)), req_id="warm")
+    request = runner.scheduler.requests["warm"]
+    connector = runner.connector_scheduler
+    keys = list(connector._req_status["warm"].group_states[0].offload_keys)
+    asked = _answer_one_call_later(runner, set(keys[:4]))
+    asked.add(keys[0])
+
+    assert connector.get_num_new_matched_tokens(request, 0)[0] is None
+    assert asked == set(keys)
+    assert connector.get_num_new_matched_tokens(request, 0)[0] == 4 * 4
+
+
 def test_short_hit_does_not_probe_past_the_full_attention_cap(request_runner):
     """A sliding scan is capped at the full-attention hit, and so are the
     probes that feed it: a short full-attention hit must not probe the whole
