@@ -98,6 +98,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.use_aux_hidden_state_outputs = False
     runner.speculative_config = None
     runner.speculator = None
+    runner.generic_kvp = None
     runner.pcp_manager = None
     runner.pp_handler = None
     runner.num_speculative_steps = 0

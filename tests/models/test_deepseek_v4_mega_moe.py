@@ -7,6 +7,7 @@ import pytest
 import torch
 from transformers import DeepseekV4Config
 
+from vllm.config import EPLBConfig, ParallelConfig
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
@@ -432,14 +433,12 @@ def dspark_draft_config(request, dist_init):
             moe_backend="deep_gemm_mega_moe",
             enable_jit_warmup=False,
         ),
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1,
-            tensor_parallel_size=1,
-            data_parallel_size=1,
-            prefill_context_parallel_size=1,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
             enable_expert_parallel=True,
             enable_eplb=True,
-            eplb_config=SimpleNamespace(num_redundant_experts=4),
+            eplb_config=EPLBConfig(num_redundant_experts=4),
         ),
         attention_config=SimpleNamespace(backend=None),
         cache_config=cache_config,

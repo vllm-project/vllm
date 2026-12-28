@@ -67,7 +67,6 @@ def _event_scheduler(*, ranks=1, enabled=True, limit=16):
     config = _vllm_config(
         {"kv_event_max_objects": limit},
         tensor_parallel_size=ranks,
-        world_size=ranks,
     )
     config.kv_events_config = SimpleNamespace(enable_kv_cache_events=enabled)
     handle = _SchedulerHandle({})
@@ -203,7 +202,6 @@ def test_scheduler_emits_only_objects_stored_by_every_worker():
     config = _vllm_config(
         {"mode": "embedded"},
         tensor_parallel_size=2,
-        world_size=2,
     )
     config.kv_events_config = SimpleNamespace(enable_kv_cache_events=True)
     codec = BlockIdentityCodec(UMBPNamespace("store-quorum"))

@@ -239,9 +239,7 @@ def test_lazy_offload_repairs_a_missing_nonzero_rank(lazy_scheduler, clock):
     handle = _SchedulerHandle({rank_keys[0]: True})
     scheduler, pool = lazy_scheduler(
         handle,
-        vllm_config=_vllm_config(
-            {"lazy_offload": True}, tensor_parallel_size=2, world_size=2
-        ),
+        vllm_config=_vllm_config({"lazy_offload": True}, tensor_parallel_size=2),
         codec=codec,
         topology=topology,
     )
@@ -581,9 +579,7 @@ def test_lazy_offload_looks_up_tp_replicated_groups_once(lazy_scheduler):
     handle = _SchedulerHandle({})
     scheduler, pool = lazy_scheduler(
         handle,
-        vllm_config=_vllm_config(
-            {"lazy_offload": True}, tensor_parallel_size=2, world_size=2
-        ),
+        vllm_config=_vllm_config({"lazy_offload": True}, tensor_parallel_size=2),
         codec=codec,
         topology=topology,
     )

@@ -37,7 +37,7 @@ from tests.v1.kv_connector.unit.utils import (
     set_mtp_config,
 )
 from vllm import SamplingParams
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import KVTransferConfig, ParallelConfig, ParallelGroup, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -302,7 +302,6 @@ def test_rank_topology_derives_ranks_from_worker_rank(rank, expected):
             tensor_parallel_size=2,
             prefill_context_parallel_size=2,
             pipeline_parallel_size=2,
-            world_size=8,
         )
     )
 
@@ -548,7 +547,7 @@ def test_scheduler_defers_lookup_until_worker_handshake(monkeypatch):
 @pytest.mark.parametrize("no_reports", [False, True])
 def test_scheduler_rejects_inconsistent_worker_namespaces(monkeypatch, no_reports):
     install_memory_runtime(monkeypatch)
-    parallel = {"tensor_parallel_size": 2, "world_size": 2}
+    parallel = {"tensor_parallel_size": 2}
     config = _kv_cache_config()
     other_model = _vllm_config({"mode": "embedded"}, rank=1, **parallel)
     other_model.model_config.model = "other-model"
@@ -582,9 +581,7 @@ def test_scheduler_rejects_inconsistent_worker_namespaces(monkeypatch, no_report
 def test_scheduler_binds_when_ranks_share_a_report_key(monkeypatch):
     """Without DCP, the engine keys every PCP rank's report by its TP rank."""
     install_memory_runtime(monkeypatch)
-    vllm_config = _vllm_config(
-        {"mode": "embedded"}, prefill_context_parallel_size=2, world_size=2
-    )
+    vllm_config = _vllm_config({"mode": "embedded"}, prefill_context_parallel_size=2)
     config = _kv_cache_config()
     scheduler = UMBPStoreConnector(vllm_config, KVConnectorRole.SCHEDULER, config)
     worker = UMBPStoreConnector(vllm_config, KVConnectorRole.WORKER, config)
@@ -651,7 +648,7 @@ def _handshake_report(connector: UMBPStoreConnector) -> UMBPHandshakeMetadata:
 
 
 def _pp_vllm_config(extra: dict, rank: int = 0) -> SimpleNamespace:
-    return _vllm_config(extra, rank=rank, pipeline_parallel_size=2, world_size=2)
+    return _vllm_config(extra, rank=rank, pipeline_parallel_size=2)
 
 
 def test_standalone_pp_stages_share_one_namespace(monkeypatch, pp_collectives):
@@ -1155,7 +1152,7 @@ def test_lookup_asks_other_ranks_only_about_objects_the_first_rank_holds():
     topology = RankTopology(tp_size=2)
     handle = _SchedulerHandle({})
     scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded"}, tensor_parallel_size=2, world_size=2),
+        _vllm_config({"mode": "embedded"}, tensor_parallel_size=2),
         _kv_cache_config(),
         handle,
         codec,
@@ -1191,7 +1188,7 @@ def test_two_phase_lookup_keeps_each_objects_own_key_count():
     topology = RankTopology(tp_size=2)
     handle = _SchedulerHandle({})
     scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded"}, tensor_parallel_size=2, world_size=2),
+        _vllm_config({"mode": "embedded"}, tensor_parallel_size=2),
         _kv_cache_config(),
         handle,
         codec,
@@ -1228,7 +1225,6 @@ def test_two_phase_lookup_misses_an_object_only_the_first_rank_holds():
         _vllm_config(
             {"mode": "embedded", "load_async": False},
             tensor_parallel_size=2,
-            world_size=2,
         ),
         _kv_cache_config(),
         handle,
@@ -1443,7 +1439,6 @@ def test_store_event_owns_refs_until_all_ranks_finish():
         _vllm_config(
             {"mode": "embedded"},
             tensor_parallel_size=2,
-            world_size=2,
         ),
         _kv_cache_config(),
         _SchedulerHandle([]),
@@ -2098,8 +2093,7 @@ def test_embedded_tp_dcp_rank_store_completeness(
     parallel = {
         "tensor_parallel_size": tp_size,
         "decode_context_parallel_size": model_dcp,
-        "max_dcp_size": dcp_size,
-        "world_size": tp_size,
+        "decode_context_parallel_group_sizes": {ParallelGroup.INDEXER: dcp_size},
     }
     token_count = 32 * dcp_size
     request = make_request(
@@ -2163,7 +2157,6 @@ def test_embedded_logical_hit_requires_all_tp_dcp_objects(monkeypatch):
         rank=0,
         tensor_parallel_size=2,
         decode_context_parallel_size=2,
-        world_size=2,
     )
     connector = UMBPStoreConnector(vllm_config, KVConnectorRole.SCHEDULER, config)
     handshake(
@@ -2523,7 +2516,6 @@ def test_scheduler_adopts_matching_worker_replicated_groups(monkeypatch):
     vllm_config = _vllm_config(
         {"mode": "embedded", "key_namespace": "ns"},
         tensor_parallel_size=2,
-        world_size=2,
     )
     scheduler = UMBPStoreConnector(
         vllm_config, KVConnectorRole.SCHEDULER, _kv_cache_config()

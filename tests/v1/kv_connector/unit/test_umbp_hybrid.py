@@ -821,7 +821,7 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
         _vllm_config(
             {"mode": "embedded", "load_async": False},
             prefix_match_unit=4,
-            world_size=2,
+            tensor_parallel_size=2,
         ),
         _hybrid_kv_cache_config(),
         _SchedulerHandle([]),
@@ -1110,7 +1110,7 @@ def test_eager_restored_prefix_rechecks_residency_per_group_and_rank(
     topology = RankTopology(tp_size=2)
     handle = _SchedulerHandle({})
     scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded"}, tensor_parallel_size=2, world_size=2),
+        _vllm_config({"mode": "embedded"}, tensor_parallel_size=2),
         config,
         handle,
         codec,
