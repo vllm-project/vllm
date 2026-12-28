@@ -819,6 +819,10 @@ def test_bad_load_follows_failure_policy(connector, fault, policy, caplog_vllm):
         assert request.status == RequestStatus.FINISHED_ERROR
     else:
         assert not _error_ids(engine_outputs)
+        assert any(
+            "KV load failure" in message and request.request_id in message
+            for message in caplog_vllm.messages
+        )
         output = consumer.schedule()
         assert output.num_scheduled_tokens[request.request_id] == NUM_TOKENS
 
