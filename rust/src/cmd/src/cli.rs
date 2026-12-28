@@ -437,7 +437,8 @@ pub struct SharedRuntimeArgs {
     /// used with `--generation-config auto`, the override parameters will be
     /// merged with the default config from the model. If used with
     /// `--generation-config vllm`, only the override parameters are used.
-    /// `max_new_tokens` here also caps every request's `max_tokens`.
+    /// `max_new_tokens` here also caps every request's `max_tokens`, while
+    /// `default_max_new_tokens` only applies to requests that do not set it.
     #[arg(
         long,
         value_parser = parse_json::<Map<String, Value>>,
