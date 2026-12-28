@@ -228,8 +228,8 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
 
 
 def _skip_for_sparse_updates(backend: UnquantizedMoeBackend) -> bool:
-    """Whether auto-selection must pass over `backend` because it repacks the
-    expert weights that sparse NCCL updates patch in place."""
+    """Whether selection must pass over `backend` because it repacks the expert
+    weights that sparse NCCL updates patch in place."""
     vllm_config = get_current_vllm_config_or_none()
     transfer = vllm_config.weight_transfer_config if vllm_config is not None else None
     if (

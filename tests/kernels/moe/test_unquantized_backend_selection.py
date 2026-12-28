@@ -865,8 +865,8 @@ def test_auto_skips_repacking_backends_for_sparse_updates(
     expected,
 ):
     """Sparse NCCL patches expert weights in place, so auto-selection must pass
-    over the backends that repack them; an explicit backend is kept, and refused
-    when the transfer engine initializes."""
+    over the backends that repack them; without LoRA, an explicit backend is
+    kept, and refused when the transfer engine initializes."""
     vllm_config = VllmConfig(
         weight_transfer_config=WeightTransferConfig(backend=transfer_backend)
     )
