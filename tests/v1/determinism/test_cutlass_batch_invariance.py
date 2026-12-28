@@ -122,7 +122,7 @@ def setup_cuda():
     ],
 )
 @pytest.mark.parametrize("weight_shape", [(1024, 2048), (4608, 4096)])
-@pytest.mark.parametrize("batch_size", [1, 16, 17, 32, 64, 65, 256, 257])
+@pytest.mark.parametrize("batch_size", [1, 16, 17, 32, 33, 64, 65, 256, 257])
 @torch.inference_mode()
 def test_fp8_scaled_mm_batch_invariant_fixed_config(
     kernel: type,
@@ -311,6 +311,82 @@ def test_cutlass_nvfp4_scaled_mm_batch_invariant(
         assert torch.equal(out_full[i], out_row[0]), (
             f"VLLM_BATCH_INVARIANT: row {i} differs between M={m} and M=1: "
             f"max_abs_diff={(out_full[i] - out_row[0]).abs().max().item()}"
+        )
+
+
+@requires_fp8
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="CUTLASS scaled_mm requires CUDA."
+)
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("with_bias", [False, True])
+@torch.inference_mode()
+def test_cutlass_fp8_scaled_mm_cross_bucket_and_bias_batch_invariant(
+    out_dtype: torch.dtype,
+    with_bias: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 0-bit invariance across all M-bucket transitions and bias epilogues."""
+    if not ops.cutlass_scaled_mm_supports_fp8(
+        current_platform.get_device_capability().to_int()
+    ):
+        pytest.skip("CUTLASS FP8 scaled_mm is not supported on this GPU.")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    set_random_seed(42)
+
+    max_m, n, k = 2048, 4624, 4096
+    fp8 = current_platform.fp8_dtype()
+    a = (0.5 * torch.randn((max_m, k), device="cuda", dtype=out_dtype)).to(fp8)
+    b = (0.5 * torch.randn((n, k), device="cuda", dtype=out_dtype)).to(fp8).t()
+    scale_a = 0.01 + 0.02 * torch.rand((max_m, 1), device="cuda", dtype=torch.float32)
+    scale_b = 0.01 + 0.02 * torch.rand((1, n), device="cuda", dtype=torch.float32)
+    bias = torch.randn(n, device="cuda", dtype=out_dtype) if with_bias else None
+
+    ref = ops.cutlass_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
+    for m in (1, 16, 17, 32, 33, 64, 128, 256, 512, 1024, 1536):
+        sub = ops.cutlass_scaled_mm(a[:m], b, scale_a[:m], scale_b, out_dtype, bias)
+        assert torch.equal(sub, ref[:m]), (
+            f"FP8 scaled_mm row mismatch at M={m} vs M={max_m} "
+            f"(dtype={out_dtype}, bias={with_bias})"
+        )
+
+
+@_NVFP4_REQUIRES_SM100
+@pytest.mark.parametrize("dtype", _NVFP4_LINEAR_DTYPES)
+@pytest.mark.parametrize("with_bias", [False, True])
+@torch.inference_mode()
+def test_cutlass_nvfp4_scaled_mm_cross_bucket_and_bias_batch_invariant(
+    dtype: torch.dtype,
+    with_bias: bool,
+) -> None:
+    """Verify NVFP4 scaled_mm invariance across M<=128 and M>128 buckets."""
+    if with_bias and not current_platform.has_device_capability(120):
+        pytest.skip("NVFP4 bias epilogue is only supported on SM120+.")
+    set_random_seed(2026)
+
+    max_m, n, k = 512, 352, 2048
+    a_dtype = torch.randn((max_m, k), dtype=dtype, device="cuda")
+    b_dtype = torch.randn((n, k), dtype=dtype, device="cuda")
+    a_global_scale = get_nvfp4_global_scale(a_dtype)
+    b_global_scale = get_nvfp4_global_scale(b_dtype)
+    alpha = 1.0 / (a_global_scale * b_global_scale)
+    bias = torch.randn(n, dtype=dtype, device="cuda") if with_bias else None
+
+    b_fp4, b_sf = ops.scaled_fp4_quant(b_dtype, b_global_scale)
+    a_fp4_full, a_sf_full = ops.scaled_fp4_quant(a_dtype, a_global_scale)
+    ref = ops.cutlass_scaled_fp4_mm(
+        a_fp4_full, b_fp4, a_sf_full, b_sf, alpha, dtype, bias
+    )
+
+    for m in (1, 16, 64, 128, 129, 256, 257):
+        a_fp4_sub, a_sf_sub = ops.scaled_fp4_quant(a_dtype[:m], a_global_scale)
+        sub = ops.cutlass_scaled_fp4_mm(
+            a_fp4_sub, b_fp4, a_sf_sub, b_sf, alpha, dtype, bias
+        )
+        assert torch.equal(sub, ref[:m]), (
+            f"NVFP4 scaled_mm row mismatch at M={m} vs M={max_m} "
+            f"(dtype={dtype}, bias={with_bias})"
         )
 
 

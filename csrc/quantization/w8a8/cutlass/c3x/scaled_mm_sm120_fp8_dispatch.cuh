@@ -179,6 +179,24 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
       out, a, b, std::forward<EpilogueArgs>(args)...);
 }
 
+template <typename Config, typename RefConfig>
+consteval void assert_sm120_fp8_batch_invariant_config() {
+  using GemmKernel = typename Config::Cutlass3xGemm::GemmKernel;
+  using RefGemmKernel = typename RefConfig::Cutlass3xGemm::GemmKernel;
+  static_assert(cute::size<2>(typename Config::TileShape{}) ==
+                    cute::size<2>(typename RefConfig::TileShape{}),
+                "SM120 batch-invariant FP8 configs must share TileShape_K");
+  static_assert(
+      cute::is_same_v<typename Config::ClusterShape, Shape<_1, _1, _1>>,
+      "SM120 batch-invariant FP8 configs require a 1x1x1 cluster shape");
+  static_assert(
+      cute::is_same_v<typename GemmKernel::TileScheduler,
+                      typename RefGemmKernel::TileScheduler> &&
+          !cute::is_same_v<typename GemmKernel::TileSchedulerTag,
+                           cutlass::gemm::StreamKScheduler>,
+      "SM120 batch-invariant FP8 configs require a persistent tile scheduler");
+}
+
 template <typename InType, typename OutType,
           template <typename, typename, typename> typename Epilogue,
           typename... EpilogueArgs>
@@ -191,11 +209,38 @@ inline void cutlass_gemm_sm120_fp8_batch_invariant_dispatch(
   STD_TORCH_CHECK(b.scalar_type() ==
                   torch::headeronly::ScalarType::Float8_e4m3fn);
 
-  using Cutlass3xGemmM64 =
-      typename sm120_fp8_config_M64<InType, OutType, Epilogue>::Cutlass3xGemm;
+  // All four SM120 FP8 M-buckets share TileShape_K=128, a 1x1x1 cluster, and a
+  // persistent (non-Stream-K) scheduler, so each row accumulates along K in an
+  // identical order regardless of M. Keep this dispatch distinct from
+  // cutlass_gemm_sm120_fp8_dispatch so non-invariant tiles added there cannot
+  // silently enter batch-invariant mode.
+  using ConfigM16 = sm120_fp8_config_M16<InType, OutType, Epilogue>;
+  using ConfigM32 = sm120_fp8_config_M32<InType, OutType, Epilogue>;
+  using ConfigM64 = sm120_fp8_config_M64<InType, OutType, Epilogue>;
+  using ConfigDefault = sm120_fp8_config_default<InType, OutType, Epilogue>;
 
-  // keep the CUTLASS config independent of M for batch invariance
-  return cutlass_gemm_caller<Cutlass3xGemmM64>(
+  assert_sm120_fp8_batch_invariant_config<ConfigDefault, ConfigDefault>();
+  assert_sm120_fp8_batch_invariant_config<ConfigM64, ConfigDefault>();
+  assert_sm120_fp8_batch_invariant_config<ConfigM32, ConfigDefault>();
+  assert_sm120_fp8_batch_invariant_config<ConfigM16, ConfigDefault>();
+
+  int const M = a.size(0);
+  int64_t const N = b.size(1);
+  if (M <= 16) {
+    return cutlass_gemm_caller<typename ConfigM16::Cutlass3xGemm>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  if (M <= 32) {
+    return cutlass_gemm_caller<typename ConfigM32::Cutlass3xGemm>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  // 128x128 Cooperative fits only 2 mainloop stages in SM120 SMEM (vs 5 stages
+  // for 64x64 Pingpong), so keep M64 until M*N produces enough 128x128 tiles.
+  if (M <= 256 || int64_t{M} * N <= int64_t{1024} * 6144) {
+    return cutlass_gemm_caller<typename ConfigM64::Cutlass3xGemm>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  return cutlass_gemm_caller<typename ConfigDefault::Cutlass3xGemm>(
       out, a, b, std::forward<EpilogueArgs>(args)...);
 }
 
