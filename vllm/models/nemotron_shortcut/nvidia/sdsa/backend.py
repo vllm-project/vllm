@@ -160,7 +160,7 @@ class SdsaIndexerBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        return SdsaIndexerSpec.from_spec(spec)
+        return replace(SdsaIndexerSpec.from_spec(spec), max_tp_shards=1)
 
 
 @dataclass
@@ -660,7 +660,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        spec = SdsaCoreSpec.from_spec(spec)
+        spec = replace(SdsaCoreSpec.from_spec(spec), max_tp_shards=1)
         # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
         # of its tokens, then their V, each its values, then their block scales.
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
