@@ -519,7 +519,7 @@ def test_loop_llm_vision_preserves_unclipped_swiglu(
         block_size=None,
         max_model_len=256,
         max_num_batched_tokens=256,
-        gpu_memory_utilization=0.025,
+        gpu_memory_utilization=0.1,
         enforce_eager=enforce_eager,
         compilation_config={"cudagraph_capture_sizes": [1]},
         moe_backend="triton",
@@ -554,7 +554,7 @@ def test_loop_mtp_loads_weights_and_preserves_target_predictions(
         max_model_len=256,
         max_num_batched_tokens=256,
         max_num_seqs=64,
-        gpu_memory_utilization=0.025,
+        gpu_memory_utilization=0.1,
         enforce_eager=False,
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
@@ -728,7 +728,7 @@ def test_loop_pipeline_parallel_matches_single_stage(
         block_size=None,
         max_model_len=256,
         max_num_batched_tokens=256,
-        gpu_memory_utilization=0.025,
+        gpu_memory_utilization=0.1,
         enforce_eager=False,
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE" if breakable else "FULL_DECODE_ONLY",
@@ -2582,6 +2582,7 @@ def test_loop_next_norm_binding_keeps_parameter_names(boundaries, coda):
         layer.input_layernorm = nn.LayerNorm(4)
     model.norm = nn.LayerNorm(4)
     model.start_layer, model.end_layer, model.pp_last = 0, 4, True
+    model.aux_hidden_state_layers = ()
     model.loop_layout = SimpleNamespace(
         region_boundaries=set(boundaries), coda_layers=coda, effective_layers=4
     )

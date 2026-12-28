@@ -337,7 +337,9 @@ def _moe():
     ],
     ids=["mega", "shared-expert", "specialized-decode"],
 )
-def test_installers_register_the_gemvs_their_forward_calls(installer, kinds):
+def test_installers_register_the_gemvs_their_forward_calls(
+    installer, kinds, default_vllm_config
+):
     """Each installer registers the GEMV kinds its forward calls on the shared
     expert, so the post-load hook builds them (else: the stock path forever)."""
     import importlib

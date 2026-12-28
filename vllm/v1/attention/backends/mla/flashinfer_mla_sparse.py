@@ -318,6 +318,8 @@ def _nvfp4_fa4_chunk_max_kv(vllm_config: VllmConfig) -> int:
 
 
 def _nvfp4_window_size(vllm_config: VllmConfig) -> int | None:
+    if vllm_config.model_config is None:
+        return None
     hf_cfg = vllm_config.model_config.hf_text_config
     win = getattr(hf_cfg, "loop_swa_window", None)
     if win is not None and int(win) > 0 and int(win) % 128 == 0:

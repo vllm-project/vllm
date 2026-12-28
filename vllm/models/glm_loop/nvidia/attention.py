@@ -1186,6 +1186,7 @@ class GlmLoopAttention(DeepseekV32Attention):
                         None,
                         mqa,
                         output,
+                        self.layer_name,
                     )
                 return gemv.linear(self.o_proj, output)
 
@@ -1434,6 +1435,7 @@ class GlmLoopAttention(DeepseekV32Attention):
                 query,
                 None,
                 output,
+                self.layer_name,
                 pregathered_kv=pregathered_kv,
                 pregathered_index_k=pregathered_index_k,
                 kv_kpe=kv_kpe_out,
@@ -1535,6 +1537,7 @@ class GlmLoopAttention(DeepseekV32Attention):
             ql_nope,
             mqa_q,
             output,
+            self.layer_name,
             rope_into=rope_into,
             pregathered_kv=pregathered_kv,
             pregathered_index_k=pregathered_index_k,
@@ -2081,6 +2084,8 @@ class GlmLoopAttention(DeepseekV32Attention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor | None,
         output: torch.Tensor,
+        layer_name: str,
+        *,
         rope_into: Callable[[torch.Tensor], None] | None = None,
         pregathered_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         pregathered_index_k: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -2091,7 +2096,7 @@ class GlmLoopAttention(DeepseekV32Attention):
         and `rope_into` writes the RoPE'd `q_pe` into a query slice."""
         args = (positions, q_c, q_nope, q_pe, index_q_fp8, index_k, index_weights_out)
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
-            self.layer_name
+            layer_name
         )
         flashinfer = (
             self.impl if isinstance(self.impl, FlashInferMLASparseImpl) else None
@@ -2114,11 +2119,11 @@ class GlmLoopAttention(DeepseekV32Attention):
                 sparse_mla.install(flashinfer)
                 with sparse_mla.single_bank():
                     _stock_sparse_indexer_and_attn(
-                        self, *args, kv_c, k_pe, ql_nope, mqa_q, output, self.layer_name
+                        self, *args, kv_c, k_pe, ql_nope, mqa_q, output, layer_name
                     )
                 return
             _stock_sparse_indexer_and_attn(
-                self, *args, kv_c, k_pe, ql_nope, mqa_q, output, self.layer_name
+                self, *args, kv_c, k_pe, ql_nope, mqa_q, output, layer_name
             )
             return
 
@@ -2987,6 +2992,8 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor | None,
         output: torch.Tensor,
+        layer_name: str,
+        *,
         rope_into: Callable[[torch.Tensor], None] | None = None,
         pregathered_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         pregathered_index_k: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -3005,9 +3012,10 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
             ql_nope,
             mqa_q,
             output,
-            rope_into,
-            pregathered_kv,
-            kv_kpe,
+            layer_name,
+            rope_into=rope_into,
+            pregathered_kv=pregathered_kv,
+            kv_kpe=kv_kpe,
         )
         if self.use_pcp and num_actual is not None and num_actual < output.shape[0]:
             output[num_actual:].zero_()
@@ -3026,6 +3034,8 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor | None,
         output: torch.Tensor,
+        layer_name: str,
+        *,
         rope_into: Callable[[torch.Tensor], None] | None = None,
         pregathered_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         kv_kpe: torch.Tensor | None = None,
@@ -3033,7 +3043,7 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         common_impl = cast(SparseMLACommonImpl[Any], self.impl)
         common_impl.record_logical_topk_ready()
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
-            self.layer_name
+            layer_name
         )
         if attn_metadata is None:
             if isinstance(self.impl, FlashInferMLASparseImpl):

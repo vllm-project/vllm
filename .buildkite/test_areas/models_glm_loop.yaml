@@ -28,5 +28,6 @@ steps:
   - vllm/transformers_utils/config.py
   - vllm/transformers_utils/configs/glm_loop.py
   - tests/models/glm_loop/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/glm_loop
+    - pytest -v -s tests/models/glm_loop

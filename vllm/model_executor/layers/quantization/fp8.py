@@ -109,8 +109,8 @@ class Fp8Config(QuantizationConfig):
 
         # Checkpoints that keep FP8 linears but store the routed experts as
         # compressed-tensors NVFP4 set `moe_quant_algo: NVFP4`.
-        self.moe_quant_algo = (moe_quant_algo or "").upper() or None
-        if self.moe_quant_algo not in (None, "NVFP4"):
+        self._moe_quant_algo = (moe_quant_algo or "").upper() or None
+        if self._moe_quant_algo not in (None, "NVFP4"):
             raise ValueError(
                 f"Unsupported moe_quant_algo {moe_quant_algo!r} for fp8 checkpoints"
             )
@@ -148,6 +148,10 @@ class Fp8Config(QuantizationConfig):
         # "ue8m0": the checkpoint expects power-of-two dynamic activation scales.
         self.scale_fmt = scale_fmt
         self.use_deep_gemm: bool | None = None
+
+    @property
+    def moe_quant_algo(self) -> str | None:
+        return self._moe_quant_algo
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
