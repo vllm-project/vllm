@@ -2186,9 +2186,17 @@ class MambaManager(SingleTypeKVCacheManager):
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
         )
+        # A prefill chunk alignment marks a layer whose decode and prefill
+        # kernels give different bits (GDN under batch invariance: recurrent
+        # decode, chunked prefill). A prompt that resumed from a state computed
+        # by decode steps would then differ from the same prompt prefilled from
+        # scratch, so only prefill-computed states may serve hits.
+        self.cache_decode_states = params.prefill_chunk_alignment == 1
         # Sparse retention caches the latest decode state when freed.
         self.keep_decode_resume_state = (
-            self.enable_caching and self.retention_interval == 0
+            self.enable_caching
+            and self.retention_interval == 0
+            and self.cache_decode_states
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
@@ -2857,7 +2865,10 @@ class MambaManager(SingleTypeKVCacheManager):
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
-            num_tokens,
+            # Dense retention would cache every boundary that decode crosses.
+            num_tokens
+            if self.cache_decode_states
+            else min(num_tokens, request.num_prompt_tokens),
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
