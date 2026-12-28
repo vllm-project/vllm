@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from transformers import PreTrainedConfig
 
 from tests.quantization.utils import (
     is_quant_method_supported,
@@ -63,6 +64,9 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.platforms import current_platform
+from vllm.transformers_utils.model_arch_config_convertor import (
+    ModelArchConfigConvertorBase,
+)
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -204,6 +208,24 @@ def test_modelopt_mxfp8_routes_nvfp4_experts_to_compressed_tensors(monkeypatch):
 
     plain = ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})
     assert plain.moe_quant_algo is None
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_minimax_m3_nvfp4_label_resolves_to_mxfp8_with_nvfp4_experts(nested):
+    """The label implies the `moe_quant_*` fields, which the checkpoint omits."""
+    quant_config = {
+        k: v for k, v in _M31_QUANT_CONFIG.items() if not k.startswith("moe_")
+    }
+    hf_config = PreTrainedConfig()
+    target = hf_config
+    if nested:
+        target = hf_config.text_config = PreTrainedConfig()
+    target.quantization_config = {**quant_config, "quant_method": "minimax_m3_nvfp4"}
+
+    convertor = ModelArchConfigConvertorBase(hf_config, hf_config.get_text_config())
+    assert convertor.get_quantization_config() == _M31_QUANT_CONFIG
+    # The weight loader reads the config from `hf_config` again.
+    assert target.quantization_config == _M31_QUANT_CONFIG
 
 
 def test_per_token_nvfp4_moe_backends_match_the_experts_that_implement_it():

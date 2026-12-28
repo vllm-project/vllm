@@ -288,6 +288,14 @@ class ModelArchConfigConvertorBase:
 
             quant_cfg["quant_method"] = quant_method
 
+            # MiniMax-M3 label for MXFP8 linears with packed NVFP4 routed experts.
+            if quant_method == "minimax_m3_nvfp4":
+                quant_cfg.update(
+                    quant_method="mxfp8",
+                    moe_quant_algo="NVFP4",
+                    moe_quant_format="nvfp4-pack-quantized",
+                )
+
         return quant_cfg
 
     def get_quantization_config(self):
