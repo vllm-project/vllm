@@ -436,6 +436,34 @@ def test_get_requests_random_mm_with_mm_processor_args(
 
 
 @pytest.mark.benchmark
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        ([], 128),
+        (["--output-len", "7"], 7),
+        (["--output-len", "7", "--random-output-len", "5"], 5),
+    ],
+)
+def test_mm_processor_output_len_precedence(
+    argv: list[str], expected: int, hf_tokenizer: PreTrainedTokenizerBase
+) -> None:
+    """The mm-processor bench honors --output-len; --random-output-len wins."""
+    from vllm.benchmarks.mm_processor import add_cli_args as add_mm_cli_args
+    from vllm.benchmarks.mm_processor import validate_args as validate_mm_args
+
+    parser = FlexibleArgumentParser()
+    add_mm_cli_args(parser)
+    args = parser.parse_args(["--model", MODEL_NAME, "--num-prompts", "2", *argv])
+    validate_mm_args(args)
+    # Reported as config.output_len by --output-json.
+    assert args.random_output_len == expected
+
+    requests = get_requests(args, hf_tokenizer)
+
+    assert [r.expected_output_len for r in requests] == [expected, expected]
+
+
+@pytest.mark.benchmark
 def test_get_requests_hf_dataset_with_mm_processor_args(
     monkeypatch: pytest.MonkeyPatch,
     hf_tokenizer: PreTrainedTokenizerBase,
