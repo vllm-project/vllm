@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import ctypes
 import itertools
-import math
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -19,28 +18,6 @@ from vllm.utils.vmm_driver import get_vmm_driver
 
 def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
-
-
-def granule_block_alignment(block_strides: Iterable[int], granule: int) -> int:
-    """Block count multiple at which every stride's prefix is a granule multiple."""
-    alignment = 1
-    for stride in set(block_strides):
-        alignment = math.lcm(alignment, granule // math.gcd(granule, stride))
-    return alignment
-
-
-def granule_aligned_blocks(
-    num_blocks: int, block_strides: Iterable[int], granule: int
-) -> int:
-    """Largest count up to num_blocks at which, for every block stride, that
-    many blocks span a whole number of granules.
-
-    Segments hold num_blocks blocks of one stride each, so at such a count
-    every segment starts and ends on a granule boundary and one physical chunk
-    can back it exactly, as RDMA registration of a segment requires.
-    """
-    alignment = granule_block_alignment(block_strides, granule)
-    return num_blocks // alignment * alignment
 
 
 # ROCm reports a 4 KiB granularity (CUDA 2 MiB); commit in larger units to
@@ -61,10 +38,13 @@ class _VirtualBuffer:
     granules are skipped, so ranges may abut or overlap.
     """
 
-    def __init__(self, max_bytes: int, device_index: int) -> None:
+    def __init__(
+        self, max_bytes: int, device_index: int, export_handle_types: int = 0
+    ) -> None:
         self._driver = get_vmm_driver()
         self._driver.ensure_context(device_index)
         self.device_index = device_index
+        self.export_handle_types = export_handle_types
 
         self.granularity: int = granule_size(device_index)
         self.reserved_size: int = _round_up(max(max_bytes, 1), self.granularity)
@@ -136,12 +116,12 @@ class _VirtualBuffer:
         driver = self._driver
         driver.ensure_context(self.device_index)
         try:
-            handle = driver.create(size, self.device_index)
+            handle = driver.create(size, self.device_index, self.export_handle_types)
         except RuntimeError:
             # The VMM allocator cannot reuse memory idling in torch's
             # caching allocator; return it to the driver and retry once.
             torch.accelerator.empty_cache()
-            handle = driver.create(size, self.device_index)
+            handle = driver.create(size, self.device_index, self.export_handle_types)
 
         addr = self.base_ptr + offset
         try:
@@ -224,9 +204,11 @@ _DLManagedTensor._fields_ = [
     ("deleter", _DLDeleter),
 ]
 
-_PyCapsule_New = ctypes.pythonapi.PyCapsule_New
-_PyCapsule_New.restype = ctypes.py_object
-_PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+# A private prototype: ctypes.pythonapi.PyCapsule_New is shared, and other
+# libraries (e.g. FlashInfer's MNNVL buffers) reset its restype.
+_PyCapsule_New = ctypes.PYFUNCTYPE(
+    ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
+)(("PyCapsule_New", ctypes.pythonapi))
 _malloc = ctypes.CDLL(None).malloc
 _malloc.restype = ctypes.c_void_p
 _malloc.argtypes = [ctypes.c_size_t]
@@ -239,6 +221,9 @@ def uint8_tensor_from_ptr(ptr: int, num_bytes: int, device_index: int) -> torch.
     view is destroyed, which can be after this module's globals are cleared at
     interpreter exit. Its deleter is NULL, so nothing calls back into Python.
     """
+    driver = get_vmm_driver()
+    if (tensor := driver.uint8_tensor(ptr, num_bytes, device_index)) is not None:
+        return tensor
     managed_size = ctypes.sizeof(_DLManagedTensor)
     addr = _malloc(managed_size + ctypes.sizeof(ctypes.c_int64))
     if not addr:
@@ -249,7 +234,7 @@ def uint8_tensor_from_ptr(ptr: int, num_bytes: int, device_index: int) -> torch.
 
     managed = _DLManagedTensor.from_address(addr)
     managed.dl_tensor.data = ctypes.c_void_p(ptr)
-    device_type = get_vmm_driver().dlpack_device_type
+    device_type = driver.dlpack_device_type
     managed.dl_tensor.device = _DLDevice(device_type, device_index)
     managed.dl_tensor.ndim = 1
     managed.dl_tensor.dtype = _DLDataType(_K_DL_UINT, _UINT8_BITS, 1)
@@ -265,6 +250,8 @@ class ExtensibleTensor:
     The reservation is divided into contiguous segments whose committed bytes
     form a prefix of each; num_segments equal segments by default, or the
     explicit segment_capacities (in bytes, summing to max_num_bytes).
+    Other processes can import the memory through `export_handle_types` (see
+    `VmmDriver.create`).
     """
 
     def __init__(
@@ -273,6 +260,7 @@ class ExtensibleTensor:
         device: torch.device | str | int | None = None,
         num_segments: int = 1,
         segment_capacities: Sequence[int] | None = None,
+        export_handle_types: int = 0,
     ) -> None:
         if max_num_bytes < 0:
             raise ValueError("max_num_bytes must be non-negative.")
@@ -296,8 +284,11 @@ class ExtensibleTensor:
         if device is None:
             device = torch.accelerator.current_device_index()
         dev = device if isinstance(device, torch.device) else torch.device(device)
-        if dev.type != "cuda":
-            raise ValueError(f"ExtensibleTensor requires a cuda device, got {dev}.")
+        if dev.type not in ("cuda", "xpu"):
+            raise ValueError(
+                f"ExtensibleTensor requires a cuda or xpu device, got {dev}."
+            )
+        self._device_type: str = dev.type
         self._device_index: int = (
             dev.index
             if dev.index is not None
@@ -310,7 +301,9 @@ class ExtensibleTensor:
             itertools.accumulate([0, *self._segment_capacities[:-1]])
         )
         self._committed: list[int] = [0] * len(self._segment_capacities)
-        self._buffer: _VirtualBuffer = _VirtualBuffer(max_num_bytes, self._device_index)
+        self._buffer: _VirtualBuffer = _VirtualBuffer(
+            max_num_bytes, self._device_index, export_handle_types
+        )
 
     def full_view(self) -> torch.Tensor:
         """Uint8 view spanning the whole reservation."""
@@ -434,7 +427,7 @@ class ExtensibleTensor:
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self._device_index)
+        return torch.device(self._device_type, self._device_index)
 
     def free(self) -> None:
         self._buffer.free()

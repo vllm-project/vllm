@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
     has_flashinfer_situ_activation,
+    has_flashinfer_swiglustep_activation,
     quantize_nvfp4_per_token_input,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -51,6 +52,23 @@ class TrtLlmNvFp4ExpertsBase:
         "gemm1_clamp_limit",
     )
 
+    @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if (
+            moe_config.activation == MoEActivation.SWIGLUSTEP
+            and activation_key == kNvfp4DynamicToken
+        ):
+            return False, "SWIGLUSTEP requires per-tensor NVFP4 activation scales"
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -62,6 +80,8 @@ class TrtLlmNvFp4ExpertsBase:
         # Quantize the input here (deferred from prepare) to capture a per-token
         # global scale, instead of a static one.
         self.per_token_activation = per_token_activation
+        if per_token_activation and moe_config.activation == MoEActivation.SWIGLUSTEP:
+            raise ValueError("SWIGLUSTEP requires per-tensor NVFP4 activation scales")
 
         self.routing_method_type = self.moe_config.routing_method
         self.topk = moe_config.experts_per_token
@@ -101,6 +121,13 @@ class TrtLlmNvFp4ExpertsBase:
         beta = quant_config.gemm1_beta
         if beta is None:
             beta = getattr(moe_config, "swiglu_beta", None)
+
+        if moe_config.activation == MoEActivation.SWIGLUSTEP:
+            # StepFun clamps after SiLU and accepts no alpha/beta modifiers.
+            if alpha is not None or beta is not None:
+                raise ValueError("SWIGLUSTEP does not support swiglu alpha/beta")
+            if clamp is None:
+                clamp = 7.0
 
         if moe_config.is_act_and_mul:
             self.gemm1_clamp_limit = _per_expert(clamp)
@@ -227,6 +254,8 @@ class TrtLlmNvFp4ExpertsBase:
         """Supports SITU only when the installed FlashInfer exposes it."""
         if activation == MoEActivation.SITU:
             return has_flashinfer_situ_activation()
+        if activation == MoEActivation.SWIGLUSTEP:
+            return has_flashinfer_swiglustep_activation()
         return activation in [
             MoEActivation.SILU,
             MoEActivation.RELU2_NO_MUL,
@@ -276,7 +305,15 @@ class TrtLlmNvFp4ExpertsBase:
 
 
 class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModular):
-    """Modular version of the implementation (just the experts)."""
+    """Modular version of the implementation (just the experts).
+
+    The TRTLLM-Gen kernel skips padding rows (topk_ids == -1), so it consumes
+    the padded contiguous layout DeepEP v2 produces.
+    """
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.PaddedStandard
 
     def __init__(
         self,
@@ -329,7 +366,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         global_num_experts: int,
         a1q_scale: torch.Tensor | None,
     ) -> UnfinalizedMoEOutput | None:
-        """Finalize into ``output``, or stop after GEMM2 when it is None."""
+        """Finalize into `output`, or stop after GEMM2 when it is None."""
         import flashinfer
 
         assert self.quant_config.w1_scale is not None
@@ -384,18 +421,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
                 fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
             ),
         )
-        if defer:
-            self._run_post_gemm2_hook(
-                convert_flashinfer_moe_output(
-                    flashinfer_output,
-                    do_finalize=False,
-                    num_tokens=topk_ids.shape[0],
-                    top_k=self.topk,
-                ),
-                output,
-            )
-            return None
-        if output is not None:
+        if output is not None and not defer:
             return None
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
@@ -404,6 +430,10 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             top_k=self.topk,
         )
         assert isinstance(routed_output, UnfinalizedMoEOutput)
+        routed_output.topk_ids = topk_ids
+        if defer:
+            self._run_post_gemm2_hook(routed_output, output)
+            return None
         return routed_output
 
     def apply(
@@ -475,7 +505,15 @@ class TrtLlmNvFp4ExpertsMonolithic(
 ):
     """Monolithic version of the kernel (router + experts)."""
 
-    def supports_routing_replay_capture(self) -> bool:
+    # Whether `post_gemm2_hook` reads each route's expert id.
+    include_topk_ids: bool = False
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     @staticmethod
@@ -554,6 +592,11 @@ class TrtLlmNvFp4ExpertsMonolithic(
 
         num_tokens = hidden_states.shape[0]
         hooked = self._uses_post_gemm2_hook(num_tokens)
+        include_topk_ids = hooked and self.include_topk_ids
+        if include_topk_ids and routing_replay_out is None:
+            routing_replay_out = torch.empty(
+                (num_tokens, self.topk), dtype=torch.int16, device=hidden_states.device
+            )
         # The runner divides by the token count on the host, so an idle rank's
         # dummy 0-token forward has to keep the finalized (empty) form.
         defer = hooked or self.moe_config.should_defer_moe_finalize(num_tokens)
@@ -601,6 +644,10 @@ class TrtLlmNvFp4ExpertsMonolithic(
             num_tokens=num_tokens,
             top_k=self.topk,
         )
+        if include_topk_ids:
+            assert isinstance(routed_output, UnfinalizedMoEOutput)
+            assert routing_replay_out is not None
+            routed_output.topk_ids = routing_replay_out[:num_tokens]
         if hooked:
             return self._run_post_gemm2_hook(routed_output)
         return routed_output

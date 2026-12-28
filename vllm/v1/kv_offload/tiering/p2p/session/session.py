@@ -4,8 +4,8 @@
 
 A single P2PSession per remote peer handles BOTH directions of the P2P
 protocol on one ControlConnection: it can request blocks from the peer
-("client" role, in :mod:`.client`) AND serve blocks to the peer
-("server" role, in :mod:`.server`). This module is the thin coordinator
+("client" role, in `.client`) AND serve blocks to the peer
+("server" role, in `.server`). This module is the thin coordinator
 that owns the connection, the handshake, send-gating, and the message
 dispatch — each parsed message is forwarded to the corresponding role.
 
@@ -83,6 +83,7 @@ class SessionPollResult(NamedTuple):
     loads: list[LoadResult]
     stores: list[StoreResult]
     new_fetch_ids: list[str]
+    terminal_fetch_ids: frozenset[str] = frozenset()
 
 
 class SessionCloseResult(NamedTuple):
@@ -148,6 +149,7 @@ class P2PSession:
 
         # First cause recorded by _mark_dead; see death_reason.
         self._death_reason: str | None = None
+        self._accept_buffered_terminals = True
         self._peer_fault_at: float | None = None
         self._abort_ack_fault: str | None = None
         self._registration_fault: str | None = None
@@ -161,6 +163,7 @@ class P2PSession:
         # manager can bind kv_request_id → session and replay any
         # submit_store batches parked before the binding existed.
         self._new_fetch_ids: list[str] = []
+        self._terminal_fetch_ids: set[str] = set()
 
         # In-flight peer registration started by _on_connect. Registration
         # is O(num_blocks) and runs off this thread, so ConnectAckMsg is
@@ -204,6 +207,9 @@ class P2PSession:
         return (
             self._pending_registration is not None
             or self._client.has_active_loads
+            or self._client.has_pending_results
+            or self._server.has_pending_fetches
+            or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
 
@@ -283,23 +289,28 @@ class P2PSession:
         """Withdraw queued stores, optionally for fetches arriving during drain."""
         return self._server.drain_stores(kv_request_ids)
 
-    def finish_request(self, kv_request_id: str) -> None:
+    def finish_request(self, kv_request_id: str, *, notify_peer: bool = False) -> None:
         """Called when the request is finishing locally.
 
         Finishes the client role (aborts any inbound load and drops any
         pending symmetric-P2P lookup state) and finalizes any outbound
         serving (server role) for this id. Roles that aren't active for
-        this id are silent no-ops.
+        this id are silent no-ops. A PD consumer that needed no fetch can
+        still notify the prefiller to release its already parked stores.
         """
-        self._client.finish(kv_request_id)
+        self._client.finish(kv_request_id, notify_peer=notify_peer)
         self._server.finish(kv_request_id)
+
+    def abort_loads(self) -> None:
+        """Abort every inbound load, failing each now; see `ClientRole`."""
+        self._client.abort_loads()
 
     def register_lookup(self, kv_request_id: str, key: bytes) -> bool | None:
         """Register or resolve one (kv_request_id, key) probe.
 
         Called from the manager's lookup() for symmetric-P2P consumers
-        (``remote_kv_source`` sub-dict in kv_transfer_params). See
-        ``ClientRole.register_lookup`` for the state-machine contract.
+        (`remote_kv_source` sub-dict in kv_transfer_params). See
+        `ClientRole.register_lookup` for the state-machine contract.
         """
         return self._client.register_lookup(kv_request_id, key)
 
@@ -307,17 +318,24 @@ class P2PSession:
         """Flush any aggregated symmetric-P2P lookups for this peer.
 
         Called once per scheduler step from the manager's
-        ``on_schedule_end()``. Probes wait for ConnectAckMsg before sending.
+        `on_schedule_end()`. Probes wait for ConnectAckMsg before sending.
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
+
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
 
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
 
-        Delegates to the server role; the ``parent`` handle is valid
+        Delegates to the server role; the `parent` handle is valid
         only for the duration of this call.
         """
         self._server.serve_external_requests(parent)
+
+    def report_demand(self, parent: ParentManager) -> None:
+        self._server.report_demand(parent)
 
     def poll(self) -> SessionPollResult:
         """Process incoming messages, drive transfers, apply timeouts."""
@@ -365,7 +383,7 @@ class P2PSession:
                 self.peer_id,
                 envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
             )
-            self._mark_dead("handshake timed out")
+            self._disconnect("handshake timed out")
 
         loads = self._client.collect_results()
         stores = self._server.collect_results()
@@ -388,8 +406,13 @@ class P2PSession:
 
         new_fetch_ids = self._new_fetch_ids
         self._new_fetch_ids = []
+        terminal_fetch_ids = frozenset(self._terminal_fetch_ids)
+        self._terminal_fetch_ids.clear()
         return SessionPollResult(
-            loads=loads, stores=stores, new_fetch_ids=new_fetch_ids
+            loads=loads,
+            stores=stores,
+            new_fetch_ids=new_fetch_ids,
+            terminal_fetch_ids=terminal_fetch_ids,
         )
 
     def close(self) -> SessionCloseResult:
@@ -403,8 +426,8 @@ class P2PSession:
             answer that can never arrive.
         failed_stores: server store job_ids to fail.
         failed_serves: synthetic lookup ctxs still owing
-            ``parent.on_request_finished`` (the manager flushes these on
-            its next ``serve_external_requests``).
+            `parent.on_request_finished` (the manager flushes these on
+            its next `serve_external_requests`).
         retained: server transfers that may still be writing, with the
             store jobs they read (held until they stop).
         """
@@ -472,9 +495,9 @@ class P2PSession:
     def _protocol_error(self, reason: str) -> None:
         """Log a protocol violation and disconnect.
 
-        Best-effort sends ``DisconnectMsg`` so the peer learns why we're
+        Best-effort sends `DisconnectMsg` so the peer learns why we're
         going away, then marks the connection dead. The manager reaps
-        the session on the next poll via ``alive``.
+        the session on the next poll via `alive`.
         """
         logger.error(
             "P2PSession %s: protocol error: %s — disconnecting",
@@ -543,17 +566,24 @@ class P2PSession:
         """Mark the connection dead, recording the first cause."""
         if self._conn is None:
             return
+        if reason != "peer disconnected":
+            self._accept_buffered_terminals = False
         if self._death_reason is None:
             self._death_reason = reason
         self._conn.mark_dead()
 
     def _dispatch_message(self, msg: dict) -> None:
-        # Drop messages buffered before disconnect: a poll batch can
-        # contain msg-after-DisconnectMsg, and dispatching them would
-        # mutate state on a dead session.
-        if self._conn is not None and not self._conn.alive:
-            return
         msg_type = msg.get(TYPE_KEY) if isinstance(msg, dict) else None
+        # Buffered terminals can still settle loads after disconnect.
+        if (
+            self._conn is not None
+            and not self._conn.alive
+            and (
+                not self._accept_buffered_terminals
+                or msg_type not in (TransferDoneMsg.TYPE, AbortAckMsg.TYPE)
+            )
+        ):
+            return
         if msg_type == ConnectMsg.TYPE:
             self._on_connect(msg)
         elif msg_type == ConnectAckMsg.TYPE:
@@ -576,6 +606,10 @@ class P2PSession:
             # the demand recorded here and submit transfers immediately.
             self._server.on_fetch(kv_request_id, keys, block_indexes, round_seq)
             self._new_fetch_ids.append(kv_request_id)
+            if block_indexes:
+                self._terminal_fetch_ids.discard(kv_request_id)
+            else:
+                self._terminal_fetch_ids.add(kv_request_id)
         elif msg_type == AbortFetchMsg.TYPE:
             AbortFetchMsg.validate(msg)
             self._server.on_abort_fetch(
@@ -625,8 +659,8 @@ class P2PSession:
 
     def _on_connect(self, msg: dict) -> None:
         # Validation failures here mean an incompatible or malicious peer.
-        # Mark the connection dead so the manager reaps the session;
-        # don't call add_remote_peer or send connect_ack.
+        # Disconnect so the manager reaps the session and the peer learns at
+        # once; don't call add_remote_peer or send connect_ack.
         if self._send_ready or self._pending_registration is not None:
             # Either the handshake completed (we hold the peer's ack) or a
             # registration for this peer is already in flight. A second
@@ -656,6 +690,18 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
+            # Values the transport requires peers to agree on. A key the
+            # peer omits is assumed to run its absent_default.
+            remote_compat = msg.get(ConnectMsg.TRANSPORT_COMPAT, {})
+            for key, field in self._transport.connect_compat_fields.items():
+                remote_value = remote_compat.get(key, field.absent_default)
+                if remote_value != field.value:
+                    raise ValueError(
+                        f"connect compatibility mismatch from "
+                        f"{self.peer_id}: {key}: remote={remote_value!r}, "
+                        f"local={field.value!r}. Configure the same value "
+                        "on all P2P peers, or remove the key everywhere."
+                    )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -665,7 +711,7 @@ class P2PSession:
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
-            self._mark_dead(f"rejected peer connect: {exc}")
+            self._disconnect(f"rejected peer connect: {exc}")
             return
 
         # ConnectAckMsg is deferred to _poll_registration once the
@@ -727,18 +773,23 @@ class P2PSession:
     def _send_connect(self) -> None:
         """Send our ConnectMsg announcing local NIXL metadata."""
         assert self._conn is not None
-        self._conn.send(
-            {
-                TYPE_KEY: ConnectMsg.TYPE,
-                ConnectMsg.PEER_ID: self._local_id,
-                ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
-                ConnectMsg.BASE_ADDR: self._transport.base_addr,
-                ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
-                ConnectMsg.BLOCK_LEN: self._transport.block_len,
-                ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
-                ConnectMsg.HASH_SEED: self._local_hash_seed,
-            }
-        )
+        connect_msg = {
+            TYPE_KEY: ConnectMsg.TYPE,
+            ConnectMsg.PEER_ID: self._local_id,
+            ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
+            ConnectMsg.BASE_ADDR: self._transport.base_addr,
+            ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
+            ConnectMsg.BLOCK_LEN: self._transport.block_len,
+            ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
+            ConnectMsg.HASH_SEED: self._local_hash_seed,
+        }
+        compat = {
+            key: field.value
+            for key, field in self._transport.connect_compat_fields.items()
+        }
+        if compat:
+            connect_msg[ConnectMsg.TRANSPORT_COMPAT] = compat
+        self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
         if self._conn is None or not self._send_ready:
@@ -755,6 +806,23 @@ class P2PSession:
 
     def _do_send(self, msg: dict) -> None:
         if self._conn is None:
+            return
+        if (
+            msg[TYPE_KEY] == FetchMsg.TYPE
+            and msg[FetchMsg.BLOCK_INDEXES]
+            and (not self._conn.alive or not self._client.mark_fetch_sent(msg))
+        ):
+            return
+        if (
+            msg[TYPE_KEY] == FetchMsg.TYPE
+            and not msg[FetchMsg.BLOCK_INDEXES]
+            and not self._client.can_send_terminal_fetch(msg[FetchMsg.KV_REQUEST_ID])
+        ):
+            logger.debug(
+                "P2PSession %s: dropping terminal fetch for %s: newer round active",
+                self.peer_id,
+                msg[FetchMsg.KV_REQUEST_ID],
+            )
             return
         try:
             self._conn.send(msg)

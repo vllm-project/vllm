@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -21,7 +22,8 @@ _MOONCAKE_IMPORT_ERROR: ImportError | None = None
 try:
     from mooncake.engine import TransferEngine
 except ImportError as error:
-    TransferEngine = None  # type: ignore[misc, assignment]
+    if not TYPE_CHECKING:
+        TransferEngine = None
     _MOONCAKE_IMPORT_ERROR = error
 
 
@@ -32,7 +34,7 @@ def ensure_mooncake_available() -> None:
         ) from _MOONCAKE_IMPORT_ERROR
 
 
-@dataclass
+@dataclass(slots=True)
 class _SourceRegistration:
     """Retain one transient source range while batches reference it."""
 
@@ -49,6 +51,7 @@ class MooncakeTransfer:
         self._protocol = protocol
         self._engine: TransferEngine | None = None
         self._engine_lock = threading.Lock()
+        self._registered_regions: dict[int, int] = {}
         self._source_registrations: dict[int, _SourceRegistration] = {}
         self._pending_unregister: dict[int, torch.Tensor] = {}
         self._registration_lock = threading.Lock()
@@ -80,15 +83,20 @@ class MooncakeTransfer:
         return f"{self._hostname}:{engine.get_rpc_port()}"
 
     def register_memory(self, tensor: torch.Tensor) -> int:
-        return self._ensure_engine().batch_register_memory(
-            [tensor.data_ptr()], [tensor.nbytes]
-        )
+        engine = self._ensure_engine()
+        address = tensor.data_ptr()
+        nbytes = tensor.nbytes
+        with self._registration_lock:
+            ret = engine.batch_register_memory([address], [nbytes])
+            if ret == 0:
+                self._registered_regions[address] = nbytes
+            return ret
 
     def unregister_memory(self, tensor: torch.Tensor) -> bool:
         engine = self._ensure_engine()
         address = tensor.data_ptr()
-        ret = engine.unregister_memory(address)
         with self._registration_lock:
+            ret = engine.unregister_memory(address)
             if ret != 0:
                 logger.error(
                     "Mooncake EC memory unregistration failed for address %d: %d",
@@ -97,8 +105,16 @@ class MooncakeTransfer:
                 )
                 self._pending_unregister[address] = tensor
                 return False
+            self._registered_regions.pop(address, None)
             self._pending_unregister.pop(address, None)
             return True
+
+    def _is_within_registered_region(self, address: int, nbytes: int) -> bool:
+        end = address + nbytes
+        return any(
+            base <= address < base + size and end <= base + size
+            for base, size in self._registered_regions.items()
+        )
 
     @staticmethod
     def _source_range(tensor: torch.Tensor) -> tuple[int, int]:
@@ -118,6 +134,8 @@ class MooncakeTransfer:
         new_lengths: list[int] = []
         with self._registration_lock:
             for address, (nbytes, tensor) in ranges.items():
+                if self._is_within_registered_region(address, nbytes):
+                    continue
                 entry = self._source_registrations.get(address)
                 if entry is not None:
                     if entry.nbytes != nbytes:
@@ -207,3 +225,5 @@ class MooncakeTransfer:
                 return
             self._source_registrations.clear()
             self._pending_unregister.clear()
+            for address in addresses:
+                self._registered_regions.pop(address, None)

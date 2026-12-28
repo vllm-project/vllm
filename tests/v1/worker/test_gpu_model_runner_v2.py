@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
@@ -13,30 +13,179 @@ import torch
 
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
+from tests.distributed.aux_output_connector.utils import DictObjectStore
+from tests.utils import create_new_process_for_each_test
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
+    AuxOutputConfig,
     CacheConfig,
     KernelConfig,
     LoadConfig,
     LoRAConfig,
+    ModelConfig,
     ParallelConfig,
+    SchedulerConfig,
     SpeculativeConfig,
+    VllmConfig,
+)
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.aux_output_connector.object_store import (
+    read_aux_tensors,
+    verify_aux_rows,
 )
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
+
+
+@pytest.mark.parametrize("eligible,expected_bound", [(True, 8), (False, None)])
+def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bound):
+    """A decode-eligible prompt tail must not lose its varlen graph bound."""
+    runner = Mock(
+        lora_config=None,
+        aux_output_connector=None,
+        encoder_cache=None,
+        pcp_manager=None,
+        is_encoder_decoder=False,
+    )
+    runner.gather_batch_req_state.return_value = (
+        SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
+        None,
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"request": 8}
+    scheduler_output.total_num_scheduled_tokens = 8
+    dispatch = Mock(side_effect=RuntimeError("stop before forward"))
+    monkeypatch.setattr(model_runner_module, "dispatch_cg_and_sync_dp", dispatch)
+
+    with pytest.raises(RuntimeError, match="stop before forward"):
+        GPUModelRunner.execute_model(runner, scheduler_output)
+
+    assert dispatch.call_args.kwargs["max_query_len"] == expected_bound
+
+
+class _StopAfterDummyBatch(Exception):
+    pass
+
+
+def _build_dummy_batch(
+    monkeypatch, batch_desc, tokens_per_req, max_model_len, max_num_reqs, **kwargs
+):
+    runner = Mock(
+        lora_config=None,
+        is_encoder_decoder=False,
+        pcp_manager=None,
+        max_model_len=max_model_len,
+        max_num_reqs=max_num_reqs,
+        input_buffers=InputBuffers(
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=batch_desc.num_tokens,
+            device=torch.device("cpu"),
+        ),
+    )
+    runner.gather_batch_req_state = partial(
+        GPUModelRunner.gather_batch_req_state, runner
+    )
+    dummy_batches = []
+
+    def stop(input_batch, *args):
+        dummy_batches.append(input_batch)
+        raise _StopAfterDummyBatch
+
+    runner.prepare_dummy_attn.side_effect = stop
+    monkeypatch.setattr(
+        model_runner_module,
+        "dispatch_cg_and_sync_dp",
+        Mock(return_value=(batch_desc, None)),
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {
+        f"_dummy_req_{i}": n for i, n in enumerate(tokens_per_req)
+    }
+    scheduler_output.total_num_scheduled_tokens = sum(tokens_per_req)
+
+    with pytest.raises(_StopAfterDummyBatch):
+        GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True, **kwargs)
+
+    (batch,) = dummy_batches
+    return batch
+
+
+@pytest.mark.parametrize(
+    "padded_tokens,max_model_len,max_num_reqs,expected_num_reqs",
+    [
+        (1024, 1024, 8, 1),
+        (1025, 1024, 8, 2),
+        (8190, 1536, 32, 6),
+        # max_num_batched_tokens > max_num_seqs * max_model_len, which
+        # SchedulerConfig only warns about: stay within the request buffers.
+        (16384, 2048, 4, 4),
+    ],
+)
+def test_idle_dp_dummy_batch_respects_max_model_len(
+    monkeypatch, padded_tokens, max_model_len, max_num_reqs, expected_num_reqs
+):
+    """An idle DP rank schedules one dummy request, which the DP sync pads to
+    the token count its peers agreed on. Kept as one request past
+    max_model_len, its attention reads past its block-table row."""
+    # A PIECEWISE descriptor leaves num_reqs to the caller.
+    padded_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=padded_tokens, num_reqs=None
+    )
+    # What GPUWorker.execute_dummy_batch schedules: one request, one token.
+    batch = _build_dummy_batch(
+        monkeypatch, padded_desc, [1], max_model_len, max_num_reqs
+    )
+    seq_lens = batch.seq_lens.tolist()
+    assert sum(seq_lens) == padded_tokens
+    assert max(seq_lens) <= max(max_model_len, -(-padded_tokens // max_num_reqs))
+    assert batch.num_reqs == len(seq_lens) == expected_num_reqs
+
+
+@pytest.mark.parametrize("tokens_per_req", [[2], [3, 4], [4, 4]])
+def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
+    """Adaptive verification times a FULL graph with fewer requests than it was
+    captured with. The replay still reads every captured row, so a row left out
+    of the batch keeps its capture-time length and indexes past the tokens."""
+    num_tokens = sum(tokens_per_req)
+    graph_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=num_tokens,
+        num_reqs=num_tokens,
+        max_query_len=4,
+    )
+    batch = _build_dummy_batch(
+        monkeypatch,
+        graph_desc,
+        tokens_per_req,
+        max_model_len=1024,
+        max_num_reqs=8,
+        num_dummy_reqs=len(tokens_per_req),
+    )
+    padding = [0] * (num_tokens - len(tokens_per_req))
+    assert batch.num_reqs == len(tokens_per_req)
+    assert batch.seq_lens.tolist() == tokens_per_req + padding
 
 
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
@@ -59,7 +208,10 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     )
     postprocess_state = Mock()
     runner.model_state = SimpleNamespace(postprocess_state=postprocess_state)
-    runner.kv_connector = SimpleNamespace(post_forward=Mock(return_value=None))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=Mock(return_value=None),
+        add_kv_checksums=lambda output: output,
+    )
     runner.eplb = SimpleNamespace(step=Mock())
     runner.execute_model_state = ExecuteModelState(
         input_batch=local_batch,
@@ -97,7 +249,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     capturer = object()
     model = torch.nn.Module()
     vllm_config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enabled=enabled),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=enabled),
         max_concurrent_batches=1,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
@@ -127,6 +279,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     runner.max_num_tokens = 8
     runner.encoder_cache = None
     runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
     monkeypatch.setattr(runner, "_dummy_run", dummy_run)
 
     runner.profile_run()
@@ -139,6 +292,56 @@ def test_profile_run_creates_aux_output_connector_before_forward(
         assert connector is None
 
 
+@pytest.mark.parametrize(
+    "max_num_tokens,max_num_reqs,max_model_len,spec,expected",
+    [
+        # max_num_batched_tokens > max_num_reqs * max_model_len, as after
+        # auto-fit (first case) or when set explicitly (second case).
+        (2048, 1, 32, None, [32]),
+        (8192, 2, 2048, None, [2048, 2048]),
+        # No cap applies, so the split is unchanged.
+        (2048, 4, 2048, None, [512] * 4),
+        (10, 4, 2048, None, [2, 2, 3, 3]),
+        # Draft model (num_query_per_req, draft_slots): each request also
+        # reserves a draft slot, leaving one token per request.
+        (256, 256, 256, (1, 1), [1] * 128),
+        (256, 200, 256, (1, 1), [1] * 128),
+        # DFlash-style query rows with no draft slots.
+        (512, 512, 512, (4, 0), [4] * 128),
+    ],
+)
+def test_dummy_run_requests_fit_in_budget(
+    max_num_tokens, max_num_reqs, max_model_len, spec, expected
+):
+    """Dummy requests must fit in max_model_len (the block table row) and,
+    with their draft slots, in max_num_batched_tokens."""
+    scheduled = []
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.max_num_tokens = max_num_tokens
+    runner.max_num_reqs = max_num_reqs
+    runner.max_model_len = max_model_len
+    runner.num_speculative_steps = 0
+    runner.speculator = None
+    if spec is not None:
+        num_query_per_req, draft_slots = spec
+        runner.speculator = SimpleNamespace(num_query_per_req=num_query_per_req)
+        runner.speculative_config = SimpleNamespace(
+            max_num_new_slots_for_drafting=draft_slots
+        )
+    runner.lora_config = None
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    runner.kv_connector = Mock()
+    runner.eplb = Mock()
+    runner.execute_model = lambda scheduler_output, **kwargs: scheduled.append(
+        list(scheduler_output.num_scheduled_tokens.values())
+    )
+
+    runner._dummy_run(max_num_tokens)
+
+    assert scheduled == [expected]
+
+
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.max_model_len = 262144
@@ -149,12 +352,13 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.cache_config = SimpleNamespace(enable_prefix_caching=True)
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=1,
+        max_dcp_size=1,
         cp_kv_cache_interleave_size=1,
     )
     runner.parallel_config = parallel_config
     runner.vllm_config = SimpleNamespace(
         parallel_config=parallel_config,
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
     )
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
     runner.model_state = SimpleNamespace(
@@ -170,13 +374,10 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.max_num_tokens = 2
     runner.device = torch.device("cuda")
 
-    raw_spec = CircularBufferSpec(
-        block_size=8,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=torch.bfloat16,
+    raw_layer = CircularBufferManager.layer_config(
+        AttentionSpec(block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     )
-    compressed_spec = FullAttentionSpec(
+    compressed_spec = AttentionSpec(
         block_size=262144,
         num_kv_heads=1,
         head_size=128,
@@ -186,14 +387,8 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
         num_blocks=1,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["raw"],
-                kv_cache_spec=UniformTypeKVCacheSpecs(
-                    block_size=8,
-                    kv_cache_specs={"raw": raw_spec},
-                ),
-            ),
-            KVCacheGroupSpec(layer_names=["compressed"], kv_cache_spec=compressed_spec),
+            new_kv_cache_group(["raw"], raw_layer),
+            new_kv_cache_group(["compressed"], compressed_spec),
         ],
     )
 
@@ -232,15 +427,15 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mamba_cache_mode", "num_speculative_blocks", "expected"),
+    ("enable_prefix_caching", "num_speculative_blocks", "expected"),
     [
-        pytest.param("align", 0, 65_536, id="align-prefix-cache"),
-        pytest.param("none", 7, 8, id="no-prefix-cache-with-speculation"),
+        pytest.param(True, 0, 65_536, id="prefix-cache"),
+        pytest.param(False, 7, 8, id="no-prefix-cache-with-speculation"),
     ],
 )
 def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     monkeypatch,
-    mamba_cache_mode: str,
+    enable_prefix_caching: bool,
     num_speculative_blocks: int,
     expected: int,
 ):
@@ -249,7 +444,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     attention_block_size = 1_536
     mamba_block_size = 16
     dcp_size = 8
-    full_attention_spec = FullAttentionSpec(
+    full_attention_spec = AttentionSpec(
         block_size=attention_block_size,
         num_kv_heads=1,
         head_size=1,
@@ -259,24 +454,27 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
         shapes=((1,),),
         dtypes=(torch.bfloat16,),
         block_size=mamba_block_size,
-        mamba_cache_mode=mamba_cache_mode,
+    )
+    mamba_config = MambaManager.config(
+        enable_prefix_caching=enable_prefix_caching,
         num_speculative_blocks=num_speculative_blocks,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["attention"], full_attention_spec),
-            KVCacheGroupSpec(["kda"], mamba_spec),
+            new_kv_cache_group(["attention"], full_attention_spec),
+            new_kv_cache_group(["kda"], mamba_spec, mamba_config),
         ],
     )
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=dcp_size,
+        max_dcp_size=dcp_size,
         cp_kv_cache_interleave_size=1,
     )
     vllm_config = SimpleNamespace(
         parallel_config=parallel_config,
-        cache_config=SimpleNamespace(mamba_cache_mode=mamba_cache_mode),
+        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
     )
     runner = SimpleNamespace(
         max_model_len=max_model_len,
@@ -296,7 +494,9 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
             raise _CapturedWidths
         return max_num_blocks
 
-    monkeypatch.setattr(model_runner_module, "get_block_table_width", capture_width)
+    monkeypatch.setattr(
+        "vllm.v1.kv_cache_interface.get_block_table_width", capture_width
+    )
 
     with pytest.raises(_CapturedWidths):
         GPUModelRunner.initialize_kv_cache(runner, kv_cache_config)
@@ -339,7 +539,7 @@ def test_append_block_ids_rejects_write_past_row_capacity():
 @contextlib.contextmanager
 def _no_dummy_loras(
     lora_config: LoRAConfig | None, remove_lora: bool = True
-) -> Iterator[None]:
+) -> Generator[None]:
     """No-op stand-in for LoRAModelRunnerMixin.maybe_setup_dummy_loras."""
     yield
 
@@ -366,6 +566,7 @@ def _make_capture_runner(
     runner.input_buffers = object()
     runner.pcp_manager = None
     runner.intermediate_tensors = None
+    runner.pp_handler = None
     runner.block_tables = object()
     runner.attn_groups = object()
     runner.kv_cache_config = object()
@@ -462,7 +663,7 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     )
     total, cached = 16 << 30, [0]
 
-    def _dummy_run(num_tokens):
+    def _dummy_run(num_tokens, **kwargs):
         cached[0] = 2 << 30
 
     monkeypatch.setattr(runner, "_dummy_run", _dummy_run)
@@ -521,7 +722,7 @@ def test_async_copy_to_np_does_not_alias_reused_buffer():
 def test_standalone_draft_kv_dtype_override(
     monkeypatch, draft_dtype, expected_dtype, data_parallel_index, draft_moe, draft_attn
 ):
-    @dataclass
+    @dataclass(slots=True)
     class Config:
         cache_config: CacheConfig
         parallel_config: ParallelConfig
@@ -545,17 +746,19 @@ def test_standalone_draft_kv_dtype_override(
         kv_cache_dtype=draft_dtype,
         moe_backend=draft_moe,
         attention_backend=draft_attn,
+        draft_enable_eplb=True,
+        resolved_draft_num_redundant_experts=None,
         draft_parallel_config=ParallelConfig(),
     )
     spec.apply_draft_overrides = partial(SpeculativeConfig.apply_draft_overrides, spec)
+    spec.apply_draft_eplb_overrides = partial(
+        SpeculativeConfig.apply_draft_eplb_overrides, spec
+    )
     speculator.speculative_config = spec
     get_model = Mock(return_value=object())
     monkeypatch.setattr(ar_module, "get_model", get_model)
     monkeypatch.setattr(ar_module, "set_model_tag", lambda _: contextlib.nullcontext())
     monkeypatch.setattr(ar_module, "get_draft_load_config", lambda _: LoadConfig())
-    monkeypatch.setattr(
-        ar_module, "get_pp_safe_draft_load_config", lambda load_config: load_config
-    )
 
     speculator.load_draft_model(object(), set())
 
@@ -571,3 +774,365 @@ def test_standalone_draft_kv_dtype_override(
     )
     assert target.kernel_config.moe_backend == "flashinfer_cutlass"
     assert target.attention_config.backend == AttentionBackendEnum.FLASHINFER
+
+
+class _EmbeddingModel(torch.nn.Module):
+    def __init__(self, vocab_size: int, hidden_size: int):
+        super().__init__()
+        self.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+
+@pytest.mark.parametrize("multimodal", [True, False])
+def test_dummy_inputs_embeds_holds_random_input_id_embeddings(multimodal):
+    """Models fed inputs_embeds must see the randomized dummy ids, not zeros."""
+    model_config = ModelConfig(
+        model="facebook/opt-125m", dtype="float32", enable_prompt_embeds=True
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=16,
+            max_model_len=64,
+            is_encoder_decoder=False,
+        ),
+    )
+    model = _EmbeddingModel(32, model_config.get_inputs_embeds_size())
+    encoder_cache = EncoderCache() if multimodal else None
+    state = DefaultModelState(vllm_config, model, encoder_cache, torch.device("cpu"))
+    input_ids = torch.tensor([3, 7, 7, 1, 30])
+
+    with torch.inference_mode():
+        inputs_embeds = state.dummy_inputs_embeds(6, input_ids)
+        expected = model.embed_input_ids(input_ids)
+
+    assert inputs_embeds.shape == (6, model_config.get_inputs_embeds_size())
+    torch.testing.assert_close(inputs_embeds[:5], expected)
+    torch.testing.assert_close(state.dummy_inputs_embeds(5), expected)
+
+
+def test_speculator_request_hooks(gpu_model_runner_for_requests):
+    runner = gpu_model_runner_for_requests
+    slots = runner.req_states.req_id_to_index
+    events: list[tuple[str, str]] = []
+
+    class RecordingSpeculator:
+        def add_request(self, req_index, new_req_data):
+            events.append(("add", new_req_data.req_id))
+
+        # A hook called after its slot is freed records nothing.
+        def on_requests_finished(self, req_ids):
+            events.extend(("finished", r) for r in req_ids if r in slots)
+
+    runner.speculator = RecordingSpeculator()
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.scheduled_new_reqs = [
+        NewRequestData(r, [1], [], None, None, ([0],), 0, None, prefill_token_ids=[1])
+        for r in ("a", "b")
+    ]
+    runner.add_requests(scheduler_output)
+    scheduler_output.finished_req_ids = {"a"}
+    scheduler_output.preempted_req_ids = {"b"}
+    runner.finish_requests(scheduler_output)
+
+    assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("cudagraph_mode", ["NONE", "FULL"])
+def test_aux_output_window_through_llm(
+    vllm_runner, monkeypatch, speculative, cudagraph_mode
+):
+    """Real async generation exports the same hidden rows through a window."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    # A one-token match in the alternating prompt proposes 1 after 2, which
+    # the target rejects. Repeated generated 2s also supply accepted drafts.
+    sampling = partial(
+        SamplingParams,
+        max_tokens=8,
+        ignore_eos=True,
+        temperature=0,
+        allowed_token_ids=[2] if speculative else None,
+    )
+    prompt_tokens = [2, 1] * 20 if speculative else [1] * 40
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=128,
+        disable_log_stats=False,
+        speculative_config=(
+            {
+                "method": "ngram",
+                "num_speculative_tokens": 3,
+                "prompt_lookup_min": 1,
+                "prompt_lookup_max": 1,
+            }
+            if speculative
+            else None
+        ),
+        block_size=16,
+        max_num_batched_tokens=16,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        enforce_eager=cudagraph_mode == "NONE",
+        compilation_config={"cudagraph_mode": cudagraph_mode},
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            return_topk_logprobs=4,
+            object_key_prefix="window-e2e",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    ) as runner:
+        prompt = {"prompt_token_ids": prompt_tokens, "cache_salt": "trajectory"}
+        full = runner.llm.generate(prompt, sampling())[0].outputs[0]
+        runner.llm.llm_engine.step()
+        store = DictObjectStore.created[-1]
+        assert full.aux_objects is not None
+        reference, _, _ = read_aux_tensors(store, full.aux_objects, "hidden_states")
+        topk_reference = {
+            name: read_aux_tensors(store, full.aux_objects, name)[0]
+            for name in ("topk_token_ids", "topk_logprobs")
+        }
+        full_tokens = [*prompt_tokens, *full.token_ids]
+        # Same batch size verifies bit-exact windowed export without global BI.
+        solo_win = runner.llm.generate(
+            {"prompt_token_ids": prompt_tokens, "cache_salt": "solo-window"},
+            sampling(aux_output_start=5, aux_output_end=45),
+        )[0].outputs[0]
+        runner.llm.llm_engine.step()
+        assert solo_win.token_ids == full.token_ids
+        assert solo_win.aux_objects is not None
+        assert len(solo_win.aux_objects) >= 3
+        assert all(e - s <= 16 for _, s, e in solo_win.aux_objects)
+        got, row_tokens, positions = read_aux_tensors(
+            store, solo_win.aux_objects, "hidden_states"
+        )
+        assert positions.tolist() == list(range(5, 45))
+        assert torch.equal(got, reference[5:45])
+        verify_aux_rows(full_tokens[5:45], list(range(5, 45)), row_tokens, positions)
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(store, solo_win.aux_objects, name)
+            assert torch.equal(actual, expected[5:45])
+        # Multi-block finite window supports CP-style partial range reads.
+        cp_got, _, cp_pos = read_aux_tensors(
+            store, solo_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
+        )
+        assert cp_pos.tolist() == list(range(16, 32))
+        assert torch.equal(cp_got, reference[16:32])
+
+        outputs = runner.llm.generate(
+            [prompt, prompt, prompt, prompt],
+            [
+                sampling(aux_output_start=7, aux_output_end=19),
+                sampling(aux_output_start=39, aux_output_end=43),
+                sampling(aux_output_start=5, aux_output_end=45),
+                sampling(aux_output_end=0),
+            ],
+        )
+        runner.llm.llm_engine.step()
+        window, rollout, long_win, off = [output.outputs[0] for output in outputs]
+        assert off.aux_objects == []
+        for obj_out, start, end in (
+            (window, 7, 19),
+            (rollout, 39, 43),
+            (long_win, 5, 45),
+        ):
+            assert obj_out.aux_objects is not None
+            assert all(e - s <= 16 for _, s, e in obj_out.aux_objects)
+            got, row_tokens, positions = read_aux_tensors(
+                store, obj_out.aux_objects, "hidden_states"
+            )
+            assert positions.tolist() == list(range(start, end))
+            req_tokens = [*prompt_tokens, *obj_out.token_ids]
+            verify_aux_rows(
+                req_tokens[start:end], list(range(start, end)), row_tokens, positions
+            )
+            if obj_out.token_ids == full.token_ids:
+                # solo_win checks bit-exactness; guard BS=4 vs BS=1 BF16 GEMM drift.
+                cos = torch.nn.functional.cosine_similarity(
+                    got.float(), reference[start:end].float(), dim=-1
+                )
+                assert cos.min().item() > 0.995, (
+                    f"min row cosine similarity {cos.min().item():.6f} <= 0.995"
+                )
+                torch.testing.assert_close(
+                    got, reference[start:end], atol=1.5, rtol=1e-1
+                )
+            for name, expected in topk_reference.items():
+                actual, _, tok_pos = read_aux_tensors(store, obj_out.aux_objects, name)
+                assert tok_pos.tolist() == list(range(start, end))
+                assert actual.shape == expected[start:end].shape
+                if name == "topk_logprobs" and obj_out.token_ids == full.token_ids:
+                    torch.testing.assert_close(
+                        actual, expected[start:end], atol=0.5, rtol=5e-2
+                    )
+        assert len(long_win.aux_objects) >= 3
+        _, _, cp_pos = read_aux_tensors(
+            store, long_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
+        )
+        assert cp_pos.tolist() == list(range(16, 32))
+
+        # All-opt-out batch skips field capture cleanly.
+        all_off = runner.llm.generate(
+            [prompt, prompt],
+            [sampling(aux_output_end=0), sampling(aux_output_end=0)],
+        )
+        runner.llm.llm_engine.step()
+        assert all(
+            o.outputs[0].aux_objects == [] and len(o.outputs[0].token_ids) == 8
+            for o in all_off
+        )
+
+        def collect(salt, start=None):
+            output = runner.llm.generate(
+                {"prompt_token_ids": prompt_tokens, "cache_salt": salt},
+                sampling(aux_output_start=start),
+            )[0]
+            runner.llm.llm_engine.step()
+            completion = output.outputs[0]
+            assert completion.token_ids == full.token_ids
+            assert completion.aux_objects is not None
+            return output, completion.aux_objects
+
+        reused, shared = collect("trajectory", 19)
+        assert reused.num_cached_tokens >= 32
+        assert shared[0] == full.aux_objects[1]
+        got, _, positions = read_aux_tensors(
+            store, shared, "hidden_states", token_ranges=[(19, 47)]
+        )
+        assert positions.tolist() == list(range(19, 47))
+        assert torch.equal(got, reference[19:47])
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(
+                store, shared, name, token_ranges=[(19, 47)]
+            )
+            assert torch.equal(actual, expected[19:47])
+
+        # A start without an end still stores the rows before it.
+        _, trimmed = collect("start-first", 35)
+        assert trimmed[0][1] == 32
+        reused, complete = collect("start-first")
+        assert reused.num_cached_tokens >= 32
+        got, _, positions = read_aux_tensors(store, complete, "hidden_states")
+        assert positions.tolist() == list(range(47))
+        assert torch.equal(got, reference)
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(store, complete, name)
+            assert torch.equal(actual, expected)
+
+        if speculative:
+            counters = {metric.name: metric for metric in runner.llm.get_metrics()}
+            assert counters["vllm:spec_decode_num_draft_tokens"].value > 0
+            accepted = counters["vllm:spec_decode_num_accepted_tokens"].value
+            verified = counters["vllm:spec_decode_num_verified_tokens"].value
+            assert 0 < accepted < verified
+        if cudagraph_mode == "FULL":
+            assert any(
+                metric.name == "vllm:cudagraph_step_tokens"
+                and metric.labels.get("runtime_mode") == "FULL"
+                and metric.count > 0
+                for metric in runner.llm.get_metrics()
+            )
+
+
+def test_profile_run_enables_aux_hidden_outputs_via_connector(monkeypatch):
+    from vllm.model_executor.models.interfaces import SupportsEagle3
+
+    class _FakeEagle3(torch.nn.Module, SupportsEagle3):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers: tuple[int, ...] = ()
+
+        def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+            self.layers = layers
+
+        def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+            return (1, 2)
+
+    model = _FakeEagle3()
+    vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
+        ),
+        max_concurrent_batches=1,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=4)
+        ),
+        speculative_config=None,
+    )
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.model = model
+    runner.aux_output_connector = None
+    runner.use_aux_hidden_state_outputs = False
+    runner.supports_mm_inputs = False
+    runner.is_last_pp_rank = False
+    runner.max_num_tokens = 8
+    runner.encoder_cache = None
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    monkeypatch.setattr(runner, "_dummy_run", lambda *a, **kw: (None, None))
+
+    runner.profile_run()
+
+    assert runner.aux_output_connector is not None
+    assert runner.aux_output_connector.uses_aux_hidden_states is True
+    assert runner.use_aux_hidden_state_outputs is True
+    assert model.layers == (1, 2)
+
+
+@create_new_process_for_each_test("spawn")
+def test_aux_hidden_export_preserves_generation_and_cached_rows(
+    vllm_runner, monkeypatch
+):
+    """Layer export keeps generation unchanged and reuses complete cached objects."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    prompt = {"prompt_token_ids": [1] * 40, "cache_salt": "trajectory"}
+    sampling = SamplingParams(max_tokens=8, ignore_eos=True, temperature=0)
+    for layers in (None, [1, 2, -1]):
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            max_model_len=128,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            async_scheduling=True,
+            enforce_eager=True,
+            aux_output_config=AuxOutputConfig(
+                enable_return_hidden_states=layers is None,
+                hidden_state_layer_ids=layers,
+                object_key_prefix="aux-e2e",
+                object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+            ),
+        ) as runner:
+            output = runner.llm.generate(prompt, sampling)[0].outputs[0]
+            runner.llm.llm_engine.step()
+            store = DictObjectStore.created[-1]
+            assert output.aux_objects
+            hidden, _, positions = read_aux_tensors(
+                store, output.aux_objects, "hidden_states"
+            )
+            assert positions.tolist() == list(range(47))
+            if layers is None:
+                baseline_tokens, baseline_hidden = output.token_ids, hidden
+                continue
+            assert output.token_ids == baseline_tokens
+            assert hidden.shape == (47, len(layers), baseline_hidden.shape[-1])
+            assert hidden.dtype == baseline_hidden.dtype
+            assert torch.equal(hidden[:, -1], baseline_hidden)
+            repeated = runner.llm.generate(prompt, sampling)[0]
+            runner.llm.llm_engine.step()
+            assert repeated.num_cached_tokens > 0
+            assert repeated.outputs[0].token_ids == output.token_ids
+            cached, _, cached_positions = read_aux_tensors(
+                store, repeated.outputs[0].aux_objects, "hidden_states"
+            )
+            assert cached_positions.tolist() == positions.tolist()
+            assert torch.equal(cached, hidden)

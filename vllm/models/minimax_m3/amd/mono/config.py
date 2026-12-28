@@ -5,7 +5,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Shapes the mono kernels are compiled for: one MiniMax-M3 TP4 rank.
 
-Every value here is checked against the loaded model in ``weights.py``; a
+Every value here is checked against the loaded model in `weights.py`; a
 model that does not match is never routed to the mono path.
 """
 
@@ -26,7 +26,7 @@ LOCAL_Q_HEADS = 16
 
 def qkv_rows(idx_heads: int) -> int:
     """Rows of a rank's fused projection, q | k | v | index_q | index_k: 16 q
-    heads, one k and v head, ``idx_heads`` index q heads (the rank's one, or every
+    heads, one k and v head, `idx_heads` index q heads (the rank's one, or every
     one under indexer context parallelism) and the index k head."""
     return (LOCAL_Q_HEADS + 3 + idx_heads) * HEAD_DIM
 
@@ -58,11 +58,11 @@ MAX_QKV_ROWS = qkv_rows(TP)
 INDEX_CP_FROM_BLOCKS = 288
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class IndexHeads:
     """The index q heads in a rank's fused projection, a build parameter:
-    ``count`` of them (1, or all TP in head order under indexer context
-    parallelism) and ``own``, the one this rank's selection scores."""
+    `count` of them (1, or all TP in head order under indexer context
+    parallelism) and `own`, the one this rank's selection scores."""
 
     count: int = 1
     own: int = 0
@@ -95,13 +95,31 @@ LAYER_SLOTS = 128  # mailbox epochs: step * LAYER_SLOTS + layer + 1
 # whether fp8 K/V carry the host's fixed unit scale instead of per-token scales
 KV_PAGE_STRIDE = SPARSE_BLOCK // PAGE16
 STATIC_KV_SCALE = False
+# NVFP4 pages (`--kv-cache-dtype nvfp4`, `indexer_kv_dtype: nvfp4`): one page per
+# block, K/V `[K data | K scales | V data | V scales]` and index-K `[data | scales]`
+# (`ops/norm_rope_nvfp4_insert`), addressed by their caches' block strides in bytes
+NVFP4 = False
+NVFP4_KV_BLOCK_BYTES = 0
+NVFP4_INDEX_BLOCK_BYTES = 0
 
 
-def configure(*, kv_page_stride: int, static_kv_scale: bool) -> None:
+def configure(
+    *,
+    kv_page_stride: int,
+    static_kv_scale: bool,
+    nvfp4: bool = False,
+    nvfp4_kv_block_bytes: int = 0,
+    nvfp4_index_block_bytes: int = 0,
+) -> None:
     global KV_PAGE_STRIDE, STATIC_KV_SCALE
+    global NVFP4, NVFP4_KV_BLOCK_BYTES, NVFP4_INDEX_BLOCK_BYTES
     assert kv_page_stride in (SPARSE_BLOCK // PAGE16, 2 * SPARSE_BLOCK // PAGE16)
+    assert not nvfp4 or kv_page_stride == SPARSE_BLOCK // PAGE16
     KV_PAGE_STRIDE = kv_page_stride
     STATIC_KV_SCALE = static_kv_scale
+    NVFP4 = nvfp4
+    NVFP4_KV_BLOCK_BYTES = nvfp4_kv_block_bytes
+    NVFP4_INDEX_BLOCK_BYTES = nvfp4_index_block_bytes
 
 
 class MonoUnsupported(Exception):

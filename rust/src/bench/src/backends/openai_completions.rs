@@ -4,12 +4,8 @@
 use std::error::Error as StdError;
 use std::time::Instant;
 
-use futures::StreamExt;
-
-use super::streaming::{StreamedResponseHandler, trim_bytes};
-use super::{
-    CompletionChunk, RequestFuncInput, RequestFuncOutput, build_headers, update_server_metrics,
-};
+use super::streaming::read_stream;
+use super::{CompletionChoice, RequestFuncInput, RequestFuncOutput, build_headers};
 use crate::error::Result;
 
 /// Backend for OpenAI-compatible Completions API (/v1/completions).
@@ -37,6 +33,7 @@ impl OpenAICompletionsBackend {
         let mut payload = serde_json::json!({
             "model": model,
             "prompt": prompt_value,
+            "repetition_penalty": 1.0,
             "max_tokens": input.output_len,
             "stream": true,
             "stream_options": {
@@ -72,10 +69,6 @@ impl OpenAICompletionsBackend {
         let st = Instant::now();
         // start_time is overwritten by benchmark.rs with monotonic offset
 
-        let mut most_recent_timestamp = st;
-        let mut generated_text = String::new();
-        let mut first_chunk_received = false;
-
         let mut request = client.post(&input.api_url).json(&payload);
         for (k, v) in &headers_map {
             request = request.header(k, v);
@@ -84,94 +77,12 @@ impl OpenAICompletionsBackend {
         match request.send().await {
             Ok(response) => {
                 if response.status().is_success() {
-                    let mut handler = StreamedResponseHandler::new();
-                    let mut stream = response.bytes_stream();
-
-                    while let Some(chunk_result) = stream.next().await {
-                        let chunk_bytes = match chunk_result {
-                            Ok(b) => b,
-                            Err(e) => {
-                                output.success = false;
-                                output.error = format!("Stream error: {e}");
-                                return Ok(output);
-                            }
-                        };
-
-                        let trimmed_bytes = trim_bytes(&chunk_bytes);
-                        if trimmed_bytes.is_empty() {
-                            continue;
-                        }
-
-                        let messages = handler.add_chunk(trimmed_bytes);
-                        for message in messages {
-                            // Skip SSE comments
-                            if message.starts_with(':') {
-                                continue;
-                            }
-
-                            // Handle multi-field SSE events (e.g., Dynamo sends
-                            // "event: message\ndata: {...}"). Extract the data: line.
-                            let raw = if message.contains('\n') {
-                                match message.lines().find(|l| l.starts_with("data: ")) {
-                                    Some(l) => l,
-                                    None => continue,
-                                }
-                            } else {
-                                message.as_str()
-                            };
-
-                            let chunk = raw.strip_prefix("data: ").unwrap_or(raw);
-
-                            if chunk == "[DONE]" {
-                                continue;
-                            }
-
-                            // Typed deserialization — avoids allocating a full
-                            // serde_json::Value tree; only extracts needed fields.
-                            let data: CompletionChunk = match serde_json::from_str(chunk) {
-                                Ok(d) => d,
-                                Err(_) => continue,
-                            };
-
-                            update_server_metrics(&mut output, data.metrics.as_ref());
-
-                            if !data.choices.is_empty() {
-                                let text = data.choices[0].text.as_deref().unwrap_or("");
-
-                                let timestamp = Instant::now();
-
-                                if !first_chunk_received {
-                                    first_chunk_received = true;
-                                    output.ttft = timestamp.duration_since(st).as_secs_f64();
-                                } else {
-                                    output.itl.push(
-                                        timestamp
-                                            .duration_since(most_recent_timestamp)
-                                            .as_secs_f64(),
-                                    );
-                                }
-
-                                most_recent_timestamp = timestamp;
-                                generated_text.push_str(text);
-                            }
-                            // Separate `if` (not `else if`) — Dynamo may send
-                            // both choices and usage in the same chunk.
-                            if let Some(usage) = &data.usage {
-                                usage.apply(&mut output);
-                            }
-                        }
-                    }
-
-                    if first_chunk_received {
-                        output.success = true;
-                    } else {
-                        output.success = false;
-                        output.error = "Never received a valid chunk to calculate TTFT. \
-                                        This response will be marked as failed!"
-                            .to_string();
-                    }
-                    output.generated_text = generated_text;
-                    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
+                    read_stream::<CompletionChoice, _, _, _>(
+                        response.bytes_stream(),
+                        &mut output,
+                        st,
+                    )
+                    .await;
                 } else {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
@@ -203,38 +114,20 @@ impl OpenAICompletionsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::tests::spawn_server;
 
     /// Serve `body` as one streaming completions response over a raw socket.
     /// Returns the endpoint URL.
     fn spawn_sse_server(body: &'static str) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Write;
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            reader.read_exact(&mut vec![0; content_length]).unwrap();
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                         connection: close\r\n\r\n{body}"
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
+        let addr = spawn_server(move |stream| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 connection: close\r\n\r\n{body}"
+            )
+            .unwrap();
         });
         format!("http://{addr}/v1/completions")
     }

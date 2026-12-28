@@ -10,6 +10,9 @@ from http import HTTPStatus
 from fastapi import Request
 
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+from vllm.entrypoints.openai.chat_completion.message_assembly import (
+    get_echo_content,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -20,6 +23,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.chat_completion.serving import (
     OpenAIServingChat,
     _get_mm_token_counts,
+    _make_completion_tokens_details,
     _make_prompt_tokens_details,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
@@ -27,8 +31,11 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
-from vllm.parser.abstract_parser import Parser
 from vllm.renderers.chat_utils import ConversationMessage
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
@@ -37,7 +44,7 @@ logger = init_logger(__name__)
 
 
 def _sum_or_none(counts: list[int | None]) -> int | None:
-    """Sum per-prompt counts; ``None`` unless every prompt reported one."""
+    """Sum per-prompt counts; `None` unless every prompt reported one."""
     return None if None in counts else sum(count or 0 for count in counts)
 
 
@@ -68,8 +75,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         Returns:
             A tuple of (single_requests, all_conversations, engine_prompts) on
             success — one entry per conversation — or an ErrorResponse on
-            failure. The renderer adjusts ``single_requests`` in place, so
-            sampling must read them rather than rebuilding from ``request``.
+            failure. The renderer adjusts `single_requests` in place, so
+            sampling must read them rather than rebuilding from `request`.
 
         """
         error_check_ret = await self._check_model(request)
@@ -86,12 +93,10 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             error_check_ret = renderer.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=renderer.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
 
-        parser = renderer.parser
         tool_dicts: list[dict] | None = None
 
         single_requests: list[ChatCompletionRequest] = []
@@ -109,11 +114,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 conversation, engine_prompts = await renderer.preprocess_chat(
                     single_request,
                     messages,
-                    default_template=renderer.chat_template,
-                    default_template_content_format=renderer.chat_template_content_format,
-                    default_template_kwargs=renderer.default_chat_template_kwargs,
                     tool_dicts=tool_dicts,
-                    parser=parser,
                 )
             single_requests.append(single_request)
             all_conversations.append(conversation)
@@ -134,7 +135,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         """
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
-        render_result = await self.render_batch_chat_request(request)
+        with use_media_request_budgets(MediaRequestBudgets()):
+            render_result = await self.render_batch_chat_request(request)
         if isinstance(render_result, ErrorResponse):
             return render_result
         single_requests, all_conversations, engine_prompts = render_result
@@ -151,6 +153,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
         max_model_len = self.model_config.max_model_len
 
+        parser_cls = self.online_renderer.parser
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         for i, engine_prompt in enumerate(engine_prompts):
             sub_request_id = f"{request_id}_{i}"
@@ -182,12 +185,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
-            chat_template_kwargs = self._effective_chat_template_kwargs(single_request)
-            parser = (
-                self._make_parser(single_request, tokenizer, chat_template_kwargs)
-                if self.parser_cls is not None
-                else None
-            )
+            parser = chat_params = None
+            if parser_cls is not None and parser_cls.reasoning_parser_cls is not None:
+                parser, chat_params = self.online_renderer.prepare_parser(
+                    single_request
+                )
             generators.append(
                 self.engine_client.generate(
                     engine_prompt,
@@ -201,44 +203,42 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     **self._engine_reasoning_kwargs(
                         single_request,
                         parser,
-                        chat_template_kwargs,
+                        chat_params,
                         self._extract_prompt_components(engine_prompt).token_ids,
                     ),
                 )
             )
 
         return await self.chat_completion_full_generator_batch(
-            request,  # type: ignore[arg-type]
+            single_requests,
             generators,
             request_id,
             model_name,
             all_conversations,
             tokenizer,
             request_metadata,
-            self.parser_cls,
             mm_token_counts=[_get_mm_token_counts(p) for p in engine_prompts],
         )
 
     async def chat_completion_full_generator_batch(
         self,
-        request: BatchChatCompletionRequest,  # type: ignore[override]
+        single_requests: list[ChatCompletionRequest],
         generators: list[AsyncGenerator[RequestOutput, None]],
         request_id: str,
         model_name: str,
         all_conversations: list[list[ConversationMessage]],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        parser_cls: type[Parser] | None = None,
         mm_token_counts: list[dict[str, int]] | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         """Handle batched (non-streaming) chat completions.
 
         Fans out N generators (one per conversation in the batch), collects
         the final output for each, and assembles a single
-        ``ChatCompletionResponse`` whose ``choices`` are indexed 0,...,N-1.
+        `ChatCompletionResponse` whose `choices` are indexed 0,...,N-1.
 
         Tool-use and streaming are rejected upstream by the
-        ``check_batch_mode`` validator, so neither needs to be handled here.
+        `check_batch_mode` validator, so neither needs to be handled here.
         """
         created_time = int(time.time())
         final_results: dict[int, RequestOutput] = {}
@@ -251,10 +251,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         choices: list[ChatCompletionResponseChoice] = []
         total_prompt_tokens = 0
         total_completion_tokens = 0
+        total_reasoning_tokens = 0
         cached_tokens: list[int | None] = []
         cache_creation_tokens: list[int | None] = []
 
-        for prompt_idx in range(len(generators)):
+        for prompt_idx, request in enumerate(single_requests):
             final_res = final_results.get(prompt_idx)
             if final_res is None:
                 return self.create_error_response(
@@ -290,22 +291,16 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else:
                     logprobs = None
 
-                if parser_cls is not None:
-                    single_request = request.to_chat_completion_request(
-                        request.messages[prompt_idx]
-                    )
-                    parser = parser_cls(
-                        tokenizer,
-                        None,
-                        chat_template_kwargs=self._effective_chat_template_kwargs(
-                            single_request
-                        ),
-                    )
+                parser, chat_params = self.online_renderer.prepare_parser(request)
+                if parser is not None:
                     parser.set_prompt_token_ids(final_res.prompt_token_ids)
                     reasoning, content, _ = parser.parse(
                         output.text,
-                        request=single_request,
+                        request=request,
                         model_output_token_ids=output.token_ids,
+                    )
+                    total_reasoning_tokens += parser.count_reasoning_tokens(
+                        output.token_ids
                     )
                     if not request.include_reasoning:
                         reasoning = None
@@ -313,27 +308,15 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     reasoning = None
                     content = output.text
 
-                role = (
-                    self.response_role
-                    if request.add_generation_prompt
-                    else request.messages[prompt_idx][-1]["role"]
+                role = self.online_renderer.get_chat_response_role(
+                    request, self.response_role, chat_params
                 )
-
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
                 if request.echo:
-                    conversation = all_conversations[prompt_idx]
-                    last_msg_content: str | list[dict[str, str]] = ""
-                    if (
-                        conversation
-                        and "content" in conversation[-1]
-                        and conversation[-1].get("role") == role
-                    ):
-                        last_msg_content = conversation[-1]["content"] or ""
-                    if isinstance(last_msg_content, list):
-                        last_msg_content = "\n".join(
-                            msg["text"] for msg in last_msg_content
-                        )
+                    last_msg_content = get_echo_content(
+                        all_conversations[prompt_idx], role
+                    )
                     message.content = last_msg_content + (message.content or "")
 
                 choice_data = ChatCompletionResponseChoice(
@@ -350,6 +333,16 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 )
                 choices.append(choice_data)
 
+                if self.enable_log_outputs and self.request_logger and message.content:
+                    self.request_logger.log_outputs(
+                        request_id=f"{request_id}_{prompt_idx}",
+                        outputs=message.content,
+                        output_token_ids=output.token_ids,
+                        finish_reason=choice_data.finish_reason,
+                        is_streaming=False,
+                        delta=False,
+                    )
+
         mm_total: Counter[str] = Counter()
         for counts in mm_token_counts or ():
             mm_total.update(counts)
@@ -358,6 +351,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
             total_tokens=total_prompt_tokens + total_completion_tokens,
+            completion_tokens_details=(
+                _make_completion_tokens_details(total_reasoning_tokens)
+                if self.online_renderer.include_reasoning_tokens_details
+                else None
+            ),
             prompt_tokens_details=_make_prompt_tokens_details(
                 self.enable_prompt_tokens_details,
                 _sum_or_none(cached_tokens),

@@ -2,22 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4 vision variant (e.g. DeepSeek-V4-Flash-Vision-Exp).
 
-Thin multimodal wrapper around the text-only ``DeepseekV4ForCausalLM``:
+Thin multimodal wrapper around the text-only `DeepseekV4ForCausalLM`:
 
-- ``vision`` ViT + ``aligner`` produce per-image embeddings for the IMAGE
-  sentinel positions; four learned vectors (``image_start`` / ``image_pad`` /
-  ``image_newline`` / ``image_end``) fill the remaining sentinel positions.
-- Image placeholders (``<｜deepseek_image｜>``) are expanded by the processor
-  in ``common/mm_preprocess.py`` into sentinel blocks borrowing reserved
-  in-vocab tokens ``<|place_holder_mm_span_0431|>``..``_0435|>``
-  (see ``common/vision.py`` for the tower itself).
-- Merged embeddings enter the text model via ``inputs_embeds``, i.e. before
-  its hyper-connection stream expansion. Raw ``input_ids`` still flow into
-  the model so the MoE router can apply ``bias_vl`` to image tokens
-  (``requires_raw_input_tokens``).
+- `vision` ViT + `aligner` produce per-image embeddings for the IMAGE
+  sentinel positions; four learned vectors (`image_start` / `image_pad` /
+  `image_newline` / `image_end`) fill the remaining sentinel positions.
+- Image placeholders (`<｜deepseek_image｜>`) are expanded by the processor
+  in `common/mm_preprocess.py` into sentinel blocks borrowing reserved
+  in-vocab tokens `<|place_holder_mm_span_0431|>`..`_0435|>`
+  (see `common/vision.py` for the tower itself).
+- Merged embeddings enter the text model via `inputs_embeds`, i.e. before
+  its hyper-connection stream expansion. Raw `input_ids` still flow into
+  the model so the MoE router can apply `bias_vl` to image tokens
+  (`requires_raw_input_tokens`).
 """
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -38,6 +39,11 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.utils.math_utils import round_down
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
 
 from .mm_preprocess import (
     COMPRESS_PAD_TO,
@@ -48,13 +54,13 @@ from .mm_preprocess import (
     DeepseekV4VLProcessingInfo,
     image_sentinel_mask,
 )
-from .vision import DeepseekV4Aligner, DeepseekV4ViT
+from .vision import DeepseekV4Aligner, DeepseekV4ViT, encode_images
 
 
 def _make_deepseek_v4_vl_weights_mapper(
     text_mapper: WeightsMapper, image_enabled: bool
 ) -> WeightsMapper:
-    """Text-checkpoint mapping rules re-rooted under ``language_model.``."""
+    """Text-checkpoint mapping rules re-rooted under `language_model.`."""
     orig_to_new_prefix = {
         src: None if dst is None else f"language_model.{dst}"
         for src, dst in text_mapper.orig_to_new_prefix.items()
@@ -79,6 +85,23 @@ def _make_deepseek_v4_vl_weights_mapper(
     )
 
 
+class DeepseekV4VLModelState(DefaultModelState):
+    """Shifts image spans past the leading compressor pad and preserves spans
+    wider than the sliding window (widened in-kernel by sparse-SWA)."""
+
+    def get_mm_prefix_ranges(
+        self, new_req_data: "NewRequestData"
+    ) -> list[tuple[int, int]]:
+        ranges: list[tuple[int, int]] = []
+        for mm_feature in new_req_data.mm_features:
+            if mm_feature.modality not in ("image", "video"):
+                continue
+            pos = mm_feature.mm_position
+            start = round_down(pos.offset, COMPRESS_PAD_TO) + COMPRESS_PAD_TO - 1
+            ranges.append((start, pos.offset + pos.length - 1))
+        return ranges
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     DeepseekV4VLMultiModalProcessor,
     info=DeepseekV4VLProcessingInfo,
@@ -89,8 +112,8 @@ class DeepseekV4ForConditionalGeneration(
 ):
     """Multimodal entry point for DeepSeek-V4 checkpoints with a vision tower.
 
-    ``SupportsEagle3`` (aux hidden-state plumbing for MTP/DSpark drafters)
-    delegates through ``language_model`` via the protocol defaults.
+    `SupportsEagle3` (aux hidden-state plumbing for MTP/DSpark drafters)
+    delegates through `language_model` via the protocol defaults.
     """
 
     packed_modules_mapping = {
@@ -106,10 +129,11 @@ class DeepseekV4ForConditionalGeneration(
     # (borrowed reserved ids, see common/mm_preprocess.py) and apply bias_vl.
     requires_raw_input_tokens = True
     supports_tower_connector_lora = True
-    # Image spans widen the sparse-SWA window in-kernel and the placeholder
-    # starts with a compressor-alignment pad
-    mm_prefix_clamp_sliding_window = True
-    mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
+    supports_mm_device_do_normalize = True
+
+    @staticmethod
+    def get_model_state_cls() -> type[DeepseekV4VLModelState]:
+        return DeepseekV4VLModelState
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -154,6 +178,8 @@ class DeepseekV4ForConditionalGeneration(
                     )
                 self.vision.to(dtype=model_config.dtype)
                 self.aligner.to(dtype=model_config.dtype)
+                if self.multimodal_config.mm_device_do_normalize:
+                    self.vision.enable_mm_device_normalize()
 
         with self._mark_language_model(vllm_config):
             # The arch convertor routes any config with a vision tower to
@@ -201,20 +227,6 @@ class DeepseekV4ForConditionalGeneration(
             "perm": perm,
         }
 
-    def _encode_image(
-        self,
-        patches: torch.Tensor,
-        n_vit_h: int,
-        n_vit_w: int,
-        perm: torch.Tensor,
-    ) -> torch.Tensor:
-        assert self.vision is not None and self.aligner is not None
-        image_embeds = self.aligner(
-            self.vision(patches, n_vit_h, n_vit_w), n_vit_h, n_vit_w
-        )
-        # Reorder into the N-layout block order used in the prompt.
-        return image_embeds[perm.to(image_embeds.device)]
-
     def _process_image_input(
         self,
         patches: torch.Tensor,
@@ -223,27 +235,16 @@ class DeepseekV4ForConditionalGeneration(
         perm: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         assert self.vision is not None and self.aligner is not None
-        patches = patches.to(self.aligner.w1.weight.dtype)
 
-        embeds: list[torch.Tensor] = []
-        vit_offset = 0
-        llm_offset = 0
-        for (n_vit_h, n_vit_w), (n_llm_h, n_llm_w) in zip(
-            vit_grid.tolist(), llm_grid.tolist(), strict=True
-        ):
-            n_vit = n_vit_h * n_vit_w
-            n_llm = n_llm_h * n_llm_w
-            embeds.append(
-                self._encode_image(
-                    patches[vit_offset : vit_offset + n_vit],
-                    n_vit_h,
-                    n_vit_w,
-                    perm[llm_offset : llm_offset + n_llm],
-                )
-            )
-            vit_offset += n_vit
-            llm_offset += n_llm
-        return tuple(embeds)
+        image_embeds = encode_images(
+            self.vision, self.aligner, patches, vit_grid.tolist()
+        )
+        # Reorder into the N-layout block order used in the prompt.
+        perms = perm.to(patches.device).split(llm_grid.prod(-1).tolist())
+        return tuple(
+            embeds[image_perm]
+            for embeds, image_perm in zip(image_embeds, perms, strict=True)
+        )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)

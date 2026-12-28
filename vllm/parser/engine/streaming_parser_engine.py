@@ -5,6 +5,7 @@ incremental lexing, and state-machine-driven semantic event emission."""
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -15,6 +16,7 @@ from vllm.parser.engine.incremental_lexer import (
     LexerShape,
     LexToken,
     TerminalDef,
+    terminals_from_literals,
 )
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
@@ -42,19 +44,33 @@ def _build_drop_info(
     tokenizer,
 ) -> _DropInfo | None:
     try:
-        special_tokens: list[str] = list(tokenizer.all_special_tokens)
-        special_ids: list[int] = list(tokenizer.all_special_ids)
+        special_tokens = tuple(tokenizer.all_special_tokens)
+        special_ids = tuple(tokenizer.all_special_ids)
     except (AttributeError, NotImplementedError):
         return None
 
-    if not special_tokens:
-        return None
-
     configured_texts = (
-        set(config.token_id_terminals.values())
+        frozenset(config.token_id_terminals.values())
         | config.terminal_literals
         | config.preserve_tokens
     )
+    return _compute_drop_info(
+        tuple(config.terminals.items()),
+        configured_texts,
+        special_tokens,
+        special_ids,
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _compute_drop_info(
+    terminals: tuple[tuple[str, str | tuple[str, ...]], ...],
+    configured_texts: frozenset[str],
+    special_tokens: tuple[str, ...],
+    special_ids: tuple[int, ...],
+) -> _DropInfo | None:
+    if not special_tokens:
+        return None
 
     extra_token_ids: dict[int, str] = {}
     drop_texts: set[str] = set()
@@ -66,19 +82,9 @@ def _build_drop_info(
     if not drop_texts:
         return None
 
-    import regex as re
+    drop_terminal_defs = [TerminalDef(DROP_TERMINAL, text) for text in drop_texts]
 
-    drop_terminal_defs = [
-        TerminalDef(
-            name=DROP_TERMINAL,
-            pattern=re.compile(re.escape(text)),
-            is_literal=True,
-            literal=text,
-        )
-        for text in drop_texts
-    ]
-
-    all_terminal_defs = list(config.terminal_defs) + drop_terminal_defs
+    all_terminal_defs = terminals_from_literals(dict(terminals)) + drop_terminal_defs
     lexer_shape = LexerShape(all_terminal_defs)
 
     return _DropInfo(
@@ -88,8 +94,8 @@ def _build_drop_info(
 
 
 class StreamingParserEngine:
-    """Consumes ``(delta_text, delta_token_ids)`` pairs and produces a
-    stream of :class:`SemanticEvent` instances.
+    """Consumes `(delta_text, delta_token_ids)` pairs and produces a
+    stream of `SemanticEvent` instances.
 
     This is the main entry point for streaming parsing.
     Create one per request (it is stateful).
@@ -384,11 +390,11 @@ class StreamingParserEngine:
     _REASONING_EVENTS = frozenset({EventType.REASONING_START, EventType.REASONING_END})
 
     def _compute_reasoning_markup_terminals(self) -> frozenset[str]:
-        """Terminals the ``skip_reasoning_parsing`` bypass may neutralize.
+        """Terminals the `skip_reasoning_parsing` bypass may neutralize.
 
         Only reasoning-exclusive markers qualify: every transition they
         participate in stays within CONTENT/REASONING and emits nothing
-        but reasoning events. Inkling's ``<|end_message|>`` is labelled
+        but reasoning events. Inkling's `<|end_message|>` is labelled
         THINK_END yet also closes text, header, and tool blocks;
         bypassing a shared marker would eat that structure, so one impure
         marker disables the bypass for the whole config.

@@ -1,20 +1,61 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41 import attention as attention_module
+from vllm.models.deepseek_v41.amd import model as amd_model_module
+from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+from vllm.models.deepseek_v41.compressor import CompressorStateCache
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
 )
 from vllm.models.deepseek_v41.nvidia import model as model_module
 from vllm.platforms import current_platform
+
+
+@pytest.mark.parametrize(
+    "cache_cls",
+    [
+        attention_module.DeepseekV4Attention,
+        attention_module.DeepseekV4IndexerCache,
+        CompressorStateCache,
+    ],
+)
+def test_cache_specs_declare_tp_replication(cache_cls):
+    cache_config = SimpleNamespace(block_size=64, cache_dtype="fp8_ds_mla")
+    state = SimpleNamespace(
+        cache_config=cache_config,
+        is_kv_source=True,
+        kv_cache_dtype="fp8_ds_mla",
+        head_dim=512,
+        kv_cache_torch_dtype=torch.uint8,
+        dtype=torch.uint8,
+        compress_ratio=2,
+        kv_page_alignment=576,
+        compressed_bytes_per_token=584,
+        sparse_logits=True,
+        rocm_mxfp4=False,
+        block_size=8,
+        state_dim=1024,
+    )
+    if cache_cls is CompressorStateCache:
+        state.dtype = torch.float32
+    elif cache_cls is attention_module.DeepseekV4Attention:
+        state.get_compressed_kv_cache_spec = MethodType(
+            cache_cls.get_compressed_kv_cache_spec, state
+        )
+    spec = cache_cls.get_kv_cache_config(
+        state, SimpleNamespace(cache_config=cache_config)
+    ).spec
+    assert spec.max_tp_shards == 1
 
 
 @pytest.mark.distributed(num_gpus=8)
@@ -40,7 +81,7 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
         --enable-chunked-prefill --no-enable-prefix-caching --no-swa-bounded-replay
         --enforce-eager --no-async-scheduling
     """.split()
-    env = {"VLLM_USE_V2_MODEL_RUNNER": "1"}
+    env: dict[str, str] = {}
     if pp_size > 1:
         env["VLLM_PP_LAYER_PARTITION"] = "14,26"
     with (
@@ -65,21 +106,27 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
             assert response.usage.completion_tokens == 8
 
 
-@pytest.mark.parametrize("pcp_size", [1, 2])
-def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
+@pytest.mark.parametrize(
+    "pcp_size,pcp_partitioned", [(1, False), (2, False), (2, True)]
+)
+def test_replay_kv_publishes_all_pcp_owners(pcp_size, pcp_partitioned, monkeypatch):
     """The KV-only source publishes the same rank-major payload as attention."""
+    effective_pcp = pcp_size if pcp_partitioned else 1
     kv, latent = torch.arange(6).view(2, 3).float(), torch.ones(2, 3)
     positions = torch.tensor([10, 11])
-    cache_kv = torch.cat([kv + 10 * rank for rank in range(pcp_size)])
-    cache_latent = torch.cat([latent + rank for rank in range(pcp_size)])
-    cache_positions = torch.cat([positions + 10 * rank for rank in range(pcp_size)])
-    slots = torch.arange(2 * pcp_size)
+    cache_kv = torch.cat([kv + 10 * rank for rank in range(effective_pcp)])
+    cache_latent = torch.cat([latent + rank for rank in range(effective_pcp)])
+    cache_positions = torch.cat(
+        [positions + 10 * rank for rank in range(effective_pcp)]
+    )
+    slots = torch.arange(2 * effective_pcp)
     slots[1] = -1  # APC replay rows must keep their PAD slots.
     metadata = SimpleNamespace(
         slot_mapping=slots[:2],
-        cache_slot_mapping=slots,
-        cache_positions=cache_positions,
+        cache_slot_mapping=slots if pcp_partitioned else None,
+        cache_positions=cache_positions if pcp_partitioned else None,
         block_size=64,
+        pcp_partitioned=pcp_partitioned,
     )
     gather = Mock(side_effect=[cache_kv, cache_latent])
     monkeypatch.setattr(
@@ -105,7 +152,9 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
         kv_mxfp8=False,
     )
     context = ForwardContext(
-        no_compile_layers={}, attn_metadata={"swa": metadata}, slot_mapping={}
+        no_compile_layers={},
+        attn_metadata={"swa": metadata},  # type: ignore[dict-item]
+        slot_mapping={},
     )
     with override_forward_context(context):
         attention_module.DeepseekV4Attention.forward_kv(layer, positions, kv)
@@ -115,17 +164,19 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     for publish in (compressor.insert_cache, indexer._produce_k):
         torch.testing.assert_close(publish.call_args.args[0], cache_latent)
         torch.testing.assert_close(publish.call_args.args[1], cache_positions)
-    assert gather.call_count == (2 if pcp_size > 1 else 0)
+    assert gather.call_count == (2 if pcp_partitioned else 0)
 
 
+@pytest.mark.parametrize("model_module", [model_module, amd_model_module])
 @pytest.mark.parametrize(
     "pcp_size,use_ep", [(1, False), (2, True), (2, False), (4, False)]
 )
 @pytest.mark.parametrize("use_sp", [False, True])
 def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
-    pcp_size, use_ep, use_sp, monkeypatch
+    model_module, pcp_size, use_ep, use_sp, monkeypatch
 ):
     """Embedding keeps local IDs; all decoder layers receive aligned routing IDs."""
+    is_amd = model_module is amd_model_module
     gather = Mock(side_effect=lambda ids, dim: torch.cat([ids] * pcp_size, dim=dim))
     monkeypatch.setattr(
         model_module, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather)
@@ -140,10 +191,18 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
     monkeypatch.setattr(
         model_module, "sp_all_gather", lambda tensor: tensor.repeat_interleave(2, dim=0)
     )
-    monkeypatch.setattr(model_module, "hc_collapse_triton", lambda hidden, mix: hidden)
+    monkeypatch.setattr(
+        torch.ops.vllm if is_amd else model_module,
+        "hc_collapse_triton",
+        lambda hidden, mix: hidden,
+    )
     embed = Mock(side_effect=lambda ids: ids[:, None].float())
     run_layers = Mock(
-        side_effect=lambda layer_ids, hidden, *args: (hidden, None, None, None, hidden)
+        side_effect=lambda layer_ids, hidden, *args, **kwargs: (
+            (hidden, None, None, None, hidden, [], None, False)
+            if is_amd
+            else (hidden, None, None, None, hidden)
+        )
     )
     model = SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -159,6 +218,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
         aux_hidden_state_layers=(),
         _mtp_hidden_buffer=None,
         _run_layers=run_layers,
+        _link_mono=lambda: None,
         _collapse=lambda hidden, *args: hidden,
         norm=lambda hidden: hidden,
     )
@@ -173,7 +233,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
             routing_ids = routing_ids.repeat(pcp_size)
         torch.testing.assert_close(run_layers.call_args.args[3], routing_ids)
     assert gather.call_count == 2 * int(needs_gather)
-    if pcp_size == 2 and not use_ep and not use_sp:
+    if pcp_size == 2 and not use_ep and not use_sp and not is_amd:
         replay = Mock(return_value=(embed(local_ids), embed(local_ids)))
         replay.replay_batch = object()
         model.decoder_replay_layers = replay
@@ -245,3 +305,139 @@ def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive
     )
     with pytest.raises(NotImplementedError, match="fixed-length DSpark"):
         model_module.DeepseekV4Model(vllm_config=config)
+
+
+@pytest.mark.parametrize(
+    "overrides,pp_size,is_cuda,error",
+    [
+        ({}, 1, True, None),
+        ({"kv_connector": "NixlConnector"}, 1, True, None),
+        (
+            {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"transfer_mode": "push"},
+            },
+            1,
+            True,
+            "NIXL pull connector",
+        ),
+        ({"kv_connector": "NixlPushConnector"}, 1, True, "NIXL pull connector"),
+        (
+            {"kv_connector_module_path": "custom_connector"},
+            1,
+            True,
+            "built-in connector",
+        ),
+        ({"kv_buffer_device": "cpu"}, 1, True, "kv_buffer_device"),
+        ({}, 2, True, "PP=1"),
+        ({}, 1, False, "requires CUDA"),
+    ],
+)
+def test_pcp_nixl_pull_config(
+    default_vllm_config, monkeypatch, overrides, pp_size, is_cuda, error
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.data_parallel_size = 2
+    config.scheduler_config.async_scheduling = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_producer",
+        **(
+            {"kv_connector": "NixlPullConnector", "kv_buffer_device": "cuda"}
+            | overrides
+        ),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if error is None:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match=error):
+            model_module._validate_pcp_kv_transfer(config)
+
+
+@pytest.mark.parametrize(
+    "extra,overrides,is_cuda,accepted",
+    [
+        ({}, {}, True, True),
+        ({"transfer_mode": "layerwise"}, {}, True, True),
+        ({}, {}, False, False),
+        ({}, {"kv_buffer_device": "cpu"}, True, False),
+        ({}, {"kv_connector_module_path": "custom_connector"}, True, False),
+    ],
+    ids=["default", "layerwise", "non-cuda", "cpu-buffer", "custom-connector"],
+)
+def test_pcp_mooncake_config(
+    default_vllm_config, monkeypatch, extra, overrides, is_cuda, accepted
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+        **({"kv_buffer_device": "cuda"} | overrides),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if accepted:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match="requires CUDA"):
+            model_module._validate_pcp_kv_transfer(config)
+
+
+def _rocm_pcp_config():
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        quant_config=None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=2,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        kernel_config=SimpleNamespace(moe_backend="auto", monokernel=False),
+    )
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("cache_config", "enable_prefix_caching", True),
+        ("kernel_config", "moe_backend", "aiter_mega_moe"),
+        ("kernel_config", "monokernel", True),
+    ],
+)
+def test_rocm_pcp_rejects_unsupported_configurations(section, field, value):
+    config = _rocm_pcp_config()
+    amd_model_module._validate_pcp_config(config)
+    setattr(getattr(config, section), field, value)
+    with pytest.raises(NotImplementedError, match="PP=DP=DCP=1"):
+        amd_model_module.DeepseekV4Model(vllm_config=config)
+
+
+def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
+    """The ROCm overlap path caches the compressor latent without the PCP gather."""
+    attention = object.__new__(DeepseekV41ROCMAiterMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.use_pcp = True
+    attention.indexer = object()
+    attention.aux_stream_list = [object()]
+    base_forward = Mock(side_effect=lambda positions, hidden, *args: hidden)
+    monkeypatch.setattr(attention_module.DeepseekV4Attention, "forward", base_forward)
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v41.amd.rocm.current_platform.enable_multi_stream_overlap",
+        lambda *args: True,
+    )
+    hidden_states = torch.ones(2, 4)
+    with override_forward_context(
+        ForwardContext(no_compile_layers={}, attn_metadata=None, slot_mapping={})
+    ):
+        assert attention(torch.arange(2), hidden_states) is hidden_states
+    base_forward.assert_called_once()
