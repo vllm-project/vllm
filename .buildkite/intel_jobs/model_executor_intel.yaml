@@ -22,6 +22,8 @@ steps:
   - vllm/model_executor/
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
+  - tests/model_executor/model_loader/test_expert_substitution.py
+  - tests/model_executor/model_loader/test_weight_checksum.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -29,7 +31,9 @@ steps:
       export PYTHONFAULTHANDLER=1 &&
       pytest -v -s
       tests/model_executor/model_loader/test_direct_reload.py
-      tests/model_executor/model_loader/test_load_plan.py'
+      tests/model_executor/model_loader/test_load_plan.py
+      tests/model_executor/model_loader/test_expert_substitution.py
+      tests/model_executor/model_loader/test_weight_checksum.py'
 
 # Disabled until the apt packages installation is locked.
 # - label: ":intel: (BMG) Model Executor"
