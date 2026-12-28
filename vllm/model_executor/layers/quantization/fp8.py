@@ -245,6 +245,20 @@ class Fp8Config(QuantizationConfig):
         cache_scale_mapper = WeightsMapper(orig_to_new_suffix=orig_to_new_suffix)
         return cache_scale_mapper | QuantizationConfig.get_cache_scale_mapper()
 
+    def get_checkpoint_weight_mapper(self) -> "WeightsMapper":  # type: ignore[override]
+        """Map Transformers per-tensor scale names to vLLM names."""
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        mapper = super().get_checkpoint_weight_mapper()
+        if self.weight_block_size is not None:
+            return mapper
+        return mapper | WeightsMapper(
+            orig_to_new_suffix={
+                ".activation_scale": ".input_scale",
+                ".weight_scale_inv": ".weight_scale",
+            }
+        )
+
 
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.

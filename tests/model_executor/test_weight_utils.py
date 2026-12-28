@@ -257,15 +257,23 @@ class TestMaybeRemapKvScaleName:
         assert result is None
 
 
-def test_checkpoint_weight_mapper_discards_serialized_g_idx():
+def test_checkpoint_weight_mapper():
     from vllm.model_executor.layers.quantization.base_config import (
         QuantizationConfig,
     )
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
     mapper = QuantizationConfig.get_checkpoint_weight_mapper()
 
     assert mapper._map_name("model.layers.0.g_idx") is None
     assert mapper._map_name("model.layers.0.qweight") == "model.layers.0.qweight"
+
+    mapper = Fp8Config().get_checkpoint_weight_mapper()
+    assert mapper._map_name("fc.activation_scale") == "fc.input_scale"
+    assert mapper._map_name("fc.weight_scale_inv") == "fc.weight_scale"
+
+    mapper = Fp8Config(weight_block_size=[128, 128]).get_checkpoint_weight_mapper()
+    assert mapper._map_name("fc.weight_scale_inv") == "fc.weight_scale_inv"
 
 
 class TestKvCacheScaleMapper:

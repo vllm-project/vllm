@@ -234,7 +234,14 @@ def test_ministral3_nested_llama_4_scaling(monkeypatch, dist_init, top_level):
     )
 
 
-@pytest.mark.parametrize("model", MISTRAL_FORMAT_MODELS)
+@pytest.mark.parametrize(
+    ("model", "config_format"),
+    [
+        *((model, "hf") for model in MISTRAL_FORMAT_MODELS),
+        # FP8 checkpoint
+        ("mistralai/Ministral-3-3B-Instruct-2512", "mistral"),
+    ],
+)
 @pytest.mark.parametrize("dtype", ["bfloat16"])
 @pytest.mark.parametrize("max_tokens", [64])
 @pytest.mark.parametrize("num_logprobs", [5])
@@ -242,6 +249,7 @@ def test_mistral_format(
     vllm_runner,
     example_prompts,
     model: str,
+    config_format: str,
     dtype: str,
     max_tokens: int,
     num_logprobs: int,
@@ -260,9 +268,9 @@ def test_mistral_format(
     with vllm_runner(
         model,
         dtype=dtype,
-        tokenizer_mode="hf",
+        tokenizer_mode=config_format,
         load_format="safetensors",
-        config_format="hf",
+        config_format=config_format,
     ) as hf_format_model:
         hf_format_outputs = hf_format_model.generate_greedy_logprobs(
             example_prompts, max_tokens, num_logprobs
