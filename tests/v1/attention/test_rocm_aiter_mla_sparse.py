@@ -56,23 +56,32 @@ def test_rocm_fp8_mqa_logits_disables_clean_logits(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("num_queries", "heads_blocks", "expected_splits"),
+    ("cu_count", "num_queries", "heads_blocks", "expected_splits"),
     [
-        (6, 1, 8),
-        (72, 1, 8),
-        (96, 1, 6),
-        (144, 1, 4),
-        (192, 1, 3),
-        (384, 1, 2),
-        (1024, 1, 1),
-        (48, 3, 4),
+        (304, 6, 1, 8),
+        (304, 72, 1, 8),
+        (304, 96, 1, 6),
+        (304, 144, 1, 4),
+        (304, 192, 1, 3),
+        (304, 384, 1, 2),
+        (304, 1024, 1, 1),
+        (304, 48, 3, 4),
+        (228, 72, 1, 6),
+        (228, 144, 1, 3),
     ],
 )
 def test_decode_gfx942_unpacked_num_splits(
-    num_queries: int, heads_blocks: int, expected_splits: int
+    monkeypatch,
+    cu_count: int,
+    num_queries: int,
+    heads_blocks: int,
+    expected_splits: int,
 ):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as decode_mod
+
+    monkeypatch.setattr(decode_mod, "_decode_cu_count", lambda: cu_count)
     assert (
-        sparse_mod._decode_gfx942_unpacked_num_splits(num_queries, heads_blocks)
+        decode_mod._decode_gfx942_unpacked_num_splits(num_queries, heads_blocks)
         == expected_splits
     )
 
@@ -80,6 +89,8 @@ def test_decode_gfx942_unpacked_num_splits(
 def test_gfx942_unpacked_decode_uses_block_k_16_and_tuned_splits(monkeypatch):
     """Unpacked (16-head) gfx942 decode uses block_k=16 and tuned splits,
     while preserving gfx942_packed (32-head) and gfx950 (block_k=32)."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as decode_mod
+
     seen: list[tuple[str, int, int, int]] = []
 
     class _FakeKernel:
@@ -96,23 +107,23 @@ def test_gfx942_unpacked_decode_uses_block_k_16_and_tuned_splits(monkeypatch):
             return _launch
 
     monkeypatch.setattr(
-        sparse_mod, "_sparse_attn_decode_partial_kernel", _FakeKernel("partial")
+        decode_mod, "_sparse_attn_decode_partial_kernel", _FakeKernel("partial")
     )
     monkeypatch.setattr(
-        sparse_mod,
+        decode_mod,
         "_sparse_attn_decode_chunked_partial_kernel",
         _FakeKernel("chunked"),
     )
     monkeypatch.setattr(
-        sparse_mod, "_sparse_attn_decode_reduce_kernel", _FakeKernel("reduce")
+        decode_mod, "_sparse_attn_decode_reduce_kernel", _FakeKernel("reduce")
     )
-    monkeypatch.setattr(sparse_mod, "_decode_cu_count", lambda: 304)
+    monkeypatch.setattr(decode_mod, "_decode_cu_count", lambda: 304)
 
     def _run(on_942: bool, on_950: bool, num_heads: int, num_queries: int):
         seen.clear()
         device = torch.device("cuda")
-        monkeypatch.setattr(sparse_mod, "_ON_GFX942", on_942)
-        monkeypatch.setattr(sparse_mod, "_ON_GFX950", on_950)
+        monkeypatch.setattr(decode_mod, "_ON_GFX942", on_942)
+        monkeypatch.setattr(decode_mod, "_ON_GFX950", on_950)
         q = torch.zeros(
             (num_queries, num_heads, 512), dtype=torch.bfloat16, device=device
         )
@@ -123,7 +134,7 @@ def test_gfx942_unpacked_decode_uses_block_k_16_and_tuned_splits(monkeypatch):
         main_indptr = (
             torch.arange(0, num_queries + 1, dtype=torch.int32, device=device) * 16
         )
-        sparse_mod._rocm_sparse_attn_decode_ragged_triton(
+        decode_mod._rocm_sparse_attn_decode_ragged_triton(
             q=q,
             main_cache=main_cache,
             main_indices=main_indices,

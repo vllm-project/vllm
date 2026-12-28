@@ -4478,11 +4478,13 @@ def _decode_num_splits(
 def _decode_gfx942_unpacked_num_splits(num_queries: int, heads_blocks: int) -> int:
     """Pick split-K count for unpacked (16-head) gfx942 sparse-MLA decode.
 
-    Targets ~576 CTAs (~1.9 CTAs/CU on 304-CU MI300X/MI325X), clamped to [1, 8]
-    (e.g. 8/6/4/3 splits at 72/96/144/192 query rows).
+    Targets ~1.9 CTAs/CU based on `_decode_cu_count()` (~576 CTAs on 304-CU
+    MI300X/MI325X), clamped to [1, 8] (e.g. 8/6/4/3 splits at 72/96/144/192
+    query rows on 304 CUs).
     """
     base = max(1, num_queries * heads_blocks)
-    return max(1, min(8, int(576.0 / base + 0.5)))
+    target_ctas = max(1, _decode_cu_count()) * (576.0 / 304.0)
+    return max(1, min(8, int(target_ctas / base + 0.5)))
 
 
 def _decode_gfx950_num_splits(
@@ -4837,7 +4839,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
         # On gfx942 with 16-head tiles (head_dim 512), block_k=16 halves the
         # KV tile LDS footprint (32 KB -> 16 KB) and lifts CU residency from
         # 2 to 4 CTAs/CU; gfx950 keeps block_k=32.
-        block_k = 16 if _ON_GFX942 and not _ON_GFX950 else 32
+        block_k = 16 if _ON_GFX942 else 32
     heads_blocks = triton.cdiv(num_heads, block_h)
     nope_block = triton.next_power_of_2(nope_head_dim)
     comb_dim = nope_head_dim + rope_head_dim
@@ -4897,7 +4899,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
         inv_q = 1.0 / max(1, num_queries)
         avg_main_len = main_indices.numel() * inv_q
         avg_extra_len = (extra_indices.numel() * inv_q) if has_extra else 0.0
-        if _ON_GFX942 and not _ON_GFX950 and not gfx942_packed and num_queries > 0:
+        if _ON_GFX942 and not gfx942_packed and num_queries > 0:
             num_splits = _decode_gfx942_unpacked_num_splits(num_queries, heads_blocks)
         else:
             num_splits = _decode_num_splits(
