@@ -709,6 +709,47 @@ def test_clients_drop_local_plans_across_steps(policy: str) -> None:
         assert output.keys_to_store == [y] and output.evicted_keys == [x]
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_clients_drop_only_their_own_commits_at_schedule_end(policy: str) -> None:
+    with _clients(num_chunks=2, policy=policy) as (a, b):
+        x, y, z = to_keys([1, 2, 3])
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        _stored(a, x, ctx)
+        _stored(b, y, ctx)
+        _commit(a, x, ctx)
+        _end_schedule(a, ctx.req_id)
+        _commit(b, y, ctx)
+        assert _offer(b, z, ctx).keys_to_retry == [z]
+
+        _end_schedule(b)
+        output = _offer(b, z, ctx)
+        assert output.keys_to_store == [z] and output.evicted_keys == [y]
+        assert _offer(b, y, ctx).keys_to_retry == [y]
+        verify_load_output(a.prepare_load([x], [16], ctx), [0])
+        a.on_step_end(StepEndContext([CompletedTransfer([x], [16], ctx, None)]))
+        assert _offer(b, y, ctx).evicted_keys == [x]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_clients_release_ready_hits_of_an_abandoned_pending_plan(policy: str) -> None:
+    with _clients(num_chunks=2, policy=policy) as (a, b):
+        x, y, z = to_keys([1, 2, 3])
+        reader, writer = ReqContext("reader"), ReqContext("writer")
+        a.on_new_request(reader)
+        b.on_new_request(writer)
+        _stored(b, x, writer)
+        assert _offer(b, y, writer).keys_to_store == [y]
+        hits = a.commit_hits([x, y], [16, 32], reader)
+        assert hits is not None and not hits.readable
+        assert _offer(b, z, writer).keys_to_retry == [z]
+
+        _end_schedule(a)
+        output = _offer(b, z, writer)
+        assert output.keys_to_store == [z] and output.evicted_keys == [x]
+
+
 def test_clients_finish_same_id_requests_independently() -> None:
     with _clients() as (a, b):
         x, y = to_keys([1, 2])
