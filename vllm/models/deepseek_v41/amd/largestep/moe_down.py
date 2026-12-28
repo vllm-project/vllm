@@ -3,8 +3,9 @@
 """Routed-MoE stage 2 on gfx942: each pick's down projection times its
 routing weight, as a grouped GEMM. A unit is one pick group and 256 output
 rows. Each of the 8 waves takes 2 tiles of 16 rows over the whole K, so no
-partial sums cross waves. Output `y` bf16 [P, 5120], combined per token by
-`moe_small.build_combine`.
+partial sums cross waves. A CTA runs a contiguous range of units, so it loads a
+group's activations once and a unit's weights under the unit before. Output `y`
+bf16 [P, 5120], combined per token by `moe_small.build_combine`.
 """
 
 import functools
@@ -13,7 +14,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import math as fmath
-from flydsl.expr import range_constexpr
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int64, T
 
 from vllm.models.deepseek_v41.amd.mono.attention.device import kernel_symbol
@@ -25,6 +26,7 @@ from vllm.models.deepseek_v41.amd.mono.common.gfx942 import (
 )
 from vllm.models.deepseek_v41.amd.mono.common.ops import CM_NT, bf16_pair, fresh, rsrc
 from vllm.models.deepseek_v41.amd.mono.stages.dims import MOE_INTER
+from vllm.models.deepseek_v41.amd.mono.stages.moe import code_f32
 
 from .shapes import EXPERTS, GROUP_WORDS, HIDDEN
 
@@ -39,63 +41,38 @@ CHUNKS = HIDDEN // (16 * CHUNK_TILES)  # 20
 TILES_WAVE = CHUNK_TILES // WAVES  # 2
 
 
-def _w2_tile_loads(w2, w2_s, e, tile, inter, lane):
-    """The lane's w2 operands of rows 16 tile .. + 15 of expert e over the
-    whole K (inter): a dword of 8 e2m1 a K block (row lane % 16, K chunk
-    lane / 16), in `fp4_tile_major` order: 64-byte steps of 4 blocks, 1 KB a
-    step for the 16 rows, and a last step of 2 blocks (TP4) or 1 block (TP8)
-    with 8 or 4 bytes a lane. And the codes of rows 4 (lane / 16) .. + 3:
-    4 rows x inter / 32 bytes, contiguous because the codes are row-major."""
-    j = lane // 16
-    kd, kc = inter // 8, inter // 32
-    tile0 = (e * HIDDEN + tile * 16) * kd
-    base = fresh(tile0 + 4 * lane)
-    wd = []
-    for m in range_constexpr(kc // 4):
-        v = fx.Vector(
-            bo.buffer_load(
-                rsrc(w2), base + 256 * m, vec_width=4, dtype=T.i32, cache_modifier=CM_NT
-            )
-        )
-        wd += [fx.Int32(v[i]) for i in range(4)]
-    tail = kc % 4
-    if tail == 2:
-        v = fx.Vector(
-            bo.buffer_load(
-                rsrc(w2),
-                fresh(tile0 + 2 * lane) + 256 * (kc // 4),
-                vec_width=2,
-                dtype=T.i32,
-                cache_modifier=CM_NT,
-            )
-        )
-        wd += [fx.Int32(v[i]) for i in range(2)]
-    elif tail == 1:
-        wd.append(
-            fx.Int32(
-                bo.buffer_load(
-                    rsrc(w2),
-                    fresh(tile0 + lane) + 256 * (kc // 4),
-                    vec_width=1,
-                    dtype=T.i32,
-                    cache_modifier=CM_NT,
-                )
-            )
-        )
-    # 4 rows' codes, 4 kc bytes, kc dwords from row 4 j.
-    sw0 = (e * HIDDEN + tile * 16 + 4 * j) * kc // 4
+def _w2_step(w2, e, tile, inter, lane, m):
+    """The lane's w2 dwords of K step m (4 blocks, or the last inter / 32 % 4) of
+    rows 16 tile .. + 15 of expert e: a dword of 8 e2m1 a K block (row lane %
+    16, K chunk lane / 16), in `fp4_tile_major` order: 64-byte steps of 4
+    blocks, 1 KB a step for the 16 rows, and a last step of 2 blocks (TP4) or 1
+    block (TP8) with 8 or 4 bytes a lane."""
+    n = min(4, inter // 32 - 4 * m)
+    at = fresh((e * HIDDEN + tile * 16) * (inter // 8) + n * lane) + 256 * m
+    v = bo.buffer_load(rsrc(w2), at, vec_width=n, dtype=T.i32, cache_modifier=CM_NT)
+    return fx.Int32(v) if n == 1 else fx.Vector(v)
+
+
+def _w2_codes(w2_s, e, tile, inter, lane):
+    """The codes of rows 4 (lane / 16) .. + 3 of the tile: 4 rows x inter / 32
+    bytes, contiguous because the codes are row-major."""
+    kc = inter // 32
+    sw0 = (e * HIDDEN + tile * 16 + 4 * (lane // 16)) * kc // 4
     sc = []
     for w0 in range_constexpr(0, kc, 4):
         n = min(4, kc - w0)
         v = bo.buffer_load(
             rsrc(w2_s), sw0 + w0, vec_width=n, dtype=T.i32, cache_modifier=CM_NT
         )
-        if n == 1:
-            sc.append(fx.Int32(v))
-        else:
-            v = fx.Vector(v)
-            sc += [fx.Int32(v[q]) for q in range(n)]
-    return wd, sc
+        sc.append(fx.Int32(v) if n == 1 else fx.Vector(v))
+    return sc
+
+
+def _dword(loads, i):
+    """Dword i of loads of 4 dwords each (the last may be shorter). Taken at its
+    use: a copy of a loaded register waits for its load."""
+    v = loads[i // 4]
+    return v if isinstance(v, fx.Int32) else fx.Int32(v[i % 4])
 
 
 def _h_loads(hq, hqs, pick, inter, lane):
@@ -130,8 +107,8 @@ def _h_loads(hq, hqs, pick, inter, lane):
 # code object when its launcher is collected).
 @functools.cache
 def build_moe_down(tp: int, experts: int = EXPERTS, inter: int | None = None):
-    """The stage 2 launch for one TP rank: `BLOCKS` CTAs, each running units
-    bid, bid + BLOCKS, ... of n_groups x CHUNKS units."""
+    """The stage 2 launch for one TP rank: `BLOCKS` CTAs over n_groups x CHUNKS
+    units."""
     inter = inter if inter is not None else MOE_INTER // tp
     kc = inter // 32
     assert inter % 32 == 0 and kc % 4 in (0, 1, 2)
@@ -156,9 +133,11 @@ def build_moe_down(tp: int, experts: int = EXPERTS, inter: int | None = None):
         # no host value and runs inside a CUDA graph.
         n_groups = fx.Int32(bo.buffer_load(rsrc(count), 0, vec_width=1, dtype=T.i32))
         n_units = n_groups * CHUNKS
-        for unit in range(bid, n_units, BLOCKS):
-            g = unit // CHUNKS
-            ch = unit % CHUNKS
+        per = (n_units + BLOCKS - 1) // BLOCKS
+        u0 = bid * per
+        u1 = fx.min(u0 + per, n_units)
+        steps = (kc + 3) // 4
+        for g in range(u0 // CHUNKS, (u1 + CHUNKS - 1) // CHUNKS, 1):
             e = fx.Int32(
                 bo.buffer_load(rsrc(groups), g * GROUP_WORDS, vec_width=1, dtype=T.i32)
             )
@@ -174,52 +153,65 @@ def build_moe_down(tp: int, experts: int = EXPERTS, inter: int | None = None):
             pr = fx.max(pick, fx.Int32(0))
             bx, cw = _h_loads(hq, hqs, pr, inter, lane)
             wgt = fx.Float32(bo.buffer_load(rsrc(wts), pr, vec_width=1, dtype=T.f32))
-            # Both of the wave's tiles' weights are loaded before either
-            # computes, so the second tile's loads overlap the first's MFMAs.
-            tiles = [
-                ch * CHUNK_TILES + wave * TILES_WAVE + tw for tw in range(TILES_WAVE)
+            ch0 = fx.max(u0 - g * CHUNKS, fx.Int32(0))
+            ch1 = fx.min(u1 - g * CHUNKS, fx.Int32(CHUNKS))
+            tile0 = ch0 * CHUNK_TILES + wave * TILES_WAVE
+            wds = [
+                [_w2_step(w2, e, tile0 + tw, inter, lane, m) for m in range(steps)]
+                for tw in range(TILES_WAVE)
             ]
-            wops = [_w2_tile_loads(w2, w2_s, e, tile, inter, lane) for tile in tiles]
-            for tw in range_constexpr(TILES_WAVE):
-                tile = tiles[tw]
-                wd, sc = wops[tw]
-                acc = fx.Vector.filled(4, 0.0, fx.Float32)
-                for b in range_constexpr(kc):
-                    even, odd = fp4x8_fnuz(wd[b])
-                    d = mfma_fp8(
-                        pair_i64(even, odd), bx[b], fx.Vector.filled(4, 0.0, fx.Float32)
-                    )
-                    vals = []
-                    for q in range_constexpr(4):
-                        # row 4 (lane / 16) + q's code of block b: byte
-                        # q * kc + b of the lane's 4 rows of codes
-                        i = q * kc + b
-                        cq = (sc[i // 4] >> (8 * (i % 4))) & 0xFF
-                        # 2^(code_h + 7 + code_w - 254) as f32 bits, as in
-                        # moe_ug: the f32 exponent field is code_h + code_w
-                        # - 120, a normal f32 while code_h + code_w lies in
-                        # 121..374. Outside it the bits wrap.
-                        f = ((cq + cw[b] - 120) << 23).bitcast(fx.Float32)
-                        vals.append(fx.Float32(fmath.fma(d[q], f, acc[q])))
-                    acc = fx.Vector.from_elements(vals, fx.Float32)
-                    if b % 6 == 5:
+            scs = [
+                _w2_codes(w2_s, e, tile0 + tw, inter, lane) for tw in range(TILES_WAVE)
+            ]
+            for ch in range(ch0, ch1, 1):
+                for tw in range_constexpr(TILES_WAVE):
+                    tile = ch * CHUNK_TILES + wave * TILES_WAVE + tw
+                    # A step's registers take the group's next unit's step once
+                    # used, so a whole unit of weights is always in flight (the
+                    # last unit loads its own again).
+                    nxt = fx.min(ch + 1, ch1 - 1) * CHUNK_TILES + wave * TILES_WAVE + tw
+                    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+                    for m in range_constexpr(steps):
+                        for b in range_constexpr(4 * m, min(4 * m + 4, kc)):
+                            even, odd = fp4x8_fnuz(_dword(wds[tw], b))
+                            d = mfma_fp8(
+                                pair_i64(even, odd),
+                                bx[b],
+                                fx.Vector.filled(4, 0.0, fx.Float32),
+                            )
+                            # The factor 2^(code_h + 7 + code_w - 254) as
+                            # 2^(code_w - 127) and this one. The first product
+                            # is exact for a normal sf, so the FMA rounds once.
+                            sf = ((cw[b] + 7) << 23).bitcast(fx.Float32)
+                            vals = []
+                            for q in range_constexpr(4):
+                                # row 4 (lane / 16) + q's code of block b: byte
+                                # q * kc + b of the lane's 4 rows of codes
+                                i = q * kc + b
+                                f = code_f32([_dword(scs[tw], i // 4)], i % 4)
+                                v = fmath.fma(d[q] * sf, f, acc[q])
+                                vals.append(fx.Float32(v))
+                            acc = fx.Vector.from_elements(vals, fx.Float32)
                         acc = pin_acc(acc)
-                # D: lane l holds rows 4 (l / 16) .. + 3 of column (pick)
-                # l % 16: the 4 rows' weighted values as bf16 in one 8-byte
-                # store (two words), not four 2-byte stores.
-                if pick >= 0:
-                    row0 = tile * 16 + 4 * (lane // 16)
-                    words = [
-                        bf16_pair(acc[2 * h] * wgt, acc[2 * h + 1] * wgt).bitcast(
-                            fx.Int32
+                        rocdl.sched_barrier(0)
+                        wds[tw][m] = _w2_step(w2, e, nxt, inter, lane, m)
+                    scs[tw] = _w2_codes(w2_s, e, nxt, inter, lane)
+                    # D: lane l holds rows 4 (l / 16) .. + 3 of column (pick)
+                    # l % 16: the 4 rows' weighted values as bf16 in one 8-byte
+                    # store (two words), not four 2-byte stores.
+                    if pick >= 0:
+                        row0 = tile * 16 + 4 * (lane // 16)
+                        words = [
+                            bf16_pair(acc[2 * h] * wgt, acc[2 * h + 1] * wgt).bitcast(
+                                fx.Int32
+                            )
+                            for h in range(2)
+                        ]
+                        bo.buffer_store(
+                            fx.Vector.from_elements(words, fx.Int32),
+                            rsrc(y),
+                            (pick * HIDDEN + row0) // 2,
                         )
-                        for h in range(2)
-                    ]
-                    bo.buffer_store(
-                        fx.Vector.from_elements(words, fx.Int32),
-                        rsrc(y),
-                        (pick * HIDDEN + row0) // 2,
-                    )
         return
 
     @flyc.jit
