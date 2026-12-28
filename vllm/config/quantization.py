@@ -223,6 +223,8 @@ class QuantizationConfigArgs:
 
         field_name = info.field_name
         assert field_name is not None
+        if field_name == "draft_lm_head" and v == "int8":
+            return QuantSpec(weight=kInt8StaticChannelSym)
         if v in _ONLINE_SHORTHANDS:
             # The lm_head fields take the shorthand's linear spec.
             kind = "moe" if field_name == "moe" else "linear"
