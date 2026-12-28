@@ -495,12 +495,28 @@ def test_eplb_place_experts_matches_reference(
     l2p[:, 0] = torch.arange(num_logical, device="cuda")
     l2p[:16, 1] = torch.arange(384, 400, device="cuda")
     load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
+    assert experts.router_eplb_args() is None
     experts.set_eplb_state(0, load[None], l2p[None], replica_count[None])
     num_tokens, num_unpadded = 37, 30
-    experts.eplb_state.should_record_tensor = torch.tensor(record, device="cuda")
-    experts.eplb_state.num_unpadded_tokens_tensors = [
+    state = experts.eplb_state
+    state.should_record_tensor = torch.tensor(record, device="cuda")
+    state.num_unpadded_tokens_tensors = [
         torch.tensor(num_unpadded, dtype=torch.int32, device="cuda")
     ]
+    # The router may place the routes only where `place_experts` would do
+    # nothing but the mapping, with the current ubatch's unpadded count.
+    args = experts.router_eplb_args()
+    if fuse_shared_expert:
+        assert args is None
+    else:
+        expected_args = (
+            state.logical_to_physical_map,
+            state.logical_replica_count,
+            state.expert_load_view,
+            state.should_record_tensor,
+            state.num_unpadded_tokens_tensors[0],
+        )
+        assert all(a is b for a, b in zip(args, expected_args, strict=True))
 
     ids = torch.randint(0, 16, (num_tokens, top_k), device="cuda", dtype=torch.int32)
     ids[::5, 1] = -1
@@ -525,6 +541,21 @@ def test_eplb_place_experts_matches_reference(
     torch.testing.assert_close(
         out_weights, torch.cat([weights, torch.ones(num_tokens, 1, device="cuda")], 1)
     )
+
+
+@pytest.mark.cpu_test
+def test_router_eplb_args_none_when_counting_experts(monkeypatch):
+    """Expert counting reads the logical ids `place_experts` receives, so the
+    router must not place the routes then."""
+    monkeypatch.setenv("VLLM_DSV41_EXPERT_COUNTS", "1")
+    experts = _make_experts(monkeypatch, num_experts=4, num_logical_experts=4)
+    experts.set_eplb_state(
+        0,
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.arange(4)[None, :, None],
+        torch.ones(1, 4, dtype=torch.int64),
+    )
+    assert experts.router_eplb_args() is None
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
@@ -563,7 +594,8 @@ def test_mega_moe_routing_matches_reference(
 
     captured = {}
 
-    def experts(x, topk_weights, topk_ids):
+    def experts(x, topk_weights, topk_ids, placed):
+        assert not placed
         captured["weights"], captured["ids"] = topk_weights, topk_ids
         return 2 * x
 

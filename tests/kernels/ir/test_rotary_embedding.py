@@ -73,6 +73,24 @@ def test_rotary_embedding_registration():
     } == {"native": True, "vllm_c": True}
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+@pytest.mark.parametrize("key_present", [True, False])
+def test_vllm_c_falls_back_for_cpu_tensors(key_present, default_vllm_config):
+    with torch.device("cpu"):
+        rope = RotaryEmbedding(64, 64, 16, 10000, True, torch.float32)
+        positions = torch.arange(7)
+        query = torch.randn(7, 128)
+        key = torch.randn(7, 64) if key_present else None
+
+    expected = rope.forward_static(
+        positions, query, key, 64, 64, rope.cos_sin_cache, True
+    )
+    op = ir.ops.rotary_embedding if key_present else ir.ops.rotary_embedding_query_only
+    with op.set_priority(["vllm_c", "native"]):
+        actual = rope.forward_native(positions, query, key)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
     reason="AITER rotary is only available on ROCm",
