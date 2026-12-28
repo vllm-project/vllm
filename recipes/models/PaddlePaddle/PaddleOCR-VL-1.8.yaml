@@ -71,10 +71,19 @@ strategy_overrides:
 guide: |
   ## Overview
 
-  PaddleOCR-VL-1.8 uses the same recognition architecture as 1.6 with new weights.
-  Send a cropped region to vLLM for transcription. For a full page, the
-  PaddleOCR client runs PP-DocLayoutV4, sends the regions to vLLM and reconstructs
-  the page in reading order.
+  [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)
+  retains the 0.9B recognition architecture of PaddleOCR-VL-1.6 with
+  updated weights that improve recognition of rare Chinese characters,
+  minority-language scripts, complex tables and formulas.
+
+  The full PaddleOCR-VL-1.8 pipeline also introduces PP-DocLayoutV4
+  for improved layout detection and reading order prediction. The
+  official model card reports end-to-end scores of **97.44 on
+  OmniDocBench v1.6** and **94.67 on Real5-OmniDocBench**.
+
+  This recipe serves the recognition model with vLLM. For full-page
+  document parsing, the PaddleOCR client runs PP-DocLayoutV4, sends
+  cropped regions to vLLM and reconstructs the page in reading order.
 
   ## Prerequisites
 
