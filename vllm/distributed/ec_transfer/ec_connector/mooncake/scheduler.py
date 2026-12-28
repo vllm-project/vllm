@@ -81,6 +81,9 @@ _CONTROL_WORKERS = 8
 class ECMooncakeScheduler:
     """Coordinate Mooncake transfers from the vLLM Scheduler process."""
 
+    # Default off for unit-test stubs constructed via `__new__` without `__init__`.
+    _collect_stats: bool = False
+
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
         config = MooncakeECConfig.from_vllm_config(vllm_config)
@@ -131,6 +134,8 @@ class ECMooncakeScheduler:
         self._stats = ECMooncakeConnectorStats()
 
     def set_collect_stats(self, collect_stats: bool) -> None:
+        if not hasattr(self, "_stats"):
+            return
         if self._collect_stats == collect_stats:
             return
         self._collect_stats = collect_stats

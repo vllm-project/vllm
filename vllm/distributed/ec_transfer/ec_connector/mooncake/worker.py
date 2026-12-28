@@ -110,6 +110,9 @@ class ECMooncakeWorker:
     and pass that replica's control address to the producer.
     """
 
+    # Default off for unit-test stubs constructed via `__new__` without `__init__`.
+    _collect_stats: bool = False
+
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
         config = MooncakeECConfig.from_vllm_config(vllm_config)
@@ -630,6 +633,8 @@ class ECMooncakeWorker:
             raise ValueError(f"EC source size mismatch for mm_hash={spec.mm_hash}")
 
     def _sync_collect_stats(self, collect_stats: bool) -> None:
+        if not hasattr(self, "_stats"):
+            return
         if self._collect_stats == collect_stats:
             return
         self._collect_stats = collect_stats
