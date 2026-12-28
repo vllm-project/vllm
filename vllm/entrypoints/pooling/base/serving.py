@@ -3,7 +3,6 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Sequence
-from concurrent.futures import Executor
 from http import HTTPStatus
 from threading import Event
 from typing import ClassVar
@@ -35,7 +34,6 @@ from ..pooling.protocol import IOProcessorRequest, PoolingCompletionRequest
 from ..types import (
     AnyPoolingRequest,
     AnyRenderParam,
-    PoolingEngineInput,
     PoolingServeContext,
 )
 from .io_processor import PoolingIOProcessor
@@ -67,7 +65,7 @@ class PoolingBaseServing(ABC, BaseServing):
         self.log_error_stack = log_error_stack
         self.chat_template_config = chat_template_config
 
-        self._executor: Executor = self.renderer._executor
+        self._executor = self.renderer._executor
         self._byte_render_lock = asyncio.Lock()
         postprocessing_executor = (
             self.renderer.pooling_postprocessing_executor
@@ -154,26 +152,15 @@ class PoolingBaseServing(ABC, BaseServing):
             )
             and ctx.request.encoding_format in ("bytes", "bytes_only")
         ):
-            # Submit one batch at a time so later batches cannot queue ahead
-            # of postprocessing when the executor is shared.
+            # Limit outstanding byte batch submissions per serving instance.
             cancelled = Event()
-
-            def render_batch() -> list[PoolingEngineInput]:
-                results = []
-                with use_media_request_budgets(budgets):
-                    for request in requests:
-                        if cancelled.is_set():
-                            break
-                        results.append(io_processor.render(request))
-                return results
 
             async with self._byte_render_lock:
                 try:
-                    loop = asyncio.get_running_loop()
-                    ctx.engine_inputs = await loop.run_in_executor(
-                        self._executor, render_batch
+                    ctx.engine_inputs = await self._executor.run_until_replaced(
+                        io_processor.render_batch, requests, budgets, cancelled
                     )
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, GenerationError):
                     cancelled.set()
                     raise
             return

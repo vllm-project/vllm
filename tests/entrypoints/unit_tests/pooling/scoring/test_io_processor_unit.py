@@ -5,6 +5,7 @@
 import asyncio
 import json
 from dataclasses import dataclass
+from threading import Event
 from types import SimpleNamespace
 from typing import cast
 
@@ -187,6 +188,10 @@ async def test_pooling_workers_share_only_their_request_media_budget(
     prompt = accepted["prompts"]
     assert prompt["type"] == "token"
     assert prompt["prompt_token_ids"] == [3]
+    with pytest.raises(error_type, match=limit_env):
+        await asyncio.to_thread(
+            processor.render_batch, [params, params], MediaRequestBudgets(), Event()
+        )
     assert getattr(MultiModalItemTracker(processor.model_config), budget_attr).used == 0
 
 

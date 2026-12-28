@@ -5,7 +5,7 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
 from typing_extensions import TypeVar
 
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import (
     EmbedsInput,
     EmbedsPrompt,
@@ -85,6 +85,7 @@ logger = init_logger(__name__)
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
+_R = TypeVar("_R")
 
 SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
     {"tokenize", "padding", "max_length", "tokenizer_kwargs"}
@@ -107,9 +108,25 @@ class _SwappableExecutor(Executor):
         super().__init__()
         self._max_workers = max_workers
         self._inner = ThreadPoolExecutor(max_workers=max_workers)
+        self._replace_waiters: set[asyncio.Future[Any]] = set()
 
     def submit(self, fn, /, *args, **kwargs):
         return self._inner.submit(fn, *args, **kwargs)
+
+    async def run_until_replaced(self, fn: Callable[..., _R], *args: Any) -> _R:
+        """Stop waiting for work on an abandoned pool, even if already running."""
+        work = asyncio.get_running_loop().run_in_executor(self, fn, *args)
+        self._replace_waiters.add(work)
+        try:
+            return await work
+        except asyncio.CancelledError:
+            # Caller cancellation takes precedence over a concurrent pool swap.
+            task = asyncio.current_task()
+            if work in self._replace_waiters or (task and task.cancelling()):
+                raise
+            raise GenerationError("Render pool replaced after a timeout.") from None
+        finally:
+            self._replace_waiters.discard(work)
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         self._inner.shutdown(wait=wait, cancel_futures=cancel_futures)
@@ -118,6 +135,9 @@ class _SwappableExecutor(Executor):
         old = self._inner
         old.shutdown(wait=False)
         self._inner = ThreadPoolExecutor(max_workers=self._max_workers)
+        for waiter in self._replace_waiters:
+            waiter.cancel()
+        self._replace_waiters.clear()
 
 
 class BaseRenderer(ABC, Generic[_T]):
