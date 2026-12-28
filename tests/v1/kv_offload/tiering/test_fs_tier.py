@@ -11,8 +11,10 @@ import errno
 import mmap
 import os
 import signal
+import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -976,6 +978,117 @@ def test_batch_lookup_c_extension(tmp_path):
         batch_lookup_C([42])
     with pytest.raises(TypeError):
         batch_lookup_C([all_exist[0], None])  # valid first, invalid mid-list
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="requires PEP 688")
+@pytest.mark.parametrize("store", [False, True], ids=["load", "store"])
+@pytest.mark.parametrize("missing", [False, True], ids=["success", "missing"])
+def test_fs_io_c_pins_path_strings_during_buffer_access(tmp_path, store, missing):
+    """Keep paths alive after `__buffer__` clears the caller's lists."""
+    fs_io = pytest.importorskip("vllm.fs_io_C")
+
+    class _SingleRefStr(str):
+        pass
+
+    block = tmp_path / f"{'d' * 70}.bin"
+    payload = b"V" * 4096
+    if store:
+        operation = fs_io.batch_store_block
+        tmp_dir = tmp_path / "missing_dir" if missing else tmp_path
+        paths = [tmp_dir / f"{'t' * 70}.tmp", block]
+        data = bytearray(payload)
+    else:
+        operation = fs_io.batch_load_block
+        paths = [block]
+        data = bytearray(len(payload))
+        if not missing:
+            block.write_bytes(payload)
+
+    # Each list must own the only Python reference to its path string.
+    path_lists = [[_SingleRefStr(str(path))] for path in paths]
+    refs = [weakref.ref(items[0]) for items in path_lists]
+
+    class _ListClearingBuffer:
+        def __buffer__(self, flags: int) -> memoryview:
+            for items in path_lists:
+                items.clear()
+            assert all(ref() is not None for ref in refs)
+            return memoryview(data)
+
+    buf = _ListClearingBuffer()
+    if missing:
+        with pytest.raises(FileNotFoundError) as exc:
+            operation(*path_lists, [buf], False)
+        assert exc.value.filename == str(block)
+    elif store:
+        assert operation(*path_lists, [buf], False) == 1
+        assert block.read_bytes() == payload
+    else:
+        operation(*path_lists, [buf], False)
+        assert bytes(data) == payload
+
+    assert all(not items for items in path_lists)
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="requires PEP 688")
+@pytest.mark.parametrize("store", [False, True], ids=["load", "store"])
+def test_fs_io_c_handles_buffer_list_cleared_during_buffer_access(tmp_path, store):
+    """Release the first buffer exactly once if it removes the next one."""
+    fs_io = pytest.importorskip("vllm.fs_io_C")
+
+    class _SelfClearingBuffer:
+        def __init__(self) -> None:
+            self.released = 0
+
+        def __buffer__(self, flags: int) -> memoryview:
+            buffers.clear()
+            return memoryview(bytearray(4096))
+
+        def __release_buffer__(self, view: memoryview) -> None:
+            self.released += 1
+
+    first = _SelfClearingBuffer()
+    buffers = [first, bytearray(4096)]
+    paths = [str(tmp_path / "a.bin"), str(tmp_path / "b.bin")]
+    with pytest.raises(IndexError):
+        if store:
+            tmp_paths = [str(tmp_path / "a.tmp"), str(tmp_path / "b.tmp")]
+            fs_io.batch_store_block(tmp_paths, paths, buffers, False)
+        else:
+            fs_io.batch_load_block(paths, buffers, False)
+    assert first.released == 1
+
+
+def test_fs_io_c_rejects_embedded_nul_paths(tmp_path):
+    """Reject embedded NULs without touching the file at the truncated path."""
+    fs_io = pytest.importorskip("vllm.fs_io_C")
+
+    good = tmp_path / "good.bin"
+    short = tmp_path / "short.bin"
+    good.write_bytes(b"A" * 4096)
+    short.write_bytes(b"S" * 16)
+
+    with pytest.raises(ValueError, match="embedded null"):
+        fs_io.batch_lookup([f"{good}\x00/suffix"])
+
+    with pytest.raises(ValueError, match="embedded null"):
+        fs_io.batch_load_block([f"{short}\x00/suffix"], [bytearray(4096)], False)
+    assert short.exists()
+    assert short.read_bytes() == b"S" * 16
+
+    dst = tmp_path / "out.bin"
+    tmp_file = tmp_path / "out.tmp"
+    with pytest.raises(ValueError, match="embedded null"):
+        fs_io.batch_store_block(
+            [f"{tmp_file}\x00/suffix"], [str(dst)], [bytearray(4096)], False
+        )
+    with pytest.raises(ValueError, match="embedded null"):
+        fs_io.batch_store_block(
+            [str(tmp_file)], [f"{dst}\x00/suffix"], [bytearray(4096)], False
+        )
+    assert not tmp_file.exists()
+    assert not dst.exists()
 
 
 @pytest.mark.parametrize("use_c_ext", [True, False])
