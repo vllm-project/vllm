@@ -659,7 +659,7 @@ class SingleTypeKVCacheManager(ABC):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> bool:
         """Cache the blocks for the request.
 
         Args:
@@ -674,15 +674,18 @@ class SingleTypeKVCacheManager(ABC):
             replay_boundaries: Positions a later request replaying this prompt
                 can resume at, from `replay_boundaries`.
 
+        Returns:
+            Whether any new blocks were cached for the request.
+
         """
         if not self.prefix_cacheable(self.manager_config):
-            return
+            return False
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
         num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
         num_full_blocks = min(num_tokens, num_hashed_tokens) // self.block_size
 
         if num_cached_blocks >= num_full_blocks:
-            return
+            return False
 
         # Token boundaries whose reachable tail must be retained under sparse
         # retention: every position a replaying sibling can resume at (see
@@ -712,6 +715,7 @@ class SingleTypeKVCacheManager(ABC):
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
+        return True
 
     @classmethod
     def reachable_block_mask(
@@ -1004,8 +1008,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
-        super().cache_blocks(
+    ) -> bool:
+        cached = super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
@@ -1013,14 +1017,14 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         )
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
-            return
-        self._cache_partial_tail_block(request, num_tokens)
+            return cached
+        return self._cache_partial_tail_block(request, num_tokens) or cached
 
     def _cache_partial_tail_block(
         self,
         request: Request,
         num_tokens: int,
-    ) -> None:
+    ) -> bool:
         """Cache the prompt tail when it ends inside a cache block.
 
         Only the final prompt hash boundary is registered as a partial
@@ -1037,21 +1041,35 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             len(request.block_hashes) * hash_block_size,
         )
         if boundary_tokens <= 0 or boundary_tokens > num_tokens:
-            return
+            return False
         if boundary_tokens % self.block_size == 0:
-            return
+            return False
 
         blocks = self.req_to_blocks[request.request_id]
         block_idx = boundary_tokens // self.block_size
         if block_idx >= len(blocks):
-            return
+            return False
+        block = blocks[block_idx]
+        if block.is_null:
+            return False
+        aliases = self.block_pool.cached_block_hashes_by_block
+        before = (
+            block.block_hash,
+            block.block_hash_num_tokens,
+            len(aliases.get(block.block_id, ())),
+        )
         self.block_pool.cache_partial_block(
             request=request,
-            block=blocks[block_idx],
+            block=block,
             num_tokens=boundary_tokens,
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+        return (
+            block.block_hash,
+            block.block_hash_num_tokens,
+            len(aliases.get(block.block_id, ())),
+        ) != before
 
 
 class RSWAManager(FullAttentionManager):
@@ -1205,23 +1223,24 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> bool:
         num_cached_before = self.num_cached_block.get(request.request_id, 0)
-        super().cache_blocks(
+        cached = super().cache_blocks(
             request,
             num_tokens,
             retention_interval,
             replay_boundaries=replay_boundaries,
         )
-        if self.same_step_hits:
-            return
+        if self.same_step_hits or not cached:
+            return cached
         num_cached_after = self.num_cached_block.get(request.request_id, 0)
         if num_cached_after <= num_cached_before:
-            return
+            return cached
         blocks = self.req_to_blocks[request.request_id]
         for block in blocks[num_cached_before:num_cached_after]:
             if not block.is_null and block.block_hash is not None:
                 self.cached_block_ids_this_step.add(block.block_id)
+        return cached
 
     def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
         if not self.cached_block_ids_this_step or not new_computed_blocks:
@@ -1892,8 +1911,8 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
-        return
+    ) -> bool:
+        return False
 
     def add_local_computed_blocks(
         self,
@@ -2865,9 +2884,9 @@ class MambaManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> bool:
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
-        super().cache_blocks(
+        cached = super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
@@ -2887,6 +2906,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     if block.is_null or block.block_hash is None:
                         continue
                     self._record_cached_boundary(request.request_id, block)
+        return cached
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -3122,7 +3142,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> bool:
         # We do not cache blocks for cross-attention to be shared between
         # requests, so this method is not relevant.
         raise ValueError("Should not be called as prefix caching is disabled.")
@@ -3290,7 +3310,7 @@ class HiSparseHostManager(FullAttentionManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> bool:
         assert self.coordinator is not None
         self.coordinator.publish_when_host_synced(
             request,
@@ -3298,6 +3318,7 @@ class HiSparseHostManager(FullAttentionManager):
             retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        return True
 
     def publish_blocks(
         self,
@@ -3337,8 +3358,8 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
-        return None
+    ) -> bool:
+        return False
 
     @classmethod
     def find_longest_cache_hit(

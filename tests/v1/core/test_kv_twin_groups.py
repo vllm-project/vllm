@@ -298,3 +298,140 @@ def test_kv_twin_groups_remove_skipped_blocks_shared_prefix():
     assert _run_shared_prefix_swa_free_blocks(
         disable_twins=False
     ) == _run_shared_prefix_swa_free_blocks(disable_twins=True)
+
+
+def _run_admission_cap_divergent_refcount(
+    disable_twins: bool,
+) -> tuple[int, tuple[int, int]]:
+    init_none_hash(sha256)
+    bs = 16
+    spec = AttentionSpec(
+        block_size=bs, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    swa = SlidingWindowManager.config(sliding_window=32)
+    groups = [new_kv_cache_group([f"swa_{i}"], spec, swa) for i in range(2)]
+    # Small pool so a single extra allocation evicts only one twin's tail block.
+    mgr = KVCacheManager(
+        KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=256,
+        max_in_flight_tokens=16,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    if disable_twins:
+        mgr.coordinator._twin_groups = None
+    else:
+        assert mgr.coordinator._twin_groups == ((0, (1,)),)
+
+    hasher = get_request_block_hasher(bs, sha256)
+    prompt = list(range(33))
+
+    # 1. r1 populates 2 full cached blocks in both SWA twins, then frees them.
+    mgr.new_step_starts()
+    r1 = Request(
+        "r1", list(prompt), SamplingParams(max_tokens=16), None, block_hasher=hasher
+    )
+    blocks1, hit1 = mgr.get_computed_blocks(r1)[:2]
+    assert hit1 == 0
+    assert mgr.allocate_slots(r1, len(prompt), hit1, blocks1) is not None
+    r1.num_computed_tokens = len(prompt)
+    mgr.free(r1)
+
+    # 2. Drain the free queue until exactly one group's block at position 1 is evicted.
+    evictors = []
+    block_hash_1 = r1.block_hashes[1]
+    while True:
+        g0 = mgr.has_cached_block(block_hash_1, 0)
+        g1 = mgr.has_cached_block(block_hash_1, 1)
+        if g0 != g1:
+            break
+        evictors.append(mgr.block_pool.get_new_blocks(1))
+    for blks in evictors:
+        mgr.block_pool.free_blocks(blks)
+
+    # 3. r2 misses position 1 (since one twin lost it) and caches new blocks;
+    # the surviving twin now holds duplicate entries with the older free block first.
+    mgr.new_step_starts()
+    r2 = Request(
+        "r2", list(prompt), SamplingParams(max_tokens=64), None, block_hasher=hasher
+    )
+    blocks2, hit2 = mgr.get_computed_blocks(r2)[:2]
+    assert hit2 == bs
+    assert mgr.allocate_slots(r2, len(prompt) - hit2, hit2, blocks2) is not None
+    r2.num_computed_tokens = len(prompt)
+
+    # 4. r3 hits both blocks: one twin reuses the older free block while the
+    # other reuses r2's active block, diverging ref_cnt across the twins.
+    mgr.new_step_starts()
+    r3 = Request(
+        "r3", list(prompt), SamplingParams(max_tokens=16), None, block_hasher=hasher
+    )
+    blocks3, hit3 = mgr.get_computed_blocks(r3)[:2]
+    assert hit3 == 2 * bs
+    assert mgr.allocate_slots(r3, len(prompt) - hit3, hit3, blocks3) is not None
+    r3.num_computed_tokens = len(prompt)
+
+    recyclable = tuple(
+        m._num_recyclable_blocks(m.req_to_blocks["r2"])
+        for m in mgr.coordinator.single_type_managers
+    )
+    assert recyclable[0] != recyclable[1]
+    remaining = mgr.get_request_remaining_blocks(r2, num_extra_tokens=64)
+    mgr.free(r2)
+    mgr.free(r3)
+    return remaining, recyclable
+
+
+def test_kv_twin_groups_admission_cap_divergent_refcount():
+    assert _run_admission_cap_divergent_refcount(
+        disable_twins=False
+    ) == _run_admission_cap_divergent_refcount(disable_twins=True)
+
+
+def test_kv_twin_groups_same_step_hits_disabled():
+    def _run(disable_twins: bool):
+        init_none_hash(sha256)
+        bs = 16
+        spec = AttentionSpec(
+            block_size=bs, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+        )
+        swa = SlidingWindowManager.config(sliding_window=32, same_step_hits=False)
+        groups = [new_kv_cache_group([f"swa_{i}"], spec, swa) for i in range(3)]
+        mgr = KVCacheManager(
+            KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
+            max_model_len=256,
+            scheduler_block_size=bs,
+            hash_block_size=bs,
+            enable_caching=True,
+        )
+        if disable_twins:
+            mgr.coordinator._twin_groups = None
+        else:
+            assert mgr.coordinator._twin_groups == ((0, (1, 2)),)
+
+        hasher = get_request_block_hasher(bs, sha256)
+        prompt = list(range(33))
+        mgr.new_step_starts()
+        r1 = Request(
+            "r1", list(prompt), SamplingParams(max_tokens=8), None, block_hasher=hasher
+        )
+        b1, h1 = mgr.get_computed_blocks(r1)[:2]
+        assert mgr.allocate_slots(r1, len(prompt), h1, b1) is not None
+
+        # Same-step lookup must be deferred identically across all twins.
+        r2 = Request(
+            "r2", list(prompt), SamplingParams(max_tokens=8), None, block_hasher=hasher
+        )
+        b2, h2 = mgr.get_computed_blocks(r2)[:2]
+        deferred_same_step = mgr.coordinator.defers_hit(b2.blocks)
+        per_group_cached = tuple(
+            len(m.cached_block_ids_this_step)
+            for m in mgr.coordinator.single_type_managers
+        )
+        assert deferred_same_step is True
+        assert per_group_cached == (2, 2, 2)
+        mgr.free(r1)
+        return h2, deferred_same_step, per_group_cached
+
+    assert _run(disable_twins=False) == _run(disable_twins=True)

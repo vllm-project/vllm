@@ -295,7 +295,11 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
-        if self._twin_groups is not None and not any(new_computed_blocks):
+        if (
+            self._twin_groups is not None
+            and not any(new_computed_blocks)
+            and not apply_admission_cap
+        ):
             return sum(
                 self._get_num_blocks_to_allocate_for_manager(
                     rep_idx,
@@ -481,78 +485,13 @@ class KVCacheCoordinator(ABC):
                 rep = self.single_type_managers[rep_idx]
                 if not rep.enable_caching:
                     continue
-                before_cached = rep.num_cached_block.get(request.request_id, 0)
-                before_step = (
-                    len(rep.cached_block_ids_this_step)
-                    if type(rep) is SlidingWindowManager
-                    else 0
-                )
-                partial_block: KVCacheBlock | None = None
-                before_partial: tuple[object, int | None, int] | None = None
-                if (
-                    twin_idxs
-                    and type(rep) is FullAttentionManager
-                    and rep.block_size != rep.block_pool.hash_block_size
-                ):
-                    rep_blocks = rep.req_to_blocks.get(request.request_id)
-                    if rep_blocks:
-                        hash_bs = rep.block_pool.hash_block_size
-                        boundary = min(
-                            get_reusable_prefix_length(
-                                request.num_prompt_tokens,
-                                num_hash_lookahead_tokens=(
-                                    rep.block_pool.num_hash_lookahead_tokens
-                                ),
-                                alignment_tokens=hash_bs,
-                            ),
-                            len(request.block_hashes) * hash_bs,
-                        )
-                        if (
-                            0 < boundary <= num_cacheable_tokens
-                            and boundary % rep.block_size != 0
-                        ):
-                            block_idx = boundary // rep.block_size
-                            if block_idx < len(rep_blocks):
-                                partial_block = rep_blocks[block_idx]
-                                before_partial = (
-                                    partial_block.block_hash,
-                                    partial_block.block_hash_num_tokens,
-                                    len(
-                                        rep.block_pool.cached_block_hashes_by_block.get(
-                                            partial_block.block_id, ()
-                                        )
-                                    ),
-                                )
-                rep.cache_blocks(
+                changed = rep.cache_blocks(
                     request,
                     num_cacheable_tokens,
                     retention_interval=self.retention_interval,
                     replay_boundaries=boundaries,
                 )
-                if not twin_idxs:
-                    continue
-                partial_changed = (
-                    partial_block is not None
-                    and (
-                        partial_block.block_hash,
-                        partial_block.block_hash_num_tokens,
-                        len(
-                            rep.block_pool.cached_block_hashes_by_block.get(
-                                partial_block.block_id, ()
-                            )
-                        ),
-                    )
-                    != before_partial
-                )
-                changed = (
-                    rep.num_cached_block.get(request.request_id, 0) != before_cached
-                    or partial_changed
-                    or (
-                        type(rep) is SlidingWindowManager
-                        and len(rep.cached_block_ids_this_step) != before_step
-                    )
-                )
-                if changed:
+                if twin_idxs and changed:
                     for twin_idx in twin_idxs:
                         self.single_type_managers[twin_idx].cache_blocks(
                             request,
