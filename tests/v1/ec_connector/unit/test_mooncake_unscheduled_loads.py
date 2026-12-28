@@ -26,11 +26,11 @@ from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm import SamplingParams
 from vllm.config import ECTransferConfig
-from vllm.distributed.ec_transfer.ec_connector import (
-    mooncake_ec_connector as connector_mod,
-)
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     config as config_mod,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake import (
+    connector as connector_mod,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     scheduler as scheduler_mod,
