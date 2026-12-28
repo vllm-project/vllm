@@ -2766,7 +2766,6 @@ def _make_tiering_env(tmp_path):
     )
     primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
     manager = TieringOffloadingManager(
-        lock=threading.RLock(),
         primary_tier=primary,
         secondary_tiers=[],
     )

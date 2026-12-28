@@ -29,6 +29,7 @@ from tests.v1.kv_offload.conftest import (
     make_offloading_config,
     positions_for,
 )
+from tests.v1.kv_offload.tiering.conftest import always_allocate
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
@@ -93,8 +94,8 @@ _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
 
 
-def _parent_ctx(view, lock=None):
-    return ParentContext(lock or threading.Lock(), view)
+def _parent_ctx(view):
+    return ParentContext(view)
 
 
 def _mock_mmap_region(num_chunks: int, row_bytes: int = 16):
@@ -106,7 +107,7 @@ def _mock_mmap_region(num_chunks: int, row_bytes: int = 16):
 
 
 @pytest.fixture
-def deferred_tiering_manager(tmp_path, manager_lock):
+def deferred_tiering_manager(tmp_path):
     page = region_module.mmap.PAGESIZE
     spec = TieringOffloadingSpec(make_offloading_config())
     region = region_module.SharedOffloadRegion(
@@ -127,7 +128,7 @@ def deferred_tiering_manager(tmp_path, manager_lock):
 
     def create(*tiers):
         manager = TieringOffloadingManager(
-            lock=manager_lock, primary_tier=primary, secondary_tiers=list(tiers)
+            primary_tier=primary, secondary_tiers=list(tiers)
         )
         managers.append(manager)
         return manager
@@ -144,7 +145,6 @@ def deferred_tiering_manager(tmp_path, manager_lock):
 
 def test_request_only_uses_tiers_ready_at_admission(
     deferred_tiering_manager,
-    manager_lock,
     monkeypatch,
 ):
     """CPU stores continue during setup; a late tier only receives new requests."""
@@ -162,11 +162,10 @@ def test_request_only_uses_tiers_ready_at_admission(
     tier, agent = _make_tier(
         offloading_spec=spec,
         primary_kv_view=primary.get_kv_memoryview(),
-        lock=manager_lock,
     )
     ready = ExampleSecondaryTierManager(
         spec,
-        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        _parent_ctx(primary.get_kv_memoryview()),
         "ready",
         access_mode="write",
     )
@@ -240,7 +239,7 @@ def test_request_only_uses_tiers_ready_at_admission(
 
 
 def test_failed_deferred_tier_setup_preserves_cpu_stores(
-    deferred_tiering_manager, manager_lock, monkeypatch
+    deferred_tiering_manager, monkeypatch
 ):
     create, primary, spec, _ = deferred_tiering_manager
 
@@ -251,7 +250,6 @@ def test_failed_deferred_tier_setup_preserves_cpu_stores(
     tier, _ = _make_tier(
         offloading_spec=spec,
         primary_kv_view=primary.get_kv_memoryview(),
-        lock=manager_lock,
     )
     manager = create(tier)
     with manager.lock:
@@ -272,14 +270,13 @@ def test_failed_deferred_tier_setup_preserves_cpu_stores(
 
 @pytest.mark.parametrize("ready_before_reset", [False, True])
 def test_deferred_tier_promotion_waits_for_reset_flush(
-    deferred_tiering_manager, manager_lock, ready_before_reset
+    deferred_tiering_manager, ready_before_reset
 ):
     """A late tier cannot overwrite primary slots while old worker DMA drains."""
     create, primary, spec, _ = deferred_tiering_manager
     tier, _ = _make_tier(
         offloading_spec=spec,
         primary_kv_view=primary.get_kv_memoryview(),
-        lock=manager_lock,
     )
     keys = to_keys([100])
     manager = create(tier)
@@ -329,7 +326,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
 
 
 def test_shutdown_before_workers_ready_cancels_registration(
-    deferred_tiering_manager, manager_lock, monkeypatch
+    deferred_tiering_manager, monkeypatch
 ):
     create, primary, spec, region = deferred_tiering_manager
     started = threading.Event()
@@ -337,7 +334,6 @@ def test_shutdown_before_workers_ready_cancels_registration(
     tier, _ = _make_tier(
         offloading_spec=spec,
         primary_kv_view=primary.get_kv_memoryview(),
-        lock=manager_lock,
     )
     manager = create(tier)
     manager.shutdown()
@@ -347,7 +343,7 @@ def test_shutdown_before_workers_ready_cancels_registration(
 
 
 def test_shutdown_preserves_primary_until_registration_finishes(
-    deferred_tiering_manager, manager_lock, monkeypatch
+    deferred_tiering_manager, monkeypatch
 ):
     create, primary, spec, region = deferred_tiering_manager
     started = threading.Event()
@@ -363,7 +359,6 @@ def test_shutdown_preserves_primary_until_registration_finishes(
     tier, _ = _make_tier(
         offloading_spec=spec,
         primary_kv_view=primary.get_kv_memoryview(),
-        lock=manager_lock,
     )
     manager = create(tier)
     with manager.lock:
@@ -547,12 +542,12 @@ def test_tiering_spec_rejects_secondary_metric_with_reserved_label():
         TieringOffloadingSpec.build_metric_definitions({"secondary_tiers": [tier]})
 
 
-def test_tiering_manager_aggregates_secondary_stats(manager_lock):
+def test_tiering_manager_aggregates_secondary_stats():
     mock_region = _mock_mmap_region(5)
     primary_tier = CPUPrimaryTierOffloadingManager(
         num_chunks=5, mmap_region=mock_region
     )
-    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview())
     secondary_tiers = []
     for value in (7, 11):
         tier = MetricsSecondaryTierManager(
@@ -565,7 +560,6 @@ def test_tiering_manager_aggregates_secondary_stats(manager_lock):
         tier.stats.set_gauge("active_jobs", value)
         secondary_tiers.append(tier)
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=primary_tier,
         secondary_tiers=secondary_tiers,
     )
@@ -595,6 +589,7 @@ def _make_deferred_promotion_job(alloc_fn, keys=None):
         keys = to_keys([1, 2])
     return TieringTransferJob(
         kind=JobKind.PROMOTION,
+        alloc_scope=always_allocate,
         job_id=1,
         req_context=_CTX,
         keys=keys,
@@ -767,7 +762,7 @@ class TestTieringOffloadingManager:
     """Tests for TieringOffloadingManager."""
 
     @pytest.fixture
-    def manager_setup(self, manager_lock):
+    def manager_setup(self):
         # Create primary tier (CPU-based)
         mock_region = _mock_mmap_region(5)
         self.primary_tier = CPUPrimaryTierOffloadingManager(
@@ -777,7 +772,7 @@ class TestTieringOffloadingManager:
         mock_view = mock_region.create_kv_memoryview()
 
         # Create secondary tiers with the primary view
-        parent_ctx = _parent_ctx(mock_view, manager_lock)
+        parent_ctx = _parent_ctx(mock_view)
         self.secondary_tier1 = ExampleSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
             parent_ctx=parent_ctx,
@@ -791,7 +786,6 @@ class TestTieringOffloadingManager:
 
         # Create tiered manager
         self.manager = TieringOffloadingManager(
-            lock=manager_lock,
             primary_tier=self.primary_tier,
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
         )
@@ -838,6 +832,7 @@ class TestTieringOffloadingManager:
 
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1, 2]),
@@ -867,6 +862,7 @@ class TestTieringOffloadingManager:
             keys=to_keys([1, 2]),
             alloc_fn=lambda keys, _positions, ctx: None,
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
         )
         self.manager._register_job(job, 0)
         failed = JobResult(job_id=job.job_id, success=False)
@@ -887,6 +883,7 @@ class TestTieringOffloadingManager:
             keys=to_keys([1, 2]),
             alloc_fn=lambda keys, _positions, ctx: None,
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
         )
         self.manager._register_job(job, 0)
 
@@ -921,6 +918,7 @@ class TestTieringOffloadingManager:
         positions = {to_keys([1])[0]: 16}
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1]),
@@ -4228,7 +4226,7 @@ class TestTieringOffloadingWithoutSecondaryTiers:
 
         # Create manager with no secondary tiers
         manager = TieringOffloadingManager(
-            lock=threading.Lock(), primary_tier=primary_tier, secondary_tiers=[]
+            primary_tier=primary_tier, secondary_tiers=[]
         )
 
         chunks = to_keys(range(3))
@@ -4325,13 +4323,13 @@ def test_parse_tier_filter_skips_bad_entries():
 class TestPromotionAllocation:
     """Unit tests for TieringOffloadingManager._promotion_allocation."""
 
-    def _make_manager(self, num_chunks: int, manager_lock: threading.Lock):
+    def _make_manager(self, num_chunks: int):
         mmap = _mock_mmap_region(num_chunks)
         primary = CPUPrimaryTierOffloadingManager(
             num_chunks=num_chunks, mmap_region=mmap
         )
 
-        parent_ctx = _parent_ctx(mmap.create_kv_memoryview(), manager_lock)
+        parent_ctx = _parent_ctx(mmap.create_kv_memoryview())
         secondary_tiers = [
             ExampleSecondaryTierManager(
                 offloading_spec=_MOCK_OFFLOADING_SPEC,
@@ -4341,18 +4339,15 @@ class TestPromotionAllocation:
         ]
 
         return TieringOffloadingManager(
-            lock=manager_lock,
             primary_tier=primary,
             secondary_tiers=secondary_tiers,
         ), mmap
 
-    def test_returns_none_and_fires_failure_metric_when_primary_full(
-        self, manager_lock
-    ):
+    def test_returns_none_and_fires_failure_metric_when_primary_full(self):
         """When prepare_write returns None (primary full), _promotion_allocation
         returns None and increments the allocation-failure counter."""
         num_chunks = 1
-        manager, mmap = self._make_manager(num_chunks, manager_lock)
+        manager, mmap = self._make_manager(num_chunks)
 
         req_ctx = ReqContext(req_id="req")
         key = to_keys([1])[0]
@@ -4376,12 +4371,12 @@ class TestPromotionAllocation:
             [key], [16], req_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
-    def test_allocation_records_chunk_count_metric(self, manager_lock):
+    def test_allocation_records_chunk_count_metric(self):
         """_promotion_allocation records the chunk count for every promotion:
         eager tiers call it at initiate, deferred tiers via the job's alloc_fn
         when materialize() redeems the claim."""
         num_chunks = 4
-        manager, mmap = self._make_manager(num_chunks, manager_lock)
+        manager, mmap = self._make_manager(num_chunks)
         req_ctx = ReqContext(req_id="req")
         key = to_keys([1])[0]
 
@@ -4397,7 +4392,7 @@ class TestPromotionAllocation:
         assert tier_state.primary_write_chunk_count == len(chunk_ids_out)
 
 
-def test_tiering_manager_reports_one_config_info_series_for_each_tier(manager_lock):
+def test_tiering_manager_reports_one_config_info_series_for_each_tier():
     """The info metric holds one series for each tier, and the tier label tells
     the series apart. A tier cannot know its own index, so the manager adds the
     label. A tier fills the names it owns only. The primary tier here gets no
@@ -4408,7 +4403,7 @@ def test_tiering_manager_reports_one_config_info_series_for_each_tier(manager_lo
     primary_tier = CPUPrimaryTierOffloadingManager(
         num_chunks=5, mmap_region=mock_region
     )
-    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview())
     secondary_tiers = [
         MetricsSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
@@ -4418,7 +4413,6 @@ def test_tiering_manager_reports_one_config_info_series_for_each_tier(manager_lo
         for _ in range(2)
     ]
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=primary_tier,
         secondary_tiers=secondary_tiers,
     )
@@ -4436,7 +4430,6 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
     the frontend publishes one series and not a bare metric."""
     mock_region = _mock_mmap_region(5)
     manager = TieringOffloadingManager(
-        lock=threading.Lock(),
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5, mmap_region=mock_region
         ),
@@ -4446,11 +4439,11 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
     assert manager.config_info() == [{"tier": "0:primary"}]
 
 
-def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
+def test_tiering_manager_reports_each_secondary_tier_ready():
     """Every stats payload carries one series per secondary tier, labeled like
     the info metric. The connector reports the primary tier."""
     mock_region = _mock_mmap_region(5)
-    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview())
     secondary_tiers = [
         MetricsSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
@@ -4460,7 +4453,6 @@ def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
         for _ in range(2)
     ]
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5, mmap_region=mock_region
         ),
@@ -4477,7 +4469,7 @@ def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
 
 
 def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
-    deferred_tiering_manager, manager_lock, monkeypatch
+    deferred_tiering_manager, monkeypatch
 ):
     """Under async_init an object tier reads not ready until its background
     registration succeeds; a tier set up in its constructor reads ready throughout."""
@@ -4495,11 +4487,10 @@ def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
     tier, _ = _make_tier(
         offloading_spec=spec,
         primary_kv_view=primary.get_kv_memoryview(),
-        lock=manager_lock,
     )
     ready = ExampleSecondaryTierManager(
         spec,
-        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        _parent_ctx(primary.get_kv_memoryview()),
         "ready",
         access_mode="write",
     )
@@ -4533,7 +4524,6 @@ def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
 
     mock_region = _mock_mmap_region(5)
     manager = TieringOffloadingManager(
-        lock=threading.Lock(),
         primary_tier=_TwoMappingPrimary(num_chunks=5, mmap_region=mock_region),
         secondary_tiers=[],
     )
@@ -4542,7 +4532,7 @@ def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
         manager.config_info()
 
 
-def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping(manager_lock):
+def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping():
     """The manager adds the tier label to a copy. A tier that returns a stored
     mapping must not gain a foreign key that outlives the call."""
 
@@ -4555,14 +4545,13 @@ def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping(manager_lo
             return self.info
 
     mock_region = _mock_mmap_region(5)
-    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview())
     tier = _StoredInfoTier(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
         parent_ctx=parent_ctx,
         tier_type="test_metrics",
     )
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5, mmap_region=mock_region
         ),
@@ -4574,7 +4563,7 @@ def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping(manager_lo
     assert tier.info == {"path": "/mnt/a"}
 
 
-def test_tiering_spec_declares_the_config_info_keys_the_manager_fills(manager_lock):
+def test_tiering_spec_declares_the_config_info_keys_the_manager_fills():
     """The spec declares the info label names in the API-server process, and
     the manager fills the values in the engine process. A drift between the two
     empties every declared label and drops every filled value, so this pins
@@ -4582,9 +4571,8 @@ def test_tiering_spec_declares_the_config_info_keys_the_manager_fills(manager_lo
     so the order of the names does not have to agree."""
     tier_configs = [{"type": "test_metrics"}, {"type": "test_metrics"}]
     mock_region = _mock_mmap_region(5)
-    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview())
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5,
             mmap_region=mock_region,
@@ -4751,9 +4739,7 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
         assert scheduler is None
 
 
-def test_cascade_store_feeds_backpressure_only_written_bytes(
-    tmp_path, manager_lock, monkeypatch
-):
+def test_cascade_store_feeds_backpressure_only_written_bytes(tmp_path, monkeypatch):
     """Stores reaching the fs tier through the TieringOffloadingManager feed the
     backpressure detector the bytes they wrote: a fully new batch counts in
     full, a partially published one only its new blocks, and a batch already
@@ -4771,14 +4757,12 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     detector = EMABackpressureDetector(high_water_s=1.0, low_water_s=0.5)
     tier = FileSystemTierManager(
         offloading_spec=spec,
-        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview()),
         tier_type="fs",
         root_dir=str(tmp_path),
         backpressure_detector=detector,
     )
-    manager = TieringOffloadingManager(
-        lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
-    )
+    manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
     block_size = tier._block_size
 
     update_bytes: list[int] = []
@@ -4825,7 +4809,7 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     assert detector._completions == 2
 
 
-def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager_lock):
+def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module
     from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
@@ -4848,11 +4832,11 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
     )
     secondary = ExampleSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview()),
         tier_type="example",
     )
     manager = TieringOffloadingManager(
-        lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
+        primary_tier=primary, secondary_tiers=[secondary]
     )
     k1, k2, k3, k4 = to_keys([1, 2, 3, 4])
     trigger = StoreTrigger.ON_COMPUTE
@@ -4901,7 +4885,7 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
     secondary.shutdown()
 
 
-def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
+def test_tiering_promotion_restores_lease(monkeypatch):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module
 
@@ -4917,11 +4901,11 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
         )
         sec = MetricsSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+            parent_ctx=_parent_ctx(primary.get_kv_memoryview()),
             tier_type="test_metrics",
         )
         return TieringOffloadingManager(
-            lock=manager_lock, primary_tier=primary, secondary_tiers=[sec]
+            primary_tier=primary, secondary_tiers=[sec]
         ), sec
 
     def env(msg: str, actions):
@@ -4999,15 +4983,12 @@ def _make_hint_tiering(num_chunks: int):
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
     )
-    lock = threading.Lock()
     sec = MetricsSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), lock),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview()),
         tier_type="test_metrics",
     )
-    return TieringOffloadingManager(
-        lock=lock, primary_tier=primary, secondary_tiers=[sec]
-    ), sec
+    return TieringOffloadingManager(primary_tier=primary, secondary_tiers=[sec]), sec
 
 
 def _invalidate_request_ctx(req_id: str) -> ReqContext:
@@ -5123,7 +5104,7 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
 
 
 def _commit_waiting_plan(primary):
-    mgr = TieringOffloadingManager(lock=threading.Lock(), primary_tier=primary)
+    mgr = TieringOffloadingManager(primary_tier=primary)
     head = _invalidate_request_ctx("head")
     tail = ReqContext("tail")
     for ctx in (head, tail, _CTX):
@@ -5236,9 +5217,7 @@ class TestTieringOffloadingManagerWithFsTier:
         return mock
 
     @staticmethod
-    def _make_fs_tier(
-        mmap_region, root_dir: str, lock: threading.Lock
-    ) -> FileSystemTierManager:
+    def _make_fs_tier(mmap_region, root_dir: str) -> FileSystemTierManager:
         """Construct a FileSystemTierManager wired to the given mmap region."""
         offloading_spec = MagicMock()
         offloading_spec.blocks_per_chunk = 1
@@ -5271,7 +5250,7 @@ class TestTieringOffloadingManagerWithFsTier:
         )
         return FileSystemTierManager(
             offloading_spec=offloading_spec,
-            parent_ctx=ParentContext(lock, mmap_region.create_kv_memoryview()),
+            parent_ctx=ParentContext(mmap_region.create_kv_memoryview()),
             tier_type="fs",
             root_dir=root_dir,
             n_read_threads=4,
@@ -5279,7 +5258,7 @@ class TestTieringOffloadingManagerWithFsTier:
         )
 
     @pytest.fixture
-    def fs_manager_setup(self, tmp_path, manager_lock):
+    def fs_manager_setup(self, tmp_path):
         """Real FileSystemTierManager inside TieringOffloadingManager on a tmp disk."""
         # Whole-page blocks keep the tier's O_DIRECT path usable on any
         # filesystem (tmpfs, ext4, overlayfs).
@@ -5288,11 +5267,10 @@ class TestTieringOffloadingManagerWithFsTier:
         primary_tier = CPUPrimaryTierOffloadingManager(
             num_chunks=n_chunks, mmap_region=mmap
         )
-        fs_tier = self._make_fs_tier(mmap, str(tmp_path), manager_lock)
+        fs_tier = self._make_fs_tier(mmap, str(tmp_path))
         manager = TieringOffloadingManager(
             primary_tier=primary_tier,
             secondary_tiers=[fs_tier],
-            lock=manager_lock,
         )
         self.exit_on_failure = False
         yield manager, primary_tier, fs_tier
@@ -5382,15 +5360,6 @@ class TestTieringOffloadingManagerWithFsTier:
             finally:
                 load_gate.set()
 
-    @staticmethod
-    @contextmanager
-    def _acquire_manager_lock(manager_lock):
-        assert manager_lock.acquire(timeout=5), "Cannot acquire manager_lock"
-        try:
-            yield
-        finally:
-            manager_lock.release()
-
     @contextmanager
     def _safe_thread(self, target):
         error: BaseException | None = None
@@ -5447,7 +5416,7 @@ class TestTieringOffloadingManagerWithFsTier:
                 f"key {k!r} expected HIT after promotion, got {r!r}"
             )
 
-    def test_two_fs_tier_promotions_different_keys(self, tmp_path, manager_lock):
+    def test_two_fs_tier_promotions_different_keys(self, tmp_path):
         """Two FS tiers each hold different keys; promotions go to correct tier."""
         mmap = self._aligned_mock_mmap_region(8)
         primary_tier = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=mmap)
@@ -5455,12 +5424,11 @@ class TestTieringOffloadingManagerWithFsTier:
         path0.mkdir()
         path1.mkdir()
 
-        fs_tier0 = self._make_fs_tier(mmap, str(path0), manager_lock)
-        fs_tier1 = self._make_fs_tier(mmap, str(path1), manager_lock)
+        fs_tier0 = self._make_fs_tier(mmap, str(path0))
+        fs_tier1 = self._make_fs_tier(mmap, str(path1))
         manager = TieringOffloadingManager(
             primary_tier=primary_tier,
             secondary_tiers=[fs_tier0, fs_tier1],
-            lock=manager_lock,
         )
 
         keys0 = to_keys(range(2))
@@ -5596,7 +5564,7 @@ class TestTieringOffloadingManagerWithFsTier:
             assert worker_entered.wait(timeout=10)
 
             # The connector scheduler holds the manager lock across reset_cache().
-            with self._acquire_manager_lock(fs_tier.manager_lock):
+            with manager.lock:
                 reset_thread.start()
                 # Release the gate manually: the promotion should complete and
                 # let the reset_cache finish.
@@ -5604,25 +5572,20 @@ class TestTieringOffloadingManagerWithFsTier:
                 reset_thread.join(timeout=5)
                 assert not reset_thread.is_alive(), (
                     "reset_cache() deadlocked: drain_jobs() waits for an FS load "
-                    "whose materialize() needs the manager lock the reset holds"
+                    "whose materialize() was not refused"
                 )
 
-    def test_shutdown_with_unmaterialized_fs_promotion(
-        self, tmp_path, manager_lock, monkeypatch
-    ):
-        """shutdown() must complete while a load worker is blocked on the
-        manager lock: TieringOffloadingManager.shutdown() holds that lock
-        across tier teardown when the tier-poll thread fails to exit, and the
-        FS pool join would otherwise wait forever on a worker looping in
-        _materialize_under_lock().
+    def test_shutdown_with_unmaterialized_fs_promotion(self, tmp_path, monkeypatch):
+        """shutdown() must complete while a load worker is waiting to
+        materialize: it holds promotions first, so the FS pool join does not
+        wait for an allocation that would need the manager lock.
         """
         mmap = self._aligned_mock_mmap_region(8)
         primary_tier = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=mmap)
-        fs_tier = self._make_fs_tier(mmap, str(tmp_path), manager_lock)
+        fs_tier = self._make_fs_tier(mmap, str(tmp_path))
         manager = TieringOffloadingManager(
             primary_tier=primary_tier,
             secondary_tiers=[fs_tier],
-            lock=manager_lock,
         )
 
         keys = to_keys(range(2))
@@ -5639,7 +5602,7 @@ class TestTieringOffloadingManagerWithFsTier:
         self._wait_lookup_workers(fs_tier)
 
         with (
-            self._safe_thread(fs_tier.shutdown) as shutdown_thread,
+            self._safe_thread(manager.shutdown) as shutdown_thread,
             self._gate_fs_load_materialization(fs_tier, monkeypatch) as (
                 load_gate,
                 worker_entered,
@@ -5658,7 +5621,7 @@ class TestTieringOffloadingManagerWithFsTier:
             # Wait until the fs workers reach the task.
             assert worker_entered.wait(timeout=10)
 
-            with self._acquire_manager_lock(fs_tier.manager_lock):
+            with manager.lock:
                 shutdown_thread.start()
                 # Release the gate manually: the worker proceeds to
                 # finish / abort promotion and lets the shutdown complete.
@@ -5666,7 +5629,7 @@ class TestTieringOffloadingManagerWithFsTier:
                 shutdown_thread.join(timeout=5)
                 assert not shutdown_thread.is_alive(), (
                     "fs shutdown deadlocked: pool join waits for a load worker "
-                    "looping on the manager lock the shutdown holds"
+                    "whose materialize() was not refused"
                 )
 
 

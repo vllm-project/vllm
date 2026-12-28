@@ -9,7 +9,6 @@ These tests verify:
 3. Error paths — missing tier_type, unknown tier_type, duplicate registration.
 """
 
-import threading
 from importlib.util import find_spec
 from unittest.mock import MagicMock
 
@@ -38,7 +37,7 @@ def _make_mock_args():
     """Build common mock args for create_secondary_tier."""
     # A spec-mock cannot stand in for ParentContext: its fields are instance
     # attributes, which spec introspection does not see.
-    parent_ctx = ParentContext(threading.Lock(), memoryview(bytearray(16)))
+    parent_ctx = ParentContext(memoryview(bytearray(16)))
     return parent_ctx, MagicMock()  # parent_ctx, offloading_spec
 
 

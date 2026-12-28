@@ -2,12 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared fixtures and helpers for the tiering tests."""
 
-import threading
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from unittest.mock import MagicMock
 
-import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
@@ -36,16 +35,9 @@ from vllm.v1.kv_offload.tiering.manager import (
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
-@pytest.fixture
-def manager_lock() -> threading.Lock:
-    """Fresh lock shared by a test's TieringOffloadingManager and its tiers.
-
-    Rule: a test that composes a TieringOffloadingManager builds its tiers
-    and the manager on this lock (ParentContext.lock is the manager's lock).
-    A test that exercises a tier standalone, with no manager, is free to
-    give the tier its own throwaway lock.
-    """
-    return threading.Lock()
+def always_allocate() -> AbstractContextManager[bool]:
+    """Allocation scope for tests that allocate promotions without a hold."""
+    return nullcontext(True)
 
 
 def make_gqa_offloading_spec(
@@ -131,13 +123,10 @@ def _lookup_and_promote(
 
 def run_eviction_and_cross_tp_restart_promotion(
     *,
-    make_tier_fn: Callable[
-        [TieringOffloadingSpec, memoryview, threading.Lock], SecondaryTierManager
-    ],
+    make_tier_fn: Callable[[TieringOffloadingSpec, memoryview], SecondaryTierManager],
     alloc_tensor_fn: Callable[[int, int], torch.Tensor],
     tp1_spec: TieringOffloadingSpec,
     tp2_spec: TieringOffloadingSpec,
-    manager_lock: threading.Lock,
     target_keys: list[OffloadKey],
     evict_keys: list[OffloadKey],
     expected: torch.Tensor,
@@ -152,10 +141,8 @@ def run_eviction_and_cross_tp_restart_promotion(
         mock_region = MagicMock()
         mock_region.create_kv_memoryview.return_value = memoryview(tensor.numpy())
         primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=mock_region)
-        tier = make_tier_fn(spec, primary.get_kv_memoryview(), manager_lock)
-        manager = TieringOffloadingManager(
-            primary_tier=primary, secondary_tiers=[tier], lock=manager_lock
-        )
+        tier = make_tier_fn(spec, primary.get_kv_memoryview())
+        manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
         return tensor, primary, manager
 
     target_positions = positions_for(target_keys)

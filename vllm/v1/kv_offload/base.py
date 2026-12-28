@@ -330,12 +330,13 @@ The class provides the following primitives:
 Exclusion:
     lock is a context manager guarding a manager's whole state subtree: the
     manager itself, every tier it composes, and any front-end state those
-    tiers own. Manager methods never take the lock themselves, so a caller
-    holds it across as many operations as its invariants need -- notably a
-    lookup() HIT and the prepare_load() that pins the result, which must not
-    be separated by another thread's eviction. The default is a no-op;
-    managers that can be entered from more than one thread supply a real
-    lock.
+    tiers own. Manager methods never take the lock themselves. A manager whose
+    own components call back into it supplies a reentrant lock and documents
+    which callbacks enter it. A caller holds the lock across as many
+    operations as its invariants need -- notably a lookup() HIT and the
+    prepare_load() that pins the result, which must not be separated by
+    another thread's eviction. The default is a no-op; managers that can be
+    entered from more than one thread supply a real lock.
 """
 
 
@@ -414,16 +415,18 @@ class OffloadingManager(ABC):
         Scope is the manager, every tier it composes, and any front-end state
         those tiers own (e.g. a tier's async lookup front end). Every caller of
         an OffloadingManager method, except shutdown(), must hold it. Manager
-        methods never enter it themselves, so a caller may hold it across an
-        arbitrary sequence of operations -- which is required wherever one call
-        establishes a fact a later call relies on, such as a lookup() HIT
-        followed by the prepare_load() that pins it.
+        methods never enter it themselves. A manager whose own components call
+        back into it supplies a reentrant lock and documents which callbacks
+        enter it. A caller may hold the lock across an arbitrary sequence of
+        operations -- which is required wherever one call establishes a fact a
+        later call relies on, such as a lookup() HIT followed by the
+        prepare_load() that pins it.
 
         The default is a no-op, for managers that are only ever entered from
         one thread. A manager that may be entered from another thread -- its
         own background thread, say -- returns a real lock instead. Callers must
-        not assume either: always enter it, and never re-enter it while held,
-        since a real lock need not be reentrant.
+        not assume either: always enter it, and do not rely on re-entering it
+        unless the manager documents a reentrant lock.
         """
         return nullcontext()
 

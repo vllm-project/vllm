@@ -22,7 +22,15 @@ Key Design Principles:
 import functools
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import chain
@@ -91,6 +99,9 @@ _TIER_POLL_BACKOFF_S = 1.0
 _TIER_POLL_ERROR_LOG_INTERVAL_S = 30.0
 # How long shutdown() waits for the thread to finish its round.
 _TIER_POLL_JOIN_TIMEOUT_S = 5.0
+# How long a promotion allocation waits on the manager lock between
+# reset/shutdown checks.
+_PROMOTION_LOCK_POLL_S: float = 0.5
 
 
 @dataclass(slots=True)
@@ -152,10 +163,10 @@ class JobKind(Enum):
 class TieringTransferJob(TransferJob):
     """TransferJob whose keys/chunk_ids are memoized in `_keys_chunks`.
 
-    A promotion job passes `alloc_fn` and materializes lazily, on the
-    tier's first access, by claiming primary slots through it. A store
-    or serve job passes `chunk_ids` instead and is materialized at
-    construction.
+    A promotion job passes `alloc_fn` and `alloc_scope` and materializes
+    lazily, on the tier's first access, by claiming primary slots through
+    `alloc_fn` under `alloc_scope`. A store or serve job passes `chunk_ids`
+    instead and is materialized at construction.
     `_keys_chunks is None` means the claim has not been materialized yet.
     """
 
@@ -166,6 +177,7 @@ class TieringTransferJob(TransferJob):
         keys: Collection[OffloadKey],
         kind: JobKind,
         alloc_fn: PrimaryAllocFn | None = None,
+        alloc_scope: Callable[[], AbstractContextManager[bool]] | None = None,
         chunk_ids: np.ndarray | None = None,
         positions: Mapping[OffloadKey, int] | None = None,
     ):
@@ -178,14 +190,15 @@ class TieringTransferJob(TransferJob):
         self.kind = kind
         self.requested_keys = keys
         self._alloc_fn = alloc_fn
+        self._alloc_scope = alloc_scope
         self._is_alloc_failed = False
         self._is_cancelled = False
         self._keys_chunks: tuple[Collection[OffloadKey], np.ndarray] | None = None
 
         if self.is_promotion:
-            assert alloc_fn is not None and chunk_ids is None, (
-                "Promotion jobs materialize lazily"
-            )
+            assert (
+                alloc_fn is not None and alloc_scope is not None and chunk_ids is None
+            ), "Promotion jobs materialize lazily"
         else:
             # Materialized at construction
             assert chunk_ids is not None and alloc_fn is None, (
@@ -211,19 +224,26 @@ class TieringTransferJob(TransferJob):
             # Store and serve jobs materialize at construction
             return True
 
-        if self.is_cancelled:
-            return False
+        assert self._alloc_scope is not None
+        with self._alloc_scope() as allowed:
+            if not allowed:
+                self._is_alloc_failed = True
+                return False
+            if self.is_cancelled:
+                return False
 
-        assert self._keys_chunks is None and not self._is_alloc_failed, (
-            f"TransferJob {self.job_id} materialized more than once"
-        )
-        assert self._alloc_fn is not None
-        alloc = self._alloc_fn(self.requested_keys, self.positions, self.req_context)
-        if alloc is None:
-            self._is_alloc_failed = True
-            return False
-        self._keys_chunks = alloc
-        return True
+            assert self._keys_chunks is None and not self._is_alloc_failed, (
+                f"TransferJob {self.job_id} materialized more than once"
+            )
+            assert self._alloc_fn is not None
+            alloc = self._alloc_fn(
+                self.requested_keys, self.positions, self.req_context
+            )
+            if alloc is None:
+                self._is_alloc_failed = True
+                return False
+            self._keys_chunks = alloc
+            return True
 
     @property
     def is_cancelled(self) -> bool:
@@ -476,7 +496,6 @@ class TieringOffloadingManager(OffloadingManager):
 
     def __init__(
         self,
-        lock: threading.Lock,
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
@@ -485,8 +504,6 @@ class TieringOffloadingManager(OffloadingManager):
         """Initialize the TieringOffloadingManager.
 
         Args:
-            lock: Manager lock, to be held when calling into this Manager's
-                functions (for example by the secondary tiers).
             primary_tier: The primary tier manager (CPU-based).
             secondary_tiers: List of secondary tier managers (e.g., Storage,
                             Network). Can be None or empty list.
@@ -502,8 +519,9 @@ class TieringOffloadingManager(OffloadingManager):
         """
         # Guards this manager and every tier it composes, the primary tier
         # included. A real lock because the tier-poll thread enters the
-        # manager too; the primary tier has none of its own.
-        self._lock = lock
+        # manager too; the primary tier has none of its own. Reentrant so
+        # materialize() can be called from inside submit_load().
+        self._lock = threading.RLock()
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
         self._offloading_parent = offloading_parent
@@ -529,7 +547,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Finished promotions whose failed chunks await release until the tier
         # sets their JobResult.deferred_release event.
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
-        # Set by reset_cache() until on_reset_flushed(); see lookup().
+        # Set by reset_cache() and shutdown() until on_reset_flushed(); see lookup().
         self._promotions_held = False
         primary_chunk_size = 0
         if self.secondary_tiers:
@@ -598,7 +616,8 @@ class TieringOffloadingManager(OffloadingManager):
 
     @property
     @override
-    def lock(self) -> threading.Lock:
+    def lock(self) -> AbstractContextManager[Any]:
+        """Reentrant manager lock; a promotion's materialize() enters it."""
         return self._lock
 
     # ------------------------------------------------------------------
@@ -1311,6 +1330,19 @@ class TieringOffloadingManager(OffloadingManager):
             return state
         return None
 
+    @contextmanager
+    def _promotion_alloc_scope(self) -> Generator[bool]:
+        """Hold the manager lock for one promotion allocation. Yields False,
+        without the lock, while promotions are held (reset or shutdown)."""
+        while not self._promotions_held:
+            if self._lock.acquire(timeout=_PROMOTION_LOCK_POLL_S):
+                try:
+                    yield not self._promotions_held
+                finally:
+                    self._lock.release()
+                return
+        yield False
+
     def _promotion_allocation(
         self,
         tier_idx: int,
@@ -1666,6 +1698,7 @@ class TieringOffloadingManager(OffloadingManager):
                 keys=entry.keys,
                 positions=entry.positions,
                 alloc_fn=alloc_fn,
+                alloc_scope=self._promotion_alloc_scope,
             )
             self._register_job(job_metadata, tier_idx)
             try:
@@ -2344,20 +2377,27 @@ class TieringOffloadingManager(OffloadingManager):
         retained so those requests can continue after the reset; finished
         requests are finalized and removed.
 
-        Promotions are then held until on_reset_flushed(): a worker may still
-        write a freed primary chunk for a job in flight at the reset (a late
-        DMA), so no promotion may fill one meanwhile. Promotions also start
-        from serve_external_requests() claims through each tier's
-        ParentManager, so the hold sits here rather than in the scheduler.
-        While held, a chunk missing from the primary tier is a MISS, so the
-        request recomputes it and a peer is told it is absent; RETRY would
-        instead stall both until the hold is released.
+        Promotions are held from the start of the reset until
+        on_reset_flushed(): a worker may still write a freed primary chunk for
+        a job in flight at the reset (a late DMA), so no promotion may fill
+        one meanwhile. Promotions also start from serve_external_requests()
+        claims through each tier's ParentManager, so the hold sits here rather
+        than in the scheduler. While held, a chunk missing from the primary
+        tier is a MISS, so the request recomputes it and a peer is told it is
+        absent; RETRY would instead stall both until the hold is released.
         """
-        for tier in self.secondary_tiers:
-            tier.drain_jobs()
-        # All tier I/O has stopped; consume their completion notifications
-        # so manager bookkeeping is consistent before the primary reset.
-        self._process_finished_jobs()
+        was_held = self._promotions_held
+        self._promotions_held = bool(self.secondary_tiers)
+        try:
+            for tier in self.secondary_tiers:
+                tier.drain_jobs()
+            # All tier I/O has stopped; consume their completion notifications
+            # so manager bookkeeping is consistent before the primary reset.
+            self._process_finished_jobs()
+        except Exception:
+            # Nothing was freed yet, so no late write can hit a reused chunk.
+            self._promotions_held = was_held
+            raise
         assert not self._jobs
         assert not self._deferred_releases, (
             "drain_jobs() returned with deferred releases still pending"
@@ -2406,7 +2446,6 @@ class TieringOffloadingManager(OffloadingManager):
         for tier in self.secondary_tiers:
             if tier.bp_detector is not None:
                 tier.bp_detector.reset()
-        self._promotions_held = bool(self.secondary_tiers)
 
     @override
     def on_reset_flushed(self) -> None:
@@ -2469,25 +2508,21 @@ class TieringOffloadingManager(OffloadingManager):
         will not exit, hold the manager lock across tier teardown so it cannot
         be mid-round, and raise if even that is unavailable -- tearing a tier
         down under a live round risks a crash, and skipping it silently would
-        leak the primary's shared memory region.
-
-        Unlike every other manager method, call this WITHOUT holding
-        self.lock: it takes the lock itself, which is not reentrant, and the
-        tier-poll thread needs the lock free to notice the stop request
-        and exit. A caller that does hold it only gets the RuntimeError above,
-        after waiting out the timeout.
+        leak the primary's shared memory region. The lock is reentrant, so a
+        caller that owns it proceeds: owning it already excludes a poll round.
+        Another thread holding it past the timeout still raises.
 
         Every secondary tier is given a shutdown attempt. If any shutdown
         fails, preserve the primary mmap because a failed tier may still use it.
         """
+        self._promotions_held = True
         self._stop_tier_poll_thread()
         if self._tier_poll_thread is not None:
             if not self._lock.acquire(timeout=_TIER_POLL_JOIN_TIMEOUT_S):
                 raise RuntimeError(
                     "KV offload tier-poll thread is still running and the "
                     "manager lock is unavailable; secondary tiers were not "
-                    "shut down. shutdown() must be called without holding "
-                    "manager.lock."
+                    "shut down: another thread holds manager.lock."
                 )
             try:
                 self._shutdown_tiers()

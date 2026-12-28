@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.v1.kv_offload.tiering.conftest import always_allocate
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.tiering import metrics as tiering_metrics
 from vllm.v1.kv_offload.tiering.base import (
@@ -42,7 +43,12 @@ def create_promotion_job(
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
     return TieringTransferJob(
-        job_id, _CTX, keys, kind=JobKind.PROMOTION, alloc_fn=primary_alloc_fn
+        job_id,
+        _CTX,
+        keys,
+        kind=JobKind.PROMOTION,
+        alloc_fn=primary_alloc_fn,
+        alloc_scope=always_allocate,
     )
 
 
