@@ -495,8 +495,7 @@ class DSV41MonoLayer:
         weights, the weights already scaled by `SCALE / sum`.
 
         Which experts ran is a discrete choice, so no bound on the output can
-        speak to it: one flipped pick of a top-6-of-384 moves a token far past
-        any roundoff. The decision has to be read, not inferred.
+        speak to it: the decision has to be read, not inferred.
 
         `stage_route` publishes it to the `route` region as mailbox pairs,
         `topk` ids then `topk` weights a token (`stages/moe.load_route` is the
@@ -504,28 +503,22 @@ class DSV41MonoLayer:
         so copy 0 is the whole answer. Copies rather than views: the dual path
         interleaves the words across the zone, so there is nothing contiguous
         to hand back, and a snapshot survives the next launch either way."""
-        # The FFN launch always reads the *target's* layout, with the default
-        # routing and FP4 groups, even for a draft layer whose own build says
-        # otherwise (`layer.run_ffn`). Mirrored rather than derived from the
-        # build, or a draft layer's offsets would disagree. `ctas=BLOCKS`
-        # matches the launch's own `scratch(M, ug_groups=2, ctas=BLOCKS)`:
-        # scratch is keyed on `ctas`, and the default `k2_ctas(tp)` is
-        # `FAST_CTAS` on a gfx942 TP8 group, which would hand back a second,
-        # freshly zeroed buffer instead of the one the launch wrote.
+        # Both keys mirror the launch's own `scratch(M, ug_groups=2,
+        # ctas=BLOCKS)` rather than this layer's build: the FFN launch always
+        # reads the target's layout (`layer.run_ffn`), and scratch is keyed on
+        # both, so a derived key hands back a second, freshly zeroed buffer
+        # instead of the one the launch wrote. The addressing uses the real
+        # `topk`, so a draft layer reads a prefix of the target's region.
         layout = scratch_layout(tokens, self.tp, ctas=BLOCKS)
         off, region_bytes = layout["route"]
-        # The addressing uses the layer's real topk (`stage_route`), while the
-        # region above was sized with the default one, so a draft layer reads
-        # a prefix of a region sized for the target.
         pairs = tokens * 2 * topk
         assert pairs * PAIR_BYTES <= region_bytes, (tokens, topk, region_bytes)
         scratch = self.scratch(tokens, ug_groups=2, ctas=BLOCKS)
         words = scratch.view(torch.int32)
 
-        # The same test `run_ffn` applies, and `_enable_dual` then returns
-        # without doing anything when the regions do not fit one page's copies.
-        # Both halves are live at TP4 on CDNA4: the dual regions grow about
-        # 128 KiB a token, so they fit the 1 MiB budget through 8 tokens.
+        # The same test `run_ffn` applies; `_enable_dual` is a no-op when the
+        # regions do not fit one page's copies. Both branches below are live at
+        # TP4 on CDNA4.
         build = self.ffn_build(tokens, experts, topk)
         if DUAL and build.tuned_seam and self.tp in DUAL_TPS:
             offs = _dual_offs(layout)
