@@ -44,9 +44,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+class BlockAllocation(NamedTuple):
+    request: Request
+    num_tokens: int
+    new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    total_computed_tokens: int
+    num_local_computed_tokens: int
+    num_tokens_main_model: int
+    num_local_computed_tokens_by_group: Sequence[int] | None
+
+
 _FinishReservation = Callable[[bool], None]
 _ReserveBlocks = Callable[
-    [Request, bool, int, "KVConnectorBase_V1 | None"], _FinishReservation | None
+    [BlockAllocation, bool, int, "KVConnectorBase_V1 | None"], _FinishReservation | None
 ]
 
 
@@ -841,17 +851,17 @@ class KVCacheManager:
                 full sequence (1 + spec + lookahead tokens with spec decoding).
             num_local_computed_tokens_by_group: Optional per-group local prefix
                 cache hit lengths (in tokens) when a connector plans external
-                coverage per KV cache group. ``None`` preserves the legacy
-                scalar ``num_new_computed_tokens`` allocation path.
+                coverage per KV cache group. `None` preserves the legacy
+                scalar `num_new_computed_tokens` allocation path.
             emit_cached_block_events: When True (used after
-                ``get_computed_blocks_per_group``), emit deferred
-                ``kv_cache_report_mode == "full"`` block events for the final
+                `get_computed_blocks_per_group`), emit deferred
+                `kv_cache_report_mode == "full"` block events for the final
                 adopted local prefix blocks, even if the scheduler fell back to
                 the scalar allocation path.
             is_async_external_load: Whether external computed tokens load
-                asynchronously (``True``) or synchronously (``False``). When
-                omitted (``None``) with positive external tokens, defaults to
-                ``True`` for legacy direct callers.
+                asynchronously (`True`) or synchronously (`False`). When
+                omitted (`None`) with positive external tokens, defaults to
+                `True` for legacy direct callers.
 
         Blocks layout:
         ```
@@ -1100,8 +1110,18 @@ class KVCacheManager:
                 if num_external_computed_tokens and self.get_load_connector is not None
                 else None
             )
+            allocation = BlockAllocation(
+                request=request,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                num_local_computed_tokens_by_group=effective_local_by_group,
+            )
             finish = self.reserve_block_capacity(
-                request, deficit > 0, reserve_end, source
+                allocation, deficit > 0, reserve_end, source
             )
             if finish is None:
                 return None

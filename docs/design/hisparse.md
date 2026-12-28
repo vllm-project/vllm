@@ -170,10 +170,9 @@ and complete before returning. The default rejects provider copies.
 shared capacity run out, the scheduler applies its usual preemption policy
 to running requests and stops admitting waiting requests for this step.
 
-The coordinator checks device demand before mapping. The scheduler
-commits hits, device reclamation and logical
-allocation only after `reserve_blocks` returns `MAPPED`. For separate processes
-this requires the worker's acknowledgement for every requested layer.
+The coordinator checks device demand before mapping. It commits prefix hits,
+device reclamation and logical allocation only when all required blocks
+have mappings. The worker must acknowledge every layer of each new mapping.
 Full-prompt admission can hold mappings for later chunks. Imports include
 the configured first-step headroom. Failed receives drop unused reservations,
 and ordinary request teardown retires the received slots. Decoding within
@@ -182,8 +181,28 @@ an existing block requires no provider RPC.
 | Provider response | Scheduling decision |
 | --- | --- |
 | `MAPPED` | All requested bindings are accessible. Commit allocation. |
-| `NO_CAPACITY` | Use normal KV allocation failure handling. |
+| `PartialReservation(mapped_block_ids)` | Keep confirmed mappings and fill the gap from idle local prefixes. |
+| `NO_CAPACITY` | Cancel the attempt and try local reuse before normal allocation failure handling. |
+| `BusyBlocks(block_ids)` | Cancel the attempt and move only the busy IDs behind other candidates for the next step. |
 | `RETRY` | Defer preemption and further pool admissions until the next step. |
+
+A waiting request may retry on every decode step. The host pool checks
+the free slot count before scanning candidates. If the provider can rule
+out a grant locally, it should return `NO_CAPACITY` without an RPC.
+The scheduler still calls `abort_reservation`. The provider can handle
+that call locally if it allocated nothing and no late grant is possible.
+
+A provider may identify busy slots with a nonempty, duplicate-free subset
+of the requested IDs, including the full batch. No grants survive cancellation.
+Providers that only signal a general retry retain the current candidate order.
+
+Partial reservations are optional. Only report a nonempty, duplicate-free
+strict subset of the requested IDs for a known capacity shortage. Omitted
+IDs must stay unmapped for this generation, including after late replies.
+If local reuse cannot cover the gap, the scheduler aborts that generation
+without evicting any prefixes. Providers that only return `NO_CAPACITY` on
+shortage may receive one smaller request in a new generation if idle pages
+cover part of the demand.
 
 A timeout or late grant follows the `RETRY` path after cancellation.
 Preemption can free local slots without returning physical pages if a
@@ -277,10 +296,11 @@ cannot release another reader's protection.
 #### Retention and completion
 
 A zero-reference writable prefix remains mapped while its hash is visible. The
-local block pool keeps its usual eviction order. After `NO_CAPACITY`, it
-prefers idle cached blocks, excluding hits for the current request.
-Explicit eviction or a prefix cache reset removes the hashes. Each scheduler
-step, including an idle step, can release a batch of unused mappings.
+local block pool reuses idle cached blocks in eviction order during the
+same allocation, excluding hits for the current request.
+Explicit eviction or a prefix cache reset removes the hashes. Once a block
+has neither a reference nor a cached hash, the native free queue can reuse
+its logical ID. The scheduler hands the retired mapping to the provider.
 
 An idle engine can retain cached pages indefinitely. Another engine cannot
 reclaim them. The provider must keep visible mappings valid until release.
@@ -294,20 +314,28 @@ must join any side-stream readers (including graph replay) to the step
 before output completion. Whole-page transfers and host CoW retain their
 own references until the worker reports completion.
 
-Every reserve, abort and release gets an absolute local monotonic deadline.
+Reserve and abort calls get an absolute local monotonic deadline.
 The scheduler endpoint can supply a positive finite `call_timeout_s` to
 override the 10 ms default. Size it for mapping, IPC and worker acknowledgement.
 Pass remaining durations across clocks. The scheduler cannot interrupt a
 blocking provider. A step may involve multiple calls.
 
-Abort every rejected, partial, exceptional or late grant. Abort must also
+Abort every rejected, invalid, exceptional or late grant. Abort must also
 suppress late replies. An uncertain abort or failed logical commit stops
-admission for the session. Release is idempotent by session, slot and
-generation. Retry a timed-out release once with exactly the same bindings,
-then quarantine those IDs for the rest of the session. Other batches can
-drain. Closing an endpoint or expiring a timer alone cannot prove completion.
-The backend isolates uncertain pages until it can prove all users have
-drained, including after a worker crash.
+admission for the session.
+
+`release_blocks(bindings)` is a bounded local handoff. The provider must
+accept the entire batch before returning or raise to stop session admission.
+It owns physical reclamation, retries and recovery even when the engine is
+idle or shutting down. Never wait for a remote release acknowledgement on
+the scheduler thread.
+
+Make cleanup idempotent for each (session, logical ID, generation). A slot
+can be reserved again before cleanup finishes. Prefer `BusyBlocks` for
+IDs that cannot be rebound safely yet. Report a terminal failure if recovery
+is impossible.
+A delayed release must never invalidate a newer binding. Neither a timeout
+nor closing an endpoint proves that outstanding device accesses have drained.
 
 ## Nomenclature
 

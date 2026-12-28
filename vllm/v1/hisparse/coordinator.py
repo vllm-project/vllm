@@ -43,7 +43,7 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_manager import BlockAllocation, KVCacheManager
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,21 +602,19 @@ class HiSparseCoordinator:
 
     def reserve_block_capacity(
         self,
-        request: Request,
+        allocation: "BlockAllocation",
         needs_reclaim: bool,
         full_tokens: int,
         source: "KVConnectorBase_V1 | None" = None,
     ) -> Callable[[bool], None] | None:
+        request = allocation.request
         request_id = request.request_id
         host = self.host_manager
         pool = self.provider_block_pool
         assert host is not None and pool is not None
-        demand, host.step_demand = host.step_demand, None
-        if demand is None or demand[0] != request_id:
-            raise RuntimeError("Missing HiSparse host demand for this allocation")
         if self.retry_next_step:
             return None
-        _, hits, current, covered, imported = demand
+        hits, current, covered, imported = host.get_provider_demand(allocation)
         reserve = current + max(0, cdiv(full_tokens, host.block_size) - covered)
         reserved_blocks = self._reserved_host_blocks.get(request_id, [])
         views: dict[int, HostPageRef] = {}
@@ -1314,11 +1312,6 @@ class HiSparseCoordinator:
 
     def has_pending_block_frees(self) -> bool:
         """Whether an in-flight transfer will free GPU or host blocks on completion."""
-        if (
-            self.provider_block_pool is not None
-            and self.provider_block_pool.has_pending_block_frees()
-        ):
-            return True
         return any(
             pending.host_block.ref_cnt == 1
             or (
@@ -1333,10 +1326,6 @@ class HiSparseCoordinator:
             self.transfers_to_send
             or self.pending_transfers
             or self._retained_cow_copies
-            or (
-                self.provider_block_pool is not None
-                and self.provider_block_pool.has_pending_work()
-            )
         )
 
     def update_transfers(

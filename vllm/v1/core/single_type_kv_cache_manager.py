@@ -37,6 +37,7 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_manager import BlockAllocation
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
@@ -3176,7 +3177,6 @@ class HiSparseHostManager(FullAttentionManager):
     needs_external_load_mode: ClassVar[bool] = True
 
     coordinator: "HiSparseCoordinator | None" = None
-    step_demand: tuple[str, Sequence[KVCacheBlock], int, int, int] | None = None
     # The host tier keeps prefixes the device groups have already lost.
     retains_longer_hit = True
 
@@ -3246,8 +3246,7 @@ class HiSparseHostManager(FullAttentionManager):
                 "Synchronous HiSparse host import must be page-aligned: "
                 f"total_tokens={total_computed_tokens}, block_size={self.block_size}"
             )
-        provider = self.coordinator.provider_block_pool
-        if provider is not None and apply_admission_cap:
+        if self.coordinator.provider_block_pool is not None:
             return 0
         available = self.block_pool.get_num_free_blocks()
         needs_import_reservation = apply_admission_cap and (
@@ -3267,20 +3266,6 @@ class HiSparseHostManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
-        if provider is not None:
-            hits = new_computed_blocks
-            # Idle hits leave the free queue but already own their mappings.
-            if hits:
-                required -= self._get_num_evictable_blocks(hits)
-            existing = len(self.req_to_blocks.get(request_id, ())) + len(hits)
-            covered = max(existing, cdiv(num_tokens, self.block_size))
-            imported = (
-                total_computed_tokens
-                if total_computed_tokens > num_local_computed_tokens
-                else 0
-            )
-            self.step_demand = (request_id, hits, required, covered, imported)
-            return 0
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
         if required > available:
@@ -3293,6 +3278,34 @@ class HiSparseHostManager(FullAttentionManager):
         elif apply_admission_cap:
             self.coordinator.clear_sized_import(request_id)
         return 0
+
+    def get_provider_demand(
+        self, allocation: "BlockAllocation"
+    ) -> tuple[Sequence[KVCacheBlock], int, int, int]:
+        hits = allocation.new_computed_blocks[self.kv_cache_group_id]
+        local_by_group = allocation.num_local_computed_tokens_by_group
+        local_tokens = (
+            local_by_group[self.local_hit_group_id]
+            if local_by_group is not None
+            else allocation.num_local_computed_tokens
+        )
+        required = super().get_num_blocks_to_allocate(
+            allocation.request.request_id,
+            allocation.num_tokens,
+            hits,
+            allocation.total_computed_tokens,
+            local_tokens,
+            allocation.num_tokens_main_model,
+        )
+        # Idle hits leave the free queue but already own their mappings.
+        if hits:
+            required -= self._get_num_evictable_blocks(hits)
+        existing = len(self.req_to_blocks.get(allocation.request.request_id, ())) + len(
+            hits
+        )
+        covered = max(existing, cdiv(allocation.num_tokens, self.block_size))
+        imported = allocation.total_computed_tokens
+        return hits, required, covered, imported if imported > local_tokens else 0
 
     def allocate_external_computed_blocks(
         self,

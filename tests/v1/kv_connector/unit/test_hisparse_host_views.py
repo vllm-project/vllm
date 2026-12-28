@@ -70,7 +70,7 @@ class ArrayPool(FakeProvider, HostViewProvider, HostKVBinding):
         result = self.reserve_blocks(writable, generation, deadline)
         return views if result is HostPoolReservation.MAPPED else result
 
-    def release_blocks(self, block_bindings, *, deadline):
+    def release_blocks(self, block_bindings):
         for i, gen in block_bindings:
             if i in self.pages and self.pages[i][0] == gen:
                 slot = self.pages.pop(i)[1]
@@ -180,7 +180,7 @@ class _ArrayLoader(_PerGroupTestConnector, HostPageSource):
             self.indexer_ranges[rid] = (min(starts[1], end), end)
 
 
-def make_engine(monkeypatch, *, caching=True, async_scheduling=False):
+def make_engine(monkeypatch, *, caching=True, async_scheduling=False, host_blocks=65):
     init_none_hash(sha256)
     monkeypatch.setattr(
         current_platform,
@@ -223,7 +223,7 @@ def make_engine(monkeypatch, *, caching=True, async_scheduling=False):
     scheduler = create_scheduler(
         config,
         num_blocks=128,
-        kv_cache_config=make_hisparse_kv_cache_config(128, 65, block_size=B),
+        kv_cache_config=make_hisparse_kv_cache_config(128, host_blocks, block_size=B),
         hash_block_size=B,
         scheduler_block_size=B,
     )
@@ -260,7 +260,6 @@ def copy_rows(pool, ids, ranges, rows):
 def retire(scheduler, coord):
     _drain_hisparse_transfers(coord)
     assert scheduler.kv_cache_manager.reset_prefix_cache()
-    coord.provider_block_pool.flush_releases()
     scheduler.shutdown()
 
 
@@ -307,6 +306,44 @@ def test_mixed_views_copy_and_replay(monkeypatch, target, async_load):
     assert not pool.pages and len(pool.free) == 16
 
 
+def test_view_retry_uses_the_recycled_import_order(monkeypatch):
+    scheduler, loader, pool = make_engine(monkeypatch)
+    manager = scheduler.kv_cache_manager
+    pool.free = {0, 1}
+    warm = _make_req("warm", list(range(1000, 1000 + B)), B)
+    assert _allocate_scheduled(manager, warm, B)
+    cached = manager.get_block_ids("warm")[0][0]
+    _publish_hisparse_pages(manager)
+    manager.free(warm)
+
+    rows = np.arange(8 * B, dtype=np.int32).reshape(2, 4 * B)
+    install_pages(loader, pool, rows)
+    pool.denied.add(loader.refs[0])
+    req = _make_req("reorder", list(range(3 * B + 2)), B)
+    loader.targets["reorder"] = (3 * B + 1, True)
+    scheduler.add_request(req)
+    load = scheduler.schedule()
+    ids = manager.get_block_ids("reorder")[0]
+    # The smaller retry adds a low ID to the sorted import batch.
+    assert len(pool.aborts) == 1
+    assert len(ids) == 4 and ids[0] == cached
+    assert pool.pages[ids[1]][1] == loader.refs[1]
+    assert pool.pages[ids[2]][1] == loader.refs[2]
+    ranges = loader.copy_ranges["reorder"]
+    assert ranges == ((0, B), (3 * B, 3 * B + 1))
+    copy_rows(pool, ids, ranges, rows)
+    positions = [0, B, 2 * B, 3 * B]
+    np.testing.assert_array_equal(pool.gather(ids, positions), rows[:, positions])
+    scheduler.update_from_output(
+        load, create_model_runner_output([], finished_recving={"reorder"})
+    )
+    run = scheduler.schedule()
+    _drain_hisparse_transfers(loader.coord)
+    scheduler.update_from_output(run, create_model_runner_output([req], use_eos=True))
+    retire(scheduler, loader.coord)
+    assert not pool.pages
+
+
 def test_borrowed_prefix_lives_until_last_local_reader(monkeypatch):
     scheduler, src, pool = make_engine(monkeypatch)
     manager, coord = scheduler.kv_cache_manager, src.coord
@@ -335,7 +372,6 @@ def test_borrowed_prefix_lives_until_last_local_reader(monkeypatch):
         step, create_model_runner_output([first, second], token_id=12)
     )
     assert first.is_finished() and not second.is_finished()
-    coord.provider_block_pool.flush_releases()
     assert all(coord.is_read_only(i) for i in ids)
     np.testing.assert_array_equal(pool.gather(ids, tokens), rows)
     step = scheduler.schedule()
@@ -343,7 +379,6 @@ def test_borrowed_prefix_lives_until_last_local_reader(monkeypatch):
     scheduler.update_from_output(
         step, create_model_runner_output([second], use_eos=True)
     )
-    coord.provider_block_pool.flush_releases()
     assert all(i not in pool.pages for i in ids)
     retire(scheduler, coord)
     assert not pool.pages
@@ -576,7 +611,8 @@ def test_publication_waits_for_completed_pages_and_separates_tail(monkeypatch):
 
 
 def test_sealed_pages_rebind_without_overwriting_a_live_reader(monkeypatch):
-    scheduler, src, pool = make_engine(monkeypatch)
+    # Fill all four usable slots so the native free queue must reuse the IDs.
+    scheduler, src, pool = make_engine(monkeypatch, host_blocks=5)
     manager, coord = scheduler.kv_cache_manager, src.coord
     host = coord.provider_block_pool
     req = _make_req("p", list(range(3 * B + 1)), B)
@@ -614,20 +650,19 @@ def test_sealed_pages_rebind_without_overwriting_a_live_reader(monkeypatch):
     with pytest.raises(PermissionError):
         copy_rows(pool, ids, [(0, B)], -rows)
     scheduler.update_from_output(step, create_model_runner_output([req], use_eos=True))
-    host.flush_releases()
     assert all(coord.is_read_only(i) for i in plan.block_ids)
     host.free_blocks(blocks)
-    host.flush_releases()
     assert all(pair in pool.released for pair in bindings)
     assert all(b.block_hash is None for b in blocks)
 
-    other = _make_req("next", list(range(1000, 1000 + 3 * B)), B)
+    other = _make_req("next", list(range(1000, 1000 + 4 * B)), B)
     scheduler.add_request(other)
     run = scheduler.schedule()
     recycled = manager.get_block_ids("next")[0]
-    assert set(recycled) == set(plan.block_ids)
+    assert set(recycled) == set(ids)
+    assert set(recycled[:3]) == set(plan.block_ids)
     assert all(pool.pages[i][0] != gen for i, gen in bindings)
-    pool.release_blocks(bindings, deadline=0)  # Delayed release of the old mapping.
+    pool.release_blocks(bindings)  # Delayed release of the old mapping.
     copy_rows(pool, recycled, [(0, 3 * B)], -rows)
     np.testing.assert_array_equal(
         np.concatenate([pool.objects[r] for r in refs.values()], axis=1), rows
@@ -732,7 +767,6 @@ def test_indexer_local_prefix_plus_verified_external_suffix(monkeypatch, gap):
     host, idx, _, _ = manager.get_block_ids("warm")
     manager.free(warm)
     coord.provider_block_pool.evict_blocks(set(host))
-    coord.provider_block_pool.flush_releases()
 
     rows = np.arange(2048, dtype=np.int32).reshape(2, 1024)
     install_pages(src, pool, rows)
@@ -777,7 +811,6 @@ def test_import_loss_cannot_expose_or_reuse_a_borrowed_page(monkeypatch, mode):
     generations = {i: pool.pages[i][0] for i in ids}
     if mode == "abort":
         scheduler.finish_requests(["loss"], RequestStatus.FINISHED_ABORTED)
-        coord.provider_block_pool.flush_releases()
         assert all(i in pool.pages for i in ids)
     # The lease expired *before* successful completion. No row was visible.
     src.targets.clear()
@@ -805,7 +838,6 @@ def test_import_loss_cannot_expose_or_reuse_a_borrowed_page(monkeypatch, mode):
         assert req.status == RequestStatus.FINISHED_ERROR
     if mode == "abort":
         assert req.status == RequestStatus.FINISHED_ABORTED
-    coord.provider_block_pool.flush_releases()
     assert all(
         (i, generation) in pool.released for i, generation in generations.items()
     )
@@ -816,7 +848,8 @@ def test_import_loss_cannot_expose_or_reuse_a_borrowed_page(monkeypatch, mode):
 def test_aligned_full_prompt_excludes_replayed_page_and_keeps_old_release_safe(
     monkeypatch,
 ):
-    scheduler, src, pool = make_engine(monkeypatch)
+    # Fill all four usable slots so the native free queue must reuse the IDs.
+    scheduler, src, pool = make_engine(monkeypatch, host_blocks=5)
     manager, coord = scheduler.kv_cache_manager, src.coord
     rows = np.arange(8 * B, dtype=np.int32).reshape(2, 4 * B)
     install_pages(src, pool, rows)
@@ -835,14 +868,14 @@ def test_aligned_full_prompt_excludes_replayed_page_and_keeps_old_release_safe(
     assert run.num_scheduled_tokens["old"] == 1
     _drain_hisparse_transfers(coord)
     scheduler.update_from_output(run, create_model_runner_output([req], use_eos=True))
-    coord.provider_block_pool.flush_releases()
     assert not any(coord.is_read_only(i) for i in ids)
-    next_req = _make_req("next", list(range(512, 512 + 3 * B)), B)
+    next_req = _make_req("next", list(range(512, 512 + 4 * B)), B)
     scheduler.add_request(next_req)
     run = scheduler.schedule()
     recycled = manager.get_block_ids("next")[0]
-    assert set(recycled) == set(ids[:3])
-    pool.release_blocks(stale, deadline=0)
+    assert set(recycled) == set(ids)
+    assert set(recycled[:3]) == set(ids[:3])
+    pool.release_blocks(stale)
     assert all(i in pool.pages for i in recycled)
     copy_rows(pool, recycled, [(0, 3 * B)], -rows)
     np.testing.assert_array_equal(rows[0], np.arange(4 * B))

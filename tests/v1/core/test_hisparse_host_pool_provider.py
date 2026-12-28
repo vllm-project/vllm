@@ -21,7 +21,9 @@ from vllm.v1.hisparse import host_pool_provider
 from vllm.v1.hisparse.backend import HiSparseBackend
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.host_pool_provider import (
+    BusyBlocks,
     HostPoolReservation,
+    PartialReservation,
 )
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import drop_hisparse_host_pool, get_hisparse_host_pool
@@ -53,16 +55,19 @@ class FakeProvider:
         self.aborts = []
         self.closed = False
         self.retry_next = False
+        self.deferred_releases = None
         self.attempts = []
         self.generations = []
 
     def reserve_blocks(self, block_ids, generation, deadline):
         self.attempts.append(block_ids)
         self.generations.append(generation)
+        busy = tuple(i for i in block_ids if i in self.pages)
+        if busy:
+            return BusyBlocks(busy)
         for block_id in block_ids:
             if not self.free:
                 return HostPoolReservation.NO_CAPACITY
-            assert block_id not in self.pages
             self.pages[block_id] = (generation, self.free.pop())
         if self.retry_next:
             self.retry_next = False
@@ -72,17 +77,30 @@ class FakeProvider:
     def abort_reservation(self, generation, *, may_be_live, deadline):
         self.aborts.append((generation, may_be_live))
         if not may_be_live:
-            self.release_blocks(
-                [(i, generation) for i in self.pages], deadline=deadline
-            )
+            self.release_blocks(tuple((i, generation) for i in self.pages))
 
-    def release_blocks(self, block_bindings, *, deadline):
+    def release_blocks(self, block_bindings):
+        if self.deferred_releases is not None:
+            self.deferred_releases.extend(block_bindings)
+            return
         for i, generation in block_bindings:
             if i in self.pages and self.pages[i][0] == generation:
                 self.free.add(self.pages.pop(i)[1])
 
     def close(self):
         self.closed = True
+
+
+class PartialProvider(FakeProvider):
+    def reserve_blocks(self, block_ids, generation, deadline):
+        # Grant non-contiguous IDs when the batch exceeds available capacity.
+        order = block_ids[::2] + block_ids[1::2]
+        result = super().reserve_blocks(order, generation, deadline)
+        if result is HostPoolReservation.NO_CAPACITY:
+            ids = tuple(i for i in order if i in self.pages)
+            if ids:
+                return PartialReservation(ids)
+        return result
 
 
 def engine(provider, *, caching=False, device=128, host=17):
@@ -103,8 +121,21 @@ def request(name, pages):
     return make_request(name, list(range(pages * B)), B, sha256)
 
 
-def flush_releases(manager):
-    get_hisparse_coordinator(manager).provider_block_pool.flush_releases()
+@pytest.mark.parametrize("probe_blocks", [1, 3])
+def test_host_reservation_ignores_extra_lookahead_probe(monkeypatch, probe_blocks):
+    provider = FakeProvider({1, 2, 3})
+    m = engine(provider)
+    estimate = m.coordinator.get_num_blocks_to_allocate
+
+    def probe_lookahead(**kwargs):
+        required = estimate(**kwargs)
+        kwargs["num_tokens"] = probe_blocks * B
+        estimate(**kwargs)
+        return required
+
+    monkeypatch.setattr(m.coordinator, "get_num_blocks_to_allocate", probe_lookahead)
+    assert m.allocate_slots(request("a", 3), B, num_lookahead_tokens=B)
+    assert len(provider.pages) == 2
 
 
 def test_device_failure_and_partial_reservation_leave_all_groups_intact():
@@ -196,8 +227,6 @@ def test_full_prompt_reservation_covers_chunk_growth_and_cancellation(next_pages
     assert len(provider.attempts) == 1
     r.status = RequestStatus.FINISHED_ABORTED
     m.free(r)
-    assert not provider.free
-    flush_releases(m)
     assert len(provider.free) == 4
 
 
@@ -225,10 +254,8 @@ def test_import_reserves_headroom_up_to_model_limit(prompt, pages):
         r.request_id, failed=True, restore=False
     )
     # Only the received block stays attached until request teardown.
-    flush_releases(m)
     assert len(p.pages) == 1 and len(p.free) == pages - 1
     m.free(r)
-    flush_releases(m)
     assert len(p.free) == pages
 
 
@@ -243,10 +270,8 @@ def test_two_sessions_rebalance_only_after_write_completion():
     assert decode.allocate_slots(fixed_d, 3 * B)
     assert (len(p.pages), len(d.pages)) == (9, 3)
     prefill.free(give)
-    flush_releases(prefill)
     assert decode.allocate_slots(take, 6 * B) is None
     _publish_hisparse_pages(prefill)
-    flush_releases(prefill)
     assert decode.allocate_slots(take, 6 * B)
     assert (len(p.pages), len(d.pages)) == (3, 9)
     assert {slot for _, slot in (*p.pages.values(), *d.pages.values())} == set(
@@ -255,8 +280,6 @@ def test_two_sessions_rebalance_only_after_write_completion():
     prefill.free(fixed_p)
     decode.free(fixed_d)
     decode.free(take)
-    flush_releases(prefill)
-    flush_releases(decode)
     assert shared == set(range(12))
 
 
@@ -268,7 +291,6 @@ def test_decode_import_uses_capacity_released_by_prefill():
     src, dst = request("src", 1), request("dst", 4)
     assert _allocate_scheduled(prefill, src, B)
     prefill.free(src)
-    flush_releases(prefill)
 
     def admit():
         return decode.allocate_slots(
@@ -282,7 +304,6 @@ def test_decode_import_uses_capacity_released_by_prefill():
     # Freeing the request cannot fund decode until the prefill write completes.
     assert admit() is None
     _publish_hisparse_pages(prefill)
-    flush_releases(prefill)
     assert admit()
     # Reserve the imported block and the first decode step, not the full prompt.
     assert len(provider.pages) == 2 and len(decode.get_block_ids("dst")[0]) == 1
@@ -294,41 +315,36 @@ def test_decode_import_uses_capacity_released_by_prefill():
     assert len(provider.attempts) == 2
 
 
-@pytest.mark.parametrize("lost_ack", [True, False], ids=["retry", "quarantine"])
-def test_release_retry_isolates_the_failed_batch(lost_ack):
-    calls = []
+def test_free_forwards_foreign_block_without_retiring_host_mapping():
+    provider = FakeProvider({1})
+    manager = engine(provider, host=2)
+    pool = get_hisparse_coordinator(manager).provider_block_pool
+    (device_block,) = manager.block_pool.get_new_blocks(1)
+    req = request("host", 1)
+    assert manager.allocate_slots(req, B)
+    assert device_block.block_id in provider.pages
 
-    class UncertainProvider(FakeProvider):
-        def release_blocks(self, block_bindings, *, deadline):
-            calls.append(block_bindings)
-            if not lost_ack and len(calls) <= 2:
-                raise TimeoutError
-            super().release_blocks(block_bindings, deadline=deadline)
-            if len(calls) == 1:
-                raise TimeoutError
+    pool.free_blocks([device_block])
+    assert device_block.ref_cnt == 0
+    assert device_block.block_id in provider.pages
+    manager.free(req)
+    assert not provider.pages
 
-    p = UncertainProvider({1, 2})
-    m = engine(p, host=3)
-    pool = get_hisparse_coordinator(m).provider_block_pool
-    a, b = request("a", 1), request("b", 1)
-    assert m.allocate_slots(a, B) and m.allocate_slots(b, B)
-    slot = m.get_block_ids("a")[0][0]
-    generation = p.pages[slot][0]
-    m.free(a)
-    flush_releases(m)
-    assert pool.has_pending_block_frees() and not pool.get_num_free_blocks()
-    assert not m.reset_prefix_cache()  # b still holds a reference.
-    m.free(b)
-    assert m.reset_prefix_cache()
-    flush_releases(m)
-    assert calls == [((slot, generation),)] * 2
-    assert pool.num_quarantined_blocks == int(not lost_ack)
-    flush_releases(m)
-    assert not pool.has_pending_block_frees()
-    assert len(p.free) == pool.get_num_free_blocks() == (2 if lost_ack else 1)
-    assert m.allocate_slots(b, B)
-    if not lost_ack:
-        assert m.get_block_ids("b")[0][0] != slot
+
+def test_failed_release_handoff_stops_admission():
+    class UnavailableProvider(FakeProvider):
+        def release_blocks(self, block_bindings):
+            raise RuntimeError("release queue full")
+
+    provider = UnavailableProvider({1})
+    manager = engine(provider, host=2)
+    first = request("first", 1)
+    assert manager.allocate_slots(first, B)
+    with pytest.raises(RuntimeError, match="release queue full"):
+        manager.free(first)
+    with pytest.raises(RuntimeError, match="requires recovery"):
+        manager.allocate_slots(request("next", 1), B)
+    assert len(provider.attempts) == 1
 
 
 def test_abort_timeout_stops_admission_without_reissuing_the_grant():
@@ -376,9 +392,10 @@ def test_failed_logical_commit_aborts_only_the_new_mapping(importing):
         m.allocate_slots(r, B)
 
 
-def test_prefix_survives_refusal_and_returns_capacity_only_on_eviction():
+@pytest.mark.parametrize("provider", [FakeProvider, PartialProvider])
+def test_prefix_survives_refusal_and_returns_capacity_only_on_eviction(provider):
     shared = set(range(4))
-    p = FakeProvider(shared)
+    p = provider(shared)
     m = engine(p, caching=True)
     first, second = request("first", 3), request("second", 6)
     assert _allocate_scheduled(m, first, 3 * B)
@@ -396,27 +413,51 @@ def test_prefix_survives_refusal_and_returns_capacity_only_on_eviction():
     assert len(shared) == 1
     pool = get_hisparse_coordinator(m).provider_block_pool
     pool.evict_blocks({b.block_id for b in hits.blocks[0][1:]})
-    flush_releases(m)
     assert len(shared) == 3
     assert m.get_computed_blocks(second)[1] == B
     assert m.reset_prefix_cache()
-    flush_releases(m)
     assert not p.pages
 
 
-def test_saturated_pool_reuses_idle_cached_victim_on_retry():
-    p = FakeProvider({1, 2})
+@pytest.mark.parametrize(
+    "provider, cached, attempts",
+    [(PartialProvider, 3, [3]), (FakeProvider, 1, [3, 2])],
+)
+def test_reservation_reuses_only_missing_pages(provider, cached, attempts):
+    p = provider(set(range(cached + 2)))
     m = engine(p, caching=True)
-    r = request("cached", 2)
-    assert _allocate_scheduled(m, r, 2 * B)
+    seed = request("cached", cached)
+    assert _allocate_scheduled(m, seed, cached * B)
     _publish_hisparse_pages(m)
-    m.free(r)
-    other = make_request("different", [789] * B, B, sha256)
+    m.free(seed)
+
+    other = make_request("different", [789] * (3 * B), B, sha256)
+    assert m.allocate_slots(other, 3 * B)
+    assert [len(ids) for ids in p.attempts[1:]] == attempts
     assert not p.free
-    assert m.allocate_slots(other, B) is None
-    assert not p.free
-    assert m.allocate_slots(other, B)
-    assert len(p.attempts) == 2
+    assert set(m.get_block_ids("different")[0]) <= p.pages.keys()
+    assert m.get_computed_blocks(request("check", cached + 1))[1] == (cached - 1) * B
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        *(PartialReservation(ids) for ids in [(), (1, 1), (99,), (True,), (1, 2, 3)]),
+        *(BusyBlocks(ids) for ids in [(), (1, 1), (99,), (True,)]),
+    ],
+)
+def test_invalid_reservation_aborts_before_commit(invalid):
+    class InvalidProvider(FakeProvider):
+        def reserve_blocks(self, block_ids, generation, deadline):
+            super().reserve_blocks(block_ids, generation, deadline)
+            return invalid
+
+    provider = InvalidProvider({1, 2, 3})
+    manager = engine(provider)
+    with pytest.raises(ValueError, match="Invalid partial or busy"):
+        manager.allocate_slots(request("bad", 3), 3 * B)
+    assert not provider.pages and not any(manager.get_block_ids("bad"))
+    assert provider.aborts == [(provider.generations[0], False)]
 
 
 class WorkerProvider:
@@ -572,7 +613,7 @@ def make_scheduler(provider_transfer, request):
 
     init_none_hash(sha256)
 
-    def build(*, host=17, caching=False, role="kv_both"):
+    def build(*, host=17, caching=False, role="kv_both", max_num_seqs=2):
         provider_transfer.kv_role = role
         config = create_test_vllm_config(
             model_config_kwargs={
@@ -583,7 +624,7 @@ def make_scheduler(provider_transfer, request):
             scheduler_config=SchedulerConfig(
                 max_model_len=256,
                 is_encoder_decoder=False,
-                max_num_seqs=2,
+                max_num_seqs=max_num_seqs,
                 async_scheduling=False,
             ),
             cache_config=CacheConfig(enable_prefix_caching=caching),
@@ -630,21 +671,18 @@ def test_abort_before_step_output_holds_tail(make_scheduler, role):
     out = scheduler.schedule()
     assert not out.kv_connector_metadata.command.page_transfers
     scheduler.finish_requests(["tail"], RequestStatus.FINISHED_ABORTED)
-    flush_releases(scheduler.kv_cache_manager)
     assert not provider.free
     _finish_hisparse_step(scheduler, out, {"tail": [7]})
-    flush_releases(scheduler.kv_cache_manager)
     assert provider.free == {1}
 
 
-def test_reset_preempted_request_batches_release(make_scheduler):
+def test_reset_preempted_request_releases_mapping(make_scheduler):
     scheduler, provider = make_scheduler(caching=True)
     provider.free.add(1)
     scheduler.add_request(make_request("one", [42], B, sha256))
     _finish_hisparse_step(scheduler, scheduler.schedule(), {"one": [7]})
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert not scheduler.running and not provider.free
-    flush_releases(scheduler.kv_cache_manager)
+    assert not scheduler.running
     assert provider.free == {1}
 
 
@@ -653,6 +691,64 @@ def _step(scheduler):
     scheduled = output.num_scheduled_tokens
     _finish_hisparse_step(scheduler, output, {rid: [7] for rid in scheduled})
     return scheduled
+
+
+def test_decode_reuses_idle_prefix_before_preemption(make_scheduler):
+    scheduler, provider = make_scheduler(host=9, caching=True)
+    provider.free.update(range(4))
+    seed = make_request(
+        "seed", [42] * (3 * B), B, sha256, sampling_params=SamplingParams(max_tokens=1)
+    )
+    scheduler.add_request(seed)
+    assert _step(scheduler) == {"seed": 3 * B}
+
+    growing = request("growing", 1)
+    scheduler.add_request(growing)
+    assert _step(scheduler) == {"growing": B}
+    assert not provider.free
+    assert _step(scheduler) == {"growing": 1}
+    assert growing.num_preemptions == 0
+    assert len(provider.attempts) == 3
+
+
+@pytest.mark.parametrize("released", [0, 1, 2], ids=["pending", "partial", "lost-ack"])
+def test_delayed_cleanup_does_not_strand_logical_slots(
+    make_scheduler, monkeypatch, released
+):
+    scheduler, provider = make_scheduler(host=18)  # 17 usable IDs plus the null block.
+    provider.free.update(range(17))
+    pool = get_hisparse_coordinator(scheduler.kv_cache_manager).provider_block_pool
+    retired = []
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "release_blocks", retired.extend)
+        scheduler.add_request(
+            make_request(
+                "seed",
+                list(range(B + 1)),
+                B,
+                sha256,
+                sampling_params=SamplingParams(max_tokens=1),
+            )
+        )
+        assert _step(scheduler) == {"seed": B + 1}
+
+    assert len(retired) == 2 and pool.get_num_free_blocks() == 17
+    assert not scheduler.connector.has_pending_push_work()
+    provider.release_blocks(retired[:released])
+    scheduler.add_request(make_request("large", list(range(15 * B + 1)), B, sha256))
+    scheduler.add_request(request("small", 1))
+    if released < 2:
+        assert not _step(scheduler)
+        provider.release_blocks(retired)
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"large": 15 * B + 1, "small": B}
+    pages = provider.pages.copy()
+    assert len(pages) == 17
+    # A late retry must not release the new generation of either ID.
+    provider.release_blocks(retired)
+    assert provider.pages == pages
+    _finish_hisparse_step(scheduler, out, {"large": [7], "small": [8]})
 
 
 @pytest.mark.parametrize("host", [17, 2], ids=["physical", "logical"])
@@ -677,6 +773,59 @@ def test_host_shortage_stops_waiting_queue_in_order(make_scheduler, host):
         provider.free.update({2, 3, 4, 5})
         assert _step(scheduler) == {"large": 3 * B, "medium": 2 * B}
         assert [r.request_id for r in scheduler.waiting] == ["small"]
+
+
+def test_busy_slot_does_not_stall_running_peer(make_scheduler):
+    scheduler, provider = make_scheduler(host=18, max_num_seqs=3)
+    provider.free.update(range(17))
+    retired = provider.deferred_releases = []
+    for rid, length, outputs in (("grow", B, 2), ("peer", 1, 4), ("seed", 1, 1)):
+        scheduler.add_request(
+            make_request(
+                rid,
+                [1] * length,
+                B,
+                sha256,
+                sampling_params=SamplingParams(max_tokens=outputs),
+            )
+        )
+    assert _step(scheduler) == {"grow": B, "peer": 1, "seed": 1}
+    provider.deferred_releases = None
+    assert len(retired) == 1 and len(provider.free) == 14
+    assert not _step(scheduler)
+    assert _step(scheduler) == {"grow": 1, "peer": 1}
+    for _ in range(2):
+        assert _step(scheduler) == {"peer": 1}
+    assert len(provider.aborts) == 1 and not scheduler.running
+    provider.release_blocks(retired)
+    assert len(provider.free) == 17
+
+
+def test_busy_batch_keeps_usable_slots(make_scheduler):
+    scheduler, provider = make_scheduler(host=5)
+    provider.free.update(range(4))
+    provider.reserve_blocks((1, 3), 0, float("inf"))
+    scheduler.add_request(request("pair", 2))
+    assert not _step(scheduler)
+    assert not _step(scheduler)
+    assert _step(scheduler) == {"pair": 2 * B}
+    assert provider.attempts[1:] == [(1, 2), (2, 3), (2, 4)]
+
+
+@pytest.mark.parametrize("host", [3, 4])
+def test_busy_slot_reuses_idle_prefix_only_when_needed(host):
+    p = FakeProvider(set(range(3)))
+    m = engine(p, host=host, caching=True)
+    seed = request("seed", 1)
+    assert _allocate_scheduled(m, seed, B)
+    _publish_hisparse_pages(m)
+    m.free(seed)
+    p.reserve_blocks((2,), 0, float("inf"))
+    other = make_request("different", [789] * B, B, sha256)
+    assert m.allocate_slots(other, B) is None
+    get_hisparse_coordinator(m).advance_scheduled(())
+    assert m.allocate_slots(other, B)
+    assert m.get_computed_blocks(request("check", 2))[1] == (B if host == 4 else 0)
 
 
 def test_retry_defers_preemption_and_new_admissions_for_one_step(make_scheduler):
@@ -718,8 +867,6 @@ def test_preemption_releases_capacity_for_peer_growth(make_scheduler):
     assert growing.num_preemptions == 1 and len(provider.free) == 1
     assert _step(peer) == {"peer": 1}
     assert other_req.is_finished() and other_req.num_preemptions == 0
-    assert not _step(peer)  # Drain the peer's deferred release.
     assert _step(scheduler) == {"growing": B + 1}
     assert growing.is_finished()
-    assert not _step(scheduler)
     assert provider.free == {1, 2}
