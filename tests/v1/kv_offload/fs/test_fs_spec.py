@@ -73,9 +73,20 @@ def test_rejects_canonical_layout(tmp_path):
         OffloadingSpecFactory.create_spec(config)
 
 
-def test_rejects_sync_loads(tmp_path):
-    with pytest.raises(ValueError, match="sync_load_budget_bytes is not supported"):
-        _make_spec(tmp_path, sync_load_budget_bytes=1 << 30)
+@pytest.mark.parametrize(
+    "budget,match",
+    [
+        (1 << 30, "sync_load_budget_bytes is not supported by FSOffloadingSpec"),
+        ("1GiB", "sync_load_budget_bytes must be an integer, got '1GiB'"),
+    ],
+)
+def test_rejects_sync_loads(tmp_path, budget, match):
+    with pytest.raises(ValueError, match=match):
+        _make_spec(tmp_path, sync_load_budget_bytes=budget)
+
+
+def test_accepts_zero_sync_load_budget(tmp_path):
+    _make_spec(tmp_path, sync_load_budget_bytes=0)
 
 
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])

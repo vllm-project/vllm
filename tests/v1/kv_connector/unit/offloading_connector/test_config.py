@@ -514,12 +514,19 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
-def test_sync_load_budget_must_not_be_negative():
+@pytest.mark.parametrize(
+    "budget,match",
+    [
+        (-1, r"sync_load_budget_bytes \(-1\)"),
+        ("1GiB", "sync_load_budget_bytes must be an integer, got '1GiB'"),
+    ],
+)
+def test_invalid_sync_load_budget_is_rejected(budget, match):
     kv_cache_config = as_single_stage(_make_kv_cache_config())
-    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": budget})
     offloading_config = build_offloading_config(config, kv_cache_config)
 
-    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+    with pytest.raises(ValueError, match=match):
         SchedulerOffloadConfig.from_spec(
             MockOffloadingSpec(offloading_config), config, kv_cache_config
         )
