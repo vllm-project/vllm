@@ -81,7 +81,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         if self._request_states is None:
             await self.ensure_loaded(request)
         else:
-            await self._load(request, self._identity(request))
+            await asyncio.shield(self._load(request, self._identity(request)))
         return True
 
     def _check_can_update(self) -> None:
@@ -110,6 +110,9 @@ class StaticDPLoRAManager(DPLoRAManager):
             raise RetryableRequestError("Waiting for request completion. Retry later.")
 
     async def remove_lora(self, lora_id: int) -> bool:
+        return await asyncio.shield(self._remove_lora(lora_id))
+
+    async def _remove_lora(self, lora_id: int) -> bool:
         async with self._lock:
             self._check_can_update()
             if lora_id not in self._adapters:

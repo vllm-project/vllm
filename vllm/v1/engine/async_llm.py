@@ -726,7 +726,8 @@ class AsyncLLM(EngineClient):
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
-                    if not any_added:
+                    # The adapter may have been unloaded while waiting for input.
+                    if not any_added and req.lora_request is not None:
                         await self._dp_lora_manager.ensure_loaded(req.lora_request)
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True
