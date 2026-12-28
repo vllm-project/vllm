@@ -184,15 +184,18 @@ class OfflineInferenceMixin:
             dict(
                 add_generation_prompt=add_generation_prompt,
                 continue_final_message=continue_final_message,
-                tools=tools,
             ),
         )
+        if tools is not None:
+            # Explicit offline tools override tools in chat_template_kwargs.
+            kwargs.pop("tools", None)
 
         return self.renderer.resolve_chat_params(
             RawChatParams(
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format,
                 chat_template_kwargs=kwargs,
+                tools=tools,
                 mm_processor_kwargs=mm_processor_kwargs,
             )
         )
@@ -207,7 +210,6 @@ class OfflineInferenceMixin:
         renderer = self.renderer
         if chat_params is None:
             chat_params = self._resolve_chat_params()
-        mm_processor_kwargs = chat_params.mm_processor_kwargs
         # The chat template is responsible for emitting BOS/EOS, so do not let
         # the tokenizer add them again unless the caller asks for it. This
         # matches the online chat API (`ChatCompletionRequest.add_special_tokens`
@@ -218,19 +220,7 @@ class OfflineInferenceMixin:
             **(tokenization_kwargs or {}),
         }
         tok_params = renderer.default_chat_tok_params.with_kwargs(**tokenization_kwargs)
-        prompt_extras = (
-            None
-            if mm_processor_kwargs is None
-            else {"mm_processor_kwargs": mm_processor_kwargs}
-        )
-
-        _, engine_inputs = renderer.render_chat(
-            conversations,
-            chat_params,
-            tok_params,
-            prompt_extras=prompt_extras,
-        )
-
+        _, engine_inputs = renderer.render_chat(conversations, chat_params, tok_params)
         return engine_inputs
 
     def _params_to_seq(
