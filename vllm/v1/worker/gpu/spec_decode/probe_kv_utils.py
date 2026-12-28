@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -13,6 +14,7 @@ import torch
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    CrossAttentionManager,
     MambaManager,
 )
 from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
@@ -40,7 +42,174 @@ def _is_mamba_kv_group(group: KVCacheGroup) -> bool:
 
 
 def _is_attn_kv_group(group: KVCacheGroup) -> bool:
-    return bool(group.uses_slot_mapping) and not _is_mamba_kv_group(group)
+    return (
+        bool(group.uses_slot_mapping)
+        and not _is_mamba_kv_group(group)
+        and not issubclass(group.manager_cls, CrossAttentionManager)
+    )
+
+
+def visible_kv_pages(
+    ctx_len: int,
+    query_len: int,
+    block_size: int,
+    window_reach: int = 0,
+    *,
+    dcp_size: int = 1,
+) -> int:
+    """Distinct physical pages visible to one request (aligned SWA + DCP)."""
+    eff_bs = max(1, int(block_size)) * max(1, int(dcp_size))
+    ctx = max(0, int(ctx_len))
+    q = max(1, int(query_len))
+    total_pages = cdiv(ctx + q, eff_bs)
+    if window_reach > 0:
+        skipped_pages = max(0, ctx - int(window_reach)) // eff_bs
+        return max(1, total_pages - skipped_pages)
+    return max(1, total_pages)
+
+
+def _group_dcp_size(group: KVCacheGroup, dcp_size: int) -> int:
+    return max(1, int(dcp_size)) if getattr(group, "dcp_sharded", False) else 1
+
+
+def _group_extra_query(
+    group: KVCacheGroup,
+    draft_layer_names: set[str] | frozenset[str] | None,
+    draft_extra_query: int,
+) -> int:
+    if (
+        draft_extra_query > 0
+        and draft_layer_names
+        and group.kv_cache_specs
+        and bool(set(group.kv_cache_specs) & set(draft_layer_names))
+    ):
+        return int(draft_extra_query)
+    return 0
+
+
+def _effective_group_extra_query(
+    group: KVCacheGroup,
+    ctx_len: int,
+    query_len: int,
+    draft_layer_names: set[str] | frozenset[str] | None,
+    draft_extra_query: int,
+    max_model_len: int | None,
+) -> int:
+    extra_q = _group_extra_query(group, draft_layer_names, draft_extra_query)
+    if extra_q <= 0:
+        return 0
+    if max_model_len is not None and max_model_len > 0:
+        rem = max(0, int(max_model_len) - max(0, int(ctx_len)) - max(1, int(query_len)))
+        return min(extra_q, rem)
+    return extra_q
+
+
+def find_max_feasible_ctx(
+    lo_min: int,
+    hi_max: int,
+    fits_fn: Callable[[int], bool],
+    *,
+    swa_specs: Sequence[tuple[int, int, int]] = (),
+) -> int | None:
+    """Largest `ctx in [lo_min, hi_max]` satisfying `fits_fn`, exact under SWA."""
+    if lo_min > hi_max:
+        return None
+    if fits_fn(hi_max):
+        return hi_max
+    periods = [eff_bs for eff_bs, _, _ in swa_specs if eff_bs > 0]
+    joint_period = min(math.lcm(*periods), 4096) if periods else 0
+
+    def _best_near(x: int, floor: int) -> int | None:
+        win_floor = max(floor, x - joint_period + 1) if joint_period > 0 else x
+        cands = {x}
+        for eff_bs, win, q_eff in swa_specs:
+            if eff_bs <= 0:
+                continue
+            c = ((x + q_eff) // eff_bs) * eff_bs - q_eff
+            while c >= win_floor:
+                if c <= x:
+                    cands.add(c)
+                c -= eff_bs
+            if win > 0 and x >= win:
+                c = win + ((x - win) // eff_bs) * eff_bs
+                while c >= win_floor and c >= win:
+                    if c <= x:
+                        cands.add(c)
+                    c -= eff_bs
+        for c in sorted(cands, reverse=True):
+            if fits_fn(c):
+                return c
+        return None
+
+    top = _best_near(hi_max, lo_min)
+    if top is not None:
+        if hi_max - top <= 128:
+            for c in range(hi_max - 1, top, -1):
+                if fits_fn(c):
+                    return c
+        return top
+
+    lo, hi = lo_min, hi_max - 1
+    best: int | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = _best_near(mid, lo)
+        if cand is not None:
+            best = cand if best is None else max(best, cand)
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best is not None and joint_period > 0:
+        scan_hi = min(hi_max - 1, best + joint_period)
+        better = _best_near(scan_hi, best + 1)
+        if better is not None:
+            return better
+    return best
+
+
+def resolve_pool0_attn_caps(
+    kv_groups: Sequence[KVCacheGroup],
+    committed_blocks: int,
+    *,
+    reserved_blocks: int,
+    ctx_len: int,
+    query_len: int,
+    dcp_size: int = 1,
+    draft_layer_names: set[str] | frozenset[str] | None = None,
+    draft_extra_query: int = 0,
+    max_model_len: int | None = None,
+) -> tuple[tuple[int, int, int, int, int], ...]:
+    """Exact per-group `(blocks, block_size, swa_window, dcp, extra_q)` in pool 0."""
+    if not kv_groups or committed_blocks <= 0:
+        return ()
+    eligible: list[tuple[int, int, int, int, int]] = []
+    members: list[tuple[int, int, int]] = []
+    for idx, g in enumerate(kv_groups):
+        if g.host_resident or not _is_attn_kv_group(g):
+            continue
+        bs = max(1, int(g.block_size))
+        win = int(g.sliding_window_reach)
+        grp_dcp = _group_dcp_size(g, dcp_size)
+        extra_q = _effective_group_extra_query(
+            g, ctx_len, query_len, draft_layer_names, draft_extra_query, max_model_len
+        )
+        eligible.append((idx, bs, win, grp_dcp, extra_q))
+        members.append(
+            (
+                idx,
+                committed_blocks,
+                visible_kv_pages(
+                    ctx_len, query_len + extra_q, bs, win, dcp_size=grp_dcp
+                ),
+            )
+        )
+    if not eligible:
+        return ()
+    slices = _partition_dummy_pool_ranges(members, reserved_blocks=reserved_blocks)
+    return tuple(
+        (max(0, slices[i][1] - slices[i][0]), bs, win, grp_dcp, extra_q)
+        for i, bs, win, grp_dcp, extra_q in eligible
+    )
 
 
 def _partition_dummy_pool_ranges(
@@ -70,6 +239,10 @@ def build_dummy_state_slot_plan(
     kv_cache_groups: Sequence[KVCacheGroup],
     committed_blocks: int,
     max_num_reqs: int,
+    *,
+    dcp_size: int = 1,
+    ref_context_len: int | None = None,
+    decode_width: int = 1,
 ) -> DummyStateSlotPlan | None:
     """Build one static, disjoint pool-0 slot plan for Mamba and ring groups."""
     if not kv_cache_groups or committed_blocks <= 1 or max_num_reqs <= 0:
@@ -89,7 +262,17 @@ def build_dummy_state_slot_plan(
             raw_groups.append((idx, bs, False, 1))
         elif _is_attn_kv_group(grp):
             num_attn_groups += 1
-            attn_blocks_per_req += cdiv(64, bs)
+            grp_dcp = _group_dcp_size(grp, dcp_size)
+            if ref_context_len is not None:
+                attn_blocks_per_req += visible_kv_pages(
+                    ref_context_len,
+                    decode_width,
+                    bs,
+                    int(grp.sliding_window_reach),
+                    dcp_size=grp_dcp,
+                )
+            else:
+                attn_blocks_per_req += cdiv(64, bs * grp_dcp)
     if not raw_groups:
         return None
 
@@ -220,9 +403,19 @@ def _resolve_attn_probe_slices(
     num_kv_blocks_per_group: Sequence[int],
     seq_len: int,
     reserved_pool0: int,
-) -> list[tuple[torch.Tensor, int, int, int, bool]]:
-    eligible: list[tuple[int, torch.Tensor, int, bool]] = []
+    *,
+    ctx_len: int | None = None,
+    query_len: int = 1,
+    dcp_size: int = 1,
+    draft_layer_names: set[str] | frozenset[str] | None = None,
+    draft_extra_query: int = 0,
+    max_model_len: int | None = None,
+) -> list[tuple[torch.Tensor, int, int, int, bool, int, int]]:
+    eligible: list[tuple[int, torch.Tensor, int, bool, int, int]] = []
     pools: dict[int, list[tuple[int, int, int]]] = {}
+    eff_ctx = (
+        max(0, seq_len - max(1, query_len)) if ctx_len is None else max(0, ctx_len)
+    )
     for idx, (grp, bt, n_blk) in enumerate(
         zip(kv_cache_groups, input_block_tables, num_kv_blocks_per_group)
     ):
@@ -233,11 +426,19 @@ def _resolve_attn_probe_slices(
             bool(grp.host_resident),
             int(grp.sliding_window_reach),
         )
-        eff_len = min(seq_len, win) if win > 0 else seq_len
-        eligible.append((idx, bt, bs, is_host))
-        pools.setdefault(int(is_host), []).append(
-            (idx, int(n_blk), 1 if is_host else max(1, cdiv(eff_len, bs)))
+        grp_dcp = _group_dcp_size(grp, dcp_size)
+        extra_q = _effective_group_extra_query(
+            grp, eff_ctx, query_len, draft_layer_names, draft_extra_query, max_model_len
         )
+        weight = (
+            1
+            if is_host
+            else visible_kv_pages(
+                eff_ctx, query_len + extra_q, bs, win, dcp_size=grp_dcp
+            )
+        )
+        eligible.append((idx, bt, bs, is_host, grp_dcp, extra_q))
+        pools.setdefault(int(is_host), []).append((idx, int(n_blk), weight))
     slices = {
         idx: bounds
         for pid, members in pools.items()
@@ -245,7 +446,10 @@ def _resolve_attn_probe_slices(
             members, reserved_blocks=reserved_pool0 if pid == 0 else 1
         ).items()
     }
-    return [(bt, bs, *slices[idx], is_host) for idx, bt, bs, is_host in eligible]
+    return [
+        (bt, bs, *slices[idx], is_host, grp_dcp, extra_q)
+        for idx, bt, bs, is_host, grp_dcp, extra_q in eligible
+    ]
 
 
 def set_dummy_probe_context(
@@ -258,6 +462,9 @@ def set_dummy_probe_context(
     kv_cache_groups: Sequence[KVCacheGroup],
     reserved_pool0_blocks: int = 1,
     touched_pool0_ranges: dict[int, int] | None = None,
+    dcp_size: int = 1,
+    draft_layer_names: set[str] | frozenset[str] | None = None,
+    draft_extra_query: int = 0,
 ) -> int:
     """Populate `context_len` tokens with disjoint pool slices above state blocks."""
     if not input_block_tables:
@@ -267,20 +474,31 @@ def set_dummy_probe_context(
         input_batch.num_scheduled_tokens[:num_reqs].max()
     )
     context_len = max(min(context_len, max_model_len - q_len), 0)
-    if not context_len:
-        return 0
-    _stage_dummy_context_positions(input_batch, context_len)
+    if context_len > 0:
+        _stage_dummy_context_positions(input_batch, context_len)
+    elif q_len > 1:
+        pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
+            input_batch.query_start_loc_np[:num_reqs], input_batch.num_scheduled_tokens
+        )
+        input_batch.positions[: input_batch.num_tokens].copy_(torch.from_numpy(pos))
     seq_len = context_len + q_len
-    for bt, bs, lo, hi, is_host in _resolve_attn_probe_slices(
+    for bt, bs, lo, hi, is_host, grp_dcp, extra_q in _resolve_attn_probe_slices(
         kv_cache_groups,
         input_block_tables,
         num_kv_blocks_per_group,
         seq_len,
         reserved_pool0_blocks,
+        ctx_len=context_len,
+        query_len=q_len,
+        dcp_size=dcp_size,
+        draft_layer_names=draft_layer_names,
+        draft_extra_query=draft_extra_query,
+        max_model_len=max_model_len,
     ):
-        end = _fill_group_probe_blocks(
-            bt, num_reqs, min(cdiv(seq_len, bs), bt.shape[1]), lo, hi
-        )
+        eff_bs = bs * grp_dcp
+        eff_end = min(seq_len + extra_q, max_model_len)
+        needed = min(cdiv(eff_end, eff_bs), bt.shape[1])
+        end = _fill_group_probe_blocks(bt, num_reqs, needed, lo, hi)
         if not is_host and touched_pool0_ranges is not None and end > lo:
             touched_pool0_ranges[lo] = max(touched_pool0_ranges.get(lo, lo), end)
     return context_len

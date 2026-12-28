@@ -978,7 +978,7 @@ def test_skip_drafts_probe_wake_flushes_confidence_ring(monkeypatch):
         _Slot(np.full((4, 2), 0.01, dtype=np.float32)),  # type: ignore[list-item]
     ]
     manager._copy_events = [_ReadyEvent(), _ReadyEvent()]  # type: ignore[list-item]
-    manager._pending_resets = [[], []]
+    manager._pending_resets = [set(), set()]
     manager._stale_synced = [True, True]
     manager._stale_observed = [
         np.ones(4, dtype=np.bool_),
@@ -1599,7 +1599,7 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
         _FakeSlot(np.ones((4, 4), dtype=np.float32)),  # type: ignore[list-item]
     ]
     manager._copy_events = [_FakeEvent(0), _FakeEvent(1)]  # type: ignore[list-item]
-    manager._pending_resets = [[], []]
+    manager._pending_resets = [set(), set()]
     manager._stale_synced = [True, True]
     manager._stale_observed = [np.ones(4, dtype=np.bool_), np.ones(4, dtype=np.bool_)]
     manager._stale_valid_steps = [
@@ -1614,13 +1614,13 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     # queues nothing, so a later fresh sample in slot 1 is never overwritten.
     manager._stale_confidences[1].np[2].fill(0.2)
     manager.add_request(2)
-    assert manager._pending_resets == [[], []]
+    assert manager._pending_resets == [set(), set()]
     assert np.all(manager._stale_confidences[1].np[2] == 1.0)
 
     # Case 2: Slot 1 has an in-flight copy -> add_request queues reset for slot 1.
     manager._stale_synced = [True, False]
     manager.add_request(3)
-    assert manager._pending_resets == [[], [3]]
+    assert manager._pending_resets == [set(), {3}]
 
     # record_confidences reuses synced slot 0 (0 syncs) and advances to slot 1
     # without eagerly synchronizing slot 1.
@@ -1651,7 +1651,7 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     # skips blocking synchronize() while still applying queued resets.
     manager._copy_events[0].ready = True  # type: ignore[attr-defined]
     manager._stale_synced[0] = False
-    manager._pending_resets[0].append(2)
+    manager._pending_resets[0].add(2)
     manager._stale_confidences[0].np[2].fill(0.25)
     manager._ensure_stale_synced(0)
     assert sync_calls == [1]
@@ -2255,7 +2255,7 @@ def test_bypass_cohort_turnover_dynamic_k_and_swa_per_req_clamping(monkeypatch):
         _Slot(np.ones((3, 4), dtype=np.float32))
     ]
     obs_mgr._copy_events = [_Ev()]  # type: ignore[list-item]
-    obs_mgr._pending_resets = [[]]
+    obs_mgr._pending_resets = [set()]
     obs_mgr._stale_synced = [True]
     obs_mgr._gpu_confidence_observed = np.zeros(3, dtype=np.bool_)
     obs_mgr._stale_observed = [np.zeros(3, dtype=np.bool_)]
@@ -2444,11 +2444,10 @@ def test_assign_draft_token_budget_kernel_sanitizes_nan_and_neg_zero():
 
 
 def test_should_skip_next_drafts_blends_ema_for_single_request():
-    """At B=1, single-step stale confidences shrink toward _mean_survival_ema so
-    two transient high-entropy tokens do not falsely trigger multi-step draft bypass."""
+    """B=1 skip hysteresis blends the running EMA so a single low-confidence
+    spike does not immediately bypass drafting, while low EMA triggers bypass."""
     from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
 
-    # Single request hits transient low confidence (0.05) while running EMA is strong.
     manager = make_manager(
         np.array([[0.05, 0.05, 0.05]], dtype=np.float32),
         np.full(8, 2.0, dtype=np.float64),
@@ -2466,11 +2465,9 @@ def test_should_skip_next_drafts_blends_ema_for_single_request():
     manager._mean_survival_ema = np.array([0.85, 0.72, 0.60], dtype=np.float32)
 
     slots = np.array([0], dtype=np.intp)
-    # With B=1 EMA shrinkage, active rate clearly beats bypass rate -> never skips.
     for _ in range(4):
         assert manager.should_skip_next_drafts(1, slots, 1) is False
 
-    # When the running EMA itself is low, bypass triggers normally after streak.
     manager._mean_survival_ema = np.array([0.05, 0.01, 0.0], dtype=np.float32)
     decisions = [manager.should_skip_next_drafts(1, slots, 1) for _ in range(4)]
     assert any(decisions)
@@ -4252,7 +4249,12 @@ def test_dp_probe_syncs_max_model_len_for_identical_replays():
             )
         ]
 
-    assert _plan(min(32, 64)) == _plan(32)
+    rank0_plan = _plan(32)
+    rank1_unreduced = _plan(64)
+    assert rank0_plan != rank1_unreduced
+    reduced_limit = min(32, 64)
+    assert _plan(reduced_limit) == rank0_plan
+    assert _plan(reduced_limit) == _plan(32)
 
     reduced_args: list[int] = []
     seen_limits: list[int] = []
@@ -4495,7 +4497,7 @@ def test_sort_batch_req_ids_strip_prefill_drafts_and_non_rank0_tp_sync(monkeypat
     )
 
 
-def test_pr1b_lut_skip_hint_and_eager_wall_floor(monkeypatch):
+def test_lut_skip_hint_and_eager_wall_floor(monkeypatch):
     """Verify:
     1. CostSurface2D precomputed _main_lut matches exact full_graph_lines math.
     2. Pure-decode skip hint reuses get_num_tokens pricing with zero second
@@ -4601,3 +4603,477 @@ def test_pr1b_lut_skip_hint_and_eager_wall_floor(monkeypatch):
     assert samples[0].drafter_ms == pytest.approx(3.5)
     assert samples[1].forward_ms == pytest.approx(14.0)
     assert samples[1].drafter_ms == pytest.approx(3.5)
+
+
+def test_hybrid_gdn_full_draft_swa_probe_capacity_by_sequence_length(monkeypatch):
+    """Unified per-(ctx, query) capacity resolver restores short FULL and mid L1
+    rows on GDN+Full+SWA hybrids while rejecting eager SWA page aliasing."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+    from vllm.v1.worker.gpu.spec_decode.av_profiler import plan_2d_profile_batches
+    from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+        build_dummy_state_slot_plan,
+        resolve_pool0_attn_caps,
+        visible_kv_pages,
+    )
+
+    mamba_spec = MambaSpec(shapes=((4, 8),), dtypes=(torch.bfloat16,), block_size=64)
+    attn_spec = AttentionSpec(
+        block_size=576, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                f"gdn_{i}": MambaManager.layer_config(
+                    mamba_spec,
+                    enable_prefix_caching=False,
+                    num_speculative_blocks=8,
+                )
+            }
+        )
+        for i in range(3)
+    ] + [
+        KVCacheGroup.from_layers(
+            {"full": FullAttentionManager.layer_config(attn_spec)}
+        ),
+        KVCacheGroup.from_layers(
+            {"swa": SlidingWindowManager.layer_config(attn_spec, sliding_window=2048)}
+        ),
+    ]
+
+    state_plan = build_dummy_state_slot_plan(
+        groups, committed_blocks=2600, max_num_reqs=128
+    )
+    assert state_plan is not None
+    assert state_plan.max_num_reqs == 89
+    assert state_plan.reserved_pool0_blocks == 2404
+
+    short_caps = resolve_pool0_attn_caps(
+        groups, 2600, reserved_blocks=2404, ctx_len=64, query_len=9
+    )
+    assert (short_caps[0][0], short_caps[1][0]) == (98, 98)
+
+    capture_sizes = [
+        1,
+        2,
+        4,
+        8,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        160,
+        192,
+        224,
+        256,
+        320,
+        384,
+        448,
+        504,
+    ]
+    req_states = SimpleNamespace(
+        max_num_reqs=128, max_num_batched_tokens=8192, max_model_len=16384
+    )
+
+    def _resolver(ctx: int, q: int):
+        return resolve_pool0_attn_caps(
+            groups, 2600, reserved_blocks=2404, ctx_len=ctx, query_len=q
+        )
+
+    batches = list(
+        plan_2d_profile_batches(
+            req_states,
+            8,
+            1,
+            capture_sizes,
+            max_probe_reqs=89,
+            committed_kv_blocks=2600,
+            kv_cap_resolver=_resolver,
+            max_model_len=16384,
+        )
+    )
+    short_full = {
+        (b["num_reqs"], b["num_tokens"])
+        for b in batches
+        if b["context_len"] == 64
+        and not b.get("allow_skip_drafts", False)
+        and b["num_tokens"] <= 504
+        and b["num_tokens"] <= 9 * b["num_reqs"]
+    }
+    assert max(b for b, _ in short_full) == 89
+    assert max(t for _, t in short_full) == 504
+    assert (56, 504) in short_full
+
+    # Non-FULL mixed coverage exists inside (10..504).
+    mixed_short = {
+        (b["num_reqs"], b["num_tokens"])
+        for b in batches
+        if b["context_len"] <= 64
+        and not b.get("allow_skip_drafts", False)
+        and 10 < b["num_tokens"] < 504
+        and b["num_tokens"] > 9 * b["num_reqs"]
+    }
+    assert mixed_short
+
+    # Real intermediate anchor L_mid=2048 alongside L1=8192 restores B=24, T=216.
+    batches_mid = list(
+        plan_2d_profile_batches(
+            req_states,
+            8,
+            1,
+            capture_sizes,
+            max_probe_reqs=89,
+            committed_kv_blocks=2600,
+            kv_cap_resolver=_resolver,
+            max_model_len=16384,
+            max_swa_window=2048,
+            has_full_attn=True,
+        )
+    )
+    assert any(
+        b["num_reqs"] == 24 and b["num_tokens"] == 216 and b["context_len"] == 2048
+        for b in batches_mid
+    )
+
+    # Eager aliasing boundary: Full+SWA(128) page=128, B=3, T=384, L=64 (q=128)
+    # needs 2 pages/row in each group (12 attention pages total).
+    # 12 attention pages (committed=40, reserved=28) -> 6+6 fits cleanly;
+    # 11 attention pages (committed=39, reserved=28) -> 5+6 rejected.
+    attn_128 = AttentionSpec(
+        block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    small_groups = [
+        KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(attn_128)}),
+        KVCacheGroup.from_layers(
+            {"swa": SlidingWindowManager.layer_config(attn_128, sliding_window=128)}
+        ),
+    ]
+    fit_batches = list(
+        plan_2d_profile_batches(
+            SimpleNamespace(
+                max_num_reqs=3, max_num_batched_tokens=384, max_model_len=1024
+            ),
+            8,
+            1,
+            [1, 2, 4, 8, 16, 32, 64, 128, 256],
+            max_probe_reqs=3,
+            committed_kv_blocks=40,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                small_groups, 40, reserved_blocks=28, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=1024,
+        )
+    )
+    assert any(
+        b["num_reqs"] == 3 and b["num_tokens"] == 384 and b["context_len"] == 64
+        for b in fit_batches
+    )
+    tight_batches = list(
+        plan_2d_profile_batches(
+            SimpleNamespace(
+                max_num_reqs=3, max_num_batched_tokens=384, max_model_len=1024
+            ),
+            8,
+            1,
+            [1, 2, 4, 8, 16, 32, 64, 128, 256],
+            max_probe_reqs=3,
+            committed_kv_blocks=39,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                small_groups, 39, reserved_blocks=28, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=1024,
+        )
+    )
+    assert not any(
+        b["num_reqs"] == 3 and b["num_tokens"] == 384 and b["context_len"] == 64
+        for b in tight_batches
+    )
+
+    # Aligned SWA page demand, additive draft lookahead, and DCP sharding.
+    assert visible_kv_pages(8192, 9, 576, 2047) == 5
+    assert visible_kv_pages(2048, 9, 16, 0, dcp_size=2) == 65
+    # Additive draft lookahead (Qd=8 past target end 64+9=73 -> 81 -> 6 pages).
+    draft_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mixed_draft_group = KVCacheGroup.from_layers(
+        {
+            "target.0": FullAttentionManager.layer_config(draft_spec),
+            "draft.0": FullAttentionManager.layer_config(draft_spec),
+        }
+    )
+    caps_with_draft = resolve_pool0_attn_caps(
+        [mixed_draft_group],
+        32,
+        reserved_blocks=1,
+        ctx_len=64,
+        query_len=9,
+        draft_layer_names={"draft.0"},
+        draft_extra_query=8,
+        max_model_len=1024,
+    )
+    assert caps_with_draft[0][4] == 8
+    assert visible_kv_pages(64, 9 + 8, 16, 0) == 6
+
+    # End-of-model clamp: L0=54, D=9, Qd=8, max_model_len=64 -> effective extra_q=1
+    # (4 pages, not 5), so 5 committed blocks (1 reserved, 4 usable) emits probes.
+    clamped_caps = resolve_pool0_attn_caps(
+        [mixed_draft_group],
+        5,
+        reserved_blocks=1,
+        ctx_len=54,
+        query_len=9,
+        draft_layer_names={"draft.0"},
+        draft_extra_query=8,
+        max_model_len=64,
+    )
+    assert clamped_caps[0] == (4, 16, 0, 1, 1)
+    clamped_batches = list(
+        plan_2d_profile_batches(
+            SimpleNamespace(
+                max_num_reqs=1, max_num_batched_tokens=64, max_model_len=64
+            ),
+            8,
+            1,
+            [1, 2, 4, 8, 9],
+            max_probe_reqs=1,
+            enable_skip_probes=True,
+            committed_kv_blocks=5,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                [mixed_draft_group],
+                5,
+                reserved_blocks=1,
+                ctx_len=ctx,
+                query_len=q,
+                draft_layer_names={"draft.0"},
+                draft_extra_query=8,
+                max_model_len=64,
+            ),
+            kv_skip_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                [mixed_draft_group],
+                5,
+                reserved_blocks=1,
+                ctx_len=ctx,
+                query_len=q,
+                draft_layer_names={"draft.0"},
+                draft_extra_query=0,
+                max_model_len=64,
+            ),
+            max_model_len=64,
+        )
+    )
+    assert clamped_batches
+    assert any(b.get("allow_skip_drafts") for b in clamped_batches)
+
+    # Non-monotone SWA fallback: 129 usable pages, p=16, reach=2047, D=9, L1=8184
+    # (max_model_len=8194 -> 8194-9-1=8184) needs 130 pages at 8184 but 129 at 8183.
+    swa_16 = KVCacheGroup.from_layers(
+        {"swa": SlidingWindowManager.layer_config(draft_spec, sliding_window=2048)}
+    )
+    swa_batches = list(
+        plan_2d_profile_batches(
+            SimpleNamespace(
+                max_num_reqs=4, max_num_batched_tokens=1024, max_model_len=8194
+            ),
+            8,
+            1,
+            [1, 2, 4, 8, 9, 16],
+            max_probe_reqs=4,
+            committed_kv_blocks=130,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                [swa_16], 130, reserved_blocks=1, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=8194,
+            max_swa_window=2048,
+            has_full_attn=False,
+        )
+    )
+    assert max(int(b["context_len"]) for b in swa_batches) == 8183
+
+    # Multi-SWA joint LCM period: p=32 & p=48, reach=4095, D=33, 216 blocks
+    # (215 usable), upper=8184 -> exact max feasible is 8127 (joint period 96).
+    swa_32 = KVCacheGroup.from_layers(
+        {
+            "swa32": SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=32, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+                ),
+                sliding_window=4096,
+            )
+        }
+    )
+    swa_48 = KVCacheGroup.from_layers(
+        {
+            "swa48": SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=48, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+                ),
+                sliding_window=4096,
+            )
+        }
+    )
+    multi_swa_batches = list(
+        plan_2d_profile_batches(
+            SimpleNamespace(
+                max_num_reqs=4, max_num_batched_tokens=1024, max_model_len=8218
+            ),
+            32,
+            1,
+            [1, 2, 4, 8, 16, 33],
+            max_probe_reqs=4,
+            committed_kv_blocks=216,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                [swa_32, swa_48], 216, reserved_blocks=1, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=8218,
+            max_swa_window=4096,
+            has_full_attn=False,
+        )
+    )
+    assert max(int(b["context_len"]) for b in multi_swa_batches) == 8127
+
+    # Hybrid state plan uses grouped DCP: 29 blocks, 1 reserved, 4 Mamba cols,
+    # Full p=16 with DCP=2 at L=64, q=4 -> 3 attn blocks/req -> 28 // (4+3) == 4.
+    dcp_full = KVCacheGroup.from_layers(
+        {"full": FullAttentionManager.layer_config(draft_spec)}
+    )
+    dcp_full.dcp_sharded = True
+    mamba_4 = KVCacheGroup.from_layers(
+        {
+            "gdn": MambaManager.layer_config(
+                mamba_spec, enable_prefix_caching=False, num_speculative_blocks=3
+            )
+        }
+    )
+    dcp_plan = build_dummy_state_slot_plan(
+        [dcp_full, mamba_4],
+        committed_blocks=29,
+        max_num_reqs=8,
+        dcp_size=2,
+        ref_context_len=64,
+        decode_width=4,
+    )
+    assert dcp_plan is not None and dcp_plan.max_num_reqs == 4
+
+
+def test_cost_surface_missing_full_bucket_monotone_and_nonfinite_guards():
+    """Missing FULL buckets never drop onto lower eager grid, and NaN/Inf are safe."""
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import (
+        _update_kappa_pair_ema,
+        build_cost_surface_2d,
+        isotonic_nondecreasing,
+    )
+
+    assert np.all(
+        np.isfinite(isotonic_nondecreasing(np.array([1.0, float("nan"), 3.0])))
+    )
+    kb, kc = _update_kappa_pair_ema(1.0, 1.0, float("nan"), 1.0, 0.0)
+    assert (kb, kc) == (1.0, 1.0)
+    kb, kc = _update_kappa_pair_ema(1.0, 1.0, float("inf"), 1.0, 0.0)
+    assert (kb, kc) == (1.0, 1.0)
+
+    samples = [
+        StepTimingSample(
+            forward_ms=5.0,
+            drafter_ms=1.0,
+            num_target_tokens=1,
+            num_reqs=1,
+            full_cudagraph=True,
+            context_len=64,
+            skip_drafts=False,
+        ),
+        StepTimingSample(
+            forward_ms=6.0,
+            drafter_ms=1.0,
+            num_target_tokens=2,
+            num_reqs=1,
+            full_cudagraph=True,
+            context_len=64,
+            skip_drafts=False,
+        ),
+        StepTimingSample(
+            forward_ms=8.0,
+            drafter_ms=1.0,
+            num_target_tokens=4,
+            num_reqs=1,
+            full_cudagraph=True,
+            context_len=64,
+            skip_drafts=False,
+        ),
+        StepTimingSample(
+            forward_ms=4.0,
+            drafter_ms=1.0,
+            num_target_tokens=5,
+            num_reqs=1,
+            full_cudagraph=False,
+            context_len=64,
+            skip_drafts=False,
+        ),
+        StepTimingSample(
+            forward_ms=6.5,
+            drafter_ms=1.2,
+            num_target_tokens=2,
+            num_reqs=2,
+            full_cudagraph=True,
+            context_len=64,
+            skip_drafts=False,
+        ),
+    ]
+    surface = build_cost_surface_2d(
+        samples,
+        np.array([0.0, 1.0, 1.2]),
+        max_num_reqs=2,
+        cudagraph_limit=8,
+        capture_sizes=[1, 2, 4, 8],
+    )
+    assert surface is not None
+    # T=1..5 under use_cudagraph=True must stay in FULL regime (>= 8.0 at T=5).
+    vals = surface.estimate_verify_ms(1, 1, 4, 64.0, use_cudagraph=True)
+    assert vals[4] >= vals[3] >= 8.0 - 1e-6
+
+
+def test_b1_cold_row_no_ema_pollution_and_bounded_pending_resets():
+    """Cold unobserved 1.0 rows never train EMA, observed B=1 uses direct score,
+    and repeated add_request during unsynced K=0 keeps pending resets bounded."""
+    confs = np.array([[1.0]], dtype=np.float32)
+    verify_ms = np.array([4.0, 4.0, 4.5, 5.0], dtype=np.float64)
+    mgr = make_manager(confs, verify_ms)
+    mgr.cost_tables = (np.array([0.0, 1.0]), verify_ms)
+    mgr._stale_observed = [np.array([False], dtype=np.bool_)]
+    mgr._pending_resets = [set()]
+    mgr._stale_synced = [True]
+    mgr._confidence_probs = torch.ones((1, 1), dtype=torch.float32)
+    mgr._gpu_confidence_observed = np.zeros(1, dtype=np.bool_)
+    mgr._gpu_valid_steps = np.ones(1, dtype=np.int32)
+    mgr._available_draft_slots = np.ones(1, dtype=np.int32)
+
+    # Cold row must not seed _mean_survival_ema with 1.0.
+    mgr.get_num_tokens(
+        np.array([2], dtype=np.int32),
+        np.array([1], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+    )
+    assert mgr._mean_survival_ema is None
+
+    # First real observation 0.02 admits 0 drafts under ~0.10 marginal threshold.
+    mgr._stale_confidences[0].np[0, 0] = 0.02
+    mgr._stale_observed[0][0] = True
+    tot = mgr.get_num_tokens(
+        np.array([2], dtype=np.int32),
+        np.array([1], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+    )
+    assert tot == 1
+
+    # 1,024 repeated add_request(0) while slot 0 is unsynced stays deduplicated.
+    mgr._stale_synced[0] = False
+    for _ in range(1024):
+        mgr.add_request(0)
+    assert len(mgr._pending_resets[0]) == 1

@@ -1121,8 +1121,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         if self.step_timing.is_collecting and hidden_states is not None:
-            # Price target LM-head projection for verified tokens in startup probes.
-            n_logits = min(input_batch.num_tokens, hidden_states.shape[0])
+            # Price target LM-head projection for realistic sampled rows:
+            # pure verification probes project all T rows, while mixed/prefill
+            # rows with q > decode_query_len project only 1 bonus row each.
+            num_sched = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
+            if len(num_sched) > 0 and int(num_sched.max()) > self.decode_query_len:
+                n_logits = int(
+                    np.where(num_sched > self.decode_query_len, 1, num_sched).sum()
+                )
+            else:
+                n_logits = input_batch.num_tokens
+            n_logits = min(n_logits, hidden_states.shape[0])
             chunk = max(1, get_max_chunk_logits(self.vocab_size))
             for lo in range(0, n_logits, chunk):
                 self.model_state.compute_sample_logits(hidden_states[lo : lo + chunk])
@@ -1573,14 +1582,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
+        needs_av_ordering = self.adaptive_verification is not None
         req_ids = sort_batch_req_ids(
             num_tokens_per_req,
             draft_tokens,
             self.decode_query_len,
-            self.req_states,
-            strip_prefill_drafts=(
-                self.adaptive_verification is not None or self.pcp_manager is not None
-            ),
+            self.req_states if needs_av_ordering else None,
+            strip_prefill_drafts=needs_av_ordering,
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -2249,13 +2257,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_tables, slot_mappings = self.prepare_dummy_attn(
                     input_batch, valid_dummy_state_slots and state_plan is None
                 )
-                if context_len:
+                if context_len or self._probe_kv_touched_ranges is not None:
                     num_blocks = self._num_committed_kv_blocks()
                     reserved_pool0 = (
                         state_plan.reserved_pool0_blocks
                         if state_plan
                         else 1
                         + (input_batch.num_reqs if valid_dummy_state_slots else 0)
+                    )
+                    draft_layer_names = (
+                        self.speculator.draft_attn_layer_names
+                        if isinstance(self.speculator, DraftModelSpeculator)
+                        else None
+                    )
+                    spec_q_per_req = (
+                        0
+                        if scheduler_output.skip_drafts
+                        else getattr(self.speculator, "num_query_per_req", 0)
+                    )
+                    draft_extra_query = (
+                        int(spec_q_per_req)
+                        if isinstance(spec_q_per_req, int) and spec_q_per_req > 0
+                        else 0
                     )
                     effective_context_len = set_dummy_probe_context(
                         input_batch,
@@ -2266,6 +2289,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         kv_cache_groups=self.kv_cache_config.kv_cache_groups,
                         reserved_pool0_blocks=reserved_pool0,
                         touched_pool0_ranges=self._probe_kv_touched_ranges,
+                        dcp_size=self.vllm_config.parallel_config.max_dcp_size,
+                        draft_layer_names=draft_layer_names,
+                        draft_extra_query=draft_extra_query,
                     )
                 if state_plan is not None:
                     populate_dummy_state_slots(input_batch, block_tables, state_plan)

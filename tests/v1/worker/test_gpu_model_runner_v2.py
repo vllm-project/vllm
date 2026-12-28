@@ -1172,15 +1172,45 @@ def test_kv_block_zeroer_scope_target_only_serving_vs_draft_probe_cleanup(monkey
     runner.attn_groups = [[target_group]]
     runner.kernel_block_sizes = [16]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
-    runner.kv_cache_config = SimpleNamespace(num_blocks=8)
+    runner.kv_cache_config = SimpleNamespace(num_blocks=8, kv_cache_groups=())
+    runner.extensible_kv_cache = None
+    runner.max_model_len = 2048
+    runner.max_num_reqs = 4
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1)
+    runner.speculative_config = None
+    runner.cudagraph_manager = SimpleNamespace(captured_token_counts=lambda: [2])
+    runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
+    runner.adaptive_verification = SimpleNamespace(
+        num_speculative_steps=1,
+        num_bonus_tokens=1,
+        supports_skip_drafts=False,
+        batches_to_profile=lambda sizes, **kwargs: [{"num_tokens": 2}],
+        set_initial_cost_curves=lambda timings, **kwargs: None,
+    )
     runner.kv_block_zeroer = None
     spec = Mock(spec=model_runner_module.DraftModelSpeculator)
     spec.attn_groups = [[draft_group]]
+    spec.draft_attn_layer_names = set()
     runner.speculator = spec
 
+    def _dummy_run(**kwargs):
+        assert runner._probe_kv_touched_ranges is not None
+        runner._probe_kv_touched_ranges[1] = 3
+
+    monkeypatch.setattr(runner, "_dummy_run", _dummy_run)
+
     runner._init_kv_zero_meta()
+    serving_zeroer = runner.kv_block_zeroer
     assert len(captured) == 1
-    assert captured[0][0] == [target_group]
-    runner._build_kv_block_zeroer(include_draft=True)
+    assert captured[0] == ([target_group], [])
+
+    runner.profile_adaptive_verification()
     assert len(captured) == 2
-    assert captured[1][0] == [target_group, draft_group]
+    assert captured[1] == ([target_group, draft_group], [0, 1, 2])
+    assert runner.kv_block_zeroer is serving_zeroer
+    assert captured[0][1] == []
+
+    spec.attn_groups = []
+    runner.profile_adaptive_verification()
+    assert len(captured) == 2
+    assert captured[0][1] == [0, 1, 2]

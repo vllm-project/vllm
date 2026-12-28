@@ -334,7 +334,7 @@ class AdaptiveVerificationManager:
         self._mean_survival_ema: np.ndarray | None = None
         self._tie_step = 0
         self._copy_events: list[torch.Event] = []
-        self._pending_resets: list[list[int]] = []
+        self._pending_resets: list[set[int]] = []
         self._stale_synced: list[bool] = []
         self._early_exit: DraftEarlyExit | None = None
         self._early_exit_params_set_this_step = False
@@ -348,6 +348,20 @@ class AdaptiveVerificationManager:
                 int,
                 np.ndarray,
                 tuple[float, float, float, float],
+                float,
+                float,
+            ]
+            | None
+        ) = None
+        self._last_live_cost_hint: (
+            tuple[
+                int,
+                int,
+                int,
+                np.ndarray,
+                float,
+                float,
+                float,
                 float,
                 float,
             ]
@@ -409,7 +423,7 @@ class AdaptiveVerificationManager:
         self._copy_events = [
             torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
-        self._pending_resets = [[] for _ in range(num_slots)]
+        self._pending_resets: list[set[int]] = [set() for _ in range(num_slots)]
         self._stale_synced = [True] * num_slots
         self._gpu_confidence_observed = np.zeros(max_num_reqs, dtype=np.bool_)
         self._stale_observed = [
@@ -455,30 +469,34 @@ class AdaptiveVerificationManager:
             with gpu_sync_allowed():
                 self._copy_events[slot_idx].synchronize()
         resets = self._pending_resets[slot_idx]
+        reset_idx = (
+            np.fromiter(resets, dtype=np.intp, count=len(resets)) if resets else None
+        )
         if self._undrafted is not None:
             slots = self._stale_slots[slot_idx]
             if len(slots) > 0:
-                if resets:
-                    slots = slots[~np.isin(slots, resets)]
+                if reset_idx is not None:
+                    slots = slots[~np.isin(slots, reset_idx)]
                 self._undrafted.update(
                     self._stale_confidences[slot_idx].np,
                     self._stale_num_drafted[slot_idx].np,
                     slots,
                 )
                 self._stale_slots[slot_idx] = np.zeros(0, dtype=np.intp)
-        if resets:
-            self._stale_confidences[slot_idx].np[resets] = 1.0
+        if reset_idx is not None:
+            self._stale_confidences[slot_idx].np[reset_idx] = 1.0
             if self._undrafted is not None:
-                self._stale_num_drafted[slot_idx].np[resets] = (
+                self._stale_num_drafted[slot_idx].np[reset_idx] = (
                     self.num_speculative_steps
                 )
-            self._stale_observed[slot_idx][resets] = False
-            self._stale_valid_steps[slot_idx][resets] = self.num_speculative_steps
+            self._stale_observed[slot_idx][reset_idx] = False
+            self._stale_valid_steps[slot_idx][reset_idx] = self.num_speculative_steps
             resets.clear()
         self._stale_synced[slot_idx] = True
 
     def add_request(self, req_idx: int) -> None:
         self._pure_decode_skip_hint = None
+        self._last_live_cost_hint = None
         self._gpu_confidence_observed[req_idx] = False
         self._gpu_valid_steps[req_idx] = self.num_speculative_steps
         if self._undrafted is not None:
@@ -491,7 +509,7 @@ class AdaptiveVerificationManager:
                 self._stale_observed[i][req_idx] = False
                 self._stale_valid_steps[i][req_idx] = self.num_speculative_steps
             else:
-                self._pending_resets[i].append(req_idx)
+                self._pending_resets[i].add(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
         self._available_draft_slots[req_idx] = self.num_speculative_steps
 
@@ -519,15 +537,24 @@ class AdaptiveVerificationManager:
         *,
         ctx_windows: CtxWindows = (),
         draft_ctx_windows: CtxWindows = (),
+        has_kv_attn: bool = True,
     ) -> None:
         draft_curve: list[tuple[int, float]] = []
         verify_curve: list[tuple[int, float]] = []
         if self._is_tp_rank_0:
-            verify_samples = [s for s in samples if not s.skip_drafts] or samples
+            clean = [
+                s
+                for s in samples
+                if np.isfinite(s.forward_ms)
+                and s.forward_ms >= 0.0
+                and np.isfinite(s.drafter_ms)
+                and s.drafter_ms >= 0.0
+            ]
+            verify_samples = [s for s in clean if not s.skip_drafts] or clean
             ref_ctx = select_ref_context_len(verify_samples)
             draft_curve = median_curve(
                 (s.num_reqs, s.drafter_ms)
-                for s in samples
+                for s in clean
                 if s.full_cudagraph and s.context_len == ref_ctx and not s.skip_drafts
             ) or median_curve(
                 (s.num_reqs, s.drafter_ms)
@@ -536,7 +563,7 @@ class AdaptiveVerificationManager:
             )
             verify_curve = median_curve(
                 (s.num_target_tokens, s.forward_ms)
-                for s in samples
+                for s in clean
                 if not s.skip_drafts
                 and (
                     s.context_len == ref_ctx
@@ -555,6 +582,7 @@ class AdaptiveVerificationManager:
                     ctx_windows=ctx_windows,
                     draft_ctx_windows=draft_ctx_windows,
                     capture_sizes=self._capture_sizes or None,
+                    has_kv_attn=has_kv_attn,
                 )
             self._cost_surface = get_tp_group().broadcast_object(surface, src=0)
 
@@ -665,14 +693,25 @@ class AdaptiveVerificationManager:
             self._active_live_slot = None
             return
 
+        hint, self._last_live_cost_hint = self._last_live_cost_hint, None
         if (surface := self._cost_surface) is not None:
-            base_arr, ctx_arr = surface.estimate_verify_components(
-                num_reqs, num_tokens, 0, mean_context_len, context_lens=context_lens
-            )
-            d_base, d_ctx, d_skip = surface.estimate_draft_components(
-                num_reqs, mean_context_len, context_lens=context_lens
-            )
-            v_base, v_ctx = float(base_arr[0]), float(ctx_arr[0])
+            if (
+                hint is not None
+                and hint[0] == num_reqs
+                and hint[1] == num_tokens
+                and hint[2] == id(surface)
+                and context_lens is not None
+                and np.array_equal(context_lens, hint[3])
+            ):
+                v_base, v_ctx, d_base, d_ctx, d_skip = hint[4:]
+            else:
+                base_arr, ctx_arr = surface.estimate_verify_components(
+                    num_reqs, num_tokens, 0, mean_context_len, context_lens=context_lens
+                )
+                d_base, d_ctx, d_skip = surface.estimate_draft_components(
+                    num_reqs, mean_context_len, context_lens=context_lens
+                )
+                v_base, v_ctx = float(base_arr[0]), float(ctx_arr[0])
             draft_base = d_skip if skipped_drafts else d_base
             draft_ctx = 0.0 if skipped_drafts else d_ctx
         else:
@@ -790,6 +829,7 @@ class AdaptiveVerificationManager:
         max_drafts: int,
         *,
         update_ema: bool,
+        blend_b1_ema: bool = False,
         obs_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         """Compute per-slot survival and return the top `max_drafts` scores."""
@@ -808,13 +848,19 @@ class AdaptiveVerificationManager:
         row_mask = col_idx < row_caps[:, None]
         valid_cols = col_idx < self._slot_valid_steps(slots)[:, None]
         valid = row_mask & valid_cols
+        obs = (
+            self._stale_observed[self._stale_idx][slots]
+            if obs_mask is None
+            else obs_mask
+        )
         survival = np.cumprod(
             np.where(valid_cols, confs, 0.0), axis=1, dtype=np.float32
         )
         num_active = int(np.count_nonzero(row_caps > 0))
-        if update_ema and len(slots) > 0 and valid.any():
-            col_counts = valid.sum(axis=0)
-            col_means = np.where(valid, survival, 0.0).sum(axis=0) / np.maximum(
+        obs_valid = valid & obs[:, None]
+        if update_ema and len(slots) > 0 and obs_valid.any():
+            col_counts = obs_valid.sum(axis=0)
+            col_means = np.where(obs_valid, survival, 0.0).sum(axis=0) / np.maximum(
                 col_counts, 1
             )
             ema = self._mean_survival_ema
@@ -823,17 +869,15 @@ class AdaptiveVerificationManager:
                 col_means if ema is None else 0.75 * ema + 0.25 * col_means,
                 1.0 if ema is None else ema,
             ).astype(np.float32)
-        if self._mean_survival_ema is not None and (
-            num_active == 1 if update_ema else len(slots) == 1
-        ):
+        if not obs.all() and obs.any():
+            imputed = survival[obs].mean(axis=0)
+            survival = survival.copy()
+            survival[~obs] = np.where(valid_cols[~obs], imputed, 0.0)
+        if blend_b1_ema and num_active == 1 and self._mean_survival_ema is not None:
             ema_mono = np.minimum.accumulate(self._mean_survival_ema)
             survival = np.where(
                 valid_cols, 0.5 * survival + 0.5 * ema_mono[None, :], 0.0
-            )
-        if obs_mask is not None and not obs_mask.all() and obs_mask.any():
-            imputed = survival[obs_mask].mean(axis=0)
-            survival = survival.copy()
-            survival[~obs_mask] = np.where(valid_cols[~obs_mask], imputed, 0.0)
+            ).astype(np.float32)
         if max_drafts <= 0:
             return np.empty(0, dtype=np.float32)
         if num_active == 1:
@@ -924,10 +968,18 @@ class AdaptiveVerificationManager:
                 and batch_desc.cg_mode != CUDAGraphMode.NONE
                 else input_batch.num_reqs
             )
+            phys_draft_steps = (
+                0
+                if (scheduler_skip_drafts or av_skip_drafts)
+                else min(
+                    self.num_speculative_steps, max(0, int(num_spec_tokens_to_schedule))
+                )
+            )
+            shortened_draft = phys_draft_steps != self.num_speculative_steps
             skipped = (
-                dp_sync_state.skip_drafts
+                (dp_sync_state.skip_drafts or shortened_draft)
                 if dp_sync_state is not None
-                else (scheduler_skip_drafts or av_skip_drafts)
+                else (scheduler_skip_drafts or av_skip_drafts or shortened_draft)
             )
             self.record_live_verify_start(
                 num_reqs=live_num_reqs,
@@ -1041,6 +1093,7 @@ class AdaptiveVerificationManager:
         )
         if (
             hint is not None
+            and not (num_reqs == 1 and self._mean_survival_ema is not None)
             and num_obs == len(slots)
             and num_reqs == len(slots)
             and num_sampling_requests == len(slots)
@@ -1055,7 +1108,12 @@ class AdaptiveVerificationManager:
         else:
             max_drafts = self._max_draft_budget(num_reqs, int(slot_valid.sum()))
             scores = self._score_draft_survival(
-                slots, slot_valid, max_drafts, update_ema=False, obs_mask=obs_mask
+                slots,
+                slot_valid,
+                max_drafts,
+                update_ema=False,
+                blend_b1_ema=True,
+                obs_mask=obs_mask,
             )
             verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
                 num_reqs, num_reqs, max_drafts, context_lens=ctx_lens_np
@@ -1149,15 +1207,43 @@ class AdaptiveVerificationManager:
         mixed_non_decode_graph = bool(
             np.any(~is_decode_req & ~((num_non_draft_tokens == 1) & (ctx_lens_np > 0)))
         )
-        verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
-            len(slots),
-            int(num_non_draft_tokens.sum()),
-            max_draft_budget,
-            context_lens=ctx_lens_np,
-            use_cudagraph=not mixed_non_decode_graph,
-        )
+        num_non_draft_total = int(num_non_draft_tokens.sum())
+        surface = self._cost_surface
+        pure_decode = not np.any(~is_decode_req)
+        raw_v_base: np.ndarray | None = None
+        raw_v_ctx: np.ndarray | None = None
+        raw_d_comp: tuple[float, float, float] | None = None
+        if surface is not None and pure_decode and not mixed_non_decode_graph:
+            raw_v_base, raw_v_ctx = surface.estimate_verify_components(
+                len(slots),
+                num_non_draft_total,
+                max_draft_budget,
+                0.0,
+                context_lens=ctx_lens_np,
+                use_cudagraph=True,
+            )
+            d_base, d_ctx, d_skip = surface.estimate_draft_components(
+                len(slots), 0.0, context_lens=ctx_lens_np
+            )
+            raw_d_comp = (d_base, d_ctx, d_skip)
+            verify_ms = np.maximum(
+                raw_v_base * self._kappa_verify + raw_v_ctx * self._kappa_ctx, 1e-6
+            )
+            draft_active_ms = max(
+                d_base * self._kappa_draft + d_ctx * self._kappa_draft_ctx, 1e-6
+            )
+            draft_skip_ms = max(d_skip * self._kappa_draft, 0.0)
+        else:
+            verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
+                len(slots),
+                num_non_draft_total,
+                max_draft_budget,
+                context_lens=ctx_lens_np,
+                use_cudagraph=not mixed_non_decode_graph,
+            )
         if np.any(~is_decode_req) and max_draft_budget > 0 and num_sampling_reqs > 0:
             self._pure_decode_skip_hint = None
+            self._last_live_cost_hint = None
             dec_ctx = ctx_lens_np[sampling_mask] + np.maximum(
                 0, num_non_draft_tokens[sampling_mask] - 1
             )
@@ -1189,6 +1275,26 @@ class AdaptiveVerificationManager:
         draft_budget, step_rate = _select_optimal_budget(
             num_sampling_reqs, draft_cum_gain, verify_ms, draft_active_ms
         )
+        if (
+            surface is not None
+            and raw_v_base is not None
+            and raw_v_ctx is not None
+            and raw_d_comp is not None
+            and 0 <= draft_budget < len(raw_v_base)
+        ):
+            self._last_live_cost_hint = (
+                len(slots),
+                num_non_draft_total + draft_budget,
+                id(surface),
+                ctx_lens_np.copy(),
+                float(raw_v_base[draft_budget]),
+                float(raw_v_ctx[draft_budget]),
+                raw_d_comp[0],
+                raw_d_comp[1],
+                raw_d_comp[2],
+            )
+        else:
+            self._last_live_cost_hint = None
         if (
             self._cost_surface is not None
             and not np.any(~is_decode_req)

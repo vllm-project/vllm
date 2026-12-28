@@ -3823,8 +3823,8 @@ class VllmConfig:
         mc = getattr(self, "model_config", None)
         if mc is not None and getattr(mc, "is_encoder_decoder", False):
             raise ValueError(
-                "Adaptive verification is not currently compatible "
-                "with encoder-decoder models."
+                "Adaptive verification is not currently compatible with "
+                "encoder-decoder cross-attention models."
             )
 
         speculator_cfg = getattr(spec_config, "speculator_config", None)
@@ -3836,6 +3836,7 @@ class VllmConfig:
                 "Adaptive verification is not supported with speculative method "
                 f"{spec_config.custom_method or spec_config.method!r}."
             )
+
     def _validate_kv_checksum(self) -> None:
         """Validate `kv_transfer_config.enable_kv_checksum` against the platform."""
         if (

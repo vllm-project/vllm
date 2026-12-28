@@ -29,12 +29,19 @@ BaseGrid2D = tuple[np.ndarray, np.ndarray, np.ndarray, float]
 
 def isotonic_nondecreasing(ys: np.ndarray) -> np.ndarray:
     """L2-optimal monotonic non-decreasing projection via unweighted PAVA."""
-    n = len(ys)
+    arr = np.asarray(ys, dtype=np.float64)
+    n = len(arr)
     if n <= 1:
-        return ys.astype(np.float64, copy=True)
+        return arr.copy()
+    if not np.isfinite(arr).all():
+        finite = np.isfinite(arr)
+        if not finite.any():
+            return np.zeros(n, dtype=np.float64)
+        idx = np.arange(n, dtype=np.float64)
+        arr = np.interp(idx, idx[finite], arr[finite])
     sums: list[float] = []
     cnts: list[int] = []
-    for y in ys:
+    for y in arr:
         sums.append(float(y))
         cnts.append(1)
         while len(sums) >= 2 and (sums[-2] / cnts[-2]) > (sums[-1] / cnts[-1]):
@@ -167,6 +174,12 @@ def _update_kappa_pair_ema(
     pred_ctx_ms: float,
 ) -> tuple[float, float]:
     """Responsibility-weighted log-EMA decoupling token compute vs context KV."""
+    if not (
+        math.isfinite(actual_ms)
+        and math.isfinite(pred_base_ms)
+        and math.isfinite(pred_ctx_ms)
+    ):
+        return kappa_base, kappa_ctx
     raw_base = max(0.0, pred_base_ms)
     raw_ctx = max(0.0, pred_ctx_ms)
     raw_tot = raw_base + raw_ctx
@@ -217,6 +230,7 @@ def extract_ctx_windows(
     """Compute unpadded per-token KV traffic weights split by target vs draft layers."""
     if not kv_cache_groups:
         return (), ()
+    from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
     from vllm.v1.kv_cache_interface import MambaSpec
 
     ctx_map = static_forward_context or {}
@@ -225,7 +239,14 @@ def extract_ctx_windows(
     draft_by_win: defaultdict[int | None, float] = defaultdict(float)
 
     for grp in kv_cache_groups:
-        if not grp.uses_slot_mapping or grp.host_resident:
+        if (
+            not grp.uses_slot_mapping
+            or grp.host_resident
+            or (
+                getattr(grp, "manager_cls", None) is not None
+                and issubclass(grp.manager_cls, CrossAttentionManager)
+            )
+        ):
             continue
         group_reach = int(grp.sliding_window_reach)
         for layer_name, spec in grp.kv_cache_specs.items():
@@ -388,14 +409,13 @@ class CostSurface2D:
             )
 
         out = np.empty_like(ts, dtype=np.float64)
-        full_cap_max = (
-            min(self.cudagraph_limit, self._full_caps[-1])
-            if self.cudagraph_limit > 0
-            else self._full_caps[-1]
+        # Keep all runtime-FULL tokens (ts <= cudagraph_limit) in the FULL
+        # regime even if the largest capture buckets lacked direct samples;
+        # dropping onto eager_base_grid can invert monotonicity.
+        full_limit = (
+            self.cudagraph_limit if self.cudagraph_limit > 0 else self._full_caps[-1]
         )
-        full_mask = (
-            ts <= full_cap_max if use_cudagraph else np.zeros(len(ts), dtype=bool)
-        )
+        full_mask = ts <= full_limit if use_cudagraph else np.zeros(len(ts), dtype=bool)
         if full_mask.any():
             ts_full = ts[full_mask]
             lut = self._main_lut
@@ -415,12 +435,24 @@ class CostSurface2D:
                 caps_arr = np.asarray(self._full_caps, dtype=np.float64)
                 cap_idxs = np.searchsorted(caps_arr, ts_full, side="left")
                 full_vals = np.empty_like(ts_full, dtype=np.float64)
+                last_idx = len(self._full_caps) - 1
                 for idx in np.unique(cap_idxs):
-                    cap = self._full_caps[int(idx)]
-                    bs_c, a_c, d_c = self.full_graph_lines[cap]
                     sel = cap_idxs == idx
-                    base_b = float(np.interp(float(num_reqs), bs_c, a_c))
-                    full_vals[sel] = np.maximum(base_b + d_c * ts_full[sel], 1e-6)
+                    if int(idx) <= last_idx:
+                        cap = self._full_caps[int(idx)]
+                        bs_c, a_c, d_c = self.full_graph_lines[cap]
+                        base_b = float(np.interp(float(num_reqs), bs_c, a_c))
+                        full_vals[sel] = np.maximum(base_b + d_c * ts_full[sel], 1e-6)
+                    else:
+                        cap_last = self._full_caps[last_idx]
+                        bs_c, a_c, d_c = self.full_graph_lines[cap_last]
+                        base_b = float(np.interp(float(num_reqs), bs_c, a_c))
+                        ext_slope = max(d_c, self.tail_slope_ms_per_tok, 0.0)
+                        anchor_val = base_b + d_c * float(cap_last)
+                        full_vals[sel] = np.maximum(
+                            anchor_val + ext_slope * (ts_full[sel] - float(cap_last)),
+                            1e-6,
+                        )
                 out[full_mask] = full_vals
 
         eager_mask = ~full_mask
@@ -969,7 +1001,7 @@ def _fit_two_regime_ctx_params(
         else:
             num = dy
             den = dl_eff
-        if den > 0.0 and num > 0.0:
+        if den > 0.0 and num > _LIVE_EMA_NOISE_FLOOR_MS:
             rows.append((b, cg_tok, num / den))
             if se_diff > 0.0:
                 noise_rss += (se_diff / num) ** 2
@@ -1002,7 +1034,7 @@ def _fit_two_regime_draft_ctx_params(
         yh = float(np.median(cmap[h]))
         dy = yh - y0
         dl_eff = _effective_ctx_delta(float(h), float(ref_ctx), draft_ctx_windows)
-        if dl_eff > 0.0 and dy > 0.0:
+        if dl_eff > 0.0 and dy > _LIVE_EMA_NOISE_FLOOR_MS:
             rows.append((b, b, dy / dl_eff))
             se_diff = math.hypot(_median_se(cmap[ref_ctx]), _median_se(cmap[h]))
             if se_diff > 0.0:
@@ -1278,11 +1310,20 @@ def build_cost_surface_2d(
     ctx_windows: CtxWindows = (),
     draft_ctx_windows: CtxWindows = (),
     capture_sizes: Sequence[int] | None = None,
+    has_kv_attn: bool = True,
 ) -> CostSurface2D | None:
     """Fit a mode-separated 2D (B, T) + work-span context surface from probes."""
-    if not samples:
+    clean_samples = [
+        s
+        for s in samples
+        if math.isfinite(s.forward_ms)
+        and s.forward_ms >= 0.0
+        and math.isfinite(s.drafter_ms)
+        and s.drafter_ms >= 0.0
+    ]
+    if not clean_samples:
         return None
-    verify_samples = [s for s in samples if not s.skip_drafts] or samples
+    verify_samples = [s for s in clean_samples if not s.skip_drafts] or clean_samples
     ctx_lens = {s.context_len for s in verify_samples}
     ref_ctx = select_ref_context_len(verify_samples)
 
@@ -1296,7 +1337,7 @@ def build_cost_surface_2d(
     )
     skip_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
 
-    for s in samples:
+    for s in clean_samples:
         if s.full_cudagraph and s.skip_drafts:
             skip_draft_groups[s.num_reqs].append(s.drafter_ms)
     for s in verify_samples:
@@ -1347,23 +1388,30 @@ def build_cost_surface_2d(
     if eager_base_grid is not None and eager_base_grid[3] > 0.0:
         tail_slope = eager_base_grid[3]
 
-    (
-        draft_ctx_slope,
-        draft_ctx_serial_reqs,
-        draft_ctx_serial_slopes,
-    ) = _fit_two_regime_draft_ctx_params(draft_by_ctx, ref_ctx, draft_ctx_windows)
-    (
-        ctx_slope,
-        swa_ctx_slope,
-        swa_split_fitted,
-        ctx_serial_tokens,
-        ctx_serial_slopes,
-    ) = _fit_two_regime_ctx_params(
-        verify_by_ctx,
-        ref_ctx,
-        ctx_windows,
-        capture_sizes=capture_sizes,
-    )
+    if has_kv_attn:
+        (
+            draft_ctx_slope,
+            draft_ctx_serial_reqs,
+            draft_ctx_serial_slopes,
+        ) = _fit_two_regime_draft_ctx_params(draft_by_ctx, ref_ctx, draft_ctx_windows)
+        (
+            ctx_slope,
+            swa_ctx_slope,
+            swa_split_fitted,
+            ctx_serial_tokens,
+            ctx_serial_slopes,
+        ) = _fit_two_regime_ctx_params(
+            verify_by_ctx,
+            ref_ctx,
+            ctx_windows,
+            capture_sizes=capture_sizes,
+        )
+    else:
+        draft_ctx_slope = 0.0
+        draft_ctx_serial_reqs = draft_ctx_serial_slopes = None
+        ctx_slope = swa_ctx_slope = 0.0
+        swa_split_fitted = False
+        ctx_serial_tokens = ctx_serial_slopes = None
 
     if skip_draft_groups:
         xs, ys = np.asarray(

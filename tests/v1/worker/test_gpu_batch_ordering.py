@@ -342,6 +342,19 @@ def test_padded_fresh_one_token_prefill_sorts_after_partial_decode():
         total_num_scheduled_tokens=13,
         scheduled_spec_decode_tokens=draft_tokens,
     )
+    # With AV and PCP disabled, runner preserves legacy batch ordering.
+    legacy_state, _ = runner.gather_batch_req_state(scheduler_output, False)
+    assert legacy_state is not None
+    assert legacy_state.req_ids == [
+        "decode_full",
+        "padded_1tok_prefill",
+        "decode_partial",
+    ]
+
+    # With AV active, padded 1-token fresh prompts sort after partial decodes.
+    runner.adaptive_verification = SimpleNamespace(
+        get_num_tokens=lambda scheduled, drafts, slots: int(scheduled.sum())
+    )
     state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
     assert state is not None
     assert uniform_tok_count is None

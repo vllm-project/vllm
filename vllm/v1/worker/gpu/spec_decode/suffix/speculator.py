@@ -729,9 +729,8 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        if num_speculative_tokens == 0:
-            if self.enable_adaptive_verification:
-                self.last_bucket.index_fill_(0, idx_mapping, -1)
+        if num_speculative_tokens == 0 and self.enable_adaptive_verification:
+            self.last_bucket.index_fill_(0, idx_mapping, -1)
             self.drafts[:num_reqs].fill_(-1)
             return self.drafts[:num_reqs]
 
