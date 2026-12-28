@@ -4,9 +4,10 @@
 
 Some models carry a large bias on the key projection of their first attention
 layer: the Qwen2 and Qwen2.5 families and their fine-tuned and distilled
-derivatives. Under a per-token, per-head quantized KV cache
-(`int4_per_token_head`; fp8 at default scales on some of them) these models
-answer retrieval prompts at chance or worse, and the engine reports success.
+derivatives. Under a quantized KV cache these models can answer retrieval
+prompts at chance or worse. The engine still reports success. This holds for
+`int4_per_token_head` (scaled per token and head), `nvfp4` (per block of 16
+values) and `fp8` at its default scales.
 
 Why: the bias adds the same offset to every cached key of that layer. The
 quantizer sets its per-token range from that offset instead of from the
