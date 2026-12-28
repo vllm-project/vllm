@@ -7744,9 +7744,33 @@ def _run_mamba_finished_request(
     "(https://github.com/vllm-project/vllm/issues/61281)",
 )
 def test_mamba_keeps_prompt_during_decode():
-    from tests.models.nemotron_shortcut.test_gdp_cache import check_prompt_retention
+    config = _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"])
+    _replace_group(
+        config, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=4
+    )
+    cache = make_kv_cache_manager(
+        config, max_model_len=128, hash_block_size=4, retention_interval=0
+    )
+    prompt = list(range(21))
+    active = make_request(
+        "active", prompt, 4, sha256, sampling_params=SamplingParams(max_tokens=64)
+    )
+    active.status = RequestStatus.RUNNING
+    assert cache.allocate_slots(active, len(prompt))
+    active.num_computed_tokens = len(prompt)
+    cache.new_step_starts()
 
-    check_prompt_retention(MambaManager)
+    replay = make_request("replay", prompt, 4, sha256)
+    assert cache.get_computed_blocks(replay)[1] > 0
+    for token in range(48):
+        other = make_request(str(token), [token] * 16, 4, sha256)
+        _run_mamba_finished_request(cache, other, [16])
+        active.append_output_token_ids(token)
+        assert cache.allocate_slots(active, 1)
+        active.num_computed_tokens += 1
+
+    if not cache.get_computed_blocks(replay)[1]:
+        pytest.fail("The active prompt was evicted during decode")
 
 
 def test_mamba_deprioritize_superseded_state():
