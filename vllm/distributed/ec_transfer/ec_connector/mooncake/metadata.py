@@ -54,6 +54,7 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     dropped: list[str] = field(default_factory=list)
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
     store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
+    collect_stats: bool = True
 
 
 @dataclass
