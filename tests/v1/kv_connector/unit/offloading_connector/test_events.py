@@ -2071,11 +2071,13 @@ def test_events_match_gpu_block_pool_extra_keys_for_multimodal_and_lookahead():
     # covers [0, 4) with hash window [0, 6)), distinguishing lookahead vs plain.
     pixel_values = torch.zeros(1)
     pixel_ref = weakref.ref(pixel_values)
+    is_embed = torch.tensor([True, False])
+    is_embed_ref = weakref.ref(is_embed)
     mm_feat = MultiModalFeatureSpec(
         data={"pixel_values": pixel_values},
         modality="image",
         identifier="img-hash-1",
-        mm_position=PlaceholderRange(offset=4, length=2),
+        mm_position=PlaceholderRange(offset=4, length=2, is_embed=is_embed),
     )
     req = Request(
         request_id="req-mm-la",
@@ -2109,9 +2111,10 @@ def test_events_match_gpu_block_pool_extra_keys_for_multimodal_and_lookahead():
     tracker.on_new_request(req, (group,))
     key = make_offload_key(req.block_hashes[1], 0)
     tracker.on_request_removed(req.request_id)
-    del req, mm_feat, pixel_values
+    del req, mm_feat, pixel_values, is_embed
     gc.collect()
     assert pixel_ref() is None
+    assert is_embed_ref() is None
 
     [offload_ev] = tracker.take_events(
         [
@@ -2257,3 +2260,82 @@ def test_events_preserve_prompt_embeds_tail_and_blocks_past_embeddings():
     assert offload_ev.extra_keys == gpu_ev.extra_keys
     assert offload_ev.extra_keys is not None and len(offload_ev.extra_keys) == 3
     assert all(entry is not None for entry in offload_ev.extra_keys)
+
+
+@pytest.mark.cpu_test
+def test_digest_prompt_embeds_caches_digests_for_non_hash_block_size(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    hash_block_size = 4
+    tokens_per_block = 8
+    embeds = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+    embeds_ref = weakref.ref(embeds)
+    req = Request(
+        request_id="req-embeds-non-hash-block-size",
+        prompt_token_ids=None,
+        prompt_embeds=embeds,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(hash_block_size, hash_fn),
+    )
+    assert (0, tokens_per_block) not in req._prompt_embeds_per_block_hashes
+    assert (tokens_per_block, 16) not in req._prompt_embeds_per_block_hashes
+
+    group = _group_config(
+        block_size=tokens_per_block,
+        blocks_per_chunk=2,
+        tokens_per_hash=hash_block_size,
+    )
+    tracker = _tracker()
+    tracker.on_new_request(req, (group,))
+    assert (0, tokens_per_block) in req._prompt_embeds_per_block_hashes
+    assert (tokens_per_block, 16) in req._prompt_embeds_per_block_hashes
+
+    # BlockPool should reuse the cached digests without re-hashing prompt_embeds.
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "tensor_data",
+        lambda _t: pytest.fail("BlockPool re-hashed cached prompt_embeds"),
+    )
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+    )
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=tokens_per_block,
+        kv_cache_group_id=0,
+    )
+    [gpu_ev] = pool.take_events()
+
+    key = make_offload_key(req.block_hashes[3], 0)
+    tracker.on_request_removed(req.request_id)
+    del req, embeds
+    gc.collect()
+    assert embeds_ref() is None
+
+    [offload_ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id="req-embeds-non-hash-block-size",
+                positions=[16],
+            )
+        ]
+    )
+    assert offload_ev.extra_keys == gpu_ev.extra_keys

@@ -169,7 +169,10 @@ def _strip_mm_feature_data(
     mm_features: Sequence["MultiModalFeatureSpec"],
 ) -> list["MultiModalFeatureSpec"]:
     """Keep only placement metadata so retired contexts never pin MM tensors."""
-    return [replace(feat, data=None) for feat in mm_features]
+    return [
+        replace(feat, data=None, mm_position=replace(feat.mm_position, is_embed=None))
+        for feat in mm_features
+    ]
 
 
 def _digest_prompt_embeds(
@@ -192,6 +195,7 @@ def _digest_prompt_embeds(
             digest = request._prompt_embeds_per_block_hashes.get(block_range)
             if digest is None:
                 digest = hashlib.sha256(tensor_data(embeds[start:hash_end])).digest()
+                request._prompt_embeds_per_block_hashes[block_range] = digest
             digests[block_range] = digest
     # Blocks starting past prompt_embeds still hash an empty slice in BlockPool.
     empty_digest = hashlib.sha256(tensor_data(embeds[num_embeds:num_embeds])).digest()
