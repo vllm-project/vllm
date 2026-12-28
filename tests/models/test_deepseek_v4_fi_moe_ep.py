@@ -408,14 +408,6 @@ def test_mxfp4_weights_run_packed_on_hopper_without_eplb(
     )
     assert "FlashInfer DeepGEMM kernel on Hopper" in reason
 
-    tensors = tuple(torch.zeros(2, 2, dtype=torch.uint8) for _ in range(4))
-    weights = fi_ep.mxfp4_moe_ep_weights(FLASHINFER_MOE_EP_CUTEDSL, *tensors)
-    assert all(
-        out is src
-        for out, src in zip(
-            (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale), tensors
-        )
-    )
     quant_config = make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
     )
@@ -549,39 +541,28 @@ def test_nvfp4_kernel_format_passes_megakernel_weights_through():
     assert all(out is src for out, src in zip(converted, tensors))
 
 
-def test_mxfp4_kernel_format_passes_megakernel_weights_through_on_sm107(monkeypatch):
-    """SM107 takes MXFP4 experts as stored; SM100/SM103 still get bf16."""
-    w13 = torch.zeros(2, 64, 32, dtype=torch.uint8)
-    w2 = torch.zeros(2, 64, 16, dtype=torch.uint8)
-    w13_scale = torch.full((2, 64, 2), 127, dtype=torch.uint8)
-    w2_scale = torch.full((2, 64, 1), 127, dtype=torch.uint8)
-    # E2M1 1.0 in the low nibble of the first byte, at block scale 2**1.
-    w13[0, 0, 0] = 0x02
-    w13_scale[0, 0, 0] = 128
-    tensors = (w13, w2, w13_scale, w2_scale)
-
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3), (10, 7)])
+def test_mxfp4_kernel_format_passes_megakernel_weights_through(
+    monkeypatch, capability: tuple[int, int]
+):
+    """Every FlashInfer MoE-EP kernel takes MXFP4 experts as stored."""
+    tensors = (
+        torch.zeros(2, 64, 32, dtype=torch.uint8),
+        torch.zeros(2, 64, 16, dtype=torch.uint8),
+        torch.full((2, 64, 2), 127, dtype=torch.uint8),
+        torch.full((2, 64, 1), 127, dtype=torch.uint8),
+    )
     layer = torch.nn.Module()
     layer.moe_config = make_dummy_moe_config()
     layer.moe_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
-
-    def convert():
-        return convert_weight_to_mxfp4_moe_kernel_format(
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-            FlashInferMoeEpExperts,
-            layer,
-            *tensors,
-        )
-
-    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
-    assert all(out is src for out, src in zip(convert(), tensors))
-
-    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
-    w13_out, w2_out, w13_scale_out, w2_scale_out, _, _ = convert()
-    expected_w13 = torch.zeros(2, 64, 64, dtype=torch.bfloat16)
-    expected_w13[0, 0, 0] = 2.0
-    assert torch.equal(w13_out, expected_w13)
-    assert torch.equal(w2_out, torch.zeros(2, 64, 32, dtype=torch.bfloat16))
-    assert w13_scale_out is None and w2_scale_out is None
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
+    converted = convert_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        FlashInferMoeEpExperts,
+        layer,
+        *tensors,
+    )
+    assert all(out is src for out, src in zip(converted, tensors))
 
 
 def test_passthrough_all2all_backend_selects_the_pass_through_stages():

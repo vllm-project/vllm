@@ -56,7 +56,6 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     FlashInferMoeEpEpilogue,
     FlashInferMoeEpWeights,
     apply_topk_in_fc1,
-    mxfp4_moe_ep_weights,
     sm90_fp8_block_moe_ep_weights,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
@@ -330,7 +329,7 @@ def _expected_output(
 
 
 def _e2m1_code(value: float) -> int:
-    return fi_ep._E2M1_LUT.index(value)
+    return (0.0, *E2M1_CODES).index(value)
 
 
 def _sm107_expert_scale(expert: int) -> float:
@@ -952,9 +951,8 @@ def _sm107_mxfp4_init_warmup_forward(
         assert supported, reason
 
         num_local_experts = moe.num_local_experts
-        weights = mxfp4_moe_ep_weights(
-            FLASHINFER_MOE_EP_CUTEDSL,
-            *_local_expert_mxfp4_weights(geometry, rank, num_local_experts, device),
+        weights = FlashInferMoeEpWeights(
+            *_local_expert_mxfp4_weights(geometry, rank, num_local_experts, device)
         )
         adapter = FlashInferMoeEp(
             moe,
@@ -1011,6 +1009,7 @@ def test_sm107_mxfp4_init_warmup_forward_is_exact_on_grid_inputs(
     "backend, capability, routing, weight_format",
     [
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), RoutingMethodType.Default, "nvfp4"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), RoutingMethodType.Default, "mxfp4"),
         (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), RoutingMethodType.DeepseekV4, "mxfp4"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.DeepseekV4, "nvfp4"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.Default, "nvfp4"),
@@ -1019,6 +1018,7 @@ def test_sm107_mxfp4_init_warmup_forward_is_exact_on_grid_inputs(
     ],
     ids=[
         "cutedsl",
+        "cutedsl-mxfp4",
         "deep_gemm",
         "cutedsl-sm107",
         "cutedsl-sm107-default",
@@ -1038,8 +1038,8 @@ def test_adapter_kwargs_match_installed_flashinfer(
     Needs no SM100 or SM107, so config kwarg drift fails in CI rather than at
     model load. Fakes only the megakernel layer (symmetric memory), the device
     capability, the EP group, the device index and the DeepGEMM import. On
-    SM107 the routing flag must reach the config of the expert weight format,
-    and MXFP4 scale bytes must reach FlashInfer typed as E8M0.
+    SM107 the routing flag must reach the config of the expert weight format.
+    CuTeDSL runs MXFP4 as stored: its scale bytes reach FlashInfer typed as E8M0.
     """
     moe_ep = pytest.importorskip("flashinfer.moe_ep")
     sm107 = capability == (10, 7)
@@ -1081,23 +1081,47 @@ def test_adapter_kwargs_match_installed_flashinfer(
         assert os.environ.get(SM107_ROUTE_CHECK_ENV) == (
             "0" if routing is RoutingMethodType.DeepseekV4 else None
         )
-        if weight_format == "mxfp4":
-            # The packed data as is, the scale bytes reinterpreted, not converted.
-            assert weight_pack.w13 is packed and weight_pack.w2 is packed
-            assert weight_pack.w13_scale.dtype == torch.float8_e8m0fnu
-            assert weight_pack.w2_scale.dtype == torch.float8_e8m0fnu
-            assert weight_pack.w13_scale.data_ptr() == scale.data_ptr()
     else:
         expected = (
-            moe_ep.Nvfp4CutedslMegaMoeConfig
-            if backend == FLASHINFER_MOE_EP_CUTEDSL
-            else moe_ep.DeepGemmMegaMoeConfig
+            moe_ep.DeepGemmMegaMoeConfig
+            if backend != FLASHINFER_MOE_EP_CUTEDSL
+            else moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+            if weight_format == "mxfp4"
+            else moe_ep.Nvfp4CutedslMegaMoeConfig
         )
         assert isinstance(megakernel, expected)
         assert adapter._return_workspace_view is (
             routing is RoutingMethodType.DeepseekV4
         )
         assert SM107_ROUTE_CHECK_ENV not in os.environ
+    if weight_format == "mxfp4" and backend == FLASHINFER_MOE_EP_CUTEDSL:
+        # The packed data as is, the scale bytes reinterpreted, not converted.
+        assert weight_pack.w13 is packed and weight_pack.w2 is packed
+        assert weight_pack.w13_scale.dtype == torch.float8_e8m0fnu
+        assert weight_pack.w2_scale.dtype == torch.float8_e8m0fnu
+        assert weight_pack.w13_scale.data_ptr() == scale.data_ptr()
+
+
+def test_situ_reaches_the_blackwell_cutedsl_config(monkeypatch: pytest.MonkeyPatch):
+    """SiTU experts run the Blackwell CuTeDSL kernel with their betas."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep)
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
+    moe = _adapter_moe(FLASHINFER_MOE_EP_CUTEDSL, GEOMETRIES[0])
+    moe.activation, moe.swiglu_limit = MoEActivation.SITU, None
+    moe.activation_situ_beta, moe.activation_situ_linear_beta = 4.0, 25.0
+    packed = torch.zeros(1, dtype=torch.uint8)
+    FlashInferMoeEp(
+        moe,
+        FlashInferMoeEpWeights(packed, packed, packed, packed),
+        apply_topk_in_fc1=apply_topk_in_fc1(moe),
+        weight_format="mxfp4",
+    )
+    ((_, _, _, mega_config),) = layer_args
+    megakernel = mega_config.megakernel
+    assert isinstance(megakernel, moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig)
+    assert (megakernel.activation, megakernel.situ_beta) == ("situ", 4.0)
+    assert megakernel.situ_linear_beta == 25.0
 
 
 def test_block_fp8_adapter_hands_kernel_ready_weights_to_flashinfer(
@@ -1405,4 +1429,7 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         max_num_tokens=MAX_TOKENS_PER_RANK,
         swiglu_limit=10.0,
         routing_method=_routing_method(backend),
+        activation=MoEActivation.SILU,
+        activation_situ_beta=None,
+        activation_situ_linear_beta=None,
     )
