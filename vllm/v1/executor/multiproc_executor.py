@@ -132,7 +132,8 @@ class FutureWrapper(Future):
         or time.monotonic() reaches `deadline`. Call after poll() returns False."""
         wait_for_response = self.futures_queue[-1].wait_for_response
         if wait_for_response is not None:
-            collect_due_at_wait()
+            if not pending and time.monotonic() < deadline:
+                collect_due_at_wait()
             wait_for_response(pending, deadline)
 
     def _wait_for_response(self):

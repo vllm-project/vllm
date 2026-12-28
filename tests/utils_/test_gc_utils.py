@@ -114,7 +114,20 @@ def test_collect_due_at_wait(monkeypatch):
     monkeypatch.setattr(gc_utils.gc, "get_threshold", lambda: (700, 10, 10))
     monkeypatch.setattr(gc_utils.gc, "isenabled", lambda: True)
 
+    saved_enabled = gc_utils._gc_at_waits_enabled
     try:
+        # Falls back to envs.VLLM_GC_AT_WAITS when not explicitly overridden.
+        gc_utils._gc_at_waits_enabled = None
+        monkeypatch.setattr(gc_utils.envs, "VLLM_GC_AT_WAITS", False)
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (500, 9, 0))
+        collect_due_at_wait()
+        assert calls == []
+
+        monkeypatch.setattr(gc_utils.envs, "VLLM_GC_AT_WAITS", True)
+        collect_due_at_wait()
+        assert calls == [1]
+
+        calls.clear()
         enable_gc_at_waits(False)
         monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (500, 9, 0))
         collect_due_at_wait()
@@ -133,16 +146,106 @@ def test_collect_due_at_wait(monkeypatch):
         collect_due_at_wait()
         assert calls == [0, 1]
 
+        # When t1 == 0 (gen-1/2 disabled), collect gen 0 rather than gen 1.
+        monkeypatch.setattr(gc_utils.gc, "get_threshold", lambda: (700, 0, 0))
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (350, 0, 0))
+        collect_due_at_wait()
+        assert calls == [0, 1, 0]
+
+        # When gen 2 is due (t2 > 0 and c2 >= t2), skip so CPython triggers
+        # automatic gen-2 collection instead of starving it.
+        monkeypatch.setattr(gc_utils.gc, "get_threshold", lambda: (700, 10, 10))
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (500, 9, 10))
+        collect_due_at_wait()
+        assert calls == [0, 1, 0]
+
+        # When t2 == 0 (gen-2 disabled), young-gen collection continues normally.
+        monkeypatch.setattr(gc_utils.gc, "get_threshold", lambda: (700, 10, 0))
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (500, 9, 10))
+        collect_due_at_wait()
+        assert calls == [0, 1, 0, 1]
+
         # Respects gc.disable()
+        monkeypatch.setattr(gc_utils.gc, "get_threshold", lambda: (700, 10, 10))
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (500, 9, 0))
         monkeypatch.setattr(gc_utils.gc, "isenabled", lambda: False)
         collect_due_at_wait()
-        assert calls == [0, 1]
+        assert calls == [0, 1, 0, 1]
 
         # Non-main threads never collect
         monkeypatch.setattr(gc_utils.gc, "isenabled", lambda: True)
         t = threading.Thread(target=collect_due_at_wait)
         t.start()
         t.join()
-        assert calls == [0, 1]
+        assert calls == [0, 1, 0, 1]
     finally:
-        enable_gc_at_waits(False)
+        gc_utils._gc_at_waits_enabled = saved_enabled
+
+
+def test_collect_due_at_wait_does_not_starve_gen2():
+    import vllm.utils.gc_utils as gc_utils
+
+    saved_enabled = gc_utils._gc_at_waits_enabled
+    saved_threshold = gc.get_threshold()
+    was_enabled = gc.isenabled()
+    gen2_runs = 0
+
+    def _on_gc(phase: str, info: dict[str, int]) -> None:
+        nonlocal gen2_runs
+        if phase == "start" and info.get("generation") == 2:
+            gen2_runs += 1
+
+    gc.collect()
+    gc.freeze()
+    gc.collect()
+    gc.enable()
+    gc.set_threshold(100, 2, 2)
+    gc.callbacks.append(_on_gc)
+    try:
+        enable_gc_at_waits(True)
+        live: list[list[list[int]]] = []
+        for _ in range(40):
+            # Advance c0 past t0 // 2 (50) without exceeding t0 (100) in one step.
+            live.append([[] for _ in range(60)])
+            collect_due_at_wait()
+        assert gen2_runs > 0
+    finally:
+        gc.callbacks.remove(_on_gc)
+        gc.unfreeze()
+        gc.set_threshold(*saved_threshold)
+        if not was_enabled:
+            gc.disable()
+        gc_utils._gc_at_waits_enabled = saved_enabled
+
+
+def test_future_wrapper_wait_briefly_guards_gc(monkeypatch):
+    from collections import deque
+
+    import vllm.v1.executor.multiproc_executor as me
+
+    gc_calls = 0
+    wait_calls = 0
+
+    def _fake_collect() -> None:
+        nonlocal gc_calls
+        gc_calls += 1
+
+    def _fake_wait(pending, deadline) -> None:
+        nonlocal wait_calls
+        wait_calls += 1
+
+    monkeypatch.setattr(me, "collect_due_at_wait", _fake_collect)
+    q: deque[me.FutureWrapper] = deque()
+    fut = me.FutureWrapper(q, get_response=lambda: None, wait_for_response=_fake_wait)
+
+    # Skips GC when pending work is already present.
+    fut.wait_briefly([1], me.time.monotonic() + 5.0)
+    assert gc_calls == 0 and wait_calls == 1
+
+    # Skips GC when deadline has already passed.
+    fut.wait_briefly([], me.time.monotonic() - 1.0)
+    assert gc_calls == 0 and wait_calls == 2
+
+    # Runs GC when idle and before deadline.
+    fut.wait_briefly([], me.time.monotonic() + 5.0)
+    assert gc_calls == 1 and wait_calls == 3

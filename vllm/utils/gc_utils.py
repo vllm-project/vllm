@@ -186,7 +186,6 @@ def maybe_attach_gc_debug_callback() -> None:
         gc.callbacks.append(gc_callback)
 
 
-_MAIN_THREAD = threading.main_thread()
 _gc_at_waits_enabled: bool | None = None
 
 
@@ -208,14 +207,22 @@ def collect_due_at_wait() -> None:
 
     Called from host wait boundaries (such as ``SpinCondition.wait`` and
     ``FutureWrapper.wait_briefly``) when ``is_gc_at_waits_enabled()`` is true.
+    When generation 2 is already due (``t2 > 0 and c2 >= t2``), this defers
+    to CPython's automatic trigger so resetting ``c0`` cannot starve gen-2
+    collections.
     """
     if not is_gc_at_waits_enabled() or not gc.isenabled():
         return
-    t0, t1, _ = gc.get_threshold()
-    c0, c1, _ = gc.get_count()
-    if t0 == 0 or c0 < t0 // 2 or threading.current_thread() is not _MAIN_THREAD:
+    t0, t1, t2 = gc.get_threshold()
+    c0, c1, c2 = gc.get_count()
+    if (
+        t0 == 0
+        or c0 < t0 // 2
+        or (t2 > 0 and c2 >= t2)
+        or threading.current_thread() is not threading.main_thread()
+    ):
         return
-    generation = 1 if c1 + 1 >= t1 else 0
+    generation = 1 if t1 > 0 and c1 + 1 >= t1 else 0
     gc.collect(generation)
 
 
