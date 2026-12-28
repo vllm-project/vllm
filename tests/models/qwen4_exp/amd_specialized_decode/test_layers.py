@@ -1,18 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""T2 model/layer tests for Qwen3.8-Flash-Next specialized decode (TP2):
+"""T2 model/layer tests for Qwen3.8-Flash-Next specialized decode, at TP2 on two
+GPUs and at TP1 on one (at TP1 vLLM's QSA indexer and attention run between
+`qsa_front` and `qsa_back`):
 
 - Two-sided decode accuracy across widths (1, 5, 16, 48): `SpecializedDecode`
   and stock `Qwen4ExpForCausalLM.forward` against a pure-torch float64
   reference on identical weights and caches, with execution proof (`epoch`
   increment and `SpecializedDecode.run` call count).
-- Clean fallback at `M = 193` (`MAX_TOKENS + 1`) and uncaptured width (`M = 7`).
+- Clean fallback at `Shard.MAX_TOKENS + 1` (TP2: 193; TP1: 65, or 129 on 128
+  CUs) and at an uncaptured width (`M = 7`).
 - Weight-reload refusal (`model.load_weights([])` raises `RuntimeError`).
 - Padded `FULL_DECODE_ONLY` CUDA-graph capture & replay (`5 -> 8`, `45 -> 48`)
   with `NULL_BLOCK_ID` / `-1` state-slot padding.
+- The TP exchange's line codec: built under QuickReduce at INT4 with a 40 KB
+  floor for the INT4 codec, every layer build and the launch state take exact
+  bf16 lines at TP1; at TP2, INT4 lines from 8 rows and bf16 lines below.
+  With QuickReduce unset again, every build is bf16.
+- A late workgroup at TP1: with one workgroup's fold arrivals delayed, the step's
+  output is bit-identical to an undelayed step's, and no in-kernel wait gives up.
 """
 
 import os
+from contextlib import contextmanager
+from unittest.mock import patch
 
 os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
 os.environ.setdefault("VLLM_ROCM_USE_AITER_MOE", "1")
@@ -35,17 +46,29 @@ from vllm.platforms.rocm import on_gfx950  # noqa: E402
 if not on_gfx950():
     pytest.skip("the wide kernels need gfx950 (MI355X)", allow_module_level=True)
 
-pytest.importorskip("flydsl")
+fx = pytest.importorskip("flydsl.expr")
 pytest.importorskip("aiter")
 
 from tests.models.qwen4_exp.amd_specialized_decode import reference as ref  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
 
-SH = L.shard(2)  # this file tests TP2
 CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
-T2_EXACT_RTOL = 7e-2  # 3-layer TP2 worst-row rel L2 vs exact f64 (meas <=5.5e-2)
+# 3-layer worst-row rel L2 vs exact f64; measured at widths 1-48: <=5.6e-2 on
+# MI355X at TP1 and TP2, <=5.7e-2 on MI350X at TP1
+T2_EXACT_RTOL = 7e-2
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
 T2_GRAPH_RTOL = 2e-3  # measured ~9e-4 (within 1 bf16 ulp across 3 layers)
+# QuickReduce at INT4, no floor for QuickReduce, a 40 KB floor for its INT4
+# codec: TP2's exchange takes INT4 lines from 8 rows, whose bf16 payload (8 x
+# 2560 x 2 bytes) is the floor exactly; so at capture widths 8 (the MoE's small
+# path), 16 and 48, and bf16 lines at 1 and 5. One rank reduces nothing, so
+# TP1's stay exact at every width.
+QR_INT4 = {
+    "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION": "INT4",
+    "VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB": "0",
+    "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": "40",
+}
+QR_INT4_FROM = 8  # rows, under QR_INT4 at TP2
 
 
 def _row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> float:
@@ -54,7 +77,7 @@ def _row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> float
     return ((a2 - b2).norm(dim=1) / b2.norm(dim=1).clamp(min=floor)).max().item()
 
 
-def _make_vllm_config(capture_sizes: list[int]):
+def _make_vllm_config(capture_sizes: list[int], tp: int):
     from types import SimpleNamespace
 
     from vllm.config import (
@@ -121,7 +144,7 @@ def _make_vllm_config(capture_sizes: list[int]):
         )
     )
     cfg = VllmConfig(
-        parallel_config=ParallelConfig(tensor_parallel_size=SH.TP),
+        parallel_config=ParallelConfig(tensor_parallel_size=tp),
         cache_config=CacheConfig(
             enable_prefix_caching=False,
             mamba_ssm_cache_dtype="float32",
@@ -158,10 +181,12 @@ def _make_vllm_config(capture_sizes: list[int]):
     return cfg
 
 
-def _init_weights(model: torch.nn.Module, seed: int = 42, rank: int = 0) -> None:
+def _init_weights(
+    model: torch.nn.Module, sh: L.Shard, seed: int = 42, rank: int = 0
+) -> None:
     """Materialize any meta tensors on CUDA and initialize all parameters
     deterministically with well-scaled values (distinct per TP rank where
-    sharded, identical on replicated weights)."""
+    sharded, identical on replicated weights); `sh`: the rank's shapes."""
     with torch.no_grad():
         for mod in model.modules():
             for pname, p in list(mod._parameters.items()):
@@ -207,11 +232,11 @@ def _init_weights(model: torch.nn.Module, seed: int = 42, rank: int = 0) -> None
                 elif name.endswith("routed_experts.w13_weight"):
                     val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
                     rip = param.shape[1] // 2
-                    val[:, SH.RI : rip] = 0.0
-                    val[:, rip + SH.RI :] = 0.0
+                    val[:, sh.RI : rip] = 0.0
+                    val[:, rip + sh.RI :] = 0.0
                 elif name.endswith("routed_experts.w2_weight"):
                     val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
-                    val[:, :, SH.RI :] = 0.0
+                    val[:, :, sh.RI :] = 0.0
                 else:
                     val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
                 param.copy_(val.to(dtype=param.dtype, device=param.device))
@@ -226,9 +251,10 @@ def _init_weights(model: torch.nn.Module, seed: int = 42, rank: int = 0) -> None
 
 
 def _bind_test_caches(
-    model, max_rows: int, rank: int = 0, page: int = 64, cpage: int = 64
+    model, sh: L.Shard, max_rows: int, rank: int = 0, page: int = 64, cpage: int = 64
 ):
-    """Allocate and bind GDN conv/recurrent states and QSA main/indexer caches."""
+    """Allocate and bind GDN conv/recurrent states and QSA main/indexer caches
+    at the rank's shapes `sh`."""
     dev = next(model.parameters()).device
     slots = max_rows + 8
     g_sharded = torch.Generator(device=dev).manual_seed(777 + rank * 31)
@@ -240,7 +266,7 @@ def _bind_test_caches(
                 torch.randn(
                     slots,
                     L.CONV_TAPS - 1,
-                    SH.CONV_DIM,
+                    sh.CONV_DIM,
                     generator=g_sharded,
                     dtype=torch.bfloat16,
                 ).to(dev)
@@ -249,7 +275,7 @@ def _bind_test_caches(
             ssm = (
                 torch.randn(
                     slots,
-                    SH.NV,
+                    sh.NV,
                     L.GDN_DV,
                     L.GDN_DK,
                     generator=g_sharded,
@@ -266,7 +292,7 @@ def _bind_test_caches(
             attn.kv_cache = (
                 torch.randn(
                     blocks,
-                    1,
+                    attn.num_kv_heads,
                     page,
                     2 * L.QSA_DIM,
                     generator=g_sharded,
@@ -525,6 +551,10 @@ def _dequant_moe_weights(ex) -> tuple[torch.Tensor, torch.Tensor]:
     return ref.dequant_mx(w13_u, w13s_u), ref.dequant_mx(w2_u, w2s_u)
 
 
+# Weights this copies (norm weights, A_log, dt_bias) require grad. Without no_grad
+# the output's graph keeps the dequantized experts alive, and ref.gated_delta_net's
+# in-place state writes make reference cycles that are never freed.
+@torch.no_grad()
 def _ref_model_f64(
     model,
     input_ids: torch.Tensor,
@@ -532,13 +562,14 @@ def _ref_model_f64(
     md: dict,
     snap: dict,
     tp_group,
+    sh: L.Shard,
     *,
     exact_activations: bool = False,
 ) -> torch.Tensor:
-    """Pure-torch float64 reference of the 3-layer TP2 model on identical
-    weights and caches (`exact_activations=True` keeps unquantized float64
-    activations throughout per RFC #68016; `False` emulates MXFP4 MoE
-    activation quantization and bf16 rounding points)."""
+    """Pure-torch float64 reference of the 3-layer model at the rank's shapes
+    `sh` on identical weights and caches (`exact_activations=True` keeps
+    unquantized float64 activations throughout per RFC #68016; `False`
+    emulates MXFP4 MoE activation quantization and bf16 rounding points)."""
     import torch.distributed as dist
 
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
@@ -593,25 +624,51 @@ def _ref_model_f64(
             comp_m = md[ix.compressed_key_cache.prefix]
             qkv = mixed @ attn.qkv_proj.weight.cpu().double().T
             ixqk = mixed @ ix.index_qk_proj.weight.cpu().double().T
-            mq, mgate, mk, mv, ix_q, _, _ = ref.qsa_prepare_ref(
-                ixqk,
-                qkv,
-                positions.cpu(),
-                ix.rotary_emb.cos_sin_cache.cpu(),
-                attn.q_norm.weight.cpu(),
-                attn.k_norm.weight.cpu(),
-                ix.q_layernorm.weight.cpu(),
-                ix.k_layernorm.weight.cpu(),
-                attn.q_norm.variance_epsilon,
-                ix.q_layernorm.variance_epsilon,
-                (11, 10),
-                ring_s.squeeze(2).cpu(),
-                raw_m.block_table.cpu(),
-                comp_m.token_to_req.cpu(),
-                comp_m.logical_positions.cpu(),
-                comp_m.slot_mapping.cpu(),
-                4,
-            )
+            hd = L.QSA_DIM
+            heads, kv_heads = attn.num_heads, attn.num_kv_heads
+            group = heads // kv_heads  # query heads a KV head serves
+            q_end = 2 * heads * hd  # [q | gate] a head, then k and v
+            # the prepare reference reads one KV head's layout: its query
+            # heads' [q | gate], then its k and v
+            preps = [
+                ref.qsa_prepare_ref(
+                    ixqk,
+                    torch.cat(
+                        [
+                            qkv[:, 2 * j * group * hd : 2 * (j + 1) * group * hd],
+                            qkv[:, q_end + j * hd : q_end + (j + 1) * hd],
+                            qkv[
+                                :,
+                                q_end + (kv_heads + j) * hd : q_end
+                                + (kv_heads + j + 1) * hd,
+                            ],
+                        ],
+                        dim=1,
+                    ),
+                    positions.cpu(),
+                    ix.rotary_emb.cos_sin_cache.cpu(),
+                    attn.q_norm.weight.cpu(),
+                    attn.k_norm.weight.cpu(),
+                    ix.q_layernorm.weight.cpu(),
+                    ix.k_layernorm.weight.cpu(),
+                    attn.q_norm.variance_epsilon,
+                    ix.q_layernorm.variance_epsilon,
+                    (11, 10),
+                    ring_s.squeeze(2).cpu(),
+                    raw_m.block_table.cpu(),
+                    comp_m.token_to_req.cpu(),
+                    comp_m.logical_positions.cpu(),
+                    comp_m.slot_mapping.cpu(),
+                    4,
+                    main_heads=group,
+                )
+                for j in range(kv_heads)
+            ]
+            mq = torch.cat([p[0] for p in preps], dim=1)
+            mgate = torch.cat([p[1] for p in preps], dim=1)
+            mk = torch.stack([p[2] for p in preps], dim=1)
+            mv = torch.stack([p[3] for p in preps], dim=1)
+            ix_q = preps[0][4]
             _, _, sel = ref.qsa_score_select(
                 ix_q,
                 kc_s.cpu(),
@@ -622,15 +679,14 @@ def _ref_model_f64(
                 512,
             )
             page = kv_s.shape[2]
-            hd = L.QSA_DIM
-            attn_out = torch.zeros(rows, L.QSA_HEADS // SH.TP, hd, dtype=torch.float64)
+            attn_out = torch.zeros(rows, heads, hd, dtype=torch.float64)
             kv_cpu = kv_s.cpu().double().clone()
             ms_cpu = main_m.slot_mapping.cpu()
             for r in range(rows):
                 ms = int(ms_cpu[r])
                 if ms >= 0:
-                    kv_cpu[ms // page, 0, ms % page, :hd] = mk[r]
-                    kv_cpu[ms // page, 0, ms % page, hd:] = mv[r]
+                    kv_cpu[ms // page, :, ms % page, :hd] = mk[r]
+                    kv_cpu[ms // page, :, ms % page, hd:] = mv[r]
             tbl_cpu = main_m.block_table.cpu()
             seq_cpu = comp_m.seq_lens.cpu()
             t2r_cpu = comp_m.token_to_req.cpu()
@@ -645,10 +701,12 @@ def _ref_model_f64(
                         torch.arange(c // 4 * 4, c),
                     ]
                 )
-                rec = kv_cpu[tbl_cpu[r, t // page].long(), 0, t % page]
-                k, v = rec[:, :hd], rec[:, hd:]
-                p = torch.softmax(mq[r] @ k.T / hd**0.5, dim=-1)
-                attn_out[r] = p @ v
+                for j in range(kv_heads):
+                    rec = kv_cpu[tbl_cpu[r, t // page].long(), j, t % page]
+                    k, v = rec[:, :hd], rec[:, hd:]
+                    hs = slice(j * group, (j + 1) * group)
+                    p = torch.softmax(mq[r, hs] @ k.T / hd**0.5, dim=-1)
+                    attn_out[r, hs] = p @ v
             core = (attn_out * torch.sigmoid(mgate)).reshape(rows, -1)
             y_loc = core @ attn.o_proj.weight.cpu().double().T
 
@@ -674,7 +732,7 @@ def _ref_model_f64(
         w13d, w2d = _dequant_moe_weights(layer.mlp.experts.routed_experts)
         moe_fn = ref.exact_moe if exact_activations else ref.moe
         y_mlp_loc, _, _ = moe_fn(
-            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, SH.RI, rip
+            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, sh.RI, rip
         )
         ym_d = y_mlp_loc.to(dev)
         dist.all_reduce(ym_d, group=tp_group)
@@ -694,7 +752,100 @@ def _ref_model_f64(
     return ref.bf((torch.sigmoid(gate) * xn).view(rows, L.HC, L.HIDDEN).sum(1) / L.HC)
 
 
-def _tp2_worker(rank: int, port: int) -> None:
+def _builds(decode) -> set:
+    """Every layer build of every width, as `SpecializedDecode` compiles them
+    at its build (`_keys`: both input-state kinds)."""
+    return {key for width in decode.config.widths for key in decode._keys(width)}
+
+
+def _codecs(decode) -> set:
+    """(TP, rows, line codec) of every layer build."""
+    return {(key.tp, key.tokens, key.allreduce) for key in _builds(decode)}
+
+
+# A workgroup late at its fold arrivals. At 16 rows and fewer the GDN projection
+# and the GDN output run in one phase; while they shared fold counters and a
+# partial buffer, these (rows, workgroup) cases changed the output or left a wait
+# without its arrival, by grid. A wait that gives up spoils the following
+# launches, so its cases come last. All cases were found on MI350X, 128's with the
+# grid forced to 128. The delay must outlast the output units of the other
+# workgroups: if it is too short on another GPU, the test passes without the fix.
+LATE_US = 250
+LATE_CASES = {
+    128: ((5, 10), (5, 60), (5, 100), (16, 60), (16, 100), (1, 20), (5, 3), (16, 2)),
+    256: ((1, 20), (5, 20), (16, 2)),
+}
+
+
+@contextmanager
+def _late_workgroup(bid: int, us: int):
+    """Kernels built inside run every fold arrival of workgroup `bid` `us`
+    microseconds late. The delay is part of their JIT cache key."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import ops, plan
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe, tiled
+
+    fold_arrive = tiled.fold_arrive
+    digest = f"{plan.source_digest()} late {bid} {us}"
+
+    @ops.traced
+    def late_arrive(g, counter, arrivals):
+        if g.bid == bid:
+            start = ops.memrealtime()
+            now = start
+            while now - start < fx.Int64(us * 100):  # a 100 MHz clock
+                now = ops.memrealtime()
+        return fold_arrive(g, counter, arrivals)
+
+    with (
+        patch.object(tiled, "fold_arrive", late_arrive),
+        patch.object(moe, "fold_arrive", late_arrive),
+        patch.object(plan, "source_digest", lambda: digest),
+        patch.object(K, "_BUILDS", {}),
+    ):
+        yield
+
+
+def _check_late_workgroups(model, cfg) -> None:
+    """Every `LATE_CASES` step against the undelayed step from the same caches."""
+    from vllm.forward_context import set_forward_context
+
+    decode = model.specialized_decode
+    cases = LATE_CASES[L.BLOCKS]
+    steps, undelayed, bad = {}, {}, []
+
+    def run(rows):
+        ids, pos, md, snap = steps[rows]
+        _restore_caches(model, snap)
+        with set_forward_context(md, cfg):
+            out = model(ids, pos).clone()
+            model.after_specialized_decode_step()
+        torch.accelerator.synchronize()
+        return out
+
+    for rows in sorted({rows for rows, _ in cases}):
+        step = _make_step_inputs(model, rows, seed=100 + rows)
+        steps[rows] = (*step, _snapshot_caches(model))
+        undelayed[rows] = run(rows)
+        assert torch.equal(run(rows), undelayed[rows]), f"{rows} rows: not repeatable"
+    for rows, bid in cases:
+        epoch = decode.launch.epoch[0].item()
+        with _late_workgroup(bid, LATE_US):
+            out = run(rows)
+        # one step of the kernels, built with the delay: `_BUILDS` starts empty
+        assert decode.launch.epoch[0].item() == epoch + 1
+        case = f"{rows} rows, workgroup {bid}"
+        if int(decode.launch.health[0]):
+            bad.append(f"{case}: a wait gave up")
+            break
+        changed = (out != undelayed[rows]).any(dim=1).nonzero().flatten().tolist()
+        if changed:
+            bad.append(f"{case}: output rows {changed} changed")
+        print(f"[late {LATE_US} us] {case}: {changed or 'bit-identical'}", flush=True)
+    assert not bad, "; ".join(bad)
+
+
+def _worker(rank: int, port: int, tp: int, late: bool = False) -> None:
     import torch.distributed as dist
 
     from vllm.config import set_current_vllm_config
@@ -709,6 +860,7 @@ def _tp2_worker(rank: int, port: int) -> None:
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
         SpecializedDecode,
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         reset_workspace_manager,
@@ -718,25 +870,24 @@ def _tp2_worker(rank: int, port: int) -> None:
     os.environ["VLLM_ROCM_USE_AITER_MOE"] = "1"
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
-    # `--monokernel` refuses TP2 at startup; this test runs the TP2 kernels.
+    # `--monokernel` refuses TP2 at startup; the TP2 test runs the TP2 kernels.
     from vllm.models.qwen4_exp.amd.specialized_decode import runtime
 
     runtime.SERVED_TPS = L.TPS
     torch.accelerator.set_device_index(rank)
-    cfg = _make_vllm_config(CAPTURE_WIDTHS)
+    sh = L.shard(tp)
+    cfg = _make_vllm_config(CAPTURE_WIDTHS, tp)
     try:
         with set_current_vllm_config(cfg):
             init_distributed_environment(
-                world_size=2,
+                world_size=tp,
                 rank=rank,
                 distributed_init_method=f"tcp://127.0.0.1:{port}",
                 local_rank=rank,
                 backend="nccl",
             )
-            initialize_model_parallel(tensor_model_parallel_size=2)
+            initialize_model_parallel(tensor_model_parallel_size=tp)
             init_workspace_manager(torch.device("cuda"))
-
-            from unittest.mock import patch
 
             from vllm.model_executor.layers.fused_moe import utils as moe_utils
 
@@ -755,18 +906,43 @@ def _tp2_worker(rank: int, port: int) -> None:
             finally:
                 torch.set_default_dtype(prev_default_dtype)
             with torch.device("cuda"):
-                _init_weights(model, seed=42, rank=rank)
+                _init_weights(model, sh, seed=42, rank=rank)
                 process_weights_after_loading(
                     model, cfg.model_config, torch.device("cuda")
                 )
                 gdn_caches = _bind_test_caches(
-                    model, max_rows=L.MAX_TOKENS + 16, rank=rank
+                    model, sh, max_rows=sh.MAX_TOKENS + 16, rank=rank
                 )
-            model.build_specialized_decode()
-            assert model.specialized_decode is not None
-            model.specialized_decode.bind_caches()
+            # vLLM's communicators read QuickReduce's settings once, above; the
+            # decode reads them at its build (the launch state) and in each
+            # `Launcher.keys` call (the builds a step runs)
+            with patch.dict(os.environ, QR_INT4):
+                model.build_specialized_decode()
+                decode = model.specialized_decode
+                assert decode is not None
+                codecs = _codecs(decode)
+                assert codecs == {
+                    (tp, w, "int4" if tp == 2 and w >= QR_INT4_FROM else "bf16")
+                    for w in CAPTURE_WIDTHS
+                }, f"TP{tp} layer builds: {sorted(codecs)}"
+                label = "bf16/int4 (int4 from 8 rows)" if tp == 2 else "bf16"
+                assert decode.launch.allreduce == label, (
+                    f"TP{tp} launch state: {decode.launch.allreduce} lines"
+                )
+            # the steps below run exact bf16 lines, which the T2 bounds are for
+            # (the launch state keeps its start-up label); compile their builds
+            # before any launch, as the decode's build does
+            codecs = _codecs(decode)
+            assert codecs == {(tp, w, "bf16") for w in CAPTURE_WIDTHS}, (
+                f"TP{tp} layer builds after the restore: {sorted(codecs)}"
+            )
+            for key in _builds(decode):
+                K.compile_only(key)
+            decode.bind_caches()
 
-        decode = model.specialized_decode
+        if late:
+            _check_late_workgroups(model, cfg)
+            return
         run_calls = 0
         orig_run = SpecializedDecode.run
 
@@ -804,7 +980,7 @@ def _tp2_worker(rank: int, port: int) -> None:
 
             tp_dev_group = get_tp_group().device_group
             f64_exact = _ref_model_f64(
-                model, ids, pos, md, snap, tp_dev_group, exact_activations=True
+                model, ids, pos, md, snap, tp_dev_group, sh, exact_activations=True
             )
             mono_exact_err = _row_rel_l2(mono_out, f64_exact)
             stock_exact_err = _row_rel_l2(stock_out, f64_exact)
@@ -823,8 +999,9 @@ def _tp2_worker(rank: int, port: int) -> None:
                 f"stock vs exact_f64 ({stock_exact_err:.4e})"
             )
 
-        # (b) M = 193 (MAX_TOKENS + 1) and uncaptured width (M = 7) clean fallback
-        for fb_rows in (7, L.MAX_TOKENS + 1):
+        # (b) M = Shard.MAX_TOKENS + 1 and an uncaptured width (M = 7):
+        # clean fallback
+        for fb_rows in (7, sh.MAX_TOKENS + 1):
             ids, pos, md = _make_step_inputs(model, fb_rows, seed=500 + fb_rows)
             prev_epoch = decode.launch.epoch[0].item()
             prev_calls = run_calls
@@ -892,4 +1069,22 @@ def test_tp2_specialized_decode_layers():
     from vllm.utils.network_utils import get_open_port
 
     port = get_open_port()
-    mp.spawn(_tp2_worker, args=(port,), nprocs=2, join=True)
+    mp.spawn(_worker, args=(port, 2), nprocs=2, join=True)
+
+
+def test_tp1_specialized_decode_layers():
+    """The same verification at TP1 on one GPU, with vLLM's QSA indexer and
+    attention between `qsa_front` and `qsa_back`."""
+    from vllm.utils.network_utils import get_open_port
+
+    port = get_open_port()
+    mp.spawn(_worker, args=(port, 1), nprocs=1, join=True)
+
+
+def test_tp1_late_workgroup():
+    """A workgroup that arrives late at the folds of a TP1 step changes no output
+    bit and stops no wait."""
+    from vllm.utils.network_utils import get_open_port
+
+    port = get_open_port()
+    mp.spawn(_worker, args=(port, 1, True), nprocs=1, join=True)
