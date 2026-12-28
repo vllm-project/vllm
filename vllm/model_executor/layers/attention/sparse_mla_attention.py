@@ -1047,6 +1047,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     # exchanges need symmetric memory.
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
+                    # The workspace is sized for one MLA cache dtype.
+                    and not vllm_config.cache_config.kv_cache_dtype_per_layer
                     and current_platform.is_device_capability_family(100)
                     and has_cutedsl()
                     and direct_cp_enabled(get_dcp_group(), torch.uint8, None)

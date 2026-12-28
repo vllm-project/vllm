@@ -74,6 +74,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
     # ShardQ computes every head for each rank's token slice.
     supports_shardq: ClassVar[bool] = True
+    supports_dcp_shardq: ClassVar[bool] = False
 
     def _compute_fp8_mixed_batch(
         self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
