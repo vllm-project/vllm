@@ -856,6 +856,7 @@ def hash_block_tokens(
     parent_block_hash: BlockHash | None,
     curr_block_token_ids: Sequence[int],
     extra_keys: tuple[Any, ...] | None = None,
+    none_hash: BlockHash | None = None,
 ) -> BlockHash:
     """Computes a hash value corresponding to the contents of a block and
     the contents of the preceding block(s). The hash value is used for
@@ -869,6 +870,8 @@ def hash_block_tokens(
         curr_block_token_ids: A list of token ids in the current
             block. The current block is assumed to be full.
         extra_keys: Extra keys for the block.
+        none_hash: Optional override for the root parent hash (defaults to
+            module-level ``NONE_HASH``).
 
     Returns:
         The hash value of the block and the token ids in the block.
@@ -876,7 +879,7 @@ def hash_block_tokens(
 
     """
     if not parent_block_hash:
-        parent_block_hash = NONE_HASH
+        parent_block_hash = NONE_HASH if none_hash is None else none_hash
 
     curr_block_token_ids_tuple = tuple(curr_block_token_ids)
     return BlockHash(
@@ -1122,6 +1125,7 @@ def get_request_block_hasher(
     caching_hash_fn: Callable[[Any], bytes],
     num_hash_lookahead_tokens: int = 0,
     num_prompt_embeds_hash_threads: int = 1,
+    none_hash: BlockHash | None = None,
 ) -> Callable[[Request], list[BlockHash]]:
     """Returns a function which computes the list of un-computed block hashes
     of a request.
@@ -1208,7 +1212,11 @@ def get_request_block_hasher(
                 request._all_token_ids, start_token_idx, end_token_idx
             )
             block_hash = hash_block_tokens(
-                caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
+                caching_hash_fn,
+                prev_block_hash_value,
+                block_tokens,
+                extra_keys,
+                none_hash=none_hash,
             )
 
             new_block_hashes.append(block_hash)

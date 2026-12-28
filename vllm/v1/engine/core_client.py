@@ -45,7 +45,6 @@ from vllm.utils.network_utils import (
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     get_request_block_hasher,
-    init_none_hash,
 )
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -114,6 +113,12 @@ class _FrontendHashView:
         assert token_ids is not None
         if not isinstance(token_ids, list):
             token_ids = token_ids.tolist()
+        if request.prompt_is_token_ids is not None:
+            # Match Request.__init__: zero out positions backed by prompt_embeds.
+            token_ids = [
+                t if is_tok else 0
+                for t, is_tok in zip(token_ids, request.prompt_is_token_ids)
+            ]
         self.block_hashes: list[BlockHash] = []
         self.num_tokens = len(token_ids)
         self.mm_features = request.mm_features or []
@@ -129,11 +134,11 @@ def _build_prompt_block_hasher(
     cfg: PrefixHashConfig,
 ) -> Callable[[Any], list[BlockHash]]:
     hash_fn = get_hash_fn_by_name(cfg.hash_algo)
-    init_none_hash(hash_fn)
     return get_request_block_hasher(
         cfg.hash_block_size,
         hash_fn,
         cfg.num_lookahead_tokens,
+        none_hash=BlockHash(cfg.none_hash),
     )
 
 
@@ -757,6 +762,8 @@ class MPClient(EngineCoreClient):
         self._kv_cache_groups: list[KVCacheGroupMetadata] = []
         self._prefix_hash_config: PrefixHashConfig | None = None
         self._prompt_block_hasher: Callable[[Any], list[BlockHash]] | None = None
+        self._prefix_hash_configs: dict[int, PrefixHashConfig] = {}
+        self._prompt_block_hashers: dict[int, Callable[[Any], list[BlockHash]]] = {}
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -1068,10 +1075,14 @@ class MPClient(EngineCoreClient):
                 parallel_config._coord_store_port = response.coord_store_port
 
         if response.prefix_hash_config is not None:
-            self._prefix_hash_config = response.prefix_hash_config
-            self._prompt_block_hasher = _build_prompt_block_hasher(
+            hasher = _build_prompt_block_hasher(response.prefix_hash_config)
+            self._prefix_hash_configs[response.data_parallel_rank] = (
                 response.prefix_hash_config
             )
+            self._prompt_block_hashers[response.data_parallel_rank] = hasher
+            if self._prefix_hash_config is None:
+                self._prefix_hash_config = response.prefix_hash_config
+                self._prompt_block_hasher = hasher
 
         for attribute in (
             "coordinator_input_address",
@@ -1088,16 +1099,25 @@ class MPClient(EngineCoreClient):
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         return dict(self._kv_event_sources)
 
-    def _prepare_add_request(self, request: EngineCoreRequest) -> EngineCoreRequest:
+    def _prepare_add_request(
+        self,
+        request: EngineCoreRequest,
+        engine: EngineIdentity | None = None,
+    ) -> EngineCoreRequest:
         """Compute prompt block hashes in the frontend when prefix hashing is
         configured and pack prompt token ids for transport."""
         block_hashes: list[BlockHash] | None = None
+        hashers = getattr(self, "_prompt_block_hashers", None)
+        if engine is not None and hashers:
+            hasher = hashers.get(int.from_bytes(engine, "little"))
+        else:
+            hasher = self._prompt_block_hasher
         if (
-            self._prompt_block_hasher is not None
+            hasher is not None
             and request.block_hashes is None
             and request.prompt_token_ids is not None
         ):
-            block_hashes = self._prompt_block_hasher(_FrontendHashView(request))
+            block_hashes = hasher(_FrontendHashView(request))
         return _with_packed_prompt(request, block_hashes=block_hashes)
 
 
@@ -1883,7 +1903,7 @@ class DPAsyncMPClient(AsyncMPClient):
 
         # The engine that receives it wakes the other ranks if they are idle.
         chosen_engine = self.get_core_engine_for_request(request)
-        request = self._prepare_add_request(request)
+        request = self._prepare_add_request(request, engine=chosen_engine)
         await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
 
         self._ensure_output_queue_task()

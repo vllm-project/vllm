@@ -218,7 +218,7 @@ class SpinCondition:
             self.poller = None
 
     def record_read(self):
-        for hook in self._read_hooks:
+        for hook in list(self._read_hooks):
             hook(self)
         self.last_read = time.monotonic()
         if self.last_read - self.last_notify_poll >= SHM_NOTIFY_POLL_INTERVAL_S:
@@ -246,7 +246,7 @@ class SpinCondition:
         """
         assert self.is_reader, "Only readers can wait"
 
-        for hook in self._wait_hooks:
+        for hook in list(self._wait_hooks):
             hook(self)
 
         current_time = time.monotonic()
@@ -955,7 +955,9 @@ class MessageQueue:
                     memory_fence()
                     if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
                         return
-                    cond.wait(timeout_ms=REMOTE_POLL_WAIT_MS)
+                    for hook in list(SpinCondition._wait_hooks):
+                        hook(cond)
+                    sched_yield()
                 return
             while not pending and monotonic() < deadline:
                 memory_fence()
