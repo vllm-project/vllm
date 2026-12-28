@@ -448,29 +448,44 @@ class StructuredOutputManager:
                     else req_tokens
                 )
 
+                lookahead_grammar = grammar
+                if not grammar.is_terminated() and grammar_start < len(unpadded_tokens):
+                    forked = grammar.fork()
+                    if forked is not None:
+                        lookahead_grammar = forked
+
                 state_advancements = 0
                 padding_or_grammar_invalid = False
                 for i, token in enumerate(tokens_to_mask):
                     if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
+                        self._fill_bitmasks(
+                            ((lookahead_grammar, base_index + i, False, ()),)
+                        )
                         continue
 
                     apply_bitmask = i >= constraint_start
                     row_masked = masked_ids if i < constraint_start else ()
                     self._fill_bitmasks(
-                        ((grammar, base_index + i, apply_bitmask, row_masked),)
+                        (
+                            (
+                                lookahead_grammar,
+                                base_index + i,
+                                apply_bitmask,
+                                row_masked,
+                            ),
+                        )
                     )
                     if token == -1:
                         padding_or_grammar_invalid = True
                     elif i >= grammar_start:
-                        if not grammar.is_terminated() and grammar.accept_tokens(
-                            req_id, [token]
+                        if not lookahead_grammar.is_terminated() and (
+                            lookahead_grammar.accept_tokens(req_id, [token])
                         ):
                             state_advancements += 1
                         else:
                             padding_or_grammar_invalid = True
 
-                if state_advancements > 0:
+                if lookahead_grammar is grammar and state_advancements > 0:
                     grammar.rollback(state_advancements)
 
         bitmask_tensor = self._grammar_bitmask
