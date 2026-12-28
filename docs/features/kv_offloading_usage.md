@@ -166,7 +166,7 @@ vllm serve <model> \
   }'
 ```
 
-To use NIXL, set `fs_backend` to `nixl` and pass backend parameters unchanged through `nixl_backend_params`, for example:
+To use NIXL, set `fs_backend` to `nixl` and pass backend parameters through `nixl_backend_params` (values are converted to strings and `null` entries are dropped), for example:
 
 ```json
 "kv_connector_extra_config": {

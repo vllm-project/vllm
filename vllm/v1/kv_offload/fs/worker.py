@@ -137,7 +137,7 @@ class FSOffloadingWorker(OffloadingWorker):
                 yield transfer
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
-        """The I/O runs on host threads, so the host waits out the copies."""
+        """The I/O runs off the calling thread, so the host waits out the copies."""
         for transfer in self._job_transfers(job_ids):
             for completion in transfer.completions:
                 try:

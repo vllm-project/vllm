@@ -559,6 +559,24 @@ def test_store_skips_existing_file(worker, nixl, kv_caches, tmp_path):
     assert (tmp_path / "new.bin").stat().st_size == _PAGE_SIZE
 
 
+def test_file_without_ops_is_neither_stored_nor_registered(
+    worker, nixl, kv_caches, tmp_path
+):
+    """A pipeline stage without a cache group yields a file with no ops."""
+    ops = [FileOp(_block_ptr(kv_caches, 2), _PAGE_SIZE, 0)]
+
+    (completion,) = _submit(
+        worker,
+        [(str(tmp_path / "empty.bin"), []), (str(tmp_path / "new.bin"), ops)],
+        True,
+    )
+    completion.result(timeout=_TIMEOUT_S)
+
+    assert _files_under(tmp_path) == ["new.bin"]
+    (xfer,) = nixl.posted
+    assert len(xfer.pairs) == 1
+
+
 @pytest.mark.parametrize(
     "fail", ["mkdir", "open", "register_FILE", "transfer", "io_WRITE"]
 )

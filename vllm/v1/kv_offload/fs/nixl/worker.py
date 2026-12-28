@@ -204,7 +204,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             try:
                 self._agent.create_backend(backend, params)
             except Exception as e:
-                plugins = self._agent.get_plugin_list()
+                plugins = None
+                with contextlib.suppress(Exception):
+                    plugins = self._agent.get_plugin_list()
                 raise RuntimeError(
                     f"Cannot create NIXL backend {backend!r} (plugins: {plugins}): {e}"
                 ) from e
@@ -222,15 +224,16 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 [(lo, hi - lo, device.index, "") for lo, hi in regions.values()],
                 "VRAM",
             )
-            self._thread = threading.Thread(
-                target=self._run, name="nixl-fs-io", daemon=True
-            )
-            self._thread.start()
+            thread = threading.Thread(target=self._run, name="nixl-fs-io", daemon=True)
+            thread.start()
+            self._thread = thread
             if self._can_write:
                 self._probe(kv_caches.tensors[0], root_dir, backend)
         except Exception:
-            self.shutdown_dispatch()
-            self.shutdown_backend()
+            try:
+                self.shutdown_dispatch()
+            finally:
+                self.shutdown_backend()
             raise
         logger.info("NIXL offloading worker: backend %s, params %s", backend, params)
 
@@ -361,6 +364,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 raise RuntimeError("NIXL offloading worker stopped after a failure")
             x.ready_event.synchronize()
             for path, ops in x.file_ops:
+                if not ops:
+                    continue
                 if x.is_store:
                     tmp_path = new_temp_path(path)
                     if tmp_path is None:
@@ -430,7 +435,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         error = x.error
         if error is not None and not x.is_store and self._can_write:
             for path, ops in x.file_ops:
-                remove_if_short(path, ops)
+                if ops:
+                    remove_if_short(path, ops)
         try:
             if x.handle is not None:
                 self._agent.release_xfer_handle(x.handle)
