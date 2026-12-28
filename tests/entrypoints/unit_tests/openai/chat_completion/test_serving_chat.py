@@ -2,16 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
+import sys
 import threading
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette.requests import Request
 
+from tests.config_utils import create_test_vllm_config
 from tests.entrypoints.unit_tests.openai.utils import (
     accumulate_streaming_response,
     verify_chat_response,
@@ -54,6 +57,7 @@ from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
+from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -520,6 +524,47 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
     )
     assert not isinstance(response, ErrorResponse)
     assert response.metrics is None
+
+
+@pytest.mark.parametrize(
+    "mode, role, flags, expected",
+    [
+        ("hf", "user", {}, "user"),
+        ("cohere", "user", {}, "bot"),
+        ("deepseek_v32", "user", {}, "user"),
+        ("deepseek_v32", "assistant", {}, "bot"),
+        ("deepseek_v32", "assistant", {"continue_final_message": True}, "assistant"),
+        ("deepseek_v4", "assistant", {"continue_final_message": True}, "bot"),
+        ("deepseek_v41", "user", {}, "user"),
+        ("deepseek_v41", "assistant", {}, "bot"),
+        ("deepseek_v41", "assistant", {"continue_final_message": True}, "assistant"),
+        ("ergo", "user", {}, "bot"),
+        ("ergo", "assistant", {"continue_final_message": True}, "assistant"),
+        ("hy_v4", "assistant", {}, "bot"),
+        ("hy_v4", "assistant", {"raw_last_assistant": True}, "assistant"),
+        ("hy_v4", "user", {"raw_last_assistant": True}, "bot"),
+        ("kimi_k3", "user", {}, "bot"),
+        ("mistral", "user", {}, "bot"),
+        ("mistral", "assistant", {"continue_final_message": True}, "assistant"),
+        ("qwen4", "user", {}, "bot"),
+    ],
+)
+def test_response_role_without_generation_prompt(
+    mode, role, flags, expected, monkeypatch
+):
+    if mode == "cohere":
+        monkeypatch.setitem(sys.modules, "cohere_melody", ModuleType("cohere_melody"))
+    config = create_test_vllm_config()
+    renderer = RENDERER_REGISTRY.load_renderer(mode, config, tokenizer=None)
+    try:
+        online = OnlineRenderer(config.model_config, renderer, request_logger=None)
+        request = ChatCompletionRequest(messages=[{"role": role, "content": "prefix"}])
+        params = ChatParams(
+            chat_template_kwargs={"add_generation_prompt": False, **flags}
+        )
+        assert online.get_chat_response_role(request, "bot", params) == expected
+    finally:
+        renderer.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2809,6 +2854,14 @@ def _build_harmony_online_renderer(
     )
     assert online_renderer.use_harmony
     return online_renderer
+
+
+def test_harmony_always_starts_assistant_turn():
+    online = _build_harmony_online_renderer(None)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], add_generation_prompt=False
+    )
+    assert online.get_chat_response_role(request, "bot") == "bot"
 
 
 @pytest.mark.parametrize(

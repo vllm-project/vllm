@@ -11,6 +11,7 @@ in token-level parity. Image blocks emit the bare `<|content_image|>` marker;
 import pytest
 from PIL import Image
 
+from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.inkling import (
     InklingRenderer,
@@ -681,6 +682,31 @@ def render_inkling2_text(messages, **kwargs):
 
 
 class TestInkling2Rendering:
+    @pytest.mark.parametrize(
+        "fields, expected",
+        [
+            ({"content": ""}, True),
+            ({"content": "prefix"}, True),
+            ({"content": "answer", "reasoning": "plan"}, False),
+            ({"content": [{"type": "text", "text": "answer"}]}, False),
+        ],
+    )
+    def test_continuation_requires_plain_assistant_prefix(self, fields, expected):
+        config = create_test_vllm_config()
+        config.model_config.hf_config.model_type = "inkling2"
+        renderer = InklingRenderer(config, FakeInkling2HfTokenizer())
+        try:
+            messages = [{"role": "assistant", **fields}]
+            params = ChatParams(
+                chat_template_kwargs={
+                    "add_generation_prompt": False,
+                    "continue_final_message": True,
+                }
+            )
+            assert renderer.continues_chat_message(messages, params) is expected
+        finally:
+            renderer.shutdown()
+
     def test_system_and_user_without_generation_prefix(self):
         assert render_inkling2_text(
             [

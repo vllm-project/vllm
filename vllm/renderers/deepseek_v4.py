@@ -37,6 +37,12 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # V4 closes the assistant turn even with continue_final_message.
+        return False
+
     def _apply_chat_template(self, *args, **kwargs):
         return self.get_tokenizer().apply_chat_template(*args, **kwargs), None
 
@@ -116,6 +122,16 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        role = messages[-1]["role"] if messages else None
+        if params.continue_final_message:
+            return role == "assistant"
+        if params.add_generation_prompt:
+            return False
+        return role in ("user", "developer", "system")
+
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order

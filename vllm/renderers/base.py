@@ -745,6 +745,12 @@ class BaseRenderer(ABC, Generic[_T]):
             *(self._render_prompt_async(prompt) for prompt in prompts)
         )
 
+    def continues_chat_message(
+        self, messages: list["ChatCompletionMessageParam"], params: ChatParams
+    ) -> bool:
+        """Whether to reuse the last role when generation prompts are disabled."""
+        return not params.add_generation_prompt
+
     @abstractmethod
     def render_messages(
         self,
