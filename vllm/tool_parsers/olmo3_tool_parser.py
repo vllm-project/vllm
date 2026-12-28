@@ -32,113 +32,40 @@ from vllm.tool_parsers.utils import (
 logger = init_logger(__name__)
 
 
+# String literals (possibly unterminated while streaming), which are skipped, or a
+# name in call (`name(`) or keyword-argument (`name=`) position.
+_STRING_OR_NAME_REGEX = re.compile(
+    r"""
+    (?:"{3}(?:[^"\\]|\\.|"(?!""))*+(?:"{3}|\Z)
+      |'{3}(?:[^'\\]|\\.|'(?!''))*+(?:'{3}|\Z)
+      |"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\Z)
+      |'[^'\\]*+(?:\\.[^'\\]*+)*+(?:'|\Z))
+    |(?<![\w.-])(?P<name>\w[\w.-]*+)(?=\s*(?:\(|=(?!=)))
+    """,
+    re.DOTALL | re.VERBOSE,
+)
+
+
 def _rewrite_special_names(text: str) -> tuple[str, dict[str, str]]:
     """Replace hyphenated or dotted tool and keyword-arg names with identifiers.
-
-    Scans outside string literals and only rewrites names containing `-` or `.` in
-    top-level call position (followed by `(`) or keyword-argument position
-    (inside `(...)`, after `(` or `,`, followed by a single `=`), so strings,
-    numbers, and arithmetic expressions are untouched.
 
     Returns:
         A tuple of `(rewritten_text, placeholder_to_original_name)`.
 
     """
-    if "-" not in text and "." not in text:
-        return text, {}
-
     prefix = "vllmname"
     while prefix in text:
         prefix += "x"
+    placeholders: dict[str, str] = {}
 
-    out: list[str] = []
-    name_map: dict[str, str] = {}
-    reverse_map: dict[str, str] = {}
-    stack: list[str] = []
-    quote: str | None = None
-    last_sig = ""
-    saw_newline = True
-    index, length = 0, len(text)
-    while index < length:
-        char = text[index]
-        if quote is not None:
-            if char == "\\" and index + 1 < length:
-                out.append(text[index : index + 2])
-                index += 2
-                continue
-            if text.startswith(quote, index):
-                out.append(quote)
-                last_sig = quote[-1]
-                saw_newline = False
-                index += len(quote)
-                quote = None
-                continue
-            out.append(char)
-            index += 1
-            continue
-        if char in {"'", '"'}:
-            if text.startswith(char * 3, index):
-                quote = char * 3
-                out.append(quote)
-                index += 3
-            else:
-                quote = char
-                out.append(char)
-                index += 1
-            last_sig = char
-            saw_newline = False
-            continue
-        if char.isalnum() or char == "_":
-            end = index
-            while end < length and (
-                text[end].isalnum() or text[end] in {"_", "-", "."}
-            ):
-                end += 1
-            name = text[index:end]
-            look = end
-            while look < length and text[look].isspace():
-                look += 1
-            follower = text[look] if look < length else ""
-            is_call_name = (
-                follower == "(" and not stack and (last_sig in {"", ","} or saw_newline)
-            )
-            is_kwarg_name = (
-                follower == "="
-                and (look + 1 >= length or text[look + 1] != "=")
-                and bool(stack)
-                and stack[-1] == "("
-                and last_sig in {"(", ","}
-            )
-            if ("-" in name or "." in name) and (is_call_name or is_kwarg_name):
-                placeholder = reverse_map.get(name)
-                if placeholder is None:
-                    placeholder = f"{prefix}{len(name_map)}"
-                    reverse_map[name] = placeholder
-                    name_map[placeholder] = name
-                out.append(placeholder)
-            else:
-                out.append(name)
-            last_sig = name[-1]
-            saw_newline = False
-            index = end
-            continue
-        out.append(char)
-        if char in {"(", "[", "{"}:
-            stack.append(char)
-            last_sig = char
-            saw_newline = False
-        elif char in {")", "]", "}"}:
-            if stack:
-                stack.pop()
-            last_sig = char
-            saw_newline = False
-        elif char == "\n":
-            saw_newline = True
-        elif not char.isspace():
-            last_sig = char
-            saw_newline = False
-        index += 1
-    return "".join(out), name_map
+    def rewrite(match: re.Match[str]) -> str:
+        name = match["name"]
+        if name is None or ("-" not in name and "." not in name):
+            return match[0]
+        return placeholders.setdefault(name, f"{prefix}{len(placeholders)}")
+
+    text = _STRING_OR_NAME_REGEX.sub(rewrite, text)
+    return text, {placeholder: name for name, placeholder in placeholders.items()}
 
 
 def _restore_tool_call(tool_call: ToolCall, name_map: dict[str, str]) -> ToolCall:
