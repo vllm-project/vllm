@@ -18,9 +18,9 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.outputs import CompletionOutput
 from vllm.renderers import BaseRenderer
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -331,48 +331,42 @@ def test_derender_batch_trims_stop_like_engine(
     assert choice.stop_reason == reason
 
 
-@pytest.fixture(scope="module")
-def role_renderer(request, tokenizer):
+@pytest.fixture(scope="module", params=[None, "hermes"])
+def role_derenderer(request, tokenizer):
     config = create_test_vllm_config()
-    renderer = RENDERER_REGISTRY.load_renderer(request.param, config, tokenizer)
+    renderer = HfRenderer(config, tokenizer)
     request.addfinalizer(renderer.shutdown)
-    return renderer
+    online = OnlineRenderer(
+        config.model_config,
+        renderer,
+        request_logger=None,
+        tool_parser=request.param,
+        enable_auto_tools=request.param is not None,
+    )
+    return OnlineDerenderer(online, response_role="bot")
 
 
-_CONTINUE_ASSISTANT = {"add_generation_prompt": False, "continue_final_message": True}
-
-
-@pytest.mark.parametrize("tool_parser", [None, "hermes"])
 @pytest.mark.parametrize(
-    ("role_renderer", "flags", "echo", "role", "echoed"),
+    ("add_generation_prompt", "echo", "role", "echoed"),
     [
-        ("hf", {"add_generation_prompt": True}, True, "bot", ""),
-        ("hf", _CONTINUE_ASSISTANT, False, "assistant", ""),
-        ("hf", _CONTINUE_ASSISTANT, True, "assistant", "1, 2,"),
-        ("deepseek_v41", {"continue_final_message": True}, True, "assistant", "1, 2,"),
+        (True, True, "bot", ""),
+        (False, False, "assistant", ""),
+        (False, True, "assistant", "1, 2,"),
     ],
-    indirect=["role_renderer"],
 )
 def test_derender_chat_role_and_echo_match_chat_completion(
-    tokenizer, role_renderer, tool_parser, flags, echo, role, echoed
+    tokenizer, role_derenderer, add_generation_prompt, echo, role, echoed
 ):
     """Batch /derender follows the renderer's continuation policy for role and echo."""
-    online = OnlineRenderer(
-        role_renderer.model_config,
-        role_renderer,
-        request_logger=None,
-        tool_parser=tool_parser,
-        enable_auto_tools=tool_parser is not None,
-    )
-    derenderer = OnlineDerenderer(online, response_role="bot")
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[
             {"role": "user", "content": "Count to five."},
             {"role": "assistant", "content": "1, 2,"},
         ],
+        add_generation_prompt=add_generation_prompt,
+        continue_final_message=not add_generation_prompt,
         echo=echo,
-        **flags,
     )
     response = GenerateTokensResponse.model_validate(
         _make_generate_response(
@@ -381,8 +375,8 @@ def test_derender_chat_role_and_echo_match_chat_completion(
         )
     )
 
-    (choice,), _, _ = derenderer._derender_chat(response, request)
-    (plain,), _, _ = derenderer._derender_chat(
+    (choice,), _, _ = role_derenderer._derender_chat(response, request)
+    (plain,), _, _ = role_derenderer._derender_chat(
         response, request.model_copy(update={"echo": False})
     )
 

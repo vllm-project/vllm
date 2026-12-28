@@ -54,12 +54,12 @@ class TestCase(NamedTuple):
 
 @pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
-async def test_closed_assistant_keeps_response_role():
-    """DeepSeek V4 closes the final assistant even on explicit continuation."""
+async def test_assistant_role_and_echo_follow_continuation():
+    """DeepSeek V4.1 only leaves the final assistant open on explicit continuation."""
     model = "vllm/tiny-random-LlamaForCausalLM"
     args = [
         "--tokenizer-mode",
-        "deepseek_v4",
+        "deepseek_v41",
         "--response-role",
         "bot",
         "--enable-scale-out",
@@ -70,58 +70,39 @@ async def test_closed_assistant_keeps_response_role():
         {"role": "user", "content": "Count."},
         {"role": "assistant", "content": prefix},
     ]
-    request = {
+    common = {
         "model": model,
         "messages": messages,
-        "add_generation_prompt": False,
-        "continue_final_message": True,
-        "echo": True,
         "temperature": 0,
         "max_tokens": 1,
     }
-    derender = {
-        "chat_request": request,
-        "generate_response": {"choices": [{"index": 0, "token_ids": [1234]}]},
-    }
+    closed = {**common, "echo": True, "add_generation_prompt": False}
+    continuation = {"echo": True, "continue_final_message": True}
+
+    def derender(chat_request):
+        return {
+            "chat_request": chat_request,
+            "generate_response": {"choices": [{"index": 0, "token_ids": [1234]}]},
+        }
+
     with RemoteOpenAIServer(model, args) as server:
         async with httpx.AsyncClient(base_url=server.url_for(""), timeout=30) as client:
-            for suffix, body in [
-                ("", request),
-                ("/batch", {**request, "messages": [messages]}),
-                ("/derender", derender),
+            for suffix, body, role in [
+                ("", closed, "bot"),
+                ("/batch", {**closed, "messages": [messages]}, "bot"),
+                ("/derender", derender(closed), "bot"),
+                ("/derender", derender(common | continuation), "assistant"),
             ]:
                 response = await client.post(f"/v1/chat/completions{suffix}", json=body)
                 assert response.status_code == 200, response.text
                 message = response.json()["choices"][0]["message"]
-                assert message["role"] == "bot"
-                assert not (message["content"] or "").startswith(prefix)
+                assert message["role"] == role
+                echoed = (message["content"] or "").startswith(prefix)
+                assert echoed == (role == "assistant")
 
-
-@pytest.mark.skip_rust_frontend("does not support --response-role")
-@pytest.mark.asyncio
-async def test_stream_echo_with_default_generation_prompt():
-    """DeepSeek V4.1 keeps the prefix open when only continuation is requested."""
-    model = "vllm/tiny-random-LlamaForCausalLM"
-    args = [
-        "--tokenizer-mode",
-        "deepseek_v41",
-        "--response-role",
-        "bot",
-        "--enforce-eager",
-    ]
-    prefix = "The answer is "
-    with RemoteOpenAIServer(model, args) as server:
-        async with server.get_async_client() as client:
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "user", "content": "Count."},
-                    {"role": "assistant", "content": prefix},
-                ],
-                extra_body={"continue_final_message": True, "echo": True},
-                temperature=0,
-                max_tokens=1,
-                stream=True,
+        async with server.get_async_client() as sdk:
+            stream = await sdk.chat.completions.create(
+                **common, extra_body=continuation, stream=True
             )
             deltas = [chunk.choices[0].delta async for chunk in stream if chunk.choices]
             assert deltas[0].role == "assistant"

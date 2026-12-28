@@ -526,69 +526,54 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
     assert response.metrics is None
 
 
-@pytest.fixture
-def role_renderer(mode, monkeypatch):
+_NO_PROMPT = {"add_generation_prompt": False}
+_CONTINUE = {"continue_final_message": True}
+_RAW_LAST = {"chat_template_kwargs": {"raw_last_assistant": True}}
+_RETRY = {"chat_template_kwargs": {"fallback_strategy": "reasoning_toolcall_retry"}}
+
+
+@pytest.mark.parametrize(
+    "mode, role, kwargs, expected",
+    [
+        ("hf", "user", {}, "bot"),
+        ("hf", "user", _NO_PROMPT, "user"),
+        ("cohere", "user", _NO_PROMPT, "bot"),
+        ("deepseek_v32", "user", {}, "bot"),
+        ("deepseek_v32", "user", _NO_PROMPT, "user"),
+        ("deepseek_v32", "assistant", _NO_PROMPT, "bot"),
+        ("deepseek_v32", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
+        ("deepseek_v32", "assistant", _CONTINUE, "assistant"),
+        ("deepseek_v4", "assistant", _NO_PROMPT | _CONTINUE, "bot"),
+        ("deepseek_v41", "user", {}, "bot"),
+        ("deepseek_v41", "user", _NO_PROMPT, "user"),
+        ("deepseek_v41", "assistant", _NO_PROMPT, "bot"),
+        ("deepseek_v41", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
+        ("deepseek_v41", "assistant", _CONTINUE, "assistant"),
+        ("ergo", "user", _NO_PROMPT, "bot"),
+        ("ergo", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
+        ("ergo", "assistant", _CONTINUE, "assistant"),
+        ("hy_v4", "assistant", _NO_PROMPT, "bot"),
+        ("hy_v4", "assistant", _NO_PROMPT | _RAW_LAST, "assistant"),
+        ("hy_v4", "user", _NO_PROMPT | _RAW_LAST, "bot"),
+        ("hy_v4", "assistant", _RAW_LAST, "assistant"),
+        ("hy_v4", "assistant", _RETRY, "assistant"),
+        ("kimi_k3", "user", _NO_PROMPT, "bot"),
+        ("mistral", "user", _NO_PROMPT, "bot"),
+        ("mistral", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
+        ("qwen4", "user", _NO_PROMPT, "bot"),
+    ],
+)
+def test_chat_response_role(mode, role, kwargs, expected, monkeypatch, request):
     if mode == "cohere":
         monkeypatch.setitem(sys.modules, "cohere_melody", ModuleType("cohere_melody"))
     config = create_test_vllm_config()
     renderer = RENDERER_REGISTRY.load_renderer(mode, config, tokenizer=None)
-    try:
-        yield OnlineRenderer(config.model_config, renderer, request_logger=None)
-    finally:
-        renderer.shutdown()
-
-
-@pytest.mark.parametrize(
-    "mode, role, flags, expected",
-    [
-        ("hf", "user", {}, "user"),
-        ("cohere", "user", {}, "bot"),
-        ("deepseek_v32", "user", {}, "user"),
-        ("deepseek_v32", "assistant", {}, "bot"),
-        ("deepseek_v32", "assistant", {"continue_final_message": True}, "assistant"),
-        ("deepseek_v4", "assistant", {"continue_final_message": True}, "bot"),
-        ("deepseek_v41", "user", {}, "user"),
-        ("deepseek_v41", "assistant", {}, "bot"),
-        ("deepseek_v41", "assistant", {"continue_final_message": True}, "assistant"),
-        ("ergo", "user", {}, "bot"),
-        ("ergo", "assistant", {"continue_final_message": True}, "assistant"),
-        ("hy_v4", "assistant", {}, "bot"),
-        ("hy_v4", "assistant", {"raw_last_assistant": True}, "assistant"),
-        ("hy_v4", "user", {"raw_last_assistant": True}, "bot"),
-        ("kimi_k3", "user", {}, "bot"),
-        ("mistral", "user", {}, "bot"),
-        ("mistral", "assistant", {"continue_final_message": True}, "assistant"),
-        ("qwen4", "user", {}, "bot"),
-    ],
-)
-def test_response_role_without_generation_prompt(role_renderer, role, flags, expected):
-    request = ChatCompletionRequest(messages=[{"role": role, "content": "prefix"}])
-    params = ChatParams(chat_template_kwargs={"add_generation_prompt": False, **flags})
-    assert role_renderer.get_chat_response_role(request, "bot", params) == expected
-
-
-@pytest.mark.parametrize(
-    "mode, kwargs, expected",
-    [
-        ("hf", {}, "bot"),
-        ("deepseek_v32", {"continue_final_message": True}, "assistant"),
-        ("deepseek_v41", {"continue_final_message": True}, "assistant"),
-        ("deepseek_v41", {}, "bot"),
-        ("ergo", {"continue_final_message": True}, "assistant"),
-        ("hy_v4", {"chat_template_kwargs": {"raw_last_assistant": True}}, "assistant"),
-        (
-            "hy_v4",
-            {"chat_template_kwargs": {"fallback_strategy": "reasoning_toolcall_retry"}},
-            "assistant",
-        ),
-    ],
-)
-def test_response_role_with_default_generation_prompt(role_renderer, kwargs, expected):
-    """A renderer can leave a prefix open despite the default generation prompt."""
-    request = ChatCompletionRequest(
-        messages=[{"role": "assistant", "content": "prefix"}], **kwargs
+    request.addfinalizer(renderer.shutdown)
+    online = OnlineRenderer(config.model_config, renderer, request_logger=None)
+    chat = ChatCompletionRequest(
+        messages=[{"role": role, "content": "prefix"}], **kwargs
     )
-    assert role_renderer.get_chat_response_role(request, "bot") == expected
+    assert online.get_chat_response_role(chat, "bot") == expected
 
 
 @pytest.mark.asyncio
