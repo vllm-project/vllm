@@ -235,12 +235,7 @@ class HYV4DecoderLayer(nn.Module):
                 if use_ihc_sequence_parallel
                 else tensor_model_parallel_all_reduce(attention_output)
             )
-        can_fuse_ihc_post_pre_rms_norm = (
-            triton_ihc_supported(attention_output)
-            and self.hc_attn_layer.hc_post.hpc_op is None
-            and self.hc_mlp_layer.hc_pre.hpc_op is None
-        )
-        if can_fuse_ihc_post_pre_rms_norm:
+        if triton_ihc_supported(attention_output):
             hidden_states, post_gates, residual = triton_ihc_post_pre_rms_norm(
                 attention_output,
                 residual,
@@ -625,6 +620,10 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        # TODO: Enable HYV4 EPLB on ROCm after integration and validation
+        # on AMD hardware.
+        if vllm_config.parallel_config.enable_eplb:
+            raise NotImplementedError("HYV4 EPLB is not supported on ROCm.")
         warn_if_aiter_triton_sparse_mla_disabled()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config

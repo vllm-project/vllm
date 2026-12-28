@@ -7,6 +7,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::response::sse::Event;
 use futures::{Stream, StreamExt as _};
 use serde::Serialize;
+use tracing::error;
 use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
 
@@ -30,6 +31,10 @@ pub(super) fn messages_stream(
         Ok(match event {
             Ok(event) => event.into_sse(),
             Err(error) => {
+                error!(
+                    error = %error.to_unsanitized_error_response().error.message,
+                    "Error in Messages stream"
+                );
                 Event::default().event("error").json(&AnthropicError::from(error).into_body())
             }
         })
