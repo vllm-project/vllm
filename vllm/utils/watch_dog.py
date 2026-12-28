@@ -93,13 +93,14 @@ class ThreadedWatchDog(WatchDog):
 
     @contextmanager
     def wait(self, timeout: int) -> Generator[None]:
-        self.timeout = timeout
+        prev_timeout = self.timeout
         self.feed()
+        self.timeout = timeout
         try:
             yield
         finally:
             self.feed()
-            self.timeout = self.timeout_cfg
+            self.timeout = prev_timeout
 
     @classmethod
     def register_handler(cls, handler) -> None:

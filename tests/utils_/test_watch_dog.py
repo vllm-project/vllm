@@ -105,6 +105,34 @@ def test_wait_restores_timeout_when_body_raises(tmp_path):
     assert wd.timeout == 60
 
 
+def test_wait_nested_restores_outer_timeout(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=60)
+    with wd.wait(300):
+        assert wd.timeout == 300
+        with wd.wait(120):
+            assert wd.timeout == 120
+        assert wd.timeout == 300
+        with pytest.raises(RuntimeError, match="boom"), wd.wait(10):
+            assert wd.timeout == 10
+            raise RuntimeError("boom")
+        assert wd.timeout == 300
+    assert wd.timeout == 60
+
+
+def test_wait_feeds_before_lowering_timeout(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=60)
+    observed: list[tuple[str, int]] = []
+    original_feed = wd.feed
+
+    def record_feed() -> None:
+        observed.append(("feed", wd.timeout))
+        original_feed()
+
+    with patch.object(wd, "feed", side_effect=record_feed), wd.wait(5):
+        assert wd.timeout == 5
+    assert observed == [("feed", 60), ("feed", 5)]
+
+
 def test_noop_watch_dog_wait_is_a_noop_context():
     wd = NoopWatchDog()
     with wd.wait(5) as value:
