@@ -164,6 +164,8 @@ class FlexibleArgumentParser(ArgumentParser):
         "Additionally, list elements can be passed individually using +:\n"
         '   --json-arg \'{"key4": ["value3", "value4", "value5"]}\'\n'
         "   --json-arg.key4+ value3 --json-arg.key4+='value4,value5'\n\n"
+        "Both forms can be combined; individual keys are applied on top of the "
+        "JSON string.\n\n"
     )
     _search_keyword: str | None = None
 
@@ -491,6 +493,27 @@ class FlexibleArgumentParser(ArgumentParser):
                 delete.add(i)
         # Filter out the dict args we set to None
         processed_args = [a for i, a in enumerate(processed_args) if i not in delete]
+
+        # Apply dotted keys on top of the JSON value given for the same argument
+        merged_args = dict[str, dict[str, Any]]()
+        for i, processed_arg in enumerate(processed_args):
+            key, has_value, value_str = processed_arg.partition("=")
+            if key not in dict_args:
+                continue
+            if not has_value:
+                value_str = "".join(processed_args[i + 1 : i + 2])
+            try:
+                json_value = json.loads(value_str)
+            except json.decoder.JSONDecodeError:
+                json_value = None
+            if isinstance(json_value, dict):
+                overwritten = recursive_dict_update(json_value, dict_args[key])
+                duplicates |= {f"{key}.{d}" for d in overwritten}
+                merged_args[key] = json_value
+            else:
+                duplicates.add(key)
+        dict_args.update(merged_args)
+
         if duplicates:
             logger.warning("Found duplicate keys %s", ", ".join(duplicates))
 

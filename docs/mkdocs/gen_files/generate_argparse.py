@@ -324,6 +324,8 @@ Additionally, list elements can be passed individually using `+`:
 - `--json-arg '{"key4": ["value3", "value4", "value5"]}'`
 - `--json-arg.key4+ value3 --json-arg.key4+='value4,value5'`
 
+Both forms can be combined; individual keys are applied on top of the JSON string.
+
 """
 
 # Argument sections filled into `gen:` markers on handwritten pages
