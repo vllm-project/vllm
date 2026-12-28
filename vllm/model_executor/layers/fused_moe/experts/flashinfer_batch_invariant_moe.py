@@ -239,7 +239,8 @@ def _scheme_from_quant_config(
     )
 
 
-def _check_static_shape_078(
+# Static shape check until FlashInfer >= 0.7.9 adds ExpertConfig.hidden_size.
+def _check_static_shape(
     mode: str,
     arch: int,
     moe_config: FusedMoEConfig,
@@ -793,9 +794,7 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
         try:
             _, _, mode = _fi_quant_and_backend(weight_key, activation_key)
             _ = flashinfer_bi_activation(moe_config.activation, act_cfg)
-            _check_static_shape_078(
-                mode, arch, moe_config, moe_config.activation.is_gated
-            )
+            _check_static_shape(mode, arch, moe_config, moe_config.activation.is_gated)
         except Exception as exc:
             return False, str(exc)
         return True, None
