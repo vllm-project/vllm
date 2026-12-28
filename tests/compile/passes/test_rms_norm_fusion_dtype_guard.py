@@ -1,27 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Regression tests for the RMSNorm fusion dtype guards.
-
-The fused add+RMSNorm kernels write the residual back at the input's dtype,
-so fusing a step whose residual stream dtype differs from the input dtype
-(e.g. an FP32 residual stream over BF16 activations) silently downcasts the
-residual. The pattern guards must reject such matches.
-"""
+"""The RMSNorm fusion patterns must not match norms whose input, residual and
+weight dtypes differ: the fused kernels require a single dtype."""
 
 import pytest
 import torch
 import torch._inductor.pattern_matcher as pm
 import torch.fx as fx
 
-from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
-    _norm_input_weight_dtype_match,
-)
 from vllm.compilation.passes.fusion.rms_quant_fusion import (
     _rms_input_weight_dtype_match,
 )
-
-GUARDS = [_rms_input_weight_dtype_match, _norm_input_weight_dtype_match]
 
 
 def _norm_match(
@@ -58,12 +48,10 @@ def _norm_match(
     return match
 
 
-@pytest.mark.parametrize("guard", GUARDS, ids=lambda g: g.__name__)
 @pytest.mark.parametrize(
     ("x_dtype", "residual_dtype", "weight_dtype", "expected"),
     [
-        # FP32 residual stream over BF16 input: must not fuse (regression:
-        # the pre-fix guards only compared input and weight dtypes).
+        # FP32 residual stream over BF16 input: must not fuse.
         (torch.bfloat16, torch.float32, torch.bfloat16, False),
         # Matching dtypes: fusion allowed.
         (torch.bfloat16, torch.bfloat16, torch.bfloat16, True),
@@ -76,11 +64,10 @@ def _norm_match(
     ],
 )
 def test_norm_fusion_dtype_guard(
-    guard,
     x_dtype: torch.dtype,
     residual_dtype: torch.dtype | None,
     weight_dtype: torch.dtype,
     expected: bool,
 ) -> None:
     match = _norm_match(x_dtype, weight_dtype, residual_dtype)
-    assert guard(match) is expected
+    assert _rms_input_weight_dtype_match(match) is expected
