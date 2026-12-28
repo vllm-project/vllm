@@ -79,8 +79,13 @@ def ref_dynamic_per_tensor_fp8_quant(
     # rounding errors.
 
     x_max = as_float32_tensor(x.abs().max())
-    ref_scale = x_max / fp8_max
-    ref_iscale = one / ref_scale
+    min_scaling_factor = one / (fp8_max * as_float32_tensor(512.0))
+    ref_scale = torch.where(
+        x_max > 0, (x_max / fp8_max).clamp(min=min_scaling_factor), x_max / fp8_max
+    )
+    ref_iscale = torch.where(
+        ref_scale == 0, torch.zeros_like(ref_scale), one / ref_scale
+    )
     ref_out = (
         (as_float32_tensor(x) * ref_iscale)
         .clamp(fp8_traits_min, fp8_traits_max)
