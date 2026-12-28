@@ -76,6 +76,9 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # This group's layer names on each pipeline stage, by PP rank. Empty with
+    # one stage.
+    stage_layer_names: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,8 +130,6 @@ class OffloadingParallelConfig:
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
-    # Number of layers with KV in each pipeline stage, by PP rank.
-    layers_per_stage: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
