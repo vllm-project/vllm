@@ -129,6 +129,7 @@ Set these options in `kv_connector_extra_config`:
 | --- | --- | --- |
 | `load_async` | `true` | Load in the background while the request waits. Models with Mamba-style or sparse-attention indexer layers always load asynchronously, since those layers read restored state before a synchronous load could have landed. |
 | `lookup_async` | `false` | Look up the pool off the scheduler thread; the request waits until the lookup completes. |
+| `enable_lookup_metrics` | `false` | Collect prefix lookup timings and, in embedded mode, per-rank RPC timings. |
 | `kv_event_max_objects` | `65536` | Maximum objects tracked for KV events. When full, new stored-object notifications are suppressed until tracked objects leave the pool. Storage and lookup continue normally. |
 | `enable_lookup` | `true` | Restore from the pool. With `false` the connector only stores. |
 | `save_decode_cache` | `false` | Also store blocks produced by decoding. Does not apply with `lazy_offload`. |
@@ -144,6 +145,32 @@ examples above. An object can be evicted between lookup and load; the default
 `fail` policy fails the request instead of recomputing it.
 
 With `kv_role: "kv_consumer"` the connector only restores and never stores.
+
+### Prefix lookup cost
+
+Set `enable_lookup_metrics` in `kv_connector_extra_config` to enable these
+Python and Rust Prometheus counters. Each series first appears when a lookup
+finishes. Both exporters use the engine and model labels.
+
+| Counter | What it measures |
+| --- | --- |
+| `vllm:umbp_lookup_calls_total` | Nonempty prefix lookups, including misses and failed attempts. Both rank phases count as one lookup. |
+| `vllm:umbp_lookup_seconds_total` | Wall time from entering the rank lookup until it returns or raises. |
+| `vllm:umbp_lookup_cpu_seconds_total` | CPU time used by the calling thread over the same interval. |
+| `vllm:umbp_lookup_rpc_calls_total` | Embedded socket requests sent or attempted, grouped by target `rank`. |
+| `vllm:umbp_lookup_rpc_seconds_total` | Wall time in those calls, from opening the socket through decoding the response or failure. |
+
+Use `mode="sync"` to see how long the scheduler thread spends inside
+lookups, including both computation and waiting. With `mode="async"`, the
+lookup runs on a background thread. Its wall time can overlap other lookups.
+Neither mode includes building keys, executor queueing, polling, store
+residency checks or KV event reconciliation.
+
+RPCs share the lookup's `mode` and are already included in its wall time.
+The `rank` label identifies a worker in the engine, for example
+`tp1:pcp0:dcp0:pp0`. A first-rank miss can skip the other ranks.
+Standalone mode queries a shared server and emits only the lookup counters.
+Each statistics snapshot drains finished lookups together with their RPCs.
 
 ## DeepSeek-V4 on ROCm
 
