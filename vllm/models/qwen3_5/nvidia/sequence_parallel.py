@@ -12,9 +12,11 @@ from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.models.common.ops.sequence_parallel import (
+    _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK,
     _has_fused_all_gather_matmul,
     is_sequence_parallel_active,
 )
+from vllm.utils.math_utils import cdiv
 
 
 class CudaSPFusion(NamedTuple):
@@ -99,9 +101,13 @@ class ResidualSPModelMixin:
     def _is_residual_sp_active(self, num_tokens: int) -> bool:
         """Decide whether this forward runs residual SP."""
         active = is_sequence_parallel_active(
-            self.use_residual_sequence_parallel,
+            self.use_residual_sequence_parallel and self.residual_sp_fusion.ag_gemm,
             num_tokens,
             self.residual_sp_min_tokens,
+        )
+        active = active and (
+            cdiv(num_tokens, get_tp_group().world_size)
+            >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
         )
         if active and is_forward_context_available():
             active = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
