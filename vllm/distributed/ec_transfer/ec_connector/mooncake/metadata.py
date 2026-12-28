@@ -10,9 +10,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    TensorSpec,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 
 
 @dataclass(slots=True)
@@ -52,6 +50,7 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     # Loaded for requests that finished unscheduled; the worker drops them.
     dropped: list[str] = field(default_factory=list)
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
+    collect_stats: bool = True
 
 
 @dataclass
