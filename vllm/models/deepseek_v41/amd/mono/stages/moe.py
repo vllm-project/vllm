@@ -117,7 +117,6 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
 )
 from vllm.models.deepseek_v41.amd.mono.common.sync import (
     SHARED_FLUSH,
-    WAIT_SPIN_LIMIT,
     dense_poll,
     dense_put,
     flag_error,
@@ -127,7 +126,10 @@ from vllm.models.deepseek_v41.amd.mono.common.sync import (
     publish,
     sreg,
 )
-from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_MOE_UG_FLAGS
+from vllm.models.deepseek_v41.amd.mono.common.waits import (
+    WAIT_ERR_MOE_UG_FLAGS,
+    WAIT_SPIN_LIMIT,
+)
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART
 

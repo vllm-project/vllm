@@ -32,13 +32,10 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
 from vllm.models.deepseek_v41.amd.mono.common.waits import (
     WAIT_ERR_DENSE_POLL,
     WAIT_ERR_UNCLASSIFIED,
+    WAIT_SPIN_LIMIT,
 )
 
 POLL_MAX = 12  # mailbox specs polled per batch (bounds live registers)
-# Re-polls of a tagged hand-off before the wait sets the sticky error word.
-# The same bound as K1's index-projection part wait (stages/ixp.py:52): long
-# enough for a rank's first launch of a width, short of the GPU hang timeout.
-WAIT_SPIN_LIMIT = 1 << 22
 
 
 @traced

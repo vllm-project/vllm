@@ -22,7 +22,11 @@ from flydsl.expr.typing import T, as_ir_value
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, mfma_bf16_k32
 from ..common.plan import BLOCKS, THREADS, WAVES  # noqa: F401 (re-exported)
-from ..common.waits import WAIT_ERR_K2_BACK_MAILBOX, WAIT_ERR_UNCLASSIFIED
+from ..common.waits import (
+    WAIT_ERR_K2_BACK_MAILBOX,
+    WAIT_ERR_UNCLASSIFIED,
+    WAIT_SPIN_LIMIT,
+)
 
 # gfx95x cache policy bits (LLVM CPol): SC0 = 1, SC1 = 16, NT = 2. SC1 alone is
 # device scope (past the per-XCD L2s); NT streams data read once.
@@ -36,9 +40,6 @@ UNIT_SCALE = 127  # E8M0 code of 1.0
 FLT_MIN = 1.1754943508222875e-38
 
 POLL_MAX = 12  # mailbox pairs polled a batch
-# Re-polls of a tagged hand-off before the wait sets the runner's sticky error
-# word; the same bound as common.sync.WAIT_SPIN_LIMIT.
-WAIT_SPIN_LIMIT = 1 << 22
 
 
 def traced(fn):

@@ -12,6 +12,10 @@ The codes are small positive integers because they are written by traced
 FlyDSL and Triton code as an Int32 constant. 0 means no wait timed out.
 """
 
+# Re-polls before a tagged wait gives up: minutes, as `sync.DENSE_SPIN_LIMIT`,
+# since ranks can be that far apart while each compiles a width's kernels.
+WAIT_SPIN_LIMIT = (1 << 31) - 1
+
 WAIT_ERR_NONE = 0
 WAIT_ERR_UNCLASSIFIED = 99
 
