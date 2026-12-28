@@ -198,13 +198,46 @@ def test_policy_process_timeout_includes_blocked_request_send():
 
 def test_policy_process_timeout_includes_partial_response():
     """Read readiness does not imply that the entire response has arrived."""
-    from vllm.distributed.eplb.policy_process import _receive
+    from vllm.distributed.eplb.policy_process import _receive_object
 
     reader, writer = socket.socketpair()
     with reader, writer:
         writer.sendall(struct.pack("!Q", 1024) + b"partial")
         with pytest.raises(TimeoutError):
-            _receive(reader, time.monotonic() + 0.1)
+            _receive_object(reader, time.monotonic() + 0.1)
+
+
+def test_policy_process_out_of_band_cpu_tensors_under_inference_mode():
+    from vllm.distributed.eplb import policy_process as pp
+
+    base = torch.arange(24, dtype=torch.int32)
+    dup = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
+    cases = {
+        "scalar": torch.tensor(7, dtype=torch.int64),
+        "empty": torch.empty((0, 4), dtype=torch.float32),
+        "bool": torch.tensor([True, False, True]),
+        "bf16": dup,
+        "bf16_dup": dup,
+        "offset": base[5:13],
+        "stepped_singleton": base[2:3:3],
+        "transposed": base.view(4, 6).t(),
+        "grad": torch.tensor([1.0, 2.0], requires_grad=True),
+    }
+    sender, reader = socket.socketpair()
+    with sender, reader, torch.inference_mode():
+        meta, tensors = pp._dumps_object(cases)
+        assert len(tensors) == 7
+        deadline = time.monotonic() + 5
+        pp._send_frames(sender, meta, tensors, deadline)
+        got = pp._receive_object(reader, deadline)
+    assert got["bf16"] is got["bf16_dup"]
+    assert got["grad"].requires_grad
+    for key, expected in cases.items():
+        assert torch.equal(got[key], expected)
+        assert got[key].dtype == expected.dtype
+        assert not got[key].is_inference()
+    base.resize_(32)
+    assert base.shape == (32,)
 
 
 class _OwnerDeathPolicy(DefaultEplbPolicy):
@@ -292,6 +325,20 @@ def test_policy_process_runs_persistently_inside_daemon_worker():
         if worker.is_alive():
             worker.terminate()
         worker.join(timeout=10)
+
+
+def test_policy_process_reports_request_unpickle_error():
+    class UnreadableStats(EplbStats):
+        def __setstate__(self, state):
+            raise AttributeError("cannot restore stats")
+
+    with (
+        closing(EplbPolicyProcess(DefaultEplbPolicy())) as process,
+        pytest.raises(
+            EplbPolicyProcessError, match="AttributeError: cannot restore stats"
+        ),
+    ):
+        process.rebalance_experts(UnreadableStats(torch.ones(1, 4), 4, 1, 1, 1))
 
 
 def test_policy_process_reports_policy_exception():
