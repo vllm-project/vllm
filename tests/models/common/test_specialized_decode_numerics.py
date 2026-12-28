@@ -379,10 +379,9 @@ def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
 
 
 def test_an_adapter_that_does_not_name_its_package_is_refused_at_import():
-    """`package` is what tells a static check which specialized decodes have
-    an adapter, so an adapter that omits it would read as covering nothing
-    while still passing. Inheriting one silently is the same problem, so the
-    declaration has to be on the subclass itself."""
+    """All three have to be on the subclass itself. Inheriting them silently
+    collects the adapter under another decode's widths and counts it as
+    covering another decode's package."""
     for missing in ("package", "widths", "max_width"):
         body = {"package": None, "widths": WIDTHS, "max_width": MAX_WIDTH}
         del body[missing]
@@ -407,13 +406,8 @@ def test_an_adapter_naming_a_package_that_does_not_exist_is_refused_at_import():
 
 def test_a_real_package_is_accepted_from_the_layout_ci_actually_runs():
     """The `package` check has to pass where CI runs it, not only in a
-    checkout.
-
-    `docker/Dockerfile.rocm` copies the tree with `--exclude=vllm` and puts the
-    package under `/vllm-workspace/src`, so `/vllm-workspace/vllm` does not
-    exist and rooting the check at this file alone would reject every correct
-    `package` the moment CI imports one. Hence two roots, the checkout and the
-    directory `vllm` imports from: both have to be real, and one of them has to
+    checkout, where `vllm/` is not beside `tests/` at all. `package_roots` says
+    why there are two roots; here both have to be real and one of them has to
     contain a package that exists."""
     roots = N.package_roots()
     assert roots, "no root at all would make the check vacuous"
@@ -444,11 +438,8 @@ def test_a_real_package_is_accepted_from_the_layout_ci_actually_runs():
 
 def test_the_suite_runs_every_check_it_has_rather_than_a_written_list():
     """A multi-GPU adapter reaches the suite through `check_all`, not through
-    collection, so what it runs has to be read off the class.
-
-    A written list of check names is the failure this prevents: it stays green
-    while running one fewer check than the suite has, and the static gate goes
-    on reporting the package covered."""
+    collection, so what it runs has to be read off the class rather than
+    written down; `checks` says what a written list costs."""
     declared = set(N.DecodeNumerics.checks())
     expected = {
         name
@@ -485,11 +476,10 @@ def test_the_suite_runs_every_check_it_has_rather_than_a_written_list():
 
 
 def test_a_check_that_skips_itself_does_not_end_the_walk():
-    """Outside collection a skip is an exception, so a check the spec does not
-    have (a decode with no router) would otherwise end the worker's suite where
-    it stands, and every check after it in `dir`'s order would go unrun with
-    nothing saying so. The skipped one is left out of the count, so a caller
-    asserting on how many ran still notices."""
+    """A check the spec does not have (a decode with no router) skips itself,
+    which outside collection is an exception like any other. The walk goes on
+    and the skipped check is left out of the count, so a caller asserting on
+    how many ran still notices."""
     ran: list[str] = []
 
     class Skipping(N.DecodeNumerics):
@@ -545,8 +535,7 @@ def test_a_spec_that_sweeps_other_widths_than_its_class_declares_is_rejected():
 def test_a_class_that_collects_fewer_widths_than_the_spec_sweeps_is_rejected():
     """The drift membership alone cannot see: every width the class collects is
     one the spec sweeps, so each id passes, while the widths only the spec names
-    are never run. The class is what pytest parametrizes, so those are widths
-    the kernel merges to in production with nothing asserted about them."""
+    are never run at all."""
 
     class Narrow(N.DecodeNumerics):
         package = None
@@ -632,14 +621,9 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
 
 def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
     """`max_undetermined` caps how often the excusal is *used*, not how often
-    it is available.
-
-    A row whose score bounds overlap but whose experts match the reference
-    costs the comparison nothing, and charging it would turn the cap into a
-    statement about the width of the bound. At the sweep's small widths that is
-    not a rate a spec can honestly declare: one such row at a width of five is
-    a fifth of the sample, so every adapter would have to raise
-    `max_undetermined` to 0.2 to survive a seed that produced one."""
+    it is available: a row whose score bounds overlap but whose experts match
+    the reference costs the comparison nothing. `DecodeSpec.max_undetermined`
+    says why charging it anyway is not a rate a spec could honestly declare."""
     spec = SyntheticDecode()
     inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
     routing = spec.route(inputs)
@@ -667,13 +651,11 @@ def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
 
 
 def test_a_score_bound_wide_enough_to_excuse_everything_is_rejected():
-    """The cap that holds the score bound down from above.
-
-    `max_undetermined` cannot do it: widen the declared scores without limit
-    and a correct kernel still picks what the reference picks, so nothing is
-    excused and that cap stays satisfied at 0.0. `admissible` cannot either,
-    because a wider bound only admits more. So a declaration could claim scores
-    it has no right to and stay green on everything else in the suite."""
+    """The cap that holds the score bound down from above. Nothing else in the
+    suite can: widen the declared scores without limit and a correct kernel
+    still picks what the reference picks, so `max_undetermined` stays satisfied
+    at 0.0 and `admissible` only gets easier. Each step of that is asserted
+    below before the rejection is."""
     spec = SyntheticDecode()
     inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
     routing = spec.route(inputs)
