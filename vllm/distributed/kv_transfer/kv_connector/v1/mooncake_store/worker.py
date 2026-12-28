@@ -2955,6 +2955,12 @@ class LookupState:
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
     result: MooncakeLookupResult | None = None
+    # Return a fallback 0 instead of None while a post-expiry retry is pending
+    # so the scheduler does not skip past the waiting head request.
+    fallback_on_pending: bool = False
+    # Deferred retry payload after a queued async expiry, cleared on allocation
+    # (discard) or launched at step end (retry_expired) / next lookup.
+    retry_args: tuple[int, list[BlockHash]] | None = None
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._mark_completed)
@@ -3021,13 +3027,19 @@ class LookupKeyClient:
         )
         self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 2.0)
 
-    def _wait_for_socket(self, event: int, deadline: float) -> None:
+    def _wait_for_socket(
+        self, event: int, deadline: float, *, before_send: bool = False
+    ) -> None:
         remaining_ms = int((deadline - time.monotonic()) * 1000)
-        if remaining_ms <= 0 or not self.socket.poll(remaining_ms, event):
+        if remaining_ms <= 0:
+            if before_send:
+                raise self._LookupExpired("Mooncake lookup expired while queued")
+            raise TimeoutError("Mooncake lookup timed out")
+        if not self.socket.poll(remaining_ms, event):
             raise TimeoutError("Mooncake lookup timed out")
 
     def _request(self, frames: Sequence[bytes], deadline: float) -> bytes:
-        self._wait_for_socket(zmq.POLLOUT, deadline)
+        self._wait_for_socket(zmq.POLLOUT, deadline, before_send=True)
         self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
         while True:
             self._wait_for_socket(zmq.POLLIN, deadline)
@@ -3040,7 +3052,8 @@ class LookupKeyClient:
     def _lookup(
         self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
     ) -> MooncakeLookupResult:
-        if time.monotonic() >= deadline:
+        # _wait_for_socket rounds down to whole ms, so < 1 ms left cannot send.
+        if deadline - time.monotonic() < 0.001:
             raise self._LookupExpired("Mooncake lookup expired while queued")
         hash_len = len(block_hashes[0]) if block_hashes else 0
         all_frames = (
@@ -3063,6 +3076,7 @@ class LookupKeyClient:
         now = time.monotonic()
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
+        fallback_on_pending = False
         if state is not None and (
             state.signature != signature
             or (
@@ -3072,6 +3086,10 @@ class LookupKeyClient:
         ):
             self.discard(req_id)
             state = None
+        elif state is not None and state.retry_args is not None:
+            self.discard(req_id)
+            state = None
+            fallback_on_pending = non_block
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
@@ -3083,12 +3101,13 @@ class LookupKeyClient:
                 ),
                 signature=signature,
                 deadline=deadline,
+                fallback_on_pending=fallback_on_pending,
             )
             self._lookups[req_id] = state
         if state.result is None:
             remaining_s = state.deadline - time.monotonic()
             if non_block and not state.future.done() and remaining_s > 0:
-                return None
+                return MooncakeLookupResult(0) if state.fallback_on_pending else None
             try:
                 state.result = state.future.result(timeout=max(0, remaining_s))
                 self.circuit_breaker.record_success()
@@ -3097,9 +3116,10 @@ class LookupKeyClient:
                 # store; cancel() is True only if the lookup never started.
                 if isinstance(e, self._LookupExpired) or state.future.cancel():
                     logger.debug("Mooncake lookup expired for %s", req_id)
-                    # Drop queued expiries instead of caching a synthetic 0
-                    # miss so waiting requests retry once the queue drains.
-                    self.discard(req_id)
+                    if non_block:
+                        state.retry_args = (num_tokens, list(block_hashes))
+                    else:
+                        self.discard(req_id)
                     return MooncakeLookupResult(0)
                 self.circuit_breaker.record_failure()
                 logger.error("Mooncake lookup failed for %s: %s", req_id, e)
@@ -3108,6 +3128,33 @@ class LookupKeyClient:
         if not non_block:
             self.discard(req_id)
         return result
+
+    def retry_expired(self) -> None:
+        """Start background retries for waiting requests whose async lookups
+        expired in the queue on the current scheduler step."""
+        now = time.monotonic()
+        for req_id, state in list(self._lookups.items()):
+            if state.retry_args is None:
+                continue
+            num_tokens, block_hashes = state.retry_args
+            state.retry_args = None
+            if not self.circuit_breaker.allow():
+                self.discard(req_id)
+                continue
+            deadline = now + self._lookup_timeout_s
+            try:
+                future = self.executor.submit(
+                    self._lookup, num_tokens, block_hashes, deadline
+                )
+            except RuntimeError:  # executor shut down
+                self.discard(req_id)
+                continue
+            self._lookups[req_id] = LookupState(
+                future=future,
+                signature=state.signature,
+                deadline=deadline,
+                fallback_on_pending=True,
+            )
 
     def prefetch(
         self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]

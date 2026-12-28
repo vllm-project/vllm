@@ -1114,6 +1114,26 @@ def test_admission_lookup_is_discarded_on_preemption():
     assert scheduler.client.discarded == [request.request_id]
 
 
+def test_build_connector_meta_triggers_retry_expired_when_async():
+    scheduler = _make_bare_scheduler()
+    scheduler.lookup_async = True
+    retried = 0
+
+    def _retry_expired() -> None:
+        nonlocal retried
+        retried += 1
+
+    scheduler.client = SimpleNamespace(
+        discard=lambda *_: None, retry_expired=_retry_expired
+    )
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert retried == 1
+
+    scheduler.lookup_async = False
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert retried == 1
+
+
 def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
     # The worker re-derives a full external hit below the request end on an
     # existing boundary, so the scheduler receives the usable aligned hit.

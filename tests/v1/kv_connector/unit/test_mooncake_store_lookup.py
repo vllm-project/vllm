@@ -249,7 +249,7 @@ def test_cached_hit_does_not_reset_newer_failures(
 
 
 @pytest.mark.parametrize("mode", ["async", "prefetch", "started_late"])
-def test_expired_async_lookup_does_not_cache_miss(
+def test_expired_async_lookup_retries_without_returning_none(
     lookup_service: tuple[worker.LookupKeyClient, zmq.Socket], mode: str
 ) -> None:
     client, peer = lookup_service
@@ -273,6 +273,9 @@ def test_expired_async_lookup_does_not_cache_miss(
                 threading.Event().wait(LOOKUP_TIMEOUT_S + 0.1)
                 release_executor.set()
                 client.executor.submit(lambda: None).result(timeout=5)
+                # Re-block the executor so the deferred retry stays pending.
+                release_executor.clear()
+                client.executor.submit(release_executor.wait)
                 result = client.lookup("queued", 128, [], non_block=True)
                 assert result is not None
             else:
@@ -282,18 +285,89 @@ def test_expired_async_lookup_does_not_cache_miss(
             assert result.hit_length == 0
             assert not client.circuit_breaker.is_open
 
-            # Retrying the same waiting request within lookup_prefetch_ttl_s
-            # must query the store rather than return a cached synthetic miss.
+            # Launch the background retry at step end; while it is still
+            # pending, lookup() must return 0 (not None) so the waiting head
+            # request is not skipped over.
+            client.retry_expired()
+            pending = client.lookup("queued", 128, [], non_block=True)
+            assert pending is not None
+            assert pending.hit_length == 0
+
+            # Once the queue drains and the retry finishes, the waiting request
+            # observes the real hit immediately on its next poll.
             release_executor.set()
-            result = requests.submit(_resolve_lookup, client, "queued", "async").result(
-                5
-            )
+            client.executor.submit(lambda: None).result(timeout=5)
+            result = client.lookup("queued", 128, [], non_block=True)
+            assert result is not None
             assert result.hit_length == 32
         finally:
             release_executor.set()
             server.join(10)
     assert not server.is_alive()
     assert not errors
+
+
+def test_expired_async_lookup_discard_skips_retry_and_direct_poll_retries(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    release_executor = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+        except Exception as exc:
+            errors.append(exc)
+
+    client.executor.submit(release_executor.wait)
+    server = threading.Thread(target=serve)
+    server.start()
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        try:
+            # 1) Allocated on the expired step: discard() clears retry_args so
+            # retry_expired() emits no wasted RPC.
+            res = requests.submit(_resolve_lookup, client, "allocated", "async").result(
+                5
+            )
+            assert res.hit_length == 0
+            client.discard("allocated")
+            client.retry_expired()
+
+            # 2) Without calling retry_expired(), polling lookup() directly
+            # still launches the retry while returning 0 (not None) on pending.
+            res = requests.submit(_resolve_lookup, client, "direct", "async").result(5)
+            assert res.hit_length == 0
+            pending = client.lookup("direct", 128, [], non_block=True)
+            assert pending is not None
+            assert pending.hit_length == 0
+
+            release_executor.set()
+            client.executor.submit(lambda: None).result(timeout=5)
+            hit = client.lookup("direct", 128, [], non_block=True)
+            assert hit is not None
+            assert hit.hit_length == 32
+            assert not peer.poll(50)
+        finally:
+            release_executor.set()
+            server.join(10)
+    assert not server.is_alive()
+    assert not errors
+
+
+def test_lookup_picked_up_in_its_last_ms_counts_as_expired(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    with pytest.raises(client._LookupExpired):
+        client._lookup(128, [], time.monotonic() + 0.0009)
+    with pytest.raises(client._LookupExpired):
+        client._wait_for_socket(
+            zmq.POLLOUT, time.monotonic() + 0.0005, before_send=True
+        )
+    assert not peer.poll(100)  # nothing was sent
+    assert not client.circuit_breaker.is_open
 
 
 @pytest.mark.parametrize("lookup_service", [3], indirect=True)
