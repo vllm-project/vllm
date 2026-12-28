@@ -6,9 +6,11 @@ import pytest
 import torch
 from transformers import SiglipVisionConfig
 
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.paddleocr_vl import (
     PaddleOCRVLForConditionalGeneration,
     SiglipVisionTransformer,
+    _try_embed_decode,
 )
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -17,6 +19,7 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -252,3 +255,47 @@ def test_paddleocr_vision_rope(default_vllm_config, dist_init):
         torch.testing.assert_close(actual[key], ref[key], atol=2e-7, rtol=2e-7)
         if current_platform.is_cuda():
             assert actual[key].stride(1) == 3 * config.hidden_size
+
+
+@torch.inference_mode()
+def test_paddleocr_decode_reuses_padded_buffer():
+    layer = VocabParallelEmbedding(64, 8, params_dtype=torch.bfloat16, disable_tp=True)
+    layer.get_parameter("weight").copy_(torch.arange(512).view(64, 8))
+    buffers = InputBuffers(4, 4, torch.device("cpu"))
+    out = torch.full((8, 8), -1, dtype=torch.bfloat16)
+    for ids in ([0, 63, 7, 7], [63], [2, 0, 2]):
+        n = len(ids)
+        batch = InputBatch.make_dummy(
+            n, 4, buffers, uniform_token_count=1, is_padding=False
+        )
+        batch.input_ids[:n] = torch.tensor(ids, dtype=torch.int32)
+        batch.is_padding[n:] = True
+        batch.input_ids[n:] = -1
+        expected = out.clone()
+        expected[:n] = layer(batch.input_ids[:n])
+
+        result = _try_embed_decode(layer, batch, out)
+        assert result is not None and result.data_ptr() == out.data_ptr()
+        assert torch.equal(result, expected[:4])
+        assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("is_prefill,num_tokens", [(True, 1), (False, 2)])
+@torch.inference_mode()
+def test_paddleocr_decode_rejects_non_decode_batches(is_prefill, num_tokens):
+    layer = VocabParallelEmbedding(64, 8, params_dtype=torch.bfloat16, disable_tp=True)
+    buffers = InputBuffers(1, 2, torch.device("cpu"))
+    batch = InputBatch.make_dummy(1, num_tokens, buffers, is_prefill=is_prefill)
+    out = torch.full((2, 8), -1, dtype=torch.bfloat16)
+    assert _try_embed_decode(layer, batch, out) is None
+    assert torch.all(out == -1)
+
+
+@torch.inference_mode()
+def test_paddleocr_decode_does_not_bypass_embedding_hooks():
+    layer = VocabParallelEmbedding(64, 8, params_dtype=torch.bfloat16, disable_tp=True)
+    batch = InputBatch.make_dummy(1, 1, InputBuffers(1, 1, torch.device("cpu")))
+    out = torch.full((1, 8), -1, dtype=torch.bfloat16)
+    with layer.register_forward_hook(lambda m, args, output: output + 1):
+        assert _try_embed_decode(layer, batch, out) is None
+    assert torch.all(out == -1)

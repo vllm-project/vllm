@@ -55,6 +55,10 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.common import (
     ApplyRotaryEmb,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -86,6 +90,9 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphConfig,
     EncoderCudaGraphReplayBuffers,
 )
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.states import RequestState
 
 from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
 from .interfaces import (
@@ -97,6 +104,7 @@ from .interfaces import (
 from .kimi_k25_vit import build_image_merge_gather_idx
 from .module_mapping import MultiModelKeys
 from .siglip import SiglipMLP
+from .transformers.base import Base as TransformersBase
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -1031,6 +1039,20 @@ class PaddleOCRVLForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
+        if (
+            current_platform.is_cuda()
+            and vllm_config.parallel_config.world_size_across_dp == 1
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and not vllm_config.is_mm_encoder_only
+            and not vllm_config.model_config.enable_prompt_embeds
+            and quant_config is None
+            and vllm_config.lora_config is None
+            and vllm_config.speculative_config is None
+            and not vllm_config.offload_config.uva.cpu_offload_gb
+            and not vllm_config.offload_config.prefetch.offload_group_size
+        ):
+            self.get_model_state_cls = _get_paddleocr_model_state_cls
+
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
@@ -1384,3 +1406,76 @@ class PaddleOCRVLForConditionalGeneration(
         # the connector forward when spatial_merge_size changes.
         merge_size = self.mlp_AR.merge_kernel_size[0]
         return num_mm_embeds * merge_size**2, num_mm_embeds
+
+
+def _try_embed_decode(
+    layer: nn.Module, batch: InputBatch, out: torch.Tensor
+) -> torch.Tensor | None:
+    n = batch.num_tokens
+    # A one-token prompt tail can still contain an image placeholder.
+    if (
+        batch.has_prefill
+        or batch.pcp is not None
+        or batch.num_draft_tokens
+        or not 0 < n == batch.num_reqs
+        or batch.input_ids.dtype != torch.int32
+        or not torch.is_inference_mode_enabled()
+        or type(layer) is not VocabParallelEmbedding
+        or type(layer.quant_method) is not UnquantizedEmbeddingMethod
+        or layer.tp_size != 1
+        or layer.num_added_embeddings
+    ):
+        return None
+
+    # A direct lookup would bypass hooks and wrapped embedding methods.
+    if (
+        layer._forward_hooks
+        or layer._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or "forward" in vars(layer)
+        or "embedding" in vars(layer.quant_method)
+        or layer._compiled_call_impl is not None
+    ):
+        return None
+
+    weight = layer.weight
+    if not isinstance(weight, torch.Tensor) or weight.device != out.device:
+        return None
+    if weight.dtype != out.dtype or weight.shape[1:] != out.shape[1:]:
+        return None
+
+    # Replay reads this exact buffer. Padding may contain invalid token IDs.
+    torch.index_select(weight, 0, batch.input_ids[:n], out=out[:n])
+    return out[: batch.num_tokens_after_padding]
+
+
+class PaddleOCRModelState(DefaultModelState):
+    def prepare_inputs_embeds(
+        self,
+        scheduled_encoder_inputs: dict[str, list[int]],
+        input_batch: InputBatch,
+        req_states: RequestState,
+    ) -> torch.Tensor:
+        model = self.model
+        if (
+            self.supports_mm_inputs
+            and not scheduled_encoder_inputs
+            and type(model) is PaddleOCRVLForConditionalGeneration
+            and not model._has_oov_mm_tokens
+            and isinstance(lm := model.get_language_model(), TransformersBase)
+            and type(lm).embed_input_ids is TransformersBase.embed_input_ids
+            and "embed_input_ids" not in vars(lm)
+        ):
+            out = self.encoder_runner.inputs_embeds
+            layer = lm.model.get_input_embeddings()
+            embeds = _try_embed_decode(layer, input_batch, out)
+            if embeds is not None:
+                return embeds
+        return super().prepare_inputs_embeds(
+            scheduled_encoder_inputs, input_batch, req_states
+        )
+
+
+def _get_paddleocr_model_state_cls() -> type[DefaultModelState]:
+    return PaddleOCRModelState
