@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from typing import Literal, NamedTuple
 
 from vllm import envs
+from vllm.exceptions import VLLMValidationError
 
 PYNVVIDEOCODEC_VIDEO_BACKEND: Literal["pynvvideocodec"] = "pynvvideocodec"
 
@@ -48,8 +49,13 @@ class SampledFramesCharge:
     any frame is decoded.
     """
 
-    def __init__(self, charge: Callable[[int], None]) -> None:
+    def __init__(
+        self,
+        charge: Callable[[int], None] | None,
+        max_num_frames: int | None = None,
+    ) -> None:
         self._charge = charge
+        self.max_num_frames = max_num_frames
         self.charged_bytes = 0
 
     @staticmethod
@@ -57,8 +63,13 @@ class SampledFramesCharge:
         return _sampled_frames_charge.get()
 
     def __call__(self, num_bytes: int) -> None:
-        self._charge(num_bytes)
+        if self._charge is not None:
+            self._charge(num_bytes)
         self.charged_bytes += num_bytes
+
+    def check_num_frames(self, num_frames: int) -> None:
+        """Reject a sample with more frames than the server's max_num_frames."""
+        check_sampled_num_frames(num_frames, self.max_num_frames)
 
 
 _sampled_frames_charge: ContextVar[SampledFramesCharge | None] = ContextVar(
@@ -76,14 +87,31 @@ def charging_sampled_frames(charge: SampledFramesCharge | None) -> Generator[Non
         _sampled_frames_charge.reset(token)
 
 
+def check_sampled_num_frames(num_frames: int, max_num_frames: int | None) -> None:
+    """Reject a video whose sampled frame count exceeds the server's limit.
+
+    Request-level num_frames above the limit are rejected up front; this
+    covers samples whose size is only known from the video itself, i.e.
+    "all frames" (num_frames <= 0) capped only by fps and duration."""
+    if max_num_frames is not None and num_frames > max_num_frames:
+        raise VLLMValidationError(
+            f"The video has {num_frames} frames at the requested sampling, "
+            f"which exceeds the maximum of {max_num_frames} frames this server "
+            f"supports. Request num_frames <= {max_num_frames} or a lower fps.",
+            parameter="media_io_kwargs",
+        )
+
+
 def charge_sampled_frames(num_frames: int, width: int, height: int) -> None:
     """Charge `num_frames` RGB frames of `width` x `height` before decoding.
 
     Raises `ValueError` when the frames would exceed the per-request
-    decoded-media budget (`VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`).
+    decoded-media budget (`VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`), and
+    `VLLMValidationError` when they exceed the server's `max_num_frames`.
     """
     charge = SampledFramesCharge.current()
     if charge is not None:
+        charge.check_num_frames(num_frames)
         charge(max(0, num_frames) * max(0, width) * max(0, height) * 3)
 
 

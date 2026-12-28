@@ -549,6 +549,14 @@ class MultiModalConfig:
 
     @model_validator(mode="after")
     def _validate_multimodal_config(self):
+        max_num_frames = self.media_io_kwargs.get("video", {}).get("max_num_frames")
+        if max_num_frames is not None and (
+            type(max_num_frames) is not int or max_num_frames <= 0
+        ):
+            raise ValueError(
+                "'max_num_frames' in the video 'media_io_kwargs' must be a "
+                f"positive integer, got {max_num_frames!r}."
+            )
         if self.mm_processor_cache_type != "shm" and (
             self.mm_shm_cache_max_object_size_mb
             != MultiModalConfig.mm_shm_cache_max_object_size_mb
