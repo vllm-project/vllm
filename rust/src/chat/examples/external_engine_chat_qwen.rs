@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
                     }
                     match kind {
                         AssistantBlockKind::Reasoning => print!("[reasoning] "),
-                        AssistantBlockKind::Text => print!("[answer] "),
+                        AssistantBlockKind::Text { .. } => print!("[answer] "),
                         AssistantBlockKind::ToolCall => {}
                     }
                     saw_stream_output = true;
@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
                     break;
                 }
                 ChatEvent::BlockDelta { kind, delta, .. } => match kind {
-                    AssistantBlockKind::Reasoning | AssistantBlockKind::Text => {
+                    AssistantBlockKind::Reasoning | AssistantBlockKind::Text { .. } => {
                         print!("{delta}");
                     }
                     AssistantBlockKind::ToolCall => {}
