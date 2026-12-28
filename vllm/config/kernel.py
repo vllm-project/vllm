@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import (
     CompileFactors,
@@ -151,6 +151,7 @@ InTreeMoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_triton_mxfp4_mxfp8",
     "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
@@ -188,8 +189,9 @@ FLASHINFER_MOE_EP_BACKENDS = frozenset(
         FLASHINFER_MOE_EP_DEEP_GEMM,
     }
 )
-# Those backends dispatch and combine themselves, so the framework must not
+# Backends that dispatch and combine themselves, so the framework must not
 # run a separate all2all around them.
+SELF_DISPATCHING_MOE_BACKENDS = FLASHINFER_MOE_EP_BACKENDS
 PASSTHROUGH_ALL2ALL_BACKEND: Final = "passthrough"
 
 # "Native" here meaning that the backend does not use the fused MoE path.
@@ -197,9 +199,9 @@ PASSTHROUGH_ALL2ALL_BACKEND: Final = "passthrough"
 # TODO: migrate to the fused MoE path ultimately.
 NATIVE_MEGA_MOE_BACKENDS = frozenset({"deep_gemm_mega_moe"})
 
-# Every megakernel backend. The FlashInfer variants run through the standard
+# Every megakernel backend. The self-dispatching ones run through the standard
 # fused-MoE model path; the quantization method binds the kernel.
-MEGA_MOE_BACKENDS = NATIVE_MEGA_MOE_BACKENDS | FLASHINFER_MOE_EP_BACKENDS
+MEGA_MOE_BACKENDS = NATIVE_MEGA_MOE_BACKENDS | SELF_DISPATCHING_MOE_BACKENDS
 
 SparseIndexerTopkBackend = Literal[
     "auto",
@@ -230,7 +232,7 @@ def bind_passthrough_all2all_backend(
     moe_backend: str, parallel_config: "ParallelConfig"
 ) -> None:
     """Bind `all2all_backend="passthrough"` to MoE backends that own their
-    expert-parallel communication (currently the FlashInfer MoE-EP megakernels).
+    expert-parallel communication (`SELF_DISPATCHING_MOE_BACKENDS`).
 
     Such a deployment gets `passthrough` when the all2all backend is left at
     its default and rejects any other explicit choice; the value is meaningless
@@ -239,7 +241,7 @@ def bind_passthrough_all2all_backend(
     `set_platform_defaults` calls idempotent.
     """
     a2a = parallel_config.all2all_backend
-    if moe_backend in FLASHINFER_MOE_EP_BACKENDS:
+    if moe_backend in SELF_DISPATCHING_MOE_BACKENDS:
         if a2a == PASSTHROUGH_ALL2ALL_BACKEND:
             return
         if a2a != "allgather_reducescatter":
@@ -258,7 +260,7 @@ def bind_passthrough_all2all_backend(
     elif a2a == PASSTHROUGH_ALL2ALL_BACKEND:
         raise ValueError(
             f"all2all_backend={a2a!r} is only valid with a moe_backend that "
-            f"dispatches and combines itself ({sorted(FLASHINFER_MOE_EP_BACKENDS)}),"
+            f"dispatches and combines itself ({sorted(SELF_DISPATCHING_MOE_BACKENDS)}),"
             f" got moe_backend={moe_backend!r}."
         )
 
@@ -518,13 +520,15 @@ class KernelConfig:
       activation format ([E_local, max_num_tokens, K])
     - "deep_gemm": Use DeepGEMM kernels (FP8 block-quantized only)
     - "deep_gemm_mega_moe": Use DeepGEMM mega MoE kernels with MXFP4, MXFP8,
-      NVFP4 or BF16 experts on SM100, or MXFP4 or 128x128 block-FP8 on SM90
+      NVFP4 or BF16 experts on SM100, or MXFP4, 128x128 block-FP8 or
+      (Inkling2) NVFP4 on SM90
     - "cutlass": Use vLLM CUTLASS kernels
     - "flashinfer_trtllm": Use FlashInfer with TRTLLM-GEN kernels
     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
-    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4, and
-      MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
-      Blackwell; unquantized bf16/fp16 on Hopper)
+    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4,
+      MXFP4 with the clamped squared ReLU activation, and MXFP8 with
+      `--all2all-backend deepep_low_latency` or `nixl_ep`, on Blackwell;
+      unquantized bf16/fp16 on Hopper)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
       mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
@@ -548,6 +552,8 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_triton_mxfp4_mxfp8": Use the AITER Triton/Gluon MXFP4 MoE kernel with
+      MXFP8 activations (moe_gemm_a8w4, ROCm gfx1250; non-gated ReLU² only)
     - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
@@ -665,11 +671,22 @@ class KernelConfig:
       the budget
     """
 
+    enable_compressed_scales: bool | None = None
+    """Keep quantized weight scales losslessly compressed in GPU memory, on the
+    kernel backends that support it. The backend expands the scales it needs on
+    each call, which saves memory at some latency at higher batch sizes.
+
+    - None: Use the default of each backend (default). The B12X MoE backend
+      keeps NVFP4 `csf` checkpoint scales compressed (2.57 GiB less on
+      Qwen3.8-Flash-Next-FP4-Local). Other scales stay uncompressed.
+    - True: Compress wherever the selected backend supports it. B12X also
+      compresses the MXFP4 scales of eligible W4A8 MoE layers at load (3.53 GiB
+      less per rank on GLM-5.3-Flash TP2).
+    - False: Keep every scale uncompressed. B12X decodes NVFP4 `csf` scales at
+      load."""
+
     b12x_moe_uncompressed_scales: bool = False
-    """Decode `csf`-compressed NVFP4 MoE block scales at load. By default the
-    B12X MoE backend keeps them compressed on the GPU and expands the routed
-    experts' scales on each call, which saves memory (2.57 GiB on
-    Qwen3.8-Flash-Next-FP4-Local) at some latency at higher batch sizes."""
+    """Deprecated: use `enable_compressed_scales=False` instead."""
 
     @field_validator("moe_backend", mode="before")
     @classmethod
@@ -704,6 +721,28 @@ class KernelConfig:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value
+
+    @model_validator(mode="after")
+    def _validate_compressed_scales(self) -> "KernelConfig":
+        if not self.b12x_moe_uncompressed_scales:
+            return self
+        if self.enable_compressed_scales:
+            raise ValueError(
+                "b12x_moe_uncompressed_scales conflicts with "
+                "enable_compressed_scales=True"
+            )
+        logger.warning_once(
+            "b12x_moe_uncompressed_scales is deprecated. Use "
+            "enable_compressed_scales=False instead."
+        )
+        return self
+
+    def compressed_scales_enabled(self, *, backend_default: bool) -> bool:
+        """Whether a backend keeps its scales compressed, given its default."""
+        if self.enable_compressed_scales is not None:
+            return self.enable_compressed_scales
+        # The deprecated option only turned off the B12X NVFP4 default.
+        return backend_default and not self.b12x_moe_uncompressed_scales
 
     def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.

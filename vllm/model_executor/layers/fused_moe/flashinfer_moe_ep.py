@@ -18,9 +18,12 @@ from vllm.config.kernel import (
     FLASHINFER_MOE_EP_DEEP_GEMM,
 )
 from vllm.distributed import get_ep_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+from vllm.model_executor.layers.fused_moe.self_dispatching import (
+    max_num_tokens_across_dp,
+    warmup_inputs,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
@@ -203,6 +206,13 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("runtime weight transfer")
     if vllm_config.parallel_config.enable_dbo:
         unsupported.append("dual batch overlap")
+    # NVSHMEM bootstrap needs global ranks, which stateless EP groups lack.
+    if (
+        spec.kernel == "cutedsl"
+        and capability == _SM107_CAPABILITY
+        and vllm_config.parallel_config.enable_elastic_ep
+    ):
+        unsupported.append("Elastic EP on SM107")
     # FlashInfer keeps a per-expert scale of the Hopper MXFP4 weights outside
     # the layer parameters, where EPLB cannot move it.
     if vllm_config.parallel_config.enable_eplb and (
@@ -210,8 +220,6 @@ def flashinfer_moe_ep_unsupported_reasons(
         or (weight_format == "mxfp4" and capability == _SM90_CAPABILITY)
     ):
         unsupported.append("EPLB")
-    elif is_sm107_device() and vllm_config.parallel_config.enable_eplb:
-        unsupported.append("EPLB on SM107")
     return tuple(unsupported)
 
 
@@ -630,12 +638,11 @@ class FlashInferMoeEp:
         All ranks must use the same buffer, so without the DP-wide token
         counts this falls back to the default workspace.
         """
-        if not self._workspaces or not is_forward_context_available():
+        if not self._workspaces:
             return None
-        dp_metadata = get_forward_context().dp_metadata
-        if dp_metadata is None:
+        num_tokens = max_num_tokens_across_dp()
+        if num_tokens is None:
             return None
-        num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
         for capacity, workspace in self._workspaces:
             if num_tokens <= capacity:
                 return workspace
@@ -645,26 +652,15 @@ class FlashInferMoeEp:
     def warmup(self) -> None:
         if self._mega_layer is None:
             return
-        hidden_states = torch.zeros(
-            1,
-            self._hidden_size,
-            dtype=torch.bfloat16,
-            device=self._device,
-        )
-        topk_ids = (
-            torch.arange(
-                self._top_k, dtype=self.topk_indices_dtype, device=self._device
+        tensors = self._tensors(
+            *warmup_inputs(
+                self._hidden_size,
+                self._num_experts,
+                self._top_k,
+                self._device,
+                self.topk_indices_dtype,
             )
-            .mul_(self._num_experts // self._top_k)
-            .view(1, self._top_k)
         )
-        topk_weights = torch.full(
-            (1, self._top_k),
-            1.0 / self._top_k,
-            dtype=torch.float32,
-            device=self._device,
-        )
-        tensors = self._tensors(hidden_states, topk_ids, topk_weights)
         self._mega_layer.warmup(tensors)
         for _, workspace in self._workspaces:
             self._mega_layer.warmup(tensors, workspace=workspace)

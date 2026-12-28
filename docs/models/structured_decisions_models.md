@@ -10,7 +10,6 @@ used for classification and routing.
 
 | Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
 |---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
 | `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
 | `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
 | `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
@@ -24,10 +23,13 @@ used for classification and routing.
 
 | Architecture                            | Inputs                                | ReadStrategy                   | Task             | Head              | Example HF Models                        |
 |-----------------------------------------|---------------------------------------|--------------------------------|------------------|-------------------|------------------------------------------|
+| `Clef2ForJointSchema`                   | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-2`                      |
+| `ClefFlashForJointSchema`               | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                  |
 | `ClefOmniForJointSchema`                | T + I + V                             | `JointSchemaStrategy`          | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-omni`                   |
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
 | `Gemma4UnifiedForConditionalGeneration` | T + I<sup>+</sup> + V + A             | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-12B-it`, etc.            |
+| `JevForAudioDecision`                   | A<sup>+</sup>                         | `JevAudioStrategy`             | `classify`       | Linear (`score`)  | `FunAudioLLM/Qwen-Audio-3.1-Jev`, etc.   |
 | `KananaVDecideModel`                    | T + I<sup>+</sup>                     | `KananaVDecideStrategy`        | `embed`          | N/A               | `kakaocorp/kanana-2-v-decide-3b-2611`    |
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
@@ -212,7 +214,7 @@ The response adds a `joint` object, `null` when each question was read on its ow
 | `cache_salt` | optional [prefix-cache salt](../usage/security.md#cache-salting) applied to every question |
 | `joint` | optional boolean, default `false`; see [Joint reads](#joint-reads). DiffusionGemma only, other models return 400 |
 | `read_kwargs` | optional options of the model's read strategy, also on `/v1/decisions`. [NemotronForDecision](#attention-layout) only, other models return 400 |
-| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
+| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-2](#clef-2), images/video; [Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
 
 By default, `/v1/systemone` rejects `chat_template_kwargs.chat_template` with
 HTTP 400. Start the server with `--trust-request-chat-template` to allow
@@ -328,6 +330,21 @@ examples above. `choice`, `noul` and `score` questions are supported.
   400, and video soundtracks are ignored.
 - Each request performs one pooling read. `usage.input_tokens` counts the
   prompt once, `output_tokens` is 0, and `label_mass` is 1.
+
+### Clef-2
+
+[Clef-2](https://huggingface.co/Cloudflare/clef-2) puts the same joint schema
+head on a Qwen4-35B-A3B backbone. vLLM detects the head and serves the
+checkpoint as a pooling model; requests are read as for
+[Clef-Flash](#clef-flash), including `images` and `videos`.
+
+```bash
+vllm serve Cloudflare/clef-2 --trust-remote-code --max-model-len 16384 \
+    --engram-config '{"disk_offload": true}'
+```
+
+`disk_offload` keeps the n-gram table in the checkpoint files instead of
+memory; see [Engram](../features/engram.md#disk-offload-qwen4exp).
 
 ### Clef-Omni
 
@@ -507,6 +524,44 @@ Lower precision can tie closely scored options.
   normalized entropy as confidence. A score echoes the criteria in its legend.
 - `/v1/decisions` keeps the OpenAI-style response shapes and confidence,
   with up to 26 choices, 10 score levels, and a probability for predicates.
+
+### Qwen-Audio-Jev
+
+[`FunAudioLLM/Qwen-Audio-3.1-Jev`](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev)
+and [`FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny`](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny)
+answer questions about one or two audios. They need `vllm[audio]`.
+
+```bash
+vllm serve FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny
+```
+
+```bash
+curl http://localhost:8000/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+    "state": null,
+    "audio": ["https://example.com/clip.wav"],
+    "questions": {
+      "emotion": {
+        "type": "choice",
+        "instructions": "Which emotion does the speaker express?",
+        "criteria": {"anger": null, "joy": null, "neutral": null}
+      }
+    }
+  }'
+```
+
+- Each question is one prompt holding the audios and that question. The
+  model's own `choice`, `noul` and `score` heads answer it, so `label_mass`
+  is 1.
+- `state` is `null`, or names each attached audio in order as
+  `{"audio": [{"id": "audio_0", "role": "input"}]}`. A role is `input`,
+  `reference` or `comparison`.
+- An audio is at most 600 seconds long. A choice has 2 to 64 options and a
+  score 2 to 10 levels. Every question needs text `instructions`.
+- Request-level `instructions` returns 400, since the prompt is fixed.
+  `chat_template_kwargs` has no effect.
+- The streaming decisions of the Tiny reference are not supported.
 
 ### Mammoth-1 and Elephant-1
 
