@@ -501,7 +501,7 @@ def _fla_rms_norm_gated(
     activation: str,
 ) -> torch.Tensor:
     from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-        layer_norm_fwd,
+        rms_norm_gated_per_head,
         rmsnorm_fn,
     )
 
@@ -519,21 +519,7 @@ def _fla_rms_norm_gated(
         and weight.shape == (x.shape[-1],)
         and weight.stride(-1) == 1
     ):
-        # A row per token, a group per head: reads a strided gate in place.
-        num_tokens, num_heads, head_dim = x.shape
-        with torch.accelerator.device_index(x.device.index):
-            y, _, _ = layer_norm_fwd(
-                x.view(num_tokens, num_heads * head_dim),
-                weight.expand(num_heads, head_dim),
-                None,
-                eps,
-                z=z.flatten(-2),
-                group_size=head_dim,
-                norm_before_gate=norm_before_gate,
-                is_rms_norm=True,
-                activation=activation,
-            )
-        return y.view_as(x)
+        return rms_norm_gated_per_head(x, z, weight, eps, norm_before_gate, activation)
 
     return rmsnorm_fn(
         x,

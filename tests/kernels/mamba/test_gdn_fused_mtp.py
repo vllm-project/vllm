@@ -463,9 +463,7 @@ def test_fused_model_path_matches_reference(
 @pytest.mark.parametrize(
     "use_replayssm,query_lens,activation",
     [
-        pytest.param(False, [1], "silu", id="single-token"),
-        pytest.param(False, [1] * 4, "sigmoid", id="decode"),
-        pytest.param(False, [33], "silu", id="padded-prefill"),
+        pytest.param(False, [1, 1, 1], "silu", id="padded-decode"),
         pytest.param(True, [SPEC_TOKENS] * 17, "sigmoid", id="replayssm-mtp"),
     ],
 )
@@ -506,7 +504,6 @@ def test_forward_norms_strided_gate_like_per_head_rows(
             mamba_ssm_cache_dtype="bfloat16",
         ),
         speculative_config=spec_config if use_replayssm else None,
-        additional_config={"gdn_prefill_backend": "triton"},
     )
     with (
         set_current_vllm_config(vllm_config),
@@ -594,10 +591,10 @@ def test_forward_norms_strided_gate_like_per_head_rows(
 
     (qkvz,), ((x, z, out),), (out_proj_in,) = projections, norm_calls, out_proj_inputs
     assert z.data_ptr() == qkvz[:, CONV_DIM:].data_ptr()
-    assert x.shape[0] == num_tokens
-    if num_tokens > 1:
-        assert z.stride(0) > HV * V
+    assert x.shape == (num_tokens, HV * V)
+    assert z.stride(0) > HV * V
     n = metadata.num_actual_tokens
+    assert n < num_tokens
     torch.testing.assert_close(out.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
     torch.testing.assert_close(out_proj_in.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
 

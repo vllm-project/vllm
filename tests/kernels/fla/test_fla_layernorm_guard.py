@@ -622,6 +622,7 @@ def test_fla_rms_norm_gated_strided_3d_matches_per_head_rows(
     )
     assert len(seen_z) == 1
     if current_platform.is_cuda():
+        assert seen_z[0].shape == (num_tokens, num_heads * head_dim)
         assert seen_z[0].data_ptr() == gate.data_ptr()
         if num_tokens > 1:
             assert seen_z[0].stride(0) > num_heads * head_dim
