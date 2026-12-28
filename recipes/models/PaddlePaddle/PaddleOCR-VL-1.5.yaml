@@ -48,10 +48,12 @@ features:
       - "--mm-encoder-tp-mode"
       - "data"
   paddleocr_pipeline:
-    label: "PaddleOCR pipeline (vLLM 0.31.0+)"
+    label: "Trust PaddleOCR request parameters (vLLM 0.31.0+)"
     description: >-
       Allow trusted PaddleOCR clients to set image size limits per request.
-      Leave this off on public endpoints and on vLLM versions before 0.31.0.
+      Enable this for full-page parsing on vLLM 0.31.0 and later.
+      Omit this flag on earlier versions of vLLM.
+      Leave this off on public endpoints.
     args:
       - "--trust-request-mm-kwargs"
 
@@ -161,11 +163,15 @@ guide: |
   ## Full-page parsing with PP-DocLayoutV3
 
   PaddleOCR sends image size limits in `mm_processor_kwargs` with each
-  region request. On vLLM 0.31.0 and later, the **PaddleOCR pipeline**
-  option adds `--trust-request-mm-kwargs` to prevent HTTP 400 errors.
-  Enable it only for trusted clients. For local use, bind the server to
-  loopback. Omit the flag on earlier versions of vLLM. Leave **Text Only**
-  off so the vision encoder can process images.
+  region request. On vLLM 0.31.0 and later, enable
+  **Trust PaddleOCR request parameters (vLLM 0.31.0+)** for trusted clients
+  to add `--trust-request-mm-kwargs` and avoid HTTP 400 errors.
+  The version requirement applies only to this flag. Omit it on earlier
+  versions of vLLM.
+
+  Leave this option off on public endpoints. For local use, bind the
+  server to loopback. Leave **Text Only** off so the vision encoder can
+  process images.
 
   Set `pipeline_version="v1.5"` to use the matching pipeline with
   [PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3).
