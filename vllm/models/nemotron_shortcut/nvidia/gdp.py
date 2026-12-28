@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import accumulate
+from typing import cast
 
 import torch
 from torch import nn
@@ -551,11 +552,9 @@ class GDPStateManager(MambaManager):
     @override
     def new_step_starts(self) -> None:
         super().new_step_starts()
-        params = self.manager_config.params
-        assert isinstance(params, self.Params)
-        self._steps_since_refresh = (
-            self._steps_since_refresh + 1
-        ) % params.prompt_refresh_interval
+        params = cast(GDPStateManager.Params, self.manager_config.params)
+        interval = params.prompt_refresh_interval
+        self._steps_since_refresh = (self._steps_since_refresh + 1) % interval
 
     @override
     def cache_blocks(
@@ -818,14 +817,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 f"Expected MambaManager, got {config.manager_cls.__name__}. "
                 "Revisit the Nemotron Shortcut checkpoint workaround for #61281."
             )
+        params = asdict(config.manager_config.params)
         extra = vllm_config.additional_config
-        interval = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
-        if isinstance(extra, dict):
-            interval = extra.get("gdp_prompt_refresh_interval", interval)
-        manager = GDPStateManager.config(
-            **asdict(config.manager_config.params), prompt_refresh_interval=interval
-        )
-        return replace(config, manager_config=manager)
+        key = "gdp_prompt_refresh_interval"
+        if isinstance(extra, dict) and key in extra:
+            params["prompt_refresh_interval"] = extra[key]
+        return replace(config, manager_config=GDPStateManager.config(**params))
 
     def get_kv_cache_spec(self, vllm_config):
         return create_conv_temporal_state_spec(
