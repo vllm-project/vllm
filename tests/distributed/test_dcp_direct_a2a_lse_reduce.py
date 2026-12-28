@@ -528,6 +528,11 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     import vllm.model_executor.layers.attention.sparse_mla_attention as sparse_mla
 
     monkeypatch.setattr(
+        sparse_mla.AttentionMetadataBuilder,
+        "__init__",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
         "vllm.distributed.parallel_state._DCP", MagicMock(world_size=2, rank_in_group=0)
     )
     monkeypatch.setattr(

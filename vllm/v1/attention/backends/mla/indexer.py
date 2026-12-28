@@ -53,7 +53,6 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.shardq import (
-    QueryLayout,
     ShardQMetadata,
     build_shardq_split,
     get_shardq_settings,
@@ -1041,13 +1040,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        # Under DCP the MLA gather plans the indexer's tokens too.
+        # Whether a main MLA layer reads these indexers' top-k token-sharded.
+        # Under DCP the MLA layer's gathered context plans them instead
+        # (vllm.v1.attention.ops.dcp_shardq).
         context = self.vllm_config.compilation_config.static_forward_context
-        self.use_shardq, self.query_layout = (
-            get_shardq_settings([context.get(name) for name in self.layer_names])
-            if self.dcp_world_size == 1
-            else (False, QueryLayout.HEAD_SHARDED)
-        )
+        layers = [context.get(name) for name in self.layer_names]
+        use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
+        self.use_shardq = self.dcp_world_size == 1 and use_shardq
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1599,12 +1598,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.query_layout
+                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
             )
             if self.use_shardq
             else None
         )
-        if split is not None and split.query_layout is QueryLayout.TOKEN_SHARDED:
+        if split is not None and split.q_proj_pcp:
             # Score local decode rows through the same causal prefill chunks.
             num_decodes = num_decode_tokens = 0
             num_prefills, num_prefill_tokens = num_reqs, num_tokens
@@ -1645,7 +1644,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     - query_start_loc[token_to_req + 1]
                 )
                 query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
-                if split.query_layout is QueryLayout.TOKEN_SHARDED:
+                if split.q_proj_pcp:
                     # Q and head weights already arrive in the local row order.
                     shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(

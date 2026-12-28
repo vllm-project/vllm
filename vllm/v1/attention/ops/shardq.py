@@ -19,14 +19,13 @@ memory.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
-from vllm.config import CUDAGraphMode, ParallelGroup
+from vllm.config.parallel import ParallelGroup
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -45,17 +44,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
-    from vllm.v1.attention.ops.dcp_shardq.context import (
-        DcpShardQContext,
-        DcpShardQPlanner,
-    )
-
-
-class QueryLayout(Enum):
-    """Distribution of Q across the attention group before ShardQ."""
-
-    HEAD_SHARDED = auto()
-    TOKEN_SHARDED = auto()
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 
 @dataclass(slots=True)
@@ -64,11 +53,11 @@ class ShardQMetadata:
     `num_decode_tokens` head-sharded decode tokens (ids relative to the first
     of them), and the forward_mqa metadata of this rank's tokens.
 
-    Token-sharded Q already has all heads for a contiguous slice of the
-    step, including decodes.
+    With `q_proj_pcp`, hidden states and Q are split by `sp_shard`, so
+    the shards are its contiguous ones and include the decodes.
     """
 
-    query_layout: QueryLayout
+    q_proj_pcp: bool
     num_decode_tokens: int
     num_tokens_per_rank: list[int]
     # Every rank's tokens grouped by rank, where each group starts, and this
@@ -84,57 +73,22 @@ class ShardQMetadata:
     gathered_context: "DcpShardQContext | None" = None
 
 
-def can_use_shardq(
-    vllm_config: "VllmConfig", *, supports_shardq: bool, allow_dcp_shardq: bool
-) -> bool:
-    """Check sparse MLA's parallel layout before backend-specific restrictions."""
-    pc = vllm_config.parallel_config
-    pcp = pc.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size
-    if pc.prefill_context_parallel_size > 1 or pcp == 1:
-        return False
-    dcp = pc.decode_context_parallel_size
-    indexer_dcp = pc.for_group(ParallelGroup.INDEXER).decode_context_parallel_size
-    if max(dcp, indexer_dcp) > 1 and not (
-        pcp == dcp == indexer_dcp == pc.tensor_parallel_size
-    ):
-        raise ValueError(
-            "ShardQ with DCP currently requires pcp.attention, dcp and "
-            "dcp.indexer to all equal tp."
-        )
-    mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
-    if not supports_shardq or mode.mixed_mode() == CUDAGraphMode.FULL:
-        return False
-    if dcp == 1:
-        return True
-    if not allow_dcp_shardq:
-        return False
-
-    from vllm.v1.attention.ops.dcp_shardq.context import can_gather_dcp_context
-
-    return can_gather_dcp_context(vllm_config)
+def get_shardq_settings(layers: list[object]) -> tuple[bool, bool]:
+    """Any layer can enable ShardQ, but all must agree on local Q projection."""
+    use_shardq = any(getattr(layer, "use_shardq", False) for layer in layers)
+    use_q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
+    return use_shardq, use_q_proj_pcp
 
 
-def get_shardq_settings(layers: list[object]) -> tuple[bool, QueryLayout]:
-    """One layer can enable ShardQ, but all must agree on token sharding."""
-    if not any(getattr(layer, "use_shardq", False) for layer in layers):
-        return False, QueryLayout.HEAD_SHARDED
-    if all(
-        getattr(layer, "preferred_query_layout", None) is QueryLayout.TOKEN_SHARDED
-        for layer in layers
-    ):
-        return True, QueryLayout.TOKEN_SHARDED
-    return True, QueryLayout.HEAD_SHARDED
-
-
-def resolve_query_layout(
-    preferred: QueryLayout,
+def can_use_q_proj_pcp(
+    q_proj_pcp: bool,
     common_attn_metadata: CommonAttentionMetadata,
     compilation_config: "CompilationConfig",
     tp_size: int,
-) -> QueryLayout:
-    """Resolve the group's preferred Q layout for this step."""
-    if preferred is QueryLayout.HEAD_SHARDED:
-        return preferred
+) -> bool:
+    """Whether local SP projections match this step's attention layout."""
+    if not q_proj_pcp:
+        return False
     num_tokens = common_attn_metadata.num_actual_tokens
     capture_limit = (
         compilation_config.max_prefill_cudagraph_capture_tokens
@@ -147,26 +101,23 @@ def resolve_query_layout(
         and num_tokens <= capture_limit
     ):
         # Captured projections use the full-token layout selected during warmup.
-        return QueryLayout.HEAD_SHARDED
+        return False
     # Slot mappings retain model-input padding, including eager DBO's DP
     # padding. sp_shard and attention must agree on the per-rank chunk size.
     input_tokens = common_attn_metadata.slot_mapping.numel()
-    if -(-input_tokens // tp_size) != -(-num_tokens // tp_size):
-        return QueryLayout.HEAD_SHARDED
-    return preferred
+    return -(-input_tokens // tp_size) == -(-num_tokens // tp_size)
 
 
 def build_shardq_split(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
-    query_layout: QueryLayout = QueryLayout.HEAD_SHARDED,
-    plan_dcp: "DcpShardQPlanner | None" = None,
+    q_proj_pcp: bool = False,
 ) -> ShardQMetadata | None:
     """This step's split over the attention PCP ranks of the tokens after the
     decodes (requests of at most `max_decode_query_len` tokens). None when
     too few tokens follow the decodes, none of their requests is longer than
-    the top-k, their mean context is too short, a rank would own no tokens,
-    the decode boundary differs from sparse MLA's, or DCP cannot gather the context.
+    the top-k, their mean context is too short, a rank would own no tokens, or
+    the decode boundary does not match the sparse-MLA metadata's.
     """
     decode_threshold = max_decode_query_len(vllm_config)
     num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -207,13 +158,13 @@ def build_shardq_split(
             return None
     group = get_pcp_group(ParallelGroup.ATTENTION)
     world, rank = group.world_size, group.rank_in_group
-    query_layout = resolve_query_layout(
-        query_layout,
+    q_proj_pcp = can_use_q_proj_pcp(
+        q_proj_pcp,
         common_attn_metadata,
         vllm_config.compilation_config,
         world,
     )
-    if query_layout is QueryLayout.TOKEN_SHARDED:
+    if q_proj_pcp:
         # Match sp_shard's contiguous, equally padded input shards. Include
         # decode rows so the local projections never need remote hidden states.
         num_tokens = int(query_lens.sum())
@@ -235,26 +186,18 @@ def build_shardq_split(
     # virtually never look like that.
     if min(num_tokens_per_rank) == 0:
         return None
-    local_ids = rank_token_ids[rank]
-    gathered_context = None
-    if plan_dcp is not None:
-        gathered_context = plan_dcp(common_attn_metadata, num_decode_tokens, local_ids)
-        if gathered_context is None:
-            # The step does not fit the workspace. Keep the whole step on DCP.
-            return None
     rank_offsets = np.r_[0, np.cumsum(num_tokens_per_rank)]
     local = slice(rank_offsets[rank], rank_offsets[rank + 1])
     device = common_attn_metadata.query_start_loc.device
     token_ids = async_tensor_h2d(np.concatenate(rank_token_ids), device=device)
     return ShardQMetadata(
-        query_layout=query_layout,
+        q_proj_pcp=q_proj_pcp,
         num_decode_tokens=num_decode_tokens,
         num_tokens_per_rank=num_tokens_per_rank,
         token_ids=token_ids,
         rank_offsets=async_tensor_h2d(rank_offsets, device=device),
         local_token_ids=token_ids[local],
-        local_token_ids_cpu=local_ids,
-        gathered_context=gathered_context,
+        local_token_ids_cpu=rank_token_ids[rank],
     )
 
 
@@ -401,7 +344,8 @@ def shard_q(
     if isinstance(q, tuple):
         q = torch.cat(q, dim=-1)
     decode_q, q = q[: metadata.num_decode_tokens], q[metadata.num_decode_tokens :]
-    if metadata.query_layout is QueryLayout.TOKEN_SHARDED:
+    if metadata.q_proj_pcp:
+        # Q was projected on this rank's token shard.
         return decode_q, q
     _, heads, dim = q.shape
     assert q[0].is_contiguous()

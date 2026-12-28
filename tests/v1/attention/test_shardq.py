@@ -36,17 +36,16 @@ from vllm.v1.attention.ops.pcp import (
     zigzag_partition,
 )
 from vllm.v1.attention.ops.shardq import (
-    QueryLayout,
     allocate_shardq_buffers,
     build_shardq_split,
-    resolve_query_layout,
+    can_use_q_proj_pcp,
     shard_q,
     unshard_out,
 )
 
 
 @pytest.mark.parametrize(
-    "num_tokens,input_tokens,mode,prefill_limit,capture_limit,compatible",
+    "num_tokens,input_tokens,mode,prefill_limit,capture_limit,expected",
     [
         (2000, 3000, CUDAGraphMode.NONE, None, None, False),
         (3000, 3000, CUDAGraphMode.NONE, None, None, True),
@@ -59,8 +58,8 @@ from vllm.v1.attention.ops.shardq import (
         (2048, 2048, CUDAGraphMode.NONE, 2048, 2048, True),
     ],
 )
-def test_query_layout_respects_capture_and_padding(
-    num_tokens, input_tokens, mode, prefill_limit, capture_limit, compatible
+def test_q_proj_pcp_requires_matching_projection_layout(
+    num_tokens, input_tokens, mode, prefill_limit, capture_limit, expected
 ):
     """Graph capture and DP padding must preserve the local query layout."""
     metadata = _single_request(num_tokens, input_tokens, torch.device("cpu"))
@@ -69,9 +68,8 @@ def test_query_layout_respects_capture_and_padding(
         max_prefill_cudagraph_capture_tokens=prefill_limit,
         max_cudagraph_capture_size=capture_limit,
     )
-    for preferred in QueryLayout:
-        layout = resolve_query_layout(preferred, metadata, compilation, 2)
-        assert layout is (preferred if compatible else QueryLayout.HEAD_SHARDED)
+    assert can_use_q_proj_pcp(True, metadata, compilation, 2) == expected
+    assert not can_use_q_proj_pcp(False, metadata, compilation, 2)
 
 
 def _single_request(tokens: int, input_tokens: int, device: torch.device):
@@ -140,10 +138,10 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 batch = build_shardq_split(
                     _single_request(tokens, tokens, device),
                     config,
-                    query_layout=QueryLayout.TOKEN_SHARDED,
+                    q_proj_pcp=True,
                 )
                 assert batch is not None
-                assert batch.query_layout is QueryLayout.TOKEN_SHARDED
+                assert batch.q_proj_pcp
                 local_q = full_proj(local)[0].view(-1, 8, 4)
                 local_q = local_q[: batch.num_tokens_per_rank[rank]]
                 restored = unshard_out(local_q, batch, None)
@@ -168,7 +166,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 batch = build_shardq_split(
                     _single_request(tokens, padded_tokens, device),
                     config,
-                    query_layout=QueryLayout.TOKEN_SHARDED,
+                    q_proj_pcp=True,
                 )
                 assert batch is not None
                 # Unique, exactly representable rows expose lost or mislabeled Q.
@@ -176,7 +174,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 hidden[tokens:] = -1
                 hidden = hidden[:, None].expand(-1, 8).contiguous()
                 local = sp_shard(hidden)
-                if batch.query_layout is QueryLayout.TOKEN_SHARDED:
+                if batch.q_proj_pcp:
                     q = full_proj(local)[0].view(-1, 8, 4)
                     q = q[: batch.num_tokens_per_rank[rank]]
                 else:
@@ -194,11 +192,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                     rtol=0,
                     atol=0,
                 )
-                assert batch.query_layout is (
-                    QueryLayout.HEAD_SHARDED
-                    if tokens == 2000
-                    else QueryLayout.TOKEN_SHARDED
-                )
+                assert batch.q_proj_pcp == (tokens != 2000)
         finally:
             destroy_model_parallel()
             destroy_distributed_environment()
@@ -346,28 +340,26 @@ _STEP = BatchSpec(seq_lens=[50, 60, 108, 20], query_lens=[1, 1, 8, 4])
 
 
 @pytest.mark.parametrize(
-    "rank,query_layout,tokens",
+    "rank,q_proj_pcp,tokens",
     [
         # Zigzag over 2 ranks: rank 0 owns the first and last quarter of each
         # request, counted from the first prefill token.
-        (0, QueryLayout.HEAD_SHARDED, [0, 1, 6, 7, 8, 11]),
-        (1, QueryLayout.HEAD_SHARDED, [2, 3, 4, 5, 9, 10]),
+        (0, False, [0, 1, 6, 7, 8, 11]),
+        (1, False, [2, 3, 4, 5, 9, 10]),
         # Sequence parallel: halves of the whole step, decodes included.
-        (0, QueryLayout.TOKEN_SHARDED, [0, 1, 2, 3, 4, 5, 6]),
-        (1, QueryLayout.TOKEN_SHARDED, [7, 8, 9, 10, 11, 12, 13]),
+        (0, True, [0, 1, 2, 3, 4, 5, 6]),
+        (1, True, [7, 8, 9, 10, 11, 12, 13]),
     ],
 )
-def test_attention_pcp_batch_token_ids(monkeypatch, rank, query_layout, tokens):
+def test_attention_pcp_batch_token_ids(monkeypatch, rank, q_proj_pcp, tokens):
     """Each rank owns whole zigzag chunks after the head-sharded decodes, or
     its contiguous share of the step when the query projection splits it."""
     vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64)
     step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
-    batch = build_shardq_split(step, vllm_config, query_layout)
+    batch = build_shardq_split(step, vllm_config, q_proj_pcp)
     assert batch is not None
-    assert batch.query_layout is query_layout
-    assert batch.num_decode_tokens == (
-        0 if query_layout is QueryLayout.TOKEN_SHARDED else 2
-    )
+    assert batch.q_proj_pcp == q_proj_pcp
+    assert batch.num_decode_tokens == (0 if q_proj_pcp else 2)
     assert batch.num_tokens_per_rank == [len(tokens)] * 2
     assert batch.local_token_ids.tolist() == tokens
     assert batch.local_token_ids_cpu.tolist() == tokens
@@ -437,8 +429,7 @@ def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
     _run_round_trip(tmp_path, _round_trip, use_sm, q_dtype, num_decode_tokens)
 
 
-def _indexer_builder(monkeypatch, query_layout=QueryLayout.HEAD_SHARDED, rank=0):
-    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder,
     )
@@ -450,12 +441,9 @@ def _indexer_builder(monkeypatch, query_layout=QueryLayout.HEAD_SHARDED, rank=0)
     config.attention_config.sparse_mla_shard_q_min_avg_context = None
     # Captured prefills keep the TP layout, up to a limit that varies by GPU.
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    with set_current_vllm_config(config):
-        cache = DeepseekV32IndexerCache(
-            128, torch.bfloat16, "indexer", config.cache_config
-        )
-    cache.use_shardq = True
-    cache.preferred_query_layout = query_layout
+    config.compilation_config.static_forward_context = {
+        "indexer": SimpleNamespace(use_shardq=True, use_q_proj_pcp=q_proj_pcp),
+    }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
     }
@@ -477,10 +465,8 @@ def _indexer_builder(monkeypatch, query_layout=QueryLayout.HEAD_SHARDED, rank=0)
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("query_layout", list(QueryLayout))
-def test_indexer_scores_rank_tokens_over_their_contexts(
-    monkeypatch, rank, query_layout
-):
+@pytest.mark.parametrize("q_proj_pcp", [False, True])
+def test_indexer_scores_rank_tokens_over_their_contexts(monkeypatch, rank, q_proj_pcp):
     """A rank's compact rows see the same keys as their tokens do unsplit."""
     step = create_common_attn_metadata(
         BatchSpec(seq_lens=[50, 8192, 4096], query_lens=[1, 3000, 1201]),
@@ -492,10 +478,10 @@ def test_indexer_scores_rank_tokens_over_their_contexts(
         torch.tensor([1, 3000, 1201]).cuda()
     )
     context = lens - ends + torch.arange(4202, device="cuda") + 1
-    metadata = _indexer_builder(monkeypatch, query_layout, rank).build(0, step)
+    metadata = _indexer_builder(monkeypatch, q_proj_pcp, rank).build(0, step)
     assert metadata.prefill is not None
     batch = metadata.prefill.shardq_split
-    assert batch is not None and batch.query_layout is query_layout
+    assert batch is not None and batch.q_proj_pcp == q_proj_pcp
     start = batch.num_decode_tokens
     rows = torch.cat((torch.arange(start).cuda(), batch.local_token_ids + start))
     covered = metadata.num_decode_tokens
