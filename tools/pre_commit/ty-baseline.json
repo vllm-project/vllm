@@ -2031,56 +2031,6 @@
         "lineCount": 1
       }
     ],
-    "tests/v1/cudagraph/test_encoder_cudagraph.py": [
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 21,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 12,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 16,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 16,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 16,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 21,
-        "endColumn": 46,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 21,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 21,
-        "endColumn": 43,
-        "lineCount": 1
-      }
-    ],
     "tests/v1/e2e/general/test_hisparse.py": [
       {
         "rule": "missing-attribute",
@@ -3373,50 +3323,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/distributed/ec_transfer/ec_connector/mooncake/transfer.py": [
-      {
-        "rule": "not-callable",
-        "startColumn": 21,
-        "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 35,
-        "endColumn": 54,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 58,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 14,
-        "endColumn": 38,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 22,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 18,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 14,
-        "endColumn": 61,
-        "lineCount": 1
-      }
-    ],
     "vllm/distributed/eplb/eplb_communicator.py": [
       {
         "rule": "not-callable",
@@ -4068,42 +3974,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 21,
         "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 15,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 15,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 30,
-        "endColumn": 45,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 30,
-        "endColumn": 45,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 27,
         "lineCount": 1
       }
     ],
@@ -4824,24 +4694,6 @@
         "rule": "missing-attribute",
         "startColumn": 19,
         "endColumn": 46,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 50,
-        "endColumn": 72,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 48,
-        "endColumn": 70,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 21,
-        "endColumn": 43,
         "lineCount": 1
       },
       {
@@ -6016,20 +5868,6 @@
         "rule": "incompatible-mutable-override",
         "startColumn": 8,
         "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/models/ernie45_vl.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 50,
-        "endColumn": 69,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 30,
-        "endColumn": 49,
         "lineCount": 1
       }
     ],
@@ -7337,12 +7175,6 @@
         "startColumn": 8,
         "endColumn": 21,
         "lineCount": 5
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 24,
-        "endColumn": 46,
-        "lineCount": 1
       }
     ],
     "vllm/models/deepseek_v32/nvidia/mtp.py": [
