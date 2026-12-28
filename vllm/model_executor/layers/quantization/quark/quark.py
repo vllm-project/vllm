@@ -136,6 +136,8 @@ class QuarkConfig(QuantizationConfig):
         # `weight_scale` tensors in the checkpoint. An embedding or LM head is
         # loaded as packed only if it has one.
         self.weight_scale_names: set[str] = set()
+        # Layer names added by `_expand_layer_patterns`, matched by equality.
+        self.expanded_names: set[str] = set()
 
     def get_linear_method(self) -> "QuarkLinearMethod":
         return QuarkLinearMethod(self)
@@ -183,10 +185,23 @@ class QuarkConfig(QuantizationConfig):
             self.input_rotation_sizes
         )
         # Map the full tensor names: a prefix rule such as "lm_head." does not
-        # rename the bare layer name.
-        self.weight_scale_names = set(
-            hf_to_vllm_mapper.apply_list(sorted(self.weight_scale_names))
-        )
+        # rename the bare layer name. Config entries for such layers are renamed
+        # to match.
+        suffix = ".weight_scale"
+        renames = {
+            name.removesuffix(suffix): mapped.removesuffix(suffix)
+            for name in self.weight_scale_names
+            if (mapped := hf_to_vllm_mapper.map_name(name)) is not None
+        }
+        self.weight_scale_names = {name + suffix for name in renames.values()}
+        self.expanded_names = {
+            renames.get(name, name)
+            for name in hf_to_vllm_mapper.apply_list(sorted(self.expanded_names))
+        }
+        if layers := self.quant_config.get("layer_quant_config"):
+            self.quant_config["layer_quant_config"] = {
+                renames.get(name, name): config for name, config in layers.items()
+            }
 
     def maybe_update_config(
         self,
@@ -206,10 +221,16 @@ class QuarkConfig(QuantizationConfig):
         `_expand_layer_patterns`.
         """
         self._expand_layer_patterns(model_name, revision)
+        metadata = get_safetensors_params_metadata(model_name, revision=revision)
+        if not metadata:
+            logger.warning_once(
+                "Could not read the safetensors headers of %s. Quark embeddings "
+                "and LM heads will be loaded unquantized, which fails for a "
+                "checkpoint that stores them packed.",
+                model_name,
+            )
         self.weight_scale_names = {
-            name
-            for name in get_safetensors_params_metadata(model_name, revision=revision)
-            if name.endswith(".weight_scale")
+            name for name in metadata if name.endswith(".weight_scale")
         }
         algo_configs = self.quant_config.get("algo_config") or []
         # Older Quark exports store a single algorithm as a dict, not a list.
@@ -256,6 +277,7 @@ class QuarkConfig(QuantizationConfig):
                 ):
                     resolved[layer] = config
                     break
+        self.expanded_names = resolved.keys() - patterns.keys()
         self.quant_config = {
             **self.quant_config,
             "layer_quant_config": {**resolved, **patterns},
@@ -929,7 +951,9 @@ class QuarkConfig(QuantizationConfig):
                 dict[str, Any], self.quant_config.get("layer_quant_config") or {}
             )
             for name_pattern, config in layer_quant_config.items():
-                if "*" not in name_pattern:
+                if name_pattern in self.expanded_names:
+                    matches = layer_name == name_pattern
+                elif "*" not in name_pattern:
                     matches = layer_name in name_pattern
                 else:
                     matches = fnmatch.fnmatch(layer_name, name_pattern)

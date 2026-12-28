@@ -216,3 +216,33 @@ def test_wildcard_patterns_resolve_to_checkpoint_names():
         "model.language_model.embed_tokens",
         pattern,
     ]
+
+
+def _update_config(config, names):
+    with patch(
+        "vllm.model_executor.layers.quantization.quark.quark."
+        "get_safetensors_params_metadata",
+        return_value=dict.fromkeys(names, {}),
+    ):
+        config.maybe_update_config("model")
+
+
+def test_expanded_names_do_not_match_parent_modules():
+    config = _config(embedding=None)
+    child = {**_WEIGHT_ONLY, "input_tensors": {**_MXFP4_WEIGHT, "is_dynamic": True}}
+    config.quant_config["layer_quant_config"] = {"*mlp.experts.*.down_proj": child}
+    _update_config(config, ["model.layers.1.mlp.experts.0.down_proj.weight"])
+    name = "model.layers.1.mlp.experts.0.down_proj"
+    assert config.get_layer_quant_config_from_name(name) == child
+    assert config.get_layer_quant_config_from_name("model.layers.1.mlp.experts") is None
+
+
+def test_lm_head_entry_follows_the_vllm_name():
+    config = _config(embedding=None)
+    head = {**_WEIGHT_ONLY, "weight": {**_MXFP4_WEIGHT, "group_size": 64}}
+    config.quant_config["layer_quant_config"] = {"lm_head": head}
+    _update_config(config, ["lm_head.weight", "lm_head.weight_scale"])
+    config.apply_vllm_mapper(
+        WeightsMapper(orig_to_new_prefix={"lm_head.": "language_model.lm_head."})
+    )
+    assert config.get_layer_quant_config_from_name("language_model.lm_head") == head
