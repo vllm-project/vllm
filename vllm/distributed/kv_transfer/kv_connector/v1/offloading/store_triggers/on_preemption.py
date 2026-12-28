@@ -4,10 +4,7 @@ from collections.abc import Mapping
 
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-    CachedBlockIds,
-    ReqId,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import ReqId
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
@@ -53,12 +50,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         super().__init__(config, events_tracker)
         # req_id -> last known total computed tokens before preemption resets it.
         self._last_computed_tokens: dict[ReqId, int] = {}
-        # Bound by the scheduler once its KV cache manager exists.
-        self._cached_block_ids: CachedBlockIds | None = None
-
-    @override
-    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
-        self._cached_block_ids = cached_block_ids
 
     @override
     def on_load_scheduled(
@@ -149,11 +140,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         if self._config.supports_handoff:
             # Attention KV is reusable only up to a recurrent state, so spill
             # up to the latest one that Core still caches.
-            assert self._cached_block_ids is not None, (
-                "bind_cached_block_ids was not called"
-            )
             states = resolve_cached_decode_states(
-                self._config, req_status, self._cached_block_ids, num_offloadable
+                self._config, req_status, sink.get_cached_block_ids, num_offloadable
             )
             if not states:
                 return
