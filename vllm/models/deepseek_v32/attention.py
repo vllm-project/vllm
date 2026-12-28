@@ -45,6 +45,7 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
+from vllm.v1.attention.ops.shardq import QueryLayout
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -125,7 +126,7 @@ class DeepseekV32Indexer(nn.Module):
 
 def _uses_q_proj_pcp(metadata: "MLACommonMetadata | None") -> bool:
     shardq = getattr(metadata, "shardq", None)
-    return shardq is not None and shardq.q_proj_pcp
+    return shardq is not None and shardq.query_layout is QueryLayout.TOKEN_SHARDED
 
 
 class DeepseekV32Attention(MLAAttention):
@@ -233,11 +234,13 @@ class DeepseekV32Attention(MLAAttention):
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
         self.num_local_heads = num_local_heads
-        self.use_q_proj_pcp = (
-            get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1 and self.use_shardq
+        self.preferred_query_layout = (
+            QueryLayout.TOKEN_SHARDED
+            if get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1 and self.use_shardq
+            else QueryLayout.HEAD_SHARDED
         )
         if indexer is not None:
-            indexer.k_cache.use_q_proj_pcp = self.use_q_proj_pcp
+            indexer.k_cache.preferred_query_layout = self.preferred_query_layout
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
@@ -280,7 +283,7 @@ class DeepseekV32Attention(MLAAttention):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            disable_tp=self.use_q_proj_pcp,
+            disable_tp=self.preferred_query_layout is QueryLayout.TOKEN_SHARDED,
             tp_rank=q_group.rank_in_group,
             tp_size=q_group.world_size,
         )
@@ -323,7 +326,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
-        if self.use_q_proj_pcp:
+        if self.preferred_query_layout is QueryLayout.TOKEN_SHARDED:
             replace_parameter(
                 self,
                 "W_UK_T_sp",
@@ -497,7 +500,7 @@ class DeepseekV32Attention(MLAAttention):
                 q = self._local_query_heads(q)
             else:
                 weight = self.W_UK_T_dcp_qrep
-        if self.use_q_proj_pcp and not q_proj_pcp:
+        if self.preferred_query_layout is QueryLayout.TOKEN_SHARDED and not q_proj_pcp:
             start = get_tp_group().rank_in_group * self.num_local_heads
             q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)

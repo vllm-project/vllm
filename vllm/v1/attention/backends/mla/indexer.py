@@ -52,7 +52,11 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQMetadata, make_shardq_planner
+from vllm.v1.attention.ops.shardq import (
+    QueryLayout,
+    ShardQMetadata,
+    make_shardq_planner,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -1597,7 +1601,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         split = (
             self.shardq_planner(common_attn_metadata) if self.shardq_planner else None
         )
-        if split is not None and split.q_proj_pcp:
+        if split is not None and split.query_layout is QueryLayout.TOKEN_SHARDED:
             # Score local decode rows through the same causal prefill chunks.
             num_decodes = num_decode_tokens = 0
             num_prefills, num_prefill_tokens = num_reqs, num_tokens
@@ -1638,7 +1642,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     - query_start_loc[token_to_req + 1]
                 )
                 query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
-                if split.q_proj_pcp:
+                if split.query_layout is QueryLayout.TOKEN_SHARDED:
                     # Q and head weights already arrive in the local row order.
                     shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(

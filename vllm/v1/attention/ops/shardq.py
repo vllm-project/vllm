@@ -20,6 +20,7 @@ memory.
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -52,17 +53,24 @@ if TYPE_CHECKING:
     )
 
 
+class QueryLayout(Enum):
+    """Distribution of Q across the attention group before ShardQ."""
+
+    HEAD_SHARDED = auto()
+    TOKEN_SHARDED = auto()
+
+
 @dataclass(slots=True)
 class ShardQMetadata:
     """This step's ShardQ: which rank attends which of the tokens after
     `num_decode_tokens` head-sharded decode tokens (ids relative to the first
     of them), and the forward_mqa metadata of this rank's tokens.
 
-    With `q_proj_pcp`, hidden states and Q are split by `sp_shard`, so
-    the shards are its contiguous ones and include the decodes.
+    Token-sharded Q already has all heads for a contiguous slice of the
+    step, including decodes.
     """
 
-    q_proj_pcp: bool
+    query_layout: QueryLayout
     num_decode_tokens: int
     num_tokens_per_rank: list[int]
     # Every rank's tokens grouped by rank, where each group starts, and this
@@ -123,20 +131,24 @@ def make_shardq_planner(
             return None
         return partial(build_shardq_split, vllm_config=vllm_config, plan_dcp=plan_dcp)
 
-    # All projections must agree on the contiguous token layout.
-    q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
-    return partial(build_shardq_split, vllm_config=vllm_config, q_proj_pcp=q_proj_pcp)
+    layout = QueryLayout.HEAD_SHARDED
+    if all(
+        getattr(layer, "preferred_query_layout", None) is QueryLayout.TOKEN_SHARDED
+        for layer in layers
+    ):
+        layout = QueryLayout.TOKEN_SHARDED
+    return partial(build_shardq_split, vllm_config=vllm_config, query_layout=layout)
 
 
-def can_use_q_proj_pcp(
-    q_proj_pcp: bool,
+def resolve_query_layout(
+    preferred: QueryLayout,
     common_attn_metadata: CommonAttentionMetadata,
     compilation_config: "CompilationConfig",
     tp_size: int,
-) -> bool:
-    """Whether local SP projections match this step's attention layout."""
-    if not q_proj_pcp:
-        return False
+) -> QueryLayout:
+    """Resolve the group's preferred Q layout for this step."""
+    if preferred is QueryLayout.HEAD_SHARDED:
+        return preferred
     num_tokens = common_attn_metadata.num_actual_tokens
     capture_limit = (
         compilation_config.max_prefill_cudagraph_capture_tokens
@@ -149,17 +161,19 @@ def can_use_q_proj_pcp(
         and num_tokens <= capture_limit
     ):
         # Captured projections use the full-token layout selected during warmup.
-        return False
+        return QueryLayout.HEAD_SHARDED
     # Slot mappings retain model-input padding, including eager DBO's DP
     # padding. sp_shard and attention must agree on the per-rank chunk size.
     input_tokens = common_attn_metadata.slot_mapping.numel()
-    return -(-input_tokens // tp_size) == -(-num_tokens // tp_size)
+    if -(-input_tokens // tp_size) != -(-num_tokens // tp_size):
+        return QueryLayout.HEAD_SHARDED
+    return preferred
 
 
 def build_shardq_split(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
-    q_proj_pcp: bool = False,
+    query_layout: QueryLayout = QueryLayout.HEAD_SHARDED,
     plan_dcp: "DcpShardQPlanner | None" = None,
 ) -> ShardQMetadata | None:
     """This step's split over the attention PCP ranks of the tokens after the
@@ -207,13 +221,13 @@ def build_shardq_split(
             return None
     group = get_pcp_group(ParallelGroup.ATTENTION)
     world, rank = group.world_size, group.rank_in_group
-    q_proj_pcp = can_use_q_proj_pcp(
-        q_proj_pcp,
+    query_layout = resolve_query_layout(
+        query_layout,
         common_attn_metadata,
         vllm_config.compilation_config,
         world,
     )
-    if q_proj_pcp:
+    if query_layout is QueryLayout.TOKEN_SHARDED:
         # Match sp_shard's contiguous, equally padded input shards. Include
         # decode rows so the local projections never need remote hidden states.
         num_tokens = int(query_lens.sum())
@@ -247,7 +261,7 @@ def build_shardq_split(
     device = common_attn_metadata.query_start_loc.device
     token_ids = async_tensor_h2d(np.concatenate(rank_token_ids), device=device)
     return ShardQMetadata(
-        q_proj_pcp=q_proj_pcp,
+        query_layout=query_layout,
         num_decode_tokens=num_decode_tokens,
         num_tokens_per_rank=num_tokens_per_rank,
         token_ids=token_ids,
@@ -401,8 +415,7 @@ def shard_q(
     if isinstance(q, tuple):
         q = torch.cat(q, dim=-1)
     decode_q, q = q[: metadata.num_decode_tokens], q[metadata.num_decode_tokens :]
-    if metadata.q_proj_pcp:
-        # Q was projected on this rank's token shard.
+    if metadata.query_layout is QueryLayout.TOKEN_SHARDED:
         return decode_q, q
     _, heads, dim = q.shape
     assert q[0].is_contiguous()
