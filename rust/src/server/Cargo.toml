@@ -61,6 +61,7 @@ vllm-llm.workspace = true
 vllm-metrics.workspace = true
 vllm-mm-cache.workspace = true
 vllm-proto.workspace = true
+vllm-remote-llm.workspace = true
 vllm-text.workspace = true
 vllm-tracing.workspace = true
 
@@ -71,6 +72,7 @@ async-openai = { workspace = true, features = ["full"] }
 async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
+criterion.workspace = true
 expect-test.workspace = true
 prost.workspace = true
 serial_test.workspace = true
@@ -79,10 +81,13 @@ tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
 vllm-mm-cache = { workspace = true, features = ["test-util"] }
-vllm-remote-llm.workspace = true
 vllm-text = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
 zeromq.workspace = true
+
+[[bench]]
+name = "validate_media_uri"
+harness = false
 
 [lints]
 workspace = true
