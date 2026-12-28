@@ -33,7 +33,7 @@ _NO_INTERFACE = (
 # Only some toolchains hit this; the pinned triton-xpu runs the kernel fine.
 _TRITON_BOUNDED_PREFILL_NOTE = (
     "XPU KDA bounded-gate chunk prefill runs on Triton; with triton-xpu 3.9.1 "
-    "and IGC 2.40-2.42, IGC crashes compiling it (fixed in IGC 2.44)."
+    "and IGC 2.40-2.42, IGC crashes compiling it (fixed in IGC 2.43)."
 )
 
 
@@ -100,8 +100,8 @@ def _fall_back(op: str, reason: str | None) -> ModuleType:
     return _triton_kda()
 
 
-def _warn_bounded_triton_prefill() -> None:
-    logger.warning_once(_TRITON_BOUNDED_PREFILL_NOTE)
+def _note_bounded_triton_prefill() -> None:
+    logger.info_once(_TRITON_BOUNDED_PREFILL_NOTE)
 
 
 # The calls below pass every argument positionally, in the shared order of
@@ -148,7 +148,7 @@ def _chunk_kda(
                 q=q, v=v, lower_bound=lower_bound,
             )  # fmt: skip
     if lower_bound is not None and backend != "triton":
-        _warn_bounded_triton_prefill()
+        _note_bounded_triton_prefill()
     return _fall_back(op, reason).chunk_kda_with_fused_gate(*args, **kwargs)
 
 
@@ -355,7 +355,7 @@ def get_kda_ops(
             "VLLM_XPU_KDA_BACKEND=sycl to run it on SYCL."
         )
     if _check_stage("prefill", prefill) and bounded_gate:
-        _warn_bounded_triton_prefill()
+        _note_bounded_triton_prefill()
     _check_stage("recurrent", recurrent)
     if prefill == "auto":
         chunk = chunk_kda_with_fused_gate
