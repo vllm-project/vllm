@@ -155,7 +155,6 @@ impl fmt::Display for SpeedBenchConfig {
 
 /// High-performance benchmark client for vLLM serving endpoints.
 #[derive(clap::Args, Debug, Clone)]
-#[command(infer_long_args = true)]
 pub struct BenchServeArgs {
     /// The type of backend or endpoint to use for the benchmark.
     #[arg(long, default_value = "openai")]
@@ -862,6 +861,7 @@ mod tests {
     use super::*;
 
     #[derive(Debug, Parser)]
+    #[command(infer_long_args = true)]
     struct TestCli {
         #[command(flatten)]
         args: BenchServeArgs,

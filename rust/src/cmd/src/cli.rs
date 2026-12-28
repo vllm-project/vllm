@@ -182,6 +182,7 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum BenchCommand {
     /// Benchmark online serving throughput.
+    #[command(infer_long_args = true)]
     Serve(vllm_bench::BenchServeArgs),
 }
 
