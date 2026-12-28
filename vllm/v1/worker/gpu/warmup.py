@@ -139,12 +139,35 @@ def _num_draft_slots(model_runner: GPUModelRunner) -> int:
     return spec_config.max_num_new_slots_for_drafting if spec_config is not None else 0
 
 
+def _max_warmup_spec_reqs(
+    model_runner: GPUModelRunner, base_reqs: int | None = None
+) -> int:
+    """Maximum requests whose draft queries and reserved slots fit max_num_tokens."""
+    cap = model_runner.max_num_reqs if base_reqs is None else base_reqs
+    sched_cfg = getattr(model_runner, "scheduler_config", None) or getattr(
+        model_runner.vllm_config, "scheduler_config", None
+    )
+    active_cap = getattr(sched_cfg, "max_num_active_seqs", None)
+    if active_cap is not None:
+        cap = min(cap, active_cap)
+    speculator = getattr(model_runner, "speculator", None)
+    num_query_per_req = (
+        0
+        if getattr(speculator, "context_kv_only", False)
+        else getattr(speculator, "num_query_per_req", None)
+    )
+    if isinstance(num_query_per_req, int) and num_query_per_req > 0:
+        per_req = num_query_per_req + _num_draft_slots(model_runner)
+        cap = min(cap, max(1, model_runner.max_num_tokens // per_req))
+    return max(1, cap)
+
+
 def _cap_num_warmup_reqs(
     model_runner: GPUModelRunner, num_reqs: int, num_tokens_per_req: int
 ) -> int:
     """Limit synthetic requests to the scheduler's token budget."""
     return min(
-        num_reqs,
+        _max_warmup_spec_reqs(model_runner, num_reqs),
         model_runner.max_num_tokens
         // (num_tokens_per_req + _num_draft_slots(model_runner)),
     )
@@ -278,7 +301,8 @@ def run_mixed_prefill_decode_warmup(
     prefill_only_fallback, the prefills run alone when request slots rather
     than tokens limit them, including on a runner limited to one request.
     """
-    with_decode = model_runner.max_num_reqs >= 2
+    max_warmup_reqs = _max_warmup_spec_reqs(model_runner)
+    with_decode = max_warmup_reqs >= 2
     if model_runner.is_pooling_model or not (with_decode or prefill_only_fallback):
         return False
 
@@ -289,17 +313,17 @@ def run_mixed_prefill_decode_warmup(
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
     if spread_prefills:
-        num_requested = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
+        num_requested = _cap_num_warmup_reqs(model_runner, max_warmup_reqs, 1)
         if num_requested <= cdiv(num_tokens, max_prefill_len):
             return False
     else:
         num_requested = cdiv(num_tokens - decode_query_len, max_prefill_len)
     if with_decode and prefill_only_fallback:
         # The decode request takes a slot a further prefill could fill.
-        with_decode = num_requested < model_runner.max_num_reqs
+        with_decode = num_requested < max_warmup_reqs
     num_decode_reqs = int(with_decode)
     decode_scheduled_tokens = num_decode_reqs * decode_query_len
-    max_prefill_reqs = model_runner.max_num_reqs - num_decode_reqs
+    max_prefill_reqs = max(0, max_warmup_reqs - num_decode_reqs)
     if spread_prefills:
         # As the scheduler admits them: a token and its draft slots each.
         num_prefill_reqs = min(

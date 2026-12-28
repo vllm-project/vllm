@@ -118,7 +118,13 @@ def _estimate_tree_attn_smem_bytes(
     p_bytes = block_m * block_kv * elem_bytes
     kv_tile_bytes = block_kv * head_dim_p * elem_bytes
     kv_tiles = 1 if num_stages <= 1 else 2 * (num_stages - 1)
-    return q_bytes + p_bytes + kv_tiles * kv_tile_bytes
+    # Triton's software pipeliner allocates `num_stages` K+V ring buffers
+    # (2 * num_stages tiles) when pipelining both tl.load(k) and tl.load(v).
+    ring_kv_tiles = 2 if num_stages <= 1 else 2 * num_stages
+    return max(
+        q_bytes + p_bytes + kv_tiles * kv_tile_bytes,
+        ring_kv_tiles * kv_tile_bytes,
+    )
 
 
 def _select_tree_attn_tile_and_stages(
@@ -562,6 +568,7 @@ def triton_dual_plane_tree_attention(
         and q.shape[0] <= softmax_segm_output.shape[0]
         and q.shape[0] <= softmax_segm_max.shape[0]
         and q.shape[0] <= softmax_segm_expsum.shape[0]
+        and head_dim_p <= softmax_segm_output.shape[-1]
     )
     num_segments = num_par_softmax_segments if use_3d else 1
     assert num_segments is not None
@@ -821,7 +828,7 @@ def allocate_tree_3d_softmax_scratch(
                 NUM_TREE_PAR_SOFTMAX_SEGMENTS * num_heads_kv
             )
 
-    headdim_padded = next_power_of_2(headdim)
+    headdim_padded = max(16, next_power_of_2(headdim))
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     assert speculative_config.tree_num_drafts is not None

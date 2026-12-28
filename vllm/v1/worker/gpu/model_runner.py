@@ -1052,6 +1052,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
+            if self.speculator is not None:
+                assert self.speculative_config is not None
+                draft_slots = self.speculative_config.max_num_new_slots_for_drafting
+                tokens_per_req = self.speculator.num_query_per_req + draft_slots
+                max_spec_reqs = max(1, self.max_num_tokens // tokens_per_req)
+                if num_reqs > max_spec_reqs:
+                    num_reqs = max_spec_reqs
+                    num_tokens = num_reqs * self.decode_query_len
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
@@ -1466,6 +1474,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self.spec_tree_inputs is not None:
+                self.spec_tree_inputs.reset_request(req_index)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
@@ -2601,6 +2611,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.all_token_ids.gpu,
             self.req_states.num_computed_tokens.gpu,
             self.req_states.prompt_len.np,
+            self.req_states.prompt_len.gpu,
         )
         prompt_token_id_logprobs_dict = (
             self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(

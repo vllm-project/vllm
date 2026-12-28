@@ -819,9 +819,13 @@ def test_tree_sampling_params_admission_guards():
     assert exc_info.value.parameter == "bad_words"
 
 
-def test_dspark_tree_fail_closed_validation():
+def test_dspark_tree_fail_closed_validation(monkeypatch):
     """DSparkSpeculatorConfig validates tree config ownership, layout, and caps."""
+    from vllm.config.parallel import ParallelGroup
+    from vllm.v1.worker.gpu.spec_decode.dspark import config as dspark_cfg_mod
     from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    monkeypatch.setattr(dspark_cfg_mod.current_platform, "is_cuda", lambda: True)
 
     def _make_spec(**overrides):
         hf_cfg = overrides.pop(
@@ -839,6 +843,14 @@ def test_dspark_tree_fail_closed_validation():
             use_confidence_head=None,
             draft_sample_method="greedy",
             rejection_sample_method="standard",
+            target_parallel_config=SimpleNamespace(
+                max_dcp_size=1,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                prefill_context_parallel_group_sizes={},
+                tensor_parallel_size=1,
+                enable_elastic_ep=False,
+            ),
             target_model_config=SimpleNamespace(
                 architectures=["Qwen3ForCausalLM"],
                 hf_config=SimpleNamespace(model_type="qwen3"),
@@ -904,6 +916,37 @@ def test_dspark_tree_fail_closed_validation():
         DSparkSpeculatorConfig.apply_options(
             _make_spec(dspark_tree_beam_widths=(6, 3, 2, 2, 2, 2))
         )
+
+    # Effective DCP, per-group Q_PROJ PCP, and non-CUDA platforms fail closed.
+    with pytest.raises(ValueError, match="DCP"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(
+                target_parallel_config=SimpleNamespace(
+                    max_dcp_size=2,
+                    decode_context_parallel_size=1,
+                    prefill_context_parallel_size=1,
+                    prefill_context_parallel_group_sizes={},
+                    tensor_parallel_size=1,
+                    enable_elastic_ep=False,
+                )
+            )
+        )
+    with pytest.raises(ValueError, match="PCP"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(
+                target_parallel_config=SimpleNamespace(
+                    max_dcp_size=1,
+                    decode_context_parallel_size=1,
+                    prefill_context_parallel_size=1,
+                    prefill_context_parallel_group_sizes={ParallelGroup.Q_PROJ: 2},
+                    tensor_parallel_size=2,
+                    enable_elastic_ep=False,
+                )
+            )
+        )
+    monkeypatch.setattr(dspark_cfg_mod.current_platform, "is_cuda", lambda: False)
+    with pytest.raises(ValueError, match="non-CUDA"):
+        DSparkSpeculatorConfig.apply_options(_make_spec())
 
 
 def test_triton_tree_scratch_accounting_validation_and_teardown():
@@ -1274,9 +1317,11 @@ def test_tree_attn_smem_budget_clamps_stages_and_tiles(monkeypatch):
             None,
         )
 
-    # 99 KiB (101376 B, e.g. SM120): standard GQA-128 keeps full 3-stage speed;
-    # MQA-256 clamps stages to 2; wide M=256 shrinks block_kv tile to 32.
-    assert _select_tree_attn_tile_and_stages(64, 128, 2, 101376) == (64, None)
+    # 99 KiB (101376 B, e.g. SM120/SM89/SM86): 3-stage cp.async K+V ring needs
+    # 6 * 16 KiB = 96 KiB (> 95 KiB budget), so GQA-128 and D=256 drop cleanly
+    # to 2 stages; wide M=256 shrinks block_kv tile to 32.
+    assert _select_tree_attn_tile_and_stages(64, 128, 2, 101376) == (64, 2)
+    assert _select_tree_attn_tile_and_stages(32, 256, 2, 101376) == (32, 2)
     cfg_mqa = _select_tree_attn_tile_and_stages(64, 256, 2, 101376)
     assert cfg_mqa == (32, 2)
     assert (
@@ -1592,17 +1637,30 @@ def test_markov_tree_parent_cap_prevents_wide_beam_oom():
         DSparkSpeculatorConfig.resolve_tree_layout(spec)
 
 
-def test_validate_tree_runner_config_rejects_rswa_and_dcp():
-    """validate_tree_runner_config fails closed on R-SWA and DCP > 1."""
+def test_validate_tree_runner_config_rejects_rswa_and_dcp(monkeypatch):
+    """validate_tree_runner_config fails closed on R-SWA, effective DCP, Q_PROJ PCP,
+    and non-CUDA platforms."""
+    from vllm.config.parallel import ParallelGroup
+    from vllm.v1.worker.gpu.spec_decode import tree_core as tc_mod
     from vllm.v1.worker.gpu.spec_decode.tree_core import validate_tree_runner_config
 
-    def _cfg(*, rswa_window: int | None = None, dcp_size: int = 1):
+    monkeypatch.setattr(tc_mod.current_platform, "is_cuda", lambda: True)
+
+    def _cfg(
+        *,
+        rswa_window: int | None = None,
+        dcp_size: int = 1,
+        max_dcp_size: int | None = None,
+        pcp_groups: dict | None = None,
+    ):
         return SimpleNamespace(
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=1,
                 num_ubatches=1,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=dcp_size,
+                max_dcp_size=dcp_size if max_dcp_size is None else max_dcp_size,
+                prefill_context_parallel_group_sizes=pcp_groups or {},
             ),
             kv_transfer_config=None,
             attention_config=SimpleNamespace(use_non_causal=False),
@@ -1615,6 +1673,16 @@ def test_validate_tree_runner_config_rejects_rswa_and_dcp():
         validate_tree_runner_config(_cfg(rswa_window=1024))
     with pytest.raises(ValueError, match="DCP"):
         validate_tree_runner_config(_cfg(dcp_size=2))
+    # Per-indexer / effective DCP with global DCP=1 must still be rejected.
+    with pytest.raises(ValueError, match="DCP"):
+        validate_tree_runner_config(_cfg(dcp_size=1, max_dcp_size=2))
+    # Per-group Q_PROJ PCP with global PCP=1 must still be rejected.
+    with pytest.raises(ValueError, match="PCP"):
+        validate_tree_runner_config(_cfg(pcp_groups={ParallelGroup.Q_PROJ: 2}))
+    # Direct TRITON_ATTN on non-CUDA platforms is blocked at runner validation.
+    monkeypatch.setattr(tc_mod.current_platform, "is_cuda", lambda: False)
+    with pytest.raises(ValueError, match="non-CUDA"):
+        validate_tree_runner_config(_cfg())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2248,7 +2316,9 @@ def test_warmup_kernels_runs_mixed_prefill_tree_decode_step(monkeypatch):
                 num_scheduled_spec_tokens=3,
                 is_mm_encoder_only=False,
                 cache_config=SimpleNamespace(enable_prefix_caching=False),
-                parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+                parallel_config=SimpleNamespace(
+                    decode_context_parallel_size=1, max_dcp_size=1
+                ),
             ),
             spec_tree_inputs=spec_tree_inputs,
             speculator=SimpleNamespace(reset_state=lambda: None),
@@ -2489,18 +2559,20 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
     builder = FlashAttentionMetadataBuilder.__new__(FlashAttentionMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=128),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
     )
     builder.model_config = builder.vllm_config.model_config
     builder.cache_config = SimpleNamespace(cache_dtype="auto")
     builder.use_doc_segments = False
+    builder.split_mixed_batch = False
     builder.aot_schedule = True
     builder.aot_sliding_window = None
     builder.use_full_cuda_graph = False
     builder.max_cudagraph_size = None
     builder.max_num_splits = 0
     builder.num_heads_q = 8
+    builder.num_gathered_q_heads = 8
     builder.num_heads_kv = 2
     builder.headdim = 64
     builder.kv_cache_dtype = torch.bfloat16
@@ -2604,3 +2676,106 @@ def test_dspark_resolve_num_spec_tokens_preserves_inkling2_and_speculators():
     )
     DSparkSpeculatorConfig.resolve_num_speculative_tokens(spec_std)
     assert spec_std.num_speculative_tokens == 7
+
+
+def test_ling_dspark_rejects_tree_options_and_warmup_caps_query_width():
+    """Ling MLA rejects tree options, and warmup bounds reqs by num_query_per_req."""
+    from vllm.v1.worker.gpu import warmup
+    from vllm.v1.worker.gpu.spec_decode.dspark.ling_config import (
+        LingDSparkSpeculatorConfig,
+    )
+
+    ling_spec = SimpleNamespace(
+        dspark_tree_num_drafts=7,
+        dspark_tree_beam_widths=(2, 2, 2, 1),
+    )
+    with pytest.raises(ValueError, match="Ling MLA DSpark"):
+        LingDSparkSpeculatorConfig.apply_options(ling_spec)
+
+    # Narrow DSpark tree: num_query_per_req=8 > n_tree+2=5 with max_num_tokens=512
+    # must cap warmup requests to 512 // 8 = 64, not 512 // 5 = 102.
+    runner = SimpleNamespace(
+        max_num_reqs=256,
+        max_num_tokens=512,
+        scheduler_config=SimpleNamespace(max_num_active_seqs=None),
+        speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=0),
+        speculator=SimpleNamespace(num_query_per_req=8),
+    )
+    assert warmup._cap_num_warmup_reqs(runner, 256, 5) == 64
+
+
+def test_tree_3d_softmax_scratch_pads_small_headdim_to_16():
+    """allocate_tree_3d_softmax_scratch pads head_dim <= 8 to HEAD_DIM_P=16."""
+    from vllm.v1.attention.ops.triton_tree_attention import (
+        allocate_tree_3d_softmax_scratch,
+    )
+
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4]),
+        speculative_config=SimpleNamespace(tree_num_drafts=7),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    _, _, _, segm_out, _, _ = allocate_tree_3d_softmax_scratch(
+        vllm_config=cfg,
+        num_heads_q=4,
+        num_heads_kv=1,
+        headdim=8,
+        device=torch.device("cpu"),
+        decode_cudagraph_enabled=False,
+    )
+    assert segm_out.shape[-1] == 16
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_padded_one_token_prompt_logprobs_emits_zero_rows_and_masks_stale_tail():
+    """Padded 1-token prefill emits zero prompt logprob rows and masks stale IDs."""
+    import numpy as np
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        PromptLogprobsWorker,
+        get_prompt_logprobs_token_ids,
+    )
+
+    device = torch.device("cuda")
+    worker = PromptLogprobsWorker(max_num_reqs=4, device=device)
+    worker.add_request("req_1tok_padded", 0, SamplingParams(prompt_logprobs=2))
+
+    all_token_ids = torch.zeros((4, 16), dtype=torch.int32, device=device)
+    all_token_ids[0, 0] = 42
+    all_token_ids[0, 1:5] = torch.tensor([9001, 9002, 9003, 9004], device=device)
+    num_computed = torch.zeros(4, dtype=torch.int32, device=device)
+    prompt_lens_np = np.array([1, 0, 0, 0], dtype=np.int32)
+    prompt_lens_gpu = torch.tensor(prompt_lens_np, dtype=torch.int32, device=device)
+    qsl_np = np.array([0, 5], dtype=np.int32)
+    idx_np = np.array([0], dtype=np.int32)
+    input_batch = SimpleNamespace(
+        req_ids=["req_1tok_padded"],
+        num_tokens=5,
+        idx_mapping_np=idx_np,
+        idx_mapping=torch.tensor(idx_np, dtype=torch.int32, device=device),
+        query_start_loc_np=qsl_np,
+        query_start_loc=torch.tensor(qsl_np, dtype=torch.int32, device=device),
+        num_scheduled_tokens=np.array([5], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([1], dtype=np.int32),
+    )
+    masked_ids = get_prompt_logprobs_token_ids(
+        5,
+        input_batch.query_start_loc,
+        input_batch.idx_mapping,
+        num_computed,
+        all_token_ids,
+        prompt_lens=prompt_lens_gpu,
+    )
+    assert masked_ids.tolist() == [0, 0, 0, 0, 0]
+    result = worker.compute_prompt_logprobs(
+        logits_fn=lambda h: torch.zeros((h.shape[0], 64), device=device),
+        hidden_states=torch.zeros((5, 8), dtype=torch.float32, device=device),
+        input_batch=input_batch,
+        all_token_ids=all_token_ids,
+        num_computed_tokens=num_computed,
+        prompt_lens=prompt_lens_np,
+        prompt_lens_gpu=prompt_lens_gpu,
+    )
+    assert result == {}
