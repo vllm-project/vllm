@@ -26,7 +26,7 @@ import numpy as np
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -47,8 +47,6 @@ logger = init_logger(__name__)
 # compute instead.
 _COPY_CTAS = 64
 
-# Ranks each KV cache block is sharded across (1: off).
-_size = 1
 _active: "GenericKVP | None" = None
 
 
@@ -64,28 +62,18 @@ def _layer_index(name: str) -> int:
 _DRAFT_LAYER_OFFSET = 1 << 16
 
 
-def get_generic_kvp_size() -> int:
-    return _size
-
-
-def get_kv_cache_dcp_size(parallel_config: ParallelConfig) -> int:
-    """DCP size of the KV cache layout, which DCP gather keeps while workers run
-    with DCP 1."""
-    return max(parallel_config.max_dcp_size, _size)
-
-
-def get_generic_kvp_rank() -> int:
-    """The page of each KV cache block this rank stores."""
-    return torch.distributed.get_rank() % _size if _size > 1 else 0
+def get_generic_kvp_rank(size: int) -> int:
+    """The page of each KV cache block, sharded across `size` ranks, that this
+    rank stores."""
+    return torch.distributed.get_rank() % size
 
 
 def maybe_enter_generic_kvp_mode(vllm_config: VllmConfig) -> None:
     """With `--dcp-gather`, shard the KV cache across the DCP group but run
     attention unsharded. Call on every rank before distributed init."""
-    global _size
     parallel_config = vllm_config.parallel_config
     model_config = vllm_config.model_config
-    size, _size = parallel_config.decode_context_parallel_size, 1
+    size = parallel_config.decode_context_parallel_size
     if size == 1 or not parallel_config.dcp_gather:
         parallel_config.dcp_gather = False
         return
@@ -120,7 +108,8 @@ def maybe_enter_generic_kvp_mode(vllm_config: VllmConfig) -> None:
         raise NotImplementedError(
             "DCP gather supports MTP only on PD prefill (KV producer) instances."
         )
-    _size, parallel_config.decode_context_parallel_size = size, 1
+    parallel_config.dcp_gather_size = size
+    parallel_config.decode_context_parallel_size = 1
     if vllm_config.speculative_config is not None:
         # The MTP draft reads the same gathered KV cache.
         vllm_config.speculative_config.draft_decode_context_parallel_size = 1
@@ -128,7 +117,7 @@ def maybe_enter_generic_kvp_mode(vllm_config: VllmConfig) -> None:
     if compilation_config.cudagraph_mode.has_full_cudagraphs():
         # Acquire and release run eagerly, between graph pieces.
         compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-    logger.info_once("Running DCP=%d by gathering the KV cache per layer.", _size)
+    logger.info_once("Running DCP=%d by gathering the KV cache per layer.", size)
 
 
 def symmetric_kv_cache_allocation(device: torch.device) -> AbstractContextManager:
@@ -136,19 +125,21 @@ def symmetric_kv_cache_allocation(device: torch.device) -> AbstractContextManage
     return torch.cuda.use_mem_pool(symm_mem.get_mem_pool(device))
 
 
-def generic_kvp_kv_cache_fraction(kv_cache_spec: dict[str, KVCacheSpec]) -> float:
-    """Share of the KV cache budget left once the scratch caches (`N` pages
+def generic_kvp_kv_cache_fraction(
+    kv_cache_spec: dict[str, KVCacheSpec], size: int
+) -> float:
+    """Share of the KV cache budget left once the scratch caches (`size` pages
     per block and cache shape) are set aside."""
     # KV cache groups share each block from byte 0, so unsharded layers (e.g. a
     # draft's window) alias the sharded ones: a block holds the larger of the two.
-    sharded = sum(s.page_size_bytes for s in kv_cache_spec.values() if _is_sharded(s))
+    sharded = sum(s.page_size_bytes for s in kv_cache_spec.values() if s.dcp_sharded)
     pages = max(
         sharded, sum(s.page_size_bytes for s in kv_cache_spec.values()) - sharded
     )
     scratch = {
-        _page_stride(spec) for spec in kv_cache_spec.values() if _is_sharded(spec)
+        _page_stride(spec) for spec in kv_cache_spec.values() if spec.dcp_sharded
     }
-    return pages / (pages + _size * sum(scratch))
+    return pages / (pages + size * sum(scratch))
 
 
 def _page_stride(spec: KVCacheSpec) -> int:
@@ -159,15 +150,12 @@ def _page_stride(spec: KVCacheSpec) -> int:
     return round_up(spec.page_size_bytes, int(align))
 
 
-def _is_sharded(spec: Any) -> bool:
-    return _size > 1 and bool(getattr(spec, "dcp_sharded", False))
-
-
 def maybe_build_generic_kvp(
     runner: "GPUModelRunner", kv_caches: dict[str, torch.Tensor]
 ) -> "GenericKVP | None":
     """Build the runtime once the KV caches exist."""
-    if _size == 1:
+    size = runner.parallel_config.dcp_gather_size
+    if size == 1:
         return None
     speculative_config = runner.speculative_config
     if (
@@ -177,7 +165,7 @@ def maybe_build_generic_kvp(
     ):
         draft_layers = runner.speculator.draft_attn_layer_names
         if any(
-            _is_sharded(g) and draft_layers.intersection(g.layer_names)
+            g.dcp_sharded and draft_layers.intersection(g.layer_names)
             for g in runner.kv_cache_config.kv_cache_groups
         ):
             raise NotImplementedError(
@@ -192,6 +180,7 @@ def maybe_build_generic_kvp(
         runner.block_tables,
         runner.num_speculative_steps,
         getattr(runner.speculator, "draft_attn_layer_names", set()),
+        size,
     )
 
 
@@ -209,13 +198,16 @@ class GenericKVP:
         block_tables: "BlockTables",
         num_spec_tokens: int,
         draft_layer_names: set[str],
+        size: int,
     ):
+        # Ranks each KV cache block is sharded across.
+        self.size = size
         self.draft_layer_names = frozenset(draft_layer_names)
-        first = torch.distributed.get_rank() // _size * _size
+        first = torch.distributed.get_rank() // size * size
         # TP and PCP are the innermost rank dimensions: these ranks run the
         # same requests.
         group = torch.distributed.new_group(
-            list(range(first, first + _size)), use_local_synchronization=True
+            list(range(first, first + size)), use_local_synchronization=True
         )
         # The KV caches are views into one allocation, at the same offsets on
         # every rank.
@@ -230,10 +222,10 @@ class GenericKVP:
         self.layers: defaultdict[Any, list[Any]] = defaultdict(list)
         device = next(iter(kv_caches.values())).device
         for g, group_config in enumerate(config.kv_cache_groups):
-            if not _is_sharded(group_config):
+            if not group_config.dcp_sharded:
                 continue
-            assert block_tables.blocks_per_kv_block[g] == _size, (
-                f"GenericKVP requires blocks_per_kv_block[{g}] == {_size}, "
+            assert block_tables.blocks_per_kv_block[g] == size, (
+                f"GenericKVP requires blocks_per_kv_block[{g}] == {size}, "
                 f"got {block_tables.blocks_per_kv_block[g]}"
             )
             for name in group_config.layer_names:
@@ -249,7 +241,7 @@ class GenericKVP:
                 strides = (page, *cache.stride()[1:])
                 key = (cache.shape, strides, cache.dtype)
                 if key not in scratch:
-                    shape = (cache.shape[0] * _size, *cache.shape[1:])
+                    shape = (cache.shape[0] * size, *cache.shape[1:])
                     scratch[key] = torch.empty_strided(
                         shape, strides, dtype=cache.dtype, device=device
                     )
@@ -280,7 +272,7 @@ class GenericKVP:
         # so prepare() slices without runtime allocations.
         self._pos_bufs: dict[int, dict[Any, tuple[torch.Tensor, torch.Tensor]]] = {}
         for g in self.blocks:
-            max_pos = block_tables.block_tables[g].gpu.numel() // _size
+            max_pos = block_tables.block_tables[g].gpu.numel() // size
             self._pos_bufs[g] = {
                 k: (
                     torch.empty(max_pos, dtype=torch.int64, pin_memory=PIN_MEMORY),
@@ -294,7 +286,7 @@ class GenericKVP:
         # Copies claim the scratch rows they fill, so blocks requests share are
         # copied once.
         self.claims = torch.zeros(
-            config.num_blocks * _size, dtype=torch.int64, device=device
+            config.num_blocks * size, dtype=torch.int64, device=device
         )
         self.epoch = 0
         self.stream = torch.Stream(device=device)
@@ -336,7 +328,7 @@ class GenericKVP:
                     f"reserved {cpu_buf.numel()}"
                 )
             j = np.arange(total) - np.repeat(np.cumsum(n) - n - lo, n)
-            pos = np.repeat(reqs * table.stride(0), n) + j * _size
+            pos = np.repeat(reqs * table.stride(0), n) + j * self.size
             cpu_buf[:total].numpy()[:] = pos
             gpu_buf[:total].copy_(cpu_buf[:total], non_blocking=True)
             return gpu_buf[:total]
@@ -347,7 +339,7 @@ class GenericKVP:
         for g in self.blocks:
             table = self.block_tables.block_tables[g].gpu
             tokens = self.block_tables.block_sizes[g]
-            num_blocks = self.block_tables.num_blocks.np[g, reqs] // _size
+            num_blocks = self.block_tables.num_blocks.np[g, reqs] // self.size
             bufs = self._pos_bufs[g]
             w_hi = np.minimum((end - 1) // tokens + 1, num_blocks)
             # Own caches only need blocks holding previously computed tokens;
@@ -405,9 +397,9 @@ class GenericKVP:
                     if (n := pos.numel()) == 0:
                         continue
                     self.epoch += 1
-                    _copy_pages[(min(n, _COPY_CTAS), _size if pull else 1)](
+                    _copy_pages[(min(n, _COPY_CTAS), self.size if pull else 1)](
                         rows, rows.stride(0), rows.shape[1], peers, row_stride,
-                        0 if pull else self.handle.rank, _size, table,
+                        0 if pull else self.handle.rank, self.size, table,
                         pos, n, self.claims, self.epoch, PULL=pull,
                         BLOCK=1024, num_warps=8,
                     )  # fmt: skip

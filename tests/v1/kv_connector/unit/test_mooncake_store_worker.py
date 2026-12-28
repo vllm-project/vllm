@@ -40,6 +40,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     gdn_spec,
 )
+from vllm.config import ParallelConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -476,15 +477,12 @@ def _make_vllm_config(
     cache_config.get_resolved_kv_cache_layout = lambda: kv_cache_layout
     return SimpleNamespace(
         model_config=_FakeModelConfig(),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             pipeline_parallel_size=pipeline_parallel_size,
             tensor_parallel_size=tensor_parallel_size,
             rank=rank,
-            data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
-            max_dcp_size=decode_context_parallel_size,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+            distributed_executor_backend="mp",
         ),
         kv_transfer_config=_FakeKVTransferConfig(
             kv_role=kv_role, extra_config=extra_config
@@ -4071,7 +4069,7 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     )
 
     w = worker.MooncakeStoreWorker(
-        _make_vllm_config(decode_context_parallel_size=4),
+        _make_vllm_config(tensor_parallel_size=4, decode_context_parallel_size=4),
         as_single_stage(kv_cache_config),
     )
 
@@ -4118,7 +4116,11 @@ def test_worker_put_striding_covers_every_rank_get_namespace(
             monkeypatch, tp_rank=tp_rank, tp_size=tp_size, dcp_size=dcp_size
         )
         w = worker.MooncakeStoreWorker(
-            _make_vllm_config(rank=tp_rank, decode_context_parallel_size=dcp_size),
+            _make_vllm_config(
+                rank=tp_rank,
+                tensor_parallel_size=tp_size,
+                decode_context_parallel_size=dcp_size,
+            ),
             _make_kv_cache_config(),
         )
         db = w.token_dbs[0]
@@ -5052,10 +5054,10 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             enable_prefix_caching=True,
             prefix_match_unit=prefix_match_unit,
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=dcp_world_size,
             decode_context_parallel_size=dcp_world_size,
-            max_dcp_size=dcp_world_size,
-            world_size=dcp_world_size,
+            distributed_executor_backend="mp",
         ),
     )
     with patch(
@@ -5126,9 +5128,7 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         cache_config=SimpleNamespace(
             block_size=32, enable_prefix_caching=True, prefix_match_unit=8
         ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1, max_dcp_size=1, world_size=1
-        ),
+        parallel_config=ParallelConfig(),
     )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
@@ -7007,7 +7007,6 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         DeviceConfig,
         KVTransferConfig,
         ModelConfig,
-        ParallelConfig,
         VllmConfig,
         set_current_vllm_config,
     )

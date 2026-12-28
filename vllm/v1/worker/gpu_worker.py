@@ -138,8 +138,6 @@ from vllm.v1.worker.extensible_kv_cache import (
 )
 from vllm.v1.worker.gpu.generic_kvp import (
     generic_kvp_kv_cache_fraction,
-    get_generic_kvp_size,
-    get_kv_cache_dcp_size,
     maybe_enter_generic_kvp_mode,
 )
 from vllm.v1.worker.iteration_timing import (
@@ -838,7 +836,8 @@ class Worker(WorkerBase):
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         available_memory = self._determine_available_memory()
-        if get_generic_kvp_size() > 1:
+        gather_size = self.parallel_config.dcp_gather_size
+        if gather_size > 1:
             # Generic KVP's scratch caches come out of the KV cache budget.
             available_memory = int(
                 available_memory
@@ -846,7 +845,8 @@ class Worker(WorkerBase):
                     {
                         name: config.spec
                         for name, config in self.get_kv_cache_layer_configs().items()
-                    }
+                    },
+                    gather_size,
                 )
             )
         return available_memory
@@ -1060,7 +1060,7 @@ class Worker(WorkerBase):
         parallel_config = self.vllm_config.parallel_config
         if parallel_config.prefill_context_parallel_size > 1:
             pcp_rank = get_pcp_group().rank_in_group
-            if get_kv_cache_dcp_size(parallel_config) > 1:
+            if parallel_config.kv_cache_dcp_size > 1:
                 tp_rank += pcp_rank * parallel_config.tensor_parallel_size
             elif pcp_rank > 0:
                 return None
@@ -1122,7 +1122,7 @@ class Worker(WorkerBase):
             if has_kv_transfer_group():
                 mem_pool_context = get_kv_transfer_group().get_mem_pool_context()
                 if mem_pool_context is not None:
-                    if get_generic_kvp_size() > 1:
+                    if self.parallel_config.dcp_gather_size > 1:
                         raise NotImplementedError(
                             "DCP gather allocates the KV cache from symmetric "
                             "memory and cannot use a KV connector's memory pool."

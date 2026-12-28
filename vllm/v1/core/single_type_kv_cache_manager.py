@@ -66,6 +66,10 @@ class SingleTypeKVCacheManager(ABC):
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
+    # Whether DCP can shard this manager's blocks across ranks. Only full-attention
+    # caches grow with the sequence; bounded ones (windows, rings) stay replicated.
+    supports_dcp_sharding: ClassVar[bool] = False
+
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
 
@@ -906,6 +910,7 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    supports_dcp_sharding: ClassVar[bool] = True
 
     @classmethod
     def find_longest_cache_hit(

@@ -32,7 +32,13 @@ from tests.v1.core.utils import (
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
-from vllm.config import CacheConfig, KVTransferConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    KVTransferConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
@@ -729,8 +735,11 @@ def test_mixed_page_byte_placement_is_dcp_invariant():
         vllm_config.cache_config.block_size = 128
         vllm_config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
         vllm_config.cache_config.num_gpu_blocks_override = None
-        vllm_config.parallel_config.decode_context_parallel_size = dcp_size
-        vllm_config.parallel_config.max_dcp_size = dcp_size
+        vllm_config.parallel_config = ParallelConfig(
+            tensor_parallel_size=dcp_size,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+        )
         vllm_config.attention_config.hisparse_config = None
         vllm_config.kv_transfer_config = None
 

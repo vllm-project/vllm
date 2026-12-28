@@ -696,9 +696,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         )
         if dcp_world_size > 1:
             for g in kv_cache_config.kv_cache_groups:
-                assert issubclass(g.manager_cls, FullAttentionManager) or (
-                    not g.dcp_sharded
-                ), (
+                assert g.manager_cls.supports_dcp_sharding or not g.dcp_sharded, (
                     "DCP with hybrid KV cache layouts only supports "
                     "full-attention, Mamba, and replicated draft groups, got: "
                     f"{g.manager_cls.__name__}."

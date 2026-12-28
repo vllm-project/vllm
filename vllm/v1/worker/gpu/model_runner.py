@@ -147,7 +147,6 @@ from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.generic_kvp import (
     GenericKVP,
-    get_generic_kvp_size,
     maybe_build_generic_kvp,
 )
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
@@ -791,7 +790,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             g.block_table_width(self.vllm_config, block_table_max_model_len)
             for g in kv_cache_groups
         ]
-        kvp_size = get_generic_kvp_size()
+        kvp_size = self.parallel_config.dcp_gather_size
         if kvp_size > 1:
             # The width counts kernel blocks (worker DCP is 1); BlockTables
             # expands each scheduler block into kvp_size of them.

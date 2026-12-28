@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import as_single_stage
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
 from vllm.distributed.aux_output_connector import worker as worker_module
@@ -2170,19 +2170,8 @@ def _offload_test_configs(
             cache_dtype="auto",
             kv_cache_layout="NHD",
         ),
-        parallel_config=SimpleNamespace(
-            world_size=world_size,
-            local_world_size=world_size,
-            tensor_parallel_size=world_size,
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-            max_dcp_size=1,
-            data_parallel_index=0,
-            data_parallel_size=1,
-            data_parallel_rank_local=0,
-            rank=0,
-            distributed_executor_backend="mp",
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=world_size, distributed_executor_backend="mp"
         ),
         model_config=SimpleNamespace(
             use_mla=False,

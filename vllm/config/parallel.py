@@ -657,6 +657,10 @@ class ParallelConfig:
     """Run DCP by gathering each layer's KV shards into a replicated scratch
     cache, for MLA attention that cannot run DCP natively."""
 
+    dcp_gather_size: int = Field(default=1, init=False)
+    """Number of KV cache shards each layer gathers before attention (1: off). Set
+    on workers running `dcp_gather`, whose `decode_context_parallel_size` is 1."""
+
     dcp_kv_cache_interleave_size: int = 1
     """
     Interleave size of kv_cache storage while using DCP.
@@ -994,6 +998,12 @@ class ParallelConfig:
         """Ranks that shard the KV caches of the layers that use DCP."""
         group_sizes = self.decode_context_parallel_group_sizes.values()
         return max(self.decode_context_parallel_size, max(group_sizes, default=1))
+
+    @property
+    def kv_cache_dcp_size(self) -> int:
+        """Number of ranks the KV cache is sharded across, whether attention runs
+        on the shards or gathers them."""
+        return max(self.max_dcp_size, self.dcp_gather_size)
 
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.

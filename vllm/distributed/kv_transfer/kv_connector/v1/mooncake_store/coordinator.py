@@ -126,10 +126,7 @@ class MooncakeStoreCoordinator:
         unset (a config the engine core did not resolve) keeps hits on the
         block.
         """
-        from vllm.v1.worker.gpu.generic_kvp import get_kv_cache_dcp_size
-
-        # The KV cache layout DCP: DCP gather resets the worker DCP to 1.
-        dcp_world_size = get_kv_cache_dcp_size(vllm_config.parallel_config)
+        dcp_world_size = vllm_config.parallel_config.kv_cache_dcp_size
         alignment = kv_cache_config.cache_hit_alignment_tokens
         return cls(
             [

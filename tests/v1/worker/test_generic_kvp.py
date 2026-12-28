@@ -47,7 +47,6 @@ def _build(monkeypatch, layers: dict[str, _Layer]):
         rank=RANK,
         barrier=lambda: None,
     )
-    monkeypatch.setattr(kvp, "_size", SIZE)
     monkeypatch.setattr(kvp.torch.distributed, "get_rank", lambda: RANK)
     monkeypatch.setattr(kvp.torch.distributed, "new_group", lambda *a, **k: None)
     monkeypatch.setattr(kvp.symm_mem, "rendezvous", lambda *a: handle)
@@ -68,7 +67,7 @@ def _build(monkeypatch, layers: dict[str, _Layer]):
         block_sizes=[PAGE_TOKENS * SIZE],
         blocks_per_kv_block=[SIZE],
     )
-    runtime = kvp.GenericKVP(config, kv_caches, layers, block_tables, 0, set())
+    runtime = kvp.GenericKVP(config, kv_caches, layers, block_tables, 0, set(), SIZE)
     num_computed = np.zeros(4, dtype=np.int32)
     num_computed[[2, 0]] = PAGE_TOKENS * SIZE
     batch = SimpleNamespace(
@@ -153,13 +152,12 @@ def test_block_tables_kernel_block_size_expansion() -> None:
     ]
 
 
-def test_kv_cache_fraction_reserves_sharded_scratch_only(monkeypatch) -> None:
+def test_kv_cache_fraction_reserves_sharded_scratch_only() -> None:
     """Each sharded cache shape costs `N` pages of scratch per block; a
     replicated cache (e.g. a sliding window) shares blocks but needs none."""
-    monkeypatch.setattr(kvp, "_size", SIZE)
     page = SPEC.page_size_bytes
     specs = dict.fromkeys(NAMES, SPEC)
-    assert kvp.generic_kvp_kv_cache_fraction(specs) == pytest.approx(
+    assert kvp.generic_kvp_kv_cache_fraction(specs, SIZE) == pytest.approx(
         2 * page / (2 * page + SIZE * page)
     )
     replicated = SPEC.__class__(
@@ -170,6 +168,6 @@ def test_kv_cache_fraction_reserves_sharded_scratch_only(monkeypatch) -> None:
         dcp_sharded=False,
     )
     mixed = {NAMES[0]: SPEC, NAMES[1]: replicated}
-    assert kvp.generic_kvp_kv_cache_fraction(mixed) == pytest.approx(
+    assert kvp.generic_kvp_kv_cache_fraction(mixed, SIZE) == pytest.approx(
         page / (page + SIZE * page)
     )
