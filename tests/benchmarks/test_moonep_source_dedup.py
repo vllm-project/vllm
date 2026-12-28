@@ -13,6 +13,7 @@ from benchmarks.kernels.benchmark_moonep_source_dedup import (
     Plan,
     load_plan,
     main,
+    remote_row_counts,
     replay,
     synthetic_plan,
 )
@@ -28,6 +29,9 @@ def test_remote_restore_and_local_routes():
     )
     valid = torch.tensor([[[1, 1, 0]], [[1, 1, 1]], [[0, 1, 1]]], dtype=torch.bool)
     plan = Plan(x, dst, weights, valid, nvs=4)
+    # Count the masked primary at slot 2, but ignore the placeholder 99
+    # and the local primaries at slots 6 and 8.
+    assert remote_row_counts(plan).signed_primary_remote_rows == 3
     full = replay(plan, dedup=False)
     compact = replay(plan, dedup=True)
     assert full.remote_rows == 5
@@ -75,8 +79,22 @@ def test_saved_plan():
     torch.save(vars(plan), saved)
     saved.seek(0)
     loaded = load_plan(saved)
+    assert remote_row_counts(loaded).signed_primary_remote_rows == 2
     assert replay(loaded, dedup=False).remote_bytes == 16
     assert replay(loaded, dedup=True).remote_bytes == 8
+
+
+def test_primary_flags_do_not_change_ideal_groups():
+    plan = synthetic_plan([1, 1], topk=2, hidden=4, fanout=1)
+    # Each source sends two routes to the other rank. Change only the
+    # primary flags, keeping every decoded slot unchanged.
+    slots = torch.where(plan.dst < 0, -plan.dst - 1, plan.dst)
+    for dst, primaries in [(plan.dst, 2), (slots, 4), (-slots - 1, 0)]:
+        plan.dst = dst
+        counts = remote_row_counts(plan)
+        assert counts.remote_rows_without_dedup == 4
+        assert counts.signed_primary_remote_rows == primaries
+        assert counts.ideal_dedup_remote_rows == 2
 
 
 @pytest.mark.parametrize("mode", ["off", "on", "both"])
@@ -90,3 +108,29 @@ def test_cli_modes(monkeypatch, capsys, mode):
     )
     for report in reports:
         assert report["remote_rows"] == (1 if report["dedup"] == "on" else 8)
+        # The empty rank still has a padded token in the original plan.
+        assert report["remote_rows_without_dedup"] == 8
+        assert report["signed_primary_remote_rows"] == 2
+        assert report["ideal_dedup_remote_rows"] == 1
+
+
+def test_multiple_tokens_restore_to_independent_slots():
+    # Both sources send two tokens to the other rank. Leave one hole per
+    # destination. Expected rows are written by hand, independent of replay.
+    x = torch.tensor([[[10], [20]], [[30], [40]]], dtype=torch.bfloat16)
+    dst = torch.tensor([[5, -9, 7, -10], [1, -4, 0, -3]], dtype=torch.int32)
+    weights = torch.tensor(
+        [[[0.125, 0.875], [0.25, 0.75]], [[0.375, 0.625], [0.5, 0.5]]]
+    )
+    plan = Plan(x, dst, weights, torch.ones_like(weights, dtype=torch.bool), nvs=5)
+    expected_hidden = [[40, 30, 40, 30, 0], [10, 0, 20, 10, 20]]
+    expected_weights = [
+        [0.5, 0.375, 0.5, 0.625, 0],
+        [0.125, 0, 0.25, 0.875, 0.75],
+    ]
+    for dedup, rows in [(False, 8), (True, 4)]:
+        result = replay(plan, dedup=dedup)
+        assert result.hidden.squeeze(-1).tolist() == expected_hidden
+        assert result.weights.tolist() == expected_weights
+        assert result.remote_rows == rows
+        assert result.remote_bytes == rows * 2

@@ -10,6 +10,11 @@ step. Mark padded and invalid slots explicitly. In MoonEP 7745ffa, -1 is
 a duplicate targeting offset zero, not an invalid route.
 
 The switch changes this reference only. MoonEP 7745ffa already deduplicates.
+Each mode reports the same three plan counts. remote_rows_without_dedup
+and ideal_dedup_remote_rows count valid remote routes before and after
+regrouping. signed_primary_remote_rows counts in-range nonnegative remote
+destinations in the original plan, including padding. It describes the
+encoded plan, not measured traffic. remote_rows follows the selected mode.
 Bytes count logical remote activation payload, excluding metadata, routing
 weights and local copies. CPU replay time does not predict device latency.
 """
@@ -19,7 +24,7 @@ import json
 import statistics
 import time
 from dataclasses import dataclass
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 import torch
 
@@ -41,10 +46,16 @@ class Result:
     remote_bytes: int
 
 
-def replay(plan: Plan, *, dedup: bool) -> Result:
-    """Send one row per route or per (source rank, token, destination rank)."""
+class RemoteRowCounts(NamedTuple):
+    remote_rows_without_dedup: int
+    signed_primary_remote_rows: int
+    ideal_dedup_remote_rows: int
+
+
+def _valid_routes(plan: Plan) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return destination slots and (source rank, token, destination rank) keys."""
     x, dst, weights, valid = plan.x, plan.dst, plan.weights, plan.valid
-    ranks, tokens, hidden = x.shape
+    ranks, tokens, _ = x.shape
     if weights.ndim != 3 or weights.shape[:2] != (ranks, tokens):
         raise ValueError("Expected weights [R,S,K] matching x [R,S,H]")
     if weights.dtype != torch.float32 or valid.dtype != torch.bool:
@@ -65,6 +76,34 @@ def replay(plan: Plan, *, dedup: bool) -> Result:
     # Recompute groups after filtering, even if a saved primary is invalid.
     # The source token identifies an activation, never its per-expert weight.
     send_keys = (source * tokens + token) * ranks + slots // plan.nvs
+    return slots, send_keys
+
+
+def remote_row_counts(plan: Plan) -> RemoteRowCounts:
+    """Compare the original primary flags with regrouping after masking."""
+    ranks, tokens, _ = plan.x.shape
+    _, keys = _valid_routes(plan)
+    source_ranks = keys // (tokens * ranks)
+    remote = keys[source_ranks != keys % ranks]
+
+    # A masked primary can still have valid duplicates. Use the unfiltered
+    # signs and exclude out-of-range padding sentinels.
+    signed = plan.dst.reshape_as(plan.valid).long()
+    source = torch.arange(ranks)[:, None, None]
+    dest = signed // plan.nvs
+    primary = (signed >= 0) & (dest < ranks) & (dest != source)
+    return RemoteRowCounts(
+        remote_rows_without_dedup=remote.numel(),
+        signed_primary_remote_rows=int(primary.sum()),
+        ideal_dedup_remote_rows=remote.unique().numel(),
+    )
+
+
+def replay(plan: Plan, *, dedup: bool) -> Result:
+    """Send one row per route or per (source rank, token, destination rank)."""
+    x, weights, valid = plan.x, plan.weights, plan.valid
+    ranks, tokens, hidden = x.shape
+    slots, send_keys = _valid_routes(plan)
     if dedup:
         send_keys, restore = torch.unique(send_keys, return_inverse=True)
     else:
@@ -130,6 +169,7 @@ def main() -> None:
         sizes = [int(t) for t in args.tokens.split(",")]
         plan = synthetic_plan(sizes, args.topk, args.hidden, args.fanout)
 
+    counts = remote_row_counts(plan)
     baseline = None
     for mode in ["off", "on"] if args.mode == "both" else [args.mode]:
         dedup = mode == "on"
@@ -148,6 +188,7 @@ def main() -> None:
                 {
                     "dedup": mode,
                     "valid_routes": int(plan.valid.sum()),
+                    **counts._asdict(),
                     "remote_rows": result.remote_rows,
                     "remote_activation_bytes": result.remote_bytes,
                     "cpu_replay_median_ms": round(statistics.median(times), 4),
