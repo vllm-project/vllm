@@ -486,6 +486,7 @@ def _fanout_save_worker(remote_agents: set[str]) -> _FanoutSaveWorker:
     worker.pp_size = 1
     worker.use_mla = True
     worker._has_mamba = False
+    worker.layer_to_spec = {}
     worker._transfer_layer_names = {"layer0"}
     worker._remote_agents = {engine_id: {"agent"} for engine_id in remote_agents}
     # Set by the handshake callback even when one of the targets failed.
