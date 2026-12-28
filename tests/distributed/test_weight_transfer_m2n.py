@@ -9,7 +9,7 @@ M2N runtime and multiple GPUs, so it is exercised separately.
 
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property, partial
@@ -1087,6 +1087,7 @@ class TestTrainerSourceContract:
                     engine._sync_trainer_init_outcome,
                     engine._metadata_group,
                     init_result,
+                    ExitStack(),
                 )
                 if failure == "init"
                 else executor.submit(engine.send_weights)

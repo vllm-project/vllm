@@ -13,12 +13,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -331,7 +328,7 @@ class NaViTBlock(nn.Module):
         quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
-        self.ln_1 = nn.LayerNorm(dim, eps=norm_eps)
+        self.ln_1 = LayerNorm(dim, eps=norm_eps, enforce_enable=True)
         self.attn = NaViTAttention(
             dim=dim,
             num_heads=num_heads,
@@ -339,7 +336,7 @@ class NaViTBlock(nn.Module):
             use_data_parallel=use_data_parallel,
             quant_config=quant_config,
         )
-        self.ln_2 = nn.LayerNorm(dim, eps=norm_eps)
+        self.ln_2 = LayerNorm(dim, eps=norm_eps, enforce_enable=True)
         # The shipped config's intermediate_size != mlp_ratio * hidden_size,
         # so mlp_ratio is only a fallback.
         self.mlp = NaViTMLP(
@@ -365,23 +362,12 @@ class NaViTBlock(nn.Module):
         h = self.attn(
             h, freq_cis=freq_cis, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
         )
-        x = x + h
-        h = self.ln_2(x)
+        h, x = self.ln_2(h, residual=x)
         h = self.mlp(h)
         x = x + h
         return x
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "freq_cis": 0,
-        "cu_seqlens": 0,
-        "sparse_cu_seqlens": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class NaViTEncoder(nn.Module):
     def __init__(
         self,

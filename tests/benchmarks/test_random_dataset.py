@@ -12,6 +12,11 @@ from vllm.benchmarks.datasets import (
     RandomMultiModalDataset,
     SampleRequest,
 )
+from vllm.benchmarks.datasets.datasets import (
+    gen_random_prefix,
+    gen_random_token_prompt,
+    get_allowed_token_ids,
+)
 
 
 @pytest.fixture(scope="session")
@@ -484,3 +489,33 @@ def test_random_mm_video_deterministic_sampling(
     fa = [_mm_fingerprint_sample(s) for s in a]
     fb = [_mm_fingerprint_sample(s) for s in b]
     assert fa == fb
+
+
+@pytest.mark.benchmark
+def test_random_token_prompt_helpers(hf_tokenizer: PreTrainedTokenizerBase) -> None:
+    special = set(hf_tokenizer.all_special_ids)
+    allowed = get_allowed_token_ids(hf_tokenizer.vocab_size, special)
+    assert len(allowed) == hf_tokenizer.vocab_size - len(special)
+    assert not special & set(allowed.tolist())
+
+    def build(seed: int, offset: int) -> tuple[str, int, int]:
+        rng = np.random.default_rng(seed)
+        prefix = gen_random_prefix(hf_tokenizer, allowed, 5, rng)
+        assert len(prefix) == 5
+        return gen_random_token_prompt(
+            tokenizer=hf_tokenizer,
+            prefix_token_ids=prefix,
+            prefix_len=5,
+            input_len=20,
+            offset=offset,
+            allowed_tokens=allowed,
+            rng=rng,
+        )
+
+    # The offset wraps around the allowed tokens.
+    prompt, total_len, mismatch = build(seed=0, offset=len(allowed) - 3)
+    assert total_len == 25 + mismatch
+    assert len(hf_tokenizer.encode(prompt, add_special_tokens=False)) == total_len
+    assert build(seed=0, offset=len(allowed) - 3) == (prompt, total_len, mismatch)
+    assert build(seed=1, offset=0)[0] != prompt
+    assert gen_random_prefix(hf_tokenizer, allowed, 0, np.random.default_rng()) == []
