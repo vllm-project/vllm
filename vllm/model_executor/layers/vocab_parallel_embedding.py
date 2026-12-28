@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -288,6 +289,10 @@ class VocabParallelEmbedding(PluggableLayer):
         self.tp_rank = tp_rank
         self.num_embeddings = num_embeddings
         self.padding_size = padding_size
+        if self.tp_size > 1:
+            # Ensure padded vocab size is divisible by both padding_size and
+            # tp_size (no-op when tp_size divides padding_size, e.g. TP=2/4/8).
+            self.padding_size = math.lcm(self.padding_size, self.tp_size)
         self.org_vocab_size = org_num_embeddings or num_embeddings
         self.num_added_embeddings = num_embeddings - self.org_vocab_size
         self.org_vocab_size_padded = pad_vocab_size(
