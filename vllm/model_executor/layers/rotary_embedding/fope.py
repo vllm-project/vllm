@@ -213,3 +213,4 @@ class FourierRotaryEmbedding(RotaryEmbedding):
 
         loaded_weight = loaded_weight.chunk(world_size, dim=0)[rank]
         param.data.copy_(loaded_weight)
+        self.update_cache = True
