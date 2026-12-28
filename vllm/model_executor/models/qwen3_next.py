@@ -10,7 +10,12 @@ from torch import nn
 from transformers import Qwen3NextConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -63,8 +68,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+from vllm.model_executor.model_loader.utils import current_model_reloads_directly
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.utils import is_weights_pre_processed, kernel_parameters
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
@@ -301,6 +309,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
 
 class Qwen3NextAttention(nn.Module):
+    _can_deinterleave_q_gate = False
+    use_deinterleaved_q_gate = False
+
     def __init__(
         self,
         config: Qwen3NextConfig,
@@ -310,6 +321,7 @@ class Qwen3NextAttention(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         mrope_positions_factor: int = 4,
+        deinterleave_q_gate: bool | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -407,10 +419,77 @@ class Qwen3NextAttention(nn.Module):
         self.use_fused_qk_norm_rope_gate = self.supports_fused_qk_norm_rope_gate and (
             current_platform.is_cuda() or current_platform.is_xpu()
         )
+        if deinterleave_q_gate is None:
+            deinterleave_q_gate = current_platform.is_tpu()
+        if deinterleave_q_gate and self.attn_output_gate:
+            vllm_config = get_current_vllm_config_or_none()
+            transfer = vllm_config.weight_transfer_config if vllm_config else None
+            # Layerwise reloads and partial updates can reuse reordered weights.
+            self._can_deinterleave_q_gate = (
+                vllm_config is not None
+                and vllm_config.lora_config is None
+                and (transfer is None or not transfer.allow_partial_updates)
+                and direct_reload_enabled()
+            )
 
         # Off by default; Qwen3.5 enables the fused sigmoid-gate-mul Triton
         # kernel post-construction (see Qwen3_5DecoderLayer).
         self.use_fused_output_gate = False
+
+    def _get_q_gate_channels(self) -> list[torch.Tensor] | None:
+        """Collect the output-channel tensors of an unpacked QKV projection."""
+        proj = self.qkv_proj
+        rows = 2 * (self.q_size + self.kv_size)
+        params = {**kernel_parameters(proj), **dict(proj.named_buffers(recurse=False))}
+        weight = params.pop("weight", None)
+        if weight is None:
+            return None
+        if (
+            weight.shape != (rows, self.hidden_size)
+            or not weight.is_contiguous()
+            or getattr(weight, "output_dim", 0) != 0
+            or getattr(weight, "packed_dim", None) is not None
+            or getattr(proj, "processed_weight_dims", (1, 0)) != (1, 0)
+        ):
+            return None
+
+        channels = [weight]
+        for name, param in params.items():
+            if param.numel() == 1:
+                continue
+            if (
+                name not in ("bias", "weight_scale", "weight_scale_inv")
+                or param.shape != (rows,)
+                or not param.is_contiguous()
+            ):
+                return None
+            channels.append(param)
+        return channels
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        """Group Q and gate rows once so the unfused split can return views."""
+        self.use_deinterleaved_q_gate = False
+        if not self._can_deinterleave_q_gate or self.use_fused_qk_norm_rope_gate:
+            return
+
+        pre_processed = is_weights_pre_processed()
+        if not pre_processed and current_model_reloads_directly() is False:
+            # Remember the fallback for layerwise reloads without this context.
+            self._can_deinterleave_q_gate = False
+            return
+
+        channels = self._get_q_gate_channels()
+        if channels is None:
+            return
+
+        if not pre_processed:
+            for param in channels:
+                # [heads, 2, head_dim, ...] -> [2, heads, head_dim, ...]
+                q_gate = param[: 2 * self.q_size]
+                heads = q_gate.unflatten(0, (self.num_heads, 2, self.head_dim))
+                q_gate.copy_(heads.transpose(0, 1).flatten(0, 2))
+        self.use_deinterleaved_q_gate = True
 
     def _project_qkv_gate(
         self,
@@ -452,7 +531,11 @@ class Qwen3NextAttention(nn.Module):
             )
             return q, k, v, gate
 
-        if self.attn_output_gate:
+        if self.use_deinterleaved_q_gate:
+            q, gate, k, v = qkv.split(
+                [self.q_size, self.q_size, self.kv_size, self.kv_size], dim=-1
+            )
+        elif self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
             )
