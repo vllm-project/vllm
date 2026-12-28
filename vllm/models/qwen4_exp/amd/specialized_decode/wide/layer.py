@@ -237,8 +237,10 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
     return out
 
 
-def scratch_bytes(sh, rows: int) -> int:
-    return max(o + n for o, n in scratch_layout(sh, rows).values())
+def scratch_bytes(sh, widths) -> int:
+    """Bytes that hold the scratch of any of `widths`: a resident width's tagged
+    buffers can need more than a wider width's."""
+    return max(o + n for w in widths for o, n in scratch_layout(sh, w).values())
 
 
 class Scratch(TraceInvariant):

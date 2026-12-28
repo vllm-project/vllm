@@ -100,7 +100,7 @@ class Launcher:
         self.shard = L.shard(tp)
         # zeroed: the MoE's split-unit marks are compared against step tags
         self.scratch = torch.zeros(
-            K.scratch_bytes(self.shard, max(widths)), dtype=torch.uint8, device=dev
+            K.scratch_bytes(self.shard, widths), dtype=torch.uint8, device=dev
         )
         self.x = torch.empty(max(widths), L.HIDDEN, dtype=torch.bfloat16, device=dev)
         # qsa_front's projections of x: qkv_proj's and index_qk_proj's outputs
