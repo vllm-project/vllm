@@ -1173,9 +1173,17 @@ class ServerRole:
         # block the drain forever waiting for a poll() event that will
         # never come.
         still_set = set(still)
+        stopped: list[_InflightXfer] = []
         for tid in ids:
             if tid not in still_set:
-                self._inflight_pop(tid)
+                xfer = self._inflight_pop(tid)
+                if xfer is not None:
+                    stopped.append(xfer)
+        for xfer in stopped:
+            xfer.round.cancelled = True
+            self._pending_store_results.extend(
+                self._settle_xfer_jobs(xfer, success=False)
+            )
         if not still:
             if rnd is not None and st.outbound.get(round_seq) is rnd:
                 self._finalize_outbound(
