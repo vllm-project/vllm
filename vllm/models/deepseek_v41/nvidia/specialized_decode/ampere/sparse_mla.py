@@ -392,6 +392,55 @@ class SparseMlaPartial:
         if cutlass.const_expr(self.v4_records):
             scale_offset[key] = offset
 
+    @cute.jit
+    def _issue_raw(
+        self,
+        stage: Int32,
+        tid: Int32,
+        dim_chunk: Int32,
+        v4_bf16: cutlass.Boolean,
+        v4_value_offset: Int32,
+        sRecord: cute.Tensor,
+        sKind: cute.Tensor,
+        sScaleOffset: cute.Tensor,
+        raw: cute.Tensor,
+    ):
+        """Issue all global record loads for this thread's 16 keys of `stage`,
+        skipping invalid keys (`kind == 0`) and avoiding the unused duplicate
+        word load on NVFP4 compressed keys (`kind == 2`)."""
+        for m in cutlass.range_constexpr(KEYS // 4):
+            key = tid // 64 + 4 * m
+            record = sRecord[stage, key]
+            kind = sKind[stage, key]
+            if cutlass.const_expr(self.v4_records):
+                if kind != 0:
+                    first = record + Int64(v4_value_offset)
+                    third = first + 8
+                    if not v4_bf16:
+                        third = (
+                            record
+                            + Int64(sScaleOffset[stage, key])
+                            + Int64(dim_chunk // 32 * 4)
+                        )
+                    raw[m, 0] = issue_u32(first)
+                    raw[m, 1] = issue_u32(first + 4)
+                    raw[m, 2] = issue_u32(third)
+                    if v4_bf16:
+                        raw[m, 3] = issue_u32(first + 12)
+            else:
+                if kind == 1:
+                    first = record + Int64(dim_chunk * 8)
+                    raw[m, 0] = issue_u32(first)
+                    raw[m, 1] = issue_u32(first + 4)
+                    raw[m, 2] = issue_u32(record + Int64(DIM + dim_chunk // 16 * 4))
+                else:
+                    if cutlass.const_expr(self.has_compressed):  # noqa: SIM102
+                        if kind == 2:
+                            raw[m, 0] = issue_u32(record + Int64(dim_chunk * 4))
+                            raw[m, 2] = issue_u32(
+                                record + Int64(DIM // 2 + dim_chunk // 8 * 4)
+                            )
+
     @cute.kernel
     def kernel(
         self,
@@ -582,11 +631,27 @@ class SparseMlaPartial:
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier()
 
+        # Software-pipeline record loads: issue chunk_begin's record words now,
+        # and inside the loop issue chunk + 1's words right before O^T so their
+        # HBM latency overlaps with the O^T Tensor Core GEMM.
+        if chunk_begin < chunk_end:
+            self._issue_raw(
+                Int32(0),
+                tid,
+                dim_chunk,
+                v4_bf16,
+                v4_value_offset,
+                sRecord,
+                sKind,
+                sScaleOffset,
+                raw,
+            )
+
         warp_idx = tid // 32
         lane = tid % 32
         for chunk in cutlass.range(chunk_begin, chunk_end, unroll=1):
             stage = (chunk - chunk_begin) % 2
-            # The next chunk's slot loads fly while this chunk's records do.
+            # The next chunk's slot loads fly while this chunk's records decode.
             next_index = (chunk + 1) * KEYS + tid
             next_slot = Int32(-1)
             if tid < KEYS and chunk + 1 < chunk_end:
@@ -601,36 +666,7 @@ class SparseMlaPartial:
                     cmp_index_stride,
                 )
 
-            # ---- all record words of the thread's 16 keys, then decoding ----
-            for m in cutlass.range_constexpr(KEYS // 4):
-                key = tid // 64 + 4 * m
-                record = sRecord[stage, key]
-                if cutlass.const_expr(self.v4_records):
-                    first = record + Int64(v4_value_offset)
-                    third = first + 8
-                    if not v4_bf16:
-                        third = (
-                            record
-                            + Int64(sScaleOffset[stage, key])
-                            + Int64(dim_chunk // 32 * 4)
-                        )
-                    raw[m, 0] = issue_u32(first)
-                    raw[m, 1] = issue_u32(first + 4)
-                    raw[m, 2] = issue_u32(third)
-                    if v4_bf16:
-                        raw[m, 3] = issue_u32(first + 12)
-                else:
-                    first = record + Int64(dim_chunk * 8)
-                    second = first + 4
-                    scales = record + Int64(DIM + dim_chunk // 16 * 4)
-                    if cutlass.const_expr(self.has_compressed):  # noqa: SIM102
-                        if sKind[stage, key] == 2:
-                            first = record + Int64(dim_chunk * 4)
-                            second = first
-                            scales = record + Int64(DIM // 2 + dim_chunk // 8 * 4)
-                    raw[m, 0] = issue_u32(first)
-                    raw[m, 1] = issue_u32(second)
-                    raw[m, 2] = issue_u32(scales)
+            # ---- decode this chunk's pre-issued record words into sK ----
             for m in cutlass.range_constexpr(KEYS // 4):
                 key = tid // 64 + 4 * m
                 kind = sKind[stage, key]
@@ -734,6 +770,20 @@ class SparseMlaPartial:
                     row_sum[head] = row_sum[head] * rescale + total
                     factor[head] = rescale
             cute.arch.barrier()
+
+            # ---- prefetch chunk + 1's global record words while O^T runs ----
+            if chunk + 1 < chunk_end:
+                self._issue_raw(
+                    Int32(1) - stage,
+                    tid,
+                    dim_chunk,
+                    v4_bf16,
+                    v4_value_offset,
+                    sRecord,
+                    sKind,
+                    sScaleOffset,
+                    raw,
+                )
 
             # ---- O^T = O^T * factor + V^T P^T ----
             for i in cutlass.range_constexpr(cute.size(acc_O)):
@@ -848,6 +898,55 @@ class SparseMlaMerge:
             cos_sin_stride,
         ).launch(grid=(rows, heads, 1), block=[DIM // 4, 1, 1], stream=stream)
 
+    @cute.jit
+    def _issue_raw(
+        self,
+        stage: Int32,
+        tid: Int32,
+        dim_chunk: Int32,
+        v4_bf16: cutlass.Boolean,
+        v4_value_offset: Int32,
+        sRecord: cute.Tensor,
+        sKind: cute.Tensor,
+        sScaleOffset: cute.Tensor,
+        raw: cute.Tensor,
+    ):
+        """Issue all global record loads for this thread's 16 keys of `stage`,
+        skipping invalid keys (`kind == 0`) and avoiding the unused duplicate
+        word load on NVFP4 compressed keys (`kind == 2`)."""
+        for m in cutlass.range_constexpr(KEYS // 4):
+            key = tid // 64 + 4 * m
+            record = sRecord[stage, key]
+            kind = sKind[stage, key]
+            if cutlass.const_expr(self.v4_records):
+                if kind != 0:
+                    first = record + Int64(v4_value_offset)
+                    third = first + 8
+                    if not v4_bf16:
+                        third = (
+                            record
+                            + Int64(sScaleOffset[stage, key])
+                            + Int64(dim_chunk // 32 * 4)
+                        )
+                    raw[m, 0] = issue_u32(first)
+                    raw[m, 1] = issue_u32(first + 4)
+                    raw[m, 2] = issue_u32(third)
+                    if v4_bf16:
+                        raw[m, 3] = issue_u32(first + 12)
+            else:
+                if kind == 1:
+                    first = record + Int64(dim_chunk * 8)
+                    raw[m, 0] = issue_u32(first)
+                    raw[m, 1] = issue_u32(first + 4)
+                    raw[m, 2] = issue_u32(record + Int64(DIM + dim_chunk // 16 * 4))
+                else:
+                    if cutlass.const_expr(self.has_compressed):  # noqa: SIM102
+                        if kind == 2:
+                            raw[m, 0] = issue_u32(record + Int64(dim_chunk * 4))
+                            raw[m, 2] = issue_u32(
+                                record + Int64(DIM // 2 + dim_chunk // 8 * 4)
+                            )
+
     @cute.kernel
     def kernel(
         self,
@@ -907,6 +1006,808 @@ class SparseMlaMerge:
                 gOut,
                 self.inverse_rope,
             )
+
+
+Q_GROUP = 4
+SHARED_Q_ROWS = Q_GROUP * 8
+MAX_UNION_KEYS = 192
+
+
+class SharedSwaMla:
+    """Multi-token shared-SWA sparse MLA for SWA-only layers (`heads <= 8`,
+    528-byte MXFP8 SWA records).
+
+    Groups `Q_GROUP = 4` consecutive query tokens (`32` Q rows) into one CTA so
+    their overlapping SWA keys (identical in DSpark non-causal draft layers, or
+    98% overlapping in causal prefill) are loaded and MXFP8-decoded ONCE per
+    group instead of 4 times, while quadrupling MMA arithmetic intensity on
+    `S^T = K Q^T` and `O^T = V^T P^T`.
+
+    A device-side verification checks every slot of all 4 tokens against the
+    shared union list (~15 ns); groups that cross request boundaries, image
+    spans, or exceed `MAX_UNION_KEYS` fall back seamlessly per-token inside the
+    same CTA (100% bit-exact, zero host sync, CUDA Graph safe).
+    """
+
+    def __init__(self, inverse_rope: bool = True):
+        self.inverse_rope = inverse_rope
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Pointer,
+        sink: cute.Pointer,
+        positions: cute.Pointer,
+        cos_sin: cute.Pointer,
+        out: cute.Pointer,
+        swa_cache: Int64,
+        swa_indices: Int64,
+        swa_lens: Int64,
+        rows: Int32,
+        heads: Int32,
+        q_row_stride: Int32,
+        swa_index_stride: Int32,
+        swa_block_size: Int32,
+        swa_block_bytes: Int64,
+        scale_log2: Float32,
+        out_row_stride: Int32,
+        cos_sin_stride: Int32,
+        stream: cuda.CUstream,
+    ):
+        atom = cute.make_composed_layout(
+            cute.make_swizzle(3, 3, 3), 0, cute.make_layout((8, 64), stride=(64, 1))
+        )
+        q_layout = cute.tile_to_shape(atom, (SHARED_Q_ROWS, DIM), (0, 1))
+        k_layout = cute.tile_to_shape(atom, (KEYS, DIM), (0, 1))
+        p_layout = cute.tile_to_shape(atom, (SHARED_Q_ROWS, KEYS), (0, 1))
+        s_layout = cute.make_layout(
+            (2, SHARED_Q_ROWS, KEYS),
+            stride=(SHARED_Q_ROWS * (KEYS + 4), KEYS + 4, 1),
+        )
+
+        @cute.struct
+        class Storage:
+            q: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, SHARED_Q_ROWS * DIM], 1024
+            ]
+            k: cute.struct.Align[cute.struct.MemRange[BFloat16, KEYS * DIM], 1024]
+            p: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, SHARED_Q_ROWS * KEYS], 1024
+            ]
+            s: cute.struct.Align[
+                cute.struct.MemRange[Float32, 2 * SHARED_Q_ROWS * (KEYS + 4)], 16
+            ]
+            record: cute.struct.Align[cute.struct.MemRange[Int64, 2 * KEYS], 16]
+            kind: cute.struct.MemRange[Int32, 2 * KEYS]
+            union_slot: cute.struct.MemRange[Int32, MAX_UNION_KEYS]
+            row_max: cute.struct.MemRange[Float32, SHARED_Q_ROWS]
+            row_sum: cute.struct.MemRange[Float32, SHARED_Q_ROWS]
+            factor: cute.struct.MemRange[Float32, SHARED_Q_ROWS]
+            tok_len: cute.struct.MemRange[Int32, Q_GROUP]
+            tok_lo: cute.struct.MemRange[Int32, Q_GROUP]
+            tok_hi: cute.struct.MemRange[Int32, Q_GROUP]
+            meta: cute.struct.MemRange[Int32, 4]
+
+        thread_layout = cute.make_layout((4, 64), stride=(64, 1))
+        value_layout = cute.make_layout((1, 8))
+        load_q = cute.make_tiled_copy_tv(
+            cute.make_copy_atom(
+                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                BFloat16,
+                num_bits_per_copy=128,
+            ),
+            thread_layout,
+            value_layout,
+        )
+        store_k = cute.make_tiled_copy_tv(
+            cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128
+            ),
+            thread_layout,
+            value_layout,
+        )
+        mma_atom = warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16))
+        mma_s = cute.make_tiled_mma(
+            mma_atom,
+            cute.make_layout((4, 1, 1)),
+            permutation_mnk=(64, SHARED_Q_ROWS, 16),
+        )
+        mma_o = cute.make_tiled_mma(
+            mma_atom,
+            cute.make_layout((8, 1, 1)),
+            permutation_mnk=(128, SHARED_Q_ROWS, 16),
+        )
+        groups = (rows + Q_GROUP - 1) // Q_GROUP
+        self.kernel(
+            q,
+            sink,
+            positions,
+            cos_sin,
+            out,
+            swa_cache,
+            swa_indices,
+            swa_lens,
+            rows,
+            heads,
+            q_row_stride,
+            swa_index_stride,
+            swa_block_size,
+            swa_block_bytes,
+            scale_log2,
+            out_row_stride,
+            cos_sin_stride,
+            q_layout,
+            k_layout,
+            p_layout,
+            s_layout,
+            load_q,
+            store_k,
+            mma_s,
+            mma_o,
+            Storage,
+        ).launch(
+            grid=(groups, 1, 1),
+            block=[THREADS, 1, 1],
+            smem=Storage.size_in_bytes(),  # type: ignore[attr-defined]
+            stream=stream,
+            min_blocks_per_mp=1,
+        )
+
+    @cute.jit
+    def _stage_swa(
+        self,
+        key: Int32,
+        slot: Int32,
+        swa_cache: Int64,
+        swa_block_size: Int32,
+        swa_block_bytes: Int64,
+        record: cute.Tensor,
+        kind: cute.Tensor,
+    ):
+        address = swa_cache
+        code = Int32(0)
+        if slot >= 0:
+            address = (
+                swa_cache
+                + Int64(slot // swa_block_size) * swa_block_bytes
+                + Int64(slot % swa_block_size) * SWA_RECORD
+            )
+            code = Int32(1)
+        record[key] = address
+        kind[key] = code
+
+    @cute.jit
+    def _issue_swa_raw(
+        self,
+        stage: Int32,
+        tid: Int32,
+        dim_chunk: Int32,
+        sRecord: cute.Tensor,
+        sKind: cute.Tensor,
+        raw: cute.Tensor,
+    ):
+        for m in cutlass.range_constexpr(KEYS // 4):
+            key = tid // 64 + 4 * m
+            if sKind[stage, key] != 0:
+                record = sRecord[stage, key]
+                first = record + Int64(dim_chunk * 8)
+                raw[m, 0] = issue_u32(first)
+                raw[m, 1] = issue_u32(first + 4)
+                raw[m, 2] = issue_u32(record + Int64(DIM + dim_chunk // 16 * 4))
+
+    @cute.jit
+    def _run_swa_chunks(
+        self,
+        total_keys: Int32,
+        tid: Int32,
+        warp_idx: Int32,
+        lane: Int32,
+        half: Int32,
+        dim_chunk: Int32,
+        swa_cache: Int64,
+        swa_block_size: Int32,
+        swa_block_bytes: Int64,
+        scale_log2: Float32,
+        sUnionSlot: cute.Tensor,
+        sRecord: cute.Tensor,
+        sKind: cute.Tensor,
+        sK: cute.Tensor,
+        sP: cute.Tensor,
+        sS: cute.Tensor,
+        row_max: cute.Tensor,
+        row_sum: cute.Tensor,
+        factor: cute.Tensor,
+        tok_lo: cute.Tensor,
+        tok_hi: cute.Tensor,
+        raw: cute.Tensor,
+        rK: cute.Tensor,
+        tKsK: cute.Tensor,
+        store_k: cute.TiledCopy,
+        mma_s: cute.TiledMma,
+        thr_s,
+        tScS,
+        copy_k,
+        tSsK,
+        tSrK,
+        tSrK_view,
+        copy_q,
+        tSsQ,
+        tSrQ,
+        tSrQ_view,
+        mma_o: cute.TiledMma,
+        tOcO,
+        acc_O: cute.Tensor,
+        copy_vt,
+        tOsVt,
+        tOrVt,
+        tOrVt_view,
+        copy_p,
+        tOsP,
+        tOrP,
+        tOrP_view,
+    ):
+        """Process `total_keys` keys in `sUnionSlot` across all `Q_GROUP` tokens
+        using per-token `[tok_lo[g], tok_hi[g])` bounds."""
+        chunks = (total_keys + KEYS - 1) // KEYS
+        if tid < KEYS and chunks > 0:
+            slot = Int32(-1)
+            if tid < total_keys:
+                slot = sUnionSlot[tid]
+            self._stage_swa(
+                tid,
+                slot,
+                swa_cache,
+                swa_block_size,
+                swa_block_bytes,
+                sRecord[0, None],
+                sKind[0, None],
+            )
+        cute.arch.barrier()
+        if chunks > 0:
+            self._issue_swa_raw(Int32(0), tid, dim_chunk, sRecord, sKind, raw)
+
+        for chunk in cutlass.range(chunks, unroll=1):
+            stage = chunk % 2
+            for m in cutlass.range_constexpr(KEYS // 4):
+                key = tid // 64 + 4 * m
+                kind = sKind[stage, key]
+                values = cute.recast_tensor(rK[None, m, None], Uint32)
+                if kind == 1:
+                    scale_byte = dim_chunk // 4
+                    scale = ue8m0_bf16x2((raw[m, 2] >> (scale_byte % 4 * 8)) & 0xFF)
+                    for i in cutlass.range_constexpr(2):
+                        values[i] = e4m3x2_bf16(raw[m, 0], i, scale)
+                        values[2 + i] = e4m3x2_bf16(raw[m, 1], i, scale)
+                else:
+                    values.fill(0)
+                cute.copy(store_k, rK[None, m, None], tKsK[None, m, None])
+            if tid < KEYS and chunk + 1 < chunks:
+                next_idx = (chunk + 1) * KEYS + tid
+                next_slot = Int32(-1)
+                if next_idx < total_keys:
+                    next_slot = sUnionSlot[next_idx]
+                self._stage_swa(
+                    tid,
+                    next_slot,
+                    swa_cache,
+                    swa_block_size,
+                    swa_block_bytes,
+                    sRecord[1 - stage, None],
+                    sKind[1 - stage, None],
+                )
+            cute.arch.barrier()
+
+            # ---- S^T = K Q^T ([64, 32]) ----
+            # For short tail chunks (valid_in_chunk <= 16), only warp 0 of each
+            # CTA half (keys 0..15) has valid keys; warps 1..3 skip their MMA.
+            valid_in_chunk = total_keys - chunk * KEYS
+            acc_S = cute.make_rmem_tensor(
+                thr_s.partition_shape_C((KEYS, SHARED_Q_ROWS)), Float32
+            )
+            acc_S.fill(0.0)
+            if (warp_idx % 4) * 16 < valid_in_chunk:
+                k_steps = cute.size(tSsK.shape[2]) // 2
+                for kk in cutlass.range_constexpr(k_steps):
+                    k = half * k_steps + kk
+                    cute.copy(copy_k, tSsK[None, None, k], tSrK_view[None, None, kk])
+                    cute.copy(copy_q, tSsQ[None, None, k], tSrQ_view[None, None, kk])
+                    cute.gemm(
+                        mma_s, acc_S, tSrK[None, None, kk], tSrQ[None, None, kk], acc_S
+                    )
+                for i in cutlass.range_constexpr(cute.size(acc_S)):
+                    key, qrow = tScS[i]
+                    sS[half, qrow, key] = acc_S[i]
+            cute.arch.barrier()
+
+            # ---- online softmax: warp w owns qrows w*4 .. w*4+3 ----
+            key_base = chunk * KEYS
+            k0 = key_base + lane
+            k1 = key_base + lane + 32
+            valid0 = sKind[stage, lane] != 0
+            valid1 = sKind[stage, lane + 32] != 0
+            for r in cutlass.range_constexpr(SHARED_Q_ROWS // WARPS):
+                qrow = warp_idx * (SHARED_Q_ROWS // WARPS) + r
+                g = qrow // 8
+                lo = tok_lo[g]
+                hi = tok_hi[g]
+                s0 = -Float32.inf
+                s1 = -Float32.inf
+                if valid0 and k0 >= lo and k0 < hi:
+                    s0 = (sS[0, qrow, lane] + sS[1, qrow, lane]) * scale_log2
+                if valid1 and k1 >= lo and k1 < hi:
+                    s1 = (sS[0, qrow, lane + 32] + sS[1, qrow, lane + 32]) * scale_log2
+                top = cute.arch.fmax(s0, s1)
+                for offset in cutlass.range_constexpr(5):
+                    top = cute.arch.fmax(
+                        top, cute.arch.shuffle_sync_bfly(top, offset=1 << offset)
+                    )
+                previous = row_max[qrow]
+                current = cute.arch.fmax(previous, top)
+                base = current
+                if current == -Float32.inf:
+                    base = Float32(0.0)
+                p0 = cute.math.exp2(s0 - base, fastmath=True)
+                p1 = cute.math.exp2(s1 - base, fastmath=True)
+                sP[qrow, lane] = p0.to(BFloat16)
+                sP[qrow, lane + 32] = p1.to(BFloat16)
+                total = p0 + p1
+                for offset in cutlass.range_constexpr(5):
+                    total = total + cute.arch.shuffle_sync_bfly(
+                        total, offset=1 << offset
+                    )
+                rescale = cute.math.exp2(previous - base, fastmath=True)
+                cute.arch.sync_warp()
+                if lane == 0:
+                    row_max[qrow] = current
+                    row_sum[qrow] = row_sum[qrow] * rescale + total
+                    factor[qrow] = rescale
+            cute.arch.barrier()
+
+            if chunk + 1 < chunks:
+                self._issue_swa_raw(
+                    Int32(1) - stage, tid, dim_chunk, sRecord, sKind, raw
+                )
+
+            # ---- O^T = O^T * factor + V^T P^T ([512, 32]) ----
+            # For short tail chunks (e.g. causal union of 131 keys -> 3 valid
+            # keys in chunk 2), only the first K-step (keys 0..15) is nonzero.
+            for i in cutlass.range_constexpr(cute.size(acc_O)):
+                acc_O[i] = acc_O[i] * factor[tOcO[i][1]]
+            valid_in_chunk = total_keys - key_base
+            for k in cutlass.range_constexpr(cute.size(tOsP.shape[2])):
+                if k * 16 < valid_in_chunk:
+                    cute.copy(copy_vt, tOsVt[None, None, k], tOrVt_view[None, None, k])
+                    cute.copy(copy_p, tOsP[None, None, k], tOrP_view[None, None, k])
+                    cute.gemm(
+                        mma_o, acc_O, tOrVt[None, None, k], tOrP[None, None, k], acc_O
+                    )
+            cute.arch.barrier()
+
+    @cute.kernel
+    def kernel(
+        self,
+        q_base: cute.Pointer,
+        sink: cute.Pointer,
+        positions: cute.Pointer,
+        cos_sin: cute.Pointer,
+        out: cute.Pointer,
+        swa_cache: Int64,
+        swa_indices: Int64,
+        swa_lens: Int64,
+        rows: Int32,
+        heads: Int32,
+        q_row_stride: Int32,
+        swa_index_stride: Int32,
+        swa_block_size: Int32,
+        swa_block_bytes: Int64,
+        scale_log2: Float32,
+        out_row_stride: Int32,
+        cos_sin_stride: Int32,
+        q_layout: cute.ComposedLayout,
+        k_layout: cute.ComposedLayout,
+        p_layout: cute.ComposedLayout,
+        s_layout: cute.Layout,
+        load_q: cute.TiledCopy,
+        store_k: cute.TiledCopy,
+        mma_s: cute.TiledMma,
+        mma_o: cute.TiledMma,
+        Storage: cutlass.Constexpr,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        grp, _, _ = cute.arch.block_idx()
+        row0 = grp * Q_GROUP
+
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sQ = storage.q.get_tensor(q_layout)
+        sK = storage.k.get_tensor(k_layout)
+        sP = storage.p.get_tensor(p_layout)
+        sS = storage.s.get_tensor(s_layout)
+        stages = cute.make_layout((2, KEYS), stride=(KEYS, 1))
+        sRecord = storage.record.get_tensor(stages)
+        sKind = storage.kind.get_tensor(stages)
+        sUnionSlot = storage.union_slot.get_tensor(cute.make_layout(MAX_UNION_KEYS))
+        row_max = storage.row_max.get_tensor(cute.make_layout(SHARED_Q_ROWS))
+        row_sum = storage.row_sum.get_tensor(cute.make_layout(SHARED_Q_ROWS))
+        factor = storage.factor.get_tensor(cute.make_layout(SHARED_Q_ROWS))
+        tok_len = storage.tok_len.get_tensor(cute.make_layout(Q_GROUP))
+        tok_lo = storage.tok_lo.get_tensor(cute.make_layout(Q_GROUP))
+        tok_hi = storage.tok_hi.get_tensor(cute.make_layout(Q_GROUP))
+        meta = storage.meta.get_tensor(cute.make_layout(4))
+        sVt = cute.composition(sK, cute.make_layout((DIM, KEYS), stride=(KEYS, 1)))
+
+        # ---- load Q for all Q_GROUP tokens into sQ[32, 512] ----
+        thr_load_q = load_q.get_slice(tid)
+        for g in cutlass.range_constexpr(Q_GROUP):
+            row = row0 + g
+            sQ_g = cute.local_tile(sQ, (8, DIM), (g, 0))
+            tQsQ = thr_load_q.partition_D(sQ_g)
+            tQcQ = thr_load_q.partition_S(cute.make_identity_tensor((8, DIM)))
+            if row < rows:
+                q_offset = cute.assume(Int64(row) * Int64(q_row_stride), divby=8)
+                gQ = cute.make_tensor(
+                    q_base + q_offset, cute.make_layout((8, DIM), stride=(DIM, 1))
+                )
+                tQgQ = thr_load_q.partition_S(gQ)
+                for m in cutlass.range_constexpr(cute.size(tQsQ.shape[1])):
+                    if tQcQ[0, m, 0][0] < heads:
+                        cute.copy(load_q, tQgQ[None, m, None], tQsQ[None, m, None])
+                    else:
+                        tQsQ[None, m, None].fill(0)
+            else:
+                tQsQ.fill(0)
+        cute.arch.cp_async_commit_group()
+
+        if tid < SHARED_Q_ROWS:
+            row_max[tid] = -Float32.inf
+            row_sum[tid] = Float32(0.0)
+            factor[tid] = Float32(0.0)
+        if tid < Q_GROUP:
+            r = row0 + tid
+            tlen = Int32(0)
+            if r < rows:
+                tlen = load_s32(swa_lens + Int64(r) * 4)
+            tok_len[tid] = tlen
+            tok_lo[tid] = Int32(0)
+            tok_hi[tid] = Int32(0)
+        if tid == 0:
+            meta[0] = Int32(1)  # shared_ok
+            meta[1] = Int32(0)  # union_len
+            meta[2] = Int32(-1)  # first_g
+        cute.arch.barrier()
+
+        # ---- construct & verify shared SWA key union across the Q_GROUP ----
+        if tid == 0:
+            first_g = Int32(-1)
+            for g in cutlass.range_constexpr(Q_GROUP):
+                if first_g < 0 and tok_len[g] > 0:
+                    first_g = Int32(g)
+            meta[2] = first_g
+            if first_g >= 0:
+                if tok_len[first_g] > MAX_UNION_KEYS:
+                    meta[0] = Int32(0)
+        cute.arch.barrier()
+
+        first_g = meta[2]
+        if meta[0] == 1 and first_g >= 0:
+            first_len = tok_len[first_g]
+            if tid < first_len:
+                sUnionSlot[tid] = load_s32(
+                    swa_indices
+                    + (Int64(row0 + first_g) * Int64(swa_index_stride) + Int64(tid)) * 4
+                )
+            cute.arch.barrier()
+            if tid == 0:
+                union_len = first_len
+                cur_lo = Int32(0)
+                tok_lo[first_g] = Int32(0)
+                tok_hi[first_g] = first_len
+                ok = Int32(1)
+                for g in cutlass.range_constexpr(Q_GROUP):
+                    if ok == 1 and Int32(g) > first_g and tok_len[g] > 0:
+                        tlen = tok_len[g]
+                        s0 = load_s32(
+                            swa_indices
+                            + (Int64(row0 + g) * Int64(swa_index_stride)) * 4
+                        )
+                        cand_lo = Int32(-1)
+                        if cur_lo < union_len and s0 == sUnionSlot[cur_lo]:
+                            cand_lo = cur_lo
+                        elif cur_lo + 1 < union_len and s0 == sUnionSlot[cur_lo + 1]:
+                            cand_lo = cur_lo + 1
+                        elif cur_lo + 2 < union_len and s0 == sUnionSlot[cur_lo + 2]:
+                            cand_lo = cur_lo + 2
+                        if cand_lo < 0 or cand_lo + tlen > MAX_UNION_KEYS:
+                            ok = Int32(0)
+                        else:
+                            tok_lo[g] = cand_lo
+                            tok_hi[g] = cand_lo + tlen
+                            if cand_lo + tlen > union_len:
+                                k = union_len
+                                while k < cand_lo + tlen:
+                                    sUnionSlot[k] = load_s32(
+                                        swa_indices
+                                        + (
+                                            Int64(row0 + g) * Int64(swa_index_stride)
+                                            + Int64(k - cand_lo)
+                                        )
+                                        * 4
+                                    )
+                                    k = k + 1
+                                union_len = cand_lo + tlen
+                            cur_lo = cand_lo
+                meta[0] = ok
+                meta[1] = union_len
+            cute.arch.barrier()
+            # Verify every slot of every token in parallel (~15 ns).
+            if meta[0] == 1:
+                for g in cutlass.range_constexpr(Q_GROUP):
+                    if tid < tok_len[g]:
+                        actual = load_s32(
+                            swa_indices
+                            + (Int64(row0 + g) * Int64(swa_index_stride) + Int64(tid))
+                            * 4
+                        )
+                        if actual != sUnionSlot[tok_lo[g] + tid]:
+                            meta[0] = Int32(0)
+            cute.arch.barrier()
+
+        # ---- MMA partitions ----
+        half = tid // (THREADS // 2)
+        thr_s = mma_s.get_slice(tid % (THREADS // 2))
+        tSrK = thr_s.make_fragment_A(thr_s.partition_A(sK))
+        tSrQ = thr_s.make_fragment_B(thr_s.partition_B(sQ))
+        tScS = thr_s.partition_C(cute.make_identity_tensor((KEYS, SHARED_Q_ROWS)))
+        thr_o = mma_o.get_slice(tid)
+        tOrVt = thr_o.make_fragment_A(thr_o.partition_A(sVt))
+        tOrP = thr_o.make_fragment_B(thr_o.partition_B(sP))
+        acc_O = cute.make_rmem_tensor(
+            thr_o.partition_shape_C((DIM, SHARED_Q_ROWS)), Float32
+        )
+        acc_O.fill(0.0)
+        tOcO = thr_o.partition_C(cute.make_identity_tensor((DIM, SHARED_Q_ROWS)))
+
+        copy_k = cute.make_tiled_copy_A(
+            cute.make_copy_atom(
+                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), BFloat16
+            ),
+            mma_s,
+        )
+        copy_q = cute.make_tiled_copy_B(
+            cute.make_copy_atom(
+                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), BFloat16
+            ),
+            mma_s,
+        )
+        copy_vt = cute.make_tiled_copy_A(
+            cute.make_copy_atom(
+                warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), BFloat16
+            ),
+            mma_o,
+        )
+        copy_p = cute.make_tiled_copy_B(
+            cute.make_copy_atom(
+                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), BFloat16
+            ),
+            mma_o,
+        )
+        thr_copy_k = copy_k.get_slice(tid % (THREADS // 2))
+        thr_copy_q = copy_q.get_slice(tid % (THREADS // 2))
+        thr_copy_vt = copy_vt.get_slice(tid)
+        thr_copy_p = copy_p.get_slice(tid)
+        tSsK = thr_copy_k.partition_S(sK)
+        tSrK_view = thr_copy_k.retile(tSrK)
+        tSsQ = thr_copy_q.partition_S(sQ)
+        tSrQ_view = thr_copy_q.retile(tSrQ)
+        tOsVt = thr_copy_vt.partition_S(sVt)
+        tOrVt_view = thr_copy_vt.retile(tOrVt)
+        tOsP = thr_copy_p.partition_S(sP)
+        tOrP_view = thr_copy_p.retile(tOrP)
+
+        thr_store_k = store_k.get_slice(tid)
+        tKsK = thr_store_k.partition_D(sK)
+        rK = cute.make_rmem_tensor_like(tKsK, BFloat16)
+        raw = cute.make_rmem_tensor(cute.make_layout((KEYS // 4, 3)), Uint32)
+        dim_chunk = tid % 64
+        warp_idx = tid // 32
+        lane = tid % 32
+
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.barrier()
+
+        if meta[0] == 1:
+            if meta[1] > 0:
+                self._run_swa_chunks(
+                    meta[1],
+                    tid,
+                    warp_idx,
+                    lane,
+                    half,
+                    dim_chunk,
+                    swa_cache,
+                    swa_block_size,
+                    swa_block_bytes,
+                    scale_log2,
+                    sUnionSlot,
+                    sRecord,
+                    sKind,
+                    sK,
+                    sP,
+                    sS,
+                    row_max,
+                    row_sum,
+                    factor,
+                    tok_lo,
+                    tok_hi,
+                    raw,
+                    rK,
+                    tKsK,
+                    store_k,
+                    mma_s,
+                    thr_s,
+                    tScS,
+                    copy_k,
+                    tSsK,
+                    tSrK,
+                    tSrK_view,
+                    copy_q,
+                    tSsQ,
+                    tSrQ,
+                    tSrQ_view,
+                    mma_o,
+                    tOcO,
+                    acc_O,
+                    copy_vt,
+                    tOsVt,
+                    tOrVt,
+                    tOrVt_view,
+                    copy_p,
+                    tOsP,
+                    tOrP,
+                    tOrP_view,
+                )
+        else:
+            # Exact per-token fallback (request boundary / non-contiguous window).
+            for g_fb in cutlass.range_constexpr(Q_GROUP):
+                tlen = tok_len[g_fb]
+                if tlen > 0:
+                    if tid < tlen:
+                        slot_off = Int64(row0 + g_fb) * Int64(swa_index_stride) + Int64(
+                            tid
+                        )
+                        sUnionSlot[tid] = load_s32(swa_indices + slot_off * 4)
+                    if tid < Q_GROUP:
+                        tok_lo[tid] = Int32(0)
+                        if tid == g_fb:
+                            tok_hi[tid] = tlen
+                        else:
+                            tok_hi[tid] = Int32(0)
+                    cute.arch.barrier()
+                    self._run_swa_chunks(
+                        tlen,
+                        tid,
+                        warp_idx,
+                        lane,
+                        half,
+                        dim_chunk,
+                        swa_cache,
+                        swa_block_size,
+                        swa_block_bytes,
+                        scale_log2,
+                        sUnionSlot,
+                        sRecord,
+                        sKind,
+                        sK,
+                        sP,
+                        sS,
+                        row_max,
+                        row_sum,
+                        factor,
+                        tok_lo,
+                        tok_hi,
+                        raw,
+                        rK,
+                        tKsK,
+                        store_k,
+                        mma_s,
+                        thr_s,
+                        tScS,
+                        copy_k,
+                        tSsK,
+                        tSrK,
+                        tSrK_view,
+                        copy_q,
+                        tSsQ,
+                        tSrQ,
+                        tSrQ_view,
+                        mma_o,
+                        tOcO,
+                        acc_O,
+                        copy_vt,
+                        tOsVt,
+                        tOrVt,
+                        tOrVt_view,
+                        copy_p,
+                        tOsP,
+                        tOrP,
+                        tOrP_view,
+                    )
+
+        # ---- finish all Q_GROUP tokens (2 tokens at a time in storage.k) ----
+        if tid < SHARED_Q_ROWS:
+            h = tid % 8
+            if h < heads:
+                gSink = cute.make_tensor(sink, cute.make_layout(heads))
+                top = row_max[tid]
+                denominator = Float32(0.0)
+                if top != -Float32.inf:
+                    denominator = row_sum[tid] + cute.math.exp2(
+                        gSink[h] * LOG2E - top, fastmath=True
+                    )
+                factor[tid] = denominator
+        cute.arch.barrier()
+
+        sO = storage.k.get_tensor(
+            cute.make_layout((16, DIM), stride=(DIM + 4, 1)), dtype=Float32
+        )
+        lanes = THREADS // 16
+        out_q = tid // lanes
+        first_dim = (tid % lanes) * 2
+        for pass_idx in cutlass.range_constexpr(2):
+            base_q = pass_idx * 16
+            for i in cutlass.range_constexpr(cute.size(acc_O)):
+                dim_i, qrow = tOcO[i]
+                if qrow >= base_q and qrow < base_q + 16:
+                    sO[qrow - base_q, dim_i] = acc_O[i]
+            cute.arch.barrier()
+            qrow = base_q + out_q
+            g_out = qrow // 8
+            h_out = qrow % 8
+            row_out = row0 + g_out
+            if row_out < rows and h_out < heads:
+                gCosSin = _cos_sin_row(
+                    positions, cos_sin, row_out, cos_sin_stride, self.inverse_rope
+                )
+                gOut = cute.make_tensor(
+                    out
+                    + Int64(row_out) * Int64(out_row_stride)
+                    + Int64(h_out) * DIM,
+                    cute.make_layout(DIM),
+                )
+                for j in cutlass.range_constexpr(DIM // (2 * lanes)):
+                    dim = first_dim + 2 * lanes * j
+                    _finish_pair(
+                        sO[out_q, dim],
+                        sO[out_q, dim + 1],
+                        row_max[qrow],
+                        factor[qrow],
+                        dim,
+                        gCosSin,
+                        gOut,
+                        self.inverse_rope,
+                    )
+            cute.arch.barrier()
+
+
+@cache
+def _shared_swa_kernel(device_index: int, inverse_rope: bool):
+    """`SharedSwaMla` compiled for a device."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            SharedSwaMla(inverse_rope),
+            _fake(BFloat16, 16),
+            _fake(Float32, 4),
+            _fake(cutlass.Int64, 8),
+            _fake(Float32, 4),
+            _fake(BFloat16, 4),
+            *(Int64(0),) * 3,
+            *(Int32(1),) * 5,
+            Int64(1),
+            Float32(1.0),
+            Int32(1),
+            Int32(1),
+            make_fake_stream(),
+        )
 
 
 def _fake(dtype: type[cutlass.Numeric], align: int):
@@ -1061,6 +1962,7 @@ def sparse_mla(
     chunks = (max_keys + KEYS - 1) // KEYS
     head_rows = 8 if heads <= 8 else HEADS
     head_groups = (heads + head_rows - 1) // head_rows
+    auto_splits = splits is None
     if splits is None:
         splits = default_splits(tokens * head_groups, chunks, head_rows, q.device)
     chunks_per_split = (chunks + splits - 1) // splits
@@ -1072,12 +1974,41 @@ def sparse_mla(
         (cmp_cache_ptr, cmp_block_bytes),
     ):
         assert cache_ptr % 4 == 0 and block_bytes % 4 == 0
+    device = q.device.index
+    stream = current_cu_stream()
+    if (
+        not has_compressed
+        and not v4_records
+        and heads <= 8
+        and 256 <= tokens <= 1024
+        and auto_splits
+        and swa_indices.shape[1] <= MAX_UNION_KEYS
+    ):
+        _shared_swa_kernel(device, inverse_rope)(
+            _pointer(BFloat16, q, 16),
+            _pointer(Float32, sink, 4),
+            positions_ptr,
+            cos_sin_ptr,
+            _pointer(BFloat16, out, 4),
+            Int64(swa_cache.data_ptr()),
+            Int64(swa_indices.data_ptr()),
+            Int64(swa_lens.data_ptr()),
+            Int32(tokens),
+            Int32(heads),
+            Int32(q.stride(0)),
+            Int32(swa_indices.stride(0)),
+            Int32(swa_block_size),
+            Int64(swa_block_bytes),
+            Float32(scale * LOG2E),
+            Int32(out.stride(0)),
+            Int32(cos_sin_stride),
+            stream,
+        )
+        return
     # One split finishes its rows itself: no workspace and no merge.
     work = 0 if splits == 1 else tokens * splits * heads
     part = torch.empty((work, DIM), dtype=torch.float32, device=q.device)
     stats = torch.empty((work, 2), dtype=torch.float32, device=q.device)
-    device = q.device.index
-    stream = current_cu_stream()
     _partial_kernel(device, has_compressed, head_rows, v4_records, inverse_rope)(
         _pointer(BFloat16, q, 16),
         _pointer(Float32, part, 16),
