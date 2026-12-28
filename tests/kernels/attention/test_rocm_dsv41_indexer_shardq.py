@@ -112,8 +112,11 @@ def _chunks(cache, tokens: np.ndarray):
     return chunks
 
 
-def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
-    """One indexer layer over all the rows, or over a rank's ShardQ `tokens`."""
+def _run(
+    monkeypatch, cache, split=None, tokens=None, cand=None, write=False, kpool=False
+):
+    """One indexer layer over all the rows, or over a rank's ShardQ `tokens`.
+    With `kpool`, GLM-5-next's op, whose pools are the cache's keys."""
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadata,
@@ -141,6 +144,31 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
         no_compile_layers={PREFIX: SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
+    if kpool:
+        from vllm.models.glm5next.amd import sparse_indexer
+
+        monkeypatch.setattr(sparse_indexer, "get_forward_context", lambda: context)
+        positions = torch.cat([torch.arange(ctx, ctx + new) for ctx, new in REQUESTS])
+        return sparse_indexer.sparse_attn_indexer_kpool(
+            torch.empty(ROWS, 1, device="cuda"),
+            PREFIX,
+            kv,
+            q,
+            None,
+            None,
+            weights,
+            128,
+            "ue8m0",
+            TOPK,
+            DIM,
+            MAX_MODEL_LEN // ratio,
+            max(c.total_seq_lens for c in chunks),
+            # The op appends the tokens of each row's incomplete pool.
+            torch.empty(ROWS, TOPK + ratio - 1, dtype=torch.int32, device="cuda"),
+            skip_k_cache_insert=True,
+            index_kpool=ratio,
+            positions=positions.cuda(),
+        )
     monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)
     out = torch.full((ROWS, TOPK), -7, dtype=torch.int32, device="cuda")
     rocm_aiter_mla_sparse.rocm_aiter_sparse_attn_indexer(
@@ -169,7 +197,7 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
 @pytest.mark.parametrize("world", [2, 4])
 def test_shardq_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
-    from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
+    from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 
     def sets(t):
         return t.sort(dim=-1).values
@@ -182,11 +210,19 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
-    token_ids, counts = zigzag_split(np.array([new for _, new in REQUESTS]), world)
-    split = ShardQSplit(0, token_ids, counts)
-    for rank in range(world):
-        start = counts[:rank].sum()
-        tokens = token_ids[start : start + counts[rank]]
+    query_lens = np.array([new for _, new in REQUESTS])
+    rank_token_ids = [
+        segment_token_ids(segments, np.r_[0, np.cumsum(query_lens)])
+        for segments in zigzag_partition(query_lens, world)
+    ]
+    token_ids = np.concatenate(rank_token_ids)
+    # What the layer reads of the attention PCP batch.
+    split = SimpleNamespace(
+        num_decode_tokens=0,
+        num_tokens_per_rank=list(map(len, rank_token_ids)),
+        token_ids=torch.from_numpy(token_ids).cuda(),
+    )
+    for rank, tokens in enumerate(rank_token_ids):
         mine = torch.from_numpy(tokens).cuda()
         gathered: list[torch.Tensor] = []
 
@@ -196,7 +232,9 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).cuda()]
 
         group = SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(
+            rocm_aiter_mla_sparse, "get_pcp_group", lambda _, g=group: g
+        )
         # Rows of other ranks hold junk, never the replicated selection.
         cand = torch.randint(0, 400, ref_cand.shape, dtype=torch.int32, device="cuda")
         outs = (
@@ -209,3 +247,23 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             assert torch.equal(sets(local), sets(want[mine]))
             assert torch.equal(sets(out), sets(want))
         assert torch.equal(sets(cand[: len(mine)]), sets(ref_cand[mine]))
+
+
+@pytest.mark.parametrize("kpool", [False, True], ids=["shared", "kpool"])
+def test_prefill_frees_each_chunk_logits(monkeypatch, kpool):
+    """The profile run reserves the logits of one chunk."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+
+    score = rocm_aiter_mla_sparse.rocm_fp8_mqa_logits
+    live: list[int] = []
+
+    def record(*args):
+        live.append(torch.accelerator.memory_allocated())
+        return score(*args)
+
+    monkeypatch.setattr(rocm_aiter_mla_sparse, "rocm_fp8_mqa_logits", record)
+    _run(monkeypatch, _cache(4 if kpool else 1), kpool=kpool)
+    assert len(live) == len(CHUNKS)
+    # The first chunk's logits (over 5 MiB) must not survive into the second;
+    # under 1 MiB of the kpool op's pool ids does.
+    assert live[1] - live[0] < 2 << 20
