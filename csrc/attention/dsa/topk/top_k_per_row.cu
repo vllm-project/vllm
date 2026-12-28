@@ -8,6 +8,7 @@
 
 #ifndef USE_ROCM
   #include <cub/cub.cuh>
+  #include "sm90_prefill_topk.cuh"
 #else
   #include <hipcub/hipcub.hpp>
 #endif
@@ -1061,6 +1062,21 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
   const torch::stable::accelerator::DeviceGuard device_guard(
       logits.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
+
+#ifndef USE_ROCM
+  if (topK == 512 && stride1 == 1 && numRows >= 128 &&
+      logits.size(1) >= 65536 && logits.size(1) <= 1048576 &&
+      indices.stride(0) == 512 && indices.stride(1) == 1) {
+    const auto* props = get_device_prop();
+    if (props->major == 9 && props->minor == 0) {
+      vllm::prefill512::prefill<<<numRows, 512, 0, stream>>>(
+          logits.const_data_ptr<float>(), rowStarts.const_data_ptr<int>(),
+          rowEnds.const_data_ptr<int>(), indices.mutable_data_ptr<int>(),
+          stride0, indices.stride(0));
+      return;
+    }
+  }
+#endif
 
   int numInsertionBlocks =
       std::min(static_cast<int>(numRows), kSortingAlgorithmThreshold);

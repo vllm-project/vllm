@@ -270,6 +270,36 @@ def validate_topk_against_reference(
     ), f"{kernel_name} results don't match torch.topk"
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="SM90 sampled prefill specialization",
+)
+@torch.inference_mode()
+def test_prefill_512_ties_and_ragged_rows() -> None:
+    """Return ascending row-local winners, including ties across a sample gap."""
+    rows, width, k = 128, 65536, 512
+    device = "cuda"
+    starts = torch.arange(rows, dtype=torch.int32, device=device) % 4
+    ends = torch.full_like(starts, width)
+    ends[:3] = starts[:3] + torch.tensor([0, 511, 512], device=device)
+    logits = torch.zeros((rows, width), device=device)
+    # The boundary spans more elements than the candidate buffer can hold.
+    logits[:, 7::257] = 3
+    logits[:, 19::3] = 2
+    logits[3].fill_(-torch.inf)
+    # With a distinct high tail the last tie straddles rank k.
+    logits[8:, -900:] = torch.arange(900, device=device) // 7
+    indices = torch.empty((rows, k), dtype=torch.int32, device=device)
+    torch.ops._C.top_k_per_row_prefill(logits, starts, ends, indices, rows, width, 1, k)
+    for i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
+        start, end = starts[i].item(), ends[i].item()
+        scores = logits[i, start:end]
+        chosen = torch.argsort(scores, descending=True, stable=True)[:k]
+        expected = torch.full_like(indices[i], -1)
+        expected[: chosen.numel()] = chosen.sort().values.int()
+        torch.testing.assert_close(indices[i], expected)
+
+
 @pytest.mark.parametrize("num_rows", NUM_ROWS)
 @pytest.mark.parametrize("top_k", TOP_K_VALUES)
 @pytest.mark.parametrize("clean_logits", [True, False])
