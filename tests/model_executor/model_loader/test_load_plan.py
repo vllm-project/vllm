@@ -997,6 +997,17 @@ def test_check_sparse_patchable_needs_no_direct_reload():
         check_sparse_patchable(model)
 
 
+def test_check_sparse_patchable_refuses_eplb():
+    from vllm.model_executor.model_loader.reload import check_sparse_patchable
+
+    model = torch.nn.Module()
+    _set_moe_backend(model, "TRITON")
+    parallel = SimpleNamespace(enable_eplb=True)
+    model.moe_config = SimpleNamespace(moe_parallel_config=parallel)
+    with pytest.raises(RuntimeError, match="EPLB"):
+        check_sparse_patchable(model)
+
+
 @pytest.mark.parametrize(
     ("case", "refusal"),
     [

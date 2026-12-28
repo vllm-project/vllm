@@ -393,6 +393,12 @@ def _merge_strided(shape: tuple[int, ...], stride: tuple[int, ...]) -> tuple:
     return tuple(n for n, _ in dims) or (1,), tuple(s for _, s in dims) or (1,)
 
 
+def _uses_eplb(module: torch.nn.Module) -> bool:
+    moe_config = getattr(module, "moe_config", None)
+    parallel = getattr(moe_config, "moe_parallel_config", None)
+    return getattr(parallel, "enable_eplb", False)
+
+
 def check_plannable(model: torch.nn.Module) -> None:
     """Refuse a configuration no load plan supports: a reload mode other than
     direct, EPLB, and online quantization (its loaders quantize what they
@@ -410,9 +416,7 @@ def check_plannable(model: torch.nn.Module) -> None:
             "(see its startup log)"
         )
     for name, module in model.named_modules():
-        moe_config = getattr(module, "moe_config", None)
-        parallel = getattr(moe_config, "moe_parallel_config", None)
-        if getattr(parallel, "enable_eplb", False):
+        if _uses_eplb(module):
             raise RuntimeError(f"load plan: EPLB is not supported ({name})")
         if getattr(module, "quantizes_on_load", False):
             raise RuntimeError(f"load plan: online quantization ({name})")
@@ -434,8 +438,8 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
 
 def check_sparse_patchable(model: torch.nn.Module) -> None:
     """Refuse a model whose post-load processing quantized or repacked weights,
-    or derived others from them: sparse patches written in place, even through
-    `load_weights`, would land wrong.
+    or derived others from them, or whose experts EPLB moves: sparse patches
+    written in place, even through `load_weights`, would land wrong.
 
     Raises:
         RuntimeError: the model cannot take sparse in-place writes.
@@ -453,7 +457,9 @@ def check_sparse_patchable(model: torch.nn.Module) -> None:
     for name, module in model.named_modules():
         method = getattr(module, "quant_method", None)
         method = getattr(method, "old_quant_method", method)  # LoRA wraps it
-        if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
+        if _uses_eplb(module):
+            reason = "EPLB moves experts between slots"
+        elif getattr(module, "allow_rocm_bf16x3_router_gemm", False):
             reason = "ROCm BF16x3 router GEMM keeps derived weights"
         elif not isinstance(method, QuantizeMethodBase) or isinstance(
             method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
@@ -469,8 +475,7 @@ def check_sparse_patchable(model: torch.nn.Module) -> None:
         else:
             reason = f"quant method {type(method).__name__}"
         raise RuntimeError(
-            f"sparse weight patches cannot update {name!r} in place (dense weight "
-            f"transfer can): {reason}"
+            f"sparse weight patches cannot update {name!r} in place: {reason}"
         )
 
 
