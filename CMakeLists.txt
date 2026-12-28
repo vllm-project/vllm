@@ -435,6 +435,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/moe/moe_wna16.cu"
       "csrc/moe/grouped_topk_kernels.cu"
+      "csrc/moe/eplb_local_split_dispatch.cu"
       "csrc/moe/fused_globalize_align_block_size.cu"
       "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
       "csrc/moe/moe_permute_unpermute_op.cu"

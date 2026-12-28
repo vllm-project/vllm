@@ -21,6 +21,10 @@ steps:
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - vllm/v1/worker/sentinel/eplb_redistribute.py
+  - tests/distributed/test_local_split_dispatch.py
+  - tests/models/inkling/test_eplb.py
+  - csrc/moe/eplb_local_split_dispatch.cu
+  - vllm/models/inkling/nvidia/
   - tests/distributed/test_eplb_extension_hooks.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
@@ -30,6 +34,7 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
+  - pytest -v -s tests/distributed/test_local_split_dispatch.py
   mirror:
     amd:
       automatic_shard: true

@@ -17,6 +17,7 @@ from .eplb_communicator import SymmMemEplbCommunicator
 from .policy.resident import (
     _MIN_FULL_STEPS,
     _MIN_TILE_GAIN,
+    _PRIMARY_M,
     ResidentStats,
     primary_mask,
 )
@@ -42,9 +43,22 @@ def configure_resident(pc: "ParallelConfig") -> None:
     eplb = pc.eplb_config
     if eplb.communicator is None:
         eplb.communicator = "torch_gloo"
+    dp_only = (
+        pc.tensor_parallel_size == 1
+        and 2 <= pc.data_parallel_size <= 8
+        and eplb.num_redundant_experts
+        and eplb.communicator in ("symm_mem", "torch_gloo")
+    )
+    local_tp8 = (
+        pc.tensor_parallel_size == 8
+        and pc.data_parallel_size == pc.decode_context_parallel_size == 1
+        and pc.all2all_backend == "allgather_reducescatter"
+        and eplb.communicator == "symm_mem"
+        and eplb.num_redundant_experts in (0, 8, 16)
+    )
     if (
-        not (eplb.use_async and eplb.rebalance and eplb.num_redundant_experts)
-        or eplb.communicator not in ("symm_mem", "torch_gloo")
+        not (dp_only or local_tp8)
+        or not (eplb.use_async and eplb.rebalance)
         or eplb.enable_migration_batching
         or pc.enable_elastic_ep
         or pc.enable_fault_tolerance
@@ -52,14 +66,13 @@ def configure_resident(pc: "ParallelConfig") -> None:
         or pc.use_ubatching
         or pc.nnodes != 1
         or pc.pipeline_parallel_size != 1
-        or pc.tensor_parallel_size != 1
         or pc.prefill_context_parallel_size != 1
-        or not 2 <= pc.data_parallel_size <= 8
         or pc.expert_placement_strategy != "linear"
     ):
         raise ValueError(
-            "Resident EPLB requires single-node async DP (2-8 ranks), linear "
-            "placement, spare experts and symm_mem or torch_gloo"
+            "Resident EPLB requires single-node async linear placement with "
+            "DP-only EP (2-8 ranks, spares, symm_mem or torch_gloo) or Inkling "
+            "TP8 (DP1, allgather_reducescatter, symm_mem, 0/8/16 spares)"
         )
     if pc.enable_ep_weight_filter:
         logger.warning_once("Disabling EP weight filtering to load resident primaries")
@@ -170,9 +183,10 @@ def init_resident_weights(
     if (
         inner is None
         or not getattr(inner, "use_native_mega_moe", False)
+        or config.parallel_config.tensor_parallel_size != 1
         or config.speculative_config is not None
     ):
-        raise ValueError("Resident EPLB needs native MegaMoE without a draft")
+        raise ValueError("Resident EPLB needs TP1 native MegaMoE without a draft")
     ranks = config.parallel_config.data_parallel_size
     width, extra = divmod(model.num_logical_experts, ranks)
     capacity = model.num_local_physical_experts
@@ -199,11 +213,25 @@ class ResidentState:
         self.max_splits = model.num_redundant_experts
         self.num_logical = model.num_logical_experts
         layers = model.moe_layers
+        self.lag0: tuple[bool, ...] = (False,) * len(layers)
+        self.full_routes = 0
+        local_slots = getattr(model, "resident_local_slots", None)
+        self.local_dispatch = local_slots is not None
+        if local_slots is not None:
+            # Inkling loads all primaries first, then modulo copies.
+            self.host_map = local_slots.repeat(len(layers), 1)
+            self.active_slot_mask = torch.zeros_like(self.host_map, dtype=torch.bool)
+            self.active_slot_mask[:, : self.num_logical] = True
+            self.protect = (False,) * len(layers)
+            self.primary_m = 128
+            self.plan_m = (self.primary_m,) * len(layers)
+            return
+
         slots = getattr(model, "resident_initial", None)
         if slots is None or not all(
             hasattr(layer, "eplb_protect_tail") for layer in layers
         ):
-            raise ValueError("Resident EPLB requires DeepSeek-V4.1 with native MegaMoE")
+            raise ValueError("Resident EPLB requires native MegaMoE or Inkling FP8 TP8")
         if self.max_splits > self.num_logical:
             raise ValueError("Resident EPLB allows at most one spare per expert")
 
@@ -213,8 +241,7 @@ class ResidentState:
         self.host_map = slots.repeat(len(layers), 1)
         self.active_slot_mask = self.primary.repeat(len(layers), 1)
         self.protect = tuple(layer.eplb_protect_tail for layer in layers)
-        self.lag0: tuple[bool, ...] = (False,) * len(layers)
-        self.full_routes = 0
+        self.primary_m = _PRIMARY_M
         plan = []
         for layer, row, tail in zip(layers, self.host_map, self.protect):
             layer.resident_local_experts = row.view(ranks, -1)[rank]
@@ -230,10 +257,19 @@ class ResidentState:
 
         # Dormant copies are migration sources only.
         return compute_logical_maps(
-            physical.masked_fill(~active, -1), self.num_logical, max_replicas=2
+            physical.masked_fill(~active, -1),
+            self.num_logical,
+            max_replicas=2 if self.max_splits else 1,
         )
 
     def _split_cfg(self, inverse: torch.Tensor) -> torch.Tensor:
+        if self.local_dispatch:
+            from .local_dispatch import pack_local_split_descriptor
+
+            return pack_local_split_descriptor(
+                inverse, self.host_map.size(1) // self.ranks
+            )
+
         from .symm_dispatch import pack_split_route_cfg
 
         swap = (inverse[:, 1] >= 0) & ~self.primary[inverse[:, 0]]
@@ -246,6 +282,16 @@ class ResidentState:
     def bind_split_routes(
         self, model: "MixtureOfExperts", inverse: torch.Tensor, load: torch.Tensor
     ) -> torch.Tensor | None:
+        if self.local_dispatch:
+            from .local_dispatch import bind_local_dispatch
+
+            for layer, row in zip(model.moe_layers, inverse):
+                bind_local_dispatch(layer, resident_inverse=row)
+            if self.max_splits:
+                self.lag0 = (True,) * len(model.moe_layers)
+                self.full_routes = 8192 * 6  # Only the owner records each route.
+            return None
+
         if (self.ranks, self.num_logical, self.max_splits) != (8, 384, 16):
             return None
         from .symm_dispatch import SymmSplitDispatch
@@ -283,6 +329,7 @@ class ResidentState:
             self.protect,
             self.lag0,
             self.full_routes,
+            self.primary_m,
         )
 
     def warmup(self, solve: Callable) -> None:
@@ -303,6 +350,7 @@ class ResidentState:
                 self.protect[layer],
                 (use_lag0,),
                 self.full_routes,
+                self.primary_m,
             )
             solve(stats, self.host_map[layer])
 

@@ -364,6 +364,32 @@ vllm serve <moe-model> \
   --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
 ```
 
+### Inkling FP8 prefill on TP8
+
+Inkling verifies that TP ranks load identical gates. Each rank sees the same
+tokens and can split routes between active copies in 128-token tiles without
+a dispatch collective. DeepGEMM reuses the local counts. Load aggregation and
+weight migration still communicate across ranks.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 VLLM_MOE_SKIP_PADDING=1 \
+  vllm serve /path/to/Inkling-FP8-block \
+  --tensor-parallel-size 8 --enable-expert-parallel --enable-eplb \
+  --all2all-backend allgather_reducescatter --language-model-only \
+  --dtype bfloat16 --max-num-batched-tokens 8192 --compilation-config '{"mode":0}' \
+  --eplb-config '{"policy":"resident","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
+```
+
+Use one NVLink domain, FP8 DeepGEMM E8M0, 256 experts, top-6 and hidden size
+6144. Keep DP, PP, PCP and DCP at one. Use linear placement and async
+rebalancing without LoRA, speculation, initial placement plans, elastic EP,
+fault tolerance, microbatching or migration batching.
+
+Choose 0, 8 or 16 spare slots for 32, 33 or 34 slots per GPU. With zero
+spares, local dispatch applies the live permutation without splitting.
+Compatible non-resident EPLB targets with zero spares also reuse local counts,
+including during native MTP. Draft models keep their usual router.
+
 ### Static expert placement
 
 Instead of rebalancing at runtime, the experts can be placed once, from the

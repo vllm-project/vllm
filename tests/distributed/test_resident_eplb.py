@@ -12,6 +12,8 @@ import torch.distributed as dist
 from torch.overrides import TorchFunctionMode
 
 from tests.distributed.test_eplb_utils import _EplbTestModel, _EplbTestModelConfig
+from tests.models.inkling.test_eplb import make_moe as make_moe
+from tests.models.inkling.test_eplb import make_tp8_moe
 from tests.single_rank_group import SingleRankGroup
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
@@ -142,11 +144,13 @@ class _Model(_EplbTestModel):
         raise AssertionError("fixed topology")
 
 
-def _parallel(monkeypatch, extra=16):
+def _parallel(monkeypatch, extra=16, *, tp=1, communicator=None):
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     return ParallelConfig(
-        data_parallel_size=8,
-        data_parallel_size_local=8,
+        tensor_parallel_size=tp,
+        data_parallel_size=8 // tp,
+        data_parallel_size_local=8 // tp,
+        all2all_backend="allgather_reducescatter",
         distributed_executor_backend="mp",
         enable_expert_parallel=True,
         enable_ep_weight_filter=True,
@@ -154,6 +158,7 @@ def _parallel(monkeypatch, extra=16):
         eplb_config=EPLBConfig(
             policy="resident",
             num_redundant_experts=extra,
+            communicator=communicator,
             window_size=64,
             step_interval=32,
         ),
@@ -179,6 +184,52 @@ def test_resident_loads_all_primaries_and_protects_replay(
     )
     with pytest.raises(ValueError, match="without a draft"):
         init_resident_weights(model, config)
+
+
+@pytest.mark.parametrize("extra", [0, 8, 16])
+def test_inkling_tp8_resident_dispatch(make_moe, monkeypatch, extra):
+    model, config = make_tp8_moe(make_moe, monkeypatch, extra)
+    config.parallel_config = _parallel(
+        monkeypatch, extra, tp=8, communicator="symm_mem"
+    )
+    model._init_moe(config, model.mlps)
+    res = ResidentState(model, 8, 7, config.model_config)
+    assert res.active_slot_mask[0].equal(torch.arange(256 + extra) < 256)
+    topology = 256 + extra, 1, 1, 8
+
+    def plan(history):
+        stats = res.stats(history, topology)
+        return ResidentEplbPolicy().rebalance_experts(stats, res.host_map).chunk(2, 1)
+
+    history = torch.zeros(32, 1, 256, dtype=torch.int32)
+    history[:, :, :6] = 8192
+    slots, active = plan(history[:1])
+    inverse, counts = res.maps(slots, active.bool())
+    load = torch.zeros_like(slots, dtype=torch.int32)
+    model.set_eplb_state(load, inverse, counts)
+    monkeypatch.setattr(
+        torch.ops._moe_C, "eplb_local_split_dispatch", object(), raising=False
+    )
+    res.bind_split_routes(model, inverse, load)
+    desc = model.moe_layers[0].eplb_state.split_route_cfg
+    if extra:
+        assert desc[:512].view(2, 256).equal(inverse[0].T)
+        assert desc[-1] == 6 and desc[768:774].equal(torch.arange(6))
+        assert res.lag0 == (True,) and res.full_routes == 8192 * 6
+        # Six equal peaks cannot be reduced by adding one more copy.
+        assert plan(history[:31])[1].sum() == 262
+        assert plan(history)[1].sum() == 256
+    else:
+        assert desc is None and inverse.shape == (1, 256, 1)
+        history.fill_(1)
+        history[:, :, :8] = 128
+        assert plan(history)[0].equal(res.host_map)
+
+
+@pytest.mark.parametrize("extra,comm", [(4, "symm_mem"), (16, "torch_gloo")])
+def test_invalid_resident_tp8_config(monkeypatch, extra, comm):
+    with pytest.raises(ValueError, match="Resident EPLB"):
+        _parallel(monkeypatch, extra, tp=8, communicator=comm)
 
 
 def test_resident_prefix_prefers_local_dormant_weights():
