@@ -269,6 +269,8 @@ class OnlineRenderer:
         tool_dicts: list[dict[str, Any]] | None = None,
     ) -> ChatParams:
         params = request.build_chat_params(tools=tool_dicts)
+        # Parsers receive request tools separately. Role selection still needs
+        # to distinguish [] (override server defaults) from None (inherit them).
         if tool_dicts is None and isinstance(request, ChatCompletionRequest):
             tools = self._chat_tools(request)
             if tools is not None:
@@ -289,9 +291,13 @@ class OnlineRenderer:
         chat_params: ChatParams | None = None,
     ) -> str:
         """Use the last message's role when continuing an existing message."""
-        # Harmony always requests a new assistant turn.
-        if request is None or not request.messages or self.use_harmony:
+        if request is None or not request.messages:
             return response_role
+
+        # Harmony bypasses the chat template and always starts a new assistant turn.
+        if self.use_harmony:
+            return response_role
+
         if chat_params is None:
             chat_params = self.effective_chat_params(request)
         if self.renderer.continues_chat_message(request.messages, chat_params):
