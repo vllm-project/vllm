@@ -153,8 +153,20 @@ impl fmt::Display for SpeedBenchConfig {
     }
 }
 
+/// Also accept underscores in a flag's long names (`--result_filename`), like
+/// Python's `FlexibleArgumentParser`.
+pub(crate) fn accept_underscores(arg: clap::Arg) -> clap::Arg {
+    let names = arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default());
+    let aliases: Vec<&'static str> = names
+        .filter(|name| name.contains('-'))
+        .map(|name| &*name.replace('-', "_").leak())
+        .collect();
+    arg.aliases(aliases)
+}
+
 /// High-performance benchmark client for vLLM serving endpoints.
 #[derive(clap::Args, Debug, Clone)]
+#[command(mut_args(accept_underscores))]
 pub struct BenchServeArgs {
     /// The type of backend or endpoint to use for the benchmark.
     #[arg(long, default_value = "openai")]

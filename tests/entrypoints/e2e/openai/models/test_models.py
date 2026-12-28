@@ -7,8 +7,6 @@ import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
-
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 # technically this needs Mistral-7B-v0.1 as base, but we're not testing
