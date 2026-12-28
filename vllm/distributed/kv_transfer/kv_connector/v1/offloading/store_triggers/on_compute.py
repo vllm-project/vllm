@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from typing import NamedTuple
 
@@ -33,6 +35,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadPolicy,
+    StoreRetry,
     StoreTrigger,
 )
 
@@ -54,6 +57,24 @@ class _OfferResult(NamedTuple):
     dropped: frozenset[tuple[int, int]] = frozenset()
     # A store job was made, so this pass advanced the request's tail.
     progressed: bool = False
+    retry_reason: StoreRetry = StoreRetry.NO_SPACE
+
+
+@dataclass(slots=True)
+class _DrainAttempts:
+    declines: int = 0
+    # A transfer can finish several steps before the manager answers.
+    transfers_completed: bool = False
+
+    def should_abandon(self, reason: StoreRetry, sink: StoreJobSink) -> bool:
+        self.transfers_completed |= sink.transfers_completed
+        if reason is StoreRetry.PENDING:
+            return False
+        no_more_room = reason is StoreRetry.NO_SPACE and not sink.may_free_room
+        if self.transfers_completed or no_more_room:
+            self.declines += 1
+            self.transfers_completed = False
+        return no_more_room or self.declines >= _MAX_DRAIN_DECLINES
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
@@ -73,8 +94,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._draining: set[ReqId] = set()
         # Per draining request, the chunks a reused source block dropped.
         self._dropped_chunks: dict[ReqId, set[tuple[int, int]]] = {}
-        # Per draining request, consecutive passes that made no store job.
-        self._drain_declines: dict[ReqId, int] = {}
+        self._drain_attempts: dict[ReqId, _DrainAttempts] = defaultdict(_DrainAttempts)
 
     @override
     def on_load_scheduled(
@@ -131,12 +151,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             next_idxs[:] = [0] * len(next_idxs)
         self._draining.clear()
         self._dropped_chunks.clear()
-        self._drain_declines.clear()
+        self._drain_attempts.clear()
 
     def _forget_drain(self, req_id: ReqId) -> None:
         self._draining.discard(req_id)
         self._dropped_chunks.pop(req_id, None)
-        self._drain_declines.pop(req_id, None)
+        self._drain_attempts.pop(req_id, None)
 
     @override
     def first_live_chunk_idx(
@@ -225,21 +245,20 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 self._forget_drain(req_id)
                 continue
             if result.progressed:
-                self._drain_declines.pop(req_id, None)
-            elif sink.transfers_completed or not sink.may_free_room:
-                declines = self._drain_declines.get(req_id, 0) + 1
-                if declines >= _MAX_DRAIN_DECLINES or not sink.may_free_room:
+                self._drain_attempts.pop(req_id, None)
+            else:
+                attempts = self._drain_attempts[req_id]
+                if attempts.should_abandon(result.retry_reason, sink):
                     logger.warning(
                         "Request %s: abandoning its drain after %d declined pass(es)",
                         req_id,
-                        declines,
+                        attempts.declines,
                     )
                     if dropped:
                         sink.record_dropped_chunks(len(dropped))
                     sink.record_allocation_failure()
                     self._forget_drain(req_id)
                     continue
-                self._drain_declines[req_id] = declines
             self._draining.add(req_id)
 
         for req_id in scheduler_output.num_scheduled_tokens:
@@ -350,7 +369,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 next_idxs[config_group_idx] = max(
                     next_idxs[config_group_idx], num_chunks
                 )
-            return _OfferResult(not store_output.keys_to_retry, dropped)
+            return _OfferResult(
+                not store_output.keys_to_retry,
+                dropped,
+                retry_reason=store_output.retry_reason,
+            )
 
         for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
             next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)

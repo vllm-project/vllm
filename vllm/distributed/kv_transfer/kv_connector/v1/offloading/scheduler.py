@@ -86,6 +86,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -201,7 +202,7 @@ class _ManagerResults:
     # until the first one, so the engine steps once to ask the manager.
     pending: bool = True
     events: list[OffloadingEvent] = field(default_factory=list)
-    stats: OffloadingConnectorStats | None = None
+    stats: OffloadingStats | None = None
     # Whether the cached events / stats need a new StepResult: before the first
     # one, after take_events() / take_stats() consumes them, or after a
     # schedule() runs so what is cached predates it.
@@ -224,7 +225,7 @@ class _ManagerResults:
         self.events_stale = True
         return events
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
+    def take_stats(self) -> OffloadingStats | None:
         stats, self.stats = self.stats, None
         self.stats_stale = True
         return stats
@@ -1519,6 +1520,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
 
+    @property
+    def _can_offload(self) -> bool:
+        # Workers can still run jobs accepted before a manager was lost.
+        return self._offloading_enabled and self.manager.is_available
+
     def refresh_request(self, req_id: str) -> None:
         """Refresh one deferred lookup at the manager's safe point.
 
@@ -1526,7 +1532,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         commit_hits() queue the promotions; the manager flushes them
         afterwards.
         """
-        if not self._offloading_enabled or not self.access_mode.can_read:
+        if not self._can_offload or not self.access_mode.can_read:
             return
         req_status = self._req_status.get(req_id)
         if req_status is None or req_status.finished_signaled:
@@ -1602,7 +1608,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if (
             request.skip_reading_external_kv
             or req_status.load_failed
-            or not self._offloading_enabled
+            or not self._can_offload
             or not self.access_mode.can_read
         ):
             # A manager that cannot read is never asked for hits, so it serves
@@ -2515,6 +2521,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            paused_req_ids=tuple(
+                req_id
+                for req_id, req_status in self._req_status.items()
+                if req_status.req.status is RequestStatus.WAITING_FOR_STREAMING_REQ
+            ),
         )
 
         # Flush jobs for preempted requests.
@@ -2549,7 +2560,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
 
         store_jobs: dict[int, TransferJob] = {}
-        if self._offloading_enabled and self.access_mode.can_write:
+        previous_drains = self._draining_req_ids
+        self._draining_req_ids = set()
+        if self._can_offload and self.access_mode.can_write:
             # Chunks skipped while offloading was off are still offered:
             # stored indices have not moved. A manager that cannot write is
             # offered no chunks, so it issues no store, and no GPU block is
@@ -2558,13 +2571,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+                self._draining_req_ids.update(handler.draining_req_ids())
 
-        previous_drains = self._draining_req_ids
-        self._draining_req_ids = {
-            req_id
-            for handler in self._store_handlers.values()
-            for req_id in handler.draining_req_ids()
-        }
         # An in-flight drain job keeps the engine stepping by itself. A
         # completion wakes a drain below, since it can free tier room.
         self._retry_drains = False
@@ -2624,10 +2632,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
 
-        A drain keeps it stepping when a transfer completed while it was
-        pending, since a completion can free room for it.
+        A drain keeps it stepping until its chunks are stored or abandoned.
         """
-        return self._retry_drains or self._has_pending_work()
+        return self._has_pending_work() or bool(self._draining_req_ids)
 
     def _has_pending_work(self) -> bool:
         return (
@@ -2816,7 +2823,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         manager_stats = self._manager_results.take_stats()
         if manager_stats is not None:
             if stats is None:
-                stats = manager_stats
+                stats = OffloadingConnectorStats(data=manager_stats.data)
             else:
                 stats.aggregate(manager_stats)
 
@@ -2830,7 +2837,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Set on every payload: each payload reaches one API server, so a
         # value sent only on change could be overwritten by an older one.
-        stats.set_gauge(_ConnectorMetricName.READY, int(self._offloading_enabled))
+        stats.set_gauge(_ConnectorMetricName.READY, int(self._can_offload))
         return stats
 
     def request_finished(
@@ -2938,12 +2945,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         return self._cached_block_ids(block_hash, group_ids)
 
-    def reset_cache(self) -> None:
-        """Reset the offloading manager cache, evicting all stored chunks."""
+    def reset_cache(self) -> bool:
+        """Evict stored chunks unless an accepted load is waiting to be sent."""
+        # A deferred load cannot be flushed before its job reaches the workers.
+        # Keep its commit only while Core counts the promised external tokens.
+        if self._current_batch_load_jobs or any(
+            status.committed_plan is not None
+            and status.req.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+            and status.req.num_computed_tokens > status.num_locally_computed_tokens
+            for status in self._req_status.values()
+        ):
+            return False
         # reset_cache cannot be called in the middle of a schedule step.
         # _current_batch_jobs_to_flush may still hold a previous reset's flush
         # set if no step ran since; the new ids are merged into it.
-        assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
         assert not self._current_batch_write_candidate_block_ids
         # Checked before anything is reset, so an unbound scheduler fails
@@ -2957,6 +2972,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
             self._reset_cache(core_block_ids)
+        return True
 
     def _reset_cache(
         self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None
