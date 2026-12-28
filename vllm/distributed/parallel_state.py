@@ -1651,6 +1651,15 @@ class ProjectionGroup:
     tp_size: int
     dp_size: int
 
+    @classmethod
+    def from_groups(
+        cls, tp: GroupCoordinator, tokens: GroupCoordinator, dp_size: int = 1
+    ) -> "ProjectionGroup":
+        """Within one TP shard, index the token owners in group order."""
+        width = tokens.world_size
+        rank = tp.rank_in_group * width + tokens.rank_in_group
+        return cls(tokens, rank, tp.world_size * width, dp_size)
+
     def token_capacity(self, rows: int) -> int:
         """All ranks in a PCP group already use the same padded row count."""
         if self.dp_size == 1:
@@ -2386,9 +2395,8 @@ def initialize_model_parallel(
             width = size // tp
             ranks = all_ranks.permute(0, 2, 4, 1, 3)
             tokens = init_group(f"projection.{group}", ranks, width)
-            shard = _TP.rank_in_group * width + tokens.rank_in_group
-            _PROJECTIONS[group] = ProjectionGroup(
-                tokens, shard, size, width // prefill_context_model_parallel_size
+            _PROJECTIONS[group] = ProjectionGroup.from_groups(
+                _TP, tokens, width // prefill_context_model_parallel_size
             )
         elif size < tp:
             # Adjacent ranks hold the same shard within each DCP group.
