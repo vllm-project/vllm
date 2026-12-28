@@ -184,6 +184,9 @@ The comparison reports throughput, TTFT, TPOT, ITL and end-to-end latency
 with events on relative to events off; see
 [Compare Against a Baseline](../benchmarking/sweeps.md#compare-against-a-baseline).
 Without a subscriber, the measurement covers the engine side only: event
-creation, serialization and the ZMQ send. Run a subscriber such as the
-example above during the sweep to include a consumer, and add entries with
-`snapshot_endpoint` or `replay_endpoint` set to measure those options.
+creation, serialization and the send. To include a consumer, add
+`"kv_events_config.topic": "kv-events"` and
+`"kv_events_config.snapshot_endpoint": "ipc:///tmp/vllm-kv-snapshot"` to the
+events-on entry, and run the snapshot subscriber from above during the sweep
+with `--endpoint ipc:///tmp/vllm-kv-events --snapshot-endpoint ipc:///tmp/vllm-kv-snapshot`.
+This also measures the cost of snapshots.
