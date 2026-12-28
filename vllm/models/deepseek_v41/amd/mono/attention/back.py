@@ -230,10 +230,8 @@ def key_val(c, t, k):
 
 
 # An index source in the fast build: K1 writes no key table (the keys need
-# the top-k vLLM's indexer writes between the kernels), so each split unit
-# lists its own keys, and the combine its token's key count, from the inputs
-# of K1's `front.stage_kt` by its formula. Nothing reads KT / KLEN there, so
-# they are not stored. `c["kt_word"]`: (compress ratio, window width).
+# the indexer's top-k), so the split units and the combine derive the keys and
+# their count from `front.stage_kt`'s inputs. `c["kt_word"]`: (ratio, window).
 
 
 def kt_loads(a, t, k):

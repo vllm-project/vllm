@@ -2099,9 +2099,6 @@ def _build_route(experts: int, topk: int, tokens: int, kind: str):
             "logit": Addr("logit", Space.SCRATCH, logit),
             "route": Addr("route", Space.SCRATCH, route),
         }
-        if const_expr(kind != "main"):
-            c["early_bias"] = True
-            c["route_par"] = True
         if const_expr(kind == "one"):
             c["route_fast"] = True
         for t in range_constexpr(tokens):

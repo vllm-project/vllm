@@ -535,15 +535,11 @@ def fused_slice_k1(c, task):
     """The split plan's fold + slice of slice `task` in a launch that also
     holds the previous layer's K2 (`layer.build_mono_k2k1` on gfx942), whose
     MoE all-reduce it takes over (`c["fused"]`): a thread's four columns of a
-    token (`stage_reduce_slice`'s quad) summed over the TP ranks' partials in
-    K2's FFN region (in `dense_pair`'s layout, as the fast MoE pushes them)
-    in rank order in fp32, then bf16 -- `moe.reduce_pair`'s sum and rounding,
-    so the same row, stored to `fused["out"]` (K2's output, the pend row) --
-    and the mixes K2's gate put (`fused["mix"]`: the words it stores), then
-    the fold and the lin pairs as `fold_slice_k1` makes them
-    (`reduce_slice_quad`). A CTA past the slices (`task` >= SLICES) polls
-    nothing. Returns the fn weights' loads (`slice_fn_loads_k1`) for
-    `slice_tail_k1`."""
+    token summed over the TP ranks' partials as `moe.reduce_pair` sums and
+    rounds them, stored to `fused["out"]`, with the mixes K2's gate put, then
+    the fold and the lin pairs as `fold_slice_k1` makes them. A CTA past the
+    slices polls nothing. Returns the fn weights' loads (`slice_fn_loads_k1`)
+    for `slice_tail_k1`."""
     s, tid, a = c["S"], c["tid"], c["args"]
     fused = c["fused"]
     live = task < SLICES
@@ -558,10 +554,8 @@ def fused_slice_k1(c, task):
     rspecs = [(fused["red"], dense_pair(src, t, s, col), 2) for src in range(nred)]
     mspecs = [(fused["mix"], t * MIX + 2 * k, 2) for k in range(MIX // 2)]
     if live & (tid < n):
-        # one round of both groups' loads, as a poll's first; past it a group
-        # polls again only while one of its own tags is stale. K2's gate put
-        # the mixes long before its MoE, so the rounds that wait on the TP
-        # partials load those alone (a pair with this K2's tag is final)
+        # one round of both groups' loads; past it a group polls again only
+        # while one of its own tags is stale
         vr, rstale = fused["load"](rspecs)
         vm, mstale = fused["load"](mspecs)
         wr = [w for p in vr for w in p]

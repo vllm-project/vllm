@@ -476,10 +476,9 @@ def stage_router(c, task, wvs=None):
         gpu.barrier()
 
 
-# K2's tuned seam of up to two token tiles with the attention's RS / AG, and a
-# gfx942 draft layer's FFN launch's at one token tile (``layer.run_ffn``'s
-# ``sq``): the router tasks on CTAs no seam task holds, which make their x
-# from LIN and the norm's square partials themselves
+# The sq seam (``layer.run_ffn``'s ``sq``: K2's with the attention's RS / AG,
+# a gfx942 draft layer's FFN launch's): the router tasks on CTAs no seam task
+# holds, which make their x from LIN and the norm's square partials themselves
 def router_sq_ctas(s, ctas, owners):
     """`router_sq_task`'s CTAs: the seam's gate CTAs (SLICES ..) where there
     are `owners` (K2's sq seam runs its gates on the attention all-reduce's
@@ -855,7 +854,7 @@ def _first_lane(bal):
 
 
 def route_topk(keys, idxs, orig, lane, topk, ept):
-    """`stage_route`'s top-k rounds (`route_par`) over each lane's
+    """`stage_route`'s top-k rounds over each lane's
     candidates sorted best first (order keys, expert ids, unbiased scores):
     -> pick (lane % topk)'s id and score, and the picks' score sum in pick
     order.
@@ -1104,19 +1103,12 @@ def stage_route_wave(c, t):
 
 @traced
 def stage_route_fast(c, t):
-    """VLLM's topk_hash_softplus_sqrt for token t on wave 0 (f32 logits)."""
+    """VLLM's topk_hash_softplus_sqrt for token t (f32 logits): a wave a
+    64-expert chunk scores it into LDS `red` (free past the router stage),
+    wave 0 picks the top-k."""
     lane, wave = c["lane"], c["wave"]
     experts, topk = c["rs"].experts, c["rs"].topk
     a = c["args"]
-    # a Python bool: assigned inside the traced `if` below it would be
-    # carried as one of the branch's results, which a bool cannot be
-    early_bias = c["rs"].tuned or c.get("early_bias", False)
-    # (``route_par``) wave 0 polls the logits and sums their parts, then a wave
-    # a 64-expert chunk scores them, through LDS ``red`` (free past the router
-    # stage) and back to wave 0's top-k: the scores' transcendental chains in
-    # parallel, not six in series on one wave (one poll: a wave a chunk
-    # polling would wait on the slowest wave's spin)
-    par = c.get("route_par", False)
     lreg = c["rlogit"] if "rlogit" in c else c["logit"]
     ept = experts // 64
     assert ROUTER_PARTS == 4
@@ -1136,112 +1128,43 @@ def stage_route_fast(c, t):
         val = fx.max(sc + b, neg)
         return fx.isnan(val).select(neg, val), o
 
-    def poll_logits():
-        return c["poll"](
-            [
-                (lreg, (t * experts + lane + 64 * i) * ROUTER_PARTS + h, 2)
-                for i in range(ept)
-                for h in (0, 2)
-            ]
+    sl = c["red"]
+    assert ept <= WAVES and 3 * experts <= 2 * WAVES * 64 * 4
+    # the bias in flight before the logits' wait
+    bw = ld_f32(a["bias"], lane + 64 * fx.min(wave, ept - 1))
+    if wave < ept:
+        # its chunk's poll, part sums and scores in one go
+        e = lane + 64 * wave
+        got = c["poll"](
+            [(lreg, (t * experts + e) * ROUTER_PARTS + h, 2) for h in (0, 2)]
         )
-
-    if const_expr(par):
-        sl = c["red"]
-        assert ept <= WAVES and 3 * experts <= 2 * WAVES * 64 * 4
-        # the bias in flight before the logits' wait
-        bw = ld_f32(a["bias"], lane + 64 * fx.min(wave, ept - 1))
-        if wave < ept:
-            # a wave a 64-expert chunk: its logits' poll, part sums and scores
-            # in one go (a chunk landed early is scored while the rest wait)
-            e = lane + 64 * wave
-            got = c["poll"](
-                [(lreg, (t * experts + e) * ROUTER_PARTS + h, 2) for h in (0, 2)]
-            )
-            v, o = score(logit(got[0] + got[1]), bw)
-            # the top-k's order key here, on the scoring waves
-            fx.ptr_store(_order_key(v).bitcast(fx.Float32), sl + e)
-            fx.ptr_store(o, sl + (experts + e))
-        gpu.barrier()
+        v, o = score(logit(got[0] + got[1]), bw)
+        # the top-k's order key here, on the scoring waves
+        fx.ptr_store(_order_key(v).bitcast(fx.Float32), sl + e)
+        fx.ptr_store(o, sl + (experts + e))
+    gpu.barrier()
     if wave == 0:
         vals, orig, idxs = [], [], []
-        if const_expr(par):
-            # (keys: `_order_key` of the values, whose order and ties they keep)
-            for i in range_constexpr(ept):
-                vals.append(
-                    fx.Float32(fx.ptr_load(sl + (lane + 64 * i))).bitcast(fx.Int32)
-                )
-                orig.append(fx.Float32(fx.ptr_load(sl + (experts + lane + 64 * i))))
-                idxs.append(fx.Int32(lane + 64 * i))
-        else:
-            if const_expr(early_bias):
-                # the bias in flight before the logits' wait
-                bias = [ld_f32(a["bias"], lane + 64 * i) for i in range(ept)]
-            got = poll_logits()
-            for i in range_constexpr(ept):
-                e = lane + 64 * i
-                b = bias[i] if early_bias else ld_f32(a["bias"], e)
-                v, o = score(logit(got[2 * i] + got[2 * i + 1]), b)
-                vals.append(v)
-                orig.append(o)
-                idxs.append(fx.Int32(e))
+        # (keys: `_order_key` of the values, whose order and ties they keep)
+        for i in range_constexpr(ept):
+            vals.append(fx.Float32(fx.ptr_load(sl + (lane + 64 * i))).bitcast(fx.Int32))
+            orig.append(fx.Float32(fx.ptr_load(sl + (experts + lane + 64 * i))))
+            idxs.append(fx.Int32(lane + 64 * i))
         for p, q in c["rs"].sort_net:
             sw = vals[p] < vals[q]
             vals[p], vals[q] = sw.select(vals[q], vals[p]), sw.select(vals[p], vals[q])
             orig[p], orig[q] = sw.select(orig[q], orig[p]), sw.select(orig[p], orig[q])
             idxs[p], idxs[q] = sw.select(idxs[q], idxs[p]), sw.select(idxs[p], idxs[q])
-        if const_expr(par):
-            # lane l: pick l % topk
-            my_id, my_w, total = route_topk(vals, idxs, orig, lane, topk, ept)
-        else:
-            keys = [_order_key(v) for v in vals]
-            cursor = fx.Int32(0)
-            total = fx.Float32(0.0)
-            my_w, my_id = fx.Float32(0.0), fx.Int32(0)
-            for k in range_constexpr(topk):
-                cv, ci, co = fx.Int32(_KEY_NEG_INF), fx.Int32(0), fx.Float32(0.0)
-                for i in range_constexpr(ept):
-                    at = cursor == i
-                    cv, ci, co = (
-                        at.select(keys[i], cv),
-                        at.select(idxs[i], ci),
-                        at.select(orig[i], co),
-                    )
-                best = _wave_max_key(cv)
-                ball = ballot((cv == best) & (cursor < ept))
-                win = fx.Int32(
-                    (ball == fx.Int64(0)).select(
-                        fx.Int32(0), fx.Int32(fmath.cttz(ball))
-                    )
-                )
-                win_id = fx.Int32(rocdl.readlane(T.i32, ci.ir_value(), win.ir_value()))
-                won = (cursor < ept) & (ci == win_id)
-                mine_o = fx.Float32(won.select(co, fx.Float32(0.0)))
-                w = fx.Int32(
-                    rocdl.readlane(
-                        T.i32,
-                        mine_o.bitcast(fx.Int32).ir_value(),
-                        (win_id & 63).ir_value(),
-                    )
-                ).bitcast(fx.Float32)
-                cursor = cursor + won.select(1, 0)
-                total = total + w
-                my_w = (lane == k).select(w, my_w)
-                my_id = (lane == k).select(win_id, my_id)
+        # lane l: pick l % topk
+        my_id, my_w, total = route_topk(vals, idxs, orig, lane, topk, ept)
         scale = fx.Float32(SCALE) / fx.max(total, fx.Float32(1e-20))
-        if const_expr(par):
-            # lane r topk + k stores copy r of pick k: two stores a lane, not
-            # a pick's 2 ROUTE_COPIES in series on one lane
-            if lane < ROUTE_COPIES * topk:
-                r = udiv(lane, topk)
-                at = (r * c["S"] + t) * 2 * topk + (lane - r * topk)
-                c["put"](c["route"], at, my_id)
-                c["put"](c["route"], at + topk, my_w * scale)
-        else:
-            if lane < topk:
-                for r in range_constexpr(ROUTE_COPIES):
-                    at = (r * c["S"] + t) * 2 * topk + lane
-                    c["put"](c["route"], at, my_id)
-                    c["put"](c["route"], at + topk, my_w * scale)
+        # lane r topk + k stores copy r of pick k: two stores a lane, not
+        # a pick's 2 ROUTE_COPIES in series on one lane
+        if lane < ROUTE_COPIES * topk:
+            r = udiv(lane, topk)
+            at = (r * c["S"] + t) * 2 * topk + (lane - r * topk)
+            c["put"](c["route"], at, my_id)
+            c["put"](c["route"], at + topk, my_w * scale)
     gpu.barrier()
 
 
@@ -4764,13 +4687,9 @@ def run_moe(c, key, bid, tls, tl0):
         cy["second_live"] = has_second
         run_down_y(cy, [down_task, has_second.select(BLOCKS + rank, down_task)], unit0)
     elif const_expr(c["rs"].fast and multi):
-        # gfx942's fast build past one token tile: the tiles by arrival alone,
-        # two to each of the first `pairs` CTAs. A CTA whose ug ends a round
-        # late (a shared unit's, whose ug task follows it, or one that took a
-        # task from the queue) would run its whole down after the others': with
-        # as many more pairs, those `late` CTAs take none. An estimate past two
-        # token tiles, where the shared units wrap past CTA BLOCKS: who takes
-        # a tile is a matter of speed alone
+        # gfx942's fast build past one token tile: the tiles by arrival, two to
+        # each of the first `pairs` CTAs; the `late` CTAs, whose ug ends a
+        # round after the others', take none
         extra = DOWN_TASKS - ctas
         late = fx.max(ug_total - (ctas - c["rs"].shared_units), 0)
         late = fx.min(late, ctas - extra)

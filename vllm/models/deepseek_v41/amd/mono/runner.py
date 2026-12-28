@@ -67,12 +67,9 @@ UG_GROUPS_DEFAULT = 2
 UG_GROUPS_AT: dict[int, dict[int, int]] = {
     8: {12: 1},
 }
-# gfx942's fast build (`arch.k2_ctas`) takes 1 at steps of up to this many rows
-# (three token tiles), a w13 tile a wave (`RouteShape.ug_wave_tiles`): the
-# block chains of 2 groups, on nine tasks an expert in place of five. So does
-# a DSpark draft layer's FFN launch beside it, at every width; a target
-# layer's keeps 2, as its MoE regions at 1 do not fit that launch's scratch
-# (`layer.run_ffn`).
+# gfx942's fast build takes 1 at steps of up to this many rows (three token
+# tiles), and a DSpark draft layer's FFN launch beside it at every width; a
+# target layer's FFN launch keeps 2 (its scratch layout, `layer.run_ffn`).
 UG_ONE_GROUP_ROWS_942 = 18
 
 

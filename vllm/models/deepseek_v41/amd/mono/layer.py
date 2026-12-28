@@ -1550,9 +1550,6 @@ def run_ffn(
         cb["rs_owners"] = seam.RS_TASKS // tp if k2sq else 0
         # (one token tile: every pick fits a wave, ``moe.route_table_one``)
         cb["route_fast"] = s <= moe.TILE
-    # a wave a 64-expert chunk of a token's scores (``moe.stage_route_fast``):
-    # on the sq seam, and in the fast K2 past one token tile
-    cb["route_par"] = sq or (key.fast and s > moe.TILE)
     cb["early_bias"] = key.tuned_seam
     # (gfx942's tuned seam: the fast K2's, a draft layer's FFN launch's)
     cb["router_early"] = GFX942 and key.tuned_seam
@@ -1623,11 +1620,9 @@ def run_ffn(
             # drain at the router's entry (``moe.router_sq_early``)
             cb["router_wf"] = moe.router_sq_early(cb, bid)
         if const_expr(k2sq):
-            # (``_k2_sq``) K1's gate, bit for bit, its Sinkhorn on DPP (with
-            # `fuse` it puts the mixes too), on the attention all-reduce's
-            # owners past the route's (``moe.run_moe``): free from their
-            # owned sums on, done before the routing lands; the gate CTAs
-            # (SLICES ..) run router tasks (``moe.router_sq_task``)
+            # (``_k2_sq``) K1's gate, bit for bit, on the attention
+            # all-reduce's owners past the route's; the gate CTAs run router
+            # tasks (``moe.router_sq_task``)
             assert 2 * s <= seam.RS_TASKS // tp
             g = bid - (BLOCKS + s)
             for t in range(

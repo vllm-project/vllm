@@ -58,14 +58,10 @@ HC = 4
 DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
 # `test_mono_fast_build_matches_main_942`'s steps, as (requests, tokens a
 # request, compress ratio): one and two rows, the widest step of one token tile
-# in every ratio and the first step past it, 8, 9 and 11 rows (the attention
-# back's first token group full, then one and three tokens in its second), full
-# tiles and a row more, 17 rows (two tiles and five tokens, the last one in the
-# back's third token group), the widest step of one FP4 group an ug task
-# (`runner.UG_ONE_GROUP_ROWS_942`), both sides of 24 rows, 36 rows (the graph
-# width a step of five requests is padded to), the widest step; and the widths
-# of a DSpark draft layer's FFN launch at one and two requests (5 rows a
-# request). Each runs on this many inputs.
+# in every ratio and the first step past it, the boundaries of the attention
+# back's token groups and of one FP4 group an ug task, full tiles and a row
+# more, both sides of 24 rows, 36 rows, the widest step, and a DSpark draft
+# layer's FFN launch at one and two requests. Each runs on this many inputs.
 EXACT_STEPS = (
     (1, 1, 2), (2, 1, 2), (1, 5, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2),
     (8, 1, 2), (9, 1, 2), (2, 5, 2), (11, 1, 2), (2, 6, 2), (13, 1, 2), (17, 1, 2),
@@ -95,10 +91,9 @@ EXACT_KEY_STEPS = (
     (2, 2, 6, (1021, 32765), "dense"),
     (2, 7, 6, (600, 1021, 4000, 32765, 33000, 50000, 60000), "dense"),
 )  # fmt: skip
-# That test's chains of two whole layers at one token tile, the second on the
-# first's outputs, as (the first layer's compress ratio, the second's, which
-# of the two run as index sources). The fast build runs the first's K2 and the
-# second's K1 as one launch (`DSV41MonoLayer.merges`), main's kernels as two.
+# That test's chains of two whole layers at one token tile, as (the first
+# layer's compress ratio, the second's, which of the two are index sources):
+# the fast build runs the first's K2 and the second's K1 as one launch.
 EXACT_CHAINS = ((0, 1, ()), (1, 2, (0,)), (2, 2, (1,)))
 # the indexer's candidate blocks of the model: 2048 blocks of 8 entries
 CAND_BLOCKS, CAND_BLOCK = 2048, 8
@@ -1238,10 +1233,8 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         dw.check_942(tp, DRAFT_ROUTING[0])
         return s, (mw, fw, dw)
 
-    # the chains' runner, which merges a 6-row step's boundaries where the
-    # build does (`DSV41MonoLayer.merges`: the fast build, on a runner of its
-    # own -- one that merges a width keeps that width's layer outputs in
-    # buffers of its own)
+    # the chains' runner: the fast build merges a 6-row step's boundaries, on
+    # a runner of its own (`DSV41MonoLayer.merges`)
     merger = runner
     if runner.build(6, 0).fast:
         merger = DSV41MonoLayer(
@@ -1307,14 +1300,10 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 # the router's logit partial sums: the sq seam's router has a
                 # region of its own
                 vals["router logits"] = scratch["rlogit" if _k2_sq(b) else "logit"]
-                # the routed mid values' codes, a row a pick. Past an odd
-                # count of real groups an ug task of two groups also writes
-                # the first padding group's code, which nothing reads, and one
-                # of one group does not: at the widths where the fast build
-                # takes one group its padding words are 0, and the real
-                # groups' codes are compared. The fast build keeps a code as
-                # the f32 2^(code - 120), a positive power of two; a word no
-                # group wrote is 0
+                # the routed mid values' codes, a row a pick: where the fast
+                # build takes one FP4 group an ug task its padding words are 0
+                # and the real groups' are compared. It keeps a code as the
+                # f32 2^(code - 120); a word no group wrote is 0
                 mids = scratch["mids"]
                 if M <= UG_ONE_GROUP_ROWS_942:
                     real = d.inter_real // 32
@@ -1443,9 +1432,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
 
     if merger.merges(6):
         # the fast build's merged launches in the graph too: three layers end
-        # to end, the K2 of each but the last and the next's K1 as one launch
-        # (two in a row, as the model's run, the second behind an index
-        # source's selection), then FFN launches on that runner's peer buffer
+        # to end, then FFN launches on that runner's peer buffer
         ss, wss = zip(*(layers(1, 1, 6, layer_id=20 + j) for j in range(3)))
         fw, dw = wss[-1][1:]
         ins = inputs(6)
