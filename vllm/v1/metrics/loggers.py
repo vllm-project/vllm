@@ -484,6 +484,7 @@ class PerEngineStatLoggerAdapter(AggregateStatLoggerBase):
 
 
 class PrometheusStatLogger(AggregateStatLoggerBase):
+    _supports_request_priority_histogram = True
     _gauge_cls = Gauge
     _counter_cls = Counter
     _histogram_cls = Histogram
@@ -1051,17 +1052,23 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
         self.histogram_request_priority = None
         if vllm_config.scheduler_config.policy == "priority":
-            self.histogram_request_priority = create_metric_per_engine(
-                self._histogram_cls(
-                    name="vllm:request_priority",
-                    documentation="Scheduling priority of finished requests.",
-                    buckets=histogram_buckets(
-                        "request_priority", overrides=custom_buckets
+            if self._supports_request_priority_histogram:
+                self.histogram_request_priority = create_metric_per_engine(
+                    self._histogram_cls(
+                        name="vllm:request_priority",
+                        documentation="Scheduling priority of finished requests.",
+                        buckets=histogram_buckets(
+                            "request_priority", overrides=custom_buckets
+                        ),
+                        labelnames=labelnames,
                     ),
-                    labelnames=labelnames,
-                ),
-                per_engine_labelvalues,
-            )
+                    per_engine_labelvalues,
+                )
+            else:
+                logger.warning_once(
+                    "The Ray stat logger does not export vllm:request_priority "
+                    "because Ray requires positive histogram bucket boundaries."
+                )
 
         histogram_request_num_preemptions = self._histogram_cls(
             name="vllm:request_num_preemptions",

@@ -133,6 +133,8 @@ With `--scheduling-policy priority`, each finished request contributes one
 observation to `vllm:request_priority`. Lower numbers mean higher priority.
 For example, use `--custom-histogram-buckets '{"request_priority": [-5, 0, 5]}'`
 to group requests by your deployment's priority levels.
+The Ray stat logger does not export this histogram because Ray requires
+strictly positive bucket boundaries.
 
 Bucket values must be finite and strictly increasing. Only `request_priority`
 accepts zero and negative bounds. Unknown family keys are rejected at startup.
