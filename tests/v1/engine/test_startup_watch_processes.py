@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import os
 import threading
 from contextlib import nullcontext
@@ -22,8 +23,9 @@ from vllm.utils import torch_utils
 from vllm.v1.engine import EngineCoreReadyResponse
 from vllm.v1.engine import coordinator as coordinator_module
 from vllm.v1.engine import core as core_module
+from vllm.v1.engine import core_client as core_client_module
 from vllm.v1.engine import utils as engine_utils
-from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
 from vllm.v1.engine.utils import (
     CoreEngine,
     CoreEngineLaunch,
@@ -540,3 +542,30 @@ def test_process_input_sockets_waits_for_dp_coordinator_ready():
         server_ctx.term()
 
     assert not thread_error
+
+
+def test_inproc_shutdown_cleans_up_and_can_be_retried_after_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    engine_core = object.__new__(EngineCore)
+    engine_core.structured_output_manager = MagicMock()
+    engine_core.model_executor = None
+    engine_core.scheduler = MagicMock()
+    engine_core.scheduler.shutdown.side_effect = [TimeoutError, None]
+    monkeypatch.setattr(
+        core_client_module, "EngineCore", lambda *args, **kwargs: engine_core
+    )
+    cleanup = MagicMock()
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", cleanup)
+    client = core_client_module.InprocClient(MagicMock(), MagicMock(), False)
+    gc.freeze()
+
+    with pytest.raises(TimeoutError):
+        client.shutdown()
+    assert gc.get_freeze_count() == 0
+    cleanup.assert_called_once()
+
+    client.shutdown()
+    assert engine_core.scheduler.shutdown.call_count == 2
+    client.shutdown()
+    assert engine_core.scheduler.shutdown.call_count == 2

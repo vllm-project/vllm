@@ -3,7 +3,6 @@
 """Object store secondary tier implementation."""
 
 import ctypes
-import math
 import time
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
@@ -63,6 +62,7 @@ _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
 _SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
+_SLOW_DRAIN_WARNING_S = 5.0
 
 # Object store client -> store_config schema.
 _CLIENTS: dict[
@@ -501,25 +501,24 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         `_pending_results` and are surfaced by the next
         `get_finished_jobs()` call.
         """
-        if not self._drain_transfers(timeout_s=5.0):
+        self._drain_transfers(_SLOW_DRAIN_WARNING_S)
+        if self._transfers:
             logger.warning(
                 "ObjectStoreSecondaryTierManager.drain_jobs: still "
-                "draining after 5s (%d transfers in flight); a stuck "
+                "draining after %ss (%d transfers in flight); a stuck "
                 "transfer will block the engine.",
+                _SLOW_DRAIN_WARNING_S,
                 len(self._transfers),
             )
-            self._drain_transfers(timeout_s=math.inf)
+            self._drain_transfers(None)
 
-    def _drain_transfers(self, timeout_s: float) -> bool:
-        """Poll until no transfer is in flight. Returns False on timeout."""
-        deadline = time.monotonic() + timeout_s
+    def _drain_transfers(self, timeout_s: float | None) -> None:
+        """Poll until no transfer is in flight, for at most `timeout_s` if set."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         self._poll_active_transfers()
-        while self._transfers:
-            if time.monotonic() >= deadline:
-                return False
+        while self._transfers and (deadline is None or time.monotonic() < deadline):
             time.sleep(0.001)
             self._poll_active_transfers()
-        return True
 
     def shutdown(self) -> None:
         super().shutdown()
@@ -528,7 +527,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._lookup_manager.shutdown()
         # Releasing the handle of an in-flight transfer may leave its I/O running,
         # so wait for it. Raising makes the parent keep the primary memory mapped.
-        if not self._drain_transfers(_SHUTDOWN_DRAIN_TIMEOUT_S):
+        self._drain_transfers(_SHUTDOWN_DRAIN_TIMEOUT_S)
+        if self._transfers:
             raise TimeoutError(
                 f"{len(self._transfers)} object store transfers still in flight "
                 f"after {_SHUTDOWN_DRAIN_TIMEOUT_S}s"
