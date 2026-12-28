@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from vllm.config import ParallelGroup
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -71,6 +72,7 @@ class TopkSelector(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=vllm_config.cache_config,
         )
+        k_cache.parallel_group = ParallelGroup.INDEXER
         self.sparse_attn_indexer = SparseAttnIndexer(
             k_cache,
             QUANT_BLOCK_SIZE,

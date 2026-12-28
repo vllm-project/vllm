@@ -31,6 +31,7 @@ from transformers.utils.generic import is_flash_attention_requested
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
+    ParallelGroup,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
@@ -1161,6 +1162,7 @@ def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm
 
     monkeypatch.setattr(dsa, "per_token_group_quant_fp8", lambda x, *_, **k: (x, x))
     selector = attn.get_submodule("indexer.selector")
+    assert selector.sparse_attn_indexer.k_cache.parallel_group is ParallelGroup.INDEXER
     selector.sparse_attn_indexer.forward = lambda *_: torch.zeros(3, 64)
     args = (torch.ones(1, 3, 2, 1), torch.ones(1, 3, 1), torch.ones(1, 3, 4), None)
     assert selector(*args).shape == (1, 0, 64)
