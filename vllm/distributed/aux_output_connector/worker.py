@@ -360,6 +360,7 @@ class AuxOutputWorkerConnector(ABC):
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
+    _pcp_manager: PCPManager | None = None
 
     def __init__(
         self,
@@ -1147,7 +1148,7 @@ def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
     connector = runner.aux_output_connector
     if connector is None and runner.vllm_config.aux_output_config.enabled:
         connector = get_aux_output_connector(
-            runner.model, runner.vllm_config, runner.pcp_manager
+            runner.model, runner.vllm_config, getattr(runner, "pcp_manager", None)
         )
         runner.aux_output_connector = connector
         if connector.uses_aux_hidden_states:
