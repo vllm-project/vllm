@@ -240,3 +240,83 @@ def test_packed_decode_strided_ba_bitwise(num_tokens: int) -> None:
 
     torch.testing.assert_close(out_strided, out_contig, rtol=0, atol=0)
     torch.testing.assert_close(state_strided, state_contig, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_fused_recurrent_supports_batch_head_grid_over_65535():
+    """B * HV above CUDA's 65535 grid Y/Z limit must launch and stay correct.
+
+    `fused_recurrent_gated_delta_rule_fwd` packed N * HV into grid.z, so
+    B=1640, HV=40 (65,600 programs) failed the launch with
+    `RuntimeError: Triton Error [CUDA]: invalid argument`. The fix packs
+    N * HV * NV into grid.x; the packed decode kernel (independent grid
+    handling, untouched by the fix) is the reference.
+    """
+    B, H, HV, K, V = 1640, 4, 40, 16, 64  # B * HV = 65,600 > 65,535
+    device = torch.device(DEVICE)
+    dtype = torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(0)
+
+    qkv_dim = 2 * H * K + HV * V
+    mixed_qkv = torch.randn(
+        (B, qkv_dim), device=device, dtype=dtype, generator=generator
+    )
+    a = torch.randn((B, HV), device=device, dtype=dtype, generator=generator)
+    b = torch.randn((B, HV), device=device, dtype=dtype, generator=generator)
+    A_log = torch.randn((HV,), device=device, dtype=dtype, generator=generator)
+    dt_bias = torch.randn((HV,), device=device, dtype=dtype, generator=generator)
+
+    # Index 0 is reserved as NULL_BLOCK_ID, so valid slots start at 1.
+    ssm_state_indices = torch.arange(1, B + 1, device=device, dtype=torch.int32)
+    state0 = torch.randn(
+        (B + 1, HV, V, K),
+        device=device,
+        dtype=torch.float32,
+        generator=generator,
+    )
+
+    # Reference-path inputs (explicit Q/K/V + gating), as in
+    # test_fused_recurrent_packed_decode_matches_reference.
+    q, k, v = torch.split(mixed_qkv, [H * K, H * K, HV * V], dim=-1)
+    q = q.view(B, H, K).unsqueeze(1).contiguous()
+    k = k.view(B, H, K).unsqueeze(1).contiguous()
+    v = v.view(B, HV, V).unsqueeze(1).contiguous()
+    x = a.float() + dt_bias.float()
+    softplus_x = torch.where(
+        x <= 20.0, torch.log1p(torch.exp(torch.clamp(x, max=20.0))), x
+    )
+    g = (-torch.exp(A_log.float()) * softplus_x).unsqueeze(1)
+    beta = torch.sigmoid(b.float()).unsqueeze(1)
+
+    state_ref = state0.clone()
+    out_ref, state_ref = fused_recurrent_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=K**-0.5,
+        initial_state=state_ref,
+        inplace_final_state=True,
+        cu_seqlens=None,
+        ssm_state_indices=ssm_state_indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    state_packed = state0.clone()
+    out_packed = torch.empty((B, 1, HV, V), device=device, dtype=dtype)
+    fused_recurrent_gated_delta_rule_packed_decode(
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=K**-0.5,
+        initial_state=state_packed,
+        out=out_packed,
+        ssm_state_indices=ssm_state_indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    torch.testing.assert_close(out_packed, out_ref, rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(state_packed, state_ref, rtol=1e-2, atol=2e-2)

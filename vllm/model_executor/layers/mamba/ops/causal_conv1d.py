@@ -607,7 +607,15 @@ def causal_conv1d_fn(
     stride_istate_dim = 0
     stride_istate_token = 0
     num_cache_lines = 0
-    BLOCK_M = 8
+    # On SM103, BLOCK_M=32 with 2 warps / 3 stages speeds up large prefills once
+    # the grid has enough CTAs to saturate the GPU (>= 6144 CTAs).
+    use_sm103_large_tile = (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(103)
+        and triton.cdiv(cu_seqlen, 32) * triton.cdiv(dim, 256) >= 6144
+        and (metadata is None or metadata.nums_dict is None or 32 in metadata.nums_dict)
+    )
+    BLOCK_M = 32 if use_sm103_large_tile else 8
     if conv_states is not None:
         # extensions to support vLLM:
         # 1. conv_states is used to replaced initial_states
@@ -760,7 +768,8 @@ def causal_conv1d_fn(
         # launch_cooperative_grid=True
         BLOCK_M=BLOCK_M,
         BLOCK_N=256,
-        num_stages=2,
+        num_warps=2 if use_sm103_large_tile else 4,
+        num_stages=3 if use_sm103_large_tile else 2,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return out.to(original_x_dtype)

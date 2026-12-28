@@ -1151,10 +1151,15 @@ def compute_causal_conv1d_metadata(
     # Needed for causal_conv1d. Use the CPU query_start_loc to avoid DtoH sync.
     assert query_start_loc_p_cpu.device.type == "cpu"
     seqlens = query_start_loc_p_cpu.diff()
+    from vllm.platforms import current_platform
+
     nums_dict: dict[int, dict[str, Any]] = {}
-    batch_ptr = None
-    token_chunk_offset_ptr = None
-    for BLOCK_M in [8]:  # cover all BLOCK_M values
+    block_m_values = (
+        [8, 32]
+        if current_platform.is_cuda() and current_platform.is_device_capability(103)
+        else [8]
+    )
+    for BLOCK_M in block_m_values:  # cover all BLOCK_M values
         nums = -(-seqlens // BLOCK_M)
         nums_dict[BLOCK_M] = {}
         nums_dict[BLOCK_M]["nums"] = nums
@@ -1170,28 +1175,23 @@ def compute_causal_conv1d_metadata(
         offsetlist = torch.tensor(offsetlist, dtype=torch.int32, pin_memory=PIN_MEMORY)
         nums_dict[BLOCK_M]["offsetlist"] = offsetlist
 
-        if batch_ptr is None:
-            # Update default value after class definition
-            batch_ptr = torch.full(
-                (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
-            )
-            token_chunk_offset_ptr = torch.full(
-                (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
-            )
-        else:
-            if batch_ptr.nelement() < MAX_NUM_PROGRAMS:
-                batch_ptr.resize_(MAX_NUM_PROGRAMS).fill_(PAD_SLOT_ID)
-                assert token_chunk_offset_ptr is not None
-                token_chunk_offset_ptr.resize_(MAX_NUM_PROGRAMS).fill_(PAD_SLOT_ID)
+        # Per-BLOCK_M device buffers so BLOCK_M=32 does not overwrite BLOCK_M=8.
+        bm_batch_ptr = torch.full(
+            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
+        )
+        bm_token_chunk_offset_ptr = torch.full(
+            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
+        )
+        bm_batch_ptr[0:mlist_len].copy_(mlist, non_blocking=True)
+        bm_token_chunk_offset_ptr[0:mlist_len].copy_(offsetlist, non_blocking=True)
+        nums_dict[BLOCK_M]["batch_ptr"] = bm_batch_ptr
+        nums_dict[BLOCK_M]["token_chunk_offset_ptr"] = bm_token_chunk_offset_ptr
 
-        assert batch_ptr is not None
-        batch_ptr[0:mlist_len].copy_(mlist, non_blocking=True)
-        assert token_chunk_offset_ptr is not None
-        token_chunk_offset_ptr[0:mlist_len].copy_(offsetlist, non_blocking=True)
-        nums_dict[BLOCK_M]["batch_ptr"] = batch_ptr
-        nums_dict[BLOCK_M]["token_chunk_offset_ptr"] = token_chunk_offset_ptr
-
-    return nums_dict, batch_ptr, token_chunk_offset_ptr
+    return (
+        nums_dict,
+        nums_dict[8]["batch_ptr"],
+        nums_dict[8]["token_chunk_offset_ptr"],
+    )
 
 
 def get_dcp_local_seq_lens(

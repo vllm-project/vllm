@@ -100,7 +100,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     STORE_CHECKPOINT: tl.constexpr,
     USE_EXP2: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    pid = tl.program_id(0)
+    NV = tl.cdiv(V, BV)
+    i_v, i_nh = pid % NV, (pid // NV).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = (
@@ -384,7 +386,7 @@ def chunk_gated_delta_rule_fwd_h(
     v_new = torch.empty_like(u) if save_new_value else None
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+        return (triton.cdiv(V, meta["BV"]) * N * H,)
 
     args = dict(
         k=k,
