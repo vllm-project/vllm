@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -21,7 +22,8 @@ _MOONCAKE_IMPORT_ERROR: ImportError | None = None
 try:
     from mooncake.engine import TransferEngine
 except ImportError as error:
-    TransferEngine = None  # type: ignore[misc, assignment]
+    if not TYPE_CHECKING:
+        TransferEngine = None
     _MOONCAKE_IMPORT_ERROR = error
 
 
