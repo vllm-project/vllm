@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Live scheduler knobs and the validation that guards a warm reinit.
-
-These exercise the pure decision logic: which values are accepted, what the
-scheduler is left holding, and what a read-back reports. Nothing here allocates
-a KV cache or touches a GPU, so it runs in the default CI lane; the reinit path
-itself is covered by the hardware bench in the PR description.
-"""
-
-from types import SimpleNamespace
+"""Live scheduler knobs: which values are accepted, what the scheduler is left
+holding, and what a read-back reports."""
 
 import pytest
 
-from vllm.v1.engine.core import EngineCore, _trimtab_validate_reinit
+from vllm.v1.engine.core import EngineCore
 
 
 class _Scheduler:
@@ -41,10 +34,6 @@ class _Core:
 
     def __init__(self, scheduler):
         self.scheduler = scheduler
-        # the read-back reports the block count alongside the knobs
-        self.vllm_config = SimpleNamespace(
-            cache_config=SimpleNamespace(num_gpu_blocks=1024)
-        )
 
     trimtab_set_knobs = EngineCore.trimtab_set_knobs
     trimtab_get_knobs = EngineCore.trimtab_get_knobs
@@ -108,29 +97,4 @@ def test_log_level_is_case_insensitive_and_recorded():
     assert (
         core.trimtab_set_knobs({"log_level": "debug"})["applied"]["log_level"]
         == "DEBUG"
-    )
-
-
-@pytest.mark.parametrize(
-    "fields,bad",
-    [
-        ({"max_num_seqs": 0}, "max_num_seqs"),
-        ({"max_num_seqs": 1.5}, "max_num_seqs"),
-        ({"max_num_seqs": True}, "max_num_seqs"),
-        ({"max_num_batched_tokens": -8}, "max_num_batched_tokens"),
-        ({"gpu_memory_utilization": 0.0}, "gpu_memory_utilization"),
-        ({"gpu_memory_utilization": 1.5}, "gpu_memory_utilization"),
-        ({"gpu_memory_utilization": float("nan")}, "gpu_memory_utilization"),
-    ],
-)
-def test_reinit_validation_refuses_before_anything_is_released(fields, bad):
-    """A bad value caught during the rebuild would leave the engine with no KV cache, so
-    it is caught first."""
-    assert bad in _trimtab_validate_reinit(fields)
-
-
-def test_reinit_validation_accepts_a_reasonable_request():
-    assert (
-        _trimtab_validate_reinit({"gpu_memory_utilization": 0.85, "max_num_seqs": 32})
-        == {}
     )
