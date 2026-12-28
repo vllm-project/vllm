@@ -98,6 +98,19 @@ def _describe_exit_code(exitcode: int | None) -> str:
     return str(exitcode)
 
 
+def _describe_worker_death(name: str, local_rank: int, exitcode: int | None) -> str:
+    """Render a worker death for logs, including its local device rank.
+
+    The executor only knows global ranks; prepending ``local_rank`` lets an
+    operator map the dead worker back to a physical device with the backend's
+    startup binding log (e.g. ``[vllm-ascend][worker-device]``).
+    """
+    return (
+        f"{name} (local_rank={local_rank}) died unexpectedly "
+        f"(exit code: {_describe_exit_code(exitcode)})"
+    )
+
+
 class ExceptionWithKVConnectorOutput(Exception):
     """Carries a worker's KV connector output along with its failure."""
 
@@ -419,20 +432,17 @@ class MultiprocExecutor(Executor):
                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                 return
             _self.is_failed = True
-            proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
+            handle = next(h for h in workers if h.proc.sentinel == died[0])
+            proc = handle.proc
             # The sentinel can become readable a moment before the OS reaps the
             # child, so ``proc.exitcode`` may still be ``None`` here. Reap the
             # worker first so the reported status (e.g. the killing signal) is
             # accurate instead of an opaque ``None``.
-            try:
+            with suppress(AssertionError, ValueError):
                 proc.join(timeout=1.0)
-            except (AssertionError, ValueError):
-                pass
             logger.error(
-                "Worker proc %s died unexpectedly (exit code: %s), "
-                "shutting down executor.",
-                proc.name,
-                _describe_exit_code(proc.exitcode),
+                "Worker proc %s, shutting down executor.",
+                _describe_worker_death(proc.name, handle.local_rank, proc.exitcode),
             )
             _self.shutdown()
             callback = _self.failure_callback
@@ -780,6 +790,7 @@ class UnreadyWorkerProcHandle:
 
     proc: BaseProcess
     rank: int
+    local_rank: int
     ready_pipe: Connection
     death_writer: Connection | None = None
 
@@ -788,6 +799,7 @@ class UnreadyWorkerProcHandle:
 class WorkerProcHandle:
     proc: BaseProcess
     rank: int
+    local_rank: int
     # The worker process writes to this MQ in single-node mode
     worker_response_mq: MessageQueue | None
     # This is only non empty on driver node,
@@ -806,6 +818,7 @@ class WorkerProcHandle:
         return cls(
             proc=unready_handle.proc,
             rank=unready_handle.rank,
+            local_rank=unready_handle.local_rank,
             worker_response_mq=worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
             death_writer=unready_handle.death_writer,
@@ -967,7 +980,9 @@ class WorkerProc:
         death_reader.close()
         # Keep death_writer open in parent - when parent exits,
         # death_reader in child will get EOFError
-        return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer)
+        return UnreadyWorkerProcHandle(
+            proc, rank, local_rank, ready_reader, death_writer
+        )
 
     @staticmethod
     def wait_for_response_handle_ready(
