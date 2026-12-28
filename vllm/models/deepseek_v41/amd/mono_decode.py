@@ -44,6 +44,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd import index_select
 from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
 
@@ -82,12 +83,18 @@ def _routed_inter_942() -> int:
     return Dims(get_tensor_model_parallel_world_size()).inter_real
 
 
+# Step widths whose K2 of one layer and K1 of the next run as one launch
+# (``DSV41MonoLayer.merges``): up to 8 requests of 5 drafts, and 1 or 2 of 6.
+def _merge_widths(draft: bool) -> tuple[int, ...]:
+    five = 5 if draft else 6  # rows a request of 5 drafts
+    six = five + 1  # and of 6 drafts
+    return tuple(sorted({*(five * n for n in range(1, 9)), six, 2 * six}))
+
+
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
-    (4, False): (7, 14),
-    (8, False): (7,),
-    (4, True): (6, 12),
-    (8, True): (6,),
+    (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
+MERGE_WIDTHS[(2, False)] = (6, 12, 18, 24)
 
 _runner = None
 _draft_runner = None
@@ -223,28 +230,31 @@ def _max_rows() -> int:
     return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
 
 
-def _capture_plain_experts(experts) -> None:
+def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
     """gfx942: vLLM converts the routed experts to its Triton kernels' format
     when the weights are loaded and frees the plain scales. Wrap that step so
     the gfx942 copies (`weights942.moe_copies`) are made from the
-    plain tensors first."""
+    plain tensors first. A whole layer's w13 is the copy its K2 reads (the
+    folded one where K2 takes the fast build, `weights942.folded`), an
+    `ffn_only` layer's the plain one."""
     qm = experts.quant_method
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
         if layer is experts:
+            from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
             from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
 
-            _keep_copies(
-                layer,
-                moe_copies(
-                    layer.w13_weight.data,
-                    _scale_bytes(layer.w13_weight_scale.data),
-                    layer.w2_weight.data,
-                    _scale_bytes(layer.w2_weight_scale.data),
-                    _routed_inter_942(),
-                ),
+            plain = (
+                layer.w13_weight.data,
+                _scale_bytes(layer.w13_weight_scale.data),
+                layer.w2_weight.data,
+                _scale_bytes(layer.w2_weight_scale.data),
+                _routed_inter_942(),
             )
+            fold = not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size())
+            copies = moe_copies(*plain, fold=True) if fold else moe_copies(*plain)
+            _keep_copies(layer, copies)
         return original(layer)
 
     qm.process_weights_after_loading = process_weights_after_loading
@@ -309,7 +319,7 @@ def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
     with that profile off or with `enforce_eager` they would not count. A
     layer that takes only the FFN launch needs no attention copies."""
     ffn = layer.ffn
-    _capture_plain_experts(ffn.experts.routed_experts)
+    _capture_plain_experts(ffn.experts.routed_experts, ffn_only)
     sh = ffn.shared_experts
     # _create refuses layers without a shared expert.
     assert sh is not None
@@ -438,27 +448,50 @@ def _select(
     positions: torch.Tensor,
     normed: torch.Tensor,
     qr: torch.Tensor,
+    qx: tuple[torch.Tensor, torch.Tensor] | None = None,
+    proj: tuple[torch.Tensor | None, torch.Tensor] | None = None,
 ) -> None:
-    """An index source's compressor and top-k selection, from K1's normed input
-    and bf16 qr: `_forward_csa2_full` / `_forward_csa2_reindex` and the
-    indexer op, serial."""
+    """An index layer's compressor and top-k selection, from K1's normed input,
+    bf16 qr and its MXFP8 form `qx` (`index_select.select`); `proj`: K1's
+    kv_score and indexer weights (`DSV41MonoLayer.ixp_outs`)."""
+    index_select.select(layer, positions, normed, qr, qx, proj)
+
+
+# The TP size whose index sources run their indexer projections in K1.
+IXP_TP = 8
+
+
+def _ixp_weights(
+    layer: "DeepseekV4DecoderLayer",
+) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+    """(kv_score weight or None, weights_proj weight) for K1 to run an index
+    source's indexer projections between its q / kv norms and wq_b
+    (`stages.ixp`), or None (gfx942, or weights not in the layout K1 reads)."""
+    if _on_gfx942():
+        return None
     attn = layer.attn
-    comp, indexer = attn.compressor, attn.indexer
-    assert indexer is not None
-    if comp is not None:
-        kv_score = torch.mm(
-            normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
+    comp, ind = attn.compressor, attn.indexer
+    w_w = getattr(getattr(ind, "weights_proj", None), "weight", None)
+    w_kv = None if comp is None else comp.fused_wkv_wgate.weight
+    why = None
+    if w_w is None:
+        why = "no weights_proj weight"
+    for n, w in (("kv", w_kv), ("w", w_w)):
+        if w is not None and (
+            w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or w.shape[1] != 5120
+            or w.shape[0] % 16
+        ):
+            why = f"{n} weight {w.dtype} {tuple(w.shape)} {w.stride()}"
+    if why is not None:
+        logger.warning_once(
+            "DSv4.1 mono ixp off for layer %s: %s", layer.attn.layer_id, why
         )
-        latent = comp(kv_score, positions, attn.rotary_emb)
-        indexer._produce_k(latent, positions, attn.indexer_rotary_emb)
-    weights, _ = indexer.weights_proj(normed)
-    q, q_scale, weights = indexer.forward_q(
-        qr, None, weights, positions, attn.indexer_rotary_emb
-    )
-    assert weights is not None
-    indexer.indexer_op(
-        normed, (q, q_scale) if q_scale is not None else q, None, weights
-    )
+        return None
+    logger.info_once("DSv4.1 mono ixp on (mid): K1 runs the index projections")
+    assert w_w is not None
+    return w_kv, w_w
 
 
 class MonoDecodeLayer:
@@ -720,7 +753,7 @@ class MonoDecodeLayer:
         f = layer.ffn
         e, sh = f.experts.routed_experts, f.shared_experts
         assert sh is not None, "DeepSeek-V4.1 layers have a shared expert"
-        w13, w13_s, w2, w2_s = e.mono942
+        w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
         sgu, sgu_s = sh.gate_up_proj.mono942
         sw2, sw2_s = sh.down_proj.mono942
         weights = MonoLayerWeights(
@@ -743,6 +776,7 @@ class MonoDecodeLayer:
             sgu_s=sgu_s,
             sw2=sw2,
             sw2_s=sw2_s,
+            w13_bases=bases[0] if bases else None,
         )
         weights.check_942(get_tensor_model_parallel_world_size(), f.n_routed_experts)
         return weights
@@ -938,7 +972,12 @@ class MonoDecodeLayer:
         fold = True
         if first:
             if self.draft:
-                residual, x = x, x[:, 0].contiguous()
+                # the draft's embedding launch hands the rows over (`dspark.py`)
+                first_row = getattr(x, "first_row", None)
+                residual, x = (
+                    x,
+                    x[:, 0].contiguous() if first_row is None else first_row,
+                )
             else:
                 residual = x.unsqueeze(1).expand(-1, layer.hc_mult, -1).contiguous()
             pre_mix = runner.first_pre_mix(x.shape[0])
@@ -952,7 +991,23 @@ class MonoDecodeLayer:
             fold = False
         kw: dict[str, Any] = {}
         if attn.indexer is not None:
-            kw["select"] = lambda normed, qr: _select(layer, positions, normed, qr)
+            # measured at TP8; other TP sizes keep the separate projections
+            ixp = (
+                _ixp_weights(layer)
+                if self.plain_fp8_kv and runner.tp == IXP_TP
+                else None
+            )
+            if ixp is not None:
+                kw["ixp"] = ixp
+                n = x.shape[0]
+                rows = (0 if ixp[0] is None else ixp[0].shape[0], ixp[1].shape[0])
+                kw["select"] = lambda normed, qr, qx=None: _select(
+                    layer, positions, normed, qr, qx, runner.ixp_outs(n, *rows)
+                )
+            else:
+                kw["select"] = lambda normed, qr, qx=None: _select(
+                    layer, positions, normed, qr, qx
+                )
         if attn.compress_ratio:
             assert comp is not None
             kw.update(

@@ -5,7 +5,6 @@
 
 """Compile-time storage layout and CTA schedule for the ML4 MonoKernel."""
 
-import math
 import os
 
 from .geometry import (
@@ -91,43 +90,6 @@ def index_fp8_data_dword(page, row, k, page_size):
 def index_fp8_scale_dword(page, row, page_size):
     """Dword offset of the fp32 scale of one FP8 index cache row."""
     return page * (page_size * INDEX_PAGE_ROW // 4) + page_size * (INDEX_DIM // 4) + row
-
-
-def sparse_cache_rows(
-    sparse_kv_indices,
-    *,
-    sample: int,
-    topk: int,
-    cur_pos: int = 0,
-    sparse_kv_indptr=None,
-):
-    """Resolve the cache rows consumed by one flat or paged attention row."""
-    if sparse_kv_indptr is not None:
-        start, end = sparse_kv_indptr[sample : sample + 2]
-        return sparse_kv_indices[start:end]
-    context = cur_pos + sample + 1
-    count = min(context, topk)
-    if context <= topk:
-        return range(count)
-    start = sample * topk
-    return sparse_kv_indices[start : start + count]
-
-
-def paged_row_contract(
-    sparse_kv_indices, sparse_kv_indptr, sample: int, slot_mapping=None
-):
-    """Reference the device contract for one ATOM-layout request row."""
-    start, end = sparse_kv_indptr[sample : sample + 2]
-    active = end > start
-    rows = sparse_kv_indices[start:end] if active else ()
-    slot_owned = slot_mapping is None or slot_mapping[sample] >= 0
-    return {
-        "active": active,
-        "context": end - start,
-        "index_base": start if active else 0,
-        "safe_row": rows[0] if active else 0,  # type: ignore[misc]
-        "write_cache": active if slot_mapping is None else slot_owned,
-    }
 
 
 INDEX_CP_TILE = 4096
@@ -330,15 +292,6 @@ def down_x_words(
     return (
         samples * MOE_SLOTS * inter // (4 if native_fp4_mfma or not expert_mxfp4 else 2)
     )
-
-
-def dcp_softmax_weights(maxima, sums):
-    global_max = max(maxima)
-    scaled = [
-        total * math.exp(maximum - global_max) for maximum, total in zip(maxima, sums)
-    ]
-    denominator = sum(scaled)
-    return [value / denominator if denominator else 0.0 for value in scaled]
 
 
 def dcp_summary_index(source, sample, tile, item, samples, n_uv):

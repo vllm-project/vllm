@@ -169,7 +169,7 @@ def select_candidate_blocks(
     Row bounds are in packed column space; absent starts mean zero.
     Decode rows share bounds in groups of `row_repeat`. Output is -1 padded.
     """
-    assert logits.is_cuda
+    assert logits.is_cuda or logits.is_xpu
     rows, width = logits.shape
     if not rows:
         return
@@ -179,8 +179,12 @@ def select_candidate_blocks(
     nblocks = triton.cdiv(width, block_size)
     score_dtype = score_dtype or logits.dtype
     # Logits are max_model_len wide (CUDA-graph static) but rows are shorter:
-    # DeepSelect stops at each row's valid block count. Order does not matter.
+    # DeepSelect and XPU per-row top-k stop at each row's valid block count.
+    # Order does not matter.
     use_deep_select = has_deep_select() and nblocks >= topk_blocks
+    use_xpu_per_row = (
+        logits.is_xpu and score_dtype == torch.float32 and out.is_contiguous()
+    )
     if use_deep_select:
         in_align, out_align = get_deep_select_stride_requirement()
         padded = round_up(nblocks, in_align // score_dtype.itemsize)
@@ -209,10 +213,17 @@ def select_candidate_blocks(
         row_ks is not None,
         row_repeat,
         TILE=128,
-        FULL_WIDTH=not use_deep_select,
+        FULL_WIDTH=not (use_deep_select or use_xpu_per_row),
     )
     if use_deep_select:
         deep_select_topk(scores, topk_blocks, end=valid_blocks, output_idx=out)
+        return
+    if use_xpu_per_row:
+        from vllm import _custom_ops as ops
+
+        ops.top_k_per_row_decode(
+            scores, 1, valid_blocks, out, rows, scores.stride(0), 1, topk_blocks
+        )
         return
     # Keep the existing top-k tie behavior.
     top = scores.topk(min(topk_blocks, nblocks), dim=-1)
@@ -236,7 +247,7 @@ def apply_candidate_mask(
     row_repeat: int = 1,
 ) -> None:
     """Mask packed logits outside causal bounds and request-local candidates."""
-    assert logits.is_cuda
+    assert logits.is_cuda or logits.is_xpu
     rows, width = logits.shape
     if not rows or not width:
         return
@@ -270,4 +281,110 @@ def apply_candidate_mask(
         row_ks is not None,
         row_repeat,
         1024,
+    )
+
+
+_TILE_BLOCKS = 128
+
+
+@triton.jit
+def _candidate_logits_kernel(
+    sparse_logits,
+    row_lens,
+    candidates,
+    logits,
+    logits_lens,
+    stride_sparse_row,
+    stride_cand_row,
+    BLOCK_SIZE: tl.constexpr,
+    K: tl.constexpr,
+    TILE_BLOCKS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_len = tl.load(row_lens + row)
+    logits_len = tl.where(row_len > K * BLOCK_SIZE, K * BLOCK_SIZE, row_len)
+    if tl.program_id(1) == 0:
+        tl.store(logits_lens + row, logits_len)
+    if tl.program_id(1) * TILE_BLOCKS * BLOCK_SIZE < logits_len:
+        slots = tl.program_id(1) * TILE_BLOCKS + tl.arange(0, TILE_BLOCKS)
+        offsets = tl.arange(0, triton.next_power_of_2(BLOCK_SIZE))
+        block = tl.load(candidates + row * stride_cand_row + slots, slots < K, other=-1)
+        cols = slots[:, None] * BLOCK_SIZE + offsets[None, :]
+        in_row = (slots[:, None] < K) & (offsets[None, :] < BLOCK_SIZE)
+        values = tl.load(
+            sparse_logits + row * stride_sparse_row + cols,
+            in_row
+            & (block[:, None] >= 0)
+            & (block[:, None] * BLOCK_SIZE + offsets[None, :] < row_len),
+            other=-float("inf"),
+        )
+        tl.store(logits + row * (K * BLOCK_SIZE) + cols, values, in_row)
+
+
+@triton.jit
+def _unpack_topk_kernel(
+    indices,
+    candidates,
+    stride_idx_row,
+    stride_idx_col,
+    stride_cand_row,
+    stride_cand_col,
+    topk,
+    BLOCK_SIZE: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, TOPK)
+    ptrs = indices + row * stride_idx_row + cols * stride_idx_col
+    packed = tl.load(ptrs, cols < topk, other=-1)
+    live = packed >= 0
+    block = tl.load(
+        candidates + row * stride_cand_row + (packed // BLOCK_SIZE) * stride_cand_col,
+        live,
+        other=0,
+    )
+    tl.store(ptrs, block * BLOCK_SIZE + packed % BLOCK_SIZE, live)
+
+
+def sparse_candidate_topk(
+    sparse_logits: torch.Tensor,
+    row_lens: torch.Tensor,
+    candidate_blocks: torch.Tensor,
+    block_size: int,
+    topk_indices: torch.Tensor,
+) -> None:
+    """Token top-k over the bf16 sparse logits of each row's candidate blocks,
+    written to `topk_indices` as request-local positions."""
+    from vllm import _custom_ops as ops
+
+    rows, topk_blocks = candidate_blocks.shape
+    topk = topk_indices.shape[1]
+    assert candidate_blocks.stride(1) == 1 and sparse_logits.stride(1) == 1
+    logits = sparse_logits.new_empty(
+        (rows, topk_blocks * block_size), dtype=torch.float32
+    )
+    logits_lens = torch.empty(rows, device=logits.device, dtype=torch.int32)
+    _candidate_logits_kernel[(rows, triton.cdiv(topk_blocks, _TILE_BLOCKS))](
+        sparse_logits,
+        row_lens,
+        candidate_blocks,
+        logits,
+        logits_lens,
+        sparse_logits.stride(0),
+        candidate_blocks.stride(0),
+        block_size,
+        topk_blocks,
+        _TILE_BLOCKS,
+    )
+    ops.top_k_per_row_decode(
+        logits, 1, logits_lens, topk_indices, rows, logits.stride(0), 1, topk
+    )
+    _unpack_topk_kernel[(rows,)](
+        topk_indices,
+        candidate_blocks,
+        *topk_indices.stride(),
+        *candidate_blocks.stride(),
+        topk,
+        block_size,
+        triton.next_power_of_2(topk),
     )

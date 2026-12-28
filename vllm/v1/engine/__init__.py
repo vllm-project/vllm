@@ -17,6 +17,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
+from vllm.tasks import PoolingTask, SupportedTask
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import (
     PrefillStats,
@@ -189,6 +190,10 @@ class EngineCoreReadyResponse:
     # Whether this engine receives KV cache transferred from another instance
     # (`kv_role` is `kv_consumer` or `kv_both`).
     is_kv_consumer: bool = False
+    # Whether this engine writes each request's auxiliary outputs to an object
+    # store and lists them in `EngineCoreOutput.aux_objects`, for frontends
+    # without a VllmConfig (the Rust frontend).
+    writes_aux_objects: bool = False
     # Encoder cache tokens a request's distinct multimodal items may need in
     # total, for frontends without a VllmConfig (the Rust frontend). Set
     # without chunked prefill, when they are all encoded in one step.
@@ -196,8 +201,19 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # The configured KV connectors (`KVTransferConfig.connector_names()`) and
+    # `--kv-cache-metrics`, which decide the metric series a frontend without
+    # a VllmConfig (the Rust frontend) creates at startup, as Python does.
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
+    # Tasks the model runner supports, for frontends without a VllmConfig (the
+    # Rust frontend).
+    supported_tasks: tuple[SupportedTask, ...] = ()
+    # Pooling task the frontend serves by default (`get_pooling_task`), which
+    # selects the `/v1/embeddings` handler, for the same frontends.
+    pooling_task: PoolingTask | None = None
 
 
 class EngineCoreRequest(
@@ -351,6 +367,9 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
+    # Prefill work still to compute for this request, while it prefills.
+    # Appended last for `array_like` compatibility.
+    remaining_prefill_tokens: int | None = None
 
     @property
     def finished(self) -> bool:
@@ -421,6 +440,8 @@ class EngineCoreRequestType(enum.Enum):
     EXECUTOR_FAILED = b"\x04"
     # Sentinel to wake up input_queue.get() during shutdown.
     WAKEUP = b"\x05"
+    # Enter fault recovery at a busy-loop step boundary.
+    FT_PAUSE = b"\x06"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):
@@ -444,5 +465,5 @@ class EngineStatusType(enum.IntEnum):
     HEALTHY = 0
     DEAD = 1
     UNHEALTHY = 2
-    # Faulted; querying the workers' all2all mask before going UNHEALTHY.
+    # Stopping or faulted; not yet ready for recovery commands.
     DIAGNOSING = 3

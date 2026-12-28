@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import ParallelGroup
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
@@ -224,15 +225,15 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
 
 
 @pytest.mark.parametrize(
-    "num_decodes,num_tokens,resident",
+    "num_decodes,num_tokens,on_device",
     [(4, 4, False), (0, 4, True), (0, 4, False), (1, 4, False), (1, 4, True)],
-    ids=["decode", "resident_prefill", "staged_prefill", "mixed", "resident_mixed"],
+    ids=["decode", "device_prefill", "staged_prefill", "mixed", "device_mixed"],
 )
 def test_hisparse_forward_reads_physical_caches(
-    monkeypatch, num_decodes, num_tokens, resident
+    monkeypatch, num_decodes, num_tokens, on_device
 ):
     """With HiSparse the layer's paged KV holds stale rows for offloaded
-    pages: decode and resident-prefill rows must read the hot cache through
+    pages: decode and device-prefill rows must read the hot cache through
     HiSparse's physical indices, staged prefill rows the staging workspace,
     each through the state planned for those rows."""
     impl, _ = make_impl(0, "auto")
@@ -253,7 +254,7 @@ def test_hisparse_forward_reads_physical_caches(
         ),
         "physical_kv_cache": MagicMock(return_value=hot),
         "cache": MagicMock(
-            return_value=SimpleNamespace(all_context_pages_resident=resident)
+            return_value=SimpleNamespace(all_context_pages_on_device=on_device)
         ),
         "stage_prefill_rows": MagicMock(
             return_value=(
@@ -289,7 +290,7 @@ def test_hisparse_forward_reads_physical_caches(
         expected_runs.append((state, hot, 7, num_decodes))
     if num_prefill:
         prefill_runs_on = prefill_state if num_decodes else state
-        if resident:
+        if on_device:
             expected_runs.append((prefill_runs_on, hot, 7, num_prefill))
         else:
             expected_runs.append(
@@ -304,7 +305,7 @@ def test_hisparse_forward_reads_physical_caches(
         assert ckv.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
         assert fake.kv_indices[:rows].tolist() == [slot] * rows
     if num_prefill:
-        assert mocks["stage_prefill_rows"].called == (not resident)
+        assert mocks["stage_prefill_rows"].called == (not on_device)
 
 
 @pytest.mark.parametrize(
@@ -775,7 +776,9 @@ def test_shardq_impl_eligibility(
     """Only eligible NoPE layers can opt into the shared ShardQ path."""
     config = default_vllm_config
     config.parallel_config.tensor_parallel_size = 8
-    config.attention_config.sparse_mla_shard_q = enabled
+    config.parallel_config.prefill_context_parallel_group_sizes = (
+        {ParallelGroup.ATTENTION: 8} if enabled else {}
+    )
     monkeypatch.setattr(
         "vllm.model_executor.layers.attention.sparse_mla_attention."
         "get_tensor_model_parallel_world_size",
@@ -847,6 +850,7 @@ def test_shardq_plans_rank_local_rows_and_preserves_decode(monkeypatch, num_deco
         attn_metadata=local,
     )
     meta.prefill = None
+    meta.num_decode_tokens = num_decode
     meta.req_id_per_token = torch.tensor(
         ([0] if num_decode else []) + [num_decode] * 3 + [num_decode + 1] * 3
     )

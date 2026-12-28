@@ -24,6 +24,8 @@ class AllocationData:
     tag: str
     cpu_backup_tensor: torch.Tensor | None = None
     is_asleep: bool = False
+    # Mapped, but wake_up has not restored the contents yet.
+    needs_restore: bool = False
 
 
 def discardable_allocations(
@@ -49,6 +51,8 @@ def discardable_allocations(
 
 
 class MemAllocator(Protocol):
+    pointer_to_data: dict[int, AllocationData]
+
     def use_memory_pool(self, tag: str | None = None) -> AbstractContextManager: ...
 
     def sleep(

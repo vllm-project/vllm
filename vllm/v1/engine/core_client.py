@@ -353,7 +353,9 @@ class EngineCoreClient(ABC):
     async def is_sleeping_async(self) -> bool:
         raise NotImplementedError
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
         raise NotImplementedError
 
     async def checkpoint_restore_async(self) -> None:
@@ -389,6 +391,12 @@ class EngineCoreClient(ABC):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        raise NotImplementedError
+
+    async def stage_weights_async(self, update_info: Any) -> None:
+        raise NotImplementedError
+
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
         raise NotImplementedError
 
     async def handle_fault(
@@ -799,17 +807,22 @@ class MPClient(EngineCoreClient):
             ]
 
             # Wait for ready messages from each engine on the input socket.
+            # There is no deadline unless one is set explicitly: the launcher
+            # already aborts startup if a local engine exits.
+            ready_timeout_ms = (
+                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
+                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
+                else None
+            )
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
             while identities:
-                if not sync_input_socket.poll(
-                    timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
-                ):
+                if not sync_input_socket.poll(timeout=ready_timeout_ms):
                     raise TimeoutError(
                         f"Timed out waiting for engine core processes to "
                         f"start. This is often caused by slow weight loading "
                         f"for large models. Waited "
-                        f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
+                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
                         f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
                         f"timeout, set the environment variable: "
                         f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
@@ -1464,8 +1477,12 @@ class AsyncMPClient(MPClient):
     async def is_sleeping_async(self) -> bool:
         return await self.call_utility_consensus_async("is_sleeping")
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
-        return await self.call_utility_async("checkpoint_prepare", mode)
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
+        return await self.call_utility_async(
+            "checkpoint_prepare", mode, release_weights
+        )
 
     async def checkpoint_restore_async(self) -> None:
         await self.call_utility_async("checkpoint_restore")
@@ -1493,7 +1510,7 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_consensus_async("get_weight_version")
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
-        return await self.call_utility_async("add_lora", lora_request)
+        return await self.call_utility_consensus_async("add_lora", lora_request)
 
     async def remove_lora_async(self, lora_id: int) -> bool:
         return await self.call_utility_async("remove_lora", lora_id)
@@ -1516,18 +1533,43 @@ class AsyncMPClient(MPClient):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        return await self.call_utility_async(
+        per_engine = await self.call_utility_all_async(
             "collective_rpc", method, timeout, args, kwargs
         )
+        return [result for workers in per_engine for result in workers]
 
-    async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async("compute_weight_checksums")
+    async def stage_weights_async(self, update_info: Any) -> None:
+        # Every engine, as the status poll checks every engine.
+        await self.call_utility_all_async(
+            "collective_rpc", "stage_weights", None, (), {"update_info": update_info}
+        )
+
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
+        """`staging_status` of every worker of every engine."""
+        per_engine = await self.call_utility_all_async(
+            "collective_rpc", "staging_status", None, (), None
+        )
+        return [status for workers in per_engine for status in workers]
+
+    async def compute_weight_checksums_async(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        per_engine = await self.call_utility_all_async(
+            "compute_weight_checksums", model
+        )
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
         status = self._engine_status[self.engine_ranks_managed[0]]
+        is_pause = ft_request.instruction == "pause"
+        if is_pause and status["status"] != "healthy":
+            return FaultToleranceResult(
+                request_id=ft_request.request_id,
+                success=False,
+                reason=f"cannot pause: status is {status['status'].upper()}",
+            )
 
         # Reject a second recovery while one is in flight
         if status.get("ft_state") == "recovering":
@@ -1537,9 +1579,10 @@ class AsyncMPClient(MPClient):
                 reason="another recovery is in progress",
             )
 
-        status["ft_state"] = "recovering"
-        status["last_ft_request_id"] = ft_request.request_id
-        status.pop("ft_error", None)
+        if not is_pause:
+            status["ft_state"] = "recovering"
+            status["last_ft_request_id"] = ft_request.request_id
+            status.pop("ft_error", None)
 
         try:
             res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
@@ -1547,7 +1590,7 @@ class AsyncMPClient(MPClient):
         except Exception as e:
             result = FaultToleranceResult(ft_request.request_id, False, str(e))
 
-        if not result.success:
+        if not result.success and not is_pause:
             # Status pushes replace the cached entry; re-read before recording.
             status = self._engine_status[self.engine_ranks_managed[0]]
             status["ft_state"] = "failed"

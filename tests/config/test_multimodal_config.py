@@ -474,6 +474,45 @@ def test_merge_mm_processor_kwargs_normalize_and_ownership():
     assert config.mm_processor_kwargs == configured_before
 
 
+@pytest.mark.parametrize("key", ["image_mean", "image_std", "rescale_factor"])
+@pytest.mark.parametrize("scoped", [False, True])
+def test_merge_mm_processor_kwargs_warns_on_norm_param_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    scoped: bool,
+):
+    from vllm.config.multimodal import logger as mm_config_logger
+
+    value: object = [0.5, 0.5, 0.5] if key != "rescale_factor" else 1 / 255
+    kwargs: dict[str, object] = (
+        {"images_kwargs": {key: value}} if scoped else {key: value}
+    )
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        mm_config_logger,
+        "warning_once",
+        lambda msg, *args, **kw: warnings.append(msg % args if args else msg),
+    )
+
+    config = MultiModalConfig(
+        mm_processor_kwargs=kwargs,
+        mm_device_do_normalize=True,
+    )
+    config.merge_mm_processor_kwargs({})
+
+    assert any(f"mm_processor_kwargs[{key!r}]" in msg for msg in warnings)
+
+    # Disabled device normalization should not warn.
+    warnings.clear()
+    config_off = MultiModalConfig(
+        mm_processor_kwargs=kwargs,
+        mm_device_do_normalize=False,
+    )
+    config_off.merge_mm_processor_kwargs({})
+    assert not warnings
+
+
 def _validate_mm_processor_device(*, device: str, ec_role: ECRole | None) -> None:
     ec_config = (
         None
@@ -784,3 +823,20 @@ def test_auto_video_decode_skipped_without_torchcodec():
         )
         == {}
     )
+
+
+def test_video_pruning_requires_model_support():
+    with pytest.raises(ValueError, match="text-only"):
+        ModelConfig("Qwen/Qwen2-0.5B-Instruct", video_pruning_rate=0.5)
+    with pytest.raises(ValueError, match="supported methods: none"):
+        ModelConfig("llava-hf/llava-1.5-7b-hf", video_pruning_rate=0.5)
+    with pytest.raises(ValueError, match="'vidcom2' is not supported"):
+        ModelConfig(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            video_pruning_rate=0.5,
+            video_pruning_method="vidcom2",
+        )
+    mm_config = ModelConfig(
+        "Qwen/Qwen2.5-VL-3B-Instruct", video_pruning_rate=0.5
+    ).multimodal_config
+    assert mm_config is not None and mm_config.is_multimodal_pruning_enabled()
