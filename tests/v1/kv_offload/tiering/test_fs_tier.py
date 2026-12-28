@@ -8,13 +8,15 @@ data integrity throughout the process.
 """
 
 import errno
+import io
+import json
 import mmap
 import os
 import signal
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -44,8 +46,10 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.fs import manager as manager_mod
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
@@ -556,6 +560,58 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
         assert os.path.exists(config_path)
     finally:
         reader.shutdown()
+
+
+class TestConfigWrite:
+    @pytest.fixture(autouse=True)
+    def config_writer(self, tmp_path):
+        self.root, self.spec = str(tmp_path), make_gqa_offloading_spec(1)
+        mapper = FileMapper.from_offloading_spec(
+            self.root, self.spec, parallel_agnostic=True
+        )
+        self.path = Path(mapper.get_config_file_path())
+        self.expected = json.dumps(mapper.fields, indent=2, sort_keys=True).encode()
+
+    def write(self):
+        ctx = _parent_ctx(memoryview(bytearray(1)))
+        FileSystemTierManager(self.spec, ctx, "fs", self.root, 1, 1).shutdown()
+        assert list(self.path.parent.iterdir()) == [self.path]
+        return self.path.read_bytes()
+
+    def test_config_write_is_atomic(self):
+        def check_replace(src, dst, replace=os.replace):
+            assert not self.path.exists() and Path(src).read_bytes() == self.expected
+            replace(src, dst)
+            assert self.path.read_bytes() == self.expected
+
+        with patch.object(manager_mod.os, "replace", side_effect=check_replace) as swap:
+            self.write()
+            swap.assert_called_once()
+
+    def test_config_write_failure_cleans_up_and_allows_retry(self):
+        class FullDisk(io.FileIO):
+            def write(self, data):
+                super().write(b"{")
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        with patch.object(manager_mod, "open", FullDisk, create=True):
+            assert pytest.raises(OSError, self.write).value.errno == errno.ENOSPC
+        assert list(self.path.parent.iterdir()) == []
+        assert self.write() == self.expected
+
+    @pytest.mark.parametrize("winner_exists", [True, False])
+    def test_config_write_replace_race(self, winner_exists):
+        def race(src, dst):
+            if winner_exists:
+                Path(dst).write_bytes(b"{}")
+            raise FileExistsError(errno.EEXIST, "File exists", dst)
+
+        with patch.object(manager_mod.os, "replace", race):
+            if winner_exists:
+                assert self.write() == b"{}"
+            else:
+                pytest.raises(FileExistsError, self.write)
+                assert list(self.path.parent.iterdir()) == []
 
 
 def test_failed_load_missing_file(fs_tier):

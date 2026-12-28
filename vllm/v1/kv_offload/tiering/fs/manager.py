@@ -16,8 +16,9 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import uuid
 from collections.abc import Iterable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -167,10 +168,36 @@ class FileSystemTierManager(SecondaryTierManager):
         if self.access_mode.can_write:
             os.makedirs(os.path.dirname(config_path), exist_ok=True)
             if not os.path.exists(config_path):
-                with open(config_path, "w") as f:
-                    json.dump(
-                        self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
-                    )
+                payload = json.dumps(
+                    self.file_mapper.get_run_config(), indent=2, sort_keys=True
+                ).encode("utf-8")
+                tmp_path = f"{config_path}.tmp.{uuid.uuid4().hex}"
+                fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                try:
+                    try:
+                        with open(fd, "wb", closefd=False) as f:
+                            f.write(payload)
+                    finally:
+                        os.close(fd)
+                    try:
+                        os.replace(tmp_path, config_path)
+                    except FileExistsError:
+                        if not os.path.exists(config_path):
+                            raise
+                        try:
+                            os.remove(tmp_path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            logger.warning(
+                                "Failed to remove temporary config file %s: %s",
+                                tmp_path,
+                                exc,
+                            )
+                except BaseException:
+                    with suppress(OSError):
+                        os.remove(tmp_path)
+                    raise
 
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
