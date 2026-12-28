@@ -1525,12 +1525,14 @@ class RoutedExperts(PluggableLayer):
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Run a monolithic kernel on vLLM's routing, where padding rows are -1
         and activate no expert, which the kernel's own routing cannot do."""
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
+
         moe_kernel = self.quant_method.moe_kernel
         assert moe_kernel is not None and moe_kernel.supports_precomputed_routing()
         return moe_kernel.apply_monolithic_routed(
             x,
-            self.w13_weight,
-            self.w2_weight,
+            triton_weight(self, "w13_weight"),
+            triton_weight(self, "w2_weight"),
             topk_weights,
             topk_ids,
             activation=self.activation,

@@ -136,6 +136,8 @@ steps:
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/decoder_replay_layers.py
   - vllm/models/deepseek_v41/nvidia/model_state.py
+  - vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a16_moe.py
+  - vllm/model_executor/layers/fused_moe/runner/moe_runner.py
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py

@@ -230,7 +230,7 @@ def aiter_triton_kernel_w4a16_moe_forward(
     hidden_states: torch.Tensor,
     w1,
     w2,
-    gating_output: torch.Tensor,
+    gating_output: torch.Tensor | None,
     topk: int,
     renormalize: bool,
     activation: MoEActivation = MoEActivation.SWIGLUOAI,
@@ -251,7 +251,11 @@ def aiter_triton_kernel_w4a16_moe_forward(
     hash_indices_table: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     routing_replay_out: torch.Tensor | None = None,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
 ):
+    """Routes `gating_output` in AITER, or takes `topk_weights` and `topk_ids`
+    when `gating_output` is None."""
     assert quant_config is not None and rocm_aiter_ops.is_enabled()
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         get_aiter_mx_scale_swizzle,
@@ -273,7 +277,22 @@ def aiter_triton_kernel_w4a16_moe_forward(
 
     scale = routed_scaling_factor if routed_scaling_factor is not None else 1.0
     gate_valid = None
-    if expert_map is not None:
+    if gating_output is None:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+            _aiter_ep_sort,
+        )
+
+        assert topk_weights is not None and topk_ids is not None
+        assert expert_map is not None
+        routing_data, gather_idx, scatter_idx, gate_valid = _aiter_ep_sort(
+            topk_weights,
+            topk_ids,
+            expert_map,
+            w1.storage.data.shape[0],
+            global_num_experts,
+            None,
+        )
+    elif expert_map is not None:
         routing_data, gather_idx, scatter_idx, gate_valid = _aiter_ep_local_routing(
             gating_output,
             topk,
@@ -489,6 +508,8 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             scale_kwidth=8 if layer.moe_config.activation != MoEActivation.SILU else 4,
         )
 
+    kept_constants: tuple[str, ...] = ("_identity_expert_map",)
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -503,6 +524,11 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.MiniMax2,
         )
+        # The last entry maps to no expert.
+        self._identity_expert_map = torch.arange(
+            moe_config.num_experts + 1, dtype=torch.int32, device=moe_config.device
+        )
+        self._identity_expert_map[-1] = -1
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -674,6 +700,43 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             hash_indices_table=hash_indices_table,
             activation_config=self.activation_config,
             routing_replay_out=routing_replay_out,
+        )
+
+    def supports_precomputed_routing(self) -> bool:
+        from vllm.platforms.rocm import on_gfx1250
+
+        # `apply_precomputed_routing` gets no expert_map. Not validated on gfx1250.
+        return not self.moe_config.moe_parallel_config.use_ep and not on_gfx1250()
+
+    def apply_precomputed_routing(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        a1q_scale: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if self.moe_config.dp_size > 1:
+            # The sort clamps ids to the map, which would send -1 to expert 0.
+            # Without DP this only wastes time on rows whose output is dropped.
+            topk_ids = topk_ids.masked_fill(topk_ids < 0, global_num_experts)
+        return aiter_triton_kernel_w4a16_moe_forward(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            gating_output=None,
+            topk=self.topk,
+            renormalize=self.renormalize,
+            activation=activation,
+            global_num_experts=global_num_experts,
+            expert_map=self._identity_expert_map,
+            quant_config=self.quant_config,
+            activation_config=self.activation_config,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
         )
 
 
