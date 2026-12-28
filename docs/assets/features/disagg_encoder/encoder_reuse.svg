@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1080" height="400" viewBox="0 0 1080 400" role="img"
+     aria-label="Reusing one image embedding across two encoders" aria-describedby="reuse-desc">
+  <desc id="reuse-desc">Encoder 0 encodes image A and asynchronously writes its embedding to
+    Mooncake Store. On a later hit, Encoder 1 reads the embedding and skips the vision model.
+    Both encoders deliver the embedding to prefill using Mooncake P2P.</desc>
+  <defs>
+    <path id="reuse-skyline" d="M0 61V41h8v-8h8v9h5V24h5v-4h3v4h4v12h8V15h3V9h2v6h3v31h5V31h11V21l12 10v11h6V26h5v-4h5v17h6V10h3V6h5v4h3v31h5V26h8v11h7V19h6v-4h2v4h4v10h6v-5h8v37Z"/>
+    <g id="reuse-harbor">
+      <path fill="currentColor" opacity=".42" d="M0 33l23-16 13 7 27-11 35 18 25-17 33 17v25H0Z"/>
+      <use xlink:href="#reuse-skyline" fill="currentColor"/>
+      <path stroke="#fff" opacity=".48" stroke-width="2" d="M4 65h19m8 5h17m4-6h24m12 4h18m13-4h25M12 74h15m39-2h17m21 1h27"/>
+    </g>
+    <clipPath id="reuse-photo"><rect width="156" height="80" rx="8"/></clipPath>
+    <marker id="reuse-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0L8 4 0 8Z" fill="#637993"/>
+    </marker>
+    <g id="reuse-a">
+      <rect width="42" height="34" rx="6" fill="#1762cc"/>
+      <rect x="46" width="42" height="34" rx="6" fill="#1762cc"/>
+      <rect x="92" width="42" height="34" rx="6" fill="#1762cc"/>
+      <g fill="#fff" font-size="17" font-weight="bold">
+        <text x="21" y="23">A1</text><text x="67" y="23">A2</text><text x="113" y="23">A3</text>
+      </g>
+    </g>
+    <g id="reuse-image" clip-path="url(#reuse-photo)">
+      <rect width="156" height="80" fill="#a7dcfb"/>
+      <circle cx="121" cy="14" r="10" fill="#fff3bf"/>
+      <rect y="54" width="156" height="26" fill="#5faddb"/>
+      <use xlink:href="#reuse-harbor" color="#36659c"/>
+      <rect width="29" height="27" rx="6" fill="#1762cc"/>
+      <text x="14" y="20" fill="white" font-size="18" font-weight="bold">A</text>
+    </g>
+    <g id="reuse-delivery">
+      <path d="M0 0v62" stroke="#637993" stroke-width="2.4" marker-end="url(#reuse-arrow)"/>
+      <text x="16" y="37" font-size="17" fill="#455872" text-anchor="start">Mooncake P2P</text>
+    </g>
+  </defs>
+  <rect width="1080" height="400" rx="16" fill="#fff"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#172942" text-anchor="middle">
+    <use xlink:href="#reuse-image" transform="translate(26 27) scale(.54)"/>
+    <use xlink:href="#reuse-image" transform="translate(806 27) scale(.54)"/>
+    <g font-size="21" font-weight="bold">
+      <text x="207" y="55">First request</text>
+      <text x="987" y="55">Later request</text>
+    </g>
+    <g stroke="#637993" stroke-width="2.4" marker-end="url(#reuse-arrow)">
+      <path d="M150 82v32"/><path d="M930 82v32"/>
+      <path d="M288 186h124" stroke-dasharray="6 5"/>
+      <path d="M668 186h124"/>
+    </g>
+    <rect x="20" y="122" width="260" height="130" rx="14" fill="#f5f8fc" stroke="#cbd7e6"/>
+    <rect x="800" y="122" width="260" height="130" rx="14" fill="#e5f6f2" stroke="#91cec2"/>
+    <rect x="420" y="90" width="240" height="162" rx="14" fill="#edf4ff" stroke="#a5c4ed"/>
+    <g transform="translate(540 119)" stroke="#1762cc" stroke-width="2" fill="#fff">
+      <path d="M-20-6v22a20 6 0 0 0 40 0V-6"/>
+      <ellipse cy="-6" rx="20" ry="6"/>
+      <path d="M-20 5a20 6 0 0 0 40 0" fill="none"/>
+    </g>
+    <g font-size="22" font-weight="bold">
+      <text x="150" y="156">Encoder 0</text>
+      <text x="540" y="174" fill="#154d9c">Mooncake Store</text>
+      <text x="930" y="156" fill="#075e57">Encoder 1</text>
+    </g>
+    <g font-size="18" fill="#455872">
+      <text x="150" y="184">Run the vision model</text>
+      <text x="930" y="184" fill="#075e57">Skip the vision model</text>
+      <text x="350" y="171">Async write</text>
+      <text x="730" y="171">Read on hit</text>
+    </g>
+    <use xlink:href="#reuse-a" x="83" y="201"/>
+    <use xlink:href="#reuse-a" x="473" y="201"/>
+    <use xlink:href="#reuse-a" x="863" y="201"/>
+    <use xlink:href="#reuse-delivery" x="150" y="260"/>
+    <path d="M930 260v62" stroke="#637993" stroke-width="2.4" marker-end="url(#reuse-arrow)"/>
+    <text x="914" y="297" font-size="17" fill="#455872" text-anchor="end">Mooncake P2P</text>
+    <rect x="20" y="330" width="1040" height="54" rx="12" fill="#eff4fa" stroke="#cbd7e6"/>
+    <text x="540" y="365" font-size="22" font-weight="bold">Prefill</text>
+  </g>
+</svg>
