@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from vllm.v1.kv_offload.base import ComputeFence
+
 
 class CopyShutdownError(Exception):
     """A copy mechanism could not quiesce; its memory must stay alive."""
@@ -58,8 +60,13 @@ class CopyStream(ABC):
     """
 
     @abstractmethod
-    def wait_for_compute(self) -> None:
-        """Wait for work already queued on the device's compute stream."""
+    def wait_for_compute(self, fence: ComputeFence | None = None) -> None:
+        """Order this transfer after compute-stream work.
+
+        When `fence` is `None`, wait for work currently queued on the compute
+        stream. When `fence` is provided (from `CopyEngine.record_compute_fence`
+        on the same engine), wait for at least the work captured by `fence`.
+        """
 
     @abstractmethod
     def make_compute_wait(self) -> None:
@@ -121,7 +128,8 @@ class CopyStream(ABC):
 
 
 class CopyEngine(ABC):
-    """One copy mechanism, instantiated once per transfer direction.
+    """One copy mechanism for a single transfer role (store, load, or expedited
+    load).
 
     Attributes:
         device_to_cpu: True for a device->CPU engine, False for CPU->device.
@@ -129,6 +137,15 @@ class CopyEngine(ABC):
     """
 
     device_to_cpu: bool
+
+    @abstractmethod
+    def record_compute_fence(self) -> ComputeFence | None:
+        """Capture work currently queued on the compute stream for any stream
+        created by this engine.
+
+        Returns None when this engine's loads must stay ordered at submission
+        time.
+        """
 
     @abstractmethod
     def new_stream(self) -> CopyStream:

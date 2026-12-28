@@ -18,10 +18,12 @@ Ownership:
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 import numpy as np
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.base import ComputeFence
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -34,8 +36,8 @@ from vllm.v1.kv_offload.cpu.engines.nixl.job import (
 from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex, Request
 from vllm.v1.kv_offload.cpu.engines.nixl.posting import Poster
 from vllm.v1.kv_offload.cpu.engines.nixl.types import (
-    ComputeFence,
     NixlEngineConfig,
+    PollableComputeFence,
 )
 
 logger = init_logger(__name__)
@@ -43,18 +45,55 @@ logger = init_logger(__name__)
 _SYNC_POLL_S = 1e-4
 
 
+class _LatchedPollableFence:
+    """Caches a True result from a shared prerecorded fence across jobs.
+
+    A single engine owns one poster thread that drains jobs sequentially, so
+    latching once the underlying fence reports ready avoids re-polling it on
+    subsequent jobs that share the same prerecorded fence.
+    """
+
+    __slots__ = ("_pollable", "_ready")
+
+    def __init__(self, pollable: PollableComputeFence):
+        self._pollable = pollable
+        self._ready = False
+
+    def ready(self) -> bool:
+        if not self._ready:
+            self._ready = bool(self._pollable.ready())
+        return self._ready
+
+
+@dataclass(frozen=True, slots=True)
+class _NixlFence(ComputeFence):
+    """Compute fence wrapping the config callback's pollable fence."""
+
+    owner: object
+    pollable: _LatchedPollableFence
+
+
 class NixlCopyStream(CopyStream):
     """One job; its engine posts it and `done()` polls it."""
 
     def __init__(self, engine: NixlCopyEngine):
         self._engine = engine
-        self._fence: ComputeFence | None = None
+        self._fence: PollableComputeFence | None = None
         self._job: Job | None = None
         self._state: str | None = None
 
-    def wait_for_compute(self) -> None:
-        # Only records the fence; the posting thread waits for it.
-        self._fence = self._engine.config.record_compute_fence()
+    def wait_for_compute(self, fence: ComputeFence | None = None) -> None:
+        # Only keeps the fence; the posting thread waits for it.
+        if fence is None:
+            self._fence = self._engine.record_pollable_fence()
+            return
+        assert isinstance(fence, _NixlFence), (
+            f"Expected a NIXL compute fence, got {type(fence).__name__}"
+        )
+        assert fence.owner is self._engine._fence_owner, (
+            "NIXL compute fence belongs to a different engine"
+        )
+        self._fence = fence.pollable
 
     def make_compute_wait(self) -> None:
         # NIXL is not stream-ordered, so block until the transfer is terminal.
@@ -142,6 +181,7 @@ class NixlCopyEngine(CopyEngine):
             config.max_descriptors,
         )
         self._poster = Poster(config.agent, device_to_cpu, config.timeout_s)
+        self._fence_owner = object()
         self._closed = False
 
     def plan(self, batch: CopyBatch, num_ops: int) -> list[Request]:
@@ -151,6 +191,20 @@ class NixlCopyEngine(CopyEngine):
 
     def enqueue(self, job: Job) -> None:
         self._poster.enqueue(job)
+
+    def record_pollable_fence(self) -> PollableComputeFence:
+        fence = self.config.record_compute_fence()
+        if not callable(getattr(fence, "ready", None)):
+            raise TypeError(
+                "NIXL expected a fence with callable ready(), "
+                f"got {type(fence).__name__}"
+            )
+        return fence
+
+    def record_compute_fence(self) -> ComputeFence:
+        return _NixlFence(
+            self._fence_owner, _LatchedPollableFence(self.record_pollable_fence())
+        )
 
     def new_stream(self) -> CopyStream:
         return NixlCopyStream(self)

@@ -11,10 +11,21 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_connector.unit.utils import (
+    allocate_kv_caches,
+    as_single_stage,
+    create_vllm_config,
+)
+from vllm.config import set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.forward_context import ForwardContext
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -31,6 +42,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    ComputeFence,
+    DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingManager,
@@ -1391,3 +1404,209 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+class _FenceRecordingWorker(OffloadingWorker):
+    def __init__(self) -> None:
+        self.fences: list[ComputeFence] = []
+        self.timeline: list[tuple[str, object]] = []
+
+    def record_compute_fence(self) -> ComputeFence:
+        fence = ComputeFence()
+        self.fences.append(fence)
+        self.timeline.append(("fence", fence))
+        return fence
+
+    def submit_store(
+        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+    ) -> bool:
+        self.timeline.append(("store", job_id))
+        return True
+
+    def submit_load(
+        self,
+        job_id: int,
+        src_spec: LoadStoreSpec,
+        device_ptrs: DevicePointers,
+        *,
+        expedited: bool = False,
+        compute_fence: ComputeFence | None = None,
+    ) -> bool:
+        self.timeline.append(("load", (job_id, compute_fence, expedited)))
+        return True
+
+    def get_finished(self) -> list[TransferResult]:
+        return []
+
+    def wait(self, job_ids: set[int]) -> None:
+        self.timeline.append(("wait", frozenset(job_ids)))
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self.timeline.extend(
+            ("make_compute_wait", job_id) for job_id in sorted(job_ids)
+        )
+
+
+class _FenceRecordingSpec(BareExternalOffloadingSpec):
+    def __init__(self, config: OffloadingConfig) -> None:
+        super().__init__(config)
+        self.recording_worker = _FenceRecordingWorker()
+
+    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        return self.recording_worker
+
+
+def _make_connector_with_recording_worker() -> tuple[
+    OffloadingConnector, _FenceRecordingWorker
+]:
+    vllm_config = create_vllm_config(
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=1000,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "_FenceRecordingSpec",
+            "spec_module_path": __name__,
+        },
+    )
+    attn_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config,
+        [make_kv_cache_group(["layer"], attn_spec)],
+        num_blocks=NUM_BLOCKS,
+        device="cpu",
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = OffloadingConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
+        connector.register_kv_caches(kv_caches)
+    assert connector.connector_worker is not None
+    assert isinstance(connector.connector_worker.spec, _FenceRecordingSpec)
+    return connector, connector.connector_worker.spec.recording_worker
+
+
+def _run_step(
+    connector: OffloadingConnector, metadata: OffloadingConnectorMetadata
+) -> None:
+    """Call the worker hooks of one step in the model runner's order."""
+    connector.handle_preemptions(metadata)
+    connector.bind_connector_metadata(metadata)
+    _start_load_kv(connector)
+    connector.wait_for_save()
+    connector.clear_connector_metadata()
+
+
+def _start_load_kv(connector: OffloadingConnector) -> None:
+    connector.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+
+
+def _start_unbound_async_load(connector: OffloadingConnector, job_id: int) -> None:
+    """Start an async load without binding it, so that it is submitted with
+    whatever fence the connector worker still holds."""
+    assert connector.connector_worker is not None
+    connector.connector_worker.start_kv_transfers(_load_metadata(job_id))
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected_timeline"),
+    [
+        pytest.param(_empty_metadata(), [], id="empty"),
+        pytest.param(_store_metadata(1), [], id="store_only"),
+        pytest.param(
+            _load_metadata(2, sync=True),
+            [("load", (2, None, True)), ("wait", frozenset({2}))],
+            id="sync_load_only",
+        ),
+    ],
+)
+def test_step_without_async_loads_records_no_fence(
+    metadata: OffloadingConnectorMetadata,
+    expected_timeline: list[tuple[str, object]],
+):
+    connector, worker = _make_connector_with_recording_worker()
+
+    _run_step(connector, metadata)
+
+    assert worker.timeline == expected_timeline
+
+
+def test_async_loads_of_a_step_share_the_fence_recorded_at_bind():
+    """A sync load in the same step stays unfenced and is the only one waited
+    on."""
+    connector, worker = _make_connector_with_recording_worker()
+    metadata = _load_metadata(10, sync=True)
+    metadata.load_jobs.update(_load_metadata(11).load_jobs)
+    metadata.load_jobs.update(_load_metadata(12).load_jobs)
+
+    _run_step(connector, metadata)
+
+    (fence,) = worker.fences
+    assert worker.timeline == [
+        ("fence", fence),
+        ("load", (10, None, True)),
+        ("load", (11, fence, False)),
+        ("load", (12, fence, False)),
+        ("wait", frozenset({10})),
+    ]
+
+
+def test_fence_is_recorded_after_the_flush_barrier():
+    """A load may reuse blocks that a flushed store still reads, so the fence
+    must capture the compute wait on that store."""
+    connector, worker = _make_connector_with_recording_worker()
+    metadata = _store_metadata(20, jobs_to_flush={20})
+    metadata.load_jobs.update(_load_metadata(21).load_jobs)
+
+    _run_step(connector, metadata)
+
+    (fence,) = worker.fences
+    assert worker.timeline == [
+        ("store", 20),
+        ("make_compute_wait", 20),
+        ("fence", fence),
+        ("load", (21, fence, False)),
+    ]
+
+
+def test_rebind_replaces_an_unused_fence():
+    connector, worker = _make_connector_with_recording_worker()
+
+    connector.bind_connector_metadata(_load_metadata(30))
+    connector.bind_connector_metadata(_load_metadata(31))
+    _start_load_kv(connector)
+
+    _, fresh = worker.fences
+    assert worker.timeline[-1] == ("load", (31, fresh, False))
+
+
+def test_rebind_without_async_loads_clears_an_unused_fence():
+    connector, worker = _make_connector_with_recording_worker()
+
+    connector.bind_connector_metadata(_load_metadata(40))
+    connector.bind_connector_metadata(_load_metadata(41, sync=True))
+    _start_unbound_async_load(connector, 42)
+
+    assert worker.timeline[-1] == ("load", (42, None, False))
+
+
+def test_transfer_start_consumes_the_fence():
+    """A second start without a bind must not order against a stale fence."""
+    connector, worker = _make_connector_with_recording_worker()
+
+    connector.bind_connector_metadata(_load_metadata(50))
+    _start_load_kv(connector)
+    _start_unbound_async_load(connector, 51)
+
+    (fence,) = worker.fences
+    assert worker.timeline[-2:] == [
+        ("load", (50, fence, False)),
+        ("load", (51, None, False)),
+    ]
