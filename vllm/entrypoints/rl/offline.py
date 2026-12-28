@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
+
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
+    staging_finished,
 )
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 
@@ -30,12 +33,28 @@ class RLOfflineMixin(OfflineInferenceMixin):
         """Release the trainer connection without shutting down inference."""
         self.llm_engine.collective_rpc("shutdown_weight_transfer_engine")
 
+    def stage_weights(self, request: WeightTransferUpdateRequest | dict) -> None:
+        """Stage the next version on every worker; returns when staging is done."""
+        update_info_dict = (
+            request["update_info"] if isinstance(request, dict) else request.update_info
+        )
+        self.llm_engine.collective_rpc(
+            "stage_weights", kwargs={"update_info": update_info_dict}
+        )
+        self._wait_for_staging()
+
+    def _wait_for_staging(self) -> None:
+        while not staging_finished(self.llm_engine.collective_rpc("staging_status")):
+            time.sleep(0.1)
+
     def start_weight_update(self) -> None:
         """Start a new weight update."""
+        self._wait_for_staging()  # raise a failed stage before any rank starts
         self.llm_engine.collective_rpc("start_weight_update")
 
     def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""
+        self._wait_for_staging()  # raise a failed stage before any rank starts
         self.llm_engine.collective_rpc("start_draft_weight_update")
 
     def update_weights(self, request: WeightTransferUpdateRequest | dict) -> None:

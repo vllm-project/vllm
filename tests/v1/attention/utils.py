@@ -3,7 +3,7 @@
 """Utility functions for attention-related v1 tests."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -177,7 +177,7 @@ def registered_attention_layers(
     layer_names: list[str],
     attn_type: str = AttentionType.DECODER,
     sliding_window: int | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Register stand-in `Attention` layers for builders that read the
     attention type or window from their group's layers."""
     from vllm.model_executor.layers.attention import Attention
@@ -438,19 +438,20 @@ class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetad
 
 
 def dense_kv_cache_tensor(
-    raw: torch.Tensor,
+    size: int,
     spec: KVCacheSpec,
     num_blocks: int,
     num_layers: int,
     layout: KVCacheLayout,
     layer_names: list[str] | None = None,
 ) -> KVCacheTensor:
-    """The `KVCacheTensor` for a dense allocation of `num_layers` layers."""
+    """The `KVCacheTensor` for a dense allocation of `size` bytes holding
+    `num_layers` layers."""
     layer_stride, block_stride, _, _, _ = compute_layout_strides(
         spec, num_blocks, num_layers, layout
     )
     return KVCacheTensor(
-        size=raw.numel(),
+        size=size,
         layers=layer_names or [str(i) for i in range(num_layers)],
         layer_stride=layer_stride,
         block_stride=block_stride,
@@ -466,7 +467,7 @@ def dense_kv_cache_views(
     kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
     """`create_kv_cache_views` for a dense allocation of `num_layers` layers."""
-    tensor = dense_kv_cache_tensor(raw, spec, num_blocks, num_layers, layout)
+    tensor = dense_kv_cache_tensor(raw.numel(), spec, num_blocks, num_layers, layout)
     return create_kv_cache_views(
         raw,
         spec,

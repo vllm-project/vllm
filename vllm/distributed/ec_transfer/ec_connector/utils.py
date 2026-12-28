@@ -58,6 +58,8 @@ class PlaceholderMetadataResolver:
         metadata-only `image_embeds` part): its embedding exists only in the
         EC store, so encoding it locally has nothing to work with.
         """
+        if feature.shm_encoder_input_source is not None:
+            return True
         data = feature.data
         if feature.is_metadata_only or not data:
             return False

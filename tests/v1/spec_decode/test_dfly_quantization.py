@@ -137,3 +137,83 @@ def test_draft_scheme_is_restricted(scheme, supported):
     else:
         with pytest.raises(ValueError, match="BF16 or blockwise FP8"):
             config.get_scheme_dict(layer, name)
+
+
+def test_draft_v2_nested_config_groups_w4a8_and_private_lm_head():
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors,
+    )
+
+    vendor = "amd" if current_platform.is_rocm() else "nvidia"
+    dfly = importlib.import_module(f"vllm.models.hy_v4.{vendor}.dfly")
+    HYV4DFlyQuantizationConfig = dfly.HYV4DFlyQuantizationConfig
+
+    w4a8_int4 = {
+        "format": "pack-quantized",
+        "weights": {
+            "type": "int",
+            "num_bits": 4,
+            "strategy": "group",
+            "group_size": 128,
+            "symmetric": True,
+            "dynamic": False,
+        },
+        "input_activations": {
+            "type": "float",
+            "num_bits": 8,
+            "strategy": "token",
+            "symmetric": True,
+            "dynamic": True,
+        },
+    }
+    raw_quant = {
+        "quant_method": "compressed-tensors",
+        "format": "mixed-precision",
+        "quantization_status": "compressed",
+        "ignore": ["lm_head"],
+        "config_groups": {
+            "draft_fp8_block_dfly": {
+                **FP8_BLOCK,
+                "targets": [r"re:model\.dfly_layers\.\d+\.mlp\.down_proj$"],
+                "dfly_private_lm_head": {
+                    **FP8_BLOCK,
+                    "targets": [r"re:^model\.dfly_layers\.lm_head$"],
+                },
+                "dfly_lc_proj": {
+                    **w4a8_int4,
+                    "targets": [
+                        (
+                            r"re:^model\.dfly_layers\.logit_correction\."
+                            r"(gate_proj|up_proj|down_proj|out_proj)$"
+                        )
+                    ],
+                },
+            }
+        },
+        "transform_config": {},
+    }
+    source = compressed_tensors.CompressedTensorsConfig.from_config(raw_quant)
+    source.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    config = HYV4DFlyQuantizationConfig.for_model(source, "dfly.model")
+    layer = nn.Linear(2, 2)
+
+    down_scheme = config.get_scheme_dict(layer, "dfly.model.layers.0.mlp.down_proj")
+    assert down_scheme is not None
+    assert down_scheme["weights"].num_bits == 8
+    assert down_scheme["weights"].block_structure == [128, 128]
+
+    lm_head_scheme = config.get_scheme_dict(layer, "dfly.lm_head")
+    assert lm_head_scheme is not None
+    assert lm_head_scheme["weights"].num_bits == 8
+    assert lm_head_scheme["weights"].block_structure == [128, 128]
+
+    lc_gate_up = config.get_scheme_dict(
+        layer, "dfly.model.logit_correction.gate_up_proj"
+    )
+    assert lc_gate_up is not None
+    assert lc_gate_up["weights"].num_bits == 4
+    assert lc_gate_up["weights"].group_size == 128
+
+    lc_out = config.get_scheme_dict(layer, "dfly.model.logit_correction.out_proj")
+    assert lc_out is not None
+    assert lc_out["weights"].num_bits == 4

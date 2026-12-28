@@ -49,7 +49,7 @@ def hyv4_vllm_config(tmp_path, dist_init, workspace_init):
         num_hidden_layers=1,
         q_lora_rank=128,
         max_position_embeddings=4096,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     config.architectures = ["HYV4ForCausalLM"]
     config.save_pretrained(tmp_path)

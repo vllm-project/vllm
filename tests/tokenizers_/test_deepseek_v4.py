@@ -4,13 +4,16 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import parse_chat_messages
 from vllm.renderers.registry import RENDERER_REGISTRY
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers.deepseek_v4 import get_deepseek_v4_tokenizer
 from vllm.tokenizers.registry import TokenizerRegistry
 
@@ -402,7 +405,10 @@ def test_deepseek_v4_maps_xhigh_to_high_reasoning_effort():
 def test_deepseek_v4_respects_reasoning_effort_map(effort_map, expected_prefix):
     messages = [{"role": "user", "content": "Hello"}]
     request = ChatCompletionRequest(messages=messages, reasoning_effort="xhigh")
-    params = request.build_chat_params(None, "auto", effort_map)
+    renderer = MagicMock(
+        chat_template_config=ChatTemplateConfig(reasoning_effort_map=effort_map)
+    )
+    params = BaseRenderer.resolve_chat_params(renderer, request.build_chat_params())
 
     prompt = _tokenizer().apply_chat_template(
         messages, tokenize=False, **params.get_apply_chat_template_kwargs()

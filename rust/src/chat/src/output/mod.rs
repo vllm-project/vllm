@@ -9,22 +9,22 @@ use trait_set::trait_set;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{RequestTimestamps, WeightVersionSpan};
+use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
-use vllm_text::output::{DecodedLogprobs, DecodedPromptLogprobs, DecodedTextEvent};
+use vllm_text::output::{
+    DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTextEvent,
+};
 
 use crate::FinishReason;
 use crate::error::Result;
 use crate::event::{AssistantBlockKind, ChatEvent, ChatTokenUsage};
 
 mod default;
-mod harmony;
+mod pending_logprobs;
 mod structural_tag;
 mod structured;
 
 pub use default::{DefaultChatOutputProcessor, ResolvedParsers};
-pub use harmony::HarmonyChatOutputProcessor;
-pub(crate) use harmony::validate_harmony_parser_overrides;
 pub(crate) use structural_tag::apply_output_grammar;
 
 /// Internal assistant event before final assembly.
@@ -35,15 +35,23 @@ pub(crate) use structural_tag::apply_output_grammar;
 pub(crate) enum AssistantEvent {
     Start {
         prompt_token_ids: Arc<[u32]>,
+        prompt_cache_usage: PromptCacheUsage,
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
     TextDelta {
         kind: AssistantBlockKind,
         delta: String,
-        /// Number of generated tokens attributed to this delta, when available.
-        token_count: Option<usize>,
+        /// Number of generated tokens attributed to this delta. Text without
+        /// attributions counts 0, such as a separator a parser inserts or
+        /// replayed text.
+        token_count: usize,
+        /// Sampled logprobs of the tokens whose text this delta first shows,
+        /// in generation order, when the request attaches them to blocks.
+        logprobs: Vec<DecodedPositionLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
+    /// Follows the content and tool-call deltas of its update, including
+    /// output a parser releases when the last update finishes the stream.
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
@@ -77,7 +85,7 @@ impl AssistantEvent {
     fn record_first_content_token(&self, timestamp: f64, first: &mut Option<f64>) {
         if first.is_none()
             && timestamp > 0.0
-            && matches!(self, Self::TextDelta { kind: AssistantBlockKind::Text, delta, .. } if !delta.is_empty())
+            && matches!(self, Self::TextDelta { kind: AssistantBlockKind::Text { .. }, delta, .. } if !delta.is_empty())
         {
             *first = Some(timestamp);
         }

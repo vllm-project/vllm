@@ -49,7 +49,7 @@ except (ImportError, AttributeError):  # pragma: no cover - optional FlashInfer 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, LoRAConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -59,6 +59,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
@@ -433,8 +434,23 @@ class MuseSparkMoE(nn.Module):
             and not isinstance(quant_config, ModelOptNvFp4Config)
         ):
             raise NotImplementedError("MuseSpark MegaMoE supports BF16 and NVFP4.")
-        self.use_mega_moe = mega_backend
-        self.is_nvfp4_mega_moe = mega_backend and layer_is_nvfp4
+        # The NVFP4 megakernel needs static GEMM2 input scales, so experts
+        # quantized online (nvfp4_per_token) run the stock TRT-LLM experts.
+        online_config = getattr(quant_config, "online_quantization_config", None)
+        online_experts = online_config is not None and bool(
+            online_config.resolve_quant_method_cls(
+                self.post_norm_routed_experts_cls, f"{prefix}.experts"
+            )
+        )
+        if mega_backend and online_experts:
+            logger.info_once(
+                "%s is quantized online; running it with TRT-LLM MoE "
+                "instead of MegaMoE.",
+                prefix,
+                scope="global",
+            )
+        self.use_mega_moe = mega_backend and not online_experts
+        self.is_nvfp4_mega_moe = self.use_mega_moe and layer_is_nvfp4
 
         self.ep_size = get_ep_group().device_group.size()
         self.n_routed_experts = config.num_local_experts
@@ -528,10 +544,9 @@ class MuseSparkMoE(nn.Module):
         self.is_sequence_parallel = is_sequence_parallel_enabled(vllm_config)
         threshold = get_trtllm_token_threshold(vllm_config)
         self.sp_min_tokens = threshold + 1
-        self.use_hybrid_moe = threshold > 0
+        self.use_hybrid_moe = threshold > 0 and self.use_mega_moe
         if self.use_hybrid_moe and (
-            not self.use_mega_moe
-            or self.tp_size not in (4, 8)
+            self.tp_size not in (4, 8)
             or parallel_config.data_parallel_size != 1
             or parallel_config.pipeline_parallel_size != 1
         ):
@@ -1269,7 +1284,8 @@ class MuseSparkAttention(nn.Module):
     def can_fuse_sp_gather(self, x: torch.Tensor) -> bool:
         """Whether the sequence all-gather can be fused into the QKV GEMM."""
         return (
-            isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            not isinstance(self.qkv_proj, BaseLayerWithLoRA)
+            and isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
             and self.qkv_proj.bias is None
             and can_sp_all_gather_matmul(x, self.qkv_proj.weight)
         )
@@ -1698,6 +1714,9 @@ class MuseSparkDecoderLayer(nn.Module):
 # Runs uncompiled under breakable cudagraphs; drop LlamaModel's torch.compile.
 @ignore_torch_compile
 class MuseSparkModel(LlamaModel):
+    # The aux hidden states are taken from the fp32 residual stream.
+    aux_hidden_state_dtype = torch.float32
+
     def __init__(
         self,
         *,
@@ -1980,11 +1999,22 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     )
 
     packed_modules_mapping = {
-        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "qkv_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
     hf_to_vllm_mapper = WeightsMapper()
+
+    @staticmethod
+    def _configure_lora_targets(lora_config: LoRAConfig) -> None:
+        if lora_config.target_modules is None:
+            lora_config.target_modules = ["qkv_proj", "o_proj"]
+            logger.warning_once(
+                "Muse Spark does not support routed expert LoRA. "
+                "Defaulting --lora-target-modules to qkv_proj o_proj."
+            )
+        elif any("experts" in name.split(".") for name in lora_config.target_modules):
+            raise ValueError("Muse Spark does not support routed expert LoRA.")
 
     def __init__(
         self,
@@ -2012,12 +2042,10 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         if layer_type is None:
             layer_type = self.decoder_layer_cls
 
-        super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
+        if vllm_config.lora_config is not None:
+            self._configure_lora_targets(vllm_config.lora_config)
 
-        # qkv_proj fuses Q+K+V+OG, so LoRA must treat it as one module.
-        self.packed_modules_mapping = {  # type: ignore[misc]
-            k: v for k, v in self.packed_modules_mapping.items() if k != "qkv_proj"
-        }
+        super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
 
         self.metap_output_multiplier = config.output_multiplier
         self.output_soft_cap_temp = config.final_logit_softcapping

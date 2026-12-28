@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 from vllm import envs
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -43,6 +43,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     prepare_sparse_mla_safe_lengths,
 )
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -220,6 +221,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
 
         return FlashInferMLASparseSM120Impl
 
+    @staticmethod
+    def get_builder_cls() -> type["FlashInferMLASparseSM120MetadataBuilder"]:
+        return FlashInferMLASparseSM120MetadataBuilder
+
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major == 12
@@ -305,6 +310,21 @@ class FlashInferMLASparseMetadataBuilder(
             supports_spec_as_decode=True,
             supports_dcp_with_varlen=True,
         )
+
+
+class FlashInferMLASparseSM120MetadataBuilder(FlashInferMLASparseMetadataBuilder):
+    """Metadata builder for the SM120 sparse MLA kernel."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # The SM120 impl runs each query token as its own one-token request, and
+        # its per-token request ids come from the device query_start_loc, so
+        # variable query lengths per request are graph-safe.
+        return max_decode_query_len(vllm_config)
 
 
 class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
@@ -899,8 +919,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         if not self.use_prims_ts:
             return
         heads = self.num_heads * self.dcp_world_size
-        # ShardQ steps attend their token slice with every TP rank's heads.
-        shardq_heads = self.num_heads * get_tensor_model_parallel_world_size()
+        # ShardQ uses all heads in the attention group for this rank's tokens.
+        attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
+        shardq_heads = self.num_heads * attention_pcp_size
         # Plan (and compile) every row capacity before serving starts.
         if self.topk_indices_buffer is not None:
             for num_heads in {heads, shardq_heads} if self.use_shardq else {heads}:
@@ -915,16 +936,13 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # Claim the transient peak of one long prefill step in the profile run:
         # one chunk's query, output and LSE, and, for a step of
         # several chunks, the step output.
-        # A ShardQ step attends only this rank's token slice, with every head.
         vllm_config = get_current_vllm_config()
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         steps = [(max_tokens, heads)]
         if self.use_shardq:
-            # A rank owns at most two chunks of ceil(n / (2 * world)) per
-            # request (allocate_shardq_buffers).
-            max_reqs = vllm_config.scheduler_config.max_num_seqs
-            world = get_tensor_model_parallel_world_size()
-            rank_tokens = min(max_tokens, -(-max_tokens // world) + 2 * max_reqs)
+            rank_tokens = shardq_rank_tokens(
+                vllm_config, max_tokens, attention_pcp_size
+            )
             steps.append((rank_tokens, shardq_heads))
         peak = max(self._prims_ts_peak_bytes(*step) for step in steps)
         _ = torch.empty(peak, dtype=torch.uint8, device=current_platform.device_type)

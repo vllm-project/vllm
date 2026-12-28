@@ -34,17 +34,23 @@
 //     into c, order-dependent) is kept in the store path below the
 //     partials branch for A/B comparison only.
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
+#include <type_traits>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
 #include "qdq_4_rdna3.cuh"
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -590,7 +596,7 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
     }
   } else {
     // gridDim.z == 1: single writer per cell, direct non-atomic write.
-    // Caller can leave c uninitialised (torch::empty) since every cell is
+    // Caller can leave c uninitialised since every cell is
     // assigned exactly once.
     const int out_n = n_tile + lane_lo;
     if (out_n < size_n) {
@@ -644,7 +650,7 @@ __global__ void reduce_partials_wmma(const float* __restrict__ partials,
 
 // FP32 split-partial scratch for one deterministic WMMA launch.
 //
-// Coverage invariant — why at::empty is safe: every scratch slot that the
+// Coverage invariant — why uninitialized scratch is safe: every slot that the
 // fixed-order reducer reads, i.e. every (z, m, n) with z < k_split,
 // m < size_m, n < size_n, has EXACTLY ONE writer:
 //   * z: grid.z == k_split and each z-block stores slice blockIdx.z;
@@ -662,29 +668,30 @@ __global__ void reduce_partials_wmma(const float* __restrict__ partials,
 // 64x16_4w, 64x32_4w, 64x64_4w, 128x64_k16, 128x64_k32) because they all
 // share the wave/lane output mapping above; the tiled launchers pass
 // size_m = rows of the current row tile so the same argument applies per
-// tile. A stale at::empty scratch therefore never reaches the reducer.
+// tile. Stale scratch contents therefore never reach the reducer.
 //
 // One-way door: the legacy CAS epilogue (partials == nullptr &&
 // gridDim.z > 1, kept for A/B comparison) accumulates into the OUTPUT
 // instead and would require a zero-initialized c if re-selected.
-static inline at::Tensor alloc_wmma_partials(int k_split, int size_m,
-                                             int size_n) {
-  return at::empty(
-      {k_split, size_m, size_n},
-      at::TensorOptions()
-          .dtype(at::kFloat)
-          .device(at::Device(at::kCUDA, c10::cuda::current_device())));
+static inline torch::stable::Tensor alloc_wmma_partials(int k_split, int size_m,
+                                                        int size_n) {
+  return torch::stable::empty(
+      {k_split, size_m, size_n}, torch::headeronly::ScalarType::Float,
+      std::nullopt,
+      torch::stable::Device(
+          torch::headeronly::DeviceType::CUDA,
+          torch::stable::accelerator::getCurrentDeviceIndex()));
 }
 
 template <typename T>
-static inline void launch_wmma_reduce(const at::Tensor& partials, T* c,
-                                      int k_split, int size_m, int size_n,
+static inline void launch_wmma_reduce(const torch::stable::Tensor& partials,
+                                      T* c, int k_split, int size_m, int size_n,
                                       cudaStream_t stream) {
   const long total = (long)size_m * size_n;
   const int threads = 256;
   const int blocks = (int)((total + threads - 1) / threads);
   reduce_partials_wmma<T><<<blocks, threads, 0, stream>>>(
-      partials.data_ptr<float>(), c, k_split, size_m, size_n);
+      partials.const_data_ptr<float>(), c, k_split, size_m, size_n);
 }
 
 template <typename T>
@@ -702,11 +709,11 @@ void launch_gemm_q4_wmma_16x16_1w(const T* a, const uint32_t* b_q_weight,
   dim3 grid((size_n + 15) / 16, (size_m + 15) / 16, k_split);
   // k_split == 1: single writer per cell, the kernel's direct-store path is
   // already deterministic. k_split > 1: FP32 partials + fixed-order reduce.
-  at::Tensor partials;
+  torch::stable::Tensor partials;
   float* partials_ptr = nullptr;
   if (k_split > 1) {
     partials = alloc_wmma_partials(k_split, size_m, size_n);
-    partials_ptr = partials.data_ptr<float>();
+    partials_ptr = partials.mutable_data_ptr<float>();
   }
   gemm_q4_wmma_kernel_16x16_1w<T><<<grid, block, 0, stream>>>(
       a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
@@ -981,11 +988,11 @@ void launch_gemm_q4_wmma_32x16_2w(const T* a, const uint32_t* b_q_weight,
   const int k_split = compute_wmma_k_split(size_k);
   dim3 block(64);
   dim3 grid((size_n + 15) / 16, (size_m + 31) / 32, k_split);
-  at::Tensor partials;
+  torch::stable::Tensor partials;
   float* partials_ptr = nullptr;
   if (k_split > 1) {
     partials = alloc_wmma_partials(k_split, size_m, size_n);
-    partials_ptr = partials.data_ptr<float>();
+    partials_ptr = partials.mutable_data_ptr<float>();
   }
   gemm_q4_wmma_kernel_32x16_2w<T><<<grid, block, 0, stream>>>(
       a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
@@ -1245,11 +1252,11 @@ void launch_gemm_q4_wmma_64x16_4w(const T* a, const uint32_t* b_q_weight,
   const int k_split = compute_wmma_k_split_mn(size_m, size_n, size_k, 64, 16);
   dim3 block(128);
   dim3 grid((size_n + 15) / 16, (size_m + 63) / 64, k_split);
-  at::Tensor partials;
+  torch::stable::Tensor partials;
   float* partials_ptr = nullptr;
   if (k_split > 1) {
     partials = alloc_wmma_partials(k_split, size_m, size_n);
-    partials_ptr = partials.data_ptr<float>();
+    partials_ptr = partials.mutable_data_ptr<float>();
   }
   gemm_q4_wmma_kernel_64x16_4w<T><<<grid, block, 0, stream>>>(
       a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
@@ -1518,11 +1525,11 @@ void launch_gemm_q4_wmma_64x32_4w(const T* a, const uint32_t* b_q_weight,
   const int k_split = compute_wmma_k_split_mn(size_m, size_n, size_k, 64, 32);
   dim3 block(128);
   dim3 grid((size_n + 31) / 32, (size_m + 63) / 64, k_split);
-  at::Tensor partials;
+  torch::stable::Tensor partials;
   float* partials_ptr = nullptr;
   if (k_split > 1) {
     partials = alloc_wmma_partials(k_split, size_m, size_n);
-    partials_ptr = partials.data_ptr<float>();
+    partials_ptr = partials.mutable_data_ptr<float>();
   }
   gemm_q4_wmma_kernel_64x32_4w<T><<<grid, block, 0, stream>>>(
       a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
@@ -2263,9 +2270,9 @@ void launch_gemm_q4_wmma_64x64_4w(const T* a, const uint32_t* b_q_weight,
     //   scratch_bytes = k_split * TILE_M * size_n * 4
     // stays independent of the caller's M (k_split <= 4 here).
     constexpr int TILE_M = 512;
-    at::Tensor partials =
+    torch::stable::Tensor partials =
         alloc_wmma_partials(k_split, std::min(TILE_M, size_m), size_n);
-    float* partials_ptr = partials.data_ptr<float>();
+    float* partials_ptr = partials.mutable_data_ptr<float>();
     for (int row0 = 0; row0 < size_m; row0 += TILE_M) {
       const int rows = std::min(TILE_M, size_m - row0);
       const T* a_t = a + (long)row0 * size_k;
@@ -2298,9 +2305,9 @@ void launch_gemm_q4_wmma_64x64_4w(const T* a, const uint32_t* b_q_weight,
     return;
   }
   constexpr int TILE_M = 512;
-  at::Tensor partials =
+  torch::stable::Tensor partials =
       alloc_wmma_partials(k_split, std::min(TILE_M, size_m), size_n);
-  float* partials_ptr = partials.data_ptr<float>();
+  float* partials_ptr = partials.mutable_data_ptr<float>();
   for (int row0 = 0; row0 < size_m; row0 += TILE_M) {
     const int rows = std::min(TILE_M, size_m - row0);
     const T* a_t = a + (long)row0 * size_k;
@@ -2335,45 +2342,49 @@ void launch_gemm_q4_wmma_64x64_4w(const T* a, const uint32_t* b_q_weight,
 //   * size_n % 16 == 0 (WMMA tile size)
 //   * size_k % 16 == 0 (WMMA tile size)
 
-torch::Tensor gptq_gemm_rdna3_wmma(torch::Tensor a, torch::Tensor b_q_weight,
-                                   torch::Tensor b_qzeros,
-                                   torch::Tensor b_scales, bool use_v2_format) {
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
-  TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
-  TORCH_CHECK(
-      a.scalar_type() == torch::kHalf || a.scalar_type() == torch::kBFloat16,
+torch::stable::Tensor gptq_gemm_rdna3_wmma(torch::stable::Tensor a,
+                                           torch::stable::Tensor b_q_weight,
+                                           torch::stable::Tensor b_qzeros,
+                                           torch::stable::Tensor b_scales,
+                                           bool use_v2_format) {
+  STD_TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
+  STD_TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
-              "b_scales dtype must match a");
+  STD_TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
+                  "b_scales dtype must match a");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto stream = get_current_cuda_stream(a.get_device_index());
 
   int size_m = (int)a.size(0);
   int size_k = (int)a.size(1);
   int size_n = (int)b_q_weight.size(1);
   int groups = (int)b_qzeros.size(0);
 
-  TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
-              "b_q_weight first dim must be K/8");
-  TORCH_CHECK(b_scales.size(0) == groups,
-              "b_scales must have same group count as qzeros");
-  TORCH_CHECK(b_scales.size(1) == size_n, "b_scales last dim must be N");
-  TORCH_CHECK(size_n % 16 == 0, "WMMA path requires N % 16 == 0");
-  TORCH_CHECK(size_k % 16 == 0, "WMMA path requires K % 16 == 0");
+  STD_TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
+                  "b_q_weight first dim must be K/8");
+  STD_TORCH_CHECK(b_scales.size(0) == groups,
+                  "b_scales must have same group count as qzeros");
+  STD_TORCH_CHECK(b_scales.size(1) == size_n, "b_scales last dim must be N");
+  STD_TORCH_CHECK(size_n % 16 == 0, "WMMA path requires N % 16 == 0");
+  STD_TORCH_CHECK(size_k % 16 == 0, "WMMA path requires K % 16 == 0");
 
-  auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
   // Every path writes each output element exactly once: direct store when
   // k_split == 1, otherwise the fixed-order FP32 reduce over per-split
   // partials (whose scratch coverage invariant is documented at
   // alloc_wmma_partials). c therefore needs no zero-initialization.
   // One-way door: the legacy CAS epilogue ADDS into c and would require
-  // torch::zeros here if it were ever re-selected.
-  at::Tensor c = torch::empty({size_m, size_n}, opts);
+  // a zero-filled c here if it were ever re-selected.
+  torch::stable::Tensor c = torch::stable::empty(
+      {size_m, size_n}, a.scalar_type(), std::nullopt, a.device());
 
   const int zero_offset = use_v2_format ? 0 : 1;
 
@@ -2384,21 +2395,22 @@ torch::Tensor gptq_gemm_rdna3_wmma(torch::Tensor a, torch::Tensor b_q_weight,
   //   M >= 64 && N <  32 → 64x16_4w (4 waves)
   //   32 <= M < 64       → 32x16_2w (2 waves)
   //   M < 32             → 16x16_1w (1 wave)
-  if (a.scalar_type() == torch::kHalf) {
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
     vllm::gptq_rdna3_wmma::launch_gemm_q4_wmma_64x64_4w<half>(
-        (const half*)a.data_ptr(), (const uint32_t*)b_q_weight.data_ptr(),
-        (const uint32_t*)b_qzeros.data_ptr(), (const half*)b_scales.data_ptr(),
-        (half*)c.data_ptr(), size_m, size_n, size_k, groups, zero_offset,
-        stream);
+        (const half*)a.const_data_ptr(),
+        (const uint32_t*)b_q_weight.const_data_ptr(),
+        (const uint32_t*)b_qzeros.const_data_ptr(),
+        (const half*)b_scales.const_data_ptr(), (half*)c.mutable_data_ptr(),
+        size_m, size_n, size_k, groups, zero_offset, stream);
   } else {
     vllm::gptq_rdna3_wmma::launch_gemm_q4_wmma_64x64_4w<
         vllm::gptq_rdna3_wmma::bf16_t>(
-        (const vllm::gptq_rdna3_wmma::bf16_t*)a.data_ptr(),
-        (const uint32_t*)b_q_weight.data_ptr(),
-        (const uint32_t*)b_qzeros.data_ptr(),
-        (const vllm::gptq_rdna3_wmma::bf16_t*)b_scales.data_ptr(),
-        (vllm::gptq_rdna3_wmma::bf16_t*)c.data_ptr(), size_m, size_n, size_k,
-        groups, zero_offset, stream);
+        (const vllm::gptq_rdna3_wmma::bf16_t*)a.const_data_ptr(),
+        (const uint32_t*)b_q_weight.const_data_ptr(),
+        (const uint32_t*)b_qzeros.const_data_ptr(),
+        (const vllm::gptq_rdna3_wmma::bf16_t*)b_scales.const_data_ptr(),
+        (vllm::gptq_rdna3_wmma::bf16_t*)c.mutable_data_ptr(), size_m, size_n,
+        size_k, groups, zero_offset, stream);
   }
 
   return c;
