@@ -129,6 +129,34 @@ backends. They implement `IPCBackendBase`, whose `materialize(storages)` returns
 `StorageEntry`. Tensor reconstruction remains separate from the model's
 processed-weight contract and daemon-to-daemon copy movers.
 
+## Share a backbone with private output heads
+
+For an untied, unquantized Llama model on one GPU, start a VMM daemon
+with an immutable local safetensors checkpoint. The daemon loads the
+reference model for warmup, then excludes its output head before packing
+the shared allocations. Give each consumer a local safetensors file
+containing a floating-point `lm_head.weight` of shape
+`[vocab_size, hidden_size]`. The loader reads only that tensor.
+
+```bash
+vllm preload --model /models/base --weight-cache-backend vmm_ipc --private-lm-head
+vllm serve /models/base --load-format ipc_cache --port 8000 --gpu-memory-utilization 0.35 \
+    --model-loader-extra-config '{"private_lm_head":"/heads/a.safetensors","fallback":false}'
+vllm serve /models/base --load-format ipc_cache --port 8001 --gpu-memory-utilization 0.35 \
+    --model-loader-extra-config '{"private_lm_head":"/heads/b.safetensors","fallback":false}'
+```
+
+Use separate terminals and budget each engine's KV cache and private head
+to fit the device. All processes must see the same base directory and
+file identities. Keep head files outside it. Replacing a base shard requires
+restarting the daemon. A missing head, a shared storage alias or a mismatch
+between whole-model and private-head modes fails the request to load weights.
+
+This mode requires TP=PP=1, without speculative decoding, replica seeding
+or model-share export.
+The sockets still require mutually trusted processes. Keeping heads out of the
+shared allocation does not control filesystem access to the head files.
+
 ## Qwen4Exp PLE offload
 
 To preload pinned PLE tables — either private per rank or shared across

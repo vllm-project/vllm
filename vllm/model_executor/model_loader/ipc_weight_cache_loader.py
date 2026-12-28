@@ -64,6 +64,8 @@ class IpcWeightCacheLoader(BaseModelLoader):
 
     Extra config keys (via --model-loader-extra-config):
 
+    - private_lm_head: local safetensors file for an untied Llama output head.
+      Requires a matching private-head VMM daemon and fallback disabled.
     - socket_path: explicit daemon socket path. Defaults to a per-GPU path
       derived from the physical GPU uuid and the cache role (target/draft).
     - socket_dir: directory containing the daemon sockets.
@@ -101,13 +103,33 @@ class IpcWeightCacheLoader(BaseModelLoader):
         self.state_timeout_s: float = float(
             extra_config.pop("state_timeout_s", _STATE_TIMEOUT_S)
         )
+        self.private_lm_head: str | None = extra_config.pop("private_lm_head", None)
+        if self.private_lm_head is not None and (
+            not isinstance(self.private_lm_head, str)
+            or not self.private_lm_head
+            or self.fallback is not False
+            or self.is_draft
+        ):
+            raise ValueError(
+                "private_lm_head requires a target head file and fallback=false"
+            )
         if extra_config:
             raise ValueError(
                 f"Unexpected extra config keys for load format "
                 f"{load_config.load_format}: {sorted(extra_config)}"
             )
 
+    def _check_private_head_config(self, vllm_config: VllmConfig) -> None:
+        if self.private_lm_head is None:
+            return
+        share = vllm_config.model_share_config
+        if share is not None and share.export:
+            raise ValueError("Private lm_head cannot be exported via model_share")
+        if vllm_config.speculative_config is not None:
+            raise ValueError("Private lm_head does not support speculative decoding")
+
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
+        self._check_private_head_config(vllm_config)
         total = self._daemon_memory()
         # The engine runs the draft model only on the last pipeline stage.
         if (
@@ -199,6 +221,20 @@ class IpcWeightCacheLoader(BaseModelLoader):
         state: WeightCacheState,
     ) -> nn.Module:
         tensors = self._rebuild_storages(state)
+        local_parameters = {}
+        if self.private_lm_head is not None:
+            from vllm.preload.private_head import HEAD, load_lm_head
+
+            if (
+                HEAD in tensors
+                or HEAD in state.aliases
+                or HEAD in state.aliases.values()
+            ):
+                raise CacheConfigMismatchError("Daemon exported a private lm_head")
+            device = tensors["model.embed_tokens.weight"].device
+            local_parameters[HEAD] = load_lm_head(
+                self.private_lm_head, model_config, device
+            )
         return build_model_from_processed_weights(
             vllm_config,
             model_config,
@@ -208,6 +244,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
             aliases=state.aliases,
             attrs=state.attrs,
             load_config=self.load_config,
+            local_parameters=local_parameters,
         )
 
     def _rebuild_storages(self, state: WeightCacheState) -> dict[str, torch.Tensor]:
@@ -228,6 +265,11 @@ class IpcWeightCacheLoader(BaseModelLoader):
         cache_key = build_weight_cache_key(
             vllm_config, model_config, is_draft=self.is_draft
         )
+        if self.private_lm_head is not None:
+            from vllm.preload.private_head import private_head_key
+
+            self._check_private_head_config(vllm_config)
+            cache_key = private_head_key(cache_key, model_config)
         return self._request_state(cache_key)
 
     def _with_startup_wait(self, op: Callable[[], _T]) -> _T:
@@ -265,6 +307,10 @@ class IpcWeightCacheLoader(BaseModelLoader):
             response = recv_msg(conn)
         status = response.get("status")
         if status == "mismatch":
+            # Even a whole-model client with default fallback must not silently
+            # serve the base head after contacting a private-head daemon.
+            if "private_lm_head_source" in response["fields"]:
+                raise ValueError("Private lm_head mode or backbone mismatch")
             raise CacheConfigMismatchError(
                 f"WeightCacheKey mismatch on fields: {response['fields']}"
             )
@@ -274,6 +320,8 @@ class IpcWeightCacheLoader(BaseModelLoader):
             )
         self._check_gpu_uuid(response["gpu_uuid"])
         backend = response.get("backend")
+        if self.private_lm_head is not None and backend != "vmm_ipc":
+            raise CacheConfigMismatchError("Private lm_head requires vmm_ipc")
         if backend not in IPC_BACKENDS:
             raise CacheConfigMismatchError(
                 f"weight_cache_backend mismatch: unsupported backend {backend!r}"
