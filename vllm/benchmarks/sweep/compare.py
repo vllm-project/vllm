@@ -48,11 +48,6 @@ def _matches(value: object, target: str) -> bool:
     return str(value) == target
 
 
-def _overhead_pct(metric: str, delta_pct: float) -> float:
-    # Throughput drops and latency rises are both reported as positive overhead
-    return -delta_pct if "throughput" in metric else delta_pct
-
-
 def compare(
     experiment_dir: Path,
     *,
@@ -101,6 +96,8 @@ def compare(
             for metric in metrics:
                 b, c = float(base_mean[metric]), float(cand_mean[metric])
                 delta_pct = (c - b) / b * 100 if b else math.nan
+                # Lower throughput and higher latency are both positive overhead
+                overhead_pct = -delta_pct if "throughput" in metric else delta_pct
                 rows.append(
                     {
                         **group_values,
@@ -109,7 +106,7 @@ def compare(
                         "baseline": b,
                         "value": c,
                         "delta_pct": delta_pct,
-                        "overhead_pct": _overhead_pct(metric, delta_pct),
+                        "overhead_pct": overhead_pct,
                         "baseline_runs": len(base),
                         "runs": len(cand),
                     }

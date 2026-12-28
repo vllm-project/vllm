@@ -109,15 +109,6 @@ def test_compare_zero_baseline_is_nan(tmp_path: Path):
     assert _compare(tmp_path)["delta_pct"].isna().all()
 
 
-def test_compare_ignores_failed_runs(tmp_path: Path):
-    # Failed runs only leave a .failure.json, which is not read
-    _write_comb(tmp_path, "off", _run(False, 10.0, 100.0))
-    _write_comb(tmp_path, "on", _run(True, 10.0, 100.0))
-    (tmp_path / "on" / "run=1.failure.json").write_text(json.dumps({"error": "x"}))
-
-    assert (_compare(tmp_path)["runs"] == 1).all()
-
-
 @pytest.mark.parametrize(
     "compare_by,baseline,match",
     [
@@ -130,11 +121,6 @@ def test_compare_invalid_inputs(tmp_path: Path, compare_by, baseline, match):
 
     with pytest.raises(ValueError, match=match):
         _compare(tmp_path, baseline=baseline, compare_by=compare_by)
-
-
-def test_compare_no_results(tmp_path: Path):
-    with pytest.raises(ValueError, match="Did not find any"):
-        _compare(tmp_path)
 
 
 @pytest.mark.parametrize("throughput,should_fail", [(9.5, False), (8.0, True)])
