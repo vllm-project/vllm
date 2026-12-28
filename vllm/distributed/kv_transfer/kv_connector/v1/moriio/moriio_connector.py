@@ -1031,6 +1031,9 @@ class MoRIIOConnectorScheduler:
         # finished (e.g. aborted). A finished one keeps its transfer_id mapping
         # so the late write_done can still release its delayed-free blocks.
         self._write_recvs_in_flight: dict[ReqId, bool] = {}
+        # Prefill notify paths, in TP rank order, that got the allocation of a
+        # WRITE request still waiting for its KV.
+        self._write_allocation_paths: dict[ReqId, list[str]] = {}
 
     @property
     def write_completes_divergent_hits(self) -> bool:
@@ -1263,6 +1266,7 @@ class MoRIIOConnectorScheduler:
             data["num_skip_blocks"] = num_skip_blocks
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
+        self._write_allocation_paths.setdefault(req_id, []).append(path)
 
     def _send_transfer_release(self, transfer_id: TransferId, host: str, port: int):
         path = make_zmq_path("tcp", host, port)
@@ -1287,6 +1291,29 @@ class MoRIIOConnectorScheduler:
                 }
             )
         )
+
+    def _send_write_cancel(self, request_id: ReqId):
+        """Ask the prefill ranks holding this request's allocation to drop it.
+
+        Each one reports `write_failed` to the paired decode rank, unless it has
+        submitted a write and will report that write's completion instead.
+        """
+        transfer_id = self.request_id_to_transfer_id[request_id]
+        paths = self._write_allocation_paths.pop(request_id, [])
+        for tp_rank, path in enumerate(paths):
+            port_offset = get_port_offset(self.dp_rank, tp_rank, self.tp_size)
+            self.paths[path].send(
+                msgpack.dumps(
+                    {
+                        "type": "write_cancel",
+                        "transfer_id": transfer_id,
+                        "consumer_tp_size": self.tp_size,
+                        "consumer_host": self.host_ip,
+                        "consumer_notify_port": int(self.side_notify_port)
+                        + port_offset,
+                    }
+                )
+            )
 
     def _release_write_prefill_blocks(self, request_id: ReqId, params: dict[str, Any]):
         transfer_id = params.get("transfer_id")
@@ -2200,6 +2227,9 @@ class MoRIIOConnectorScheduler:
                 return False, None
             if request_id in self._write_recvs_in_flight:
                 self._write_recvs_in_flight[request_id] = True
+                # The prefill's own request may have been cancelled before it
+                # reached the engine, which then never reports this transfer.
+                self._send_write_cancel(request_id)
             else:
                 self.unmap_request_id(request_id, transfer_id=transfer_id)
         else:
@@ -2400,6 +2430,7 @@ class MoRIIOConnectorScheduler:
         """
         if not self.is_producer:
             for req_id in connector_output.finished_recving or ():
+                self._write_allocation_paths.pop(req_id, None)
                 if self._write_recvs_in_flight.pop(req_id, False):
                     self.unmap_request_id(req_id)
             worker_meta = connector_output.kv_connector_worker_meta
@@ -2620,6 +2651,7 @@ class MoRIIOConnectorWorker:
             dp_rank=self.dp_rank,
             transfer_timeout=self.moriio_config.transfer_timeout,
         )
+        self.moriio_wrapper.writer = self._writer
         self.moriio_wrapper.set_moriio_engine(self.moriio_engine)
         backend = (
             BackendType.XGMI
