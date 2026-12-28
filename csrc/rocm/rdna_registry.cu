@@ -1,4 +1,4 @@
-// Torch ops over the RDNA attention kernels built into _C_stable_libtorch.
+// Torch ops over the RDNA attention kernels built into _C.
 // rdna_*_configs list a table's entries and
 // rdna_{decode,prefill}_attn launch a build by its index, both in the tables
 // of the current device's GPU family (rdna_attn_types.h).
