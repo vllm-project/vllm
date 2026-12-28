@@ -110,7 +110,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
     class CompileKey:
         world: int
         mla_token_bytes: int
-        # Indexer cache entry: values, then a 4-byte scale.
+        # Indexer cache entry: values, then a 4-byte scale (0: no indexer).
         index_token_bytes: int
 
     @staticmethod
@@ -120,7 +120,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         ctas_per_page = PAGE_TOKENS // tokens_per_cta
         world = compile_key.world
         mla_bytes = compile_key.mla_token_bytes
-        index_bytes = compile_key.index_token_bytes - 4
+        has_index = compile_key.index_token_bytes > 0
+        index_bytes = compile_key.index_token_bytes - 4 if has_index else 0
         assert mla_bytes % 16 == 0 and index_bytes % 16 == 0
         mla_page = PAGE_TOKENS * mla_bytes
         index_page = PAGE_TOKENS * compile_key.index_token_bytes
@@ -202,9 +203,6 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                 # Local page j holds global tokens [W * 64 * j, W * 64 * (j + 1)).
                 dst_page = Int64(dst_block_table[req, 0]) + Int64(world * page)
                 mla_dst = [Int64(dst_addrs[d]) for d in range(world)]
-                index_dst = [
-                    Int64(dst_addrs[d]) + dst_index_offset for d in range(world)
-                ]
 
                 # MLA blocks may span several pages.
                 mla_src = (
@@ -224,23 +222,27 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                     0,
                     mla_bytes,
                 )
-                index_src = (
-                    index_base
-                    + Int64(index_block_table[req, page]) * index_block_stride
-                )
-                # Values, then scales (a static loop: not over a range).
-                for section, token_bytes in ((0, index_bytes), (scale_offset, 4)):
-                    copy_tokens(
-                        index_src,
-                        index_dst,
-                        dst_page,
-                        rank,
-                        local0,
-                        num_index,
-                        index_page,
-                        section,
-                        token_bytes,
+                if cutlass.const_expr(has_index):
+                    index_dst = [
+                        Int64(dst_addrs[d]) + dst_index_offset for d in range(world)
+                    ]
+                    index_src = (
+                        index_base
+                        + Int64(index_block_table[req, page]) * index_block_stride
                     )
+                    # Values, then scales (a static loop: not over a range).
+                    for section, token_bytes in ((0, index_bytes), (scale_offset, 4)):
+                        copy_tokens(
+                            index_src,
+                            index_dst,
+                            dst_page,
+                            rank,
+                            local0,
+                            num_index,
+                            index_page,
+                            section,
+                            token_bytes,
+                        )
 
         @cute.jit
         def host_entrypoint(
@@ -321,8 +323,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         *,
         mla_cache: torch.Tensor,
         mla_block_table: torch.Tensor,
-        index_cache: torch.Tensor,
-        index_block_table: torch.Tensor,
+        index_cache: torch.Tensor | None,
+        index_block_table: torch.Tensor | None,
         seq_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
         dst_block_table: torch.Tensor,
@@ -334,19 +336,24 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         """Push this rank's KV of each request's `seq_lens` tokens (MLA entries
         of its context only) to the workspace pages from `dst_block_table[:, 0]`
         on. The caches are [blocks, block_size, token_bytes] byte views (MLA
-        blocks of whole pages, indexer blocks of one page). `dst_addrs` holds
-        every rank's workspace: MLA pages, then indexer pages at
-        `dst_index_offset`."""
-        assert mla_cache.shape[1] % PAGE_TOKENS == 0 and index_cache.shape[1] == (
-            PAGE_TOKENS
-        )
-        for cache in (mla_cache, index_cache):
+        blocks of whole pages, indexer blocks of one page); without
+        `index_cache` only the MLA entries move. `dst_addrs` holds every rank's
+        workspace: MLA pages, then indexer pages at `dst_index_offset`."""
+        assert mla_cache.shape[1] % PAGE_TOKENS == 0
+        caches = [mla_cache]
+        if index_cache is not None:
+            assert index_cache.shape[1] == PAGE_TOKENS
+            caches.append(index_cache)
+        for cache in caches:
             assert cache.element_size() == 1 and cache.stride(1) == cache.shape[2]
         compile_key = self.CompileKey(
             world=dst_addrs.shape[0],
             mla_token_bytes=mla_cache.shape[-1],
-            index_token_bytes=index_cache.shape[-1],
+            index_token_bytes=0 if index_cache is None else index_cache.shape[-1],
         )
+        if index_cache is None:
+            # Never read: the kernel is built without the indexer copies.
+            index_cache, index_block_table = mla_cache, mla_block_table
         return compile_key, (
             mla_cache.data_ptr(),
             mla_cache.stride(0),

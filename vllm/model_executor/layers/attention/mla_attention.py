@@ -1449,6 +1449,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             if (context := shardq.gathered_context) is not None:
                 # The indexer gathered the prior context. Each rank has all new KV.
                 assert kv_c is not None and k_pe is not None
+                if not self.shardq_index_entry_bytes:
+                    # Without one, the layer gathers its own.
+                    context.gather_without_index(kv_cache, metadata.block_table)  # ty: ignore[missing-attribute]
                 n = context.num_decode_tokens
                 kv_cache = context.mla_view(kv_cache)
                 self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
