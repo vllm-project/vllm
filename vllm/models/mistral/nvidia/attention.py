@@ -165,6 +165,10 @@ class MistralMLAAttention(nn.Module):
             index_group_builder=index_group_builder,
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             non_causal_multi_token_decode=non_causal,
+            # Layers sharing top-k must all read ShardQ's compact rows, which a
+            # layer without a quantized KV cache does not.
+            shardq_eligible=not non_causal
+            and not vllm_config.cache_config.kv_cache_dtype_skip_layers,
             sliding_window=sliding_window,
         )
 
