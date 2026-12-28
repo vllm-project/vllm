@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -224,6 +225,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
+        if (
+            self.pcp_manager is not None
+            and prefill_batch_desc.num_tokens != num_tokens_padded
+        ):
+            # The gathered slot mappings have the target's padded size per PCP
+            # rank, and no PIECEWISE graph has that size.
+            prefill_batch_desc = replace(
+                prefill_batch_desc,
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens_padded,
+            )
+            prefill_batch_sync = dp_sync_state
         num_tokens_across_dp = (
             prefill_batch_sync.num_tokens_across_dp
             if prefill_batch_sync is not None

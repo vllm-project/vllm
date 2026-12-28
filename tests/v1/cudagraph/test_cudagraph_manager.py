@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 from transformers import Gemma3Config
@@ -28,7 +29,7 @@ from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -1308,6 +1309,104 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         assert collective_calls == 1
         assert target_sync is not None
         assert target_sync.max_query_len == peer_query_len
+
+
+@pytest.mark.parametrize(
+    "num_reqs,num_spec_tokens,shard_decodes,target_tokens,draft_mode",
+    [
+        pytest.param(3, 3, False, 12, CUDAGraphMode.NONE, id="dcp-3x4"),
+        pytest.param(1, 2, True, 3, CUDAGraphMode.NONE, id="no-dcp-1x3"),
+        pytest.param(4, 3, False, 16, CUDAGraphMode.PIECEWISE, id="same-size"),
+    ],
+)
+def test_pcp_draft_prefill_keeps_the_target_size(
+    monkeypatch,
+    num_reqs,
+    num_spec_tokens,
+    shard_decodes,
+    target_tokens,
+    draft_mode,
+):
+    """The target's FULL decode sizes can be missing from the draft's PIECEWISE
+    sizes. The draft prefill must not pad further: the gathered slot mappings
+    it shares have the target's size."""
+    query_len = num_spec_tokens + 1
+    target = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=query_len,
+        capture_sizes=[1, 2, 4, 8, 16, 32],
+        decode_sizes=[1, 2, 3, 4, 8],
+    )
+    target.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    cpu = torch.device("cpu")
+    pcp_manager = PCPManager(
+        pcp_world_size=2, pcp_rank=0, device=cpu, shard_decode_requests=shard_decodes
+    )
+    num_tokens = pcp_manager.get_num_tokens_for_dispatch(
+        np.full(num_reqs, query_len), np.zeros(num_reqs, dtype=bool)
+    )
+    target_desc = target.dispatch(
+        num_reqs, num_tokens, query_len, 0, max_query_len=query_len
+    )
+    assert target_desc.cg_mode == CUDAGraphMode.FULL
+    assert target_desc.num_tokens == target_tokens
+    sync = dp_utils.DPSyncState(
+        num_tokens_across_dp=torch.full((2,), target_tokens),
+        uniform_token_count=query_len,
+        max_query_len=query_len,
+        eager=False,
+        num_reqs=num_reqs,
+    )
+    batch = InputBatch.make_dummy(num_reqs, target_tokens, InputBuffers(8, 32, cpu))
+    pcp_manager.draft_prefill_batch = batch
+    monkeypatch.setattr(pcp_manager, "prepare_draft_prefill", lambda *_: None)
+
+    class _Speculator(spec_module.TargetDependentARSpeculator):
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            raise NotImplementedError
+
+    speculator = object.__new__(_Speculator)
+    speculator.__dict__.update(
+        vllm_config=target.vllm_config,
+        device=cpu,
+        num_speculative_steps=num_spec_tokens,
+        enable_adaptive_verification=False,
+        max_model_len=4096,
+        max_num_reqs=8,
+        dp_size=2,
+        dp_rank=0,
+        pcp_manager=pcp_manager,
+        hidden_states=torch.zeros(32, 1),
+        draft_tokens=torch.zeros(8, num_spec_tokens),
+        last_token_indices=None,
+        current_draft_step=None,
+        early_exit=None,
+        input_buffers=InputBuffers(8, 32, cpu),
+        block_tables=MagicMock(),
+        _copy_request_inputs=MagicMock(),
+        _prepare_eplb_forward=MagicMock(),
+        _build_drafter_attn_metadata=MagicMock(return_value=({}, {})),
+        _prefill=MagicMock(),
+        _run_multi_step_decode=MagicMock(),
+    )
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", MagicMock())
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+    assert speculator.prefill_cudagraph_manager is not None
+    speculator.prefill_cudagraph_manager._graphs_captured = True
+
+    speculator.propose(
+        batch,
+        {},
+        {},
+        torch.zeros(target_tokens, 1),
+        *([None] * 7),
+        dp_sync_state=sync,
+    )
+
+    prefill = speculator._prefill.call_args
+    assert prefill.args[1] == target_tokens
+    assert prefill.kwargs["cudagraph_runtime_mode"] == draft_mode
+    assert prefill.kwargs["num_tokens_across_dp"].tolist() == [target_tokens] * 2
 
 
 def test_mixed_batch_at_decode_only_token_count_still_gets_a_graph(monkeypatch):
