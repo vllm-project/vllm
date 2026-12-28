@@ -8,6 +8,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
+from vllm.utils.func_utils import supports_kw
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
     STR_DTYPE_TO_TORCH_DTYPE,
@@ -102,9 +103,29 @@ class EncoderOnlyModelState(DefaultModelState):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
         self.token_type_ids: dict[str, torch.Tensor] = {}
+        inner_model = getattr(model, "model", None)
+        supports_token_type_ids = supports_kw(
+            model.forward, "token_type_ids", allow_var_kwargs=False
+        ) or (
+            isinstance(inner_model, nn.Module)
+            and supports_kw(model.forward, "token_type_ids", allow_var_kwargs=True)
+            and supports_kw(
+                inner_model.forward, "token_type_ids", allow_var_kwargs=False
+            )
+        )
+        # Keep a fixed device address across torch.compile warmup and CUDA graph
+        # capture/replay when the encoder accepts segment IDs.
+        self.token_type_ids_buffer: torch.Tensor | None = (
+            torch.zeros(self.max_num_tokens, dtype=torch.int32, device=device)
+            if supports_token_type_ids
+            else None
+        )
+        self._token_type_ids_dirty = False
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
+        if self.token_type_ids_buffer is None:
+            return
         pooling_params = new_req_data.pooling_params
         if pooling_params is None or pooling_params.extra_kwargs is None:
             return
@@ -124,11 +145,28 @@ class EncoderOnlyModelState(DefaultModelState):
         super().remove_request(req_id)
         self.token_type_ids.pop(req_id, None)
 
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        if self.token_type_ids_buffer is not None:
+            if self._token_type_ids_dirty:
+                self.token_type_ids_buffer.zero_()
+                self._token_type_ids_dirty = False
+            model_inputs["token_type_ids"] = self.token_type_ids_buffer[:num_tokens]
+        return model_inputs
+
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, torch.Tensor | None]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        if self.token_type_ids_buffer is None:
+            return model_inputs
+
+        out = self.token_type_ids_buffer[: input_batch.num_tokens_after_padding]
         if not self.token_type_ids:
+            if self._token_type_ids_dirty:
+                self.token_type_ids_buffer.zero_()
+                self._token_type_ids_dirty = False
+            model_inputs["token_type_ids"] = out
             return model_inputs
 
         token_type_ids_cpu = torch.zeros(
@@ -146,8 +184,9 @@ class EncoderOnlyModelState(DefaultModelState):
                     request_token_type_ids[start : start + num_tokens]
                 )
             offset += num_tokens
+        self._token_type_ids_dirty = True
         model_inputs["token_type_ids"] = async_tensor_h2d(
-            token_type_ids_cpu, device=self.device
+            token_type_ids_cpu, device=self.device, out=out
         )
         return model_inputs
 
