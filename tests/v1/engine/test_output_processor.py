@@ -1851,6 +1851,31 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert req_state.prompt_token_ids[-2:] == [7, 8]
 
 
+def test_streaming_input_dropped_chunk_restores_prompt():
+    """A dropped chunk must not count toward the next turn's prefill."""
+    processor = OutputProcessor(None, collect_stats=False)
+    request_id = "stream-req"
+    queue = _add_streaming_request_with_queued_chunk(processor, request_id)
+    processor.add_request(_make_streaming_input_request(request_id, [11]), None)
+
+    def finish_turn(token_ids: list[int]) -> RequestOutput:
+        processor.process_outputs(
+            [EngineCoreOutput(request_id, token_ids, finish_reason=FinishReason.LENGTH)]
+        )
+        output = queue.get_nowait()
+        assert isinstance(output, RequestOutput)
+        return output
+
+    first = finish_turn([4, 5])
+    assert processor.get_num_queued_tokens() == 6
+
+    dropped = finish_turn([])
+    assert dropped.prompt_token_ids == first.prompt_token_ids
+    assert processor.get_num_queued_tokens() == 5
+
+    assert finish_turn([12]).prompt_token_ids == [1, 2, 3, 4, 11]
+
+
 def test_streaming_input_prompt_keeps_prior_output_tokens():
     """Each turn's prompt includes all but the last output token of the prior
     turns, without changing the prompt of already emitted outputs."""
