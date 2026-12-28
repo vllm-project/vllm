@@ -35,12 +35,12 @@ class MultiModalCacheMissError(RuntimeError):
     are not cached.
 
     P0 (frontend) keeps a metadata-only shadow of P1 (engine) and sends
-    ``data=None`` on a shadow hit. The two caches are updated in different orders
+    `data=None` on a shadow hit. The two caches are updated in different orders
     across processes, so they can drift -- leaving P0 referencing items P1 has
     evicted. Raising (instead of asserting) lets the engine return a retryable
     response and have P0 drop the stale entries
-    (``BaseMultiModalProcessorCache.invalidate``) so the client resends the data.
-    Carries every drifted ``mm_hash`` in the request so P0 can drop them all in one
+    (`BaseMultiModalProcessorCache.invalidate`) so the client resends the data.
+    Carries every drifted `mm_hash` in the request so P0 can drop them all in one
     pass -- one retry then recovers the whole request, not one item per retry.
     """
 
@@ -122,7 +122,7 @@ class MultiModalCache:
             leaf,
             (MultiModalKwargsItems, MultiModalKwargsItem, MultiModalFieldElem),
         ):
-            return cls.get_item_size(leaf.data)  # type: ignore
+            return cls.get_item_size(leaf.data)
 
         # sys.getsizeof doesn't work for tensors
         if isinstance(leaf, torch.Tensor):
@@ -151,22 +151,6 @@ class MultiModalCache:
             )
 
         return size
-
-    @classmethod
-    def get_item_complexity(cls, value: MultiModalCacheValue) -> int:
-        """Get the number of leaf elements in a multi-modal cache value.
-
-        This provides a measure of structural complexity that can be useful
-        for debugging cache performance and understanding data patterns.
-
-        Args:
-            value: The multi-modal cache value to analyze.
-
-        Returns:
-            The number of leaf elements in the nested structure.
-
-        """
-        return json_count_leaves(value)
 
     @classmethod
     def get_lru_cache(
@@ -235,7 +219,7 @@ class BaseMultiModalCache(ABC, Generic[_I, _O]):
         self,
         mm_items: Sequence[_I],
         mm_hashes: list[str],
-    ) -> list[_O]:
+    ) -> Sequence[_O]:
         """Possibly update a sequence of multi-modal items based on whether they
         are in the underlying cache.
 
@@ -345,8 +329,23 @@ class BaseMultiModalProcessorCache(
         """
         return [self.is_cached_item(mm_hash) for mm_hash in mm_hashes]
 
+    def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
+        """Return a locally stored payload without updating eviction order.
+
+        Metadata-only and shared-memory sender caches do not retain a local
+        payload, so they return `None`.
+        """
+        return None
+
+    def get_cached_prompt_updates(
+        self, mm_hash: str
+    ) -> Sequence["ResolvedPromptUpdate"]:
+        """Return cached prompt updates without changing eviction order or stats."""
+        cached_item = self.get_cached_item(mm_hash)
+        return cached_item[1] if cached_item is not None else ()
+
     def invalidate(self, mm_hash: str) -> None:
-        """Drop ``mm_hash`` from this P0 shadow cache to recover from P0/P1 drift.
+        """Drop `mm_hash` from this P0 shadow cache to recover from P0/P1 drift.
 
         No-op by default; shadow caches that can drift from P1 override this.
         """
@@ -417,6 +416,12 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
         return mm_hash in self._cache
 
     @override
+    def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
+        if (cached_item := self._cache.peek(mm_hash)) is not None:
+            return cached_item.item, cached_item.prompt_updates
+        return None
+
+    @override
     def get_and_update_item(
         self,
         mm_item: MultiModalProcessorCacheInItem,
@@ -460,15 +465,54 @@ class BaseMultiModalReceiverCache(
         identifier for backward compatibility).
         """
         for feature in mm_features:
+            if feature.skip_mm_cache:
+                continue
             cache_key = feature.mm_hash or feature.identifier
             self.touch_receiver_cache_item(cache_key, feature.data)
 
+        cached_features = [
+            (feature.mm_hash or feature.identifier, feature)
+            for feature in mm_features
+            if not feature.skip_mm_cache
+        ]
+        # Read request-local hits before inserts so an insert cannot evict
+        # an unread hit. For keys carrying a payload, preserve feature order
+        # and defer only copies seen before that payload.
+        request_payloads = {
+            cache_key: feature.data
+            for cache_key, feature in cached_features
+            if feature.data is not None
+        }
+        ordered = [item for item in cached_features if item[0] not in request_payloads]
+        payload_processed = set[str]()
+        deferred = dict[str, list[tuple[str, MultiModalFeatureSpec]]]()
+        for item in cached_features:
+            cache_key, feature = item
+            if cache_key not in request_payloads:
+                continue
+            if feature.data is None and cache_key not in payload_processed:
+                deferred.setdefault(cache_key, []).append(item)
+                continue
+            ordered.append(item)
+            if feature.data is not None:
+                payload_processed.add(cache_key)
+                ordered.extend(deferred.pop(cache_key, ()))
+
         missing_mm_hashes: list[str] = []
-        for feature in mm_features:
-            cache_key = feature.mm_hash or feature.identifier
+        # P0 walks its modalities one group at a time while P1 orders the
+        # features by position in the prompt, so a data=None copy can arrive
+        # after the request's other inserts already evicted its key. The
+        # payload is still in this request, so serve the copy from it rather
+        # than report drift that does not exist.
+        for cache_key, feature in ordered:
+            payload = feature.data
             try:
-                feature.data = self.get_and_update_item(feature.data, cache_key)
+                feature.data = self.get_and_update_item(payload, cache_key)
             except MultiModalCacheMissError as e:
+                request_payload = request_payloads.get(cache_key)
+                if payload is None and request_payload is not None:
+                    feature.data = request_payload
+                    continue
                 # Collect every drifted hash in this request before raising, so the
                 # engine can have P0 invalidate them all at once -- otherwise a
                 # request with k drifted items needs k client retries (each resend

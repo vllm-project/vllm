@@ -14,6 +14,8 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
 )
 
+_INT64_MAX = 2**63 - 1
+
 
 class AnthropicError(BaseModel):
     """Error structure for Anthropic API."""
@@ -44,7 +46,7 @@ _ANTHROPIC_ERROR_TYPE_BY_STATUS: dict[int, str] = {
 
 
 def translate_error_type(status_code: int) -> str:
-    """Translate an HTTP status code to Anthropic's ``error.type`` vocabulary."""
+    """Translate an HTTP status code to Anthropic's `error.type` vocabulary."""
     error_type = _ANTHROPIC_ERROR_TYPE_BY_STATUS.get(status_code)
     if error_type is not None:
         return error_type
@@ -133,11 +135,28 @@ class AnthropicMessage(BaseModel):
 class AnthropicTool(BaseModel):
     """Tool definition."""
 
+    type: Literal["custom"] | None = None
     name: str
     description: str | None = None
     input_schema: dict[str, Any]
     strict: bool | None = None
     defer_loading: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_anthropic_defined_tools(cls, data: Any) -> Any:
+        # Anthropic-defined tools (web_search_*, code_execution_*, bash_*,
+        # text_editor_*, ...) carry a versioned ``type`` and no input_schema.
+        # Reject them by name here, before field validation would report a
+        # missing input_schema and point the client at the wrong problem.
+        if isinstance(data, dict):
+            tool_type = data.get("type")
+            if tool_type not in (None, "custom"):
+                raise ValueError(
+                    f"tool type {tool_type!r} is not supported; only custom "
+                    "tools with an input_schema are supported"
+                )
+        return data
 
     @field_validator("input_schema")
     @classmethod
@@ -191,7 +210,7 @@ class AnthropicJsonOutputFormat(BaseModel):
 
 
 AnthropicEffort = Literal["low", "medium", "high", "xhigh", "max"]
-# reasoning_effort sent to the chat template for thinking.type=disabled.
+# reasoning_effort sent to the chat template when upfront thinking is disabled.
 AnthropicDisabledThinkingEffort = Literal["none", AnthropicEffort]
 AnthropicDisabledThinkingEffortOption = Literal["auto", AnthropicDisabledThinkingEffort]
 AnthropicThinkingDisplay = Literal["summarized", "omitted", "updates"]
@@ -207,7 +226,7 @@ class AnthropicOutputConfig(BaseModel):
 class AnthropicThinkingConfigEnabled(BaseModel):
     """Extended thinking with a fixed token budget.
 
-    ``display`` is accepted but ignored: reasoning is always returned.
+    `display` is accepted but ignored: reasoning is always returned.
     """
 
     type: Literal["enabled"]
@@ -222,22 +241,58 @@ class AnthropicThinkingConfigDisabled(BaseModel):
 class AnthropicThinkingConfigAdaptive(BaseModel):
     """Extended thinking whose depth the model chooses.
 
-    ``display`` is accepted but ignored: reasoning is always returned.
+    `display` is accepted but ignored: reasoning is always returned.
     """
 
     type: Literal["adaptive"]
     display: AnthropicThinkingDisplay | None = None
 
 
+class AnthropicThinkingConfigBetweenTools(BaseModel):
+    """Thinking that is off up front but may resume between tool calls.
+
+    vLLM maps this to disabled thinking. It cannot force a model to emit
+    progress notes between tool calls; any reasoning the model emits is still
+    returned as thinking blocks.
+    """
+
+    type: Literal["between_tools"]
+
+
 AnthropicThinkingConfig = Annotated[
     AnthropicThinkingConfigEnabled
     | AnthropicThinkingConfigDisabled
-    | AnthropicThinkingConfigAdaptive,
+    | AnthropicThinkingConfigAdaptive
+    | AnthropicThinkingConfigBetweenTools,
     Field(discriminator="type"),
 ]
 
 
-class AnthropicMessagesRequest(BaseModel):
+class _AnthropicChatTemplateRequest(BaseModel):
+    chat_template_kwargs: dict[str, Any] | None = Field(
+        default=None,
+        description="Additional arguments for the server's chat template.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_template_override(cls, data: Any) -> Any:
+        from vllm.renderers.chat_utils.chat_template import has_request_chat_template
+
+        if not isinstance(data, dict):
+            return data
+        kwargs = data.get("chat_template_kwargs")
+        if has_request_chat_template(
+            data.get("chat_template"), kwargs if isinstance(kwargs, dict) else None
+        ):
+            raise ValueError(
+                "This endpoint does not support chat_template overrides. "
+                "Configure the server with --chat-template instead."
+            )
+        return data
+
+
+class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
     """Anthropic Messages API request."""
 
     model: str
@@ -254,7 +309,7 @@ class AnthropicMessagesRequest(BaseModel):
     temperature: float | None = None
     tool_choice: AnthropicToolChoice | None = None
     tools: list[AnthropicTool] | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     top_p: float | None = None
 
     # vLLM-specific fields that are not in Anthropic spec
@@ -263,9 +318,12 @@ class AnthropicMessagesRequest(BaseModel):
         description=(
             "What the render response's `features` carry for multimodal "
             "items. 'tensors' serializes the processed tensors into "
-            "`kwargs_data` and `mm_metadata`. 'none' sets both to null for "
-            "callers that need only the token layout and item hashes, such as "
-            "cache-aware routers. Do not send a 'none' response to "
+            "`kwargs_data` and `mm_metadata`. 'metadata' sets `kwargs_data` to "
+            "null and keeps `mm_metadata` for prefill with "
+            "`ec_transfer_params`. 'none' sets both to null for callers that "
+            "need only the token layout and item hashes, such as cache-aware "
+            "routers. `mm_metadata` is null if any modality has no metadata, "
+            "which 'metadata' rejects. Do not send a 'none' response to "
             "`/inference/v1/generate` which reads a null `kwargs_data` as "
             "every item being cached. Only supported on the render endpoints. "
             "Ignored on regular generation endpoints."
@@ -298,6 +356,13 @@ class AnthropicMessagesRequest(BaseModel):
             "Whether to apply the engine's configured watermark to this request."
         ),
     )
+    min_tokens: int = Field(
+        default=0,
+        description=(
+            "Minimum number of tokens to generate before EOS or a stop "
+            "sequence can end the response."
+        ),
+    )
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
@@ -315,13 +380,6 @@ class AnthropicMessagesRequest(BaseModel):
             "numeric values, used by custom extensions."
         ),
     )
-    chat_template_kwargs: dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Additional keyword args to pass to the chat template renderer. "
-            "Will be accessible by the template."
-        ),
-    )
 
     @field_validator("model")
     @classmethod
@@ -333,7 +391,13 @@ class AnthropicMessagesRequest(BaseModel):
     @field_validator("max_tokens")
     @classmethod
     def validate_max_tokens(cls, v):
-        if v <= 0:
+        if v == 0:
+            raise ValueError(
+                "max_tokens=0 (prompt-cache pre-warming) is not supported: "
+                "vLLM samples at least one token per request, so use "
+                "max_tokens=1 to warm the cache"
+            )
+        if v < 0:
             raise ValueError("max_tokens must be positive")
         return v
 
@@ -435,7 +499,7 @@ class AnthropicContextManagement(BaseModel):
     original_input_tokens: int
 
 
-class AnthropicCountTokensRequest(BaseModel):
+class AnthropicCountTokensRequest(_AnthropicChatTemplateRequest):
     """Anthropic messages.count_tokens request."""
 
     model: str
@@ -445,15 +509,6 @@ class AnthropicCountTokensRequest(BaseModel):
     thinking: AnthropicThinkingConfig | None = None
     tool_choice: AnthropicToolChoice | None = None
     tools: list[AnthropicTool] | None = None
-
-    # vLLM-specific fields that are not in Anthropic spec
-    chat_template_kwargs: dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Additional keyword args to pass to the chat template renderer. "
-            "Will be accessible by the template."
-        ),
-    )
 
     @field_validator("model")
     @classmethod

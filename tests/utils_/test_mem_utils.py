@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm_test_utils.monitor import monitor
 
-from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
+from vllm.utils.mem_utils import (
+    MemorySnapshot,
+    device_memory_info,
+    memory_profiling,
+)
 
 from ..utils import create_new_process_for_each_test
 
@@ -89,14 +94,94 @@ def test_memory_profiling():
     lib.cudaFree(handle2)
 
 
-def test_memory_snapshot_uses_psutil_on_integrated_gpu():
-    """On integrated (UMA) GPUs, free_memory should come from psutil."""
+@create_new_process_for_each_test()
+@pytest.mark.parametrize("discard_peak,expected_mib", [(True, 512), (False, 2048)])
+def test_memory_profiling_excludes_compilation_peak(
+    discard_peak: bool, expected_mib: int
+):
+    """A compile-time spike must not be charged as activation memory.
+
+    torch.compile and Inductor autotuning allocate large temporaries inside
+    profile_run(), which runs inside the memory_profiling window. They are
+    freed before the first real forward, so charging them as activation
+    headroom shrinks the KV cache until the compile cache is warm (#54122).
+    A peak recorded before compilation must still survive, because the
+    multimodal encoder pass runs before the backbone compiles. Without AOT the
+    compile block also runs the profiling forward, so its peak must be kept.
+    """
+    from vllm.compilation.monitor import monitor_torch_compile
+    from vllm.config import CompilationMode, VllmConfig
+
+    vllm_config = VllmConfig()
+    vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+
+    _warmup = torch.zeros(1, device="cuda")
+    del _warmup
+    torch.accelerator.empty_cache()
+
+    baseline_snapshot = MemorySnapshot()
+
+    weights = torch.randn(64, 1024, 1024, device="cuda", dtype=torch.float32)
+    weights_memory = 64 * 1024 * 1024 * 4  # 256 MiB
+
+    with memory_profiling(
+        baseline_snapshot=baseline_snapshot, weights_memory=weights_memory
+    ) as result:
+        # Encoder pass, before anything compiles: 512 MiB.
+        encoder_spike = torch.randn(128, 1024, 1024, device="cuda", dtype=torch.float32)
+        del encoder_spike
+
+        # Compilation allocates far more than any forward, then frees it: 2 GiB.
+        with monitor_torch_compile(vllm_config, discard_peak=discard_peak):
+            compile_spike = torch.randn(
+                512, 1024, 1024, device="cuda", dtype=torch.float32
+            )
+            del compile_spike
+
+        # The profiling forward itself: 256 MiB.
+        activation_spike = torch.randn(
+            64, 1024, 1024, device="cuda", dtype=torch.float32
+        )
+        del activation_spike
+
+    # The 2 GiB compile spike is excluded and the 512 MiB encoder peak, the
+    # largest real one, is kept. Without the fix this is the 2 GiB spike;
+    # discarding the peak outright instead would report the 256 MiB forward.
+    assert result.torch_peak_increase == expected_mib * 1024 * 1024
+
+    # Outside the window the allocator peak is someone else's, e.g. the
+    # extensible KV cache warmup, and a compile must leave it alone.
+    peak = torch.accelerator.memory_stats()["allocated_bytes.all.peak"]
+    assert peak > torch.accelerator.memory_allocated()
+    with monitor_torch_compile(vllm_config):
+        pass
+    assert torch.accelerator.memory_stats()["allocated_bytes.all.peak"] == peak
+
+    del weights
+
+
+@pytest.mark.parametrize(
+    "is_cuda,is_wsl,use_host_memory",
+    [
+        (True, False, True),
+        (True, True, False),
+        (False, False, True),
+        (False, True, True),
+    ],
+    ids=["cuda-linux", "cuda-wsl", "other-linux", "other-wsl"],
+)
+@pytest.mark.parametrize("host_available_gib", [20, 100])
+def test_memory_snapshot_integrated_gpu_accounting(
+    is_cuda: bool, is_wsl: bool, use_host_memory: bool, host_available_gib: int
+):
+    """Only CUDA on WSL should bypass integrated-GPU host-memory accounting."""
     mock_cuda_free = 40 * 1024**3
     mock_cuda_total = 120 * 1024**3
-    mock_psutil_available = 100 * 1024**3
+    mock_psutil_available = host_available_gib * 1024**3
 
     with (
         patch("vllm.utils.mem_utils.current_platform") as mock_platform,
+        patch("vllm.utils.mem_utils.in_wsl", return_value=is_wsl),
         patch("vllm.utils.mem_utils.psutil") as mock_psutil,
         patch("torch.accelerator") as mock_accelerator,
     ):
@@ -105,10 +190,11 @@ def test_memory_snapshot_uses_psutil_on_integrated_gpu():
             mock_cuda_total,
         )
         mock_platform.is_integrated_gpu.return_value = True
-        mock_platform.memory_stats.return_value = {
+        mock_platform.is_cuda.return_value = is_cuda
+        mock_accelerator.memory_stats.return_value = {
             "allocated_bytes.all.peak": 0,
         }
-        mock_accelerator.memory_reserved.return_value = 0
+        mock_accelerator.memory_reserved.return_value = 8 * 1024**3
         mock_accelerator.current_device = lambda: "cuda:0"
 
         mock_vmem = MagicMock()
@@ -117,18 +203,27 @@ def test_memory_snapshot_uses_psutil_on_integrated_gpu():
 
         snapshot = MemorySnapshot(device="cuda:0")
 
-        assert snapshot.free_memory == mock_psutil_available
+        expected_free = mock_psutil_available if use_host_memory else mock_cuda_free
+        assert snapshot.free_memory == expected_free
         assert snapshot.total_memory == mock_cuda_total
-        mock_psutil.virtual_memory.assert_called_once()
+        assert snapshot.cuda_memory == mock_cuda_total - expected_free
+        assert snapshot.non_torch_memory == snapshot.cuda_memory - 8 * 1024**3
+        if use_host_memory:
+            mock_psutil.virtual_memory.assert_called_once()
+        else:
+            mock_psutil.virtual_memory.assert_not_called()
 
 
-def test_memory_snapshot_uses_cuda_on_discrete_gpu():
+@pytest.mark.parametrize("is_cuda", [False, True])
+@pytest.mark.parametrize("is_wsl", [False, True])
+def test_memory_snapshot_uses_cuda_on_discrete_gpu(is_cuda: bool, is_wsl: bool):
     """On discrete GPUs, free_memory should come from accelerator  get_memory_info."""
     mock_cuda_free = 70 * 1024**3
     mock_cuda_total = 80 * 1024**3
 
     with (
         patch("vllm.utils.mem_utils.current_platform") as mock_platform,
+        patch("vllm.utils.mem_utils.in_wsl", return_value=is_wsl),
         patch("vllm.utils.mem_utils.psutil") as mock_psutil,
         patch("torch.accelerator") as mock_accelerator,
     ):
@@ -137,6 +232,7 @@ def test_memory_snapshot_uses_cuda_on_discrete_gpu():
             mock_cuda_total,
         )
         mock_platform.is_integrated_gpu.return_value = False
+        mock_platform.is_cuda.return_value = is_cuda
         mock_accelerator.memory_stats.return_value = {
             "allocated_bytes.all.peak": 0,
         }
@@ -148,3 +244,34 @@ def test_memory_snapshot_uses_cuda_on_discrete_gpu():
         assert snapshot.free_memory == mock_cuda_free
         assert snapshot.total_memory == mock_cuda_total
         mock_psutil.virtual_memory.assert_not_called()
+
+
+@pytest.mark.parametrize("is_wsl", [False, True])
+def test_device_memory_info_integrated_gpu_accounting(is_wsl: bool):
+    """The shared helper corrects native UMA and keeps CUDA's budget on WSL."""
+    mock_cuda_free = 40 * 1024**3
+    mock_cuda_total = 120 * 1024**3
+    mock_psutil_available = 100 * 1024**3
+
+    with (
+        patch("vllm.utils.mem_utils.current_platform") as mock_platform,
+        patch("vllm.utils.mem_utils.in_wsl", return_value=is_wsl),
+        patch("vllm.utils.mem_utils.psutil") as mock_psutil,
+        patch("torch.accelerator") as mock_accelerator,
+    ):
+        mock_accelerator.get_memory_info.return_value = (
+            mock_cuda_free,
+            mock_cuda_total,
+        )
+        mock_platform.is_integrated_gpu.return_value = True
+        mock_platform.is_cuda.return_value = True
+        mock_vmem = MagicMock()
+        mock_vmem.available = mock_psutil_available
+        mock_psutil.virtual_memory.return_value = mock_vmem
+
+        expected_free = mock_cuda_free if is_wsl else mock_psutil_available
+        assert device_memory_info("cuda:0") == (expected_free, mock_cuda_total)
+        mock_platform.is_integrated_gpu.assert_called_once_with(0)
+
+        mock_platform.is_integrated_gpu.return_value = False
+        assert device_memory_info("cuda:0") == (mock_cuda_free, mock_cuda_total)

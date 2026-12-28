@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-import vllm._custom_ops as ops
+import vllm._cpu_ops as ops
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
@@ -24,6 +24,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 logger = init_logger(__name__)
 
@@ -319,6 +320,26 @@ def _cpu_gdn_attention_nonspec(
             num_decodes : num_decodes + num_prefills
         ]
 
+        checkpoint_offsets = checkpoint_slots = None
+        checkpoint = attn_metadata_i.checkpoint
+        if checkpoint is not None:
+            assert checkpoint.offsets is not None
+            prefill_rows = slice(num_decodes, num_decodes + num_prefills)
+            checkpoint_slots = checkpoint.state_indices[prefill_rows]
+            # Non-final chunks can have an offset but no allocated checkpoint.
+            checkpoint_offsets = checkpoint.checkpoint_offsets[
+                prefill_rows
+            ].masked_fill(checkpoint_slots == NULL_BLOCK_ID, 0)
+            state_len = layer.conv_kernel_size - 1
+            for row, offset in enumerate(checkpoint.offsets[prefill_rows]):
+                if offset:
+                    slot = int(checkpoint_slots[row])
+                    if slot == NULL_BLOCK_ID:
+                        continue
+                    end = int(prefill_query_start_loc[row]) + offset
+                    window = prefill_mixed_qkv[end - state_len : end]
+                    conv_state[slot].copy_(window.T)
+
         if use_cpp_conv:
             prefill_mixed_qkv = _causal_conv1d_fwd_cpu(
                 x=prefill_mixed_qkv.transpose(0, 1),
@@ -366,6 +387,8 @@ def _cpu_gdn_attention_nonspec(
             head_first=False,
             use_qk_l2norm_in_kernel=True,
             initial_state_indices=prefill_state_indices,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_slots=checkpoint_slots,
         )
         core_attn_out[prefill_token_start:prefill_token_end] = attn_out.squeeze(0)
 
@@ -399,7 +422,7 @@ def _unpacked_conv_weight(layer) -> torch.Tensor:
 
     On AMX and aarch64+bf16 the conv1d weight is packed in place at load time,
     so the torch spec-decode path relies on the un-packed copy stashed by
-    ``dispatch_cpu_unquantized_gemm``.
+    `dispatch_cpu_unquantized_gemm`.
     """
     w = getattr(layer.conv1d, "_cpu_unpacked_conv_weight", None)
     if w is not None:
@@ -505,7 +528,7 @@ def _spec_forward(
     """Run the GDN core for the multi-query (speculative) tokens.
 
     Returns the core attention output for the spec tokens, in the same token
-    order as ``mixed_qkv_spec`` (i.e. ordered by ``spec_query_start_loc``).
+    order as `mixed_qkv_spec` (i.e. ordered by `spec_query_start_loc`).
     """
     num_spec_decodes = attn_metadata_i.num_spec_decodes
     spec_state_indices = attn_metadata_i.spec_state_indices_tensor
@@ -526,12 +549,14 @@ def _spec_forward(
     bias = layer.conv1d.bias
     silu = layer.activation == "silu"
 
+    # The native kernel appends the new tokens at the end of the buffer, which
+    # is where the next step expects them only when every row is full-length.
     can_use_native_conv = (
         (is_amx or is_arm_bf16())
         and width == 4
         and num_spec_decodes > 0
         and bool(torch.all(seq_lens == seq_lens[0]).item())
-        and int(seq_lens[0].item()) > 0
+        and int(seq_lens[0].item()) == state_len - (width - 2)
     )
     if can_use_native_conv:
         q_i = int(seq_lens[0].item())
@@ -567,11 +592,9 @@ def _spec_forward(
             if silu:
                 out = F.silu(out)
             conv_out[start : start + q_i] = out.transpose(0, 1).to(conv_out.dtype)
-            # Roll the buffer: drop the accepted history from the front, append
-            # the new draft tokens, keep total length == state_len.
-            keep = B[:, offset + 1 : offset + 1 + (state_len - q_i)]
-            new_B = torch.cat([keep, x_seq], dim=-1)
-            B.copy_(new_B)
+            # Same layout as causal_conv1d_update: the next step reads its
+            # history at column ``num_accepted - 1``.
+            B[:, : width - 2 + q_i] = conv_in[0, :, 1:]
 
     # ---- 2. Recurrent (multi-slot SSM state) ----
     # Single fused kernel call: it runs the recurrence over each sequence's
@@ -754,7 +777,7 @@ def _spec_aware_nonspec_subset(
 ) -> torch.Tensor:
     """Process non-spec (prefill) tokens that coexist with spec sequences.
 
-    Returns outputs ordered like ``non_spec_token_indx``.
+    Returns outputs ordered like `non_spec_token_indx`.
     """
     has_initial_state = attn_metadata_i.has_initial_state
     prefill_state_indices = attn_metadata_i.prefill_state_indices

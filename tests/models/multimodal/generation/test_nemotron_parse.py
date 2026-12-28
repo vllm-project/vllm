@@ -12,6 +12,7 @@ from vllm.logprobs import Logprob, SampleLogprobs
 from vllm.tokenizers import TokenizerLike
 
 from ....conftest import HfRunner, PromptImageInput, VllmRunner
+from ....utils import RemoteOpenAIServer
 
 PROMPT = (
     "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
@@ -80,7 +81,9 @@ def run_test(
 
         tokenizer = vllm_model.llm.get_tokenizer()
 
-    with hf_runner(model, dtype=dtype, auto_cls=AutoModel) as hf_model:
+    with hf_runner(
+        model, dtype=dtype, auto_cls=AutoModel, trust_remote_code=True
+    ) as hf_model:
         hf_outputs_per_case = [
             hf_model.generate_greedy_logprobs_limit(
                 prompts,
@@ -132,3 +135,15 @@ def test_models(
         max_tokens=100,
         num_logprobs=num_logprobs,
     )
+
+
+@pytest.mark.core_model
+def test_completion_echo() -> None:
+    """A text-only prompt is moved to the decoder; `echo` must return it."""
+    model = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
+    with RemoteOpenAIServer(model, ["--trust-remote-code"]) as server:
+        completion = server.get_client().completions.create(
+            model=model, prompt="Hello world", max_tokens=1, echo=True
+        )
+
+    assert completion.choices[0].text.startswith("Hello world")

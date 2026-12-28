@@ -15,7 +15,7 @@ PromMetricT = TypeVar("PromMetricT", bound=PromMetric)
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class ECConnectorStats:
     """Base class for EC Connector Stats, a container for transfer performance
     metrics or otherwise important telemetry from the connector.
@@ -95,8 +95,11 @@ class ECConnectorLogging:
             # Produce a single cumulative stats object for the last time
             # interval from the recorded observations.
             xfer_metrics = self.transfer_stats_accumulator.reduce()
-            xfer_metrics_str = ", ".join(f"{k}={v}" for k, v in xfer_metrics.items())
-            log_fn("EC Transfer metrics: %s", xfer_metrics_str)
+            if xfer_metrics:
+                xfer_metrics_str = ", ".join(
+                    f"{k}={v}" for k, v in xfer_metrics.items()
+                )
+                log_fn("EC Transfer metrics: %s", xfer_metrics_str)
 
             # Reset metrics for next interval
             self.reset()

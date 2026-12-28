@@ -3,17 +3,17 @@
 """Decoder-side SWA bounded replay: running the replay layers on their batch.
 
 Once the last KV-source layer has written every row's KV, it and the layers past
-it (which own only SWA KV) run on each request's last ``window`` rows only.
-``DeepseekV41ModelState`` prepares those rows as a sub-batch with attention
+it (which own only SWA KV) run on each request's last `window` rows only.
+`DeepseekV41ModelState` prepares those rows as a sub-batch with attention
 metadata and a forward context of its own, like a microbatch;
-``DecoderReplayLayers`` gathers the layer inputs by its rows, runs the layers
+`DecoderReplayLayers` gathers the layer inputs by its rows, runs the layers
 under that context and scatters the outputs back to batch rows. FULL graphs and
 small PIECEWISE ones keep the layers on the whole batch; larger PIECEWISE graphs
 break out to the replay batch, which may run in a graph of its own
 (decoder_replay_cudagraph.py).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
@@ -27,24 +27,39 @@ from vllm.forward_context import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 
+# A call yields a replay batch's parts in order: the rows [lo, hi) of the batch
+# that a part holds and the forward context it runs under.
+ReplayParts = Callable[[], Iterable[tuple[int, int, ForwardContext]]]
 
-@dataclass
+
+def aligned(t: torch.Tensor) -> torch.Tensor:
+    """`t`, or a copy of it when it is a view off a 16-byte boundary: kernels are
+    warmed up for aligned pointers."""
+    return t.clone() if t.data_ptr() % 16 else t
+
+
+@dataclass(slots=True)
 class ReplayBatch:
-    """One forward's replay batch; ``run_graph`` is set when it runs in a graph."""
+    """One forward's replay batch; `run_graph` is set when it runs in a graph,
+    `parts` when it runs a part at a time."""
 
     rows: torch.Tensor
     forward_context: ForwardContext
     run_graph: Callable[..., tuple[torch.Tensor, ...]] | None = None
+    num_padded: int | None = None
+    parts: ReplayParts | None = None
 
 
 class DecoderReplayLayers:
     """Runs the replay layers on the step's replay batch.
 
-    ``run_layers`` takes a batch's layer inputs and returns its per-row outputs;
-    ``write_batch_kv`` takes them too and writes the first replay layer's KV for
-    every row. ``metadata_prefixes`` are the attention metadata keys the layers
-    read, so the replay batch builds only those. ``first_swa_prefix`` keys the
+    `run_layers` takes a batch's layer inputs and returns its per-row outputs;
+    `write_batch_kv` takes them too and writes the first replay layer's KV for
+    every row. `metadata_prefixes` are the attention metadata keys the layers
+    read, so the replay batch builds only those. `first_swa_prefix` keys the
     first replay layer's SWA metadata, built with the batch's window starts.
+    `has_early_aux` tells whether layers before the replay layers capture aux
+    hidden states, which the forward holds across the replay layers.
     """
 
     def __init__(
@@ -54,12 +69,14 @@ class DecoderReplayLayers:
         write_batch_kv: Callable[..., None],
         metadata_prefixes: set[str],
         first_swa_prefix: str,
+        has_early_aux: Callable[[], bool] = lambda: False,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
         self.write_batch_kv = write_batch_kv
         self.metadata_prefixes = metadata_prefixes
         self.first_swa_prefix = first_swa_prefix
+        self.has_early_aux = has_early_aux
         # Set by the model state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
         # Set by the model state with replay graphs: PIECEWISE model graphs of
@@ -87,7 +104,7 @@ class DecoderReplayLayers:
         return self.replay_batch is not None
 
     def graph_uses_replay_batch(self, num_tokens: int) -> bool:
-        """Whether a PIECEWISE graph of ``num_tokens`` breaks out to the replay
+        """Whether a PIECEWISE graph of `num_tokens` breaks out to the replay
         batch; capture and the model state's runtime replay batch share it."""
         return self.trim_threshold is not None and num_tokens >= self.trim_threshold
 
@@ -119,12 +136,51 @@ class DecoderReplayLayers:
             if replay_batch.run_graph is not None:
                 row_outputs = replay_batch.run_graph(rows, inputs)
             else:
-                row_outputs = self.run_layers(
-                    *(None if t is None else t.index_select(0, rows) for t in inputs)
-                )
+                row_inputs = [
+                    None if t is None else t.index_select(0, rows) for t in inputs
+                ]
+                if replay_batch.num_padded is not None:
+                    padding = replay_batch.num_padded - rows.numel()
+                    row_inputs = [
+                        None
+                        if t is None
+                        else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
+                        for t in row_inputs
+                    ]
+                if replay_batch.parts is not None:
+                    row_outputs = self.run_parts(replay_batch.parts(), row_inputs)
+                else:
+                    row_outputs = self.run_layers(*row_inputs)
         # The trimmed rows' outputs stay zero; nothing reads them.
         num_tokens = hidden_states.shape[0]
         return tuple(
-            out.new_zeros((num_tokens, *out.shape[1:])).index_copy_(0, rows, out)
+            out.new_zeros((num_tokens, *out.shape[1:])).index_copy_(
+                0, rows, out[: rows.numel()]
+            )
             for out in row_outputs
         )
+
+    def run_parts(
+        self,
+        parts: Iterable[tuple[int, int, ForwardContext]],
+        row_inputs: Iterable[torch.Tensor | None],
+    ) -> tuple[torch.Tensor, ...]:
+        """Run the layers on `row_inputs`, the replay batch's layer inputs, a
+        part at a time: each part runs through every layer before the next one,
+        which reads the window KV it wrote."""
+        row_inputs = list(row_inputs)
+        outputs: tuple[torch.Tensor, ...] | None = None
+        for lo, hi, forward_context in parts:
+            with override_forward_context(forward_context):
+                part_outputs = self.run_layers(
+                    *(None if t is None else aligned(t[lo:hi]) for t in row_inputs)
+                )
+            if outputs is None:
+                num_rows = next(t for t in row_inputs if t is not None).shape[0]
+                outputs = tuple(
+                    out.new_zeros((num_rows, *out.shape[1:])) for out in part_outputs
+                )
+            for buf, out in zip(outputs, part_outputs):
+                buf[lo:hi] = out
+        assert outputs is not None
+        return outputs
