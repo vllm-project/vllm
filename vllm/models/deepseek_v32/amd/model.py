@@ -95,8 +95,9 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             )
             moe_cfg = self.mlp.experts.moe_config
             pc = moe_cfg.moe_parallel_config
-            # Validated on MoRI only. Without sequence parallelism, DeepEP, pplx
-            # and the other combines keep the previous always-skip behavior.
+            # Validated on MoRI and allgather_reducescatter. Without sequence
+            # parallelism, DeepEP, pplx and the other combines keep the previous
+            # always-skip behavior.
             if (
                 pc.is_sequence_parallel
                 or pc.use_mori_epv1_kernels
@@ -243,8 +244,11 @@ class DeepseekV32Model(torch.nn.Module):
             start=self.start_layer,
         ):
             if idx in self.aux_hidden_state_layers:
+                # Layer outputs are partial sums over TP; drafts read the full state.
                 aux_hidden_states.append(
-                    hidden_states if residual is None else hidden_states + residual
+                    hidden_states
+                    if residual is None
+                    else residual + tensor_model_parallel_all_reduce(hidden_states)
                 )
             hidden_states, residual = layer(positions, hidden_states, residual)
 

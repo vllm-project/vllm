@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The ROCm DeepSeek-V3.2 decoder leaves its MoE output to the TP all-reduce of
 the next fused norm, so the outputs of the TP ranks must add up to the MoE output
-exactly once, with and without sequence-parallel MoE."""
+exactly once, with and without sequence-parallel MoE. The aux hidden states
+for EAGLE3-style drafts hold that full state on every TP rank."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -143,10 +144,21 @@ def _run_decoder(rank: int, dp_size: int, port: int) -> None:
         num_tokens = 5  # not a multiple of TP, so sequence parallelism pads
         x = torch.randn(num_tokens, HIDDEN)
         hidden_states, residual = layer(torch.arange(num_tokens), x, None)
+
+        model = amd_model.DeepseekV32Model.__new__(amd_model.DeepseekV32Model)
+        nn.Module.__init__(model)
+        model.start_layer, model.end_layer = 0, 2
+        model.layers = nn.ModuleList([layer, layer])
+        model.norm = _Norm()
+        model.aux_hidden_state_layers = (1,)
+        pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        with patch.object(amd_model, "get_pp_group", lambda: pp_group):
+            _, (aux,) = model(None, torch.arange(num_tokens), inputs_embeds=x)
     _, residual = fused_allreduce_rms_norm(hidden_states, residual, _Norm())
 
     after_attention = x + 2 * x
     torch.testing.assert_close(residual, after_attention + 3 * after_attention)
+    torch.testing.assert_close(aux, after_attention + 3 * after_attention)
     dist.destroy_process_group()
 
 
