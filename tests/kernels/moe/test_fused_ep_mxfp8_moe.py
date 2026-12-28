@@ -9,9 +9,13 @@ import types
 import pytest
 import torch
 
+import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.forward_context import DPMetadata, ForwardContext, override_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts import fused_ep_mxfp8_moe as fep
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
+    AiterMxfp8Experts,
+)
 
 _PKG = "amd_kernels.moe.fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8"
 
@@ -48,12 +52,14 @@ def launch(monkeypatch):
     monkeypatch.setattr(fep, "in_the_same_node_as", lambda group: [True] * 8)
     monkeypatch.setattr(fep.dist, "all_reduce", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(fep.ROUTES, "on", lambda route: True)
     monkeypatch.setattr(fep, "_agreed", None)
     monkeypatch.setattr(fep, "_launch", None)
     return launch
 
 
-def _make(top_k: int = 8, num_local_experts: int = 32, **config):
+def _parts(top_k=8, num_local_experts=32, clamp=None, **config):
+    """The MoE config, layer and AITER experts `make_fused_ep` reads."""
     parallel = dict(
         dp_size=8,
         ep_size=8,
@@ -61,23 +67,30 @@ def _make(top_k: int = 8, num_local_experts: int = 32, **config):
         enable_eplb=False,
     )
     weight = types.SimpleNamespace(data=torch.empty(0))
-    return fep.make_fused_ep(
-        types.SimpleNamespace(
-            moe_parallel_config=types.SimpleNamespace(**(parallel | config)),
-            hidden_dim=6144,
-            intermediate_size_per_partition=2048,
-            num_local_experts=num_local_experts,
-            experts_per_token=top_k,
-            activation=MoEActivation.SILU,
-        ),
-        types.SimpleNamespace(
-            expert_placement_strategy="linear",
-            apply_router_weight_on_input=False,
-            w13_weight=weight,
-            w2_weight=weight,
-        ),
-        types.SimpleNamespace(w1_scale_val=weight.data, w2_scale_val=weight.data),
+    moe = types.SimpleNamespace(
+        moe_parallel_config=types.SimpleNamespace(**(parallel | config)),
+        hidden_dim=6144,
+        intermediate_size_per_partition=2048,
+        num_local_experts=num_local_experts,
+        experts_per_token=top_k,
+        activation=MoEActivation.SILU,
     )
+    layer = types.SimpleNamespace(
+        expert_placement_strategy="linear",
+        apply_router_weight_on_input=False,
+        w13_weight=weight,
+        w2_weight=weight,
+    )
+    experts = types.SimpleNamespace(
+        w1_scale_val=weight.data,
+        w2_scale_val=weight.data,
+        quant_config=types.SimpleNamespace(gemm1_clamp_limit=clamp),
+    )
+    return moe, layer, experts
+
+
+def _make(**config):
+    return fep.make_fused_ep(*_parts(**config))
 
 
 def _dp_context(sizes: list[int]):
@@ -126,7 +139,9 @@ def test_call_without_dp_sizes_stays_staged(launch):
     assert len(launch.calls) == 1
 
 
-@pytest.mark.parametrize("problem", ["package", "blocker", "peer", "node"])
+@pytest.mark.parametrize(
+    "problem", ["package", "blocker", "peer", "node", "unavailable"]
+)
 def test_one_rank_without_the_launch_turns_it_off(launch, monkeypatch, problem):
     moe = sys.modules["amd_kernels.moe"]
     votes = []
@@ -142,6 +157,8 @@ def test_one_rank_without_the_launch_turns_it_off(launch, monkeypatch, problem):
         monkeypatch.setattr(moe, "mxfp8_expert_parallel_blocker", lambda: None)
     elif problem == "node":
         monkeypatch.setattr(fep, "in_the_same_node_as", lambda group: [True, False])
+    elif problem == "unavailable":
+        monkeypatch.setattr(fep.ROUTES, "on", lambda route: False)
     # A rank with a problem still votes: its peers wait for it.
     assert _make() is None
     assert _make() is None
@@ -150,18 +167,71 @@ def test_one_rank_without_the_launch_turns_it_off(launch, monkeypatch, problem):
 
 @pytest.mark.parametrize(
     "config",
-    [{"ep_size": 16}, {"enable_eplb": True}, {"top_k": 4}, {"num_local_experts": 33}],
+    [
+        {"ep_size": 16},
+        {"enable_eplb": True},
+        {"top_k": 4},
+        {"num_local_experts": 33},
+        # The launch has no SwiGLU clamp.
+        {"clamp": 7.0},
+    ],
 )
 def test_other_deployments_keep_the_staged_path(launch, config):
     assert _make(**config) is None
 
 
-def test_amd_kernels_off_keeps_the_staged_path(launch, monkeypatch):
-    akr = types.SimpleNamespace(enabled=False)
+@pytest.mark.parametrize(
+    "akr",
+    [
+        {"enabled": False, "disabled_routes": []},
+        {"enabled": True, "disabled_routes": ["fused_ep_mxfp8"]},
+    ],
+    ids=["amd_kernels_off", "route_disabled"],
+)
+def test_switched_off_keeps_the_staged_path(launch, monkeypatch, akr):
+    akr = types.SimpleNamespace(**akr)
     cfg = types.SimpleNamespace(kernel_config=types.SimpleNamespace(amd_kernels=akr))
     monkeypatch.setattr(fep, "get_current_vllm_config_or_none", lambda: cfg)
     monkeypatch.setattr(fep, "_agree", lambda: pytest.fail("probed"))
     assert _make() is None
+
+
+def test_aiter_experts_prepare_the_fused_path(launch):
+    """Loading the AITER MXFP8 experts sets up the fused path."""
+    moe, layer, parts = _parts()
+    experts = object.__new__(AiterMxfp8Experts)
+    vars(experts).update(vars(parts), moe_config=moe)
+    experts.process_weights_after_loading(layer)
+    assert isinstance(experts.fused_ep, fep.FusedEpMxfp8Moe)
+    assert experts.fused_ep.experts is experts
+
+
+class _Staged(Exception):
+    pass
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_modular_kernel_tries_the_fused_path_first(fused):
+    out = torch.ones(2, 4)
+
+    def maybe_apply(hidden_states, topk_weights, topk_ids):
+        assert hidden_states is x and topk_weights is w and topk_ids is ids
+        return out if fused else None
+
+    def staged(hidden_size):
+        raise _Staged
+
+    kernel = object.__new__(mk.FusedMoEKernelModularImpl)
+    kernel.fused_experts = types.SimpleNamespace(
+        fused_ep=types.SimpleNamespace(maybe_apply=maybe_apply),
+        output_hidden_dim=staged,
+    )
+    x, w, ids = torch.zeros(2, 4), torch.zeros(2, 8), torch.zeros(2, 8)
+    if fused:
+        assert kernel.apply(x, None, None, ids, w) is out
+    else:
+        with pytest.raises(_Staged):
+            kernel.apply(x, None, None, ids, w)
 
 
 def test_aiter_layout_is_the_launch_layout():

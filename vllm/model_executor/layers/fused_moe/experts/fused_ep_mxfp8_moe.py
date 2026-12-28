@@ -23,6 +23,7 @@ from vllm.distributed import get_ep_group
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
@@ -30,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
+
+ROUTE = "fused_ep_mxfp8"
+ROUTES = AmdKernelsRoutes("mxfp8_moe", (ROUTE,))
 
 # Largest DP rank's rows up to which a call runs fused.
 _MAX_ROWS = 256
@@ -55,9 +59,13 @@ def _agree() -> bool:
     rank, _, cpu_group, _ = args
     same_node = all(in_the_same_node_as(cpu_group))
     try:
-        from amd_kernels.moe import mxfp8_expert_parallel_blocker
+        # The route's platform and package checks are per process: they vote.
+        if not ROUTES.on(ROUTE):
+            reason = "amd_kernels is not available"
+        else:
+            from amd_kernels.moe import mxfp8_expert_parallel_blocker
 
-        reason = mxfp8_expert_parallel_blocker(*args, **kwargs)
+            reason = mxfp8_expert_parallel_blocker(*args, **kwargs)
     except Exception as e:  # the other ranks wait in the all_reduce
         reason = repr(e)
     if not same_node:
@@ -75,8 +83,12 @@ def make_fused_ep(moe, layer, experts) -> "FusedEpMxfp8Moe | None":
     """The fused path of `layer`, whose AITER MXFP8 `experts` hold its
     preshuffled weights, or None if the deployment cannot use it."""
     global _agreed
+    # The user's switches are the same on every rank, so they skip the vote.
     cfg = get_current_vllm_config_or_none()
-    if cfg is not None and not cfg.kernel_config.amd_kernels.enabled:
+    akr = None if cfg is None else cfg.kernel_config.amd_kernels
+    if akr is not None and ROUTE not in ROUTES.resolve(
+        akr.enabled, akr.disabled_routes, available=True
+    ):
         return None
     pc = moe.moe_parallel_config
     if (
@@ -89,12 +101,15 @@ def make_fused_ep(moe, layer, experts) -> "FusedEpMxfp8Moe | None":
         or moe.num_local_experts != 32
         or moe.experts_per_token != 8
         or moe.activation != MoEActivation.SILU
+        # The launch has no SwiGLU clamp.
+        or experts.quant_config.gemm1_clamp_limit is not None
         or layer.apply_router_weight_on_input
     ):
         logger.info_once(
             "Fused EP MoE not used: it needs DP8 x EP8, allgather_reducescatter, "
             "linear expert placement without EPLB, and 32 top-8 SiLU experts "
-            "per rank of hidden size 6144 and intermediate size 2048."
+            "without a SwiGLU clamp per rank of hidden size 6144 and "
+            "intermediate size 2048."
         )
         return None
     if _agreed is None:
