@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from transformers import AutoConfig, Glm5NextConfig, PreTrainedConfig
 
+from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
@@ -365,6 +366,40 @@ def test_draft_from_target_subfolder(tmp_path, draft_dir, subfolder):
 
     assert spec.model == str(tmp_path / draft_dir)
     assert spec.draft_model_config.hf_config.architectures == ["Eagle3LlamaForCausalLM"]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("use_aux", [True, False])
+def test_fast_prefill_eagle3_hidden_states(tmp_path, use_aux):
+    """Only auxiliary captures can supply every prompt row during fast prefill."""
+    (tmp_path / "config.json").write_text(json.dumps(_EAGLE3_TARGET_CONFIG))
+    draft = tmp_path / "eagle3"
+    draft.mkdir()
+    config = _EAGLE3_DRAFT_CONFIG | {
+        "eagle_config": {"use_aux_hidden_state": use_aux, "layer_ids": [0, 2, 3]}
+    }
+    (draft / "config.json").write_text(json.dumps(config))
+    target = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+    spec = SpeculativeConfig(
+        method="eagle3",
+        num_speculative_tokens=3,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+
+    def build():
+        return VllmConfig(
+            model_config=target,
+            speculative_config=spec,
+            cache_config=CacheConfig(kv_sharing_fast_prefill=True),
+        )
+
+    if use_aux:
+        factors = build().compile_factors()["speculative"]
+        assert factors["aux_hidden_state_layer_ids"] == [0, 2, 3]
+    else:
+        with pytest.raises(ValueError, match="final hidden states"):
+            build()
 
 
 @pytest.mark.cpu_test

@@ -300,7 +300,6 @@ def test_bolt_dflash_kv_sharing_fast_prefill(
 ):
     """Keep full prompt features through DFlash's last tap, then skip rows."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
     # The shorter prompt starts decoding while the longer one is still prefilling.
     prompts = ["one two three " * 12, "red green blue " * 64]
@@ -327,6 +326,7 @@ def test_bolt_dflash_kv_sharing_fast_prefill(
             enforce_eager=True,
             disable_log_stats=False,
             enable_chunked_prefill=True,
+            max_model_len=1024,
             max_num_batched_tokens=128,
             max_num_seqs=len(prompts),
             attention_backend="TRITON_ATTN",
