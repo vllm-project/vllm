@@ -98,17 +98,45 @@ def _describe_exit_code(exitcode: int | None) -> str:
     return str(exitcode)
 
 
-def _describe_worker_death(name: str, local_rank: int, exitcode: int | None) -> str:
-    """Render a worker death for logs, including its local device rank.
+def _describe_worker_death(name: str, device_info: str, exitcode: int | None) -> str:
+    """Render a worker death for logs, including its device binding.
 
-    The executor only knows global ranks; prepending ``local_rank`` lets an
-    operator map the dead worker back to a physical device with the backend's
-    startup binding log (e.g. ``[vllm-ascend][worker-device]``).
+    ``device_info`` is captured by the worker after ``init_device()`` (see
+    ``_describe_worker_device``), so it reflects the real physical device even
+    when ranks are remapped per node or DP shard.
     """
     return (
-        f"{name} (local_rank={local_rank}) died unexpectedly "
+        f"{name} ({device_info}) died unexpectedly "
         f"(exit code: {_describe_exit_code(exitcode)})"
     )
+
+
+def _describe_worker_device(worker: Any) -> str:
+    """Describe the device a worker bound to, for the death log.
+
+    Runs inside the worker process after ``init_device()`` so the platform's
+    logical-to-physical mapping (including DP shard offsets and
+    ``assigned_physical_gpu_ids``) is valid. Best effort: never raise.
+    """
+    try:
+        local_rank = getattr(worker.worker, "local_rank", None)
+        device = getattr(worker.worker, "device", None)
+        parts = []
+        if local_rank is not None:
+            parts.append(f"local_rank={local_rank}")
+            try:
+                physical_device = current_platform.device_id_to_physical_device_id(
+                    local_rank
+                )
+            except Exception:
+                physical_device = None
+            if physical_device is not None:
+                parts.append(f"physical_device={physical_device}")
+        if device is not None:
+            parts.append(f"device={device}")
+        return " ".join(parts) if parts else "device=unknown"
+    except Exception:
+        return "device=unknown"
 
 
 class ExceptionWithKVConnectorOutput(Exception):
@@ -442,7 +470,9 @@ class MultiprocExecutor(Executor):
                 proc.join(timeout=1.0)
             logger.error(
                 "Worker proc %s, shutting down executor.",
-                _describe_worker_death(proc.name, handle.local_rank, proc.exitcode),
+                _describe_worker_death(
+                    proc.name, handle.device_info or "device=unknown", proc.exitcode
+                ),
             )
             _self.shutdown()
             callback = _self.failure_callback
@@ -790,7 +820,6 @@ class UnreadyWorkerProcHandle:
 
     proc: BaseProcess
     rank: int
-    local_rank: int
     ready_pipe: Connection
     death_writer: Connection | None = None
 
@@ -799,7 +828,7 @@ class UnreadyWorkerProcHandle:
 class WorkerProcHandle:
     proc: BaseProcess
     rank: int
-    local_rank: int
+    device_info: str | None
     # The worker process writes to this MQ in single-node mode
     worker_response_mq: MessageQueue | None
     # This is only non empty on driver node,
@@ -814,11 +843,12 @@ class WorkerProcHandle:
         unready_handle: UnreadyWorkerProcHandle,
         worker_response_mq: MessageQueue | None,
         peer_worker_response_mqs: list[MessageQueue | None],
+        device_info: str | None = None,
     ) -> "WorkerProcHandle":
         return cls(
             proc=unready_handle.proc,
             rank=unready_handle.rank,
-            local_rank=unready_handle.local_rank,
+            device_info=device_info,
             worker_response_mq=worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
             death_writer=unready_handle.death_writer,
@@ -980,9 +1010,7 @@ class WorkerProc:
         death_reader.close()
         # Keep death_writer open in parent - when parent exits,
         # death_reader in child will get EOFError
-        return UnreadyWorkerProcHandle(
-            proc, rank, local_rank, ready_reader, death_writer
-        )
+        return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer)
 
     @staticmethod
     def wait_for_response_handle_ready(
@@ -1003,6 +1031,7 @@ class WorkerProc:
             proc_handle,
             worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
+            device_info=handles.get("device_info"),
         )
 
     @staticmethod
@@ -1170,6 +1199,7 @@ class WorkerProc:
                     "status": WorkerProc.READY_STR,
                     "handle": worker.worker_response_mq.export_handle(),
                     "peer_response_handles": worker.peer_response_handles,
+                    "device_info": _describe_worker_device(worker),
                 }
             )
 
