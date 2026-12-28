@@ -3,8 +3,14 @@
 
 import pytest
 
-from tests.v1.core.test_prefix_caching import mamba_prompt_hits
+from tests.v1.core.test_prefix_caching import (
+    _make_hybrid_kv_cache_config,
+    make_kv_cache_manager,
+    make_request,
+)
 from vllm.models.nemotron_shortcut.nvidia.gdp import GDPStateManager
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.request import RequestStatus
 
 
@@ -21,4 +27,57 @@ from vllm.v1.request import RequestStatus
     ],
 )
 def test_gdp_prompt_reuse_under_pressure(status, steps, length, expected):
-    assert mamba_prompt_hits(GDPStateManager, status, steps, length) == expected
+    init_none_hash(sha256)
+    config = _make_hybrid_kv_cache_config(512, 96, ["full", "mamba"])
+    config.kv_cache_groups[1].manager_config = GDPStateManager.config(
+        enable_prefix_caching=True,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    cache = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=64,
+        retention_interval=0,
+    )
+    pool = cache.block_pool
+
+    def prefill(name, token):
+        req = make_request(name, [token] * length, 64, sha256)
+        for size in (512, length - 512):
+            assert cache.allocate_slots(req, size)
+            _, detached = cache.take_mamba_prefill_checkpoints()
+            pool.free_blocks(detached)
+            req.num_computed_tokens += size
+            cache.new_step_starts()
+        return req
+
+    active = prefill("active", 0)
+    active.append_output_token_ids(42)
+    assert cache.allocate_slots(active, 1)
+    active.num_computed_tokens += 1
+    cache.free(prefill("other", 1))
+    for token in range(4, steps):
+        cache.new_step_starts()
+        active.append_output_token_ids(token)
+        assert cache.allocate_slots(active, 1)
+        active.num_computed_tokens += 1
+
+    active.status = status
+    # Evict during decode or after completion, leaving two of the original free blocks.
+    reclaim = pool.get_num_free_blocks() - 2
+    if active.is_finished():
+        cache.free(active)
+    pressure = pool.get_new_blocks(reclaim)
+    if not active.is_finished():
+        cache.free(active)
+    cache.new_step_starts()
+
+    def hit(length):
+        reader = make_request("reader", [0] * length + [1], 64, sha256)
+        return cache.get_computed_blocks(reader)[1]
+
+    assert (hit(length), hit(length - 96)) == expected
+    cache.free_blocks(pressure)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
