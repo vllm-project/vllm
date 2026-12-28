@@ -963,8 +963,6 @@ def test_mooncake_compile_cache_store_e2e_rocm(tmp_path, monkeypatch):
         "256",
         "--max-num-seqs",
         "1",
-        "--seed",
-        "0",
         "--kernel-config",
         json.dumps(kernel_config),
         "--model-share-config",
