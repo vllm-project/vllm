@@ -16,8 +16,8 @@ each is bit-identical to the plain path it replaces:
   are computed once instead of once per layer.
 * SDSA core: the trtllm-gen token-sparse decode kernel is launched with the
   argument list FlashInfer's Python wrapper builds for SDSA's calls, built
-  once per layer call instead of once per launch (checked against the
-  wrapper's output, bit for bit, once per process; a difference raises).
+  once per layer call instead of once per launch (tests compare it with the
+  wrapper's output bit for bit).
 * GDP prefill gates (decay -> g, b -> beta) in one Triton kernel that replays
   PyTorch's eager per-op rounding (`gdp_gates`); the key and query rows
   L2-normalised in one `l2norm_fwd` launch over one buffer; the state
@@ -37,36 +37,12 @@ from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
-
 # ---------------------------------------------------------------------------
 # SDSA core: trtllm-gen token-sparse decode launched with a prebuilt argument
 # list.
 # ---------------------------------------------------------------------------
 # device -> (SM count, PDL support, the trtllm-gen decode entry point)
 _DEVICE_INFO: dict[Any, tuple] = {}
-# Whether this process's prebuilt SDSA FMHA launch has been checked against
-# FlashInfer's call (SparseDecodeLauncher._check).
-_FMHA_CHECKED = [False]
-# Integer views of 1-, 2- and 4-byte elements, to compare outputs bit for bit.
-_BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32}
-
-
-def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
-    bits = _BITS[a.element_size()]
-    return a.dtype == b.dtype and torch.equal(a.view(bits), b.view(bits))
-
-
-def _host_may_wait() -> bool:
-    """Whether the host may wait for the GPU here: outside a CUDA graph
-    capture, with torch's sync debug mode off. vLLM's VLLM_GPU_SYNC_CHECK
-    turns that mode on only inside the forwards it checks after warm-up."""
-    return (
-        not torch.cuda.is_current_stream_capturing()
-        and torch.cuda.get_sync_debug_mode() == 0
-    )
 
 
 class SparseDecodeLauncher:
@@ -82,11 +58,7 @@ class SparseDecodeLauncher:
     multi_ctas_kv_counter_buffer=counters, sparse_top_k=top_k)` issues: the
     same kernel, the same arguments. Only the wrapper's per-call validation and
     argument assembly are skipped. The FlashInfer internals it reads are read
-    when it is built, so a release that moves them fails there. The argument
-    order is FlashInfer's own, so the process's first launch where the host
-    may wait (outside a CUDA graph capture and the GPU sync check) runs
-    FlashInfer's call too and compares the two outputs bit for bit: a
-    difference raises.
+    when it is built, so a release that moves them fails there.
     """
 
     def __init__(
@@ -101,7 +73,6 @@ class SparseDecodeLauncher:
     ) -> None:
         import flashinfer.decode as fdec
 
-        self.fdec = fdec
         self.keys, self.values = keys, values
         self.workspace, self.counters = workspace, counters
         self.top_k = top_k
@@ -135,9 +106,6 @@ class SparseDecodeLauncher:
         )
         run, template = self.run_func, self._template
         for q, o, t, n in parts:
-            if not _FMHA_CHECKED[0] and _host_may_wait():
-                self._check(q, o, t, n)
-                continue
             a = template.copy()
             a[0], a[2], a[7], a[8], a[16] = o, q, t, n, q.size(0)
             run(*a)
@@ -192,46 +160,8 @@ class SparseDecodeLauncher:
             None,  # use_fp16_softmax
         ]
 
-    def _wrapper(self, query, out, tables, lengths) -> None:
-        self.fdec.trtllm_batch_decode_with_kv_cache(
-            query,
-            (self.keys, self.values),
-            self.workspace,
-            tables,
-            lengths,
-            self.top_k,
-            bmm1_scale=self.bmm1_scale,
-            bmm2_scale=self.bmm2_scale,
-            out=out,
-            backend="trtllm-gen",
-            uses_shared_paged_kv_idx=False,
-            multi_ctas_kv_counter_buffer=self.counters,
-            sparse_top_k=self.top_k,
-        )
-
-    def _check(self, query, out, tables, lengths) -> None:
-        """FlashInfer's call into `out`, then the prebuilt argument list into
-        a copy of `out` made before it; raise unless both are bit-identical."""
-        mine = out.clone()  # rows the kernel does not write stay alike
-        self._wrapper(query, out, tables, lengths)
-        self.run_func(*self.args(query, mine, tables, lengths))
-        if not _same_bits(out, mine):
-            raise RuntimeError(
-                "SDSA FMHA: the prebuilt trtllm-gen launch does not give "
-                "FlashInfer's output bit for bit: its argument list no longer "
-                "matches the installed FlashInfer"
-            )
-        _FMHA_CHECKED[0] = True
-        logger.info(
-            "mixed fast: prebuilt SDSA FMHA launch checked against FlashInfer's "
-            "call: bit-identical"
-        )
-
     def __call__(self, query, out, tables, lengths) -> None:
-        if not _FMHA_CHECKED[0] and _host_may_wait():
-            self._check(query, out, tables, lengths)
-        else:
-            self.run_func(*self.args(query, out, tables, lengths))
+        self.run_func(*self.args(query, out, tables, lengths))
 
 
 # ---------------------------------------------------------------------------
@@ -258,14 +188,11 @@ class CakeMtpLauncher:
     plus the alignment bits the wrapper tests on base addresses. The first
     call of a key builds that launch (an error there raises), and every call
     of the key makes it: the same kernel, the same arguments, as FlashInfer
-    v0.7.6.post1's wrapper. Where the host may wait (outside a CUDA graph
-    capture and the GPU sync check), that first call also runs the launch
-    with no state writes into a copy of the output, then the wrapper's call
-    (the one that counts), and raises unless both outputs are bit-identical.
-    A key first seen inside a capture is captured through the wrapper, since
-    building the launch loads the kernel's module. Calls outside the rules
-    below go through the wrapper. The loader helpers are read when the
-    launcher is built, so a FlashInfer release that moves them fails there.
+    v0.7.6.post1's wrapper. A key first seen inside a capture is captured
+    through the wrapper, since building the launch loads the kernel's module.
+    Calls outside the rules below go through the wrapper. The loader helpers
+    are read when the launcher is built, so a FlashInfer release that moves
+    them fails there.
     """
 
     def __init__(self) -> None:
@@ -405,8 +332,6 @@ class CakeMtpLauncher:
                 # a capture.
                 return self.wrapper(**kwargs)
             entry = self.entries[key] = self._entry(kwargs)
-            if _host_may_wait():
-                return self._checked_call(entry, kwargs)
         values = self._values(
             q,
             k,
@@ -467,39 +392,6 @@ class CakeMtpLauncher:
         ]
         fn = getattr(loader.load(name, arch), record["ffi_entry"])
         return fn, plan, dict(zip(("grid_x", "grid_y", "grid_z"), grid))
-
-    def _checked_call(self, entry, kwargs):
-        """A key's first call where the host may wait: the launch with no
-        state writes into a copy of the output, then the wrapper's call (the
-        one that counts); raise unless both outputs are bit-identical."""
-        output = kwargs["output"]
-        mine = output.clone()  # rows the kernel skips stay alike
-        values = self._values(
-            kwargs["q"],
-            kwargs["k"],
-            kwargs["v"],
-            kwargs["initial_state"],
-            kwargs["A_log"],
-            kwargs["a"],
-            kwargs["dt_bias"],
-            kwargs["b"],
-            mine,
-            kwargs["initial_state_indices"],
-            kwargs["ssm_state_indices"],
-        )
-        # Read the pool, write nothing to it: the wrapper's call then reads
-        # the same states.
-        values["disable_state_update"] = 1
-        values["use_ssm_state_indices"] = 0
-        self._launch(entry, values, kwargs["q"].device.index)
-        result = self.wrapper(**kwargs)
-        if result[0] is not output or not _same_bits(output, mine):
-            raise RuntimeError(
-                "CAKE MTP: the prebuilt launch does not give FlashInfer's "
-                "output bit for bit for a call signature: it no longer "
-                "matches the installed FlashInfer"
-            )
-        return result
 
 
 # ---------------------------------------------------------------------------

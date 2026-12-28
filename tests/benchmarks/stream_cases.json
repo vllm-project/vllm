@@ -399,14 +399,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 100
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67537",
-    "got": {
-     "prompt_len": 0
-    }
-   }
   }
  },
  {
@@ -875,14 +867,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 100
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67537",
-    "got": {
-     "prompt_len": 0
-    }
-   }
   }
  },
  {
@@ -1489,14 +1473,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 100
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67537",
-    "got": {
-     "prompt_len": 0
-    }
-   }
   }
  },
  {
