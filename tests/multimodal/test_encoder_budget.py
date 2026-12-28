@@ -44,3 +44,29 @@ def test_profile_items_follow_processed_dummy(
 
     assert budget.mm_max_toks_per_item["image"] == 16384
     assert len(budget.get_dummy_encoder_profile_inputs()) == num_profile_items
+
+
+def test_embed_only_video_does_not_inflate_image_encoder_budget():
+    ctx = build_model_context(
+        MODEL,
+        model_config_kwargs={"max_model_len": 65536},
+        limit_mm_per_prompt={"image": 8, "video": 0},
+    )
+    ctx.model_config.get_multimodal_config().enable_mm_embeds = True
+    vllm_config = VllmConfig(
+        model_config=ctx.model_config,
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=2048,
+            max_num_seqs=16,
+            max_model_len=65536,
+            is_encoder_decoder=False,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    budget = MultiModalBudget(vllm_config, MULTIMODAL_REGISTRY, enable_cache=False)
+
+    assert budget.encoder_compute_budget == 16384
+    assert budget.encoder_cache_size >= 65536
+    assert budget.get_encoder_budget() == 16384
+    assert len(budget.get_dummy_encoder_profile_inputs()) == 1
+    assert "video" in budget.embed_only_modalities

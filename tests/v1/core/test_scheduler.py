@@ -11686,3 +11686,45 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_embed_only_modality_bypasses_encoder_compute_budget():
+    """Embedding-only modalities (limit=0 with enable_mm_embeds=True) occupy
+    encoder cache slots without consuming or being gated by the tower encoder
+    compute budget."""
+    scheduler = create_scheduler(
+        max_num_seqs=4,
+        max_num_batched_tokens=256,
+        enable_logging_iteration_details=True,
+    )
+    ecm = scheduler.encoder_cache_manager
+    ecm.cache_size = ecm.num_free_slots = ecm.num_freeable_slots = 128
+    # Tower compute budget fits only one 16-token image per step.
+    scheduler.max_num_encoder_input_tokens = 16
+    scheduler.embed_only_modalities = frozenset({"video"})
+
+    video_req, img_req_1, img_req_2 = create_requests(
+        num_requests=3,
+        num_tokens=80,
+        mm_hashes_list=[["vid-embed-0"], ["img-tower-1"], ["img-tower-2"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=64)],
+            [PlaceholderRange(offset=0, length=16)],
+            [PlaceholderRange(offset=0, length=16)],
+        ],
+    )
+    assert video_req.mm_features is not None
+    video_req.mm_features[0].modality = "video"
+
+    scheduler.add_request(video_req)
+    scheduler.add_request(img_req_1)
+    scheduler.add_request(img_req_2)
+
+    output = scheduler.schedule()
+    # 64-token embed-only video (> 16 compute budget) and the first 16-token
+    # tower image both schedule in the same step; the second tower image waits
+    # because the 16-token tower compute budget was consumed by img_req_1.
+    assert video_req.request_id in output.scheduled_encoder_inputs
+    assert img_req_1.request_id in output.scheduled_encoder_inputs
+    assert img_req_2.request_id not in output.scheduled_encoder_inputs
+    assert ecm.num_free_slots == 128 - 64 - 16

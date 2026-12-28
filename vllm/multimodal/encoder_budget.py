@@ -116,11 +116,14 @@ class MultiModalBudget:
             if modality in active_mm_max_toks_per_item
         }
 
-        # Encoder budget is computed from all active modalities (including
-        # embedding-only ones that need encoder cache space).
+        self.embed_only_modalities: frozenset[str] = frozenset(embed_only_modalities)
+
+        # Encoder compute budget is sized only from modalities that execute the
+        # encoder tower; embedding-only modalities still need encoder cache space.
         encoder_compute_budget, encoder_cache_size = compute_mm_encoder_budget(
             scheduler_config,
-            active_mm_max_toks_per_item,
+            tower_mm_max_toks_per_item,
+            mm_max_cache_toks_per_item=active_mm_max_toks_per_item,
         )
 
         self.encoder_compute_budget = encoder_compute_budget

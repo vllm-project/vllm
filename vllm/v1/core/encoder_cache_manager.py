@@ -490,6 +490,7 @@ class EncoderCacheManager:
 def compute_mm_encoder_budget(
     scheduler_config: "SchedulerConfig",
     mm_max_toks_per_item: Mapping[str, int],
+    mm_max_cache_toks_per_item: Mapping[str, int] | None = None,
 ) -> tuple[int, int]:
     """Compute the encoder cache budget based on the model and scheduler
     configurations for a multimodal model.
@@ -497,7 +498,10 @@ def compute_mm_encoder_budget(
     Args:
         scheduler_config: Scheduler configuration.
         mm_max_toks_per_item: The maximum number of tokens per item for each
-            non-text modality.
+            modality that executes the multimodal encoder tower.
+        mm_max_cache_toks_per_item: The maximum number of tokens per item across
+            all active modalities stored in the encoder cache (including
+            embedding-only modalities). Defaults to `mm_max_toks_per_item`.
 
     Returns:
         - Compute budget for encoder execution, measured in number of tokens
@@ -506,7 +510,10 @@ def compute_mm_encoder_budget(
             from the input sequence.
 
     """
-    if not mm_max_toks_per_item:
+    if mm_max_cache_toks_per_item is None:
+        mm_max_cache_toks_per_item = mm_max_toks_per_item
+
+    if not mm_max_toks_per_item and not mm_max_cache_toks_per_item:
         logger.warning(
             "All non-text modalities supported by the model have been "
             "explicitly disabled via limit_mm_per_prompt. Encoder cache will "
@@ -514,7 +521,15 @@ def compute_mm_encoder_budget(
         )
         return 0, 0
 
-    max_tokens_per_mm_item = max(mm_max_toks_per_item.values())
+    max_compute_tokens_per_mm_item = (
+        max(mm_max_toks_per_item.values()) if mm_max_toks_per_item else 0
+    )
+    max_cache_tokens_per_mm_item = (
+        max(mm_max_cache_toks_per_item.values()) if mm_max_cache_toks_per_item else 0
+    )
+    max_tokens_per_mm_item = max(
+        max_compute_tokens_per_mm_item, max_cache_tokens_per_mm_item
+    )
 
     if (
         scheduler_config.disable_chunked_mm_input
@@ -527,8 +542,13 @@ def compute_mm_encoder_budget(
             "max_num_batched_tokens."
         )
 
-    encoder_compute_budget = max(
-        scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item
+    encoder_compute_budget = (
+        max(
+            scheduler_config.max_num_encoder_input_tokens,
+            max_compute_tokens_per_mm_item,
+        )
+        if mm_max_toks_per_item
+        else 0
     )
     # None when a config was built without `__post_init__` resolution.
     requested_cache_size = (
@@ -536,11 +556,15 @@ def compute_mm_encoder_budget(
     )
     encoder_cache_size = max(requested_cache_size, max_tokens_per_mm_item)
     if encoder_cache_size > requested_cache_size:
+        combined_toks_per_item = {
+            **mm_max_cache_toks_per_item,
+            **mm_max_toks_per_item,
+        }
         logger.warning(
             "Raising encoder_cache_size from %d to %d tokens so one %s item fits.",
             requested_cache_size,
             encoder_cache_size,
-            max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m]),
+            max(combined_toks_per_item, key=lambda m: combined_toks_per_item[m]),
         )
 
     return encoder_compute_budget, encoder_cache_size
