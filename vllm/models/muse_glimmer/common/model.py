@@ -62,6 +62,10 @@ from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -1027,6 +1031,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         config: MuseGlimmerConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: nn.Module | None = None,
     ) -> None:
         super().__init__()
         out_hidden_size = config.out_hidden_size
@@ -1054,6 +1059,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         if self.head_dim % 4:
             raise ValueError("MuseGlimmer vision head dimension must be divisible by 4")
 
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.conv1_linear = nn.Linear(patch_dim, hidden_size, bias=False)
         self.positional_embedding_vlm = nn.Parameter(
             torch.zeros(config.pos_emb_height * config.pos_emb_width, hidden_size)
@@ -1287,6 +1293,14 @@ class MuseGlimmerVisionEncoder(nn.Module):
             offset += n
         return torch.cat(pooled_chunks, dim=0), pooled_grids
 
+    def _normalize_pixel_values(
+        self, pixel_values: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        return self.input_norm(
+            pixel_values.reshape(-1, pixel_values.shape[-1] // self.patch_temporal),
+            dtype,
+        ).view(pixel_values.shape)
+
     def _forward_chunk(
         self,
         pixel_values: torch.Tensor,
@@ -1334,7 +1348,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 sparse_seq_lens.extend(seq_lens)
             offset += grid_height * grid_width
 
-        pixel_values = pixel_values.to(device=device, dtype=dtype)
+        pixel_values = self._normalize_pixel_values(pixel_values.to(device), dtype)
         # Per group: one matmul over the whole call is not bit-identical on all GPUs.
         hidden_states = torch.cat(
             [
@@ -1923,6 +1937,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
 class MuseGlimmerForCausalLM(
     nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP, SupportsEagle3
 ):
+    supports_mm_device_do_normalize = True
+
     # Weight-name normalization. Two checkpoint conventions are supported:
     #
     #   * HF MuseGlimmer export (``convert_muse_glimmer_weights_to_hf.py``): the
@@ -2047,6 +2063,7 @@ class MuseGlimmerForCausalLM(
                     config,
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "vision_encoder"),
+                    input_norm=build_mm_input_norm(vllm_config.model_config),
                 )
                 self.vision_adapter = MuseGlimmerVisionAdapter(config)
                 self.vision_projection = nn.Linear(
