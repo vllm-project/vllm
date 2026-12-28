@@ -539,6 +539,9 @@ def test_packed_ipc_validates_handle_before_rebuilding():
         consumer.receive({"other": ()}, ["w"], [[4]], ["float32"], 16, True)
     with pytest.raises(ValueError, match="device index"):
         consumer.receive({"expected": (0,) * 6}, ["w"], [[4]], ["float32"], 16, True)
+    for handle in (None, {}):
+        with pytest.raises(ValueError, match="Missing IPC handle"):
+            consumer.receive(handle, ["w"], [[4]], ["float32"], 16, True)
     consumer.close()
 
 
