@@ -436,7 +436,7 @@ def test_inference_uses_completion_buffered_after_disconnect(
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     ports = reserve_ports(2)
-    source_id = f"127.0.0.1:{ports[0]}".encode()
+    source_peer_id = f"127.0.0.1:{ports[0]}".encode()
     target_endpoint = f"tcp://127.0.0.1:{ports[1]}".encode()
     buffered = threading.Event()
     recv = zmq.Socket.recv_multipart
@@ -448,7 +448,7 @@ def test_inference_uses_completion_buffered_after_disconnect(
         if (
             sock.getsockopt(zmq.TYPE) == zmq.ROUTER
             and sock.getsockopt(zmq.LAST_ENDPOINT) == target_endpoint
-            and frames[0] == source_id
+            and frames[0].startswith(source_peer_id + b"#")
             and msgspec.msgpack.decode(frames[-1]).get("type") == "transfer_done"
         ):
             buffered.set()
