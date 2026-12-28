@@ -1408,6 +1408,59 @@ def test_merged_lora_b_replicated_shards(
                 torch.testing.assert_close(stored, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("row_parallel", [False, True])
+def test_set_lora_checks_the_hidden_size_on_every_tp_rank(
+    default_vllm_config, dist_init, tp_size, row_parallel
+):
+    """On every TP rank, a LoRA with the layer's full sizes loads, and so does
+    one with this rank's slot sizes, like the warm-up dummy LoRA. A LoRA trained
+    on a model with a smaller hidden size is rejected. TP slicing cuts the
+    dummy's split size again, so only the size TP keeps whole is checked."""
+    hidden, inter, rank = 16, 64, 8
+    config = LoRAConfig(max_loras=1, max_lora_rank=rank, lora_dtype=torch.float32)
+    for tp_rank in range(tp_size):
+        with (
+            patch(
+                "vllm.model_executor.layers.linear.get_tensor_model_parallel_rank",
+                return_value=tp_rank,
+            ),
+            patch(
+                "vllm.model_executor.layers.linear.get_tensor_model_parallel_world_size",
+                return_value=tp_size,
+            ),
+            torch.device("cpu"),
+        ):
+            if row_parallel:  # down_proj: TP splits A's input
+                base = RowParallelLinear(inter, hidden, bias=False)
+                layer = from_layer(base, 1, config, [])
+            else:  # gate_up_proj: TP splits B's output
+                base = MergedColumnParallelLinear(hidden, [inter] * 2, bias=False)
+                layer = from_layer(base, 1, config, ["gate_proj", "up_proj"])
+
+        def lora(in_size: int, out_size: int) -> tuple:
+            a = torch.arange(rank * in_size, dtype=torch.float32).view(rank, in_size)
+            b = torch.arange(out_size * rank, dtype=torch.float32).view(out_size, rank)
+            return (a, b) if row_parallel else ([a, a], [b, b])
+
+        full = (inter, hidden) if row_parallel else (hidden, inter)
+        slot = (layer.lora_a_stacked[0].shape[-1], layer.lora_b_stacked[0].shape[-2])
+        for a, b in (lora(*full), lora(*slot)):
+            layer.set_lora(0, a, b)
+            # The hidden-size side is the one TP keeps whole.
+            if row_parallel:
+                torch.testing.assert_close(
+                    layer.lora_b_stacked[0][0, 0], b, rtol=0, atol=0
+                )
+            else:
+                torch.testing.assert_close(
+                    layer.lora_a_stacked[0][0, 0], a[0], rtol=0, atol=0
+                )
+        narrower = (inter, hidden // 2) if row_parallel else (hidden // 2, inter)
+        with pytest.raises(ValueError, match="do not match"):
+            layer.set_lora(0, *lora(*narrower))
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
 @pytest.mark.parametrize(
     "seed", list(range(VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS))

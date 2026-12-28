@@ -165,6 +165,33 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             self.lora_a_stacked[s_index][index] = 0
             self.lora_b_stacked[s_index][index] = 0
 
+    def _check_lora_slice(
+        self,
+        slice_idx: int,
+        lora_a: torch.Tensor | None,
+        lora_b: torch.Tensor | None,
+    ) -> None:
+        """Raise if A's input size or B's output size does not fit slice
+        `slice_idx`. With TP, slicing cuts a split size to this rank's window
+        whatever its length, so only the sizes TP keeps whole, the base
+        layer's full sizes, are checked."""
+        in_size = self.lora_a_stacked[slice_idx].shape[-1]
+        out_size = self.lora_b_stacked[slice_idx].shape[-2]
+        check_in = self.tp_size == 1 or in_size == self.base_layer.input_size
+        check_out = self.tp_size == 1 or out_size == self.base_layer.output_size
+        if (lora_a is None or not check_in or lora_a.shape[-1] == in_size) and (
+            lora_b is None or not check_out or lora_b.shape[0] == out_size
+        ):
+            return
+        where = f"slice {slice_idx}" if self.n_slices > 1 else "the layer"
+        a_shape = None if lora_a is None else tuple(lora_a.shape)
+        b_shape = None if lora_b is None else tuple(lora_b.shape)
+        raise ValueError(
+            f"lora_a {a_shape} and lora_b {b_shape} do not match the "
+            f"{in_size} input and {out_size} output features of {where}"
+            + (f" on tensor-parallel rank {self.tp_rank}" if self.tp_size > 1 else "")
+        )
+
     def set_lora(
         self,
         index: int,
@@ -185,6 +212,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         if self.tp_size > 1:
             lora_a = self.slice_lora_a(lora_a)
             lora_b = self.slice_lora_b(lora_b)
+        self._check_lora_slice(0, lora_a, lora_b)
 
         self.lora_a_stacked[0][index, 0, : lora_a.shape[0], : lora_a.shape[1]].copy_(
             lora_a, non_blocking=True

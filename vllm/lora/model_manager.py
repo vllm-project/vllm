@@ -393,11 +393,19 @@ class LoRAModelManager:
                 )
                 continue
 
-            module.set_lora(
-                index,
-                module_lora.lora_a,
-                module_lora.lora_b,
-            )
+            try:
+                module.set_lora(
+                    index,
+                    module_lora.lora_a,
+                    module_lora.lora_b,
+                )
+            except ValueError as e:
+                # It can never be activated, so don't keep it registered.
+                self.remove_adapter(lora_id)
+                raise ValueError(
+                    f"LoRA adapter {lora_model.id} does not fit module "
+                    f"{module_name!r}: {e}. Was it trained for another model?"
+                ) from e
             num_lora_weights_applied += 1
             logger.debug("Successfully loaded LoRA weights for module %s.", module_name)
         if num_lora_weights_applied == 0:

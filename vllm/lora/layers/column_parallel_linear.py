@@ -351,6 +351,7 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             lora_b = self.slice_lora_b(lora_b)
 
         for i in range(self.n_slices):
+            self._check_lora_slice(i, lora_a[i], lora_b[i])
             if (lora_a_i := lora_a[i]) is not None:
                 self.lora_a_stacked[i][
                     index, 0, : lora_a_i.shape[0], : lora_a_i.shape[1]

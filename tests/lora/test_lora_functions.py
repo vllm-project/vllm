@@ -3,11 +3,14 @@
 """Script to test add_lora, remove_lora, pin_lora, list_loras functions."""
 
 import json
+import shutil
 from pathlib import Path
 from typing import cast
 
 import pytest
+import regex as re
 import torch
+from safetensors.torch import load_file, save_file
 
 from vllm import RequestOutput, SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -28,6 +31,66 @@ def make_lora_request(lora_id: int):
     return LoRARequest(
         lora_name=f"{lora_id}", lora_int_id=lora_id, lora_path=LORA_MODULE_PATH
     )
+
+
+def _resized_adapter(
+    src: Path, path: Path, factor: float, targets: tuple[str, ...]
+) -> str:
+    """Copy the adapter in `src` with the layer sizes of `targets` scaled by
+    `factor`, like an adapter trained on a narrower or wider sibling model."""
+    tensors = {}
+    for name, weight in load_file(src / "adapter_model.safetensors").items():
+        if any(f".{t}." in name for t in targets):
+            dim = 1 if ".lora_A." in name else 0  # A: [rank, in], B: [out, rank]
+            size = int(weight.shape[dim] * factor)
+            if size <= weight.shape[dim]:
+                weight = weight.narrow(dim, 0, size)
+            else:
+                pad = list(weight.shape)
+                pad[dim] = size - weight.shape[dim]
+                weight = torch.cat([weight, weight.new_zeros(pad)], dim)
+        tensors[name] = weight.contiguous()
+    path.mkdir()
+    save_file(tensors, path / "adapter_model.safetensors")
+    shutil.copy(src / "adapter_config.json", path)
+    return str(path)
+
+
+def test_add_lora_rejects_adapter_of_another_width(
+    vllm_runner, tmp_path, qwen3_lora_files
+):
+    """An adapter whose layer sizes differ from the model's is rejected when it
+    is added, and the error names the module. A narrower adapter used to load
+    with no error and change only part of each layer."""
+    all_targets = ("q_proj", "k_proj", "v_proj", "o_proj")
+    all_targets += ("gate_proj", "up_proj", "down_proj")
+    cases = [
+        # (factor, resized modules, module the error must name)
+        (0.5, all_targets, "model.layers.0.self_attn.qkv_proj"),  # packed
+        (2.0, all_targets, "model.layers.0.self_attn.qkv_proj"),
+        (0.5, ("down_proj",), "model.layers.0.mlp.down_proj"),  # single slice
+    ]
+    with vllm_runner(
+        MODEL_PATH,
+        enable_lora=True,
+        max_lora_rank=LORA_RANK,
+        max_model_len=128,
+        enforce_eager=True,
+        enable_chunked_prefill=None,
+    ) as runner:
+        llm = runner.llm.llm_engine
+        for lora_id, (factor, targets, module) in enumerate(cases, 1):
+            path = _resized_adapter(
+                Path(qwen3_lora_files), tmp_path / str(lora_id), factor, targets
+            )
+            # The engine core re-raises worker errors as a plain Exception.
+            match = f"does not fit module '{re.escape(module)}'"
+            with pytest.raises(Exception, match=match):
+                llm.add_lora(LoRARequest(str(lora_id), lora_id, path))
+            assert set(llm.list_loras()) == set()
+        # The engine still loads an adapter that fits.
+        llm.add_lora(make_lora_request(len(cases) + 1))
+        assert set(llm.list_loras()) == {len(cases) + 1}
 
 
 def test_lora_functions_sync(vllm_runner):
