@@ -473,6 +473,21 @@ def bind_kv_caches(
 ) -> dict[str, Any]:
     """Bind per-layer KV cache views to the attention layers."""
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
+        if target not in kv_caches:
+            # HiSparse binds address-only readers with their source. There
+            # is no host tensor to alias, but other missing targets are errors.
+            # A device-only rebind omits host layers from forward_context.
+            layers = vllm_config.compilation_config.static_forward_context
+            source = getattr(layers.get(target), "hisparse_cache", None)
+            reader = getattr(layers[layer_name], "hisparse_cache", None)
+            if (
+                source is not None
+                and reader is not None
+                and (pool := source.runtime.host_pool) is not None
+                and pool.binding is not None
+                and reader.runtime.host_pool is pool
+            ):
+                continue
         kv_caches[layer_name] = kv_caches[target]
     bindable_caches = map_kv_caches_to_kernel_blocks(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},

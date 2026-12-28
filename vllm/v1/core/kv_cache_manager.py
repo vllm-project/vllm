@@ -5,7 +5,8 @@ import itertools
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, overload
+from math import lcm
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -37,7 +38,26 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+
 logger = init_logger(__name__)
+
+
+class BlockAllocation(NamedTuple):
+    request: Request
+    num_tokens: int
+    new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    total_computed_tokens: int
+    num_local_computed_tokens: int
+    num_tokens_main_model: int
+    num_local_computed_tokens_by_group: Sequence[int] | None
+
+
+_FinishReservation = Callable[[bool], None]
+_ReserveBlocks = Callable[
+    [BlockAllocation, bool, int, "KVConnectorBase_V1 | None"], _FinishReservation | None
+]
 
 
 @dataclass
@@ -235,6 +255,10 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        self.reserve_block_capacity: _ReserveBlocks | None = None
+        self.get_load_connector: (
+            Callable[[Request], KVConnectorBase_V1 | None] | None
+        ) = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -583,6 +607,195 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    @property
+    def supports_per_group_prefix_allocation(self) -> bool:
+        """Whether this KV layout supports asymmetric per-group local/external
+        prefix allocation."""
+        return self.num_kv_cache_groups > 1
+
+    def get_computed_blocks_per_group(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, tuple[int, ...], int]:
+        """Single-pass local prefix lookup retaining independent hits per
+        downward-closed group until external KV coverage is combined.
+
+        Does not emit `kv_cache_report_mode == "full"` events; those are
+        emitted once blocks are adopted in `allocate_slots`.
+        """
+        if not self.prefix_cache_lookup_enabled(request):
+            return (
+                self.empty_kv_cache_blocks,
+                0,
+                (0,) * self.num_kv_cache_groups,
+                0,
+            )
+        coordinator = self.coordinator
+        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        if not isinstance(coordinator, HybridKVCacheCoordinator):
+            computed_blocks, num_local, num_uncached = (
+                coordinator.find_longest_cache_hit(
+                    request.block_hashes, max_cache_hit_length, request.num_tokens
+                )
+            )
+            shared_boundary = num_local + num_uncached if num_uncached else 0
+            return (
+                self.create_kv_cache_blocks(computed_blocks),
+                num_local,
+                (num_local,) * self.num_kv_cache_groups,
+                shared_boundary,
+            )
+        computed_blocks, per_group_hits, reconciled, num_uncached = (
+            coordinator.find_longest_cache_hit_per_group_and_common(
+                request.block_hashes, max_cache_hit_length, request.num_tokens
+            )
+        )
+        shared_prefix_boundary = reconciled + num_uncached if num_uncached else 0
+        return (
+            self.create_kv_cache_blocks(computed_blocks),
+            reconciled,
+            per_group_hits,
+            shared_prefix_boundary,
+        )
+
+    def align_local_computed_tokens_per_group(
+        self,
+        local_tokens_by_group: Sequence[int],
+        block_aligned_local: int,
+    ) -> tuple[int, ...]:
+        """Round per-group local hits down to group block boundaries so an
+        external load extending past a partial tail never races CoW."""
+        return tuple(
+            (local_g - local_g % mgr.block_size)
+            if group.prefix_cacheable and mgr.is_downward_closed
+            else (block_aligned_local if group.prefix_cacheable else 0)
+            for local_g, mgr, group in zip(
+                local_tokens_by_group,
+                self.coordinator.single_type_managers,
+                self.kv_cache_config.kv_cache_groups,
+                strict=True,
+            )
+        )
+
+    def align_external_prefix_target(
+        self, target_tokens: int, local_tokens_by_group: Sequence[int]
+    ) -> int:
+        """Keep writable external tails, but never split a whole-block local hit."""
+        if target_tokens % self.coordinator.scheduler_block_size == 0:
+            return target_tokens
+
+        # Shortening the target can bring another local hit into scope.
+        # Visit longer hits first and preserve their alignment as we go.
+        whole_block_hits = (
+            (local, mgr.block_size)
+            for local, mgr in zip(
+                local_tokens_by_group,
+                self.coordinator.single_type_managers,
+                strict=True,
+            )
+            if mgr.is_downward_closed and not mgr.supports_fine_grained_hash_lookup
+        )
+        alignment = 1
+        for local, size in sorted(whole_block_hits, reverse=True):
+            if local <= target_tokens:
+                break
+            alignment = lcm(alignment, size)
+            target_tokens -= target_tokens % alignment
+        return target_tokens
+
+    def truncate_computed_blocks_for_target(
+        self,
+        blocks: KVCacheBlocks,
+        target_tokens: int | None,
+        local_tokens_by_group: Sequence[int],
+        block_hashes: Sequence[BlockHash] | None = None,
+    ) -> tuple[KVCacheBlocks, tuple[int, ...]]:
+        """Truncate per-group local hit blocks to `target_tokens` (or to each
+        group's own `local_tokens_by_group[g]` when `target_tokens is None`)
+        without mutating `blocks` or touching refcounts."""
+        truncated: list[list[KVCacheBlock]] = []
+        effective_local: list[int] = []
+        hash_bs = self.block_pool.hash_block_size
+        for gid, (group_blocks, local_g, manager, group) in enumerate(
+            zip(
+                blocks.blocks,
+                local_tokens_by_group,
+                self.coordinator.single_type_managers,
+                self.kv_cache_config.kv_cache_groups,
+                strict=True,
+            )
+        ):
+            if not group.prefix_cacheable:
+                assert not group_blocks
+                truncated.append([])
+                effective_local.append(0)
+                continue
+            if not manager.is_downward_closed:
+                if target_tokens is not None:
+                    assert local_g <= target_tokens, (
+                        f"Non-downward-closed group {gid} ({type(manager).__name__}) "
+                        f"local hit {local_g} exceeds target {target_tokens}."
+                    )
+                truncated.append(
+                    list(group_blocks[: cdiv(local_g, manager.block_size)])
+                )
+                effective_local.append(local_g)
+                continue
+            eff_g = local_g if target_tokens is None else min(local_g, target_tokens)
+            if eff_g < local_g and eff_g % manager.block_size != 0:
+                assert manager.supports_fine_grained_hash_lookup
+            blks = list(group_blocks[: cdiv(eff_g, manager.block_size)])
+            if (
+                eff_g >= hash_bs
+                and eff_g % hash_bs == 0
+                and eff_g % manager.block_size != 0
+                and blks
+                and block_hashes is not None
+                and manager.block_pool.is_block_unmaterialized(blks[-1])
+            ):
+                cached = manager.block_pool.get_cached_block(
+                    block_hashes[eff_g // hash_bs - 1], [gid]
+                )
+                if cached and not manager.block_pool.is_block_unmaterialized(cached[0]):
+                    blks[-1] = cached[0]
+            truncated.append(blks)
+            effective_local.append(eff_g)
+        return self.create_kv_cache_blocks(tuple(truncated)), tuple(effective_local)
+
+    def _emit_full_cached_block_events(
+        self,
+        request: Request,
+        new_computed_block_list: tuple[Sequence[KVCacheBlock], ...],
+        num_new_computed_tokens: int,
+        effective_local_by_group: tuple[int, ...] | None,
+    ) -> None:
+        total_hashed_tokens = (
+            len(request.block_hashes) * self.block_pool.hash_block_size
+        )
+        full_blocks = tuple(
+            list(
+                blks[
+                    : min(
+                        len(blks),
+                        total_hashed_tokens // mgr.block_size,
+                        (
+                            effective_local_by_group[gid]
+                            if effective_local_by_group is not None
+                            else num_new_computed_tokens
+                        )
+                        // mgr.block_size,
+                    )
+                ]
+            )
+            for gid, (blks, mgr) in enumerate(
+                zip(
+                    new_computed_block_list,
+                    self.coordinator.single_type_managers,
+                    strict=True,
+                )
+            )
+        )
+        self.coordinator.emit_cached_block_events(request, full_blocks)
+
     def allocate_slots(
         self,
         request: Request,
@@ -598,6 +811,9 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        num_local_computed_tokens_by_group: Sequence[int] | None = None,
+        emit_cached_block_events: bool = False,
+        is_async_external_load: bool | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -633,6 +849,19 @@ class KVCacheManager:
                 written by an async load and must not be zeroed concurrently.
             num_decode_step_tokens: Slots the first decode step adds past the
                 full sequence (1 + spec + lookahead tokens with spec decoding).
+            num_local_computed_tokens_by_group: Optional per-group local prefix
+                cache hit lengths (in tokens) when a connector plans external
+                coverage per KV cache group. `None` preserves the legacy
+                scalar `num_new_computed_tokens` allocation path.
+            emit_cached_block_events: When True (used after
+                `get_computed_blocks_per_group`), emit deferred
+                `kv_cache_report_mode == "full"` block events for the final
+                adopted local prefix blocks, even if the scheduler fell back to
+                the scalar allocation path.
+            is_async_external_load: Whether external computed tokens load
+                asynchronously (`True`) or synchronously (`False`). When
+                omitted (`None`) with positive external tokens, defaults to
+                `True` for legacy direct callers.
 
         Blocks layout:
         ```
@@ -698,34 +927,66 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
-        if new_computed_blocks is not None:
-            new_computed_block_list = new_computed_blocks.blocks
-            if self.retained_hit_group_ids:
-                # Only retain the prefix covered by the local and external hits.
-                reused = num_new_computed_tokens + num_external_computed_tokens
-                groups = list(new_computed_block_list)
-                for group_id in self.retained_hit_group_ids:
-                    manager = self.coordinator.single_type_managers[group_id]
-                    groups[group_id] = groups[group_id][
-                        : cdiv(reused, manager.block_size)
-                    ]
-                new_computed_block_list = tuple(groups)
-        else:
-            new_computed_block_list = self.empty_kv_cache_blocks.blocks
-
         # The number of computed tokens is the number of computed tokens plus
         # the new prefix caching hits
         num_local_computed_tokens = (
             request.num_computed_tokens + num_new_computed_tokens
         )
-        if num_new_computed_tokens > 0 and self.coordinator.has_unmaterialized_hit(
-            new_computed_block_list, num_local_computed_tokens
-        ):
-            return None
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
         )
+
+        effective_local_by_group: tuple[int, ...] | None = None
+        if num_local_computed_tokens_by_group is not None:
+            assert request.num_computed_tokens == 0, (
+                "num_local_computed_tokens_by_group is only valid on initial "
+                f"allocation (got num_computed_tokens={request.num_computed_tokens})."
+            )
+        if new_computed_blocks is not None:
+            if num_local_computed_tokens_by_group is not None:
+                truncated_blocks, effective_local_by_group = (
+                    self.truncate_computed_blocks_for_target(
+                        new_computed_blocks,
+                        total_computed_tokens,
+                        num_local_computed_tokens_by_group,
+                        block_hashes=request.block_hashes,
+                    )
+                )
+                new_computed_block_list = truncated_blocks.blocks
+            else:
+                new_computed_block_list = new_computed_blocks.blocks
+                if self.retained_hit_group_ids:
+                    # Only retain the prefix covered by the local and external hits.
+                    reused = num_new_computed_tokens + num_external_computed_tokens
+                    groups = list(new_computed_block_list)
+                    for group_id in self.retained_hit_group_ids:
+                        manager = self.coordinator.single_type_managers[group_id]
+                        groups[group_id] = groups[group_id][
+                            : cdiv(reused, manager.block_size)
+                        ]
+                    new_computed_block_list = tuple(groups)
+        else:
+            new_computed_block_list = self.empty_kv_cache_blocks.blocks
+            if num_local_computed_tokens_by_group is not None:
+                assert (
+                    len(num_local_computed_tokens_by_group) == self.num_kv_cache_groups
+                )
+                assert not any(num_local_computed_tokens_by_group), (
+                    "Non-zero num_local_computed_tokens_by_group requires "
+                    "new_computed_blocks."
+                )
+                effective_local_by_group = (0,) * self.num_kv_cache_groups
+
+        if (
+            num_new_computed_tokens > 0
+            or (effective_local_by_group is not None and any(new_computed_block_list))
+        ) and self.coordinator.has_unmaterialized_hit(
+            new_computed_block_list,
+            num_local_computed_tokens,
+            effective_local_by_group,
+        ):
+            return None
 
         watermark_blocks = 0
         # The watermark is applied to waiting/preempted requests only, and only
@@ -746,6 +1007,12 @@ class KVCacheManager:
             request.shared_prefix_boundary,
         )
 
+        resolved_async_external_load = (
+            (is_async_external_load if is_async_external_load is not None else True)
+            if num_external_computed_tokens > 0
+            else None
+        )
+
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
@@ -764,6 +1031,8 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
+                num_local_computed_tokens_by_group=effective_local_by_group,
+                is_async_external_load=resolved_async_external_load,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = required_blocks - (
@@ -804,6 +1073,8 @@ class KVCacheManager:
             prefill_end=prefill_end,
             num_prompt_tokens=request.num_prompt_tokens,
             reachable_boundaries=boundaries,
+            num_local_computed_tokens_by_group=effective_local_by_group,
+            is_async_external_load=resolved_async_external_load,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -825,28 +1096,77 @@ class KVCacheManager:
         ):
             return None
 
-        if (
-            new_computed_block_list is not self.empty_kv_cache_blocks.blocks
-            or num_external_computed_tokens > 0
-        ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
-            self.coordinator.allocate_new_computed_blocks(
-                request_id=request.request_id,
-                new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                skip_zeroing_group_ids=skip_zeroing_group_ids,
+        finish = None
+        if self.reserve_block_capacity is not None:
+            reserve_end = full_num_tokens if full_sequence_must_fit else 0
+            if num_external_computed_tokens:
+                reserve_end = max(reserve_end, total_computed_tokens)
+            if reserve_end:
+                reserve_end = min(
+                    reserve_end + num_decode_step_tokens, self.max_model_len
+                )
+            source = (
+                self.get_load_connector(request)
+                if num_external_computed_tokens and self.get_load_connector is not None
+                else None
             )
+            allocation = BlockAllocation(
+                request=request,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                num_local_computed_tokens_by_group=effective_local_by_group,
+            )
+            finish = self.reserve_block_capacity(
+                allocation, deficit > 0, reserve_end, source
+            )
+            if finish is None:
+                return None
+        new_blocks = None
+        try:
+            if (
+                new_computed_block_list is not self.empty_kv_cache_blocks.blocks
+                or num_external_computed_tokens > 0
+            ):
+                # Append the new computed blocks to the request blocks until now to
+                # avoid the case where the new blocks cannot be allocated.
+                self.coordinator.allocate_new_computed_blocks(
+                    request_id=request.request_id,
+                    new_computed_blocks=new_computed_block_list,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_external_computed_tokens=num_external_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    skip_zeroing_group_ids=skip_zeroing_group_ids,
+                    num_local_computed_tokens_by_group=effective_local_by_group,
+                    is_async_external_load=bool(resolved_async_external_load),
+                )
+                if (
+                    (emit_cached_block_events or effective_local_by_group is not None)
+                    and any(new_computed_block_list)
+                    and self.enable_kv_cache_events
+                    and getattr(request, "kv_cache_report_mode", "incremental")
+                    == "full"
+                ):
+                    self._emit_full_cached_block_events(
+                        request,
+                        new_computed_block_list,
+                        num_new_computed_tokens,
+                        effective_local_by_group,
+                    )
 
-        new_blocks = self.coordinator.allocate_new_blocks(
-            request.request_id,
-            num_tokens_need_slot,
-            num_tokens_main_model,
-            num_encoder_tokens,
-            reachable_boundaries=boundaries,
-        )
+            new_blocks = self.coordinator.allocate_new_blocks(
+                request.request_id,
+                num_tokens_need_slot,
+                num_tokens_main_model,
+                num_encoder_tokens,
+                reachable_boundaries=boundaries,
+            )
+        finally:
+            if finish is not None:
+                finish(new_blocks is not None)
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -1037,11 +1357,27 @@ class KVCacheManager:
         """Get the non-null block ids holding the request's KV from
         `start_token` on, in every KV cache group. Recurrent-state blocks
         before `start_token` are prefix-cache checkpoints, not later state."""
+        return KVCacheManager.get_block_ids_from_tokens(self, request_id, start_token)
+
+    def get_block_ids_from_tokens(
+        self, request_id: str, start_tokens_by_group: int | Sequence[int]
+    ) -> tuple[list[int], ...]:
+        """Get non-null block IDs from a common or per-group load start."""
+        if not isinstance(start_tokens_by_group, int):
+            assert len(start_tokens_by_group) == len(
+                self.coordinator.single_type_managers
+            )
         block_ids: list[list[int]] = []
         for manager, blocks in zip(
             self.coordinator.single_type_managers,
             self.get_blocks(request_id).blocks,
+            strict=True,
         ):
+            start_token = (
+                start_tokens_by_group
+                if isinstance(start_tokens_by_group, int)
+                else start_tokens_by_group[manager.local_hit_group_id]
+            )
             if not isinstance(manager, CrossAttentionManager):
                 # The manager's block size includes DCP sharding.
                 blocks = blocks[start_token // manager.block_size :]

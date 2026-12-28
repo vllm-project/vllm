@@ -135,6 +135,27 @@ When the prefill and decode stages use the [Generate API](../serving/online_serv
 
 A decode instance that returns text needs a tokenizer, so start it with `--enable-scale-out` and without `--tokens-only`. Prefill instances can keep `--tokens-only`.
 
+## KV load failure policy
+
+Set `kv_load_failure_policy` in `--kv-transfer-config` to end the request on
+a failed load (`"fail"`, the default) or retry with local computation
+(`"recompute"`).
+
+A connector can override the policy for an admitted load by implementing
+`get_kv_load_failure_policy(request, end_token)`. Both arguments are passed
+positionally. `end_token` is the exclusive end of the load assigned to that
+source, including any sliding window. For example, a connector can return
+`"fail"` for a required prefill handoff and `"recompute"` for an optional cache
+hit in the same batch. Returning `None` keeps the engine policy. The scheduler
+skips this hook when no external tokens are loaded (such as a lookup miss or
+full local prefix hit). Built-in connectors currently inherit the engine policy
+until they implement this hook.
+
+`MultiConnector` consults only the sources assigned to the request. For a
+range-aware load, any `"fail"` applies to the whole request. If all assigned
+sources return `"recompute"`, the request can retry locally. Other combinations
+inherit the engine policy.
+
 ## KV cache checksums
 
 Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify transferred KV blocks across prefill and decode instances.

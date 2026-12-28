@@ -170,6 +170,8 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         reachable_boundaries: Sequence[int] = (),
+        num_local_computed_tokens_by_group: Sequence[int] | None = None,
+        is_async_external_load: bool | None = None,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -197,6 +199,11 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
             reachable_boundaries: Token positions a sparse sliding-window
                 manager's cached prefix can be hit at.
+            num_local_computed_tokens_by_group: Optional per-group local hit
+                lengths for asymmetric cross-source prefix loads.
+            is_async_external_load: Whether the request has an asynchronous
+                external KV load (`True`), synchronous external load (`False`),
+                or no external load / unspecified (`None`).
 
         Returns:
             The number of blocks to allocate.
@@ -204,6 +211,11 @@ class KVCacheCoordinator(ABC):
         """
         num_blocks_to_allocate = 0
         for i, manager in enumerate(self.single_type_managers):
+            local_i = (
+                num_local_computed_tokens_by_group[manager.local_hit_group_id]
+                if num_local_computed_tokens_by_group is not None
+                else num_local_computed_tokens
+            )
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
@@ -222,7 +234,7 @@ class KVCacheCoordinator(ABC):
                     num_tokens,
                     new_computed_blocks[i],
                     total_computed_tokens,
-                    num_local_computed_tokens,
+                    local_i,
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
@@ -230,20 +242,21 @@ class KVCacheCoordinator(ABC):
                     retention_interval=self.retention_interval,
                 )
             else:
+                options = {}
+                if isinstance(manager, SparseSlidingWindowManager):
+                    options["reachable_boundaries"] = reachable_boundaries
+                if manager.needs_external_load_mode:
+                    options["is_async_external_load"] = is_async_external_load
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
                     total_computed_tokens,
-                    num_local_computed_tokens,
+                    local_i,
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
-                    **(
-                        {"reachable_boundaries": reachable_boundaries}
-                        if isinstance(manager, SparseSlidingWindowManager)
-                        else {}
-                    ),
+                    **options,
                 )
         return num_blocks_to_allocate
 
@@ -255,6 +268,8 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_local_computed_tokens_by_group: Sequence[int] | None = None,
+        is_async_external_load: bool = True,
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
@@ -268,6 +283,10 @@ class KVCacheCoordinator(ABC):
             num_tokens_main_model: The target-token end of this step.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
+            num_local_computed_tokens_by_group: Optional per-group local hit
+                lengths for asymmetric cross-source prefix loads.
+            is_async_external_load: Whether the external load runs
+                asynchronously.
 
         """
         # A running request is already tracked in num_cached_block and won't
@@ -279,25 +298,46 @@ class KVCacheCoordinator(ABC):
             assert all(len(blocks) == 0 for blocks in new_computed_blocks)
             return
 
+        total_computed_tokens = num_local_computed_tokens + num_external_computed_tokens
         # Two-phase allocation (issue #33775): first touch every group's local
         # cache-hit blocks, then allocate external blocks for every group. This
         # ensures an earlier group's external `get_new_blocks` cannot evict a
         # later group's not-yet-touched cache-hit blocks.
         for i, manager in enumerate(self.single_type_managers):
+            local_i = (
+                num_local_computed_tokens_by_group[manager.local_hit_group_id]
+                if num_local_computed_tokens_by_group is not None
+                else num_local_computed_tokens
+            )
+            assert local_i <= total_computed_tokens, (
+                f"Group {i} local hit {local_i} exceeds "
+                f"total_computed_tokens={total_computed_tokens}."
+            )
             manager.add_local_computed_blocks(
                 request_id,
                 new_computed_blocks[i],
-                num_local_computed_tokens,
-                num_external_computed_tokens,
+                local_i,
+                total_computed_tokens - local_i,
             )
         if num_external_computed_tokens > 0:
             for i, manager in enumerate(self.single_type_managers):
+                local_i = (
+                    num_local_computed_tokens_by_group[manager.local_hit_group_id]
+                    if num_local_computed_tokens_by_group is not None
+                    else num_local_computed_tokens
+                )
+                ext_i = total_computed_tokens - local_i
                 manager.allocate_external_computed_blocks(
                     request_id,
-                    num_local_computed_tokens,
-                    num_external_computed_tokens,
+                    local_i,
+                    ext_i,
                     record_for_zeroing=i not in skip_zeroing_group_ids,
                     num_tokens_main_model=num_tokens_main_model,
+                    **(
+                        {"is_async_external_load": is_async_external_load}
+                        if manager.needs_external_load_mode
+                        else {}
+                    ),
                 )
 
     def allocate_new_blocks(
@@ -504,11 +544,17 @@ class KVCacheCoordinator(ABC):
         self,
         new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
         num_local_computed_tokens: int,
+        num_local_computed_tokens_by_group: Sequence[int] | None = None,
     ) -> bool:
         """Whether adopting `new_computed_blocks` would read a block cached in
         the current step before its contents are materialized on device."""
         return any(
-            manager.has_unmaterialized_hit(blocks, num_local_computed_tokens)
+            manager.has_unmaterialized_hit(
+                blocks,
+                num_local_computed_tokens_by_group[manager.local_hit_group_id]
+                if num_local_computed_tokens_by_group is not None
+                else num_local_computed_tokens,
+            )
             for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
         )
 
@@ -761,6 +807,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             if issubclass(first.manager_cls, FullAttentionManager)
             else None
         )
+        self._downward_closed_groups = tuple(
+            g for g in self.attention_groups if g.manager_cls.is_downward_closed
+        )
+        self._non_downward_closed_groups = tuple(
+            g for g in self.attention_groups if not g.manager_cls.is_downward_closed
+        )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Largest finalized prefix a future cache hit could match."""
@@ -964,6 +1016,104 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 hit_lengths[gid] = group_hit
 
         return tuple(hit_blocks), tuple(hit_lengths)
+
+    def find_longest_cache_hit_per_group_and_common(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...], int, int]:
+        """Single-pass per-group lookup + reconciled common boundary.
+
+        Downward-closed groups are evaluated independently per group ID;
+        non-downward-closed groups are reconciled via fixed-point search so
+        their hits are never sliced unsafely.
+        """
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
+        num_groups = len(self.kv_cache_config.kv_cache_groups)
+        hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
+        hit_lengths: list[int] = [0] * num_groups
+        downward_closed_min: int | None = None
+        longest_hit_length = 0
+
+        for manager_config, block_size, group_ids in self._downward_closed_groups:
+            manager_cls = manager_config.manager_cls
+            for gid in group_ids:
+                manager = self.single_type_managers[gid]
+                blocks, group_hit = manager_cls.find_longest_cache_hit(
+                    block_hashes=block_hashes,
+                    max_length=max_cache_hit_length,
+                    kv_cache_group_ids=[gid],
+                    block_pool=manager.block_pool,
+                    block_size=block_size,
+                    manager_config=manager_config,
+                    alignment_tokens=self._cache_hit_alignment_tokens,
+                    dcp_world_size=manager.dcp_world_size,
+                    num_request_tokens=num_request_tokens,
+                )
+                hit_blocks[gid] = blocks[0]
+                hit_lengths[gid] = group_hit
+                longest_hit_length = max(longest_hit_length, group_hit)
+                downward_closed_min = (
+                    group_hit
+                    if downward_closed_min is None
+                    else min(downward_closed_min, group_hit)
+                )
+
+        if not self._non_downward_closed_groups:
+            return (
+                tuple(hit_blocks),
+                tuple(hit_lengths),
+                downward_closed_min or 0,
+                0,
+            )
+
+        hit_length = (
+            downward_closed_min
+            if downward_closed_min is not None
+            else max_cache_hit_length
+        )
+        while True:
+            curr_hit_length = hit_length
+            for (
+                manager_config,
+                block_size,
+                group_ids,
+            ) in self._non_downward_closed_groups:
+                manager = self.single_type_managers[group_ids[0]]
+                blocks, curr_hit_length = (
+                    manager_config.manager_cls.find_longest_cache_hit(
+                        block_hashes=block_hashes,
+                        max_length=curr_hit_length,
+                        kv_cache_group_ids=group_ids,
+                        block_pool=manager.block_pool,
+                        block_size=block_size,
+                        manager_config=manager_config,
+                        alignment_tokens=self._cache_hit_alignment_tokens,
+                        dcp_world_size=manager.dcp_world_size,
+                        num_request_tokens=num_request_tokens,
+                    )
+                )
+                for gid, blks in zip(group_ids, blocks):
+                    hit_blocks[gid] = blks
+                longest_hit_length = max(longest_hit_length, curr_hit_length)
+            if curr_hit_length >= hit_length:
+                break
+            hit_length = curr_hit_length
+            if len(self._non_downward_closed_groups) == 1:
+                break
+
+        for _, _, group_ids in self._non_downward_closed_groups:
+            for gid in group_ids:
+                hit_lengths[gid] = hit_length
+
+        return (
+            tuple(hit_blocks),
+            tuple(hit_lengths),
+            hit_length,
+            max(longest_hit_length - hit_length, 0),
+        )
 
 
 def get_kv_cache_coordinator(

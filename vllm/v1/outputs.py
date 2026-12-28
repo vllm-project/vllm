@@ -88,6 +88,56 @@ class LogprobsLists(NamedTuple):
             starts,
         )
 
+    @staticmethod
+    def append_requests(
+        packed: "LogprobsLists | None",
+        rows: list[tuple[int, "LogprobsLists"]],
+        num_outputs: int,
+    ) -> "LogprobsLists":
+        """Append request slices in output order after the last packed request."""
+        if not rows:
+            assert packed is not None
+            return packed
+        parts: list[LogprobsLists] = []
+        starts: list[int] = []
+        size = 0
+        if packed is not None:
+            cu = packed.cu_num_generated_tokens
+            size = len(packed.logprobs)
+            first = rows[0][0]
+            assert cu is not None and cu[first] == size
+            starts = cu[:first]
+            parts.append(packed)
+        for output_idx, row in rows:
+            assert len(starts) <= output_idx < num_outputs
+            starts.extend([size] * (output_idx + 1 - len(starts)))
+            size += len(row.logprobs)
+            parts.append(row)
+        starts.extend([size] * (num_outputs - len(starts)))
+        if len(parts) == 1:
+            return parts[0]._replace(cu_num_generated_tokens=starts)
+
+        # Different sampling batches can have different top-k widths. Pad
+        # directly in the destination, as in concat_logprob_stashes.
+        width = max(p.logprobs.shape[1] for p in parts)
+
+        def stack(arrays: list[np.ndarray], fill: float) -> np.ndarray:
+            out = np.empty((size, width), dtype=np.result_type(*arrays))
+            start = 0
+            for array in arrays:
+                end = start + len(array)
+                out[start:end, : array.shape[1]] = array
+                out[start:end, array.shape[1] :] = fill
+                start = end
+            return out
+
+        return LogprobsLists(
+            stack([p.logprob_token_ids for p in parts], 0),
+            stack([p.logprobs for p in parts], -np.inf),
+            np.concatenate([p.sampled_token_ranks for p in parts]),
+            starts,
+        )
+
 
 class SamplingMaskLists(NamedTuple):
     """CSR sampling masks; a request slice may contain multiple positions."""

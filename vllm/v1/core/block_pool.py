@@ -728,6 +728,7 @@ class BlockPool:
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+                    block.alloc_gen += 1
                     self.metrics_collector.on_block_allocated(block)
             else:
                 for block in ret:
@@ -736,10 +737,12 @@ class BlockPool:
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+                    block.alloc_gen += 1
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
+                block.alloc_gen += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         # Return blocks in ascending block_id order so P/D KV transfers

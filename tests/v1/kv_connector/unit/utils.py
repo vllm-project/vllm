@@ -96,10 +96,13 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    connector.supports_per_group_prefix_lookup = False
     connector.get_loaded_kv_cache_group_ids.return_value = (0,)
     connector.get_loaded_kv_cache_group_ids_for_prefix.side_effect = (
         lambda request, end_token: connector.get_loaded_kv_cache_group_ids(request)
     )
+    connector.get_kv_load_failure_policy.return_value = None
+    connector.get_max_recompute_tokens.return_value = None
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )
@@ -126,6 +129,9 @@ def assert_scheduler_empty(scheduler: Scheduler):
     assert not scheduler._kv_fetch_stages
     assert not any(scheduler._kv_fetch_counts.values())
     assert not scheduler._aborted_kv_loads
+    assert not scheduler._kv_load_policies
+    assert not scheduler._sync_kv_loads
+    assert not scheduler._kv_admission_error_reqs
 
     # EncoderCacheManager.
     assert len(scheduler.encoder_cache_manager.freed) == 0
