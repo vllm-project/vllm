@@ -288,18 +288,6 @@ def hash_rope_parameters(model_config: ModelConfig) -> str:
     return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
 
 
-def _safetensors_header(path: str) -> bytes:
-    """Return the raw safetensors header (length prefix + JSON) of a file.
-
-    The header carries tensor names, dtypes, shapes and byte offsets, so it is
-    a content fingerprint of the shard without reading any weight bytes.
-    """
-    with open(path, "rb") as f:
-        size_bytes = f.read(8)
-        (header_len,) = struct.unpack("<Q", size_bytes)
-        return size_bytes + f.read(header_len)
-
-
 _TENSOR_HEAD_BYTES = 1024
 # Bounded concurrency for the sampled reads. On NFS each pread costs one RPC
 # RTT, so sequential sampling of a K3-scale checkpoint (~70k tensors) would
@@ -311,7 +299,7 @@ _FINGERPRINT_READ_WORKERS = 32
 def _mix_safetensors_fingerprint(
     path: str, hasher: Any, pool: ThreadPoolExecutor
 ) -> None:
-    """Mix one shard's layout and sampled weight bytes into ``hasher``.
+    """Mix one shard's layout and sampled weight bytes into `hasher`.
 
     The header carries tensor names, dtypes, shapes and offsets but no weight
     values, so hashing it alone gives a base model and its fine-tune the same
@@ -319,7 +307,7 @@ def _mix_safetensors_fingerprint(
     value-only changes within that region at the cost of one small read per
     tensor, and stays stable for byte-identical copies in different
     directories. The reads go
-    through ``pool`` but are mixed in sorted-name order, so the digest is
+    through `pool` but are mixed in sorted-name order, so the digest is
     identical to sequential sampling.
     """
     hasher.update(str(os.path.getsize(path)).encode())
