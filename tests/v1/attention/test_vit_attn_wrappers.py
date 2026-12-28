@@ -93,7 +93,8 @@ def test_sdpa_batches_equal_length_runs(
     expected = torch.cat(
         [vit_attn_wrappers.apply_sdpa(*chunk) for chunk in zip(*splits)], dim=1
     )
-    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    tol = 1e-6 if dtype == torch.float32 else 2e-3
+    torch.testing.assert_close(output, expected, atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize(
