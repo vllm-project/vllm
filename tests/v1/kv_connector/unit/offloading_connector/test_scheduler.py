@@ -873,6 +873,7 @@ FINAL_SWA_TAIL_WINDOW = 16
 def _make_final_swa_tail_scheduler(
     blocks_per_chunk: int = 1,
     retention_interval: int | None = None,
+    swa_dcp_sharded: bool = True,
     **parallel_kwargs: int,
 ) -> OffloadingConnectorScheduler:
     """Full attention with 36-token blocks next to a 4-token SWA group with a
@@ -910,6 +911,7 @@ def _make_final_swa_tail_scheduler(
                     head_size=1,
                     dtype=torch.float32,
                     sliding_window=FINAL_SWA_TAIL_WINDOW,
+                    dcp_sharded=swa_dcp_sharded,
                 ),
             ),
         ],
@@ -954,6 +956,7 @@ def _final_swa_tail_store_block_ids(
     reuse_while_running: bool,
     reuse: bool,
     retention_interval: int | None = None,
+    swa_dcp_sharded: bool = True,
 ) -> tuple[list[int], list[int]]:
     """Run a 1200-token request until it computed num_computed_tokens, and
     finish it.
@@ -970,10 +973,11 @@ def _final_swa_tail_store_block_ids(
     """
     prompt_tokens = 1200
     scheduler = _make_final_swa_tail_scheduler(
-        blocks_per_chunk, retention_interval, **parallel_kwargs
+        blocks_per_chunk, retention_interval, swa_dcp_sharded, **parallel_kwargs
     )
     full_config, swa_config = scheduler.config.kv_group_configs
     request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
+    request.status = RequestStatus.RUNNING
     num_tokens = max(prompt_tokens, num_computed_tokens + 1)
     full_block_ids = list(range(1, cdiv(num_tokens, full_config.tokens_per_block) + 1))
     swa_block_ids = list(
@@ -9892,6 +9896,71 @@ def test_swa_lookup_matches_stored_replay_tail(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("lookahead", [0, 6])
+def test_offload_swa_decode_window_reuse_before_store(lookahead: int):
+    """The first window can lose a page before its store or its last hash."""
+    scheduler = _make_final_swa_tail_scheduler(retention_interval=0)
+    scheduler.num_hash_lookahead_tokens = lookahead
+    scheduler.config = scheduler.config._replace(num_hash_lookahead_tokens=lookahead)
+    request = _make_real_partial_tail_request(scheduler, "req", 32)
+    request.status = RequestStatus.RUNNING
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([1, 2], list(range(10, 21))), 32)
+    scheduler.build_connector_meta(output)
+
+    prepare = _as_mock(scheduler.manager.prepare_store)
+    accept = prepare.side_effect
+    prepare.side_effect = lambda *args, **kwargs: None
+    request.append_output_token_ids([1] * 5)
+    request.num_computed_tokens = 36
+    decode = SchedulerOutput.make_empty()
+    decode.num_scheduled_tokens["req"] = 1
+    scheduler.build_connector_meta(decode)
+    if lookahead:
+        prepare.assert_not_called()
+    else:
+        prepare.assert_called_once()
+
+    # At 40 tokens Core can reuse block 15, the first page of [20, 36).
+    request.append_output_token_ids([2] * 4)
+    request.num_computed_tokens = 40
+    reuse = SchedulerOutput.make_empty()
+    reuse.new_block_ids_to_zero = [15]
+    scheduler.build_connector_meta(reuse)
+
+    # Six-token lookahead only produces the key at 36 after token 42.
+    request.append_output_token_ids(3)
+    request.num_computed_tokens = 41
+    prepare.side_effect = accept
+    request.status = RequestStatus.FINISHED_STOPPED
+    scheduler.request_finished(request, ([],))
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    meta = scheduler.build_connector_meta(finish)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    (job,) = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1]
+
+
+@pytest.mark.cpu_test
+def test_offload_swa_decode_window_replicated_under_dcp():
+    _, stored = _final_swa_tail_store_block_ids(
+        1,
+        {"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
+        RequestStatus.FINISHED_STOPPED,
+        1240,
+        reuse_while_running=False,
+        reuse=False,
+        retention_interval=0,
+        swa_dcp_sharded=False,
+    )
+    # The full-attention group aligns to 72 tokens, SWA still uses four.
+    end = FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 1224 // FINAL_SWA_TAIL_SWA_BLOCK
+    assert stored == list(range(end - 4, end))
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("reuse_while_running", [False, True])
 def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool):
     # Decode stops at 1240. A hit at 1224 needs the four preceding blocks.
@@ -9906,13 +9975,30 @@ def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_offload_swa_decode_window_on_stop(request_runner, async_scheduling: bool):
+@pytest.mark.parametrize(
+    "sparse,preempt", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_offload_swa_decode_window_on_stop(
+    request_runner, async_scheduling: bool, sparse: bool, preempt: bool
+):
     """A short prompt crosses the first reusable boundary during decode."""
+    groups = _full_and_swa_groups(16, 4, sliding_window=8)
+    if sparse:
+        groups[1] = make_kv_cache_group(
+            ["conv"],
+            SparseSlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+                sliding_window=8,
+                max_in_flight_steps=2,
+            ),
+        )
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=32,
         async_scheduling=async_scheduling,
-        kv_cache_groups=_full_and_swa_groups(16, 4, sliding_window=8),
+        kv_cache_groups=groups,
         retention_interval=0,
     )
     runner.manager.prepare_store.side_effect = store_missing()
@@ -9921,7 +10007,13 @@ def test_offload_swa_decode_window_on_stop(request_runner, async_scheduling: boo
     runner.new_request(token_ids=prompt)
     # At 18 computed tokens the reader can resume at 16. It needs [8, 16).
     blocks = ((0, 0), (1, 2), (1, 3))
-    runner.run(decoded_tokens=output + [EOS_TOKEN_ID], expected_stored=blocks)
+    remaining = output
+    if preempt:
+        runner.run(decoded_tokens=output[:2])
+        assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+        assert runner.scheduler.requests["0"].num_preemptions == 1
+        remaining = output[2:]
+    runner.run(decoded_tokens=remaining + [EOS_TOKEN_ID], expected_stored=blocks)
 
     runner.scheduler.reset_prefix_cache()
     runner.manager.lookup.side_effect = lambda keys, ctx: [

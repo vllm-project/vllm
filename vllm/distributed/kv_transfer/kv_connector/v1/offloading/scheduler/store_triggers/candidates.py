@@ -20,7 +20,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+    SparseSlidingWindowManager,
+)
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -46,7 +49,8 @@ class StoreCandidates(NamedTuple):
     positions: list[int]
     # the chunk of each key
     key_chunks: list[KeyChunk]
-    # (start_chunk_idx, end_chunk_idx) of each group
+    # One (start, end) per group, even when it offers no keys. The handler
+    # advances its cursor to end after applying any retry cuts.
     group_ranges: list[tuple[int, int]]
 
 
@@ -77,6 +81,8 @@ def select_store_candidates(
     blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
     finished = req.is_finished()
+    # ON_HIT can drain after finish, but only within the original hit.
+    revisit_tail = finished and num_hit_tokens is None
 
     if num_hit_tokens is not None:
         # A preempted request has no computed tokens, and its block ids are stale.
@@ -119,23 +125,20 @@ def select_store_candidates(
             group_config, group_state, num_offloadable_tokens
         )
 
+        # Only a finished request can revisit chunks below the cursor.
+        if not finished and num_chunks <= stored_chunk_idx:
+            group_store_ranges.append((stored_chunk_idx, num_chunks))
+            continue
+
         start_chunk_idx = stored_chunk_idx
         prompt_horizon_chunks = (
             prompt_offloadable_tokens // group_config.tokens_per_chunk
         )
-        final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
         decode_tail = None
-        if req.is_finished() and config.retention_interval == 0:
+        if revisit_tail and config.retention_interval == 0:
             decode_tail = _decode_window(config, req_status, config_group_idx)
-            if decode_tail:
+            if decode_tail is not None:
                 start_chunk_idx = min(start_chunk_idx, decode_tail.start)
-        reconsider_final_swa_tail = (
-            num_hit_tokens is None
-            and finished
-            and num_chunks != prompt_horizon_chunks
-            and config.retention_interval is None
-            and final_swa_alignment_blocks is not None
-        )
         if config.retention_interval is not None:
             store_horizon_chunks = None
         elif num_hit_tokens is not None or finished:
@@ -146,14 +149,17 @@ def select_store_candidates(
             # An active decode frontier is not a final request
             # boundary. Only fixed alignment tails are reachable.
             store_horizon_chunks = None
-        if reconsider_final_swa_tail:
-            assert final_swa_alignment_blocks is not None
-            start_chunk_idx = min(
-                start_chunk_idx,
-                _segment_start_chunk(
-                    blocks_per_chunk, final_swa_alignment_blocks, num_chunks
-                ),
-            )
+        if (
+            revisit_tail
+            and config.retention_interval is None
+            and num_chunks != prompt_horizon_chunks
+        ):
+            alignment = _final_swa_alignment_blocks(config, group_config)
+            if alignment is not None:
+                start_chunk_idx = min(
+                    start_chunk_idx,
+                    _segment_start_chunk(blocks_per_chunk, alignment, num_chunks),
+                )
         group_store_ranges.append((start_chunk_idx, num_chunks))
 
         if group_config.requires_cow_source or num_chunks <= start_chunk_idx:
@@ -440,7 +446,8 @@ def iter_store_chunks(
     )
 
     if block_mask is not None and decode_tail:
-        # The resume window is already in this group's one-block chunks.
+        # A replicated SWA group uses its own block span. Passing a token
+        # boundary through the global DCP multiplier would mark the wrong blocks.
         for idx in decode_tail:
             block_mask[idx - start_chunk_idx] = True
 
@@ -506,41 +513,51 @@ def _reachable_store_block_mask(
 
 
 def _decode_window(
-    config: SchedulerOffloadConfig, req_status: RequestOffloadState, group_idx: int
+    config: SchedulerOffloadConfig,
+    req_status: RequestOffloadState,
+    group_idx: int,
 ) -> range | None:
-    """The SWA chunks a reader needs at the last confirmed decode boundary."""
+    """Bound the running reuse scan and identify the window to store at finish."""
     group = config.kv_group_configs[group_idx]
     req = req_status.req
     if (
         config.offload_prompt_only
         or config.blocks_per_chunk != 1
-        or group.manager_cls is not SlidingWindowManager
+        or group.manager_cls not in (SlidingWindowManager, SparseSlidingWindowManager)
         or req.resumable
-        or req.num_preemptions
-    ):
-        return None
-    if req.is_finished() and req.status not in (
-        RequestStatus.FINISHED_STOPPED,
-        RequestStatus.FINISHED_LENGTH_CAPPED,
-        RequestStatus.FINISHED_REPETITION,
     ):
         return None
     alignment = _final_swa_alignment_blocks(config, group)
     if alignment is None:
         return None
-    # A speculative step can have allocated and keyed unconfirmed positions.
-    confirmed = max(0, req.num_computed_tokens - req.num_in_flight_tokens)
-    limit = req_status.num_offloadable_tokens(
-        min(confirmed, _committed_num_tokens(req))
-    )
+    running = req.status is RequestStatus.RUNNING
+    if not running and req.status not in (
+        RequestStatus.FINISHED_STOPPED,
+        RequestStatus.FINISHED_LENGTH_CAPPED,
+        RequestStatus.FINISHED_REPETITION,
+    ):
+        return None
+    # A declined store can leave the cursor inside the first window. Follow
+    # confirmed, keyed KV even if the cursor has not crossed that boundary.
+    confirmed = req.num_computed_tokens - req.num_in_flight_tokens
+    limit = min(confirmed, req.num_tokens - 1)
+    if req_status.max_offload_tokens is not None:
+        limit = min(limit, req_status.max_offload_tokens)
     state = req_status.group_states[group_idx]
     chunks = req_status.storable_chunks(group, state, limit)
     end = chunks - chunks % alignment
-    window = group.load_window_size_in_chunks(end * group.tokens_per_chunk)
+    if end <= 0:
+        if not running or limit < alignment * group.tokens_per_chunk:
+            return None
+        # Core can release the first window before lookahead supplies its
+        # last hash. Watch those pages now, but never store an unkeyed tail.
+        end = alignment
+    # An aligned hit has no right padding.
+    window = group.sliding_window_size_in_chunks
     assert window is not None
     tail = range(max(0, end - window), end)
     # A resume needs the whole window, including any pages below the cursor.
-    if req.is_finished() and (
+    if not running and (
         end * group.tokens_per_chunk <= req.num_prompt_tokens
         or not all(state.block_ids[i] for i in tail)
     ):
