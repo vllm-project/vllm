@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.model_executor.layers.pooler.activations import (
     LambdaPoolerActivation,
     PoolerClassify,
@@ -63,6 +64,14 @@ class TestPoolerNormalize:
         for t in out:
             norm = torch.linalg.norm(t, dim=-1)
             assert torch.allclose(norm, torch.ones(1), atol=1e-5)
+
+    def test_batch_invariant_fp16_does_not_overflow(self, monkeypatch):
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        x = torch.full((2, 1024), 16.0, dtype=torch.float16)  # L2 norm 512
+        out = PoolerNormalize()(x)
+        assert out.dtype == torch.float16
+        norms = torch.linalg.norm(out.float(), dim=-1)
+        assert torch.allclose(norms, torch.ones(2), atol=1e-3)
 
 
 # ---------------------------------------------------------------------------
