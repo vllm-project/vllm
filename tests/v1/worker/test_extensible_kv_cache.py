@@ -1123,7 +1123,7 @@ def test_adaptive_verification_profiles_against_the_final_cache(
 @requires_vmm_device
 @pytest.mark.parametrize(
     "max_num_batched_tokens",
-    # 512 < 256 seqs * (3 drafts + 1 bonus): the token budget caps the profile.
+    # 256 seqs * (3 drafts + 1 bonus) = 1024: with and without larger steps.
     [8192, 512],
 )
 def test_adaptive_verification_profile_fits_the_reserve(
