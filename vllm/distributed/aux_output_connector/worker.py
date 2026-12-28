@@ -244,6 +244,8 @@ class _WorkerRequestState:
     pending_blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)
     capture_cursor: int | None = None
     buffer_start: int = 0
+    # Unemitted rows before `buffer_start`; their block is never published.
+    head_rows: list[np.ndarray] = field(default_factory=list)
     scheduled_cursor: int = 0
     emit_cursor: int = 0
     pending_outputs: int = 0
@@ -689,6 +691,8 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 capture_start = capture_cursor
 
             skip = max(state.buffer_start - capture_start, 0)
+            if skip:
+                state.head_rows.append(rows[:skip].copy())
 
             emit_start = state.emit_cursor
             # Complete blocks without keys remain pending until a hash update.
@@ -706,6 +710,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         emit_start, rows[emit_start - capture_start :].copy()
                     )
                     state.emit_cursor = token_end
+                    state.head_rows.clear()
                 else:
                     materialize_outputs.append((request_id, emit_start, token_end))
 
@@ -714,28 +719,37 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
         for request_id, emit_start, token_end in materialize_outputs:
             state = self._requests[request_id]
+            parts = []
+            read_start = emit_start
+            if state.head_rows:
+                head = np.concatenate(state.head_rows)
+                state.head_rows.clear()
+                head_end = min(token_end, state.buffer_start)
+                head_start = head_end - len(head)
+                if head_start <= emit_start < head_end:
+                    parts.append(head[emit_start - head_start :])
+                    read_start = head_end
             stored_end = (
                 min(token_end // block_size, len(state.aux_output_keys)) * block_size
             )
-            if emit_start < stored_end:
-                first_block = emit_start // block_size
+            if read_start < stored_end:
+                first_block = read_start // block_size
                 stored = materialize_routed_experts(
                     store,
                     state.aux_output_keys[first_block : stored_end // block_size],
                     shape_per_token=buffer.shape_per_token,
                     dtype=buffer.dtype,
                 )
-                local_start = emit_start % block_size
-                rows = stored[local_start : local_start + stored_end - emit_start]
-                if stored_end < token_end:
-                    suffix = buffer.read(
-                        request_id, stored_end, token_end, state.pending_blocks
-                    )
-                    rows = np.concatenate((rows, suffix))
-            else:
-                rows = buffer.read(
-                    request_id, emit_start, token_end, state.pending_blocks
+                local_start = read_start % block_size
+                parts.append(
+                    stored[local_start : local_start + stored_end - read_start]
                 )
+                read_start = stored_end
+            if read_start < token_end:
+                parts.append(
+                    buffer.read(request_id, read_start, token_end, state.pending_blocks)
+                )
+            rows = parts[0] if len(parts) == 1 else np.concatenate(parts)
             outputs[request_id] = AuxRequestOutput(emit_start, rows)
             state.emit_cursor = token_end
         return outputs
