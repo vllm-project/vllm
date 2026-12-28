@@ -764,6 +764,9 @@ class RemoteOpenAIServer(RemoteVLLMServer):
         # the current process might initialize cuda,
         # to be safe, we should use spawn method
         env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # Keep the Rust frontend off transparent huge pages: on CI hosts with
+        # fragmented memory, faulting them in can stall it for minutes.
+        env.setdefault("MIMALLOC_ALLOW_THP", "0")
         if env_dict is not None:
             env.update(env_dict)
         _sanitize_pythonpath_env(env)

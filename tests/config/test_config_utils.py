@@ -6,6 +6,7 @@ import socket
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from unittest.mock import patch
 
 import huggingface_hub
 import huggingface_hub.constants as hf_constants
@@ -20,6 +21,7 @@ from vllm.config import (
     FaultToleranceConfig,
     KernelConfig,
     LoRAConfig,
+    ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -37,6 +39,7 @@ from vllm.config.utils import (
     normalize_value,
 )
 from vllm.engine.arg_utils import get_kwargs
+from vllm.transformers_utils.repo_utils import hf_api
 
 # Helpers
 
@@ -445,6 +448,15 @@ def test_model_config_hash_ignores_renderer_and_quantization_validation():
     assert key(dtype="float16", renderer_num_workers=4) == base_hash
     assert key(dtype="float16", allow_deprecated_quantization=True) == base_hash
     assert key(dtype="float32") != base_hash
+
+
+def test_model_config_hash_ignores_hub_errors():
+    """A Hub error while resolving the revision must not change the key, or the
+    next start with a reachable Hub misses the compile cache."""
+    resolved = ModelConfig("Qwen/Qwen3-0.6B")
+    with patch.object(hf_api(), "resolve_revision", side_effect=OSError("Hub down")):
+        unresolved = ModelConfig("Qwen/Qwen3-0.6B")
+    assert hash_config(unresolved) == hash_config(resolved)
 
 
 def test_parallel_config_hash_ignores_timeouts_and_recovery_policy():

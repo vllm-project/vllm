@@ -1030,6 +1030,7 @@ class NixlBaseConnectorWorker:
         self._group_spec_types = tuple(
             get_representative_spec_type(g) for g in global_transfer_groups
         )
+        self._group_dcp_sharded = tuple(g.dcp_sharded for g in global_transfer_groups)
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
