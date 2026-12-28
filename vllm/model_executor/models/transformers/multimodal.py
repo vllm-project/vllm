@@ -1142,6 +1142,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             image_sizes = [image_items.get_image_size(i) for i in range(len(images))]
             sizes["image_sizes"] = [(size.height, size.width) for size in image_sizes]
         hf_processor = self.info.get_hf_processor(**mm_kwargs)
+        # e.g. MiniCPM-V 4.6's processor cannot count
+        if not hasattr(hf_processor, "_get_num_multimodal_tokens"):
+            return
         try:
             if videos:
                 sizes["video_sizes"] = self._get_video_sizes(

@@ -356,3 +356,12 @@ def test_media_over_max_model_len_rejected(
     with pytest.raises(VLLMValidationError, match="images and videos alone need"):
         process(2)
     mm_processor.get_dummy_mm_inputs({modality: 2})
+
+
+def test_processor_that_cannot_count_is_not_rejected(monkeypatch):
+    """MiniCPM-V 4.6's processor has no `_get_num_multimodal_tokens`."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model="Qwen/Qwen2.5-VL-3B-Instruct", model_impl="transformers")
+    )
+    monkeypatch.setattr(mm_processor.info, "get_hf_processor", lambda **_: object())
+    mm_processor._validate_num_mm_tokens({"images": [IMAGE]}, {})
