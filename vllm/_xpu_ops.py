@@ -24,6 +24,7 @@ if _DEEPKLOX_AVAILABLE:
         causal_conv1d_prepare_weight as _deepklox_prepare_conv_weight,
     )
     from deepklox import causal_conv1d_update as _deepklox_causal_conv1d_update
+    from deepklox import causal_conv1d_varlen as _deepklox_causal_conv1d_varlen
     from deepklox import (
         causal_conv1d_varlen_update as _deepklox_causal_conv1d_varlen_update,
     )
@@ -51,7 +52,7 @@ if _DEEPKLOX_AVAILABLE:
     from deepklox import hc_head_fused as _hc_head_fused
     from deepklox import kda_decode as _deepklox_kda_decode
     from deepklox import kda_mtp as _deepklox_kda_mtp
-    from deepklox import kda_prefill_with_conv as _deepklox_kda_prefill_with_conv
+    from deepklox import kda_prefill as _deepklox_kda_prefill
     from deepklox import (
         kpool_compress_prefill_and_write_cache as _kpool_compress_prefill,
     )
@@ -93,7 +94,8 @@ else:
     _deepklox_sparse_mqa_meta = None  # type: ignore[assignment]
     _deepklox_kda_decode = None  # type: ignore[assignment]
     _deepklox_kda_mtp = None  # type: ignore[assignment]
-    _deepklox_kda_prefill_with_conv = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_varlen = None  # type: ignore[assignment]
+    _deepklox_kda_prefill = None  # type: ignore[assignment]
     _kpool_compress_prefill = None  # type: ignore[assignment]
     _kpool_decode_update = None  # type: ignore[assignment]
     _kpool_expand_pools = None  # type: ignore[assignment]
@@ -1351,9 +1353,60 @@ class xpu_ops:
         return _deepklox_kda_mtp(*args, **kwargs)
 
     @staticmethod
-    def kda_prefill_with_conv(*args, **kwargs):
-        assert _deepklox_kda_prefill_with_conv is not None
-        return _deepklox_kda_prefill_with_conv(*args, **kwargs)
+    def kda_prefill_with_conv(
+        qkv,
+        g,
+        beta,
+        cu_seqlens,
+        A_log,
+        dt_bias,
+        conv_weight_tap_major,
+        conv_state,
+        has_initial_state,
+        recurrent_state,
+        state_indices,
+        *,
+        lower_bound=None,
+        v_conv_weight_tap_major=None,
+        out=None,
+        **kwargs,
+    ):
+        assert _deepklox_causal_conv1d_varlen is not None
+        assert _deepklox_kda_prefill is not None
+        num_heads, head_dim = dt_bias.shape
+        proj_size = num_heads * head_dim
+        q_conv, k_conv, v_conv = _deepklox_causal_conv1d_varlen(
+            qkv.split(proj_size, dim=-1),
+            conv_weight_tap_major,
+            cu_seqlens,
+            conv_states=conv_state,
+            cache_indices=state_indices,
+            has_initial_state=has_initial_state,
+            activation="silu",
+        )
+        q = q_conv.contiguous().view(-1, num_heads, head_dim)
+        k = k_conv.contiguous().view(-1, num_heads, head_dim)
+        v = v_conv.contiguous().view(-1, num_heads, head_dim)
+        out_buf = out if (out is not None and out.is_contiguous()) else None
+        ns_out, _ = _deepklox_kda_prefill(
+            q,
+            k,
+            v,
+            g.contiguous(),
+            beta.contiguous(),
+            cu_seqlens.contiguous(),
+            A_log.contiguous(),
+            dt_bias.contiguous(),
+            lower_bound=lower_bound,
+            initial_state=recurrent_state,
+            state_indices=state_indices.contiguous(),
+            use_qk_l2norm=True,
+            out=out_buf,
+        )
+        if out is not None and out_buf is None:
+            out.copy_(ns_out)
+            return out
+        return ns_out
 
     @staticmethod
     def causal_conv1d_prepare_weight(*args, **kwargs):
