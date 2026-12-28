@@ -20,6 +20,7 @@ from tests.v1.core.utils import (
     EOS_TOKEN_ID,
     create_scheduler,
 )
+from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
