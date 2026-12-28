@@ -21,7 +21,7 @@ from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
-from vllm.utils.network_utils import get_open_ports_list
+from vllm.utils.network_utils import get_open_ports_list, is_valid_ipv6_address
 
 if TYPE_CHECKING:
     from ray.runtime_env import RuntimeEnv
@@ -1150,7 +1150,12 @@ class ParallelConfig:
 
         key = "dp_master_port"
         if self.data_parallel_rank == 0:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            family = (
+                socket.AF_INET6
+                if is_valid_ipv6_address(self.data_parallel_master_ip)
+                else socket.AF_INET
+            )
+            s = socket.socket(family, socket.SOCK_STREAM)
             s.bind((self.data_parallel_master_ip, 0))
             s.listen()
             port = s.getsockname()[1]

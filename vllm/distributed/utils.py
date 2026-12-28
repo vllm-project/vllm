@@ -32,7 +32,7 @@ from torch.distributed.rendezvous import rendezvous
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.utils.network_utils import get_tcp_uri
+from vllm.utils.network_utils import get_tcp_uri, is_valid_ipv6_address
 from vllm.utils.system_utils import suppress_stdout
 
 logger = init_logger(__name__)
@@ -295,6 +295,10 @@ def get_pp_indices(
     end_layer = start_layer + partitions[pp_rank]
 
     return (start_layer, end_layer)
+
+
+def _socket_family(host: str) -> socket.AddressFamily:
+    return socket.AF_INET6 if is_valid_ipv6_address(host) else socket.AF_INET
 
 
 def create_tcp_store(
@@ -621,7 +625,7 @@ class StatelessProcessGroup:
         """  # noqa
         launch_server = rank == 0
         if launch_server and listen_socket is None:
-            listen_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listen_socket = socket.socket(_socket_family(host), socket.SOCK_STREAM)
             listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listen_socket.bind((host, port))
             listen_socket.listen()
@@ -660,10 +664,11 @@ def allocate_group_ports(
 
     Returns `(ports, sockets)` with the sockets still open.
     """
+    family = _socket_family(host)
     socks: list[socket.socket] = []
     ports: list[int] = []
     for _ in range(count):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s = socket.socket(family, socket.SOCK_STREAM)
         s.bind((host, 0))
         s.listen()
         socks.append(s)
