@@ -19,7 +19,6 @@ from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
-from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVLoadRange,
@@ -2384,51 +2383,54 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Update request states from the Scheduler's output."""
         if not self.access_mode.can_write and not self._block_id_to_pending_jobs:
             return
+        track_write_candidates = (
+            bool(self._block_id_to_pending_jobs)
+            or bool(self._running_freed_groups)
+            or (
+                self._offloading_enabled
+                and self.access_mode.can_write
+                and any(
+                    handler.needs_write_candidates(scheduler_output)
+                    for handler in self._store_handlers.values()
+                )
+            )
+        )
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
         # the i-th group in _running_freed_groups (before this step's extend).
         # Used to detect freed blocks that got re-allocated.
         new_block_ids_end: dict[str, tuple[int, ...]] = {}
+        write_candidates = self._current_batch_write_candidate_block_ids
 
-        for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
+        for req_data in scheduler_output.scheduled_new_reqs:
+            req_id = req_data.req_id
+            block_id_groups = req_data.block_ids
             req_status = self._req_status[req_id]
-
-            if is_full_table:
-                for group_state in req_status.group_states:
-                    group_state.block_ids.clear()
-
+            for group_state in req_status.group_states:
+                group_state.block_ids.clear()
             if block_id_groups:
                 if self._running_freed_groups:
-                    new_block_ids_end[req_id] = tuple(
-                        len(req_status.group_states[config_group_idx].block_ids)
-                        for config_group_idx in self._running_freed_groups
-                    )
+                    new_block_ids_end[req_id] = (0,) * len(self._running_freed_groups)
                 req_status.update_block_id_groups(block_id_groups)
-                local_prefix_tokens = 0
-                if is_full_table:
-                    local_prefix_tokens = req_status.num_locally_computed_tokens
-                    # Core can refuse or shorten the hit after the lookup. Only
-                    # the adopted external tokens may advance the store cursor;
-                    # a bounded replay moves execution without dropping the hit.
-                    if not req_status.req.replay_start:
-                        num_computed_tokens = req_status.req.num_computed_tokens
-                        local_prefix_tokens = min(
-                            local_prefix_tokens, num_computed_tokens
+                local_prefix_tokens = req_status.num_locally_computed_tokens
+                # Core can refuse or shorten the hit after the lookup. Only
+                # the adopted external tokens may advance the store cursor;
+                # a bounded replay moves execution without dropping the hit.
+                if not req_status.req.replay_start:
+                    num_computed_tokens = req_status.req.num_computed_tokens
+                    local_prefix_tokens = min(local_prefix_tokens, num_computed_tokens)
+                    hit_tokens = req_status.num_offload_hit_tokens
+                    adopted_tokens = num_computed_tokens - local_prefix_tokens
+                    if adopted_tokens < hit_tokens:
+                        req_status.num_offload_hit_tokens = adopted_tokens
+                if track_write_candidates:
+                    for group_idx, group_blocks in enumerate(block_id_groups):
+                        if group_idx not in self._groups_sharing_offload_pool:
+                            continue
+                        num_prefix_blocks = self._num_prefix_blocks(
+                            group_idx, local_prefix_tokens
                         )
-                        hit_tokens = req_status.num_offload_hit_tokens
-                        adopted_tokens = num_computed_tokens - local_prefix_tokens
-                        if adopted_tokens < hit_tokens:
-                            req_status.num_offload_hit_tokens = adopted_tokens
-                for group_idx, group_blocks in enumerate(block_id_groups):
-                    if group_idx not in self._groups_sharing_offload_pool:
-                        continue
-                    num_prefix_blocks = self._num_prefix_blocks(
-                        group_idx, local_prefix_tokens
-                    )
-                    self._current_batch_write_candidate_block_ids.update(
-                        bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
-                    )
-
-            if is_full_table and req_status.admission_pending:
+                        write_candidates.update(group_blocks[num_prefix_blocks:])
+            if req_status.admission_pending:
                 # Only now is the hit final: Core can shorten it after the
                 # lookup, and an async load can fail.
                 req_status.admission_pending = False
@@ -2441,15 +2443,38 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for handler in self._store_handlers.values():
                     handler.on_request_admitted(req_status, hit_tokens)
 
-        self._current_batch_write_candidate_block_ids.update(
-            bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
-        )
+        cached_reqs = scheduler_output.scheduled_cached_reqs
+        for req_id, block_id_groups in zip(
+            cached_reqs.req_ids, cached_reqs.new_block_ids
+        ):
+            if not block_id_groups:
+                continue
+            req_status = self._req_status[req_id]
+            if self._running_freed_groups:
+                new_block_ids_end[req_id] = tuple(
+                    len(req_status.group_states[config_group_idx].block_ids)
+                    for config_group_idx in self._running_freed_groups
+                )
+            req_status.update_block_id_groups(block_id_groups)
+            if not track_write_candidates:
+                continue
+            for group_idx, group_blocks in enumerate(block_id_groups):
+                if group_idx in self._groups_sharing_offload_pool:
+                    write_candidates.update(group_blocks)
+
+        if not track_write_candidates:
+            write_candidates.clear()
+            return
+
+        if scheduler_output.new_block_ids_to_zero:
+            write_candidates.update(scheduler_output.new_block_ids_to_zero)
         for copy in scheduler_output.kv_cache_block_copies or ():
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
 
         for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
             for _, block_id in group_ckpts.values():
                 self._current_batch_write_candidate_block_ids.add(block_id)
+        write_candidates.discard(0)
 
         # Zero out stale block_ids in pending-store positions.
         # A running request keeps its other blocks, so only groups that free
@@ -2497,9 +2522,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     # placeholders, so one reused block must drop the chunk.
                     for chunk_start in range(start, end, blocks_per_chunk):
                         chunk_end = min(chunk_start + blocks_per_chunk, end)
-                        if any(
-                            bid in write_candidates
-                            for bid in block_ids[chunk_start:chunk_end]
+                        if not write_candidates.isdisjoint(
+                            block_ids[chunk_start:chunk_end]
                         ):
                             block_ids[chunk_start:chunk_end] = [0] * (
                                 chunk_end - chunk_start
@@ -2761,7 +2785,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
-        self._current_batch_write_candidate_block_ids = set()
+        self._current_batch_write_candidate_block_ids.clear()
 
         # Last manager call of schedule(), after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at
