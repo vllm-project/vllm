@@ -7740,38 +7740,13 @@ def _run_mamba_finished_request(
 @pytest.mark.xfail(
     strict=True,
     raises=pytest.fail.Exception,
-    reason="Revisit GDPStateManager refresh when core retains the prompt "
+    reason="If this passes, revisit GDPStateManager._refresh_prompt "
     "(https://github.com/vllm-project/vllm/issues/61281)",
 )
 def test_mamba_keeps_prompt_during_decode():
-    config = _make_hybrid_kv_cache_config(16, 32, ["full", "mamba"])
-    _replace_group(
-        config, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=4
-    )
-    cache = make_kv_cache_manager(
-        config, max_model_len=128, hash_block_size=4, retention_interval=0
-    )
-    prompt = list(range(21))
-    active = make_request("active", prompt, 4, sha256)
-    assert cache.allocate_slots(active, len(prompt))
-    active.status = RequestStatus.RUNNING
-    active.num_computed_tokens = len(prompt)
+    from tests.models.nemotron_shortcut.test_gdp_cache import check_prompt_retention
 
-    other = make_request("other", [99] * 16, 4, sha256)
-    _run_mamba_finished_request(cache, other, [16])
-    for token in range(16):
-        cache.new_step_starts()
-        active.append_output_token_ids(token)
-        assert cache.allocate_slots(active, 1)
-        active.num_computed_tokens += 1
-
-    reader = make_request("reader", prompt, 4, sha256)
-    assert cache.get_computed_blocks(reader)[1] == 20
-    pool = cache.block_pool
-    uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
-    pool.get_new_blocks(uncached + 1)
-    if cache.get_computed_blocks(reader)[1] == 0:
-        pytest.fail("The active prompt was evicted before the idle prompt")
+    check_prompt_retention(MambaManager)
 
 
 def test_mamba_deprioritize_superseded_state():

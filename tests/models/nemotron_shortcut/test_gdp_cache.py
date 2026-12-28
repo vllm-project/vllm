@@ -5,13 +5,58 @@ import pytest
 
 from tests.v1.core.test_prefix_caching import (
     _make_hybrid_kv_cache_config,
+    _run_mamba_finished_request,
     make_kv_cache_manager,
     make_request,
 )
-from vllm.models.nemotron_shortcut.nvidia.gdp import GDPStateManager
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.request import RequestStatus
+
+
+def check_prompt_retention(manager: type[MambaManager]) -> None:
+    init_none_hash(sha256)
+    config = _make_hybrid_kv_cache_config(16, 32, ["full", "mamba"])
+    config.kv_cache_groups[1].manager_config = manager.config(
+        enable_prefix_caching=True,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=4,
+    )
+    cache = make_kv_cache_manager(
+        config, max_model_len=128, hash_block_size=4, retention_interval=0
+    )
+    prompt = list(range(21))
+    active = make_request("active", prompt, 4, sha256)
+    assert cache.allocate_slots(active, len(prompt))
+    active.status = RequestStatus.RUNNING
+    active.num_computed_tokens = len(prompt)
+
+    other = make_request("other", [99] * 16, 4, sha256)
+    _run_mamba_finished_request(cache, other, [16])
+    for token in range(16):
+        cache.new_step_starts()
+        active.append_output_token_ids(token)
+        assert cache.allocate_slots(active, 1)
+        active.num_computed_tokens += 1
+
+    reader = make_request("reader", prompt, 4, sha256)
+    _, before, _ = cache.get_computed_blocks(reader)
+    assert before > 0, "The active prompt must be reusable before eviction"
+
+    pool = cache.block_pool
+    uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
+    pool.get_new_blocks(uncached + 1)
+    _, after, _ = cache.get_computed_blocks(reader)
+    if after < before:
+        pytest.fail("Eviction shortened the reusable prefix of the active prompt")
+
+
+@pytest.mark.cpu_test
+def test_gdp_keeps_prompt_during_decode():
+    from vllm.models.nemotron_shortcut.nvidia.gdp import GDPStateManager
+
+    check_prompt_retention(GDPStateManager)
 
 
 @pytest.mark.cpu_test
@@ -27,6 +72,8 @@ from vllm.v1.request import RequestStatus
     ],
 )
 def test_gdp_prompt_reuse_under_pressure(status, steps, length, expected):
+    from vllm.models.nemotron_shortcut.nvidia.gdp import GDPStateManager
+
     init_none_hash(sha256)
     config = _make_hybrid_kv_cache_config(512, 96, ["full", "mamba"])
     config.kv_cache_groups[1].manager_config = GDPStateManager.config(
