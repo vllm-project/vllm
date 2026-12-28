@@ -710,7 +710,7 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
 
     manager = _bare_manager(modules={"experts": FusedMoE3DWithLoRA()})
     manager.supported_lora_modules = ["experts"]
-    manager._match_target_modules = lambda name: True
+    manager._match_target_modules = lambda name, module: True
     manager._get_punica_wrapper = lambda name: object()
     dummy = manager.create_dummy_lora(1, rank, EMBEDDING_MODULES)
 
@@ -1431,7 +1431,30 @@ def test_packed_loras_layer_override(
         torch.testing.assert_close(packed_lora.lora_b[i], gate_lora.lora_b)
 
 
-def test_mistral5_wrapper_packs_text_and_vision_modules(default_vllm_config, dist_init):
+@pytest.mark.parametrize(
+    ("target_modules", "expected"),
+    [
+        (
+            ["qkv_proj", "w_decay_beta"],
+            {
+                "text.qkv_proj": ["text.wq", "text.wk", "text.wv"],
+                "text.w_decay_beta": ["text.w_decay", "text.w_beta"],
+                "vision.qkv_proj": ["vision.q_proj", "vision.k_proj", "vision.v_proj"],
+            },
+        ),
+        (
+            ["wq", "wk", "wv"],
+            {"text.qkv_proj": ["text.wq", "text.wk", "text.wv"]},
+        ),
+        (
+            ["q_proj", "k_proj", "v_proj"],
+            {"vision.qkv_proj": ["vision.q_proj", "vision.k_proj", "vision.v_proj"]},
+        ),
+    ],
+)
+def test_mistral5_wrapper_packs_text_and_vision_modules(
+    default_vllm_config, dist_init, target_modules, expected
+):
     """The wrapper resolves the text model's packed modules next to the vision
     encoder's `qkv_proj`, which has other adapter names."""
     from vllm.models.mistral.mistral5.nvidia.model import (
@@ -1470,16 +1493,13 @@ def test_mistral5_wrapper_packs_text_and_vision_modules(default_vllm_config, dis
             max_lora_rank=8,
             max_loras=1,
             lora_dtype=DEFAULT_DTYPE,
-            target_modules=["qkv_proj", "w_decay_beta"],
+            target_modules=target_modules,
         ),
         device=torch.device("cpu"),
         vllm_config=default_vllm_config,
     )
-    assert manager.packed_modules == {
-        "text.qkv_proj": ["text.wq", "text.wk", "text.wv"],
-        "text.w_decay_beta": ["text.w_decay", "text.w_beta"],
-        "vision.qkv_proj": ["vision.q_proj", "vision.k_proj", "vision.v_proj"],
-    }
+    assert manager.packed_modules == expected
+    assert manager.create_dummy_lora(1, 8).loras.keys() == expected.keys()
 
 
 def _test_target_modules(

@@ -532,7 +532,7 @@ class LoRAModelManager:
                 if not module.moe_config.is_lora_enabled:
                     if (
                         self.lora_config.target_modules is not None
-                        and self._match_target_modules(module_name)
+                        and self._match_target_modules(module_name, module)
                     ):
                         raise ValueError(
                             f"LoRA targets {self.lora_config.target_modules} matched "
@@ -553,7 +553,10 @@ class LoRAModelManager:
                     ):
                         self.unsupported_lora_modules.add(module_name)
                     continue
-            elif not self._match_target_modules(module_name) and not is_classifier_head:
+            elif (
+                not self._match_target_modules(module_name, module)
+                and not is_classifier_head
+            ):
                 # Full classification heads bypass the A/B LoRA target filter.
                 continue
 
@@ -700,7 +703,7 @@ class LoRAModelManager:
                 module_name, module, self.supported_lora_modules
             ) or (
                 not isinstance(module, FusedMoEWithLoRA)
-                and not self._match_target_modules(module_name)
+                and not self._match_target_modules(module_name, module)
             ):
                 continue
             parts = module_name.split(".")
@@ -841,21 +844,30 @@ class LoRAModelManager:
             )
         return adjusted_rank
 
-    def _match_target_modules(self, module_name: str) -> bool:
+    def _match_target_modules(self, module_name: str, module: nn.Module) -> bool:
         """Check if a module passes the deployment-time target filter.
 
         Args:
             module_name: Full dot-separated module name (e.g.,
                 "model.layers.0.self_attn.o_proj")
+            module: The module itself, or the LoRA layer that wraps it.
 
         Returns:
             True if the module passes the filter, False otherwise.
 
         """
+        packed_modules_mapping = self.packed_modules_mapping
+        if isinstance(module, BaseLayerWithLoRA):
+            module = module.base_layer
+        # Same per-layer override as in `_register_packed_modules`.
+        override = getattr(module, "lora_packed_modules", None)
+        if override:
+            leaf_name = module_name.rsplit(".", 1)[-1]
+            packed_modules_mapping = {**packed_modules_mapping, leaf_name: override}
         return is_in_target_modules(
             module_name,
             self.lora_config.target_modules,
-            self.packed_modules_mapping,
+            packed_modules_mapping,
         )
 
     def _get_punica_wrapper(self, module_name: str) -> PunicaWrapperBase | None:
