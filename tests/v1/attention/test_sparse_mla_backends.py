@@ -109,6 +109,7 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseImpl,
     FlashMLASparseMetadata,
     FlashMLASparseMetadataBuilder,
+    _fp8_prefill_stream,
     _localize_prefill_chunks,
     triton_convert_req_index_to_global_index,
     use_fp8_mixed_batch,
@@ -528,7 +529,9 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2048, {}, _DENSE),
         (2049, {}, _MASKED),
         (2048, {"force_mqa": True}, _MQA),
+        (2048, {"shardq": True}, _MQA),
         (2048, {"pcp": True, "dcp": 2}, _MQA),
+        (2048, {"pcp": True}, _DENSE),
         (2048, {"dcp": 2}, _DENSE),
         (8192, {}, _MASKED),
         (8192, {"force_mqa": True}, _MQA),
@@ -1670,6 +1673,42 @@ def test_triton_convert_req_index_to_global_index_decode_only(
     torch.testing.assert_close(result, reference_result, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_index_group_streams_are_not_pooled_streams(monkeypatch, hisparse):
+    """Group side streams and the shared FP8 prefill stream must be distinct
+    from each other and from the forward pass's pooled stream."""
+    vllm_config = None
+    if hisparse:
+        vllm_config = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=object())
+        )
+        monkeypatch.setattr(
+            index_group_module,
+            "create_hisparse_cache_handle",
+            lambda *args, **kwargs: SimpleNamespace(),
+        )
+    builder = SparseMLAIndexGroupBuilder(
+        torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    )
+    groups = [
+        builder.register_layer(
+            is_index_producing_layer=True,
+            vllm_config=vllm_config,
+            row_width=656,
+            kv_cache_dtype="fp8_ds_mla",
+        )[0]
+        for _ in range(40)
+    ]
+    streams = [group.side_stream for group in groups]
+    if hisparse:
+        streams.append(_fp8_prefill_stream(builder.logical_topk_indices.device))
+    handles = {stream.native_handle for stream in streams}
+    assert len(handles) == len(streams)
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert not handles & pooled
+
+
 def test_index_group_convert_during_piecewise_capture():
     """In piecewise cudagraph mode the indexer is captured while the convert
     runs in the following eager break. The convert's side stream must not
@@ -2028,6 +2067,8 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
         block_size=block_size,
         num_decode_tokens=num_mqa_tokens,
         num_actual_tokens=num_mqa_tokens,
+        topk_start=0,
+        kv_gathered=False,
     )
     assert attn_metadata.req_id_per_token.shape[0] == num_batch_tokens
 
@@ -6349,6 +6390,8 @@ def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(monkeypatch):
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6417,6 +6460,8 @@ def test_fp8_mixed_batch_dcp_compacts_topk_from_32_tokens(
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6507,6 +6552,8 @@ def test_bf16_dcp_filters_topk_and_neutralizes_empty_rows(monkeypatch):
         num_actual_tokens=num_tokens,
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6929,7 +6976,7 @@ def test_padding_only_pcp_batch_builds_no_decode_metadata(
             vllm_config,
             torch.device(DEVICE_TYPE),
         )
-        assert builder.pcp_dcp_kv_gather is False
+        assert builder.dcp_shardq is None
 
         def _metadata(common, num_decodes):
             return FlashMLASparseMetadata(

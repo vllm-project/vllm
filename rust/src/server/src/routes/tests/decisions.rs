@@ -265,7 +265,7 @@ async fn decisions_read_each_question_from_its_label_logprobs() {
             {
               "type": "predicate",
               "name": null,
-              "probability": 0.9168273033924488
+              "probability": 0.9168273033924489
             },
             {
               "type": "choice",
@@ -286,7 +286,7 @@ async fn decisions_read_each_question_from_its_label_logprobs() {
             {
               "type": "score",
               "name": "damage",
-              "score": 0.19781610813099337,
+              "score": 0.19781610813099335,
               "probabilities": [
                 {
                   "value": 0,
@@ -296,7 +296,7 @@ async fn decisions_read_each_question_from_its_label_logprobs() {
                 {
                   "value": 1,
                   "label": "total",
-                  "probability": 0.19781610813099337
+                  "probability": 0.19781610813099335
                 }
               ],
               "confidence": 0.8187307506379741
@@ -561,9 +561,9 @@ async fn systemone_reads_questions_by_id() {
           "answers": {
             "urgent": {
               "type": "noul",
-              "noul": 0.9168273033924488,
+              "noul": 0.9168273033924489,
               "probabilities": {
-                "yes": 0.9168273033924488,
+                "yes": 0.9168273033924489,
                 "no": 0.08317269660755117
               },
               "confidence": 0.9048374166876468
@@ -580,14 +580,14 @@ async fn systemone_reads_questions_by_id() {
             },
             "tone": {
               "type": "score",
-              "score": 0.19781610813099337,
+              "score": 0.19781610813099335,
               "legend": {
                 "0": "calm",
                 "1": "angry"
               },
               "probabilities": {
                 "0": 0.8021838918690066,
-                "1": 0.19781610813099337
+                "1": 0.19781610813099335
               },
               "confidence": 0.8187307506379741
             }
@@ -606,7 +606,7 @@ async fn systemone_reads_questions_by_id() {
               "argmax_is_label": true
             },
             "tone": {
-              "label_mass": 1.0206272638190417,
+              "label_mass": 1.0206272638190415,
               "argmax_is_label": true
             }
           },

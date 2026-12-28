@@ -11,7 +11,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.forward_context import in_piecewise_cudagraph
-from vllm.utils.torch_utils import current_stream
+from vllm.utils.torch_utils import current_stream, new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_tokens
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
@@ -336,7 +336,7 @@ class SparseMLAIndexGroupBuilder:
                     dtype=torch.int32,
                     device=self.logical_topk_indices.device,
                 ),
-                side_stream=torch.Stream(device=self.logical_topk_indices.device),
+                side_stream=new_unpooled_stream(self.logical_topk_indices.device),
                 logical_topk_ready=torch.Event(),
                 physical_topk_ready=torch.Event(),
                 has_indexer=is_index_producing_layer,

@@ -14,10 +14,6 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend(
-    "refuses to fetch media from a loopback host"
-)
-
 MODEL_NAME = "Qwen/Qwen2.5-VL-3B-Instruct"
 
 
@@ -33,6 +29,10 @@ def server():
         "--enforce-eager",
         "--limit-mm-per-prompt",
         json.dumps({"image": 1}),
+        # The Rust frontend fetches from the loopback asset server only when its
+        # host is listed.
+        "--allowed-media-domains",
+        "127.0.0.1",
     ]
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
