@@ -316,9 +316,13 @@ class AttentionGroup:
             if builder_cls.requires_block_table_width:
                 builder_kwargs["block_table_width"] = width
         if self.kernel_block_size is not None:
+            pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+            max_num_reqs = vllm_config.scheduler_config.max_num_seqs * (
+                2 if pcp_size > 1 else 1
+            )
             self.kernel_block_table = torch.zeros(
                 num_metadata_builders,
-                vllm_config.scheduler_config.max_num_seqs,
+                max_num_reqs,
                 width,
                 dtype=torch.int32,
                 device=device,
@@ -761,6 +765,28 @@ def sanity_check_mm_encoder_outputs(
         "instead. This is most likely due to incorrect implementation "
         "of the model's `embed_multimodal` method."
     )
+
+
+def clone_shared_storage_outputs(
+    outputs: MultiModalEmbeddings,
+) -> list[torch.Tensor]:
+    """Clone encoder outputs that are views of a larger tensor.
+
+    Models that slice one per-batch encoder output into per-item views would
+    otherwise keep the whole batch's storage alive in the encoder cache for as
+    long as any one item remains cached.
+    """
+    outputs = list(outputs)
+    copy_indices = [
+        i
+        for i, output in enumerate(outputs)
+        if output.untyped_storage().nbytes() > output.nbytes
+    ]
+    if copy_indices:
+        copied = torch._foreach_clone([outputs[i] for i in copy_indices])
+        for i, output in zip(copy_indices, copied):
+            outputs[i] = output
+    return outputs
 
 
 def reserve_encoder_cache_residency(

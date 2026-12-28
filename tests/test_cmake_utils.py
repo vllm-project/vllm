@@ -40,7 +40,7 @@ def _check_loose_intersection(
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
+include("{repo_root / "cmake" / "cuda.cmake"}")
 {select}
 if(NOT "${{actual}}" STREQUAL "{expected}")
   message(FATAL_ERROR "Expected '{expected}', got '${{actual}}'")
@@ -259,11 +259,11 @@ optional_cuda_sources(probe ARCHS ALL {options} SRCS probe.cu)
 
 
 def _source_flags(tmp_path: Path, commands: str) -> str:
-    utils = Path(__file__).parents[1] / "cmake" / "utils.cmake"
+    cuda = Path(__file__).parents[1] / "cmake" / "cuda.cmake"
     (tmp_path / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.26)\n"
         "project(arch_flags NONE)\n"
-        f'include("{utils.as_posix()}")\n'
+        f'include("{cuda.as_posix()}")\n'
         f"{commands}\n"
         "get_source_file_property(FLAGS probe.cu COMPILE_OPTIONS)\n"
         'message("FLAGS:${FLAGS}")\n'
@@ -312,13 +312,15 @@ def test_extract_archs_prefers_sass_target_over_corrupted_virtual_arch(
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
+include("{repo_root / "cmake" / "cuda.cmake"}")
 extract_unique_cuda_archs_ascending(actual
   "-gencode arch=compute_20,code=sm_121;\
 -gencode arch=compute_80,code=sm_80;\
--gencode arch=compute_80,code=compute_80")
-if(NOT "${{actual}}" STREQUAL "8.0;12.1")
-  message(FATAL_ERROR "Expected '8.0;12.1', got '${{actual}}'")
+-gencode arch=compute_80,code=compute_80;\
+-gencode arch=compute_90a,code=compute_90a;\
+-gencode arch=compute_100f,code=sm_100f")
+if(NOT "${{actual}}" STREQUAL "8.0;9.0a;10.0f;12.1")
+  message(FATAL_ERROR "Expected '8.0;9.0a;10.0f;12.1', got '${{actual}}'")
 endif()
 """
     )
