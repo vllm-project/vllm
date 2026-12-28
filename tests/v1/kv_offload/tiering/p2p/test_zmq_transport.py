@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import select
 import socket
 import time
@@ -311,6 +312,113 @@ class TestZmqTransportConnectivity:
                 for _ in range(10):
                     conn.send({"type": "test"})
             assert time.monotonic() - start < 1.0
+        finally:
+            transport.close()
+
+    def test_poll_partial_inbound_failure_does_not_wedge_subsequent_polls(
+        self, monkeypatch
+    ):
+        """A ZMQError while accepting one inbound peer must not leave earlier
+        accepted peers in _pending_inbound, orphan them from poll()'s return,
+        or drop later peers in the same batch."""
+        transport, port = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer_a, listener_a = _fake_peer(ctx, port)
+        peer_b, dealer_b, listener_b = _fake_peer(ctx, port)
+        peer_c, dealer_c, listener_c = _fake_peer(ctx, port)
+        dealer_by_peer = {peer_a: dealer_a, peer_b: dealer_b, peer_c: dealer_c}
+        seq_by_peer = {peer_a: 1, peer_b: 2, peer_c: 3}
+        poller = zmq.Poller()
+        poller.register(transport._router, zmq.POLLIN)
+        try:
+            sock_a = dealer_a(1, 0)
+            sock_b = dealer_b(1, 0)
+            sock_c = dealer_c(1, 0)
+            _send(sock_a, 1)
+            _send(sock_b, 2)
+            _send(sock_c, 3)
+            deadline = time.monotonic() + 2.0
+            while len(transport._pending_inbound) < 3 and time.monotonic() < deadline:
+                if poller.poll(50):
+                    transport._recv_router()
+            assert len(transport._pending_inbound) == 3
+
+            first_peer, failed_peer, third_peer = list(transport._pending_inbound)
+
+            real_socket = transport._zmq_ctx.socket
+            created = 0
+
+            def fail_middle_peer_dealer(sock_type):
+                nonlocal created
+                created += 1
+                # First peer consumes DEALER + PAIR; fail middle peer's DEALER.
+                if created == 3:
+                    raise zmq.ZMQError(errno.EMFILE)
+                return real_socket(sock_type)
+
+            with monkeypatch.context() as m:
+                m.setattr(transport._zmq_ctx, "socket", fail_middle_peer_dealer)
+                accepted = transport.poll()
+
+            assert [c.peer_id for c in accepted] == [first_peer, third_peer]
+            assert list(accepted[0].recv()) == [{"n": seq_by_peer[first_peer]}]
+            assert list(accepted[1].recv()) == [{"n": seq_by_peer[third_peer]}]
+            assert failed_peer not in transport._connections
+
+            # Subsequent polls must not hit assert peer_id not in _connections.
+            assert list(transport.poll()) == []
+
+            # The failed peer can reconnect once resources recover.
+            sock_retry = dealer_by_peer[failed_peer](1, 1)
+            _send(sock_retry, 4)
+            reconnected = _wait_for_inbound(transport)
+            assert [c.peer_id for c in reconnected] == [failed_peer]
+            assert _wait_for_messages(transport, reconnected[0], 1) == [{"n": 4}]
+            _ = (listener_a, listener_b, listener_c)
+        finally:
+            transport.close()
+            ctx.destroy(linger=0)
+
+    @pytest.mark.parametrize("fail_at", ["pair_socket", "dealer_connect"])
+    def test_open_connection_closes_sockets_on_setup_failure(
+        self, monkeypatch, fail_at
+    ):
+        """A setup error inside _open_connection closes any sockets already
+        created and leaves _connections untouched."""
+        transport, _ = _make_transport()
+        real_socket = transport._zmq_ctx.socket
+        opened_dealers: list[zmq.Socket] = []
+        opened_monitors: list[zmq.Socket] = []
+
+        def tracked_socket(sock_type):
+            if fail_at == "pair_socket" and sock_type == zmq.PAIR:
+                raise zmq.ZMQError(errno.EMFILE)
+            sock = real_socket(sock_type)
+            if sock_type == zmq.DEALER:
+                opened_dealers.append(sock)
+                if fail_at == "dealer_connect":
+                    monkeypatch.setattr(
+                        sock,
+                        "connect",
+                        lambda _addr: (_ for _ in ()).throw(zmq.ZMQError(errno.EINVAL)),
+                    )
+            elif sock_type == zmq.PAIR:
+                opened_monitors.append(sock)
+            return sock
+
+        expected_errno = errno.EMFILE if fail_at == "pair_socket" else errno.EINVAL
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(transport._zmq_ctx, "socket", tracked_socket)
+                with pytest.raises(zmq.ZMQError) as exc_info:
+                    transport.connect("127.0.0.1:1")
+            assert exc_info.value.errno == expected_errno
+            assert "127.0.0.1:1" not in transport._connections
+            assert len(opened_dealers) == 1
+            assert opened_dealers[0].closed
+            if fail_at == "dealer_connect":
+                assert len(opened_monitors) == 1
+                assert opened_monitors[0].closed
         finally:
             transport.close()
 
