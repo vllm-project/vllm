@@ -18,7 +18,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -42,7 +41,14 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
 )
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
+    SplitKVScratch,
     unified_attention,
+)
+from vllm.v1.attention.ops.triton_unified_attention import (
+    MIN_LAUNCH_GRID_SIZE_2D as MIN_LAUNCH_GRID_SIZE_2D,
+)
+from vllm.v1.attention.ops.triton_unified_attention import (
+    NUM_PAR_SOFTMAX_SEGMENTS as NUM_PAR_SOFTMAX_SEGMENTS,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -52,11 +58,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 logger = init_logger(__name__)
-
-
-# constants
-MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
-NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
 @dataclass
@@ -129,49 +130,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             )
         )
 
-        # The launch grid for the 2D kernel is defined as (num_q_blocks, num_heads_kv).
-        # A lower bound for num_q_blocks is the number of sequences.
-        # To ensure the minimum launch grid size is achieved, the number of sequences
-        # must be at least equal to the threshold below.
-        # If this threshold is not reached (i.e., the batch size is not large enough),
-        # the 3D kernel will be selected instead.
-        self.seq_threshold_3D = MIN_LAUNCH_GRID_SIZE_2D // self.num_heads_kv
-
-        # Modify the threshold if needed.
+        capture_sizes: list[int] | None = None
         if self.decode_cudagraph_enabled:
             capture_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
             assert capture_sizes, "CUDA Graphs enabled but no capture sizes specified."
 
-            # Select the CUDA Graph capture size closest to self.seq_threshold_3D
-            # as threshold. This ensures that each captured graph covers the
-            # correct execution path.
-            self.seq_threshold_3D = min(
-                capture_sizes,
-                key=lambda x: abs(x - self.seq_threshold_3D),
-            )
-
-        self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
-        # On SM120, batches whose 16-segment decode grid under-fills the SMs use
-        # 64. This counts requests, not Q blocks, on purpose: for 1..11 verify
-        # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
-        # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
-        self.max_seqs_64_segments = 0
-        if current_platform.is_cuda() and current_platform.is_device_capability(
-            (12, 0)
-        ):
-            self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
-                NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
-            )
-        elif current_platform.is_rocm():
-            from vllm.platforms.rocm import get_cdna_version
-
-            # 64 segments stay faster until the 16-segment grid has about two
-            # programs per CU (measured on MI325X, 304 CUs).
-            if get_cdna_version() == 3:
-                self.max_seqs_64_segments = (
-                    2 * current_platform.num_compute_units() - 1
-                ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
-        headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
         # The INT4 launcher runs multi-query batches in 2D only.
@@ -184,41 +147,22 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 2 if speculative_config.speculator_config.parallel_drafting else 1
             )
             max_query_len_3d = min(query_len, MAX_3D_QUERY_LEN)
-        # Scratch is indexed by query token, including verification tokens.
-        max_num_seqs_3d = min(
-            self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
-        )
-        max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
-        if self.max_seqs_64_segments > 0:
-            self.num_par_softmax_segments = 64
-            # build() reuses this scratch at 16 segments with proportionally more rows.
-            max_num_tokens_3d = max(
-                min(self.max_seqs_64_segments, max_num_seqs_3d) * max_query_len_3d,
-                cdiv(
-                    max_num_tokens_3d,
-                    self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
-                ),
-            )
-        self.softmax_segm_output = torch.empty(
-            (
-                max_num_tokens_3d,
-                self.num_heads_q,
-                self.num_par_softmax_segments,
-                headdim_padded,
-            ),
-            dtype=torch.float32,
+
+        self._split_kv = SplitKVScratch(
+            num_heads_q=self.num_heads_q,
+            num_heads_kv=self.num_heads_kv,
+            headdim=self.headdim,
+            max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+            max_query_len_3d=max_query_len_3d,
+            cudagraph_capture_sizes=capture_sizes,
             device=device,
         )
-        self.softmax_segm_max = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.softmax_segm_expsum = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
+        self.seq_threshold_3D = self._split_kv.seq_threshold_3D
+        self.num_par_softmax_segments = self._split_kv.num_par_softmax_segments
+        self.max_seqs_64_segments = self._split_kv.max_seqs_64_segments
+        self.softmax_segm_output = self._split_kv.softmax_segm_output
+        self.softmax_segm_max = self._split_kv.softmax_segm_max
+        self.softmax_segm_expsum = self._split_kv.softmax_segm_expsum
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -256,6 +200,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
 
+        (
+            seq_threshold_3d,
+            num_par_softmax_segments,
+            softmax_segm_output,
+            softmax_segm_max,
+            softmax_segm_expsum,
+        ) = self._split_kv.for_batch(seq_lens.shape[0], num_actual_tokens)
         attn_metadata = TritonAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
@@ -264,29 +215,12 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             seq_lens=seq_lens,
             block_table=block_table_tensor,
             causal=common_attn_metadata.causal,
-            seq_threshold_3D=self.seq_threshold_3D,
-            num_par_softmax_segments=self.num_par_softmax_segments,
-            softmax_segm_output=self.softmax_segm_output,
-            softmax_segm_max=self.softmax_segm_max,
-            softmax_segm_expsum=self.softmax_segm_expsum,
+            seq_threshold_3D=seq_threshold_3d,
+            num_par_softmax_segments=num_par_softmax_segments,
+            softmax_segm_output=softmax_segm_output,
+            softmax_segm_max=softmax_segm_max,
+            softmax_segm_expsum=softmax_segm_expsum,
         )
-        if self.max_seqs_64_segments > 0 and (
-            self.max_seqs_64_segments < seq_lens.shape[0]
-            or self.softmax_segm_max.shape[0] < num_actual_tokens
-        ):
-            # The 16-segment grid fills the SMs, or the 64-segment rows cannot
-            # hold every query token: same scratch, 16-segment layout.
-            segments = NUM_PAR_SOFTMAX_SEGMENTS
-            attn_metadata.num_par_softmax_segments = segments
-            attn_metadata.softmax_segm_output = self.softmax_segm_output.view(
-                -1, self.num_heads_q, segments, self.softmax_segm_output.shape[-1]
-            )
-            attn_metadata.softmax_segm_max = self.softmax_segm_max.view(
-                -1, self.num_heads_q, segments
-            )
-            attn_metadata.softmax_segm_expsum = self.softmax_segm_expsum.view(
-                -1, self.num_heads_q, segments
-            )
 
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if mm_ranges is not None:

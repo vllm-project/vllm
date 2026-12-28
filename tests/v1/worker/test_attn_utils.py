@@ -1801,3 +1801,10 @@ def test_spec_tree_check_fails_closed_on_target_backends_only():
             [[SimpleNamespace(backend=_Sub, layer_names=["target.0"])]],
             {"target.0"},
         )
+
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+    check_spec_tree_support(
+        [[SimpleNamespace(backend=FlashAttentionBackend, layer_names=["target.0"])]],
+        {"target.0"},
+    )

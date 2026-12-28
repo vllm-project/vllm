@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
@@ -36,7 +37,107 @@ logger = init_logger(__name__)
 is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
-MAX_3D_QUERY_LEN = 8
+MAX_3D_QUERY_LEN = 16
+MIN_LAUNCH_GRID_SIZE_2D = 128
+NUM_PAR_SOFTMAX_SEGMENTS = 16
+
+
+class SplitKVScratch:
+    """Persistent 3D split-KV scratch buffers for `unified_attention`."""
+
+    def __init__(
+        self,
+        *,
+        num_heads_q: int,
+        num_heads_kv: int,
+        headdim: int,
+        max_num_seqs: int,
+        max_query_len_3d: int,
+        cudagraph_capture_sizes: list[int] | None,
+        device: torch.device,
+    ) -> None:
+        self.num_heads_q = num_heads_q
+        self.seq_threshold_3D = max(1, MIN_LAUNCH_GRID_SIZE_2D // num_heads_kv)
+        if cudagraph_capture_sizes:
+            self.seq_threshold_3D = min(
+                cudagraph_capture_sizes,
+                key=lambda x: abs(x - self.seq_threshold_3D),
+            )
+
+        self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
+        self.max_seqs_64_segments = 0
+        if current_platform.is_cuda() and current_platform.is_device_capability(
+            (12, 0)
+        ):
+            self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
+                NUM_PAR_SOFTMAX_SEGMENTS * num_heads_kv
+            )
+        elif current_platform.is_rocm():
+            from vllm.platforms.rocm import get_cdna_version
+
+            if get_cdna_version() == 3:
+                self.max_seqs_64_segments = (
+                    2 * current_platform.num_compute_units() - 1
+                ) // (NUM_PAR_SOFTMAX_SEGMENTS * num_heads_kv)
+
+        max_num_seqs_3d = min(self.seq_threshold_3D, max_num_seqs)
+        max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        if self.max_seqs_64_segments > 0:
+            self.num_par_softmax_segments = 64
+            max_num_tokens_3d = max(
+                min(self.max_seqs_64_segments, max_num_seqs_3d) * max_query_len_3d,
+                cdiv(
+                    max_num_tokens_3d,
+                    self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
+                ),
+            )
+        headdim_padded = next_power_of_2(headdim)
+        self.softmax_segm_output = torch.empty(
+            (
+                max_num_tokens_3d,
+                num_heads_q,
+                self.num_par_softmax_segments,
+                headdim_padded,
+            ),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.softmax_segm_max = torch.empty(
+            (max_num_tokens_3d, num_heads_q, self.num_par_softmax_segments),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.softmax_segm_expsum = torch.empty(
+            (max_num_tokens_3d, num_heads_q, self.num_par_softmax_segments),
+            dtype=torch.float32,
+            device=device,
+        )
+
+    def for_batch(
+        self, num_seqs: int, num_tokens: int
+    ) -> tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.max_seqs_64_segments > 0 and (
+            self.max_seqs_64_segments < num_seqs
+            or self.softmax_segm_max.shape[0] < num_tokens
+        ):
+            segments = NUM_PAR_SOFTMAX_SEGMENTS
+            return (
+                self.seq_threshold_3D,
+                segments,
+                self.softmax_segm_output.view(
+                    -1, self.num_heads_q, segments, self.softmax_segm_output.shape[-1]
+                ),
+                self.softmax_segm_max.view(-1, self.num_heads_q, segments),
+                self.softmax_segm_expsum.view(-1, self.num_heads_q, segments),
+            )
+        return (
+            self.seq_threshold_3D,
+            self.num_par_softmax_segments,
+            self.softmax_segm_output,
+            self.softmax_segm_max,
+            self.softmax_segm_expsum,
+        )
+
 
 # RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
 # (RDNA3).

@@ -2098,3 +2098,101 @@ def test_unified_attention_spec_tree_int8_per_token_head():
         v_scales=v_scales,
     )
     torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("sliding_window", [None, 64])
+@pytest.mark.parametrize("num_segments", [16, 64])
+@torch.inference_mode()
+def test_unified_attention_spec_tree_3d_split_kv(
+    monkeypatch, sliding_window: int | None, num_segments: int
+):
+    """Tree-16 verification (`q_len=16`) uses 3D split-KV and matches reference."""
+    set_random_seed(11)
+    device = torch.device(DEVICE_TYPE)
+    reduce_grids = _spy_reduce_segments(monkeypatch)
+    num_q_heads, num_kv_heads, head_size, block_size = 32, 2, 128, 16
+    tree_size = 16
+    kv_lens = [512, 273]
+    max_kv = max(kv_lens)
+    max_blocks = (max_kv + block_size - 1) // block_size
+    num_blocks = len(kv_lens) * max_blocks
+    q = torch.randn(
+        len(kv_lens) * tree_size,
+        num_q_heads,
+        head_size,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    k_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, device=device, dtype=q.dtype
+    )
+    v_cache = torch.randn_like(k_cache)
+    out = torch.empty_like(q)
+    block_tables = torch.arange(num_blocks, device=device, dtype=torch.int32).reshape(
+        len(kv_lens), max_blocks
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, tree_size, 2 * tree_size], dtype=torch.int32, device=device
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+    parents = torch.tensor(
+        [
+            [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -2],
+            [-1, 0, 0, 0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    scratch_rows = len(kv_lens) * tree_size
+    softmax_segm_output = torch.empty(
+        (scratch_rows, num_q_heads, num_segments, next_power_of_2(head_size)),
+        dtype=torch.float32,
+        device=device,
+    )
+    softmax_segm_max = torch.empty(
+        (scratch_rows, num_q_heads, num_segments), dtype=torch.float32, device=device
+    )
+    softmax_segm_expsum = torch.empty(
+        (scratch_rows, num_q_heads, num_segments), dtype=torch.float32, device=device
+    )
+    window_size = (-1, -1) if sliding_window is None else (sliding_window - 1, 0)
+    scale = head_size**-0.5
+
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=tree_size,
+        seqused_k=seqused_k,
+        max_seqlen_k=max_kv,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=64,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=softmax_segm_output,
+        softmax_segm_max=softmax_segm_max,
+        softmax_segm_expsum=softmax_segm_expsum,
+        spec_tree_parents=parents,
+    )
+    assert len(reduce_grids) == 1, "Expected 3D split-KV kernel for Tree-16"
+    ref = _ref_tree_paged_attn(
+        q,
+        k_cache,
+        v_cache,
+        [tree_size, tree_size],
+        kv_lens,
+        block_tables,
+        parents,
+        scale,
+        sliding_window,
+    )
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
