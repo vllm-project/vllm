@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 
 if TYPE_CHECKING:
@@ -172,11 +173,9 @@ class MiniMaxM3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
 
         merge = self.vision_tower.spatial_merge_size
-        # Output tokens per item in the dummy grid (ceiling so total >= budget).
-        per_item_out = (token_budget + max_batch_size - 1) // max_batch_size
-        grid_thw_list = [
-            [1, merge, per_item_out * merge] for _ in range(max_batch_size)
-        ]
+        grid_thw_list = get_capture_grid_thw(
+            token_budget, max_batch_size, merge, max_width=token_budget * merge
+        )
 
         embeddings = self.vision_tower.vision_model.embeddings
         patch_dim = (

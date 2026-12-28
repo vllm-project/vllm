@@ -69,7 +69,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphConfig,
 )
 
-from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
+from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin, get_capture_grid_thw
 from .vision import is_vit_use_data_parallel, run_dp_sharded_mrope_vision_model
 
 IMAGE_TOKEN = "<|imgpad|>"
@@ -850,9 +850,9 @@ class DotsOCRForCausalLM(
         # Overridden because dots.ocr is image-only and its patch embedding is
         # wrapped in `patchifier`.
         m = self.vision_tower.spatial_merge_size
-        # Ceil so one item using the full budget fits the captured buffers.
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        grid_config = [[1, m, per_item_output * m] for _ in range(max_batch_size)]
+        grid_config = get_capture_grid_thw(
+            token_budget, max_batch_size, m, max_width=token_budget * m
+        )
 
         patchifier = self.vision_tower.patch_embed.patchifier
         dummy_pixel_values = torch.zeros(

@@ -30,6 +30,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
@@ -679,13 +680,14 @@ class Inkling2ForConditionalGeneration(
     ) -> EncoderCudaGraphCaptureInputs:
         assert self.visual is not None
         side = self.visual.patch_size * self.visual.merge_size
-        per_item = -(-token_budget // max_batch_size)
+        grid = get_capture_grid_thw(
+            token_budget, max_batch_size, merge_size=1, max_width=token_budget
+        )
         pixels = torch.zeros(
-            (max_batch_size * per_item, side, side, 3),
+            (token_budget, side, side, 3),
             dtype=torch.bfloat16,
             device=device,
         )
-        grid = [[1, 1, per_item]] * max_batch_size
         return EncoderCudaGraphCaptureInputs(values=self._graph_values(pixels, grid))
 
     def prepare_encoder_cudagraph_replay_buffers(

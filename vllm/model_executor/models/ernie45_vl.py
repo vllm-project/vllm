@@ -84,6 +84,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from .encoder_cudagraph_utils import get_capture_grid_thw
 from .ernie45_vl_moe import Ernie4_5_VLMoeForCausalLM, split_tokens_by_modality
 from .interfaces import (
     MultiModalEmbeddings,
@@ -1688,12 +1689,9 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         )
 
         m = self.vision_model.spatial_merge_size
-        # Ceil so the buffer fits the worst case of one item using the full
-        # budget.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        # Image-format grid (T=1): h=m, w=per_mm_item_output*m, so the merged
-        # token count per item equals per_mm_item_output.
-        grid_config = [[1, m, per_mm_item_output * m] for _ in range(max_batch_size)]
+        grid_config = get_capture_grid_thw(
+            token_budget, max_batch_size, m, max_width=token_budget * m
+        )
 
         patch_embed = self.vision_model.patch_embed
         in_channels = patch_embed.in_channels
