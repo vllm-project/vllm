@@ -5,10 +5,10 @@
 // per N_in (see skinny_gemms_int4_n<n>.cu); this unit only dispatches, so it
 // includes the declaration header rather than the kernel header.
 #include "skinny_gemms_int4.h"
-// ops_stable.h carries the public declaration of wvSplitK_int4_g(), so the
+// ops.h carries the public declaration of wvSplitK_int4_g(), so the
 // defining translation unit also sees it; a mismatch with
 // VLLM_SKINNY_INT4_SIG would otherwise only show up as a link error.
-#include "ops_stable.h"
+#include "ops.h"
 
 #include <stdexcept>
 #include <string>
