@@ -36,7 +36,7 @@ from vllm.multimodal.processing.processor import (
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
 
-from .utils import _flatten_embeddings
+from .utils import _merge_multimodal_embeddings
 
 logger = init_logger(__name__)
 
@@ -329,12 +329,17 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
     ) -> torch.Tensor:
         """Pass post-conv embeddings directly as input.
 
-        For realtime models, multimodal embeddings are required at every
-        decode step.  If they are missing (e.g. due to an empty audio
-        commit, encoder-cache eviction under GPU memory pressure, or a
-        client disconnect), return zero embeddings instead of crashing
-        the engine so that all other in-flight requests stay alive.
+        Tokens without an audio embedding (decoding past the end of the audio,
+        an empty commit, encoder-cache eviction) get zeros, so the other
+        requests in the batch keep their own embeddings.
         """
+        pool_size = self.config.audio_config.block_pool_size
+        inputs_embeds = torch.zeros(
+            input_ids.shape[0],
+            self.config.audio_config.d_model * pool_size,
+            dtype=self.whisper_encoder.dtype,
+            device=input_ids.device,
+        )
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             logger.warning(
                 "Realtime model received empty multimodal embeddings "
@@ -342,16 +347,11 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
                 "avoid engine crash.",
                 input_ids.shape[0],
             )
-            pool_size = self.config.audio_config.block_pool_size
-            embed_dim = self.config.audio_config.d_model * pool_size
-            return torch.zeros(
-                input_ids.shape[0],
-                embed_dim,
-                dtype=self.whisper_encoder.dtype,
-                device=input_ids.device,
-            )
-        mm_embeds_flat = _flatten_embeddings(multimodal_embeddings)
-        return mm_embeds_flat
+            return inputs_embeds
+        assert is_multimodal is not None
+        return _merge_multimodal_embeddings(
+            inputs_embeds, multimodal_embeddings, is_multimodal
+        )
 
     def forward(
         self,
