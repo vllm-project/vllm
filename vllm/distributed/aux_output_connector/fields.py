@@ -83,15 +83,32 @@ def _snapshot_hidden_states(
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     """Locate and validate `(logits_processor, lm_head)` for vocab-parallel top-k."""
+    from vllm.model_executor.models.utils import (
+        PPMissingLayer,
+        resolve_language_model,
+        resolve_lm_head,
+    )
+
     target: Any = model
-    if not hasattr(target, "logits_processor"):
-        target = (
-            target.get_language_model()
-            if hasattr(target, "get_language_model")
-            else getattr(target, "language_model", target)
-        )
+    if getattr(target, "logits_processor", None) is None:
+        target = resolve_language_model(target)
     logits_processor = getattr(target, "logits_processor", None)
-    lm_head = getattr(target, "lm_head", None)
+    lm_head = resolve_lm_head(model, target)
+    if (
+        lm_head is None
+        and not hasattr(target, "lm_head")
+        and hasattr(target, "config")
+        and getattr(target.config, "tie_word_embeddings", False)
+        and hasattr(target, "model")
+    ):
+        embed = getattr(target.model, "embed_tokens", None)
+        if embed is not None:
+            from vllm.lora.layers.base import BaseLayerWithLoRA
+
+            if isinstance(embed, BaseLayerWithLoRA):
+                embed = embed.base_layer
+            if not isinstance(embed, PPMissingLayer):
+                lm_head = embed
     if (
         logits_processor is None
         or lm_head is None

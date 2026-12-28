@@ -708,6 +708,28 @@ fn tools_convert_string_arguments() {
 }
 
 #[test]
+fn array_arguments_keep_their_string_items() {
+    let tools = [Tool {
+        name: "run".to_string(),
+        description: None,
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "inputs": {"type": "array", "items": {"type": "string"}},
+                "either": {"type": ["array", "string"]},
+            },
+        }),
+        strict: None,
+        defer_loading: None,
+    }];
+    let text = "<|tool_call>call:run{either:[<|\"|>[2]<|\"|>],inputs:[<|\"|>[1]<|\"|>,<|\"|>x<|\"|>],other:[<|\"|>null<|\"|>]}<tool_call|>";
+    assert_eq!(
+        message(&parse_events(&compile(gemma4_template()), &tools, "", &[text]).unwrap()),
+        json!({"tool_calls": [{"name": "run", "arguments": {"either": ["[2]"], "inputs": ["[1]", "x"], "other": ["null"]}}]})
+    );
+}
+
+#[test]
 fn stripped_reasoning_whitespace_keeps_its_tokens() {
     let template = compile(gemma4_template());
     let mut parser = HfUnifiedParser::new(template, &[], tokenizer());

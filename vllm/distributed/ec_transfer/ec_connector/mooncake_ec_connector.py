@@ -88,6 +88,10 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.has_cache_item(identifier)
 
+    def on_new_request(self, request: Request) -> None:
+        assert self._scheduler is not None
+        self._scheduler.on_new_request(request)
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:
@@ -97,6 +101,10 @@ class ECMooncakeConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
+
+    def take_evictable_items(self) -> list[str]:
+        assert self._scheduler is not None
+        return self._scheduler.take_evictable_items()
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None

@@ -29,9 +29,8 @@ use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
-    GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
-    GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, PerRequestMetrics,
-    PlaceholderRangeInfo,
+    GenerateOutputMode, GenerateResponse, GenerateResponseChoice, GenerateResponseStreamChoice,
+    GenerateStreamResponse, MmResponseInfo, PerRequestMetrics, PlaceholderRangeInfo,
 };
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
@@ -40,7 +39,9 @@ use crate::error::{ApiError, engine_error, server_error, text_request_error};
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
-use crate::routes::openai::utils::logprobs::{clamp_logprob, decoded_logprobs_to_openai_chat};
+use crate::routes::openai::utils::logprobs::{
+    clamp_logprob, decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
+};
 use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
@@ -467,13 +468,10 @@ fn collect_generate(
         None
     };
     let prompt_logprobs = include_prompt_logprobs.then(|| {
-        raw_prompt_logprobs_to_maps(
-            collected
-                .prompt_logprobs
-                .as_ref()
-                .map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions),
-            prompt_logprob_start,
-        )
+        // Like Python's list, each row before `prompt_logprob_start` is `None`.
+        std::iter::repeat_n(None, prompt_logprob_start as usize)
+            .chain(prompt_logprobs_to_maps(collected.prompt_logprobs.as_ref()))
+            .collect()
     });
     let finish_reason = collected.finish_reason.as_str().to_string();
     let stop_reason = collected.finish_reason.as_stop_reason().cloned();
@@ -616,19 +614,6 @@ fn raw_logprobs_to_generate(logprobs: &DecodedLogprobs) -> Result<GenerateLogPro
     })
 }
 
-/// Like Python's list, which starts with `None` for the first token and for
-/// each row before `prompt_logprob_start` and gets the scored rows once prefill
-/// completes. A one-token prompt has no row to score, and a request that ended
-/// during prefill got none, so either keeps only the unscored positions.
-fn raw_prompt_logprobs_to_maps(
-    scored_positions: &[DecodedPositionLogprobs],
-    prompt_logprob_start: u32,
-) -> Vec<Option<HashMap<u32, GenerateLogprob>>> {
-    std::iter::repeat_n(None, 1 + prompt_logprob_start as usize)
-        .chain(scored_positions.iter().map(|position| Some(position_to_logprob_map(position))))
-        .collect()
-}
-
 /// `top_logprobs` matches the Python generate server: every candidate the
 /// engine returned (the sampled token first, then ranks 1..k) with the repeated
 /// sampled entry dropped, and no cut. Derender applies each OpenAI endpoint's
@@ -668,27 +653,6 @@ fn position_to_generate_logprobs_content(
 /// way `clamp_logprob` handles the logprob itself.
 fn wire_rank(rank: u32) -> Option<u32> {
     (rank > 0).then_some(rank)
-}
-
-fn position_to_logprob_map(position: &DecodedPositionLogprobs) -> HashMap<u32, GenerateLogprob> {
-    position
-        .entries
-        .iter()
-        .map(|entry| {
-            (
-                entry.token_id,
-                GenerateLogprob {
-                    logprob: clamp_logprob(entry.logprob),
-                    rank: Some(entry.rank),
-                    decoded_token: Some(format_token_id(entry.token_id)),
-                },
-            )
-        })
-        .collect()
-}
-
-fn format_token_id(token_id: u32) -> String {
-    format!("token_id:{token_id}")
 }
 
 #[cfg(test)]
@@ -1459,18 +1423,6 @@ mod tests {
             let prompt_logprobs = response.prompt_logprobs.expect("prompt logprobs present");
             assert_eq!(prompt_logprobs.len(), expected_len, "{prompt_token_ids:?}");
             assert!(prompt_logprobs.iter().all(Option::is_none));
-        }
-    }
-
-    #[test]
-    fn raw_prompt_logprobs_pad_positions_before_prompt_logprob_start() {
-        // A 5-token prompt with prompt_logprob_start=1 scores tokens 2..=4.
-        let scored_positions = [33, 44, 55].map(|id| position(&[(id, -1.0, 1)]));
-        let maps = raw_prompt_logprobs_to_maps(&scored_positions, 1);
-        assert_eq!(maps.len(), 5);
-        assert!(maps[..2].iter().all(Option::is_none));
-        for (map, id) in maps[2..].iter().zip([33, 44, 55]) {
-            assert!(map.as_ref().unwrap().contains_key(&id));
         }
     }
 
