@@ -2021,6 +2021,7 @@ class EngineCoreProc(EngineCore):
                 self._shutdown_deadline, time.monotonic() + shutdown_timeout
             )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            self.scheduler.release_pauses()
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
 
@@ -2623,6 +2624,12 @@ class EngineCoreProc(EngineCore):
         future = Future[Any]()
         self._idle_state_callbacks.append(partial(engine_idle_callback, future=future))
         return future
+
+    def pause_request(self, request_id: str, lease: str) -> Future[int | None]:
+        return self.scheduler.pause_request(request_id, lease)
+
+    def resume_request(self, request_id: str, lease: str) -> bool:
+        return self.scheduler.resume_request(request_id, lease)
 
     def pause_generation(
         self, mode: PauseMode = "abort", clear_cache: bool = True

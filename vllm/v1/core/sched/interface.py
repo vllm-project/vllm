@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from vllm.config import VllmConfig
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
@@ -221,6 +223,18 @@ class SchedulerInterface(ABC):
     @abstractmethod
     def set_pause_state(self, pause_state: PauseState) -> None:
         raise NotImplementedError
+
+    def pause_request(self, request_id: str, lease: str) -> "Future[int | None]":
+        """Hold a request until released, returning its drained output offset."""
+        raise NotImplementedError("This scheduler does not support request pauses")
+
+    def resume_request(self, request_id: str, lease: str) -> bool:
+        """Release a matching hold. Already finished requests return False."""
+        return False
+
+    def release_pauses(self) -> None:
+        """Release any request holds before draining the engine on shutdown."""
+        return None
 
     @abstractmethod
     def reset_prefix_cache(

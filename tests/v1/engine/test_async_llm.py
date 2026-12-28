@@ -1114,6 +1114,51 @@ async def collect_outputs(
 
 
 @pytest.mark.asyncio
+async def test_request_pause_drains_and_releases_on_error():
+    """A keeps its exact stream offset while B finishes on the same engine."""
+    args = AsyncEngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        scheduler_cls="vllm.v1.core.sched.request_pause.PausableAsyncScheduler",
+        async_scheduling=True,
+        enforce_eager=True,
+        max_model_len=256,
+    )
+    with ExitStack() as after:
+        with set_default_torch_num_threads(1):
+            engine = AsyncLLM.from_engine_args(args)
+        after.callback(engine.shutdown)
+        params = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True)
+        async with asyncio.timeout(60):
+            a = await engine.add_request("a", TEXT_PROMPT, params)
+            first = await a.get()
+            with pytest.raises(RuntimeError, match="controller stopped"):
+                async with engine.pause_request("a") as offset:
+                    latest = a.get_nowait() or first
+                    assert isinstance(latest, RequestOutput)
+                    assert len(latest.outputs[0].token_ids) == offset < 64
+                    b = await engine.add_request(
+                        "b",
+                        TEXT_PROMPT,
+                        SamplingParams(
+                            temperature=0,
+                            max_tokens=8,
+                            ignore_eos=True,
+                            output_kind=RequestOutputKind.FINAL_ONLY,
+                        ),
+                    )
+                    other = await b.get()
+                    assert isinstance(other, RequestOutput)
+                    assert other.finished and len(other.outputs[0].token_ids) == 8
+                    assert a.get_nowait() is None
+                    raise RuntimeError("controller stopped")
+            while not (last := await a.get()).finished:
+                assert len(last.outputs[0].token_ids) > offset
+            assert last.outputs[0].finish_reason == "length"
+            assert len(last.outputs[0].token_ids) == 64
+            assert engine.get_num_unfinished_requests() == 0
+
+
+@pytest.mark.asyncio
 async def test_pause_resume_basic():
     """Test basic pause/resume flag behavior and idempotency.
 
