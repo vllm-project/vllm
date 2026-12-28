@@ -17,14 +17,26 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
+    create_vllm_config,
     make_stage_configs,
 )
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import (
+    AuxOutputConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+)
+from vllm.distributed.aux_output_connector.connector import retained_objects
+from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -48,7 +60,11 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -504,35 +520,15 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
-def test_hisparse_offloads_only_indexer_group():
-    host = make_kv_cache_group(
-        ["source"],
-        _full_attention_spec(),
-        host_resident=True,
-    )
-    indexer = make_kv_cache_group(
-        ["indexer"],
-        _full_attention_spec(),
-        role=KVCacheGroupRole.HISPARSE_INDEXER,
-    )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[host, indexer],
-        hisparse_host_num_blocks=4,
-    )
-    config = _make_vllm_config()
-
-    kv_cache_config = as_single_stage(kv_cache_config)
+def test_sync_load_budget_must_not_be_negative():
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
     offloading_config = build_offloading_config(config, kv_cache_config)
-    scheduler_config = SchedulerOffloadConfig.from_spec(
-        MockOffloadingSpec(offloading_config), config, kv_cache_config
-    )
 
-    assert [
-        (group.group_id, group.layer_names) for group in offloading_config.groups
-    ] == [(1, ("indexer",))]
-    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
+    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+        SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(offloading_config), config, kv_cache_config
+        )
 
 
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
@@ -564,10 +560,16 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     assert offloading_config.default_num_blocks == expected
 
 
-def test_hisparse_indexer_tier_is_single_copy_under_tp():
-    """The device groups' raw pages carry no TP metadata; they must not
-    force a copy of the replicated indexer per rank."""
-    host = make_kv_cache_group(["source"], _mla_spec(), host_resident=True)
+@pytest.mark.parametrize("indexer_dcp", [1, 2])
+def test_hisparse_offloads_only_indexer_group(indexer_dcp):
+    config = _make_vllm_config(tensor_parallel_size=2, use_mla=True)
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.parallel_config.decode_context_parallel_group_sizes = {
+        ParallelGroup.INDEXER: indexer_dcp
+    }
+    host = make_kv_cache_group(
+        ["source"], replace(_mla_spec(), dcp_sharded=False), host_resident=True
+    )
     indexer = make_kv_cache_group(
         ["indexer"], _mla_spec(head_size=128), role=KVCacheGroupRole.HISPARSE_INDEXER
     )
@@ -583,7 +585,21 @@ def test_hisparse_indexer_tier_is_single_copy_under_tp():
         hisparse_host_num_blocks=4,
     )
 
-    assert _replicated_layout(kv_cache_config)
+    scheduler_kv = as_single_stage(kv_cache_config)
+    (worker_kv,) = make_stage_configs(scheduler_kv)
+    worker = build_offloading_config(config, worker_kv)
+    spec = build_offloading_config(config, scheduler_kv)
+    scheduler = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(spec), config, scheduler_kv
+    )
+
+    (group,) = worker.groups
+    assert (group.group_id, group.layer_names) == (1, ("indexer",))
+    assert group.tokens_per_block == indexer.block_size * indexer_dcp
+    assert worker.replicated_layout == spec.replicated_layout == (indexer_dcp == 1)
+    assert worker.worker_kv_bytes_per_block == spec.worker_kv_bytes_per_block
+    assert worker.parallel.dcp_size == scheduler.dcp_world_size == indexer_dcp
+    assert [g.group_idx for g in scheduler.kv_group_configs] == [1]
 
 
 def test_hisparse_partial_group_size_survives_scheduler_flattening():
@@ -734,6 +750,8 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
         ),
         (make_kv_cache_group(["layer"], _MAMBA_SPEC), 1),
         (_swa_group(["layer"], _full_attention_spec()), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=129), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=1), 1),
         (
             make_kv_cache_group_from_specs(
                 {
@@ -797,6 +815,19 @@ def test_preserves_data_parallel_config():
     assert offloading_config.parallel.data_parallel_index == 2
     assert offloading_config.parallel.data_parallel_size == 4
     assert offloading_config.parallel.data_parallel_rank_local == 1
+
+
+def test_external_launcher_names_offloading_region_per_dp_engine():
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.engine_id = "base-engine"
+    config.parallel_config.distributed_executor_backend = "external_launcher"
+    config.parallel_config.data_parallel_index = 1
+    config.parallel_config.data_parallel_size = 2
+
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
+
+    assert offloading_config.engine_id == "base-engine_dp1"
 
 
 def test_resolves_heterogeneous_hybrid_block_sizes():
@@ -1406,3 +1437,232 @@ def test_blocks_per_chunk_must_be_positive():
 
     with pytest.raises(ValueError, match="greater than 0"):
         build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize("block_size", [0, -16])
+def test_block_size_must_be_positive(block_size):
+    config = _make_vllm_config(extra_config={"block_size": block_size})
+
+    with pytest.raises(ValueError, match=f"'block_size'={block_size} in"):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "async_init",
+        "canonical_layout",
+        "offload_prompt_only",
+        "self_describing_kv_events",
+    ],
+)
+def test_boolean_option_rejects_a_string(option):
+    with pytest.raises(ValueError, match=f"{option} must be a boolean, got 'false'"):
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, **{option: "false"})
+
+
+def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
+    with pytest.raises(ValueError, match="enable_kv_events must be a boolean"):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            enable_kv_events="false",
+        )
+
+
+def test_cpu_bytes_to_use_must_not_be_negative():
+    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
+        _create_connector_spec(cpu_bytes_to_use=-1)
+
+
+def test_store_threshold_needs_a_tracker():
+    with pytest.raises(ValueError, match="max_tracker_size must be >= 1"):
+        _create_connector_spec(
+            cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
+        )
+
+
+def test_tiering_rejects_store_threshold_first():
+    with pytest.raises(ValueError, match="store_threshold is not supported"):
+        _create_connector_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 20,
+            store_threshold=2,
+            max_tracker_size=0,
+        )
+
+
+@pytest.mark.parametrize(
+    "spec_name,extra_config",
+    [
+        ("CPUOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("TieringOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("FSOffloadingSpec", {"root_dir": "/nonexistent"}),
+    ],
+    ids=["cpu", "tiering-cpu-primary", "fs-disk-zero"],
+)
+def test_routed_experts_are_retained_for_the_native_cpu_tier(
+    spec_name: str, extra_config: dict
+):
+    """Without `max_bytes`, routed experts are retained for twice the GPU KV
+    cache plus every token a local CPU tier holds, so a prefix the tier
+    loads back keeps its rows. Non-CPU specs (e.g. disk) keep the default."""
+    config = _make_vllm_config(extra_config={"spec_name": spec_name, **extra_config})
+    config.aux_output_config = AuxOutputConfig(enable_return_routed_experts=True)
+    kv_cache_config = _make_kv_cache_config()
+
+    num_objects, hash_block_size = retained_objects(config, kv_cache_config)
+
+    tier_tokens = 0
+    if spec_name == "CPUOffloadingSpec":
+        spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    elif spec_name == "TieringOffloadingSpec":
+        spec = TieringOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    assert num_objects * hash_block_size == 2 * 16 * 16 + tier_tokens
+
+
+def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+    connector = OffloadingConnector(
+        config, KVConnectorRole.WORKER, _make_kv_cache_config()
+    )
+    assert connector.connector_worker is not None
+    return connector.connector_worker.spec
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+def test_builtin_spec_reports_all_unknown_keys(spec_name):
+    with pytest.raises(ValueError, match=f"{spec_name}: bad_key, unknown_option"):
+        _create_connector_spec(
+            spec_name=spec_name,
+            cpu_bytes_to_use=1 << 20,
+            unknown_option=True,
+            bad_key=1,
+        )
+
+
+def test_default_cpu_rejects_tiering_keys():
+    with pytest.raises(ValueError, match="CPUOffloadingSpec: secondary_tiers"):
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, secondary_tiers=[])
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+def test_builtin_spec_accepts_shared_extra_config(spec_name):
+    spec = _create_connector_spec(
+        spec_name=spec_name,
+        cpu_bytes_to_use=1 << 20,
+        access_mode="read",
+        blocks_per_chunk=2,
+        canonical_layout=False,
+        offload_prompt_only=False,
+        self_describing_kv_events=True,
+        store_trigger="on_compute",
+        sync_load_budget_bytes=1024,
+    )
+    assert spec.blocks_per_chunk == 2
+    assert spec.access_mode.can_read and not spec.access_mode.can_write
+    assert not spec.offload_prompt_only
+    assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)
+
+
+def test_cpu_spec_accepts_on_preemption_store_trigger():
+    spec = _create_connector_spec(
+        cpu_bytes_to_use=1 << 20,
+        store_trigger="on_preemption",
+    )
+    assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec.offload_prompt_only is False
+    for prompt_only in (True, False):
+        with pytest.raises(ValueError, match="offload_prompt_only"):
+            _create_connector_spec(
+                cpu_bytes_to_use=1 << 20,
+                store_trigger="on_preemption",
+                offload_prompt_only=prompt_only,
+            )
+
+
+def test_tiering_preserves_nested_tier_options():
+    tiers = [{"type": "example", "custom_param": 67}]
+    spec = _create_connector_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=1 << 20,
+        secondary_tiers=tiers,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.secondary_tier_configs == tiers
+
+
+class ExternalCPUOffloadingSpec(CPUOffloadingSpec):
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {"custom_option"}
+
+
+def test_custom_cpu_spec_accepts_its_own_extra_config():
+    spec = _create_connector_spec(
+        spec_name="ExternalCPUOffloadingSpec",
+        spec_module_path=__name__,
+        cpu_bytes_to_use=1 << 20,
+        custom_option=True,
+    )
+    assert isinstance(spec, ExternalCPUOffloadingSpec)
+    assert spec.extra_config["custom_option"] is True
+
+
+class InheritedCPUOffloadingSpec(ExternalCPUOffloadingSpec):
+    pass
+
+
+def test_custom_spec_inherits_key_validation():
+    with pytest.raises(ValueError, match="InheritedCPUOffloadingSpec: unknown_option"):
+        _create_connector_spec(
+            spec_name="InheritedCPUOffloadingSpec",
+            spec_module_path=__name__,
+            cpu_bytes_to_use=1 << 20,
+            custom_option=True,
+            unknown_option=True,
+        )
+
+
+def test_fs_spec_accepts_gds_options(tmp_path):
+    spec = _create_connector_spec(
+        spec_name="FSOffloadingSpec",
+        root_dir=str(tmp_path),
+        fs_index_size=128,
+        gds_max_io_threads=4,
+    )
+    assert isinstance(spec, FSOffloadingSpec)
+    assert spec.index_size == 128
+
+
+def test_fs_spec_rejects_cpu_options(tmp_path):
+    with pytest.raises(ValueError, match="FSOffloadingSpec: cpu_bytes_to_use"):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            cpu_bytes_to_use=1 << 20,
+        )
+
+
+class ExternalFSWorker(FSOffloadingWorker):
+    extra_config_keys = frozenset({"custom_option"})
+
+
+def test_fs_spec_uses_selected_backend_keys(tmp_path):
+    config = {
+        "spec_name": "FSOffloadingSpec",
+        "root_dir": str(tmp_path),
+        "fs_backend": "ExternalFSWorker",
+        "fs_backend_module_path": __name__,
+        "custom_option": True,
+    }
+    spec = _create_connector_spec(**config)
+    assert spec.extra_config["custom_option"] is True
+    with pytest.raises(ValueError, match="FSOffloadingSpec: gds_max_io_threads"):
+        _create_connector_spec(**config, gds_max_io_threads=4)

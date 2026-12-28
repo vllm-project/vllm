@@ -3,13 +3,19 @@
 """Compiled runtime artifact warmup cache."""
 
 import hashlib
+import importlib.metadata
 import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import regex as re
+import torch
+
+from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.preload.artifact_store import STORE_BACKENDS, ArtifactStore, artifact_key
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.common import (
@@ -19,21 +25,45 @@ from vllm.preload.warmup_cache.common import (
 )
 
 if TYPE_CHECKING:
-    from vllm.preload.daemon import WeightCacheDaemon
+    from vllm.config import VllmConfig
     from vllm.preload.transport import SeedTransport
 
 logger = init_logger(__name__)
+_BUNDLE_KEY_RE = re.compile(
+    artifact_key("compile_cache", "[0-9a-f]{64}", r"bundle\.tar")
+)
 
 
 def _cache_roots() -> dict[str, Path]:
+    variables = [
+        ("flashinfer-cubins", "FLASHINFER_CUBIN_DIR"),
+        ("flashinfer-workspace", "FLASHINFER_WORKSPACE_BASE"),
+    ]
+    if current_platform.is_rocm():
+        # AITER compiles its Triton kernels here.
+        variables.append(("triton-cache", "TRITON_CACHE_DIR"))
     return {
         name: Path(value).expanduser()
-        for name, variable in (
-            ("flashinfer-cubins", "FLASHINFER_CUBIN_DIR"),
-            ("flashinfer-workspace", "FLASHINFER_WORKSPACE_BASE"),
-        )
+        for name, variable in variables
         if (value := os.environ.get(variable))
     }
+
+
+def _toolchain_factors(roots: dict[str, Path]) -> list[str]:
+    """The toolchain versions that decide what the Triton root holds.
+
+    Only that root depends on them, so a bump does not move keys without it.
+    A source install carries no distribution metadata and stays on one key.
+    """
+    if "triton-cache" not in roots:
+        return []
+    versions = []
+    for name in ("triton", "amd_aiter"):
+        try:
+            versions.append(importlib.metadata.version(name))
+        except importlib.metadata.PackageNotFoundError:
+            versions.append("unknown")
+    return versions
 
 
 class CompileArtifactWarmupCache(WarmupCache):
@@ -41,11 +71,26 @@ class CompileArtifactWarmupCache(WarmupCache):
 
     kind = "compile_cache"
 
-    def __init__(self, store_names: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        store_names: Iterable[str] = (),
+        *,
+        vllm_config: "VllmConfig | None" = None,
+        global_rank: int = 0,
+        device_index: int = 0,
+        is_draft: bool = False,
+        adopt_timeout_s: float = 300.0,
+    ) -> None:
+        self._vllm_config = vllm_config
+        self._global_rank = global_rank
+        self._device_index = device_index
+        self._is_draft = is_draft
+        self._adopt_timeout_s = adopt_timeout_s
         self.roots = _cache_roots()
         self._store_names = tuple(store_names)
         self._store_sources: list[ArtifactStore] | None = None
         self._payload: dict[str, Any] | None = None
+        self._key: str | None = None
 
     @property
     def store_sources(self) -> list[ArtifactStore]:
@@ -53,20 +98,28 @@ class CompileArtifactWarmupCache(WarmupCache):
             self._store_sources = [STORE_BACKENDS[name]() for name in self._store_names]
         return self._store_sources
 
-    def adopt_before_load(
-        self, daemon: "WeightCacheDaemon", transport: "SeedTransport"
-    ) -> None:
-        if daemon.seed_config.source is None or not self.store_sources:
+    def pull_before_load(self, transport: "SeedTransport | None") -> None:
+        if not self.roots or not self.store_sources or self._vllm_config is None:
             return
-        deadline = time.monotonic() + 300.0
+        # Named before loading: loading and warmup mutate the config.
+        self._key = self.bundle_key()
+        # Shared stores come before D2D: they need no live source.
+        if self.adopt_from_stores(self._key):
+            return
+        if transport is None or transport.source is None:
+            return
+        if self._adopt_timeout_s <= 0:
+            transport.adopt(self, None)
+            return
+        deadline = time.monotonic() + self._adopt_timeout_s
         while time.monotonic() < deadline:
             response = transport.request(
-                {"kind": self.kind, **self.request_params(daemon)}
+                {"kind": self.kind, **self.request_params(None)}
             )
             if response is not None and response.get("status") == "ok":
                 try:
                     payload = self.validate_payload(response.get("payload"))
-                    self.install(daemon, payload)
+                    self.install(None, payload)
                 except Exception as error:
                     logger.warning(
                         "Cannot install remote compile cache; using local loading: %s",
@@ -87,13 +140,55 @@ class CompileArtifactWarmupCache(WarmupCache):
             "Timed out waiting for the source compile cache; using local loading"
         )
 
-    def warmup(self, daemon: "WeightCacheDaemon", transport: "SeedTransport") -> None:
-        # Compiler outputs are created by the preceding FlashInfer warmup. A
-        # target already fetched its bundle before model construction.
-        if daemon.seed_config.listen is not None:
-            self.prepare()
+    def bundle_key(self) -> str:
+        """The key naming this rank's bundle in every shared store.
 
-    def prepare(self) -> None:
+        It covers what decides the compiled outputs, so a peer that has
+        compiled nothing yet can name the bundle of an earlier generation.
+        """
+        vllm_config = self._vllm_config
+        assert vllm_config is not None
+        factors = {
+            "config": vllm_config.compile_factors(),
+            # A bundle only installs into the roots it was published from.
+            "roots": sorted(self.roots),
+            "toolchain": _toolchain_factors(self.roots),
+            "aiter_gemm_warmup": (
+                vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
+            ),
+            "rank": self._global_rank,
+            "is_draft": self._is_draft,
+            "device": current_platform.get_device_name(self._device_index),
+            "torch": torch.__version__,
+        }
+        return artifact_key(self.kind, hash_factors(factors), "bundle.tar")
+
+    def adopt_from_stores(self, key: str) -> bool:
+        """Install the bundle a shared store holds under `key`."""
+        for store in self.store_sources:
+            if (bundle := store.get(key)) is None:
+                continue
+            try:
+                _install(bundle, self.roots)
+            except Exception as error:
+                logger.warning(
+                    "Cannot install the shared compile cache %s; using local "
+                    "loading: %s",
+                    key,
+                    error,
+                )
+                return False
+            self._payload = self._descriptor(key, bundle)
+            logger.info("Adopted the compile cache from a shared store: %s", key)
+            return True
+        return False
+
+    def push(self) -> None:
+        if self._key is not None and self._payload is None:
+            self.prepare(self._key)
+
+    def prepare(self, key: str) -> None:
+        """Bundle the cache roots and publish them under `key`."""
         self._payload = None
         stores = self.store_sources
         if not stores:
@@ -102,20 +197,27 @@ class CompileArtifactWarmupCache(WarmupCache):
             bundle = _bundle(self.roots)
             if bundle is None:
                 return
-            digest = hashlib.sha256(bundle).hexdigest()
-            key = artifact_key(self.kind, digest, "bundle.tar")
-            for store in stores:
-                store.put(key, bundle)
+            wrote = [store.put(key, bundle) for store in stores]
+            if not all(wrote):
+                # The key may hold another daemon's bundle, so advertising this
+                # one's checksum would fail every target that fetched it.
+                logger.info("A shared store did not take the compile cache: %s", key)
+                return
         except Exception as error:
             logger.warning(
                 "Cannot publish compile cache; continuing without it: %s", error
             )
             return
-        self._payload = {
+        self._payload = self._descriptor(key, bundle)
+        logger.info("Published the compile cache: %s", key)
+
+    @staticmethod
+    def _descriptor(key: str, bundle: bytes) -> dict[str, Any]:
+        return {
             "version": 1,
             "key": key,
             "bundle_size": len(bundle),
-            "sha256": digest,
+            "sha256": hashlib.sha256(bundle).hexdigest(),
         }
 
     def request_params(self, ctx: Any) -> dict[str, Any]:
@@ -138,7 +240,8 @@ class CompileArtifactWarmupCache(WarmupCache):
             or isinstance(size, bool)
             or size <= 0
             or not isinstance(digest, str)
-            or key != artifact_key(self.kind, digest, "bundle.tar")
+            or not isinstance(key, str)
+            or not _BUNDLE_KEY_RE.fullmatch(key)
         ):
             raise ValueError("invalid compile cache descriptor")
         return {
@@ -158,5 +261,6 @@ class CompileArtifactWarmupCache(WarmupCache):
             if hashlib.sha256(bundle).hexdigest() != payload["sha256"]:
                 raise ValueError("compiled cache bundle checksum mismatch")
             _install(bundle, self.roots)
+            self._payload = payload
             return
         raise RuntimeError("compiled cache bundle is missing from every shared store")
