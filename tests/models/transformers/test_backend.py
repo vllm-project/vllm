@@ -1158,6 +1158,10 @@ def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm
     attn.indexer.selector = SimpleNamespace(
         weights_proj=nn.Linear(4, 2), softmax_scale=1.0, n_heads=2
     )
+    default_vllm_config.attention_config.indexer_kv_dtype = "mxfp4"
+    with pytest.raises(NotImplementedError, match="index keys in FP8"):
+        is_sparse(65)
+    default_vllm_config.attention_config.indexer_kv_dtype = "auto"
     assert is_sparse(65) == [True, True, False, True]
 
     monkeypatch.setattr(dsa, "per_token_group_quant_fp8", lambda x, *_, **k: (x, x))

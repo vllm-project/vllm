@@ -63,6 +63,12 @@ class TopkSelector(nn.Module):
                 f"DSA indexers need `index_head_dim={QUANT_BLOCK_SIZE}`, "
                 f"got {head_dim}."
             )
+        kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
+        if kv_dtype != "fp8":
+            raise NotImplementedError(
+                "The Transformers backend keeps DSA index keys in FP8, "
+                f"got `indexer_kv_dtype={kv_dtype!r}`."
+            )
         self.weights_proj = selector.weights_proj
         self.scaling = selector.softmax_scale * selector.n_heads**-0.5
         # FP8 keys with one float32 scale per quantization block
