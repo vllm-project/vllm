@@ -1879,7 +1879,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         They lie below a hit, which covers the full-attention groups.
         """
         loadable = list(boundaries)
-        defer_lookup = False
+        # Boundaries with a window chunk whose lookup has not converged.
+        unresolved: set[int] = set()
         req_context = req_status.make_req_context(probe.load_tier_filter)
         for group_idx in self._sliding_window_groups:
             group_config = self.config.kv_group_configs[group_idx]
@@ -1916,6 +1917,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 record_sync=probe.scheduling,
             )
             missing: list[int] = []
+            retry: list[int] = []
             for chunk_idx in chunk_idxs:
                 key = offload_keys[chunk_idx]
                 match results[key]:
@@ -1924,14 +1926,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     case LookupResult.MISS:
                         missing.append(chunk_idx)
                     case LookupResult.RETRY:
-                        # It may become a hit.
-                        defer_lookup = True
-            loadable = [
-                boundary
-                for boundary, (start, end) in zip(loadable, windows)
-                if bisect_left(missing, start) == bisect_left(missing, end)
-            ]
-        return None if defer_lookup and loadable else loadable
+                        retry.append(chunk_idx)
+            complete: list[int] = []
+            for boundary, (start, end) in zip(loadable, windows):
+                if bisect_left(missing, start) == bisect_left(missing, end):
+                    complete.append(boundary)
+                    if bisect_left(retry, start) < bisect_left(retry, end):
+                        unresolved.add(boundary)
+            loadable = complete
+        return None if unresolved.intersection(loadable) else loadable
 
     def _confirm_readable(
         self,

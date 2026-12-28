@@ -47,6 +47,8 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
     StoreTrigger,
+    get_offload_block_hash,
+    get_offload_group_idx,
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -94,6 +96,21 @@ class AnswersNextStepTier(ExampleSecondaryTierManager):
 
     def on_schedule_end(self, context):
         self._answered |= self._asked
+
+
+class FixedWindowTier(ExampleSecondaryTierManager):
+    """Answers a lookup of a sliding-window chunk in `results` with that result."""
+
+    results: dict[bytes, LookupResult] = {}
+
+    def lookup(self, keys, req_context):
+        found = super().lookup(keys, req_context)
+        return [
+            self.results.get(get_offload_block_hash(key), result)
+            if get_offload_group_idx(key) == 1
+            else result
+            for key, result in zip(keys, found)
+        ]
 
 
 def _groups(layout):
@@ -331,4 +348,29 @@ def test_refused_hit_waits_for_lookups_of_smaller_windows():
         cpu_chunks=16,
         retention_interval=None,
         tier={"type": "AnswersNextStepTier", "module_path": __name__},
+    )
+
+
+def test_refused_hit_ignores_lookups_of_windows_that_miss_a_chunk(monkeypatch):
+    """The lookup of chunk 9 never resolves. Both windows that read it also miss
+    chunk 8 or 10, so the search must not wait for it."""
+    num_tokens = 16 * BS + 1
+    hashes = create_request(
+        num_tokens=num_tokens, common_prefix_len=num_tokens, block_size=BS
+    ).block_hashes
+    results = {
+        hashes[8]: LookupResult.MISS,
+        hashes[9]: LookupResult.RETRY,
+        hashes[10]: LookupResult.MISS,
+    }
+    monkeypatch.setattr(FixedWindowTier, "results", results)
+    _run(
+        "full/swa2",
+        16,
+        14 * BS,
+        resend=True,
+        cpu_chunks=16,
+        empty_cpu_tier=True,
+        retention_interval=None,
+        tier={"type": "FixedWindowTier", "module_path": __name__},
     )
