@@ -200,11 +200,21 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
 ):
     """MXFP4 experts trained against MXFP8 activations (e.g. Ergo) run them
     as block FP8 on Hopper; experts without a QAT key keep BF16."""
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    layer = _convert_mxfp4_moe(qat_activation_key)
+    for schema in layer.input_schemas.values():
+        if expected_group_size is None:
+            assert schema.a_dtype is None or schema.a_dtype.num_bits == 16
+        else:
+            assert str(schema.a_dtype) == "float8e4m3"
+            assert schema.input_scale_group_size == expected_group_size
+
+
+def _convert_mxfp4_moe(qat_activation_key, *, enable_eplb=False, wide_range=False):
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
-    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
     num_experts, hidden, inter = 4, 512, 256
     moe_config = dataclasses.replace(
         make_dummy_moe_config(
@@ -212,6 +222,7 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
         ),
         qat_activation_key=qat_activation_key,
     )
+    moe_config.moe_parallel_config.enable_eplb = enable_eplb
     method = Mxfp4MoEMethod(moe_config)
     assert method.mxfp4_backend == mxfp4.Mxfp4MoeBackend.HUMMING
 
@@ -223,6 +234,9 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
     for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
         for suffix, shape in (("weight", k // 2), ("weight_scale", k // 32)):
             t = torch.full((num_experts, n, shape), 127, dtype=torch.uint8)
+            if wide_range and suffix == "weight_scale":
+                # One nonzero group exceeds Humming's FP8 exponent span of 11.
+                t[0, 0, 0] -= 12
             weights[f"{name}_{suffix}"] = torch.nn.Parameter(
                 t.cuda(), requires_grad=False
             )
@@ -238,13 +252,29 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
         weights["w2_weight_scale"],
         activation_quant_key=method.activation_key,
     )
+    return layer
 
-    for schema in layer.input_schemas.values():
-        if expected_group_size is None:
-            assert schema.a_dtype is None or schema.a_dtype.num_bits == 16
-        else:
-            assert str(schema.a_dtype) == "float8e4m3"
-            assert schema.input_scale_group_size == expected_group_size
+
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_mxfp4_eplb_scale_layout(monkeypatch, default_vllm_config, enable_eplb):
+    """EPLB must be able to move experts between shards with different ranges."""
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    for wide_range in (False, True):
+        layer = _convert_mxfp4_moe(
+            kMxfp8Dynamic, enable_eplb=enable_eplb, wide_range=wide_range
+        )
+        for name, config in layer.humming_configs.items():
+            scale = getattr(layer, f"{name}_weight_scale_2")
+            channel = enable_eplb or wide_range
+            assert config.is_channel_weight_scale_2 == channel
+            assert scale.dtype == (torch.bfloat16 if channel else torch.float32)
+            assert scale.numel() == config.num_experts * (
+                config.shape_n if channel else 1
+            )
 
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")

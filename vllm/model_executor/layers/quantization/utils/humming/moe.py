@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configure, prepare weights for, and assemble Humming MoE kernels."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -400,15 +400,17 @@ def _prepare_and_transform_sublayer(
 ) -> "LayerConfig":
     """Prepare Humming configuration and transform one sublayer's tensors."""
     from vllm.utils.humming import (
+        WeightScale2Type,
+        dtypes,
         prepare_and_transform_humming_tensors,
+        prepare_layer_config,
     )
 
     source_tensors = _extract_sublayer_tensors(layer, sublayer_name)
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
-    config, tensors = prepare_and_transform_humming_tensors(
-        tensors=source_tensors,
+    config_kwargs = dict(
         shape_n=shape_n,
         shape_k=shape_k,
         pad_n_to_multiple=256,
@@ -419,6 +421,21 @@ def _prepare_and_transform_sublayer(
         num_experts=num_experts,
         torch_dtype=param_dtype,
         device=getattr(layer, f"{sublayer_name}_weight").device,
+    )
+    # EPLB moves experts across ranks and reuses one buffer across layers.
+    # Resolve the kernel without local weights so their exponent range cannot
+    # select a different secondary scale layout on each shard.
+    if (
+        layer.moe_config.moe_parallel_config.enable_eplb
+        and input_schema.a_dtype == dtypes.float8e4m3
+        and weight_schema.bs_dtype == dtypes.float8e8m0
+        and prepare_layer_config(**config_kwargs).use_fused_e8m0_scale
+    ):
+        config_kwargs["weight_schema"] = replace(
+            weight_schema, weight_scale_2_type=WeightScale2Type.CHANNEL
+        )
+    config, tensors = prepare_and_transform_humming_tensors(
+        tensors=source_tensors, **config_kwargs
     )
     for name in ("input_scale", "input_scale_2"):
         if name in source_tensors:
