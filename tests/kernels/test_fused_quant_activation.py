@@ -46,6 +46,71 @@ CUDA_DEVICES = [
 ]
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
+    reason="FP8 activation kernel requires SM90 or newer",
+)
+@pytest.mark.parametrize("rows, d", [(0, 8704), (1, 512), (17, 8704), (7, 913)])
+def test_silu_mul_fp8(rows: int, d: int):
+    from vllm.models.qwen3_5.nvidia.ops.prefill_mlp import silu_mul_fp8
+
+    set_random_seed(0)
+    x = torch.randn(rows, 2 * d + 6, dtype=torch.bfloat16, device="cuda")[:, 3:-3]
+    if rows > 1:
+        x[0].zero_()
+        x[1, d - 1] = 128
+        x[1, -1] = -64
+    q, scale = silu_mul_fp8(x)
+    assert q.shape == (rows, d) and q.dtype == torch.float8_e4m3fn
+    assert scale.shape == (rows, 1) and scale.dtype == torch.float32
+    if rows:
+        gate, up = x.float().chunk(2, dim=1)
+        expected = (F.silu(gate) * up).bfloat16().float()
+        ref_scale = expected.abs().amax(dim=1, keepdim=True).clamp_min(1 / 512) / 448
+        torch.testing.assert_close(scale, ref_scale, atol=1e-8, rtol=1e-5)
+        # Compare in FP8 units, including up to half a subnormal ULP.
+        torch.testing.assert_close(q.float(), expected / scale, atol=2**-10, rtol=0.06)
+
+
+@pytest.mark.parametrize(
+    "rows, tokens, prefills, decodes, spec, expected",
+    [
+        (1024, 1024, 1, 0, 0, True),
+        (1024, 1023, 1, 0, 0, False),
+        (4096, 4095, 1, 1, 0, False),
+        (4096, 4091, 1, 0, 1, False),
+        (4096, 4096, 2, 0, 0, False),
+        (192, 192, 1, 0, 0, False),
+    ],
+)
+def test_fp8_prefill_dispatch(
+    default_vllm_config, rows, tokens, prefills, decodes, spec, expected
+):
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen3_5.nvidia.ops import prefill_mlp
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    metadata = GDNAttentionMetadata(
+        num_prefills=prefills,
+        num_prefill_tokens=tokens,
+        num_decodes=decodes,
+        num_decode_tokens=decodes,
+        num_spec_decodes=spec,
+        num_spec_decode_tokens=5 * spec,
+        num_actual_tokens=tokens + decodes + 5 * spec,
+    )
+    with set_forward_context({"gdn": metadata}, default_vllm_config):
+        assert prefill_mlp.use_fp8_prefill(rows) is expected
+
+
+def test_fp8_prefill_without_metadata(default_vllm_config):
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen3_5.nvidia.ops.prefill_mlp import use_fp8_prefill
+
+    with set_forward_context(None, default_vllm_config):
+        assert not use_fp8_prefill(4096)
+
+
 def ref_impl(
     silu_and_mul: SiluAndMul, x: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:

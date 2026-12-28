@@ -24,7 +24,8 @@
 # limitations under the License.
 """Inference-only Qwen3.5 Series compatible with HuggingFace weights."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import partial
 from itertools import islice
 from typing import ClassVar, cast
 
@@ -302,6 +303,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        fp8_mlp_prefill: bool = False,
     ) -> None:
         super(Qwen3NextDecoderLayer, self).__init__()
 
@@ -391,7 +393,12 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     moe_config.skip_final_all_reduce = False
                 self.mlp_output_is_partial = moe_partial_ok
         elif config.model_type == "qwen3_5_text":
-            self.mlp = Qwen3NextMLP(
+            mlp: Callable[..., Qwen3NextMLP] = Qwen3NextMLP
+            if fp8_mlp_prefill:
+                from .ops.prefill_mlp import PrefillMLP
+
+                mlp = partial(PrefillMLP, vllm_config)
+            self.mlp = mlp(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
@@ -539,11 +546,17 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        extra = vllm_config.additional_config
+        fp8_mlp_prefill = (
+            isinstance(extra, dict) and extra.get("fp8_mlp_prefill") is True
+        )
+
         def get_layer(prefix: str):
             return Qwen3_5DecoderLayer(
                 vllm_config,
                 layer_type=config.layer_types[extract_layer_index(prefix)],
                 prefix=prefix,
+                fp8_mlp_prefill=fp8_mlp_prefill,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(

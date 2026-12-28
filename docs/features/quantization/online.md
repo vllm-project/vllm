@@ -69,6 +69,28 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 
+## FP8 MLP prefill for dense Qwen3.5 models
+
+`fp8_mlp_prefill` is disabled by default. Enable it on two NVIDIA Hopper
+GPUs with CUTLASS FP8 support to reduce time to first token for long prompts.
+Use an unquantized BF16 checkpoint and keep the maximum CUDA graph capture
+size below 1,024.
+
+```bash
+vllm serve "$MODEL" --dtype bfloat16 --tensor-parallel-size 2 \
+    --additional-config '{"fp8_mlp_prefill":true}'
+```
+
+The MLP uses FP8 when a step contains one prefill chunk with at least
+1,024 actual tokens and no decode requests. Smaller chunks, multiple
+prefills, mixed batches and decode steps use BF16. This option requires
+pipeline parallel size 1 and is incompatible with LoRA, weight offloading
+and batch invariance.
+
+Keeping both FP8 and BF16 weights reduces the memory available for the KV
+cache. FP8 prefill can change cached states and generated tokens, so results
+can depend on batch composition and prefix reuse.
+
 ## ROCm Gemma 4 GELU + FP8 fusion
 
 On ROCm, Gemma 4 MLPs can fuse tanh-GELU × Mul with dynamic per-token FP8 activation quantization for `down_proj` when using per-channel FP8 weight scales. The optimized path requires BF16 inputs, AITER, and a compatible per-token consumer. Enable the activation and quantization custom ops explicitly:
