@@ -334,14 +334,6 @@ def _ck_gemm_shape_is_tuned(
         return False
 
 
-def _tgemm_is_tuned(M: int, N: int, K: int, dtype: torch.dtype) -> bool:
-    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
-
-    config = get_GEMM_A16W16_tuned_config(M, N, K, False, str(dtype), str(dtype))
-    # A torch row means tuning found nothing faster than F.linear.
-    return config is not None and config["libtype"] != "torch"
-
-
 def if_aiter_supported(func: Callable) -> Callable:
     """Decorator that only executes the function if
     ROCm AITER package is supported and enabled on gfx9 archs.
@@ -5622,12 +5614,20 @@ class rocm_aiter_ops:
     @staticmethod
     @functools.lru_cache(maxsize=1024)
     def is_tgemm_shape_tuned(N: int, K: int, dtype: torch.dtype) -> bool:
-        return any(_tgemm_is_tuned(M, N, K, dtype) for M in _TUNED_GEMM_PROBE_M)
+        return any(
+            rocm_aiter_ops.is_tgemm_tuned(M, N, K, dtype) for M in _TUNED_GEMM_PROBE_M
+        )
 
     @staticmethod
     @functools.lru_cache(maxsize=4096)
     def is_tgemm_tuned(M: int, N: int, K: int, dtype: torch.dtype) -> bool:
-        return _tgemm_is_tuned(M, N, K, dtype)
+        from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+        config = get_GEMM_A16W16_tuned_config(
+            M, N, K, bias=False, dtype=str(dtype), otype=str(dtype)
+        )
+        # A torch row means tuning found nothing faster than F.linear.
+        return config is not None and config["libtype"] != "torch"
 
     @staticmethod
     def shuffle_weight(
