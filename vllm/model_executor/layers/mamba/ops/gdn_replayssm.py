@@ -36,10 +36,10 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import (
     GDN_MATERIALIZE_PROGRAMS_PER_CU,
     get_replayssm_config,
     replayssm_materialize_num_programs,
+    replayssm_materialize_programs_per_cu,
 )
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
-    replayssm_active_span,
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -759,7 +759,6 @@ def _gdn_replayssm_materialize_kernel(
     STATE_DTYPE: tl.constexpr,
     RING_DTYPE: tl.constexpr,
     MAX_NUM_REQS: tl.constexpr,
-    ACTIVE_BLOCK: tl.constexpr,
     R: tl.constexpr,
     BH: tl.constexpr,
     H: tl.constexpr,
@@ -774,74 +773,82 @@ def _gdn_replayssm_materialize_kernel(
     """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
 
     Persistent: each program strides over the (active list entry, layer, value
-    head x value tile) work items. The active span is read here, so a step
+    head x value tile) work items and stops at the first `-1` entry, so a step
     without prefix snapshots is one short launch.
     """
     NV: tl.constexpr = V // BV
     NUM_TILES: tl.constexpr = HV * NV
-    num_items = replayssm_active_span(
-        active_request_indices_ptr, num_reqs, ACTIVE_BLOCK
-    ) * (num_layers * NUM_TILES)
-    for item in range(tl.program_id(0), num_items, tl.num_programs(0)):
+    num_items = num_reqs * (num_layers * NUM_TILES)
+    item = tl.program_id(0)
+    while item < num_items:
         layer_item = item // NUM_TILES
         pid_r = layer_item // num_layers
         pid_l = layer_item % num_layers
         req = tl.load(active_request_indices_ptr + pid_r)
-        slot = pid_l * MAX_NUM_REQS + req
-        active = req >= 0
-        src = tl.load(src_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
-        dst = tl.load(dst_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
-        if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
-            pid_hv = item % NUM_TILES
-            i_hv = pid_hv // NV
-            i_v = pid_hv % NV
-            i_h = i_hv // (HV // H)
+        if req < 0:
+            item = num_items
+        else:
+            slot = pid_l * MAX_NUM_REQS + req
+            src = tl.load(src_slots_ptr + slot).to(tl.int64)
+            dst = tl.load(dst_slots_ptr + slot).to(tl.int64)
+            if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
+                pid_hv = item % NUM_TILES
+                i_hv = pid_hv // NV
+                i_v = pid_hv % NV
+                i_h = i_hv // (HV // H)
 
-            state = tl.load(state_ptrs + pid_l).to(tl.pointer_type(STATE_DTYPE))
-            state_stride = tl.load(state_slot_strides + pid_l)
-            d_cache = tl.load(d_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
-            k_cache = tl.load(k_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
-            g_cache = tl.load(g_cache_ptrs + pid_l).to(tl.pointer_type(tl.float32))
+                state = tl.load(state_ptrs + pid_l).to(tl.pointer_type(STATE_DTYPE))
+                state_stride = tl.load(state_slot_strides + pid_l)
+                d_cache = tl.load(d_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
+                k_cache = tl.load(k_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
+                g_cache = tl.load(g_cache_ptrs + pid_l).to(tl.pointer_type(tl.float32))
 
-            start = tl.load(ring_start_ptr + req)
-            n = tl.load(replay_prefix_len_ptr + req)
-            o_k = tl.arange(0, K)
-            o_v = i_v * BV + tl.arange(0, BV)
-            o_hist = tl.arange(0, BH)
-            is_hist = o_hist < n
-            rows = ((start + o_hist) % R).to(tl.int64)
+                start = tl.load(ring_start_ptr + req)
+                n = tl.load(replay_prefix_len_ptr + req)
+                o_k = tl.arange(0, K)
+                o_v = i_v * BV + tl.arange(0, BV)
+                o_hist = tl.arange(0, BH)
+                is_hist = o_hist < n
+                rows = ((start + o_hist) % R).to(tl.int64)
 
-            offs = i_hv * V * K + o_k[:, None] + o_v[None, :] * K
-            b_h = tl.load(state + src * state_stride + offs).to(tl.float32)
-            d_base = (
-                d_cache + src * tl.load(d_cache_slot_strides + pid_l) + i_hv * R * V
-            )
-            k_base = k_cache + src * tl.load(k_cache_slot_strides + pid_l) + i_h * R * K
-            g_base = g_cache + src * tl.load(g_cache_slot_strides + pid_l) + i_hv * R
-            b_kh = tl.load(
-                k_base + rows[:, None] * K + o_k[None, :],
-                mask=is_hist[:, None],
-                other=0,
-            )
-            b_dh = tl.load(
-                d_base + rows[:, None] * V + o_v[None, :],
-                mask=is_hist[:, None],
-                other=0,
-            ).to(tl.float32)
-            b_Gh = tl.load(g_base + rows, mask=is_hist, other=0.0)
-            g_last = tl.load(g_base + ((start + n - 1 + R) % R), mask=n > 0, other=0.0)
-            b_Dc = b_dh * tl.where(is_hist, tl.exp(g_last - b_Gh), 0.0)[:, None]
-            b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
-            b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
-            b_kht = tl.trans(b_kh_hi)
-            # As in the verify kernel's fold: the decayed checkpoint starts the
-            # accumulator, scaled like the residual dots.
-            b_h = tl.dot(b_kht, b_Dc_lo, b_h * (tl.exp(g_last) * LO_SCALE))
-            if RING_FP32:
-                # fp32 rings: also the residual of the keys (see the verify kernel).
-                b_h = tl.dot(tl.trans(b_kh_lo), b_Dc_hi, b_h)
-            b_h = tl.dot(b_kht, b_Dc_hi, b_h * LO_UNSCALE)
-            tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
+                offs = i_hv * V * K + o_k[:, None] + o_v[None, :] * K
+                b_h = tl.load(state + src * state_stride + offs).to(tl.float32)
+                d_base = (
+                    d_cache + src * tl.load(d_cache_slot_strides + pid_l) + i_hv * R * V
+                )
+                k_base = (
+                    k_cache + src * tl.load(k_cache_slot_strides + pid_l) + i_h * R * K
+                )
+                g_base = (
+                    g_cache + src * tl.load(g_cache_slot_strides + pid_l) + i_hv * R
+                )
+                b_kh = tl.load(
+                    k_base + rows[:, None] * K + o_k[None, :],
+                    mask=is_hist[:, None],
+                    other=0,
+                )
+                b_dh = tl.load(
+                    d_base + rows[:, None] * V + o_v[None, :],
+                    mask=is_hist[:, None],
+                    other=0,
+                ).to(tl.float32)
+                b_Gh = tl.load(g_base + rows, mask=is_hist, other=0.0)
+                g_last = tl.load(
+                    g_base + ((start + n - 1 + R) % R), mask=n > 0, other=0.0
+                )
+                b_Dc = b_dh * tl.where(is_hist, tl.exp(g_last - b_Gh), 0.0)[:, None]
+                b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
+                b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
+                b_kht = tl.trans(b_kh_hi)
+                # As in the verify kernel's fold: the decayed checkpoint starts the
+                # accumulator, scaled like the residual dots.
+                b_h = tl.dot(b_kht, b_Dc_lo, b_h * (tl.exp(g_last) * LO_SCALE))
+                if RING_FP32:
+                    # fp32 rings: also the residual of the keys (see the verify kernel).
+                    b_h = tl.dot(tl.trans(b_kh_lo), b_Dc_hi, b_h)
+                b_h = tl.dot(b_kht, b_Dc_hi, b_h * LO_UNSCALE)
+                tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
+            item += tl.num_programs(0)
 
 
 def gdn_replayssm_materialize(
@@ -874,9 +881,10 @@ def gdn_replayssm_materialize(
 
     The tables hold one base pointer and slot stride (in elements) per layer;
     `src_slots`/`dst_slots` are `[layers, max_num_reqs]`; the first
-    `num_reqs` entries of `active_request_indices` select requests (`-1`
-    skips); `replay_prefix_len[req]` rows from `ring_start[req]` are folded
-    and must not exceed `logical_window` (defaults to `ring_buffer_len`).
+    `num_reqs` entries of `active_request_indices` select requests and must
+    be compacted: the first `-1` ends the list. `replay_prefix_len[req]` rows
+    from `ring_start[req]` are folded and must not exceed `logical_window`
+    (defaults to `ring_buffer_len`).
     The grid does not depend on how many requests are active, which only the
     GPU knows.
     """
@@ -890,14 +898,7 @@ def gdn_replayssm_materialize(
     block_v = min(head_v_dim, 64)
     ring_fp32 = ring_dtype == torch.float32
     num_tiles = num_v_heads * (head_v_dim // block_v)
-    grid = (
-        replayssm_materialize_num_programs(
-            src_slots.device,
-            num_reqs * num_layers * num_tiles,
-            GDN_MATERIALIZE_PROGRAMS_PER_CU,
-        ),
-    )
-    _gdn_replayssm_materialize_kernel[grid](
+    args = (
         state_ptrs,
         state_slot_strides,
         d_cache_ptrs,
@@ -913,12 +914,13 @@ def gdn_replayssm_materialize(
         active_request_indices,
         num_reqs,
         num_layers,
+    )
+    kwargs = dict(
         STATE_DTYPE=_tl_dtype(state_dtype),
         RING_DTYPE=_tl_dtype(ring_dtype),
         DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(ring_dtype),
         RING_FP32=ring_fp32,
         MAX_NUM_REQS=max_num_reqs,
-        ACTIVE_BLOCK=triton.next_power_of_2(max_num_reqs),
         R=ring_buffer_len,
         BH=max(triton.next_power_of_2(max_prefix), 16),
         H=num_k_heads,
@@ -929,3 +931,15 @@ def gdn_replayssm_materialize(
         PAD_SLOT_ID=pad_slot_id,
         num_warps=4,
     )
+    programs_per_cu = replayssm_materialize_programs_per_cu(
+        _gdn_replayssm_materialize_kernel,
+        src_slots.device,
+        tuple(kwargs.values()),
+        args,
+        kwargs,
+        default=GDN_MATERIALIZE_PROGRAMS_PER_CU,
+    )
+    num_programs = replayssm_materialize_num_programs(
+        src_slots.device, num_reqs * num_layers * num_tiles, programs_per_cu
+    )
+    _gdn_replayssm_materialize_kernel[(num_programs,)](*args, **kwargs)

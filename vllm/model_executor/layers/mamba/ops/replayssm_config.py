@@ -8,6 +8,7 @@ not) where decode/verify tiers differ so call sites need not thread it through.
 """
 
 import functools
+from typing import Any
 
 import torch
 
@@ -123,21 +124,75 @@ def _gdn_verify(
 # Materialize kernels (GDN and Mamba2) run a persistent grid capped per compute
 # unit; each program strides over the (active request, layer, tile) work items.
 # Only the GPU knows how many requests are active (most steps have none), so
-# the grid must not scale with the batch. Tuned on GB300 at num_warps=4 to
-# match SM residency (3 CTAs/SM for GDN at BH=16/32, ~79 regs -> 6 CTAs/SM for
-# Mamba2) so active launches avoid a partial wave.
+# the grid must not scale with the batch. CUDA fills each SM with the programs
+# that fit at once, so active launches avoid a partial wave; other platforms use
+# these fixed counts.
 GDN_MATERIALIZE_PROGRAMS_PER_CU = 3
 MAMBA2_MATERIALIZE_PROGRAMS_PER_CU = 6
+
+_MATERIALIZE_PROGRAMS_PER_CU: dict[tuple, int] = {}
+
+
+def _device_index(device: torch.device) -> int:
+    if device.index is None:
+        return torch.accelerator.current_device_index()
+    return device.index
+
+
+def _cuda_programs_per_sm(compiled: Any, device_index: int) -> int:
+    """Programs of a loaded Triton kernel that are resident on one SM at once."""
+    props: Any = torch.cuda.get_device_properties(device_index)
+    threads = props.warp_size * compiled.metadata.num_warps
+    # Registers are allocated per thread in units of 8.
+    regs = triton.cdiv(max(compiled.n_regs, 1), 8) * 8
+    limits = [
+        props.regs_per_multiprocessor // (regs * threads),
+        props.max_threads_per_multi_processor // threads,
+    ]
+    if compiled.metadata.shared > 0:
+        # The driver reserves 1 KiB of shared memory per block.
+        shared = compiled.metadata.shared + 1024
+        limits.append(props.shared_memory_per_multiprocessor // shared)
+    tmem_size = getattr(compiled.metadata, "tmem_size", 0) or 0
+    if tmem_size > 0:
+        # Blackwell provides 512 TMEM columns per SM.
+        limits.append(512 // tmem_size)
+    return max(1, min(limits))
+
+
+def replayssm_materialize_programs_per_cu(
+    kernel: Any,
+    device: torch.device,
+    compile_key: tuple,
+    args: tuple,
+    kwargs: dict[str, Any],
+    *,
+    default: int,
+) -> int:
+    """Programs per compute unit for a materialize launch.
+
+    On CUDA the first call per `compile_key` (everything the binary depends on)
+    compiles `kernel` with the launch arguments, so the launch reuses the binary.
+    Other platforms return `default`.
+    """
+    if not current_platform.is_cuda():
+        return default
+    index = _device_index(device)
+    key = (kernel, index, *compile_key)
+    programs_per_cu = _MATERIALIZE_PROGRAMS_PER_CU.get(key)
+    if programs_per_cu is None:
+        compiled = kernel.warmup(*args, **kwargs, grid=(1,))
+        compiled._init_handles()
+        programs_per_cu = _cuda_programs_per_sm(compiled, index)
+        _MATERIALIZE_PROGRAMS_PER_CU[key] = programs_per_cu
+    return programs_per_cu
 
 
 def replayssm_materialize_num_programs(
     device: torch.device, num_items: int, programs_per_cu: int
 ) -> int:
     """Persistent grid size for up to `num_items` materialize work items."""
-    index = device.index
-    if index is None:
-        index = torch.accelerator.current_device_index()
-    max_programs = programs_per_cu * num_compute_units(index)
+    max_programs = programs_per_cu * num_compute_units(_device_index(device))
     return max(1, min(num_items, max_programs))
 
 

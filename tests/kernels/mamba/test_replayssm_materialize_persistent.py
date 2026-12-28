@@ -4,16 +4,16 @@
 tile) work of a sparse active-request list over a fixed grid.
 
 Published prefix states must be bit-identical to publishing each active request
-alone, for sparse lists (none, one, some with interleaved `-1`, all, entries
-past `num_reqs`), for every SSM state dtype with fp32 and 16-bit rings, and when
-a few programs loop over many work items. A new layer count compiles nothing.
+alone, for compacted lists (none, one, some, all, entries past `num_reqs`), for
+every SSM state dtype with fp32 and 16-bit rings, and when a few programs loop
+over many work items. A new layer count compiles nothing.
 """
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.model_executor.layers.mamba.ops import gdn_replayssm
+from vllm.model_executor.layers.mamba.ops import gdn_replayssm, replayssm_config
 from vllm.model_executor.layers.mamba.ops import (
     selective_state_update_replayssm_spec as mamba2_replayssm,
 )
@@ -32,14 +32,14 @@ pytestmark = pytest.mark.skipif(
 
 NUM_LAYERS, MAX_NUM_REQS, NUM_SLOTS = 3, 12, 64  # 12: not a power of two
 
-# name -> (num_reqs, leading entries of active_request_indices; the rest -1).
+# name -> (num_reqs, compacted entries of active_request_indices; the rest -1).
 ACTIVE = {
     "none": (10, []),
     "one": (10, [7]),
-    "some": (10, [3, -1, 0, 8, -1, 5]),
+    "some": (10, [3, 0, 8, 5]),
     "all": (MAX_NUM_REQS, [4, 0, 11, 2, 9, 1, 6, 10, 3, 8, 5, 7]),
     # Entries at or past num_reqs are ignored.
-    "past_num_reqs": (4, [2, 0, -1, -1, 9, 11]),
+    "past_num_reqs": (4, [2, 0, 7, 3, 9, 11]),
 }
 # None: the default grid; small grids make each program loop over many items.
 NUM_PROGRAMS = [None, 1, 5]
@@ -157,10 +157,9 @@ def _run_and_compare(monkeypatch, mamba2, states, launch, plan, pattern, num_pro
     before = [s.clone() for s in states]
     reference = [s.clone() for s in states]
     for req in entries[:num_reqs]:
-        if req >= 0:
-            alone = torch.full_like(active, -1)
-            alone[0] = req
-            launch(reference, *plan, alone, num_reqs=1)
+        alone = torch.full_like(active, -1)
+        alone[0] = req
+        launch(reference, *plan, alone, num_reqs=1)
     if num_programs is not None:
         monkeypatch.setattr(
             mamba2_replayssm if mamba2 else gdn_replayssm,
@@ -182,7 +181,7 @@ def _run_and_compare(monkeypatch, mamba2, states, launch, plan, pattern, num_pro
         for mamba2, state, ring in DTYPES
         for pattern in ACTIVE
         for n in NUM_PROGRAMS
-        # Sweep scheduling in bf16; cover other dtypes with holes and a loop.
+        # Sweep scheduling in bf16; cover other dtypes with a partial list and a loop.
         if (
             (state == ring == torch.bfloat16 and (pattern != "none" or n is None))
             or (pattern, n) == ("some", 5)
@@ -231,13 +230,14 @@ def test_materialize_inplace_aliasing(monkeypatch, mamba2, num_programs):
 
 
 @pytest.mark.parametrize("mamba2", [False, True])
-def test_materialize_layer_count_compiles_nothing(mamba2):
+def test_materialize_layer_count_compiles_nothing(monkeypatch, mamba2):
     """The warmup publishes one cache group's layers with `num_reqs=1`, while
     serving runs all groups and larger batches: neither count may specialize
-    (1, 8, 16 differ in Triton's `== 1` and `% 16` keys)."""
+    (1, 8, 16 differ in Triton's `== 1` and `% 16` keys). Sizing the grid from the
+    compiled kernel must not compile a second binary either."""
     device = current_platform.device_type
     kernel = (
-        mamba2_replayssm._replayssm_materialize_kernel.fn
+        mamba2_replayssm._replayssm_materialize_kernel
         if mamba2
         else gdn_replayssm._gdn_replayssm_materialize_kernel
     )
@@ -247,6 +247,7 @@ def test_materialize_layer_count_compiles_nothing(mamba2):
     active[0] = 0
     for cache in kernel.device_caches.values():
         cache[0].clear()
+    monkeypatch.setattr(replayssm_config, "_MATERIALIZE_PROGRAMS_PER_CU", {})
     num_compiled = []
     for num_layers, num_reqs in (
         (8, 1),
@@ -262,8 +263,7 @@ def test_materialize_layer_count_compiles_nothing(mamba2):
         num_compiled.append(
             sum(len(cache[0]) for cache in kernel.device_caches.values())
         )
-    assert num_compiled[0] > 0
-    assert num_compiled == num_compiled[:1] * 4
+    assert num_compiled == [1] * 4
 
 
 @pytest.mark.parametrize(
@@ -308,7 +308,7 @@ def test_gdn_materialize_logical_window_matches_ring_buffer_len(
         dtype=torch.int32,
     )
     active = torch.arange(MAX_NUM_REQS, device=device, dtype=torch.int32)
-    active[2] = -1
+    active[-2:] = -1
     reference = [s.clone() for s in states]
     launch(
         reference,
@@ -336,7 +336,7 @@ def test_gdn_materialize_logical_window_matches_ring_buffer_len(
 
 @pytest.mark.parametrize("mamba2", [False, True])
 def test_materialize_single_req_capacity(mamba2):
-    """`max_num_reqs == 1` (`ACTIVE_BLOCK == 1`) works for both active and empty."""
+    """`max_num_reqs == 1` works for both active and empty."""
     set_random_seed(0)
     device = current_platform.device_type
     states, launch = _materializer(
