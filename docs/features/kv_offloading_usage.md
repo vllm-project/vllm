@@ -289,6 +289,67 @@ A `cpu.retain` on every request gains nothing by itself. Retained chunks are evi
 - If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller.
 - Set `ttl_s` longer than the wait for the next turn. It also has to be longer than an unretained chunk stays in the tier, which `vllm:kv_offload_cpu_chunk_lifetime_seconds` shows for `reason="eviction"` (see [CPU chunk eviction metrics](#cpu-chunk-eviction-metrics)). A lease that ends sooner changes nothing.
 
+### Retaining a session across a tool call
+
+Send `cpu.retain` with the request that precedes the tool call. If you wait until you submit the tool result, nothing protects the prefix during the call.
+
+This script simulates a weather lookup between two turns of the session `trip`. Without a `lease_id`, each `cpu.retain` uses the `session_id` of its request. The first request of the next session, `recipe`, carries the `cpu.invalidate` that ends the lease of `trip` and drops its chunks from the CPU tier.
+
+Run it on a supported accelerator with 1 GiB of host memory available for KV.
+
+```python
+import asyncio
+
+from vllm import AsyncEngineArgs, SamplingParams
+from vllm.renderers import ChatParams
+from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+
+async def turn(engine, session, request_id, messages, *, ended=None):
+    actions = [KvHintAction("retain", "cpu.retain", "1.0", {})]
+    if ended is not None:
+        actions.append(
+            KvHintAction("invalidate", "cpu.invalidate", "1.0", {"lease_id": ended})
+        )
+    hints = KvHintsEnvelope("0.1", request_id, actions)
+    params = SamplingParams(temperature=0, max_tokens=32)
+    chat = ChatParams(chat_template_kwargs={"add_generation_prompt": True})
+    _, (prompt,) = await engine.renderer.render_chat_async([messages], chat)
+    text = ""
+    async for output in engine.generate(
+        prompt, params, request_id, session_id=session, kv_hints=hints
+    ):
+        text = output.outputs[0].text
+    print(request_id, text)
+    return text
+
+
+async def main():
+    args = AsyncEngineArgs(
+        model="Qwen/Qwen2.5-0.5B-Instruct", block_size=16, kv_offloading_size=1
+    )
+    engine = AsyncLLM.from_engine_args(args)
+    try:
+        question = "Name one outdoor activity in Seattle in five words."
+        trip = [{"role": "user", "content": question}]
+        idea = await turn(engine, "trip", "trip-1", trip)
+        weather = await asyncio.sleep(2, result="Heavy rain")
+        trip.append({"role": "assistant", "content": idea})
+        update = f"Forecast: {weather}. Name one indoor alternative in five words."
+        trip.append({"role": "user", "content": update})
+        await turn(engine, "trip", "trip-2", trip)
+
+        recipe = [{"role": "user", "content": "List the ingredients for sourdough."}]
+        await turn(engine, "recipe", "recipe-1", recipe, ended="trip")
+    finally:
+        engine.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
