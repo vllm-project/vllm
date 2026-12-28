@@ -427,9 +427,10 @@ def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     order it is given. All of it is replayed, so the sum is the kernel's.
 
     What is left is `hw_rsq`, one ulp, and the two fp32 multiplies that apply
-    it. Those two are *charged* rather than replayed: an error already the size
-    of an fp32 step cannot be emulated through an fp32 rounding, since the step
-    the two values may disagree by is wider than the roundoff being avoided.
+    it. Those two are *charged* rather than replayed, which `bounds.mul` does
+    for itself: an error already the size of an fp32 step cannot be emulated
+    through an fp32 rounding, since the step the two values may disagree by is
+    wider than the roundoff being avoided.
     The final store to bf16 is emulated again, because by then the error is
     four orders below a bf16 step."""
     width = lin.shape[0]
@@ -470,11 +471,7 @@ def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     rstd = B.Bounded(root, B.transcendental_bound(root))
 
     scaled = B.mul(B.Bounded.exact(lin), rstd)
-    scaled = B.Bounded(scaled.value, scaled.error + B.F32_ROUNDOFF * scaled.value.abs())
     weighted = B.mul(scaled, B.Bounded.exact(inputs.ffn_norm))
-    weighted = B.Bounded(
-        weighted.value, weighted.error + B.F32_ROUNDOFF * weighted.value.abs()
-    )
     return B.emulated_rounding(weighted)
 
 
@@ -690,8 +687,17 @@ class DSV41MonoFFN:
 
         The whole FFN runs: the router, both expert paths and the MoE's
         all-reduce all execute, and `route` reads the picks the same launch
-        made."""
+        made.
+
+        The buffers are the runner's own, prefilled with NaN rather than left
+        as the `torch.empty` the runner would hand itself. An element the
+        kernel never writes is then a NaN, which `assert_finite` and
+        `test_the_moe_output_is_live` both reject, where recycled memory from
+        an earlier width could have read as finite and nonzero and passed."""
         if inputs.width not in self._ran:
+            outs = self.layer._outs(inputs.width, inputs.residual)
+            for buffer in outs:
+                buffer.fill_(torch.nan)
             out, res_out, *_ = self.layer.ffn(
                 inputs.weights[self.rank],
                 inputs.part[self.rank],
@@ -699,6 +705,7 @@ class DSV41MonoFFN:
                 inputs.post_mix,
                 inputs.res_mix,
                 inputs.pre_mix,
+                outs=outs,
                 topk=TOPK,
             )
             torch.accelerator.synchronize()

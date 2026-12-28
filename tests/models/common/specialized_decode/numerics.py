@@ -292,7 +292,13 @@ def assert_same_expression(
     wrong order, a product paired with the wrong mix) would otherwise reach the
     hardware as a confidently wrong declaration, with no bound wide enough to
     make the failure readable. Loose on purpose: it checks that the two are the
-    same expression, not how closely they round."""
+    same expression, not how closely they round.
+
+    The tolerance is normwise, scaled by the largest element of the closed
+    form, so it says nothing about a quantity whose every element is the small
+    remainder of a cancellation: there the scale is set by a magnitude none of
+    the elements have. Use it on a replay whose output is the size of its
+    inputs, which is what the two call sites here are."""
     scale = closed_form.abs().amax().clamp(min=R.FLT_MIN)
     allowed = 64 * B.F32_ROUNDOFF * scale.item()
     apart = (replayed - closed_form).abs().amax().item()
@@ -451,15 +457,27 @@ class DecodeNumerics:
 
         What a multi-GPU adapter's worker calls. Returns the names it ran, so
         the caller can say in its own assertion how many it expected rather
-        than trusting a walk that found none."""
+        than trusting a walk that found none.
+
+        A check that skips itself (one the spec does not have, a router it does
+        not route through) is left out of that count and the walk continues.
+        Outside collection a skip is an exception like any other, so letting it
+        through would end the worker's whole suite at the first check that
+        declines, and the ones after it in `dir`'s order would never run with
+        nothing saying so."""
         names = self.checks()
         assert names, (
             f"{type(self).__name__} has no checks to run, so a worker calling "
             "this would pass having asserted nothing"
         )
+        ran: list[str] = []
         for name in names:
-            self.check_one(name, spec, width)
-        return names
+            try:
+                self.check_one(name, spec, width)
+            except pytest.skip.Exception:
+                continue
+            ran.append(name)
+        return tuple(ran)
 
     def test_the_decode_lands_within_its_declared_bound(
         self, spec: DecodeSpec, width: int

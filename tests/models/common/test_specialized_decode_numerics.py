@@ -484,6 +484,30 @@ def test_the_suite_runs_every_check_it_has_rather_than_a_written_list():
     assert "test_something_only_this_decode_has" in Extended.checks()
 
 
+def test_a_check_that_skips_itself_does_not_end_the_walk():
+    """Outside collection a skip is an exception, so a check the spec does not
+    have (a decode with no router) would otherwise end the worker's suite where
+    it stands, and every check after it in `dir`'s order would go unrun with
+    nothing saying so. The skipped one is left out of the count, so a caller
+    asserting on how many ran still notices."""
+    ran: list[str] = []
+
+    class Skipping(N.DecodeNumerics):
+        package = None
+        widths = WIDTHS
+        max_width = MAX_WIDTH
+
+        def check_one(self, name, spec, width):
+            if name.endswith("_exactly"):
+                pytest.skip("this decode has no router")
+            ran.append(name)
+
+    walked = Skipping().check_all(SyntheticDecode(), WIDTHS[0])
+    assert walked == tuple(ran), "only the checks that ran are counted"
+    assert len(walked) == len(N.DecodeNumerics.checks()) - 1
+    assert not any(name.endswith("_exactly") for name in walked)
+
+
 def test_an_adapter_whose_declared_widths_are_empty_is_refused_at_import():
     """An empty sweep collects nothing, which reads as "this decode has no
     tests to run" rather than as a bad declaration."""
