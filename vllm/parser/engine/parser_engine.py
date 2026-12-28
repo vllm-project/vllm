@@ -851,6 +851,9 @@ class ParserEngine(Parser):
 
     # ── Single-pass parse helper ────────────────────────────────────────
 
+    def _filter_trailing_content(self, trailing_content: str) -> str:
+        return trailing_content
+
     def _single_pass_parse(
         self,
         text: str,
@@ -897,7 +900,8 @@ class ParserEngine(Parser):
 
         content = delta.content if delta else None
         if deferred_delta and deferred_delta.content:
-            content = f"{content or ''}{deferred_delta.content}"
+            trailing = self._filter_trailing_content(deferred_delta.content)
+            content = ((content or "") + trailing) or None
         if content:
             content = self._strip_content_whitespace(
                 content, tool_call_info.tools_called
