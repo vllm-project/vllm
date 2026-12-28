@@ -90,8 +90,9 @@ class CPUAttentionBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # The CPU backend only reads head-major block interiors.
-        return (KVCacheLayout.LBHNC,)
+        # The CPU backend reads head-major block interiors (layer-outermost
+        # or block-outermost).
+        return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
 
     @staticmethod
     def get_name() -> str:

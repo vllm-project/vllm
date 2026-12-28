@@ -581,6 +581,51 @@ class CpuPlatform(Platform):
             )
 
     @classmethod
+    def uses_packed_hybrid_kv_cache(cls, vllm_config: "VllmConfig") -> bool:
+        from vllm.config.cache import _layout_from_name
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            get_current_attn_backends,
+            get_kv_connector_cache_layout,
+        )
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        model_config = vllm_config.model_config
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        if (
+            model_config is None
+            or not model_config.is_hybrid
+            or compilation_config is None
+            or not compilation_config.static_forward_context
+            or vllm_config.parallel_config.pipeline_parallel_size > 1
+            or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        ):
+            return False
+
+        requested = (
+            vllm_config.cache_config.kv_cache_layout
+            or envs.VLLM_KV_CACHE_LAYOUT
+            or get_kv_connector_cache_layout(vllm_config)
+        )
+        if (
+            requested is not None
+            and _layout_from_name(requested) != KVCacheLayout.BLHNC
+        ):
+            return False
+
+        backends = get_current_attn_backends(vllm_config)
+        attn_backends = [b for b in backends if not b.is_ssm()]
+        return (
+            any(issubclass(b, GDNAttentionBackend) for b in backends)
+            and bool(attn_backends)
+            and all(
+                (layouts := b.supported_kv_cache_layouts()) is not None
+                and KVCacheLayout.BLHNC in layouts
+                for b in attn_backends
+            )
+        )
+
+    @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
         model_config = vllm_config.model_config
         if model_config is None:
@@ -592,16 +637,55 @@ class CpuPlatform(Platform):
         # Not in check_and_update_config(), which reruns with every
         # VllmConfig.__post_init__ and would undo the hybrid alignment below.
         cache_config = vllm_config.cache_config
+        use_packed_hybrid = cls.uses_packed_hybrid_kv_cache(vllm_config)
         if not cache_config.user_specified_block_size:
+            # 256 tokens lets a packed attention row fit an FP32 GDN state
+            # even under FP8 KV without re-coupling block_size to KV dtype.
             cache_config.block_size = cls._preferred_block_size_for_backends(
-                backend_classes, 128, vllm_config
+                backend_classes, 256 if use_packed_hybrid else 128, vllm_config
             )
         if not model_config.is_hybrid:
             return
 
-        # reconcile attention and mamba page sizes
         pre_block_size = cache_config.block_size
-        cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+        if use_packed_hybrid:
+            from math import lcm
+
+            from vllm.config.vllm import set_current_vllm_config
+            from vllm.model_executor.layers.mamba.abstract import (
+                get_mamba_prefill_checkpoint_alignment,
+            )
+            from vllm.utils.math_utils import cdiv
+            from vllm.v1.attention.backend import MultipleOf
+
+            with set_current_vllm_config(vllm_config):
+                alignment = lcm(
+                    *(
+                        min(s.base if isinstance(s, MultipleOf) else s for s in sizes)
+                        for b in backend_classes
+                        if (sizes := b.get_supported_kernel_block_sizes())
+                    )
+                )
+            if cache_config.enable_prefix_caching:
+                alignment = lcm(
+                    alignment,
+                    get_mamba_prefill_checkpoint_alignment(vllm_config) or 1,
+                )
+            aligned_block_size = alignment * cdiv(cache_config.block_size, alignment)
+            if aligned_block_size != cache_config.block_size:
+                logger.info(
+                    "Rounding attention block size from %d to %d tokens to satisfy "
+                    "packed hybrid alignment (%d).",
+                    cache_config.block_size,
+                    aligned_block_size,
+                    alignment,
+                )
+                cache_config.block_size = aligned_block_size
+            if cache_config.enable_prefix_caching:
+                cache_config.mamba_block_size = cache_config.block_size
+            cache_config.mamba_page_size_padded = None
+        else:
+            cls._align_hybrid_block_size(vllm_config, backend_classes[0])
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
     @classmethod

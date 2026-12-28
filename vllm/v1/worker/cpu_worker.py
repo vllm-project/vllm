@@ -15,6 +15,7 @@ from vllm import envs
 from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.platforms.cpu import CpuPlatform
 from vllm.tracing import startup_timing
 from vllm.utils.cpu_resource_utils import (
     get_allowed_cpu_list,
@@ -256,6 +257,16 @@ class CPUWorker(Worker):
         logger.info(msg)
 
         return kv_cache_size
+
+    def get_supported_kv_cache_layouts(self) -> list[str]:
+        layouts = super().get_supported_kv_cache_layouts()
+        if (
+            isinstance(current_platform, CpuPlatform)
+            and current_platform.uses_packed_hybrid_kv_cache(self.vllm_config)
+            and "BLHNC" in layouts
+        ):
+            return ["BLHNC", *(name for name in layouts if name != "BLHNC")]
+        return layouts
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: the model has been compiled in determine_available_memory(),

@@ -471,6 +471,7 @@ def varlen_with_paged_kv(
     dynamic_causal: list[bool] | None = None,
     s_aux_dtype: torch.dtype = torch.bfloat16,
     head_size_v: int | None = None,
+    block_outermost: bool = False,
 ) -> None:
     set_random_seed(0)
     head_size_v = head_size_v or head_size
@@ -528,8 +529,22 @@ def varlen_with_paged_kv(
 
     # KV cache for CPU attention
     cache_dtype = torch.uint8 if is_fp8 else dtype
+    kv_pool = (
+        torch.zeros(
+            num_blocks,
+            3,
+            num_kv_heads,
+            block_size,
+            head_size + head_size_v,
+            dtype=cache_dtype,
+        )
+        if block_outermost
+        else None
+    )
     packed_key_cache, packed_value_cache = _split_kv_cache(
-        torch.empty(
+        kv_pool[:, 1]
+        if kv_pool is not None
+        else torch.empty(
             num_blocks,
             num_kv_heads,
             block_size,
@@ -723,6 +738,9 @@ def varlen_with_paged_kv(
         torch.testing.assert_close(out_without_split, ref_output, atol=atol, rtol=rtol),
         f"{torch.max(torch.abs(out_without_split - ref_output))}",
     )
+    if kv_pool is not None:
+        assert not kv_pool[:, 0].any()
+        assert not kv_pool[:, 2].any()
 
 
 @pytest.mark.parametrize("seq_lens", ENCODER_SEQ_LENS)
@@ -1758,3 +1776,26 @@ def test_cpu_mla_rejects_quantized_kv_cache() -> None:
     assert "MLA" in _select_attn_backend("auto", use_mla=True)
     with pytest.raises(ValueError, match="fp8"):
         _select_attn_backend("fp8", use_mla=True)
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_e4m3"])
+def test_cpu_attn_blhnc_strided_cache(kv_cache_dtype: str) -> None:
+    if kv_cache_dtype != "auto" and not (
+        torch.cpu._is_amx_tile_supported() or torch.cpu._is_avx512_supported()
+    ):
+        pytest.skip("FP8 KV cache on CPU requires AMX or AVX-512")
+    varlen_with_paged_kv(
+        seq_lens=[(70, 70), (1, 130)],
+        num_heads=(8, 2),
+        head_size=128,
+        sliding_window=None,
+        dtype=torch.bfloat16,
+        block_size=64,
+        soft_cap=None,
+        num_blocks=16,
+        use_alibi=False,
+        use_sink=False,
+        isa=_get_attn_isa(torch.bfloat16, 64, 128, kv_cache_dtype),
+        kv_cache_dtype=kv_cache_dtype,
+        block_outermost=True,
+    )
