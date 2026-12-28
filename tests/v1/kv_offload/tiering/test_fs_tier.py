@@ -1096,6 +1096,91 @@ def test_batched_partial_load_failure_keeps_loaded_blocks(
     ]
 
 
+def test_parallel_failed_load_waits_for_inflight_reads(tmp_path, monkeypatch):
+    """A failed parallel promotion must keep its chunks pinned until all
+    submitted reads stop writing, and retain the successfully loaded prefix."""
+    import vllm.v1.kv_offload.tiering.fs.manager as manager_mod
+
+    tensor = _page_aligned_zero_tensor(3, _BLOCK_ELEMENTS)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=1,
+        n_write_threads=1,
+        batch_read_threads=3,
+    )
+    slow_read_started = threading.Event()
+    slow_read_finished = threading.Event()
+    release_slow_read = threading.Event()
+    drain_done = threading.Event()
+    drain_errors = []
+    block_size = tier._block_size
+
+    def controlled_load_block(path, view, offset, _block_size, _use_o_direct):
+        del path
+        block_idx = offset // block_size
+        view_b = view.cast("B")
+        if block_idx == 0:
+            assert slow_read_started.wait(timeout=2)
+            view_b[offset : offset + block_size] = b"\x11" * block_size
+            return
+        if block_idx == 1:
+            assert slow_read_started.wait(timeout=2)
+            raise OSError(errno.EIO, "injected block read failure")
+
+        slow_read_started.set()
+        try:
+            assert release_slow_read.wait(timeout=2)
+            view_b[offset : offset + block_size] = b"\xbb" * block_size
+        finally:
+            slow_read_finished.set()
+
+    monkeypatch.setattr(manager_mod, "load_block", controlled_load_block)
+    keys = [key(1), key(2), key(3)]
+    tier.submit_load(make_job(2, keys, [0, 1, 2], is_promotion=True))
+
+    def drain_jobs():
+        try:
+            tier.drain_jobs()
+        except Exception as exc:
+            drain_errors.append(exc)
+        finally:
+            drain_done.set()
+
+    drain_thread = threading.Thread(target=drain_jobs, daemon=True)
+    try:
+        assert slow_read_started.wait(timeout=2)
+        drain_thread.start()
+        returned_while_read_active = drain_done.wait(timeout=0.1)
+
+        if returned_while_read_active:
+            # Model the scheduler reusing the failed promotion's chunk before
+            # the still-running read completes.
+            results = list(tier.get_finished_jobs())
+        release_slow_read.set()
+        drain_thread.join(timeout=2)
+        if not returned_while_read_active:
+            results = list(tier.get_finished_jobs())
+
+        chunk = memoryview(tensor.numpy()).cast("B")[2 * block_size : 3 * block_size]
+        chunk[:] = b"\xaa" * block_size
+        assert slow_read_finished.wait(timeout=2)
+        assert bytes(chunk) == b"\xaa" * block_size
+
+        assert not returned_while_read_active
+        assert not drain_thread.is_alive()
+        assert not drain_errors
+        assert len(results) == 1 and not results[0].success
+        assert tuple(results[0].successful_keys) == (key(1),)
+    finally:
+        release_slow_read.set()
+        if drain_thread.is_alive():
+            drain_thread.join(timeout=2)
+        tier.shutdown()
+
+
 @pytest.mark.parametrize("use_c_ext", [True, False])
 def test_batched_load_first_block_fails_marks_whole_batch(
     fs_tier, monkeypatch, use_c_ext

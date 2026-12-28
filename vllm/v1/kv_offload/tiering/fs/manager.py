@@ -17,7 +17,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import json
 import os
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -283,16 +283,21 @@ class FileSystemTierManager(SecondaryTierManager):
                         for path, offset in zip(paths, offsets)
                     ]
                     try:
-                        for future in futures:
-                            future.result()
-                    except OSError as exc:
-                        for future in futures:
-                            future.cancel()
-                        exc.__dict__["num_succeeded"] = 0
-                        raise
+                        for block_idx, future in enumerate(futures):
+                            try:
+                                future.result()
+                            except OSError as exc:
+                                # Futures before this one completed
+                                # successfully, so this is the loaded prefix.
+                                exc.__dict__["num_succeeded"] = block_idx
+                                raise
                     except Exception:
                         for future in futures:
                             future.cancel()
+                        # cancel() cannot stop reads that are already running.
+                        # Keep the chunks pinned until every submitted read has
+                        # stopped touching the KV view, then report the error.
+                        wait(futures)
                         raise
                 record.transferred_blocks = len(paths)
             except OSError as exc:
