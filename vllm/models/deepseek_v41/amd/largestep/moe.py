@@ -66,10 +66,18 @@ def _scratch(tp: int, device: torch.device) -> _Scratch:
 
 class LargeStepMoE:
     def __init__(self, experts, tp: int, device: torch.device):
+        from vllm.models.deepseek_v41.amd.mono.weights942 import check_fold_bases
+
         self.tp = tp
         self.inter = MOE_INTER // tp
-        self.w13, self.w13_s, self.w2, self.w2_s = experts.mono942
-        self.ug = build_moe_ug(tp)
+        # the layer's w13 copy: plain, or with its fold bases the fold
+        # encoding of a whole layer whose K2 reads it (`weights942.folded`).
+        # The fold ug is given the codes' address only, so bases that are not
+        # the one tensor right past the codes are refused.
+        self.w13, self.w13_s, self.w2, self.w2_s, *bases = experts.mono942
+        if bases:
+            check_fold_bases(self.w13_s, *bases)
+        self.ug = build_moe_ug(tp, fold=True) if bases else build_moe_ug(tp)
         self.down = build_moe_down(tp)
         self.qh = build_quant_h(self.inter)
         self.combine = build_combine()

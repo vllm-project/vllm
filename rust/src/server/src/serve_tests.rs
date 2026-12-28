@@ -20,7 +20,9 @@ use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelect
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_engine_core_client::test_utils::{IpcNamespace, spawn_mock_engine_task};
 use vllm_engine_core_client::{EngineId, TransportMode};
-use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm, LlmFingerprint, LlmInfo};
+use vllm_llm::{
+    BoxGenerateOutputStream, GenerateRequest, GenerationTask, Llm, LlmFingerprint, LlmInfo,
+};
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 
@@ -60,6 +62,8 @@ impl TestLlm {
                     data_parallel_size: 1,
                     enable_expert_parallel: false,
                 }),
+                supported_tasks: vec![GenerationTask::Generate.into()],
+                pooling_task: None,
             },
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
@@ -103,8 +107,8 @@ impl Llm for TestLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -283,7 +287,7 @@ async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
             engine_start_index: 3,
             engine_count: 1,
             data_parallel_size: 4,
-            ready_timeout: Duration::from_secs(10),
+            ready_timeout: Some(Duration::from_secs(10)),
             local_input_address: Some(ipc.input_endpoint()),
             local_output_address: Some(ipc.output_endpoint()),
         },

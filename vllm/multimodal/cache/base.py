@@ -337,6 +337,13 @@ class BaseMultiModalProcessorCache(
         """
         return None
 
+    def get_cached_prompt_updates(
+        self, mm_hash: str
+    ) -> Sequence["ResolvedPromptUpdate"]:
+        """Return cached prompt updates without changing eviction order or stats."""
+        cached_item = self.get_cached_item(mm_hash)
+        return cached_item[1] if cached_item is not None else ()
+
     def invalidate(self, mm_hash: str) -> None:
         """Drop `mm_hash` from this P0 shadow cache to recover from P0/P1 drift.
 

@@ -35,8 +35,8 @@ partial-json-parser # used for parsing partial JSON outputs
 jsonschema >= 4.23.0 # required for MiniMax M3 tool schema validation
 pyzmq >= 25.0.0
 msgspec
-mistral_common[image] >= 1.13.0; platform_machine != "riscv64"
-mistral_common >= 1.13.0; platform_machine == "riscv64" # [image] extra requires opencv, unavailable on riscv64
+mistral_common[image] >= 1.13.1, < 2.0.0; platform_machine != "riscv64"
+mistral_common >= 1.13.1, < 2.0.0; platform_machine == "riscv64" # [image] extra requires opencv, unavailable on riscv64
 opencv-python-headless >= 4.13.0; platform_machine != "riscv64"    # required for video IO (no riscv64 wheel)
 pyyaml
 six>=1.16.0; python_version > '3.11' # transitive dependency of pandas that needs to be the latest version for python 3.12
