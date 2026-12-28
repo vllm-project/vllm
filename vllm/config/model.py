@@ -831,6 +831,14 @@ class ModelConfig:
                     f"You can pass `--convert {convert_option} to adapt "
                     "it into a pooling model."
                 )
+        if (
+            self.convert_type != "none"
+            and self.convert_type not in _RUNNER_CONVERTS[self.runner_type]
+        ):
+            raise ValueError(
+                f"`--convert {self.convert_type}` requires `--runner pooling`, "
+                f"got `--runner {self.runner_type}`."
+            )
 
         # Note: Initialize these attributes early because transformers fallback
         # may fail to load dynamic modules in child processes

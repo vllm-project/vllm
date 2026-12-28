@@ -4335,6 +4335,20 @@ def test_draft_runner(model_id, expected_runner_type, expected_convert_type):
     assert config.convert_type == expected_convert_type
 
 
+@pytest.mark.parametrize("runner", ["generate", "draft"])
+@pytest.mark.parametrize("convert", ["embed", "classify"])
+def test_convert_requires_pooling_runner(runner, convert):
+    """A non-`none` --convert must be rejected early when the runner is not
+    pooling, so pooler_config cannot be left unresolved until model loading."""
+    with pytest.raises(ValueError, match="requires `--runner pooling`"):
+        ModelConfig(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            runner=runner,
+            convert=convert,
+            pooler_config=PoolerConfig(),
+        )
+
+
 MODEL_IDS_EXPECTED = [
     ("Qwen/Qwen1.5-7B", 32768),
     ("mistralai/Mistral-7B-v0.1", 4096),
