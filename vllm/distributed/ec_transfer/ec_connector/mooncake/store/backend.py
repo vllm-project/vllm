@@ -264,18 +264,21 @@ class MooncakeEmbeddingStoreBackend:
                             make_embedding_key(self.namespace, x[0]) for x in selected
                         ]
                         exists = self.store_client.batch_exists(keys)
-                        items = [
-                            (key, staged[index])
-                            for key, hit, (_, _, index) in zip(
+                        misses = {
+                            identifier: (key, staged[index])
+                            for key, hit, (identifier, _, index) in zip(
                                 keys, exists, selected, strict=True
                             )
                             if not hit
-                        ]
-                        results = self.store_client.put_registered_tensors(items)
-                        if any(x < 0 for x in results):
-                            raise EmbeddingStoreOperationError(
-                                f"Shared PUT rejected: {results}"
-                            )
+                        }
+                        results = self.store_client.put_registered_tensors(
+                            list(misses.values())
+                        )
+                        for identifier, result in zip(misses, results, strict=True):
+                            if result < 0:
+                                failures[identifier] = EmbeddingStoreOperationError(
+                                    f"Shared PUT rejected: {result}"
+                                )
                     safe = True
                 except (EmbeddingStoreOperationError, OSError) as error:
                     failure = error

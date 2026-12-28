@@ -662,6 +662,38 @@ def test_fallback_put_failure_is_isolated_to_the_failed_item(backend):
     assert not backend._pending and backend._pending_bytes == 0
 
 
+def test_shared_put_attributes_rejections_after_filtering_hits(backend):
+    client = backend.store_client
+    native = client.store
+    keys = [make_embedding_key(KEY, k) for k in "abcd"]
+    pool = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2)
+    client.put_tensor(keys[1], pool[1].clone())
+    client.register_put_pool(pool)
+    put = native.batch_put_from_multi_buffers
+    attempts = []
+
+    def partial_put(batch, pointers, sizes, config):
+        attempts.extend(batch)
+        return [
+            -200 if key == keys[2] else put([key], [ptrs], [lengths], config)[0]
+            for key, ptrs, lengths in zip(batch, pointers, sizes, strict=True)
+        ]
+
+    native.batch_put_from_multi_buffers = partial_put
+    backend.prepare_saves(dict.fromkeys("abcd", SPEC))
+    for identifier, value in zip("abcd", pool, strict=True):
+        backend.save_output(identifier, value)
+    futures = [backend._pending[k][0] for k in "abcd"]
+    backend.submit_deferred(list("abcd"), list(pool))
+    errors = [future.exception(timeout=5) for future in futures]
+    assert attempts == [keys[0], keys[2], keys[3]]
+    assert isinstance(errors[2], store_client.EmbeddingStoreOperationError)
+    assert errors[:2] == [None, None] and errors[3] is None
+    assert set(native.objects) == {keys[0], keys[1], keys[3]}
+    backend.reap()
+    assert not backend._pending and backend._pending_bytes == 0
+
+
 def test_partial_registration_rejection_releases_publication(backend):
     """A rejected header registration must not prevent a later publication."""
     native = backend.store_client.store
