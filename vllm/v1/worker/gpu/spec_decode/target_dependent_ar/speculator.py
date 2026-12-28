@@ -40,8 +40,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # Hybrid draft prefill switches from local queries to global sampling
-        # at runtime. Its capture has no PCP partition to restore.
+        # TODO(qcs): Capture PCP + MTP draft prefill and subsequent decode steps.
+        # Prefill must use the same rank-local inputs at capture and replay.
         hybrid_pcp = (
             self.vllm_config.parallel_config.prefill_context_parallel_size > 1
             and self.vllm_config.model_config.is_hybrid

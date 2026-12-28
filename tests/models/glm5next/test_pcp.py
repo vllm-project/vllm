@@ -85,21 +85,14 @@ def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):
     assert state == (2, 16, 16)
 
 
-@pytest.mark.parametrize("mode", list(CUDAGraphMode))
+@pytest.mark.parametrize("mode", [None, *CUDAGraphMode])
 def test_glm5next_pcp_graph_modes(hybrid_config, mode):
-    hybrid_config.compilation_config.cudagraph_mode = mode
-    if mode.has_full_cudagraphs():
-        with pytest.raises(ValueError, match="GLM-5.3-Flash.*PCP.*PIECEWISE"):
-            Glm5NextModelConfig.verify_and_update_config(hybrid_config)
-    else:
-        Glm5NextModelConfig.verify_and_update_config(hybrid_config)
-        assert hybrid_config.compilation_config.cudagraph_mode == mode
-
-
-def test_glm5next_pcp_defaults_to_piecewise(hybrid_config):
-    hybrid_config.compilation_config = CompilationConfig()
+    hybrid_config.compilation_config = CompilationConfig(cudagraph_mode=mode)
     Glm5NextModelConfig.verify_and_update_config(hybrid_config)
-    assert hybrid_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    expected = (
+        CUDAGraphMode.NONE if mode == CUDAGraphMode.NONE else CUDAGraphMode.PIECEWISE
+    )
+    assert hybrid_config.compilation_config.cudagraph_mode == expected
 
 
 @pytest.fixture

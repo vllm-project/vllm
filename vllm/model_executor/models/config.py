@@ -237,14 +237,18 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
 
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             compilation = vllm_config.compilation_config
-            if config_utils.is_runtime_default(compilation.cudagraph_mode):
+            mode = compilation.cudagraph_mode
+            # TODO(qcs): Support FULL graphs with local queries and global KDA state.
+            if config_utils.is_runtime_default(mode):
                 if vllm_config.optimization_level > OptimizationLevel.O0:
                     compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
-            elif compilation.cudagraph_mode.has_full_cudagraphs():
-                raise ValueError(
-                    "GLM-5.3-Flash with PCP does not support full CUDA graphs. "
-                    "Use -cc.cudagraph_mode=PIECEWISE or --enforce-eager."
+            elif mode.has_full_cudagraphs():
+                logger.warning_once(
+                    "GLM-5.3-Flash with PCP does not support %s CUDA graphs. "
+                    "Falling back to PIECEWISE.",
+                    mode.name,
                 )
+                compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
         cache_config = vllm_config.cache_config
         if (
