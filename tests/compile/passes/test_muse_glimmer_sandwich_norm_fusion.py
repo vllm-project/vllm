@@ -24,7 +24,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.models.muse_glimmer import MuseGlimmerDecoderLayer
+from vllm.models.muse_glimmer.common.model import MuseGlimmerDecoderLayer
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
