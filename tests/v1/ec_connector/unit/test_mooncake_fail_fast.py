@@ -35,6 +35,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
@@ -77,9 +78,11 @@ def _request(request_id: str, *items: tuple[str, str]) -> SimpleNamespace:
     return SimpleNamespace(
         request_id=request_id,
         mm_features=[
-            SimpleNamespace(
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
                 identifier=mm_hash,
-                mm_position=SimpleNamespace(offset=10 * i, length=10),
+                mm_position=PlaceholderRange(offset=10 * i, length=10),
             )
             for i, (mm_hash, _) in enumerate(items)
         ],
@@ -1127,13 +1130,13 @@ def test_cleanup_capacity_limits_reserve_and_recovers(
         ECMooncakePushSpec(name, NBYTES, SHAPE, "bfloat16", tp2.shard0_addr, name, name)
         for name in ("first", "denied", "recovered")
     ]
-    first, denied, recovered = [
-        producer._producer_pushes.reserve(spec, Future)[0] for spec in specs
-    ]
     rejected_request = _request("req-denied", ("denied", "denied"))
     assert not tp2.sched.ensure_cache_available(rejected_request, 0)
 
     try:
+        first, denied = [
+            producer._producer_pushes.reserve(spec, Future)[0] for spec in specs[:2]
+        ]
         producer._reserve_batch([first, denied])
         assert cleanup_started.wait(timeout=1)
         assert tp2.shard0._reservations.status("first") is not None
@@ -1153,10 +1156,11 @@ def test_cleanup_capacity_limits_reserve_and_recovers(
         tp2.shard1_addr,
         make_cancel_request("t-block", blocker["reservation_id"], abandon=True),
     )
-    follower, _ = producer._producer_pushes.reserve(
-        replace(recovered.spec, transfer_id="follower"), Future
-    )
     # A healthy batch can reuse one slot for successive reservations.
+    recovered, follower = [
+        producer._producer_pushes.reserve(spec, Future)[0]
+        for spec in (specs[2], replace(specs[2], transfer_id="follower"))
+    ]
     producer._reserve_batch([recovered, follower])
     reservations = recovered.reservation_future.result(timeout=1)
     follower_reservations = follower.reservation_future.result(timeout=1)
