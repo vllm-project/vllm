@@ -320,11 +320,7 @@ pub async fn decoded_text_event_stream(
         for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
             // Candidates are previewed on the history before this token.
             if let Some(position) = raw_positions.and_then(|positions| positions.get(tok_idx)) {
-                positions.push(decode_position_logprobs(
-                    text_tokenizer,
-                    &mut **decoder,
-                    position,
-                )?);
+                positions.push(decode_position_logprobs(&mut **decoder, position)?);
             }
             let new_bytes = decoder.push_token(token_id)?;
             if output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
@@ -347,11 +343,7 @@ pub async fn decoded_text_event_stream(
         // previewed on the final history.
         if !stop_str_matched && let Some(raw_positions) = raw_positions {
             for position in &raw_positions[positions.len()..] {
-                positions.push(decode_position_logprobs(
-                    text_tokenizer,
-                    &mut **decoder,
-                    position,
-                )?);
+                positions.push(decode_position_logprobs(&mut **decoder, position)?);
             }
         }
 

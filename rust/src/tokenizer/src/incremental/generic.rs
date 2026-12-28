@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use super::attribution::AttributedTextBuffer;
@@ -323,6 +324,15 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         Ok(self
             .release_range(&string)
             .map_or_else(String::new, |range| string[range].to_owned()))
+    }
+
+    fn preview_token_with_bytes(&mut self, token_id: u32) -> Result<(String, Vec<u8>)> {
+        let token = self.preview_token(token_id)?;
+        let bytes = self
+            .tokenizer
+            .token_bytes(token_id)
+            .map_or_else(|| token.as_bytes().to_vec(), Cow::into_owned);
+        Ok((token, bytes))
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::IncrementalDecoder;
 use crate::incremental::tests::decoders;
@@ -26,8 +28,8 @@ impl Tokenizer for PieceBackend {
         Ok(token_ids.iter().map(|&id| self.id_to_token(id).unwrap()).collect())
     }
 
-    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
-        self.id_to_token(id).map(String::into_bytes)
+    fn token_bytes(&self, id: u32) -> Option<Cow<'_, [u8]>> {
+        self.id_to_token(id).map(String::into_bytes).map(Cow::Owned)
     }
 
     fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -66,16 +68,16 @@ impl Tokenizer for Utf8SpecialBackend {
         let bytes: Vec<u8> = token_ids
             .iter()
             .filter(|&&id| !(skip_special_tokens && self.is_special_id(id)))
-            .flat_map(|&id| self.token_bytes(id).unwrap())
+            .flat_map(|&id| self.token_bytes(id).unwrap().into_owned())
             .collect();
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+    fn token_bytes(&self, id: u32) -> Option<Cow<'_, [u8]>> {
         Some(if self.is_special_id(id) {
-            b"<special>".to_vec()
+            Cow::Borrowed(b"<special>")
         } else {
-            vec![id as u8]
+            Cow::Owned(vec![id as u8])
         })
     }
 

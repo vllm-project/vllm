@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -329,11 +330,19 @@ impl Tokenizer for HuggingFaceTokenizer {
         }
     }
 
-    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+    fn token_bytes(&self, token_id: u32) -> Option<Cow<'_, [u8]>> {
         match &self.backend {
-            Backend::FastokensByteLevel { tokenizer: t, .. } => {
-                t.id_to_token(token_id).map(byte_level_token_bytes)
-            }
+            Backend::FastokensByteLevel {
+                tokenizer: t,
+                table,
+            } => match table.get(token_id) {
+                Some(bytes) if !bytes.is_empty() => Some(Cow::Borrowed(bytes)),
+                // `ByteLevelTable` stores an empty slice for both an empty
+                // token and an undefined gap below `id_bound`; check the
+                // vocabulary to tell them apart.
+                Some(_) => t.id_to_token(token_id).map(|_| Cow::Borrowed(&[][..])),
+                None => t.id_to_token(token_id).map(byte_level_token_bytes).map(Cow::Owned),
+            },
             // Byte-level tokenizers load with fastokens. The `tokenizers` fallback
             // is for components fastokens lacks, which byte-level ones rarely use.
             Backend::Hf { .. } | Backend::Fastokens(_) => None,
@@ -749,7 +758,7 @@ mod tests {
         let tokenizer = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
         let ids = tokenizer.encode(&text, false).unwrap();
         let bytes: Vec<Vec<u8>> =
-            ids.iter().map(|&id| tokenizer.token_bytes(id).unwrap()).collect();
+            ids.iter().map(|&id| tokenizer.token_bytes(id).unwrap().into_owned()).collect();
         assert_eq!(bytes.concat(), text.as_bytes());
         assert_eq!(bytes[..5], [[0xc3], [0xa9], [0xe2], [0x82], [0xac]]);
         assert_eq!(
@@ -774,6 +783,73 @@ mod tests {
         no_decoder.save(&path, false).expect("save tokenizer json");
         let tokenizer = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
         assert_eq!(tokenizer.token_bytes(8), None);
+    }
+
+    #[test]
+    fn token_bytes_borrows_table_entries_and_handles_gaps_and_fallback() {
+        use std::borrow::Cow;
+
+        let mut value = ordinary_test_tokenizer_json(false, true);
+        value["added_tokens"].as_array_mut().unwrap().push(json!({
+            "id": 265,
+            "content": "<|after_gap|>",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+        let dir = tempdir().expect("create temp dir");
+        let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
+
+        let mut tokenizer =
+            HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
+        assert!(matches!(
+            tokenizer.backend,
+            super::Backend::FastokensByteLevel { .. }
+        ));
+
+        let mut expected = Vec::new();
+        for id in (0..=270).chain([10_000, u32::MAX]) {
+            let got = tokenizer.token_bytes(id);
+            if let Some(cow) = &got {
+                assert!(
+                    matches!(cow, Cow::Borrowed(_)),
+                    "expected Cow::Borrowed for in-table id={id}"
+                );
+            }
+            if id <= 270 {
+                expected.push(got.map(Cow::into_owned));
+            }
+        }
+        assert_eq!(tokenizer.token_bytes(260), None);
+        assert_eq!(
+            tokenizer.token_bytes(265),
+            Some(Cow::Borrowed(b"<|after_gap|>".as_slice()))
+        );
+        assert_eq!(tokenizer.token_bytes(10_000), None);
+        assert_eq!(tokenizer.token_bytes(u32::MAX), None);
+
+        let super::Backend::FastokensByteLevel { table, .. } = &mut tokenizer.backend else {
+            panic!("expected FastokensByteLevel");
+        };
+        *table = ByteLevelTable::new([Some("")]);
+        assert_eq!(tokenizer.token_bytes(0), Some(Cow::Borrowed(&[][..])));
+
+        let super::Backend::FastokensByteLevel { table, .. } = &mut tokenizer.backend else {
+            panic!("expected FastokensByteLevel");
+        };
+        *table = ByteLevelTable::default();
+        for (id, want) in (0..=270u32).zip(expected) {
+            let got = tokenizer.token_bytes(id);
+            assert_eq!(got.as_deref(), want.as_deref(), "fallback id={id}");
+            if let Some(cow) = &got {
+                assert!(
+                    matches!(cow, Cow::Owned(_)),
+                    "expected Cow::Owned for id={id}"
+                );
+            }
+        }
     }
 
     /// fastokens reuses regex matches from the previous input on the same thread
