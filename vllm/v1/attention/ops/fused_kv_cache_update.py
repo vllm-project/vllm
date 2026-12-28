@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     do_not_specialize=["num_tokens", "key_layer_stride", "value_layer_stride"],
     do_not_specialize_on_alignment=["slots"],
 )
-def _batched_kv_cache_kernel(
+def _fused_kv_cache_update_kernel(
     key,
     value,
     caches,
@@ -85,17 +85,18 @@ def _batched_kv_cache_kernel(
     tl.store(cache + destination + head_size, v, mask)
 
 
-def try_batched_kv_cache_update(
+def can_fuse_kv_cache_update(
     attn_layers: list["Attention"],
     key: torch.Tensor,
     value: torch.Tensor,
     slot_mapping: torch.Tensor | list[torch.Tensor | None],
 ) -> bool:
-    """Scatter native context K/V for FlashAttention/FlashInfer draft layers.
+    """Whether one launch can scatter the native context K/V of every layer.
 
-    Cache and mapping pointers are kernel arguments, so rebinding needs no
-    device pointer tables or host-to-device copies during graph capture.
-    Unsupported configurations return False for the backend's cache writer.
+    Holds when the inputs are CUDA FP16 or BF16 and every layer with a slot
+    mapping has a native FlashAttention or FlashInfer cache of the same dtype,
+    head count, head size and device, with a contiguous int64 mapping. Layers
+    with a `None` mapping are skipped and keep their no-write behavior.
     """
     shape = key.shape
     key_strides, value_strides = key.stride(), value.stride()
@@ -118,10 +119,8 @@ def try_batched_kv_cache_update(
     )
     if len(mappings) != len(attn_layers):
         return False
-    layers, caches, slots = [], [], []
-    cache_strides, block_sizes = [], []
     _, num_tokens, num_heads, head_size = shape
-    for i, (attn, mapping) in enumerate(zip(attn_layers, mappings)):
+    for attn, mapping in zip(attn_layers, mappings):
         if mapping is None:
             continue
         cache = attn.kv_cache
@@ -145,15 +144,44 @@ def try_batched_kv_cache_update(
             or mapping.device != key.device
         ):
             return False
+    return True
+
+
+def fused_kv_cache_update(
+    attn_layers: list["Attention"],
+    key: torch.Tensor,
+    value: torch.Tensor,
+    slot_mapping: torch.Tensor | list[torch.Tensor | None],
+) -> None:
+    """Scatter native context K/V for FlashAttention/FlashInfer draft layers.
+
+    Requires `can_fuse_kv_cache_update` for the same arguments. Cache and
+    mapping pointers are kernel arguments, so rebinding needs no device pointer
+    tables or host-to-device copies during graph capture.
+    """
+    assert can_fuse_kv_cache_update(attn_layers, key, value, slot_mapping)
+    mappings = (
+        slot_mapping
+        if isinstance(slot_mapping, (list, tuple))
+        else [slot_mapping] * len(attn_layers)
+    )
+    _, num_tokens, num_heads, head_size = key.shape
+    layers, caches, slots = [], [], []
+    cache_strides, block_sizes = [], []
+    for i, (attn, mapping) in enumerate(zip(attn_layers, mappings)):
+        if mapping is None:
+            continue
+        cache = attn.kv_cache
         layers.append(i)
         caches.append(cache)
         slots.append(mapping)
-        cache_strides.append(strides)
-        block_sizes.append(cache_shape[2])
+        cache_strides.append(cache.stride())
+        block_sizes.append(cache.shape[2])
     if not layers or num_tokens == 0:
-        return True
+        return
+    key_strides, value_strides = key.stride(), value.stride()
     block_d = min(256, triton.next_power_of_2(num_heads * head_size))
-    _batched_kv_cache_kernel[
+    _fused_kv_cache_update_kernel[
         (
             triton.cdiv(num_tokens, 4),
             triton.cdiv(num_heads * head_size, block_d),
@@ -180,4 +208,3 @@ def try_batched_kv_cache_update(
         block_d,
         num_warps=4,
     )
-    return True

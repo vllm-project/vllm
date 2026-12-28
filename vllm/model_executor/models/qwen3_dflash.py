@@ -960,9 +960,9 @@ class DFlashQwen3Model(nn.Module):
 
         Input context states are projected to K/V, normed, and have RoPE applied.
         Context rows can also run outside the draft query graph, so this path uses
-        batched projections and fused RMSNorm/RoPE to reduce eager kernel launches.
-        Supported native caches are written across layers in one launch, including
-        during full draft CUDA graph capture.
+        one projection over all layers and fused RMSNorm/RoPE to reduce eager
+        kernel launches. Supported native caches are written across layers in one
+        fused launch, including during full draft CUDA graph capture.
 
         When context_slot_mapping is None (e.g. during dummy_run) only
         the computation runs, and no K/V is written to cache.
@@ -1016,13 +1016,17 @@ class DFlashQwen3Model(nn.Module):
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None],
     ) -> None:
         if current_platform.is_cuda():
-            from vllm.v1.attention.ops.batched_kv_cache import (
-                try_batched_kv_cache_update,
+            from vllm.v1.attention.ops.fused_kv_cache_update import (
+                can_fuse_kv_cache_update,
+                fused_kv_cache_update,
             )
 
-            if try_batched_kv_cache_update(
+            if can_fuse_kv_cache_update(
                 self._attn_layers, key, value, context_slot_mapping
             ):
+                fused_kv_cache_update(
+                    self._attn_layers, key, value, context_slot_mapping
+                )
                 return
         per_layer = isinstance(context_slot_mapping, (list, tuple))
         for i, attn in enumerate(self._attn_layers):
