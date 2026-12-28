@@ -935,6 +935,9 @@ class Base(
                         isinstance(proj, QKVParallelLinear)
                         and not proj.disable_tp
                         and proj.tp_size != self.tp_group.world_size
+                        # Not if a gate is merged with the queries
+                        and proj.total_num_heads
+                        == arch_config.total_num_attention_heads
                     ):
                         kwargs.update(
                             num_heads=proj.num_heads,
