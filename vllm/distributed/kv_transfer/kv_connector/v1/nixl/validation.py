@@ -48,7 +48,7 @@ def validate_csa_linear_push_tp(prefill_tp_size: int, decode_tp_size: int) -> No
 
     They all register with that rank under one transfer id, but it serves one
     registration per id: its writes can reach a D rank that does not expect
-    them yet, and the other registrations are never released.
+    them yet, and the other registrations are never released (#78559).
     """
     if prefill_tp_size < decode_tp_size:
         raise NotImplementedError(
@@ -86,15 +86,17 @@ def validate_circular_buffer_sizes(
             f"Local: {worker.block_size}, remote: {agent_metadata.block_size}."
         )
 
-    # Draft depth or TP can change the ring capacity, hence each token's slot. A
-    # spec whose rows are not the ring's (Step5) shows it in the row size.
+    # `block_size` spans all groups, so also compare the tokens per block of each
+    # layer. Draft depth or TP can change the ring capacity, hence each token's
+    # slot. A spec whose rows are not the ring's (Step5) shows it in the row size.
     groups = worker.kv_cache_config.transfer_groups
     group_by_layer = worker.kv_cache_config.transfer_group_index_by_layer
     for name in chain.from_iterable(agent_metadata.region_members):
         if name not in worker._layer_views:  # Not on this PP stage.
             continue
         group = groups[group_by_layer[name]]
-        if not issubclass(group.manager_cls, CircularBufferManager):
+        is_ring = issubclass(group.manager_cls, CircularBufferManager)
+        if not is_ring and not isinstance(worker._layer_specs[name], AttentionSpec):
             continue
         views, _ = worker._layer_views[name]
         remote = agent_metadata.layer_meta_tensors.get(name, {})
@@ -102,6 +104,14 @@ def validate_circular_buffer_sizes(
             if component not in remote:
                 raise ValueError(f"The remote advertised no view of {name!r}.")
             _, shape, _ = remote[component]
+            if not is_ring:
+                if view.shape[_LAYER_DIM_N] != shape[_LAYER_DIM_N]:
+                    raise NotImplementedError(
+                        "NIXL with circular buffers requires identical P/D block "
+                        f"sizes for {name!r}. Local rows: {view.shape[_LAYER_DIM_N]}, "
+                        f"remote: {shape[_LAYER_DIM_N]}."
+                    )
+                continue
             local_ring = tuple(view.shape[_LAYER_DIM_N:])
             remote_ring = tuple(shape[_LAYER_DIM_N:])
             if local_ring != remote_ring:

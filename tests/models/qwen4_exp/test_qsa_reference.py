@@ -203,6 +203,7 @@ def test_qsa_nixl_checksum_after_ring_wrap(tmp_path, vllm_runner, monkeypatch):
 
     # Only P runs here, so ZMQ can choose a port at bind time.
     monkeypatch.setenv("UCX_NET_DEVICES", "lo")
+    monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_HOST", "127.0.0.1")
     monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_PORT", "0")
     with _tiny_qsa_runner(
         tmp_path,

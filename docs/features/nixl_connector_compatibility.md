@@ -124,7 +124,7 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 ### KV cache layout
 
 - NixlConnector defaults to **`LBHNC`** (head-major, formerly `HND`) layout for optimal transfer performance (non-MLA models).
-- Splitting heads across TP ranks with a token-major layout (e.g. `LBNHC`, formerly `NHD`) can require a separate transfer descriptor per token and head shard. Prefer a head-major layout (`LBHNC` or `BLHNC`) where every attention backend supports it. Qwen3.8-Flash-Next sparse attention (QSA) supports `BLNHC` and `BLHNC`, so try `VLLM_KV_CACHE_LAYOUT=BLHNC` on both P and D. vLLM warns at startup if the connector's preferred layout is not supported.
+- Splitting heads across TP ranks with a token-major layout (e.g. `LBNHC`, formerly `NHD`) can require a separate transfer descriptor per token and head shard. Prefer a head-major layout (`LBHNC` or `BLHNC`) where every attention backend supports it. Qwen3.8-Flash-Next sparse attention (QSA) supports `BLNHC` and `BLHNC`, but P/D transfers with `BLHNC` have not been benchmarked. If you override `VLLM_KV_CACHE_LAYOUT`, use the same value on both P and D. vLLM warns at startup if the connector's preferred layout is not supported.
 - Experimental `LBHNC` ↔ `LBNHC` permute: enable via `--kv-transfer-config '{"enable_permute_local_kv": true}'`. Not supported with HMA.
 
 ### Pipeline parallelism

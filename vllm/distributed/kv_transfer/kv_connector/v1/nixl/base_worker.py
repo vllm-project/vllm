@@ -1289,6 +1289,13 @@ class NixlBaseConnectorWorker:
         """
         assert self.transfer_topo is not None
         validate_circular_buffer_sizes(self, metadata)
+        if metadata.kv_cache_layout != self.transfer_kv_cache_layout:
+            # P would only find out once this rank has registered and waits.
+            raise NotImplementedError(
+                "NixlPushConnector requires the same KV cache layout on P and D. "
+                f"Local: {self.transfer_kv_cache_layout}, "
+                f"remote: {metadata.kv_cache_layout}."
+            )
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         regions = {
             (self._region_by_layer[name], group_by_layer[name])

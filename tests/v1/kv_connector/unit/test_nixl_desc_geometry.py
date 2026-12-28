@@ -2374,6 +2374,30 @@ def test_csa_linear_rejects_incompatible_sizes(p_block, d_block, p_ring, d_ring,
     assert not consumer.nixl_wrapper.dlists
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(("p_block", "d_block"), [(4, 8), (8, 4)])
+def test_csa_linear_rejects_other_block_sizes_of_a_layer(p_block, d_block):
+    """`block_size` spans all groups: another group's larger blocks can make it
+    equal on both sides while the main KV blocks differ."""
+    producer, consumer = (
+        _make_csa_linear_ple_worker(engine_id=engine_id, block_size=block_size)
+        for engine_id, block_size in (("producer", p_block), ("consumer", d_block))
+    )
+    metadata = msgspec.msgpack.decode(
+        producer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    metadata.block_size = consumer.block_size
+    error = "identical P/D block sizes for 'main_kv.0'"
+    with pytest.raises(NotImplementedError, match=error):
+        consumer.add_remote_agent(metadata)
+    with pytest.raises(NotImplementedError, match=error):
+        consumer._add_notif_only_remote_agent(metadata, 0, 1)
+    assert metadata.engine_id not in consumer.remote_group_ids
+    assert metadata.engine_id not in consumer._push_senders
+    assert not consumer.nixl_wrapper.remote_agents
+    assert not consumer.nixl_wrapper.dlists
+
+
 def _make_push_worker(engine_id: str, tp_size: int, tp_rank: int = 0, kv_heads=2):
     return _make_csa_linear_ple_worker(
         total_kv_heads=kv_heads,
@@ -2462,6 +2486,48 @@ def test_csa_linear_push_handshakes_with_other_tp_sizes(p_tp, d_tp):
     finally:
         for worker in (*workers["prefiller"], *workers["decoder"]):
             worker.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_push_rejects_another_kv_cache_layout_before_registering():
+    """P cannot write into blocks of another layout, so D must fail the request
+    instead of registering it and waiting."""
+    decoder = _make_push_worker("decoder", 1)
+    prefiller = _make_push_worker("prefiller", 1)
+    payload = prefiller.xfer_handshake_metadata
+    metadata = msgspec.msgpack.decode(
+        payload.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    assert metadata.kv_cache_layout != "BLHNC"
+    metadata.kv_cache_layout = "BLHNC"
+    payload = replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(metadata))
+    encoded = {(0, 0): msgspec.msgpack.encode(payload)}
+    try:
+        with pytest.raises(NotImplementedError, match="same KV cache layout"):
+            decoder._add_notif_only_remote_agent(metadata, 0, 1)
+        with (
+            _handshake_listener(encoded) as port,
+            patch.object(decoder.nixl_wrapper, "send_notif") as send_notif,
+        ):
+            decoder._reg_send_inbox.put(
+                (
+                    "req",
+                    {
+                        "remote_engine_id": "prefiller",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": port,
+                        "remote_tp_size": 1,
+                    },
+                )
+            )
+            decoder._push_writer_wake.set()
+            assert decoder._failed_recv_reqs.get(timeout=4) == "req"
+            send_notif.assert_not_called()
+        assert not decoder._remote_agents
+        assert not decoder.nixl_wrapper.remote_agents
+    finally:
+        decoder.shutdown()
+        prefiller.shutdown()
 
 
 def _make_ring_worker():

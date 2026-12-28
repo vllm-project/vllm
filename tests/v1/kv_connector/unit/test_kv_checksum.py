@@ -314,6 +314,10 @@ def test_checksum_payload_roundtrip_and_bounds_validation():
         ((1, 0, 16, [(0, 1, 16, 0, b"\x00" * 8)]), "invalid tp_size"),
         ((1, -2, 16, [(0, 1, 16, 0, b"\x00" * 8)]), "invalid tp_size"),
         ((1, 1, -1, [(0, 1, 16, 0, b"\x00" * 8)]), "invalid num_tokens"),
+        # Decodes as an integer, but overflows the worker's int64 arrays.
+        ((1, 1, 2**63, [(0, 1, 16, 0, b"\x00" * 8)]), "invalid num_tokens"),
+        ((1, 1, 16, [(0, 1, 2**63, 0, b"\x00" * 8)]), "invalid block_size"),
+        ((1, 1, 16, [(0, 1, 16, 2**63, b"\x00" * 8)]), "invalid start"),
         ((1, 1, 16, [(0, 1, 0, 0, b"\x00" * 8)]), "invalid block_size"),
         ((1, 1, 16, [(0, 1, -16, 0, b"\x00" * 8)]), "invalid block_size"),
         ((1, 1, 16, [(0, 1, 16, -1, b"\x00" * 8)]), "invalid start"),
@@ -808,13 +812,16 @@ def _load_ring(
     `p_padding` draft placeholders. If `late`, P's checksums arrive with the
     load, as in push mode, instead of with the request. Returns D's
     mismatching block positions per group and why it could not compare."""
-    spec = p_layer.spec
-    assert spec.page_size_bytes == d_layer.spec.page_size_bytes
+    spec = max((p_layer.spec, d_layer.spec), key=lambda spec: spec.page_size_bytes)
     page = _logical_kv(
         heads=1,
         tokens=spec.block_size,
         cell_bytes=spec.page_size_bytes // spec.block_size,
     )
+
+    def ring_cache(layer):
+        return {_RING_NAME: _cache(page[:, :, : layer.spec.block_size])}
+
     configs = [
         _config(KVCacheGroup.from_layers({_RING_NAME: layer}))
         for layer in (p_layer, d_layer)
@@ -838,7 +845,7 @@ def _load_ring(
     num_scheduled = sent - p_prefix + p_padding
     output = SimpleNamespace(num_scheduled_tokens={"req": num_scheduled})
     producer.on_scheduled(output, {"req": request})
-    worker = _worker(configs[0], {_RING_NAME: _cache(page)})
+    worker = _worker(configs[0], ring_cache(p_layer))
     record = _send_record(worker, output.kv_checksum_scheduled.reqs_to_send["req"])
     producer.update_from_output(KVConnectorOutput(kv_checksums=[record]))
     params: dict = {}
@@ -852,7 +859,7 @@ def _load_ring(
         received = {"req": producer._to_send["req"]}
     request.kv_transfer_params = {"do_remote_prefill": True, **params}
     consumer.add_recv(request, loaded, loaded - d_prefix)
-    worker = _worker(configs[1], {_RING_NAME: _cache(page)})
+    worker = _worker(configs[1], ring_cache(d_layer))
     worker.bind(KVChecksumScheduled(reqs_to_recv=consumer._reqs_to_recv))
     record = _finish(worker.post_forward(_results("req"), set()))
     record.received = received
@@ -881,6 +888,15 @@ def test_step5_ring_with_a_deeper_consumer_mtp(p_spec, sent, flip_byte):
     p_layer, d_layer = (_step5_ring(num_spec=n, block_size=32) for n in (p_spec, 3))
     result = _load_ring(p_layer, d_layer, sent, 310, flip_byte=flip_byte)
     assert result == ({} if flip_byte is None else {0: [0]}, [])
+
+
+@_NEEDS_TRITON
+def test_step5_ring_needs_every_loaded_token_from_the_producer():
+    layer = _step5_ring(num_spec=3, block_size=32)
+    assert _load_ring(layer, layer, 310, 311, late=True) == (
+        {},
+        ["producer checksums do not cover all loaded blocks"],
+    )
 
 
 @_NEEDS_TRITON
@@ -960,6 +976,16 @@ def test_ring_checksums_must_cover_the_rows_d_reads(
     assert layer.spec.block_size == 8
     reasons = [] if covered else ["producer checksums do not cover all loaded blocks"]
     assert _load_ring(layer, layer, sent, loaded) == ({}, reasons)
+
+
+@_NEEDS_TRITON
+def test_rings_of_different_capacities_are_not_compared():
+    """Token 1668 is in row 4 on both sides, but the pages hold other tokens."""
+    p_layer, d_layer = (
+        _qsa_ring(compress_ratio=4, num_spec=n, block_size=128) for n in (3, 11)
+    )
+    assert (p_layer.spec.block_size, d_layer.spec.block_size) == (8, 16)
+    assert _load_ring(p_layer, d_layer, 1669, 1669) == ({}, ["ring capacities differ"])
 
 
 _LOGICAL = _logical_kv(heads=2)

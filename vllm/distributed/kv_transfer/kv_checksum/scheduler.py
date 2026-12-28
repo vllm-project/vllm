@@ -60,6 +60,9 @@ KV_TRANSFER_PARAMS_KEY = "kv_checksums"
 
 _PAYLOAD_VERSION = 1
 
+# Workers compute token counts and positions in int64.
+_INT64_END = 1 << 63
+
 _SENT_FINISH_REASONS = (FinishReason.STOP, FinishReason.LENGTH)
 
 
@@ -110,15 +113,15 @@ class KVChecksumPayload:
                 raise ValueError(f"unsupported version {version}")
             if tp_size <= 0:
                 raise ValueError(f"invalid tp_size {tp_size}")
-            if num_tokens < 0:
+            if not 0 <= num_tokens < _INT64_END:
                 raise ValueError(f"invalid num_tokens {num_tokens}")
             parsed_groups: dict[int, tuple[int, int, int, np.ndarray]] = {}
             for group_id, fingerprint, block_size, start, values in groups:
-                if block_size <= 0:
+                if not 0 < block_size < _INT64_END:
                     raise ValueError(
                         f"invalid block_size {block_size} for group {group_id}"
                     )
-                if start < 0:
+                if not 0 <= start < _INT64_END:
                     raise ValueError(f"invalid start {start} for group {group_id}")
                 parsed_groups[group_id] = (
                     fingerprint,
@@ -436,7 +439,9 @@ class KVChecksumScheduler:
             if isinstance(params, CircularBufferManager.Params):
                 if run := _non_null_run(blocks.blocks[group_id], 0, 1):
                     position, ring_num_tokens[group_id] = _ring_span(
-                        params, block_size, sent_num_tokens or end_token
+                        params,
+                        block_size,
+                        end_token if sent_num_tokens is None else sent_num_tokens,
                     )
                     groups[group_id] = (position, run[1])
                 continue
@@ -597,15 +602,21 @@ class KVChecksumScheduler:
         sent_num_tokens = expected.num_tokens
         params = group.manager_config.params
         if isinstance(params, CircularBufferManager.Params):
+            if block_size != sent_block_size:
+                # The capacity decides each token's row.
+                raise _Unverified(
+                    "ring capacities differ",
+                    f"group {group_id}: {sent_block_size} on the producer, "
+                    f"{block_size} on the consumer",
+                )
             # D checks the rows P sent. They miss rows D loaded if P sent fewer
             # tokens, or if D's open group is in an earlier turn than P's last.
-            if (ratio := params.compress_ratio) is not None and (
-                sent_num_tokens < num_tokens
-                or (
-                    sent_block_size % ratio == 0
-                    and num_tokens % ratio != 0
-                    and num_tokens < sent_start * sent_block_size
-                )
+            ratio = params.compress_ratio
+            if sent_num_tokens < num_tokens or (
+                ratio is not None
+                and block_size % ratio == 0
+                and num_tokens % ratio != 0
+                and num_tokens < sent_start * block_size
             ):
                 raise _Unverified(
                     "producer checksums do not cover all loaded blocks",
@@ -663,13 +674,16 @@ def _ring_span(
     later step reads is of the last turn, so the rows after it, which may
     differ between TP replicas, are left out. Otherwise the open group can
     span two turns, or rows are not tokens: check every written row, or all.
+
+    Prefill may write only the end of the last turn (GLM5Next, DeepSeek V4.1
+    with PCP); the leftovers before it are still checksummed.
     """
     ratio = params.compress_ratio
     if ratio is None:
         return 0, block_size
     if block_size % ratio:
         return 0, num_tokens
-    return cdiv(num_tokens, block_size) - 1, num_tokens
+    return max(0, cdiv(num_tokens, block_size) - 1), num_tokens
 
 
 def _non_null_run(
