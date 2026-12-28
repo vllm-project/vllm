@@ -2544,43 +2544,84 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits(plan, positions_for(plan), _CTX) is None
 
-    @pytest.mark.parametrize(
-        "num_lost_claims, preempted, promotes",
-        [(1, False, True), (2, False, False), (2, True, True)],
-    )
-    def test_promotion_that_loses_its_room_is_committed_again(
-        self, manager_setup, num_lost_claims, preempted, promotes
+    def _lose_promotion_room(self, keys: list[OffloadKey]) -> list[OffloadKey]:
+        """Commit `keys`, then fill the primary with a store before their
+        promotions claim slots. Returns the stored chunks, evictable by then."""
+        self._commit_promotion(keys)
+        ctx = ReqContext(req_id=f"writer-{self.manager._next_job_id()}")
+        self._start_request(ctx)
+        stored = [make_offload_key(f"{ctx.req_id}-{i}".encode(), 0) for i in range(5)]
+        positions, trigger = positions_for(stored), StoreTrigger.ON_COMPUTE
+        output = self.manager.prepare_store(stored, positions, ctx, trigger=trigger)
+        assert output is not None and output.keys_to_store == stored
+        self._simulate_on_schedule_end()
+        self.manager.complete_store(stored, positions, ctx, trigger=trigger)
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.get_num_available_chunks() == 5
+        return stored
+
+    def _promotes(self, keys: list[OffloadKey]) -> bool:
+        """Whether the request's next commit of `keys` promotes and lands them."""
+        if self.manager.commit_hits(keys, positions_for(keys), _CTX) is None:
+            return False
+        self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits(keys, positions_for(keys), _CTX)
+        assert committed is not None and committed.readable
+        return True
+
+    @pytest.mark.parametrize("num_tiers", [1, 2])
+    def test_request_promotes_once_more_after_losing_its_room(
+        self, manager_setup, num_tiers
     ):
         """A store after the commit can take the room its promotions counted on.
-        The request's next commit promotes again, but not after a second loss,
-        unless a preemption came between the two."""
-        promoted = to_keys(range(3))
-        for key in promoted:
+        The next commit promotes again, also when the first one lost a job per
+        tier. After a second loss the request promotes no more."""
+        keys = to_keys(range(4))
+        tiers = [self.secondary_tier1, self.secondary_tier2][:num_tiers]
+        for i, key in enumerate(keys):
+            tiers[i % num_tiers].chunks[key] = True
+        self._start_request()
+        self._lose_promotion_room(keys)
+        self._lose_promotion_room(keys)
+        assert not self._promotes(keys)
+
+    @pytest.mark.parametrize("between", ["landed", "preempted", "reset", "primary_hit"])
+    def test_what_restores_the_extra_promotion(self, manager_setup, between):
+        """A promotion that lands, a preemption or a cache reset makes the next
+        loss a first one again. A commit of primary chunks does not."""
+        keys, landed = to_keys(range(3)), to_keys(range(3, 5))
+        for key in keys + landed:
             self.secondary_tier1.chunks[key] = True
         self._start_request()
+        stored = self._lose_promotion_room(keys)
+        if between == "landed":
+            assert self._promotes(landed)
+        elif between == "primary_hit":
+            committed = self.manager.commit_hits(stored[:1], [1], _CTX)
+            assert committed is not None and committed.readable
+        elif between == "reset":
+            self.manager.reset_cache()
+            self.manager.on_reset_flushed()
+        self.manager.commit_hits((), (), _CTX)
+        self._simulate_on_schedule_end(
+            preempted_req_ids=(_CTX.req_id,) if between == "preempted" else ()
+        )
+        self._lose_promotion_room(keys)
+        assert self._promotes(keys) == (between != "primary_hit")
 
-        for i in range(num_lost_claims):
-            self._commit_promotion(promoted)
-            writer = ReqContext(req_id=f"writer-{i}")
-            self._start_request(writer)
-            keys = to_keys(range(10 * i + 10, 10 * i + 15))
-            positions, trigger = positions_for(keys), StoreTrigger.ON_COMPUTE
-            output = self.manager.prepare_store(
-                keys, positions, writer, trigger=trigger
-            )
-            assert output is not None and output.keys_to_store == keys
-            self._simulate_on_schedule_end()
-            self.manager.complete_store(keys, positions, writer, trigger=trigger)
-            self._simulate_on_schedule_end(
-                preempted_req_ids=(_CTX.req_id,) if preempted and i == 0 else ()
-            )
-
-        assert self.primary_tier.get_num_available_chunks() == 5
-        committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
-        assert (committed is not None) == promotes
-        self._simulate_on_schedule_end()
-        committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
-        assert (committed is not None and committed.readable) == promotes
+    def test_refused_commit_leaves_the_extra_promotion(self, manager_setup):
+        """A commit that is refused for room promotes nothing, so the request may
+        still promote the part that fits."""
+        keys = to_keys(range(3))
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._lose_promotion_room(keys)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(to_keys(range(90, 93)), {}, writer)
+        assert not self._promotes(keys)
+        assert self._promotes(keys[:2])
 
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
