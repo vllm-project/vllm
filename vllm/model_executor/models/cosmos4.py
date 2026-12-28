@@ -511,16 +511,19 @@ class Cosmos4ForCausalLM(nn.Module, SupportsEagle3):
                         ]: tensor
                     }
                 )
-                experts = self.get_submodule(f"{base}.routed_experts")
                 for shard_id, part in parts.items():
                     target = (
                         f"{base}.routed_experts."
                         f"{'w2_weight' if shard_id == 'w2' else 'w13_weight'}"
                     )
+                    # Online quantization wraps the parameter loader to buffer
+                    # shards while the expert weights are still on meta.
+                    param = params[target]
+                    loader = getattr(param, "weight_loader", None)
+                    if loader is None:
+                        raise ValueError(f"Missing expert weight loader for {target}")
                     for expert_id in range(part.shape[0]):
-                        experts.weight_loader(
-                            params[target], part[expert_id], target, shard_id, expert_id
-                        )
+                        loader(param, part[expert_id], target, shard_id, expert_id)
                     done = loaded_parts.setdefault(target, set())
                     done.add(shard_id)
                     if done >= ({"w2"} if shard_id == "w2" else {"w1", "w3"}):

@@ -3,12 +3,18 @@
 
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
+from safetensors.torch import save_file
 
+from tests.conftest import VllmRunner
 from tests.utils import RemoteOpenAIServer
+from vllm import SamplingParams
 from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.cosmos4 import Cosmos4TextConfig
 
 if not current_platform.is_device_capability_family(100):
     pytest.skip(
@@ -71,6 +77,78 @@ def can_initialize(
         )
         print(completion)
         assert completion.choices[0].text is not None
+
+
+def test_cosmos4_online_mxfp8_experts(
+    tmp_path: Path, vllm_runner: type[VllmRunner]
+) -> None:
+    """A missing expert contribution changes the next token from 31 to 17."""
+    width, experts = 256, 32
+    Cosmos4TextConfig(
+        architectures=["Cosmos4ForCausalLM"],
+        vocab_size=256,
+        bos_token_id=1,
+        eos_token_id=2,
+        hidden_size=width,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        full_attention_interval=1,
+        use_attention_sinks=False,
+        mlp_only_layers=[],
+        num_shared_experts=0,
+        num_experts=experts,
+        num_experts_per_tok=4,
+        moe_latent_size=width,
+        moe_intermediate_size=width,
+    ).save_pretrained(tmp_path)
+
+    # Attention is zero. Every expert maps a positive input to a positive
+    # output. Latent RMSNorm and the -2 projection flip the residual's sign.
+    x = torch.ones(width, dtype=torch.bfloat16)
+    eye = torch.eye(width, dtype=x.dtype)
+    head = x.new_zeros(256, width)
+    head[17], head[31] = 1, -1
+    layer = "model.layers.0"
+    weights = {
+        "model.embed_tokens.weight": x.new_ones(256, width),
+        "lm_head.weight": head,
+        "model.norm.weight": x,
+        f"{layer}.input_layernorm.weight": x.clone(),
+        f"{layer}.post_attention_layernorm.weight": x.clone(),
+        f"{layer}.self_attn.q_norm.weight": x.new_ones(128),
+        f"{layer}.self_attn.k_norm.weight": x.new_ones(128),
+        f"{layer}.self_attn.qkv_proj.weight": x.new_zeros(512, width),
+        f"{layer}.self_attn.o_proj.weight": x.new_zeros(width, width),
+        f"{layer}.mlp.router.weight": x.new_zeros(experts, width),
+        f"{layer}.mlp.router.expert_bias": torch.linspace(0, 0.1, experts),
+        f"{layer}.mlp.latent_down_proj.weight": eye,
+        f"{layer}.mlp.latent_norm.weight": x.clone(),
+        f"{layer}.mlp.latent_up_proj.weight": -2 * eye,
+        f"{layer}.mlp.experts.gate_up_proj": x.new_full(
+            (experts, 2 * width, width), 1 / width
+        ),
+        f"{layer}.mlp.experts.down_proj": x.new_full(
+            (experts, width, width), 1 / width
+        ),
+    }
+    save_file(weights, tmp_path / "model.safetensors", metadata={"format": "pt"})
+    with vllm_runner(
+        str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        quantization="online",
+        quantization_config={"moe": "mxfp8"},
+    ) as runner:
+        outputs = runner.llm.generate(
+            [{"prompt_token_ids": [1, 3]}],
+            SamplingParams(max_tokens=1, temperature=0, detokenize=False),
+        )
+    assert list(outputs[0].outputs[0].token_ids) == [31]
 
 
 ## Llama4 ##
@@ -315,10 +393,8 @@ def test_modelopt_nvfp4_dummy_scales(tmp_path, monkeypatch, vllm_runner):
     """Dummy NVFP4 MoE weights load with valid scales and produce finite logits."""
     import math
 
-    import torch
     from transformers import Qwen3MoeConfig
 
-    from vllm import SamplingParams
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptNvFp4FusedMoE,
@@ -393,7 +469,6 @@ def test_muse_megamoe_dummy_loading(tmp_path, monkeypatch, vllm_runner, nvfp4):
     """Dummy-loaded Muse experts generate finite outputs in both weight formats."""
     import math
 
-    from vllm import SamplingParams
     from vllm.model_executor.models import ModelRegistry
 
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")

@@ -12,6 +12,11 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.model_loader.reload.layerwise import (
+    get_layerwise_info,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.cosmos4 import Cosmos4ForCausalLM
 from vllm.transformers_utils.configs.cosmos4 import Cosmos4TextConfig
@@ -24,6 +29,7 @@ def _cosmos4_config(
     *,
     fp8: bool = False,
     loop: bool = False,
+    moe: bool = False,
     head_dtype: str | None = None,
 ) -> VllmConfig:
     text_config = Cosmos4TextConfig(
@@ -41,6 +47,13 @@ def _cosmos4_config(
         loop_core_start=1,
         loop_core_end=2,
     )
+    if moe:
+        text_config.mlp_only_layers = []
+        text_config.moe_latent_size = 128
+        text_config.moe_intermediate_size = 128
+        text_config.num_experts = 4
+        text_config.num_experts_per_tok = 2
+        text_config.num_shared_experts = 0
     if fp8:
         text_config.quantization_config = {
             "quant_method": "modelopt",
@@ -54,6 +67,47 @@ def _cosmos4_config(
         hf_overrides={"head_dtype": head_dtype} if head_dtype else {},
         enforce_eager=True,
     ).create_engine_config()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@torch.no_grad()
+def test_cosmos4_buffers_all_experts_for_online_quantization(
+    tmp_path: Path, dist_init: None, packed: bool
+) -> None:
+    """Every expert shard must reach the loader before quantization starts."""
+    config = _cosmos4_config(tmp_path, moe=True)
+    prefix = "model.layers.0.mlp.experts"
+    gate, up, down = (
+        torch.full((4, 128, 128), value, dtype=torch.bfloat16) for value in (1, 2, 3)
+    )
+    weights = [(f"{prefix}.down_proj", down)]
+    if packed:
+        weights.append((f"{prefix}.gate_up_proj", torch.cat((gate, up), dim=1)))
+    else:
+        weights.extend([(f"{prefix}.gate_proj", gate), (f"{prefix}.up_proj", up)])
+
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(config.device_config.device_type),
+    ):
+        model = Cosmos4ForCausalLM(vllm_config=config)
+        experts = model.get_submodule(f"{prefix}.routed_experts")
+        # Use the same meta parameters and loaders as online quantization.
+        # Defer packing so we can inspect the shards on any backend.
+        record_metadata_for_reloading(experts)
+        initialize_layerwise_reload(experts, defer_processing=True)
+        assert model.load_weights(weights) == {
+            f"{prefix}.routed_experts.w13_weight",
+            f"{prefix}.routed_experts.w2_weight",
+        }
+        info = get_layerwise_info(experts)
+        assert info.load_numel == gate.numel() + up.numel() + down.numel()
+        expected = {"w1": gate, "w3": up, "w2": down}
+        for _, args in info.loaded_weights:
+            shard = args.arguments["shard_id"]
+            expert = args.arguments["expert_id"]
+            assert torch.equal(args.arguments["loaded_weight"], expected[shard][expert])
 
 
 @pytest.mark.parametrize("packed", [False, True])
