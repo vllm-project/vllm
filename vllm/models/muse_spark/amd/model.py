@@ -567,7 +567,9 @@ class MuseSparkMoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         if self.decode_moe is not None:
             kernels = self.decode_moe.kernels(
-                self, num_tokens if shard is None else shard.num_tokens
+                self,
+                num_tokens if shard is None else shard.num_tokens,
+                ulysses=isinstance(shard, UlyssesShard),
             )
             if kernels is not None:
                 return self.decode_moe(self, hidden_states, kernels, shard, fp8_act)

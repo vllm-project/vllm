@@ -585,6 +585,10 @@ def test_fp8_dense_prompt_logprobs_stay_close_to_the_bf16_path(
             enable_expert_parallel=True,
             enforce_eager=True,
             additional_config=additional_config,
+            # Not sized from the memory startup leaves free: with the kernels set
+            # below, steps also gather activation scales, and the buffers of that
+            # collective are allocated at its first use.
+            kv_cache_memory_bytes=1 << 30,
             **kwargs,
         )
         llm.apply_model(_random_weights_fp8)

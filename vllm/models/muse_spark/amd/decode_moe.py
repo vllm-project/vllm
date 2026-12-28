@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Muse Spark decode-size MoE layer on native routes (ROCm gfx950, EP AITER MXFP4).
+"""Muse Spark MoE layer on native routes (ROCm gfx950, EP AITER MXFP4).
 
 The AITER MoE path repeats each token's pre-expert-normed row once per route and
 runs the experts on `T * top_k` rows. Here a call of at most `MAX_TOKENS` tokens
-runs the whole layer on the layer's own weights:
+(`ULYSSES_MAX_TOKENS` on a step that runs Ulysses) runs the whole layer on the
+layer's own weights:
 
 * router logits and pooler, then one prep kernel: router split-K reduce, sigmoid
   top-k routing and the pre-expert RMSNorm, one row per token;
@@ -18,7 +19,7 @@ runs the whole layer on the layer's own weights:
 
 Anything else runs the layer as before; the paths share every tensor at the
 layer boundary. Every rank takes the same path: the conditions read only the
-layer's configuration and the step's token count.
+layer's configuration, the step's token count and whether it runs Ulysses.
 
 The same experts also take Ulysses prefill's pre-quantized MXFP4 rows
 (`prequant_routes_experts`).
@@ -54,7 +55,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # Largest MoE call (tokens) that takes this path.
-MAX_TOKENS = 3072
+MAX_TOKENS = 16384
+# The same on a step that runs Ulysses: its own MoE input is gathered as MXFP4, this
+# path's as BF16, so the traffic this path adds grows with the tokens.
+ULYSSES_MAX_TOKENS = 3072
 
 
 class StageKernels(NamedTuple):
@@ -126,16 +130,20 @@ class MuseSparkDecodeMoE:
         ):
             return None
         logger.info_once(
-            "Muse Spark decode MoE on native routes enabled up to %d tokens.",
+            "Muse Spark decode MoE on native routes enabled up to %d tokens (%d on "
+            "Ulysses steps).",
             MAX_TOKENS,
+            ULYSSES_MAX_TOKENS,
         )
         return cls()
 
-    def kernels(self, moe: "MuseSparkMoE", num_tokens: int) -> StageKernels | None:
+    def kernels(
+        self, moe: "MuseSparkMoE", num_tokens: int, ulysses: bool = False
+    ) -> StageKernels | None:
         """The expert stages of a call of `num_tokens` tokens (the whole step's,
-        on a token-sharded step), or None when the call takes the per-route
-        path."""
-        if not 0 < num_tokens <= MAX_TOKENS:
+        on a token-sharded step; `ulysses`: the step runs Ulysses), or None when
+        the call takes the per-route path."""
+        if not 0 < num_tokens <= (ULYSSES_MAX_TOKENS if ulysses else MAX_TOKENS):
             return None
         routed = moe.experts.routed_experts
         kernel = routed.quant_method.moe_kernel
