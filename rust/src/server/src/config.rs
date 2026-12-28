@@ -88,7 +88,7 @@ pub enum CoordinatorMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Educe)]
 #[educe(Default)]
 pub struct ApiServerOptions {
-    /// Log a summary line for each completed request.
+    /// Log each request as it arrives and a summary line when it completes.
     pub enable_log_requests: bool,
     /// Which generated outputs to log (`--enable-log-outputs`), and how much
     /// of each (`--max-log-len`).
