@@ -5400,6 +5400,8 @@ class Scheduler(SchedulerInterface):
                     )
                 continue
             assert request is not None
+            if (plan := self.recovery_plans.get(req_id)) is not None:
+                self._dissolve_recovery_plan(plan, "external load quarantined")
             self._park_async_claim(request, permanent=True)
             self._kv_transfer_req_ids.discard(req_id)
             self._req_transfer_attestations.pop(req_id, None)

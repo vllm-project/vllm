@@ -32,12 +32,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.v1.core.test_scheduler_repair_budget import make_scheduler
+from tests.v1.core.test_scheduler_repair_budget import (
+    _terminal_attestation,
+    make_scheduler,
+)
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_request,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import KVConnectorOutput, KVLoadAttestation, KVLoadFailureReport
 from vllm.v1.request import Request, RequestStatus
@@ -1348,3 +1352,68 @@ def test_missing_or_malformed_generation_fails_closed_on_current(identity):
     assert {block.block_id for block in parked.blocks} == claim
     deliver_terminal(scheduler, r1.request_id, generation)
     assert scheduler._parked_async_claims[r1.request_id] is parked
+
+
+def test_unknown_writer_quarantine_dissolves_a_pending_repair_plan():
+    """A non-terminal receive statement quarantines the claim of an async
+    attempt. A repair plan built on that attempt's evidence must not survive
+    and later admit repair work over fresh blocks: the quarantined request
+    restarts locally on fresh blocks with no repair work authorized."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    free0 = free_blocks(scheduler)
+    admit_loads(scheduler, [r1])
+    (blocks,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    report = KVLoadFailureReport(
+        request_id=r1.request_id,
+        failed_block_ids=[blocks[FAILED_BLOCK]],
+        token_span=(FAILED_BLOCK * BS, (FAILED_BLOCK + 1) * BS),
+        rollback_boundary=FAILED_BLOCK * BS,
+        observed_failed_layers=list(range(16)),
+        healthy_above_span=True,
+        restored_extent=PROMPT,
+        source_rank=0,
+        transfer_generation=generation,
+    )
+    failed = len(report.failed_block_ids) * len(report.observed_failed_layers)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        rank_output(
+            finished_recving={r1.request_id},
+            finished_recving_generations={r1.request_id: generation},
+            load_failure_reports=[report],
+            load_attestations=[
+                _terminal_attestation(
+                    r1.request_id,
+                    loaded=PROMPT // BS - failed,
+                    failed=failed,
+                    certified=PROMPT // BS - failed,
+                    generation=generation,
+                )
+            ],
+        ),
+    )
+    assert r1.request_id in scheduler.recovery_plans
+    assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    free_before = free_blocks(scheduler)
+    scheduler.update_from_output(
+        SchedulerOutput.make_empty(),
+        rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+    )
+    assert scheduler.recovery_plans == {}
+    assert r1.status == RequestStatus.WAITING
+    assert r1.num_computed_tokens == 0
+    assert table(scheduler, r1) == set()
+    parked = scheduler._parked_async_claims[r1.request_id]
+    assert parked.permanent and parked.generation == generation
+    assert {block.block_id for block in parked.blocks} == set(blocks)
+    assert free_blocks(scheduler) == free_before
+    out = scheduler.schedule()
+    assert out.repair_works is None
+    assert r1.request_id in out.num_scheduled_tokens
+    assert r1.status == RequestStatus.RUNNING
+    assert r1.num_computed_tokens == PROMPT
+    assert len(table(scheduler, r1)) == PROMPT // BS
+    assert table(scheduler, r1).isdisjoint(blocks)
+    assert free_blocks(scheduler) == free0 - 2 * (PROMPT // BS)
