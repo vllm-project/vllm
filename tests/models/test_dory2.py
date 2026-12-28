@@ -535,7 +535,7 @@ def test_request_loops_isolate_prefixes_at_engine_admission(
             )
         core = runner.llm.llm_engine.engine_core.engine_core
 
-        def request(count, hashes=None):
+        def request(count, hashes=None, salt=None):
             return EngineCoreRequest(
                 request_id=f"budget-{count}",
                 prompt_token_ids=tokens,
@@ -544,7 +544,7 @@ def test_request_loops_isolate_prefixes_at_engine_admission(
                 mm_features=None,
                 arrival_time=time.time(),
                 lora_request=None,
-                cache_salt="caller",
+                cache_salt=salt,
                 data_parallel_rank=None,
                 block_hashes=hashes,
             )
@@ -559,6 +559,12 @@ def test_request_loops_isolate_prefixes_at_engine_admission(
         admitted, _ = core.preprocess_add_request(incoming)
         assert incoming.block_hashes is None
         assert admitted.block_hashes and admitted.block_hashes != baseline.block_hashes
+
+        # A caller-provided salt can match the generated salt for another budget.
+        salted, _ = core.preprocess_add_request(request(4, salt=admitted.cache_salt))
+        assert salted.block_hashes != admitted.block_hashes
+        assert salted.block_hashes != baseline.block_hashes
+
         for invalid in (True, 0, 5, "2"):
             with pytest.raises(VLLMValidationError, match="num_loops"):
                 core.preprocess_add_request(request(invalid))

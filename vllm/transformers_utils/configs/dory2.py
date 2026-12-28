@@ -148,6 +148,6 @@ class Dory2Config(PreTrainedConfig):
         self, extra_args: dict[str, Any] | None, cache_salt: str | None
     ) -> str | None:
         num_loops = self.get_num_loops(extra_args)
-        if num_loops == self.n_recurrent_loops:
-            return cache_salt
+        if num_loops == self.n_recurrent_loops and cache_salt is None:
+            return None
         return json.dumps((self.model_type, num_loops, cache_salt))
