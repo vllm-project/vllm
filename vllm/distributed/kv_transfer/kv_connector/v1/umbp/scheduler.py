@@ -71,6 +71,7 @@ from .data import (
     UMBPConnectorWorkerMetadata,
 )
 from .runtime import UMBPSchedulerHandle
+from .stats import KV_EVENT_OPERATION, UMBPStoreConnectorStats
 
 logger = init_logger(__name__)
 
@@ -389,6 +390,8 @@ class UMBPStoreConnectorScheduler:
             raise ValueError("kv_event_max_objects must be a positive integer")
         self._event_check_batch_size = 256
         self._event_publications_suppressed = 0
+        self._event_suppressed_reported = 0
+        self._event_stats_reported = False
         self._num_workers = getattr(vllm_config.parallel_config, "world_size", 1)
         self._lazy_scan_pending = False
         self._lazy_lookup_failures = 0
@@ -2162,6 +2165,33 @@ class UMBPStoreConnectorScheduler:
             tuple(candidates),
             self._lookup_executor.submit(self._lookup_all_ranks, objects),
         )
+
+    def get_kv_connector_stats(self) -> UMBPStoreConnectorStats | None:
+        """Scheduler-side KV event tracking state, collected once per step.
+
+        The engine merges this with the rank-aggregated worker payload, so the
+        reserved operation key must stay one no worker path records.
+        """
+        if not self.enable_kv_cache_events:
+            return None
+        suppressed = self._event_publications_suppressed
+        delta = suppressed - self._event_suppressed_reported
+        tracked = len(self._event_objects)
+        pending = len(self._pending_event_objects)
+        if not (tracked or pending or delta):
+            if not self._event_stats_reported:
+                return None
+            # One trailing zero payload, so the gauges do not stay at their
+            # last non-zero value once tracking drains.
+            self._event_stats_reported = False
+        else:
+            self._event_stats_reported = True
+        self._event_suppressed_reported = suppressed
+        stats = UMBPStoreConnectorStats()
+        stats.record(
+            KV_EVENT_OPERATION, tracked=tracked, pending=pending, suppressed=delta
+        )
+        return stats
 
     def take_events(self) -> list[KVCacheEvent]:
         self._reconcile_kv_events()

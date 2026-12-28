@@ -15,10 +15,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 
+# Scheduler-side KV event tracking. Prometheus owns these: reduce() drops them
+# and their key, so a logging interval never sums a live gauge over its steps.
+# Every entry still carries every field, keeping one payload shape for the Rust
+# exporter, whose required counter fields keep other connectors' payloads from
+# decoding as UMBP.
+_EVENT_FIELDS = ("tracked", "pending", "suppressed")
+_FIELDS = ("submitted", "completed", "failed", "num_bytes", *_EVENT_FIELDS)
+
+# No worker path records this key, so the scheduler's one payload per step is
+# never summed with a per-rank one.
+KV_EVENT_OPERATION = "kv_events"
+
 
 @dataclass
 class UMBPStoreConnectorStats(KVConnectorStats):
-    """Serializable interval counters shared by every UMBP runtime."""
+    """Serializable UMBP interval counters and scheduler KV event sizes."""
 
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -30,20 +42,18 @@ class UMBPStoreConnectorStats(KVConnectorStats):
         completed: int = 0,
         failed: int = 0,
         num_bytes: int = 0,
+        tracked: int = 0,
+        pending: int = 0,
+        suppressed: int = 0,
     ) -> None:
-        entry = self.data.setdefault(
-            operation,
-            {
-                "submitted": 0,
-                "completed": 0,
-                "failed": 0,
-                "num_bytes": 0,
-            },
-        )
+        entry = self.data.setdefault(operation, dict.fromkeys(_FIELDS, 0))
         entry["submitted"] += submitted
         entry["completed"] += completed
         entry["failed"] += failed
         entry["num_bytes"] += num_bytes
+        entry["tracked"] += tracked
+        entry["pending"] += pending
+        entry["suppressed"] += suppressed
 
     def reset(self) -> None:
         self.data.clear()
@@ -54,27 +64,25 @@ class UMBPStoreConnectorStats(KVConnectorStats):
         result = UMBPStoreConnectorStats()
         for operation, values in [*self.data.items(), *other.data.items()]:
             result.record(
-                operation,
-                submitted=values.get("submitted", 0),
-                completed=values.get("completed", 0),
-                failed=values.get("failed", 0),
-                num_bytes=values.get("num_bytes", 0),
+                operation, **{field: values.get(field, 0) for field in _FIELDS}
             )
         return result
 
     def reduce(self) -> dict[str, int | float]:
-        result: dict[str, int | float] = {}
-        for operation, values in self.data.items():
-            for key, value in values.items():
-                result[f"{operation}_{key}"] = value
-        return result
+        return {
+            f"{operation}_{key}": value
+            for operation, values in self.data.items()
+            if operation != KV_EVENT_OPERATION
+            for key, value in values.items()
+            if key not in _EVENT_FIELDS
+        }
 
     def is_empty(self) -> bool:
         return not self.data
 
 
 class UMBPStorePromMetrics(KVConnectorPromMetrics):
-    """Prometheus counters for shared UMBP transfer outcomes."""
+    """Prometheus metrics for UMBP transfer outcomes and KV event tracking."""
 
     def __init__(
         self,
@@ -110,6 +118,38 @@ class UMBPStorePromMetrics(KVConnectorPromMetrics):
             documentation="Bytes in successfully completed UMBP transfer ranges.",
             labelnames=labels,
         )
+        self._event_tracked = self._gauge_cls(
+            name="vllm:umbp_kv_event_tracked_objects",
+            documentation=(
+                "UMBP objects whose KV cache event state the scheduler is "
+                "tracking, per engine. Counts objects awaiting a BlockStored "
+                "publication and published ones still watched for eviction, "
+                "so it is event bookkeeping and not a count of stored objects."
+            ),
+            labelnames=labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self._event_pending = self._gauge_cls(
+            name="vllm:umbp_kv_event_pending_objects",
+            documentation=(
+                "Tracked UMBP objects awaiting a residency check or its "
+                "confirmation before their BlockStored event is published, per "
+                "engine. A subset of vllm:umbp_kv_event_tracked_objects. A "
+                "sustained value means publication is lagging behind stores."
+            ),
+            labelnames=labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self._event_suppressed = self._counter_cls(
+            name="vllm:umbp_kv_event_publications_suppressed_total",
+            documentation=(
+                "BlockStored notifications the scheduler did not publish "
+                "because KV event tracking was at its kv_event_max_objects "
+                "capacity, per engine. The store itself succeeded; only the "
+                "notification was dropped."
+            ),
+            labelnames=labelnames,
+        )
 
     def observe(
         self,
@@ -124,3 +164,10 @@ class UMBPStorePromMetrics(KVConnectorPromMetrics):
             self._completed.labels(*labels).inc(values.get("completed", 0))
             self._failed.labels(*labels).inc(values.get("failed", 0))
             self._bytes.labels(*labels).inc(values.get("num_bytes", 0))
+        # Event tracking is scheduler state, not per-operation, so it rides on
+        # one reserved key rather than carrying an operation label.
+        if (events := transfer_stats_data.get(KV_EVENT_OPERATION)) is not None:
+            labels = self.per_engine_labelvalues[engine_idx]
+            self._event_tracked.labels(*labels).set(events.get("tracked", 0))
+            self._event_pending.labels(*labels).set(events.get("pending", 0))
+            self._event_suppressed.labels(*labels).inc(events.get("suppressed", 0))
