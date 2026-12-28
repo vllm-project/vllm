@@ -1695,7 +1695,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             ).keys
             if probe.readable_keys.issuperset(keys):
                 sources = req_status.load_sources
+                partial_tail_boundary = req_status.partial_tail_boundary
                 self._release_plan(req_status)
+                req_status.partial_tail_boundary = partial_tail_boundary
                 # A key no promotion delivered is read from the primary tier.
                 req_status.load_sources = {
                     key: sources.get(key, CacheHitSource.HOST) for key in keys

@@ -3107,10 +3107,12 @@ def test_partial_tail_registers_only_the_selected_boundary():
 @pytest.mark.cpu_test
 def test_partial_lookup_anchor_loads_only_verified_chunks():
     scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
+    request, _ = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
     )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    assert scheduler.get_num_new_matched_tokens(
+        request, 0, commit_readable_hits=False
+    ) == (28, True)
     scheduler.update_state_after_alloc(
         request,
         KVCacheBlocks(
