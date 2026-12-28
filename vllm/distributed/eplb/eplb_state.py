@@ -30,6 +30,7 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
@@ -62,7 +63,10 @@ from .rebalance_execute import (
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
-from .resident_state import ResidentState
+
+if TYPE_CHECKING:
+    from .resident_state import ResidentResult, ResidentState
+    from .symm_dispatch import SymmSplitDispatch
 
 logger = init_logger(__name__)
 
@@ -226,8 +230,7 @@ class EplbModelState:
     """
     A sliding window of expert load.
 
-    Shape: (window_size, num_moe_layers, num_physical_experts). Resident
-    placement folds each sample into logical experts before a commit.
+    Shape: (window_size, num_moe_layers, num_experts), logical for resident EPLB.
 
     NOTE: The expert_load_view now records load for all physical experts
     rather than just local experts. This ensures consistent load statistics
@@ -267,8 +270,7 @@ class EplbModelState:
     """
     The communicator for expert weight transfers; None without rebalancing.
     """
-    resident: ResidentState | None = None
-    pending_result: AsyncEplbLayerResult | None = None
+    pending_result: "AsyncEplbLayerResult | ResidentResult | None" = None
     """
     Set by the async worker after all writes to expert_buffer are done. Consumed
     and reset to None by the main thread in move_to_workspace() after the contents of
@@ -295,6 +297,7 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    resident: "ResidentState | None" = None
 
     def _commit_eplb_maps_for_layer(
         self,
@@ -374,6 +377,13 @@ class EplbModelState:
         self,
         ep_rank: int,
     ) -> None:
+        if not isinstance(self.pending_result, AsyncEplbLayerResult):
+            pending = self.pending_result
+            assert pending is not None
+            pending.publish()
+            self.num_committed_layers = pending.layer_idx + 1
+            self._finish_commit(pending)
+            return
         result = self.pending_result
         assert result is not None
         move_from_buffer(
@@ -384,15 +394,14 @@ class EplbModelState:
             ep_rank=ep_rank,
         )
 
-        if result.publish is not None:
-            result.publish()
-        else:
-            self._commit_eplb_maps_for_layer(
-                result.new_physical_to_logical_map,
-                result.layer_idx,
-            )
+        self._commit_eplb_maps_for_layer(
+            result.new_physical_to_logical_map,
+            result.layer_idx,
+        )
         self.num_committed_layers = result.layer_idx + 1
+        self._finish_commit(result)
 
+    def _finish_commit(self, result: "AsyncEplbLayerResult | ResidentResult") -> None:
         if result.layer_idx == self.model.num_moe_layers - 1:
             self.rebalanced = False
 
@@ -406,7 +415,6 @@ class EplbState:
 
     model_state_cls: type[EplbModelState] = EplbModelState
     split_load: torch.Tensor | None = None
-    """Physical pass counters shared with native MegaMoE split dispatch."""
 
     def __init__(self, parallel_config: ParallelConfig, device: torch.device):
         self.parallel_config = parallel_config
@@ -637,14 +645,11 @@ class EplbState:
 
         resident = None
         if eplb_config.policy == "resident":
+            from .resident_state import ResidentState
+
             group = get_ep_group()
             resident = ResidentState(
-                model,
-                physical_to_logical_map_list,
-                group.world_size,
-                group.rank_in_group,
-                model_config,
-                local_dispatch=self.parallel_config.tensor_parallel_size == 8,
+                model, group.world_size, group.rank_in_group, model_config
             )
             inverse, counts = resident.maps(
                 resident.host_map, resident.active_slot_mask
@@ -850,13 +855,15 @@ class EplbState:
 
         """
         ep_group = get_ep_group().device_group
-        if is_dummy or (is_profile and self.split_load is not None):
+        if is_dummy:
             # Do not record load metrics for dummy steps
             for eplb_model_state in self.model_states.values():
                 eplb_model_state.expert_load_pass.zero_()
 
         rebalance = self.parallel_config.eplb_config.rebalance
         if is_profile:
+            if not is_dummy and self.split_load is not None:
+                self.split_load.zero_()
             if rebalance:
                 self.rearrange(is_profile=True)
             return
@@ -1133,7 +1140,6 @@ class EplbState:
 
         """
         if is_profile and self.parallel_config.eplb_config.policy == "resident":
-            # Both resident transports already own their receive buffers.
             return None
         ep_group = get_ep_group().device_group
         ep_rank = ep_group.rank()
@@ -1606,6 +1612,7 @@ class EplbLayerState:
     """
     split_route_cfg: torch.Tensor | None = None
     split_recv_stats: torch.Tensor | None = None
+    symm_split_dispatch: "SymmSplitDispatch | None" = None
 
     def set_layer_state(
         self,

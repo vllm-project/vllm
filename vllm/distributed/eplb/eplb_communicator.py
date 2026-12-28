@@ -895,6 +895,18 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         # No-op: senders push into this rank's buffer in execute().
         pass
 
+    def execute_packed(
+        self,
+        sends: Sequence[tuple[int, int, int, int]],
+        expert_weights: Sequence[Sequence[torch.Tensor]],
+    ) -> None:
+        with device_stream(self._stream):
+            self._barrier()  # Every peer's buffer rows are free to overwrite.
+            for layer, src, peer, row in sends:
+                for weight, dst in zip(expert_weights[layer], self._peer_buffers[peer]):
+                    dst[row].copy_(weight[src], non_blocking=True)
+            self._barrier()  # Every push has landed in its receiver's buffer.
+
     def execute(self) -> None:
         with device_stream(self._stream):
             self._barrier()  # Every peer's buffer rows are free to overwrite.

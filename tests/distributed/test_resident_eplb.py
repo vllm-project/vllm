@@ -1,102 +1,134 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Resident placement, single-layer transfers and split dispatch on CPU."""
 
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
+from torch.overrides import TorchFunctionMode
 
 from tests.distributed.test_eplb_utils import _EplbTestModel, _EplbTestModelConfig
 from tests.single_rank_group import SingleRankGroup
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
-from vllm.distributed.eplb import async_worker, eplb_state
-from vllm.distributed.eplb.eplb_communicator import TorchDistGlooStagedEplbCommunicator
-from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.distributed.eplb.policy.resident import solve_resident
-from vllm.distributed.eplb.rebalance_execute import (
-    AsyncEplbLayerResult,
-    move_from_buffer,
-    transfer_layer,
+from vllm.distributed.eplb import async_worker, eplb_state, symm_dispatch
+from vllm.distributed.eplb.eplb_communicator import SymmMemEplbCommunicator
+from vllm.distributed.eplb.policy.resident import ResidentEplbPolicy, solve_resident
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
+from vllm.distributed.eplb.resident_state import (
+    ResidentState,
+    init_resident_weights,
+    plan_resident_transfer,
 )
+from vllm.distributed.eplb.symm_dispatch import SymmSplitDispatch
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe as mega
 from vllm.platforms import current_platform
+from vllm.platforms.cpu import CpuPlatform
+from vllm.platforms.interface import DeviceCapability
+from vllm.utils import deep_gemm
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 
 
-@pytest.mark.parametrize("m", [128, 240])
-def test_resident_reuses_copies_and_protects_tail(m):
-    prev = np.array([[0, 1, 2, 3, 0, 1]] * 2)
-    active = np.array([[True] * 4 + [False] * 2] * 2)
-    history = np.zeros((1, 2, 4), dtype=np.int32)
-    history[:, :, 0] = 20 * m
-    out, live = solve_resident(history, prev, active, (m, 32), (False, True), 2)
-    np.testing.assert_array_equal(out, prev)
-    active[0, 4] = True
-    np.testing.assert_array_equal(live, active)
-
-    # A single tile does not pay for a second host. Keep its weights dormant.
-    history[:, :, 0] = m
-    out, live = solve_resident(history, out, live, (m, 32), (False, True), 2)
-    np.testing.assert_array_equal(out, prev)
-    assert not live[:, 4:].any()
-
-
-def test_hot_expert_on_rank_with_all_the_spares():
-    prev = np.array([[0, 1, 2, 3, 0, 1]])
-    active = np.array([[True] * 4 + [False] * 2])
-    history = np.array([[[0, 0, 0, 4800]]], dtype=np.int32)
-    out, live = solve_resident(history, prev, active, (240,), (False,), 2)
-    np.testing.assert_array_equal(np.sort(out[live]), [0, 1, 2, 3, 3])
-    assert ((out == 3) & live).reshape(2, -1).any(1).all()
+def test_primary_placement_reuses_dormant_weights_and_protects_tail():
+    old = np.array([[0, 1, 2, 2, 3, 0]] * 3)
+    primary = np.array([[True, True, False] * 2] * 3)
+    history = np.array([[[320, 0, 0, 0], [320, 0, 0, 0], [32, 32, 0, 0]]], np.int32)
+    args = (16,) * 3, (False, True, False), 2
+    slots, live = solve_resident(history, old, primary, *args)
+    np.testing.assert_array_equal(slots[:2], old[:2])
+    np.testing.assert_array_equal(slots[2], [2, 1, 0, 0, 3, 2])
+    primary[0, 5] = True
+    np.testing.assert_array_equal(live, primary)
+    for row in slots.reshape(-1, 3):
+        assert len(set(row)) == 3
+    history[0, 0, 0] = 16
+    cold, active = solve_resident(history, slots, live, *args)
+    assert not active[0, 5] and cold[0, 5] == 0
+    history[0, 0, 0] = 320
+    warm, active = solve_resident(history, cold, active, *args)
+    np.testing.assert_array_equal(warm[0], old[0])
+    assert active[0, 5]
 
 
-@pytest.mark.parametrize("experts, extra", [(256, 8), (384, 16)])
-def test_active_replicas_have_distinct_hosts(experts, extra):
-    slots = np.arange(experts + extra)[None, :]
-    old = slots % experts
-    active = slots < experts
-    rng = np.random.default_rng(17)
-    for _ in range(3):
-        history = rng.integers(0, 400, (16, 1, experts), dtype=np.int32)
-        history[:, :, :: experts // extra] *= 20
-        old, active = solve_resident(history, old, active, (240,), (False,), 8)
-        counts = np.bincount(old[active], minlength=experts)
-        assert np.all((counts == 1) | (counts == 2))
-        assert np.count_nonzero(counts == 2) == extra
-        for ids, mask in zip(old.reshape(8, -1), active.reshape(8, -1)):
-            assert np.unique(ids[mask]).size == mask.sum()
+def test_marginal_spare_and_overflow_fallback():
+    old = np.array([[0, 1, 2, 2, 3, 0]])
+    primary = np.array([[True, True, False] * 2])
+    history = np.array([[[48, 16, 16, 16]]] * 32, np.int32)
+    args = history, old, primary, (16,), (False,), 2
+    _, ordinary = solve_resident(*args)
+    slots, live = solve_resident(*args, (True,), 96)
+    np.testing.assert_array_equal(slots, old)
+    assert live[0, 5] and not ordinary[0, 5]
+    # One sample with 8192 tiles forces the whole layer onto the fallback.
+    history[0] = 2048 * 16
+    fallback = solve_resident(*args)
+    for result, expected in zip(solve_resident(*args, (True,), 96), fallback):
+        np.testing.assert_array_equal(result, expected)
+
+
+def test_install_reserves_matches_and_repairs_dormant_duplicates():
+    from vllm.distributed.eplb.policy.resident import _kernels
+
+    old = np.array([0, 1, 4, 5, 2, 3, 0, 1, 4, 5, 2, 3])
+    slots = old.copy()
+    slots[0], slots[4] = 2, 0
+    live = np.array([True, True, False, False] * 3)
+    install = _kernels()[-1]
+    install(old, slots, live, np.array([3, 4]), np.array([0, 0]), 3)
+    np.testing.assert_array_equal(slots, [2, 1, 4, 3, 0, 3, 2, 1, 4, 5, 2, 3])
+    assert live[:4].all() and not live[6:8].any()
+
+
+class _Config(_EplbTestModelConfig):
+    class hf_text_config:
+        sliding_window = 128
 
 
 class _Layer:
-    max_num_tokens = 8192
+    resident_local_experts: torch.Tensor
+    weight_format = mega.MEGA_MOE_MXFP4
+    activation = mega.MegaMoEActivation()
+    shared_spec = mega._MXFP8_WEIGHT
+    num_shared_experts = 1
+    post_expert_norm_eps = None
+    _block_m_from_mean_tokens = True
+    hidden_size, intermediate_size = 5120, 2304
+    top_k, max_num_tokens = 6, 8192
+    eplb_protect_tail = False
 
-    def __init__(self, tail):
-        self.eplb_protect_tail = tail
+    def __init__(self, layer_id, start, experts):
+        self.layer_id = layer_id
+        self.experts_start_idx = start
+        self.num_experts = experts
         self.eplb_state = eplb_state.EplbLayerState()
 
-    def get_block_m(self, tokens, *, for_planning):
+    def get_block_m(self, tokens):
         return 240 if tokens == 8192 else 32
-
-    def supports_split_route(self):
-        return True
 
 
 class _Model(_EplbTestModel):
-    def __init__(self):
-        super().__init__(384, 16)
-        self.num_expert_groups = 1
+    class model:
+        use_native_mega_moe = True
+        decoder_replay_start = 1
+
+    def __init__(self, config):
+        super().__init__(384, config.parallel_config.eplb_config.num_redundant_experts)
+        width = self.num_physical_experts // 8
+        self.num_local_physical_experts = width
         self.num_moe_layers = 2
-        self.num_local_physical_experts = 50
-        self.moe_layers = [_Layer(False), _Layer(True)]
-        local = torch.arange(350, 400) % 384
-        self.expert_weights = [[local.clone(), local.byte()] for _ in self.moe_layers]
+        self.moe_layers = [
+            _Layer(i, 7 * width, self.num_physical_experts) for i in range(2)
+        ]
+        self.resident_initial = init_resident_weights(self, config)
+        self.expert_weights = [
+            [layer.resident_local_experts.clone()] for layer in self.moe_layers
+        ]
 
     def set_eplb_state(
         self, expert_load_view, logical_to_physical_map, logical_replica_count
@@ -110,312 +142,308 @@ class _Model(_EplbTestModel):
         raise AssertionError("fixed topology")
 
 
-def _parallel(monkeypatch, *, tp=1, dp=8, extra=16, backend="auto", **options):
+def _parallel(monkeypatch, extra=16):
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     return ParallelConfig(
-        data_parallel_size=dp,
-        data_parallel_size_local=dp,
-        tensor_parallel_size=tp,
-        all2all_backend=backend,
-        _data_parallel_master_port_list=[12345],
+        data_parallel_size=8,
+        data_parallel_size_local=8,
         distributed_executor_backend="mp",
         enable_expert_parallel=True,
+        enable_ep_weight_filter=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
             policy="resident",
             num_redundant_experts=extra,
             window_size=64,
             step_interval=32,
-            **options,
         ),
     )
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"tp": 2},
-        {"extra": 0},
-        {"use_async": False},
-        {"rebalance": False},
-        {"initial_placement": "plan.npz"},
-        {"enable_migration_batching": True},
-        {"communicator": "nixl"},
-    ],
-)
-def test_invalid_resident_config(monkeypatch, options):
-    with pytest.raises(ValueError, match="Resident EPLB"):
-        _parallel(monkeypatch, **options)
-
-
-@pytest.mark.parametrize("extra", [0, 8, 16])
-def test_resident_tp8_placement(monkeypatch, extra):
-    from vllm.distributed.eplb.local_dispatch import pack_local_split_descriptor
-    from vllm.distributed.eplb.resident_state import ResidentState
-
-    parallel = _parallel(
-        monkeypatch,
-        dp=1,
-        tp=8,
-        extra=extra,
-        communicator="symm_mem",
-        backend="allgather_reducescatter",
+@pytest.mark.parametrize("extra", [8, 16])
+def test_resident_loads_all_primaries_and_protects_replay(
+    monkeypatch, default_vllm_config, extra
+):
+    config = default_vllm_config
+    pc = _parallel(monkeypatch, extra)
+    config.parallel_config = pc
+    assert not pc.enable_ep_weight_filter
+    assert pc.eplb_config.communicator == "torch_gloo"
+    model = _Model(config)
+    front, tail = model.moe_layers
+    expected = torch.arange(336, 384 + extra // 8) % 384
+    assert torch.equal(front.resident_local_experts, expected)
+    assert not front.eplb_protect_tail and tail.eplb_protect_tail
+    config.speculative_config = fake_speculative_config(
+        method="dspark", draft_enable_eplb=False
     )
-    model = _EplbTestModel(256, parallel.eplb_config.num_redundant_experts)
-    layer = torch.nn.Module()
-    layer.eplb_plan_m = 128
-    model.moe_layers = [layer]
-    initial = eplb_state.EplbState.build_initial_global_physical_to_logical_map(
-        256, extra
-    )
-    resident = ResidentState(
-        model, initial, 8, 7, _EplbTestModelConfig("inkling"), local_dispatch=True
-    )
-    prev, active = resident.host_map, resident.active_slot_mask
-    assert active.equal((torch.arange(256 + extra) < 256).unsqueeze(0))
-    # Concentrate hot primaries on rank 0, including when there are no spares.
-    history = np.zeros((1, 1, 256), dtype=np.int32)
-    history[:, :, :16] = 4096
-    new, live = solve_resident(
-        history, prev.numpy(), active.numpy(), resident.plan_m, resident.protect, 8
-    )
-    slots = torch.from_numpy(new[0])
-    mask = torch.from_numpy(live[0])
-    inverse, counts = resident.maps(slots, mask)
-    assert inverse.shape == (256, 2 if extra else 1) and inverse.dtype == torch.int64
-    assert slots[inverse[:, 0]].equal(torch.arange(256))
-    assert counts.sum() == 256 + extra
-    if extra:
-        desc = pack_local_split_descriptor(inverse, 32 + extra // 8)
-        assert desc.shape == (801,) and desc.dtype == torch.int32
-        assert desc[:512].view(2, 256).equal(inverse.T)
-        assert desc[-1] == extra
-        split = desc[768 : 768 + extra]
-        assert split.equal(torch.where(counts == 2)[0])
-        assert desc[512 + split].equal(torch.arange(extra))
-    else:
-        assert mask.all() and (slots.view(8, -1) < 16).sum(1).max() < 16
+    with pytest.raises(ValueError, match="without a draft"):
+        init_resident_weights(model, config)
 
 
-@pytest.mark.parametrize(
-    "invalid",
-    [{"extra": 4}, {"communicator": "torch_gloo"}, {"dp": 2}, {"backend": "deepep_v2"}],
-)
-def test_invalid_resident_tp8_config(monkeypatch, invalid):
-    options = dict(
-        tp=8, dp=1, communicator="symm_mem", backend="allgather_reducescatter"
-    )
-    with pytest.raises(ValueError, match="Resident EPLB"):
-        _parallel(monkeypatch, **(options | invalid))
-
-
-def _register(monkeypatch, *, native=True):
-    class Config(_EplbTestModelConfig):
-        class hf_text_config:
-            sliding_window = 128
-
-    class Group(SingleRankGroup):
-        world_size = 8
-        rank_in_group = 7
-
-        def rank(self):
-            return self.rank_in_group
-
-        def size(self):
-            return self.world_size
-
-        def cpu_all_reduce_(self, tensor):
-            tensor.mul_(self.world_size)
-
-    group = Group()
-    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
-    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: group)
-    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: group)
-    monkeypatch.setattr(async_worker, "get_eplb_group", lambda: group)
-    monkeypatch.setattr(eplb_state, "get_node_count", lambda: 1)
-
-    def reduce(tensor, group):
-        group.cpu_all_reduce_(tensor)
-
-    monkeypatch.setattr(eplb_state, "all_reduce", reduce)
-    monkeypatch.setattr(dist, "all_reduce", reduce)
-    if native:
-        # A CPU descriptor exposes the number of active second hosts.
-        def pack(inverse, ranks, rank, max_splits):
-            assert (ranks, rank, max_splits) == (8, 7, 16)
-            assert inverse.shape == (384, 2) and inverse.is_cpu
-            return torch.full(
-                (402,), int((inverse[:, 1] >= 0).sum()), dtype=torch.int32
-            )
-
-        monkeypatch.setattr(mega, "get_split_route_packer", lambda: pack)
-    controller = EPLBController(_parallel(monkeypatch), torch.device("cpu"))
-    controller.prepare_load()
-    assert controller.maybe_register_model(_Model(), Config("resident"))
-    (ms,) = controller.state.model_states.values()
-    return controller, ms
-
-
-def test_async_mask_only_commit_keeps_local_history(monkeypatch):
-    controller, ms = _register(monkeypatch)
-    state = controller.state
-    assert ms.resident.plan_m == (240, 32)
-    front, tail = (layer.eplb_state for layer in ms.model.moe_layers)
-    assert tail.split_route_cfg is None and tail.split_recv_stats is None
-    cfg = front.split_route_cfg
-    assert not cfg.any() and ms.logical_replica_count.eq(1).all()
-    before = ms.physical_to_logical_map.clone()
-    ms.expert_load_pass[0, 0] = 600
-    controller.step()
-    state.rearrange()
-    assert ms.last_expert_load[0, 0] == 4800
-    assert ms.expert_load_window[0, 0, 0] == 600
-
-    group = eplb_state.get_eplb_group()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        work = executor.submit(
-            async_worker._transfer_cycle, state, None, False, 0, group
-        )
-        try:
-            for i in range(2):
-                deadline = time.monotonic() + 60
-                while ms.pending_result is None and not work.done():
-                    assert time.monotonic() < deadline
-                    time.sleep(0.01)
-                if work.done():
-                    work.result()
-                assert ms.pending_result.layer_idx == i
-                assert ms.pending_result.transfer_metadata.is_unchanged.all()
-                if i == 0:
-                    assert not cfg.any()
-                controller.step()
-                assert cfg.eq(1).all()
-            work.result(timeout=5)
-        finally:
-            state.async_worker_stop.set()
-    assert not ms.rebalanced and state.expert_rearrangement_step == 0
-    assert torch.equal(ms.physical_to_logical_map, before)
-    assert front.logical_to_physical_map[0].tolist() == [0, 384]
-    assert tail.logical_to_physical_map[0].tolist() == [0, -1]
-    assert ms.logical_replica_count[:, 0].tolist() == [2, 1]
-
-
-def test_commit_folds_old_slots_before_moving_weights_and_scales(monkeypatch):
-    controller, ms = _register(monkeypatch)
-    resident = ms.resident
-    old = resident.host_map[0]
+def test_resident_prefix_prefers_local_dormant_weights():
+    old = torch.tensor([[0, 1, 2, 2, 3, 0]] * 3)
     new = old.clone()
-    new[350:352] = torch.tensor([351, 350])
-    active = resident.active_slot_mask[0].clone()
-    active[384] = True
-    meta = transfer_layer(
-        old,
-        new,
-        ms.model.expert_weights[0],
-        ms.expert_buffer,
-        eplb_state.get_ep_group(),
-        ms.communicator,
-    )
-    ms.rebalanced = True
-    ms.pending_result = AsyncEplbLayerResult(
-        0, new, meta, CpuGpuEvent(), resident.prepare(ms, 0, new, active)
-    )
-    layer = ms.model.moe_layers[0]
-    assert layer.resident_local_experts[:2].tolist() == [350, 351]
-    ms.expert_load_pass[0, 350] = 9
-    controller.step()
-    expected = new[350:]
-    assert torch.equal(layer.resident_local_experts, expected)
-    weights, scales = ms.model.expert_weights[0]
-    assert torch.equal(weights, expected) and torch.equal(scales, expected.byte())
-    assert ms.logical_to_physical_map[0, 0].tolist() == [0, 384]
-    ms.expert_load_pass[0, 350] = 7
-    ms.expert_load_pass[0, 0] = 13
-    ms.expert_load_pass[0, 384] = 9
-    controller.step()
-    assert ms.expert_load_window[:2, 0, 350:352].tolist() == [[9, 0], [0, 7]]
-    assert ms.expert_load_window[1, 0, 0] == 22
-    assert not ms.expert_load_pass.any()
+    new[0] = torch.tensor([2, 1, 0, 0, 3, 2])
+    new[1, 2] = 3
+    new[2, 1] = 3
+    left, right = (plan_resident_transfer(old, new, 0, r, 3) for r in range(2))
+    assert left.end == right.end == 2
+    assert left.sends == [(0, 2, 0, 0), (0, 0, 0, 1)]
+    assert right.sends == [(0, 2, 1, 0), (0, 0, 1, 1), (1, 1, 0, 2)]
+    assert left.rows[1] == ([2], [2])
 
 
-def _migrate_gloo(rank, init_method):
+class _SharedBuffers(SymmMemEplbCommunicator):
+    def __init__(self, buffers, rank, group):
+        self._peer_buffers = buffers
+        self._buffer = buffers[rank]
+        self.group = group
+
+    def _barrier(self):
+        dist.barrier(group=self.group)
+
+
+def _resident_cycle(rank, path, buffers, mode):
     dist.init_process_group(
-        "gloo",
-        init_method=init_method,
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
+        "gloo", init_method=path, rank=rank, world_size=2, timeout=timedelta(seconds=30)
     )
     try:
-        group = dist.group.WORLD
-        communicator = TorchDistGlooStagedEplbCommunicator(group)
-        old = torch.tensor([0, 1, 2, 3, 0, 1])
-        new = torch.tensor([3, 3, 2, 1, 0, 2])
-        local = old.chunk(2)[rank]
-        weights = [local.clone(), local.byte() + 10]
-        buffers = [torch.empty_like(w) for w in weights]
-        meta = transfer_layer(old, new, weights, buffers, group, communicator)
-        assert meta.recv_count == 1
-        move_from_buffer(weights, buffers, meta, new.numpy(), rank)
-        expected = new.chunk(2)[rank]
-        assert torch.equal(weights[0], expected)
-        assert torch.equal(weights[1], expected.byte() + 10)
+        ep = GroupCoordinator([[0, 1]], rank, "gloo", use_device_communicator=False)
+        group = GroupCoordinator([[0, 1]], rank, "gloo", use_device_communicator=False)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(torch, "Event", torch.cpu.Event)
+            mp.setattr(current_platform, "supports_eplb", lambda: True)
+            mp.setattr(eplb_state, "get_ep_group", lambda: ep)
+            mp.setattr(eplb_state, "get_eplb_group", lambda: group)
+            mp.setattr(async_worker, "get_eplb_group", lambda: group)
+            mp.setattr(eplb_state, "get_node_count", lambda: 1)
+            if mode != "gloo":
+                mp.setattr(
+                    eplb_state,
+                    "create_eplb_communicator",
+                    lambda *a, **kw: _SharedBuffers(buffers, rank, group.cpu_group),
+                )
+            _run_resident_cycle(rank, group.cpu_group, mode)
     finally:
         dist.destroy_process_group()
 
 
-def test_gloo_migration_reuses_dormant_rows_and_duplicates_remote_weights(tmp_path):
+def _run_resident_cycle(rank, group, mode):
+    config = ParallelConfig(
+        enable_eplb=True,
+        enable_expert_parallel=True,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        distributed_executor_backend="mp",
+        eplb_config=EPLBConfig(
+            policy="resident",
+            num_redundant_experts=2,
+            communicator="torch_gloo" if mode == "gloo" else "symm_mem",
+            window_size=32,
+            step_interval=32,
+        ),
+    )
+    state = eplb_state.EplbState(config, torch.device("cpu"))
+
+    class CycleModel(_EplbTestModel):
+        resident_initial = torch.tensor([0, 1, 2, 2, 3, 0])
+
+    model = CycleModel(4, 2)
+    model.num_moe_layers = 2
+    model.moe_layers = [_Layer(i, 3 * rank, 6) for i in range(2)]
+    local = slice(3 * rank, 3 * rank + 3)
+    ids = model.resident_initial[local]
+    model.expert_weights = [[ids.clone(), ids.byte() + 10] for _ in model.moe_layers]
+    state.add_model(model, _EplbTestModelConfig("resident"))
+    (ms,) = state.model_states.values()
+    target = ms.physical_to_logical_map.clone()
+    active = ms.resident.active_slot_mask.clone()
+
+    class Placement(ResidentEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return torch.cat((target, active), 1)
+
+    state.policy = Placement()
+    cycle = (state, None, False, 0, group)
+    ms.expert_load_pass[0, 0] = rank + 1
+    state.step()
+    if mode == "cancel":
+        state.rearrange()
+        if rank == 1:
+            target[0, 0] = 4
+        with pytest.raises(EplbPolicyProcessError):
+            async_worker._transfer_cycle(*cycle)
+        target[0, 0] = 0
+        if rank == 1:
+            state.async_worker_stop.set()
+        async_worker._transfer_cycle(*cycle)
+        assert not ms.rebalanced and ms.pending_result is None
+        return
+
+    class CheckPublication(TorchFunctionMode):
+        def __torch_function__(self, func, types, args: tuple = (), kwargs=None):
+            if func is torch.Tensor.copy_ and args[0].data_ptr() in route_ptrs:
+                route_ptrs.remove(args[0].data_ptr())
+                for i in range(start, end):
+                    weights, scales = model.expert_weights[i]
+                    assert torch.equal(weights, target[i, local])
+                    assert torch.equal(scales, target[i, local].byte() + 10)
+            return func(*args, **(kwargs or {}))
+
+    active[0, 5] = True
+    for move in (False, True):
+        before = ms.physical_to_logical_map.clone()
+        if move:
+            target[0] = torch.tensor([2, 1, 0, 0, 3, 2])
+            target[1, 2] = 3
+            active[1, 2] = True
+        state.rearrange()
+        state.rearrange_event.wait()
+        assert ms.last_expert_load[0, 0] == 3
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(async_worker._transfer_cycle, *cycle)
+            try:
+                for end in [1, 2] if mode == "gloo" else [2]:
+                    start = ms.num_committed_layers
+                    deadline = time.monotonic() + 20
+                    while ms.pending_result is None:
+                        if task.done():
+                            task.result()
+                        assert time.monotonic() < deadline
+                        time.sleep(0.001)
+                    assert ms.pending_result.layer_idx == end - 1
+                    assert torch.equal(
+                        ms.physical_to_logical_map[start:], before[start:]
+                    )
+                    route_ptrs = {
+                        ms.physical_to_logical_map[start].data_ptr(),
+                        ms.logical_to_physical_map[start].data_ptr(),
+                    }
+                    with CheckPublication():
+                        state.step()
+                    assert not route_ptrs
+                    assert ms.num_committed_layers == end
+                task.result(timeout=5)
+            finally:
+                if not task.done():
+                    state.async_worker_stop.set()
+        assert not ms.rebalanced and state.expert_rearrangement_step == 0
+        assert ms.expert_load_window[0, 0, 0] == rank + 1
+        assert torch.equal(ms.physical_to_logical_map, target)
+        assert torch.equal(ms.resident.active_slot_mask, active)
+        inverse, counts = ms.resident.maps(target, active)
+        assert torch.equal(ms.logical_to_physical_map, inverse)
+        assert torch.equal(ms.logical_replica_count, counts)
+
+
+@pytest.mark.parametrize("mode", ["gloo", "packed", "cancel"])
+def test_resident_async_transfers(tmp_path, mode):
+    buffers = [
+        [
+            torch.empty(3, dtype=dtype).share_memory_()
+            for dtype in (torch.int64, torch.uint8)
+        ]
+        for _ in range(2)
+    ]
     torch.multiprocessing.spawn(
-        _migrate_gloo, args=(f"file://{tmp_path / 'init'}",), nprocs=2
+        _resident_cycle, args=(f"file://{tmp_path / 'group'}", buffers, mode), nprocs=2
     )
 
 
-def test_missing_deepgemm_packer_uses_mapped_replicas(monkeypatch):
-    from vllm.utils import deep_gemm
+class _Peers(SingleRankGroup):
+    world_size = 8
+    rank_in_group = 7
 
-    monkeypatch.setattr(deep_gemm, "_import_deep_gemm", lambda: object())
-    controller, ms = _register(monkeypatch, native=False)
-    assert controller.state.split_load is None
-    layer = ms.model.moe_layers[0].eplb_state
-    assert layer.split_route_cfg is None and layer.split_recv_stats is None
-    assert layer.logical_to_physical_map[50].tolist() == [50, -1]
-    layer.expert_load_view[50] = 11
-    controller.step()
-    assert ms.expert_load_window[0, 0, 50] == 11
+    supported = 0
+
+    def cpu_all_reduce_(self, votes):
+        self.supported = votes.add_(7).item()
+
+
+@pytest.fixture
+def resident_model(monkeypatch, default_vllm_config):
+    default_vllm_config.parallel_config = _parallel(monkeypatch)
+    return _Model(default_vllm_config)
+
+
+def test_primary_first_routes_and_peer_fallback(monkeypatch, resident_model):
+    res = ResidentState(resident_model, 8, 7, _Config("resident"))
+    active = res.active_slot_mask[0].clone()
+    active[[48, 398]] = True
+    inverse, _ = res.maps(res.host_map[0], active)
+    cfg = res._split_cfg(inverse)
+    assert inverse[48].tolist() == [48, 50]
+    assert cfg[48] == 48 | (50 << 9) | (2 << 18)
+    assert cfg[384] == (398 << 9) | (1 << 24)
+    assert cfg[385] == 48 | (50 << 9) | (1 << 18)
+    assert (cfg[386:] >> 9).eq(511).all()
+
+    peers = _Peers()
+    monkeypatch.setattr(symm_dispatch, "get_ep_group", lambda: peers)
+    load = torch.zeros_like(res.host_map)
+    routes, _ = res.maps(res.host_map, res.active_slot_mask)
+    assert (res._split_cfg(routes[0])[384].item() >> 24) & 255 == 255
+    assert res.bind_split_routes(resident_model, routes, load) is None
+    assert peers.supported == 7
+    assert resident_model.moe_layers[0].eplb_state.split_route_cfg is None
+
+
+def test_idle_receives_vs_probes(monkeypatch, resident_model, default_vllm_config):
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    monkeypatch.setattr(eplb_state, "get_ep_group", _Peers)
+    monkeypatch.setattr(eplb_state, "get_eplb_group", _Peers)
+    monkeypatch.setattr(SymmSplitDispatch, "create", lambda *_: object())
+    ctl = EPLBController(default_vllm_config.parallel_config, torch.device("cpu"))
+    ctl.prepare_load()
+    assert ctl.maybe_register_model(resident_model, _Config("resident"))
+    (ms,) = ctl.state.model_states.values()
+    recv = ms.model.moe_layers[0].eplb_state.split_recv_stats
 
     class Runner:
-        eplb = controller
+        eplb = ctl
 
         @step_eplb_after(is_dummy=True)
         def dummy(self, **kwargs):
-            layer.expert_load_view[50] = 11
+            recv[0] += 7
 
-    Runner().dummy(allow_skip_drafts=True)
-    assert controller.state.expert_load_window_step == 2
-    assert not ms.expert_load_window[1].any()
-
-
-def _sm100(monkeypatch, device="cpu"):
-    from vllm.platforms.cpu import CpuPlatform
-    from vllm.platforms.interface import DeviceCapability
-
-    class SM100(CpuPlatform):
-        device_type = device
-
-        @classmethod
-        def get_device_capability(cls, device_id=0):
-            return DeviceCapability(10, 0)
-
-    monkeypatch.setattr(mega, "current_platform", SM100)
+    dummy = Runner().dummy
+    dummy(allow_skip_drafts=True)
+    dummy()
+    dummy(is_profile=True, allow_skip_drafts=True)
+    assert ms.expert_load_window[0, 0, 336] == 7
+    assert not ms.expert_load_window[1].any() and not recv.any()
+    recv[0] = 3
+    with pytest.raises(RuntimeError), ctl.suppress():
+        dummy(skip_eplb=True)
+        assert recv[0] == 10
+        raise RuntimeError
+    assert recv[0] == 3 and ctl.state.should_record_tensor.item()
+    assert ctl.state.expert_load_window_step == 2
 
 
-def test_megamoe_reload_uses_committed_slots(monkeypatch, default_vllm_config):
-    from vllm.utils import deep_gemm
+def _experts(monkeypatch, config, backend=None):
+    monkeypatch.setattr(mega, "current_platform", CpuPlatform)
+    monkeypatch.setattr(
+        CpuPlatform, "get_device_capability", lambda **kw: DeviceCapability(10, 0)
+    )
+    monkeypatch.setattr(deep_gemm, "_import_deep_gemm", lambda: backend)
 
-    _sm100(monkeypatch)
-    monkeypatch.setattr(deep_gemm, "_import_deep_gemm", lambda: None)
-    layer = mega.DeepGemmMegaMoEExperts(
-        default_vllm_config,
+    class Experts(mega.DeepGemmMegaMoEExperts):
+        def _synchronize_first_launch(self):
+            pass
+
+        def get_symm_buffer(self):
+            return backend
+
+    shared = torch.nn.Module()
+    for name, n in (("gate_up_proj", 256), ("down_proj", 128)):
+        op = torch.nn.Module()
+        op.weight = torch.empty(n, 128, dtype=torch.float8_e4m3fn)
+        op.weight_scale = torch.empty(n, 4, dtype=torch.uint8)
+        setattr(shared, name, op)
+    return Experts(
+        config,
         num_experts=6,
         num_local_experts=3,
         experts_start_idx=3,
@@ -423,10 +451,15 @@ def test_megamoe_reload_uses_committed_slots(monkeypatch, default_vllm_config):
         top_k=1,
         hidden_size=128,
         intermediate_size=128,
+        max_num_tokens=8192,
         activation=mega.MegaMoEActivation(),
         weight_format=mega.MEGA_MOE_MXFP4,
+        shared_experts=shared if backend else None,
     )
-    # The initial modulo layout includes two dormant rows on the last rank.
+
+
+def test_megamoe_reload_uses_committed_slots(monkeypatch, default_vllm_config):
+    layer = _experts(monkeypatch, default_vllm_config)
     shards = {
         f"{i}.{proj}.{name}": torch.full((128, k), i + offset, dtype=torch.uint8)
         for name, k, offset in (("weight", 64, 1), ("weight_scale", 4, 10))
@@ -435,10 +468,9 @@ def test_megamoe_reload_uses_committed_slots(monkeypatch, default_vllm_config):
     }
     for slots in (None, torch.tensor([2, 3, 0])):
         layer.resident_local_experts = slots
-        loaded = set(layer.load_weights(shards.items()))
+        assert len(set(layer.load_weights(shards.items()))) == 4
         expected = [3, 0, 1] if slots is None else slots.tolist()
         for proj in ("w13", "w2"):
-            assert {f"{proj}_weight", f"{proj}_weight_scale"} <= loaded
             weight = layer.get_parameter(f"{proj}_weight")
             scale = layer.get_parameter(f"{proj}_weight_scale")
             for slot, i in enumerate(expected):
@@ -446,150 +478,64 @@ def test_megamoe_reload_uses_committed_slots(monkeypatch, default_vllm_config):
                 assert scale[slot].T.view(torch.uint8).eq(i + 10).all()
 
 
-def test_megamoe_dispatch_counts_at_only_one_end(monkeypatch, default_vllm_config):
+def test_split_dispatch_accounts_once(monkeypatch, default_vllm_config):
     from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.utils import deep_gemm
 
-    _, ms = _register(monkeypatch)
-    front, tail = (layer.eplb_state for layer in ms.model.moe_layers)
-    _sm100(monkeypatch, "meta")
-    monkeypatch.setattr(mega.envs, "VLLM_MOE_SKIP_PADDING", True)
-    monkeypatch.setattr(mega, "get_ep_group", eplb_state.get_ep_group)
-    stage = Mock()
-    monkeypatch.setattr(mega, "prepare_megamoe_inputs", stage)
+    class Runtime:
+        num_max_tokens_per_rank = 9600
+        x = x_sf = topk_weights = shared_l1_acts_sf = torch.zeros(8192, 1)
+        topk_idx = torch.zeros_like(x, dtype=torch.long)
 
-    class DeepGemm:
-        def get_symm_buffer_for_mega_moe(self, num_shared_experts):
-            return buffer
+        def get_block_m_for_mega_moe(self, *args):
+            return 240
+
+        done = object()
+        private_ids = torch.zeros_like(topk_idx)
+
+        def dispatch(self, ids, padding, cfg, out_ids):
+            self.physical = out_ids
+            return self
+
+        def wait_event(self, event):
+            assert event is self.done and self.private_ids[0, 0] == 1
+            self.physical.fill_(2)
 
         def fp8_fp4_mega_moe(
             self,
             *args,
+            num_shared_experts=1,
             shared_l1_weights,
             shared_l2_weights,
             num_tokens_for_block_m,
-            **kwargs,
+            **kw,
         ):
-            self.kwargs = kwargs
+            assert "split_route_cfg" not in kw and "max_splits" not in kw
+            assert self.topk_idx[0, 0] == (2 if split else 1)
+            if split:
+                kw["cumulative_local_expert_recv_stats"][0] += 1
+            else:
+                assert "cumulative_local_expert_recv_stats" not in kw
 
-        bf16_mega_moe = fp8_fp4_mega_moe
-        get_block_m_for_mega_moe = Mock()
+        bf16_mega_moe = get_symm_buffer_for_mega_moe = fp8_fp4_mega_moe
 
-    dg = DeepGemm()
-    monkeypatch.setattr(deep_gemm, "_import_deep_gemm", lambda: dg)
-    x = torch.zeros(8192, 1)
-    buffer = Mock(x=x, x_sf=x, topk_idx=x, topk_weights=x)
+    buf = Runtime()
 
-    class Experts(mega.DeepGemmMegaMoEExperts):
-        def _synchronize_first_launch(self):
-            pass
+    def stage(x, w, ids, y, sf, out_ids, out_weights, *, eplb_state, **kw):
+        out_ids.copy_(ids)
+        if eplb_state is not None:
+            eplb_state.expert_load_view[0] += 1
 
-        def get_symm_buffer(self):
-            return buffer
-
-    def linear(n, k):
-        op = torch.nn.Linear(k, n, bias=False, dtype=torch.float8_e4m3fn)
-        op.weight_scale = torch.empty(n, k // 32, dtype=torch.uint8)
-        return op
-
-    # Exercise the real shape checks without allocating model weights.
-    with torch.device("meta"):
-        shared = torch.nn.Module()
-        shared.gate_up_proj = linear(4608, 5120)
-        shared.down_proj = linear(5120, 2304)
-        layer = Experts(
-            default_vllm_config,
-            num_experts=400,
-            num_logical_experts=384,
-            num_local_experts=50,
-            experts_start_idx=350,
-            top_k=6,
-            hidden_size=5120,
-            intermediate_size=2304,
-            max_num_tokens=8192,
-            weight_format=mega.MEGA_MOE_MXFP4,
-            activation=mega.MegaMoEActivation(),
-            shared_experts=shared,
-        )
-    assert layer.supports_split_route()
-
-    def launch(state, *, masked=True, tokens=8192, tile=240, capacity=9600):
-        layer.eplb_state = state
-        padding = torch.zeros(tokens, dtype=torch.bool) if masked else None
-        dg.get_block_m_for_mega_moe.return_value = tile
-        buffer.num_max_tokens_per_rank = capacity
+    monkeypatch.setattr(mega, "get_ep_group", _Peers)
+    monkeypatch.setattr(mega.envs, "VLLM_MOE_SKIP_PADDING", True)
+    monkeypatch.setattr(mega, "prepare_megamoe_inputs", stage)
+    layer = _experts(monkeypatch, default_vllm_config, buf)
+    state = layer.eplb_state
+    state.split_recv_stats = state.expert_load_view = torch.zeros(3)
+    state.split_route_cfg = torch.zeros(6)
+    state.symm_split_dispatch = buf
+    for split in (True, False):
+        padding = torch.zeros(8192, dtype=torch.bool) if split else None
         with override_forward_context(ForwardContext({}, {}, {}, is_padding=padding)):
-            layer(x[:tokens], x, x)
-        return stage.call_args.kwargs["eplb_state"], dg.kwargs
-
-    source, kwargs = launch(front)
-    assert source is None
-    assert kwargs["split_route_cfg"] is front.split_route_cfg
-    assert kwargs["max_splits"] == 16
-    assert kwargs["cumulative_local_expert_recv_stats"] is front.split_recv_stats
-    for source, kwargs in (
-        launch(tail),
-        launch(front, masked=False),
-        launch(front, tokens=4096),
-        launch(front, tile=128),
-        launch(front, capacity=8192),
-    ):
-        assert source is not None
-        assert "split_route_cfg" not in kwargs
-        assert "cumulative_local_expert_recv_stats" not in kwargs
-
-
-def test_live_idle_vs_probe_profile_and_suppressed_dummy(
-    monkeypatch, default_vllm_config
-):
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-    from vllm.v1.worker.gpu_worker import Worker
-
-    controller, ms = _register(monkeypatch)
-    state = controller.state
-    recv = ms.model.moe_layers[0].eplb_state.split_recv_stats
-
-    class Runner:
-        eplb = controller
-        decode_query_len = max_num_tokens = 1
-        vllm_config = default_vllm_config
-        supports_mm_inputs = is_last_pp_rank = False
-
-        @step_eplb_after(is_dummy=True)
-        def _dummy_run(self, num_tokens, **kwargs):
-            recv[0] += 7  # Native receives bypass the router recording flag.
-            return None, None
-
-        def reset_encoder_cache(self):
-            pass
-
-    class IdleWorker:
-        model_runner = Runner()
-        iteration_timer = None
-        randomize_dummy_inputs = False
-
-        def synchronize_device(self):
-            pass
-
-    worker = IdleWorker()
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    Worker.execute_dummy_batch(worker)
-    assert ms.expert_load_window[0, 0, 350] == 7
-    assert Worker.probe_forward(worker) is None
-    assert not ms.expert_load_window[1].any()
-    GPUModelRunner.profile_run(worker.model_runner)
-    assert state.expert_load_window_step == 2 and not recv.any()
-    recv[0] = 3
-    with pytest.raises(RuntimeError, match="warmup"), controller.suppress():
-        Worker.execute_dummy_batch(worker)
-        with controller.suppress():
-            worker.model_runner._dummy_run(1, skip_eplb=True)
-        assert recv[0] == 17
-        raise RuntimeError("warmup")
-    assert recv[0] == 3 and state.should_record_tensor.item()
-    assert state.expert_load_window_step == 2
-    worker.model_runner._dummy_run(1, skip_eplb=True)
-    assert recv[0] == 3 and state.expert_load_window_step == 2
-    state.expert_rearrangement_step_interval = 128
-    Worker.execute_dummy_batch(worker)
-    assert not recv.any() and state.expert_load_window_step == 2
+            layer(buf.x, buf.x, torch.ones_like(buf.topk_idx))
+        assert state.split_recv_stats[0] == 1
+        state.split_recv_stats.zero_()

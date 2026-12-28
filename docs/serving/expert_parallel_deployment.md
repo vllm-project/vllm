@@ -332,9 +332,9 @@ vllm serve <target-moe-model> \
 
 ### Resident replicas
 
-For DeepSeek-V4.1 prefill with native NVIDIA MegaMoE, use `"policy":"resident"`
-and a positive `num_redundant_experts`. For example, 384 logical experts and
-16 extra copies occupy 50 physical slots on each of eight ranks.
+For DeepSeek-V4.1 prefill on NVIDIA MegaMoE, `resident` reuses spare weights
+and scales to activate a second host for hot experts outside decoder replay
+layers. At DP8, choose 8 or 16 spares for 392 or 400 physical slots (E392 or E400).
 
 ```bash
 VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
@@ -343,51 +343,16 @@ VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --eplb-config '{"policy":"resident","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
 ```
 
-Resident EPLB starts with one active copy per expert. Spare weights
-and scales occupy memory even while dormant. The planner uses per-step logical
-loads to activate a second host for hot experts outside the decoder replay
-layers. Each layer publishes its new routes after its weights arrive.
+Use single-node async EPLB with 2–8 DP ranks, linear placement and
+`symm_mem` or `torch_gloo` (default). Keep TP, PP and PCP at one. Slots must
+divide evenly across ranks with at most one spare per expert. Disable initial
+placement plans, speculation, elastic EP, fault tolerance, microbatching and
+migration batching. Loading all primaries disables EP filtering and can increase I/O.
 
-Use async EPLB on one node with two to eight DP ranks, linear placement and
-`symm_mem` or `torch_gloo` (the resident default). Leave TP, PP and PCP at one.
-The total slot count must divide evenly across ranks, with at most one extra
-slot per logical expert. Leave initial placement plans, speculative decoding,
-elastic EP, fault tolerance, microbatching and migration batching disabled.
-Disable EP weight filtering for checkpoint reloads after migration.
-
-With [DeepGEMM #91](https://github.com/vllm-project/DeepGEMM/pull/91), the fused
-SM100 kernel splits work using the current batch's counts (Lag-0). This path
-requires eight 148-SM B200s, the 384+16 layout above, padding skipping and
-masked 8192-token launches with 240-row tiles. Other launches and builds
-without the split route API use the active replica map.
-
-#### Inkling FP8 prefill on TP8
-
-With tensor parallelism across eight GPUs, each rank sees the same tokens.
-Inkling checks the replicated gates at load time and computes the same FP32
-logits on each rank. Each rank can then split the current batch between
-active copies in 128-token tiles without a dispatch collective. DeepGEMM
-reuses the local counts. Periodic load aggregation and weight migration still
-communicate across ranks.
-
-```bash
-CUBLAS_WORKSPACE_CONFIG=:4096:8 VLLM_MOE_SKIP_PADDING=1 \
-  vllm serve /path/to/Inkling-FP8-block \
-  --tensor-parallel-size 8 --enable-expert-parallel --enable-eplb \
-  --all2all-backend allgather_reducescatter --language-model-only \
-  --dtype bfloat16 --max-num-batched-tokens 8192 --compilation-config '{"mode":0}' \
-  --eplb-config '{"policy":"resident","num_redundant_experts":8,"communicator":"symm_mem","step_interval":64,"window_size":256}'
-```
-
-Set `num_redundant_experts` to 0, 8 or 16 for 32, 33 or 34 slots per GPU.
-With zero spare slots, placement still balances the 256 primaries and
-dispatch reuses counts without splitting. Extra slots trade KV cache capacity
-for a second host for hot experts.
-
-Use a single NVLink domain with FP8 DeepGEMM E8M0, top-6 routing and hidden
-size 6144. Keep DP, PP, PCP and DCP at one, use linear placement and async
-rebalancing, and leave LoRA, speculative decoding, initial placement plans,
-elastic EP, fault tolerance, microbatching and migration batching disabled.
+Current-batch dynamic split routing requires E400 on eight 148-SM B200s with
+native peer atomics, the vLLM split operator, padding skipping and masked
+8192-token launches with 240-row tiles. Splitting must save at least one tile
+on the busiest rank. Other configurations use the active replica map.
 
 ### Decode and prefill aware incremental policy
 

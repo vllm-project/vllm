@@ -5,7 +5,7 @@
 This involves the exchange of expert weights between GPUs.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -64,8 +64,17 @@ class AsyncEplbLayerResult:
     thread calls record() after it finishes transferring weights out of the intermediate
     buffer in _move_to_workspace()
     """
-    publish: Callable[[], None] | None = None
-    """Publish staged resident maps and split routes after copying the weights."""
+
+
+@dataclass(slots=True)
+class ResidentTransfer:
+    """Whole resident layers sharing one layer's receive buffer."""
+
+    end: int
+    rows: dict[int, tuple[list[int], list[int]]]
+    sends: list[tuple[int, int, int, int]]
+    """(layer, local source row, destination rank, buffer row)."""
+    has_transfers: bool = False
 
 
 def get_ep_ranks_with_experts_batch(
