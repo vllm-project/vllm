@@ -4401,9 +4401,9 @@ class Scheduler(SchedulerInterface):
             if request is not None and not request.is_finished():
                 failed[req_id] = request
 
-        return self._recover_failed_sync_loads(bad_block_ids, failed)
+        return self._handle_failed_sync_loads(bad_block_ids, failed)
 
-    def _recover_failed_sync_loads(
+    def _handle_failed_sync_loads(
         self, bad_block_ids: list[set[int]], failed: dict[str, Request]
     ) -> set[str]:
         """Recover requests holding failed blocks or their dependent suffixes."""
@@ -4503,7 +4503,7 @@ class Scheduler(SchedulerInterface):
                 if not 0 <= group_id < num_groups:
                     raise ValueError(f"Invalid KV cache group ID: {group_id}")
                 bad_block_ids[group_id].add(block_id)
-            return self._recover_failed_sync_loads(bad_block_ids, {})
+            return self._handle_failed_sync_loads(bad_block_ids, {})
 
         should_fail = not self.recompute_kv_load_failures
 
