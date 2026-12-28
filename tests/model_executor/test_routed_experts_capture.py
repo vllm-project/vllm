@@ -1149,10 +1149,13 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
+    pcp_manager = Mock()
 
-    result = aux_output_worker.get_aux_output_connector(model, config)
+    result = aux_output_worker.get_aux_output_connector(model, config, pcp_manager)
 
-    constructor.assert_called_once_with(model=model, vllm_config=config)
+    constructor.assert_called_once_with(
+        model=model, vllm_config=config, pcp_manager=pcp_manager
+    )
     assert result is connector
 
 
@@ -1201,7 +1204,8 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
         if object_delivery
         else aux_output_worker.InlineAuxOutputWorkerConnector
     )
-    connector = connector_cls(vllm_config=config, model=model)
+    pcp_manager = Mock()
+    connector = connector_cls(vllm_config=config, model=model, pcp_manager=pcp_manager)
     connector.initialize_output_storage(
         SimpleNamespace(kv_cache_groups=[_full_attention_kv_group()])
     )
@@ -1212,8 +1216,6 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
         vllm_config=config,
     )
     bind.assert_called_once_with(model, capturer)
-    pcp_manager = Mock()
-    connector._pcp_manager = pcp_manager
     connector.begin_step(
         AuxOutputConnectorMetadata(
             generation=0, requests={}, block_hashes={}, finished_requests=()

@@ -360,17 +360,18 @@ class AuxOutputWorkerConnector(ABC):
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
-    _pcp_manager: PCPManager | None = None
 
     def __init__(
         self,
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
     ) -> None:
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         aux_cfg = vllm_config.aux_output_config
         self._model = model
+        self._pcp_manager = pcp_manager
         self._capturer: RoutedExpertsCapturer | None = None
         if aux_cfg.enable_return_routed_experts:
             capturer = RoutedExpertsCapturer(
@@ -607,8 +608,9 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
     ) -> None:
-        super().__init__(vllm_config=vllm_config, model=model)
+        super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
         self._store: BackgroundBlockObjectStore | None = None
         self._buffer: RoutedExpertsBuffer | None = None
         self._requests: dict[str, _WorkerRequestState] = {}
@@ -872,8 +874,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
     ) -> None:
-        super().__init__(vllm_config=vllm_config, model=model)
+        super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
         # Finite windows only; the rows of other requests are all captured.
@@ -1126,21 +1129,26 @@ def configure_hidden_state_layers(
 
 
 def get_aux_output_connector(
-    model: torch.nn.Module, vllm_config: VllmConfig
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    pcp_manager: PCPManager | None = None,
 ) -> AuxOutputWorkerConnector:
     """The worker connector of the instance's delivery: objects when
     `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
     if vllm_config.aux_output_config.object_key_prefix is not None:
-        return ObjectAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
-    return InlineAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
+        cls: type[AuxOutputWorkerConnector] = ObjectAuxOutputWorkerConnector
+    else:
+        cls = InlineAuxOutputWorkerConnector
+    return cls(model=model, vllm_config=vllm_config, pcp_manager=pcp_manager)
 
 
 def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
     """Create and bind the runner's AuxOutput connector once enabled."""
     connector = runner.aux_output_connector
     if connector is None and runner.vllm_config.aux_output_config.enabled:
-        connector = get_aux_output_connector(runner.model, runner.vllm_config)
-        connector._pcp_manager = runner.pcp_manager
+        connector = get_aux_output_connector(
+            runner.model, runner.vllm_config, runner.pcp_manager
+        )
         runner.aux_output_connector = connector
         if connector.uses_aux_hidden_states:
             runner.use_aux_hidden_state_outputs = True
