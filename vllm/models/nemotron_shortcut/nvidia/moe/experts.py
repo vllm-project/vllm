@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+from vllm.model_executor.layers.fused_moe.prepare_finalize import naive_dp_ep
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -125,6 +126,58 @@ def dispatch_tokens(
         tokens_meta,
         topk_weights if dispatched_weights is None else dispatched_weights,
         topk_ids if dispatched_ids is None else dispatched_ids,
+        experts.workspace_dtype(x.dtype),
+        (*x.shape[:-1], experts.output_hidden_dim(x.size(-1))),
+    )
+
+
+def quantize_for_dispatch(
+    kernel: mk.FusedMoEKernel, x: torch.Tensor
+) -> tuple[torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None]:
+    """The all-gather transport's prepare up to its collective: `x` quantized
+    as the experts take it, and the scales to gather with it."""
+    experts = kernel.fused_experts
+    assert isinstance(experts, mk.FusedMoEExpertsModular)
+    return naive_dp_ep._quantize_and_setup_dispatch(
+        x, experts.quant_config, experts.expects_unquantized_inputs
+    )
+
+
+def gather_dispatch(
+    kernel: mk.FusedMoEKernel,
+    x: torch.Tensor,
+    quantized: tuple[torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None],
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> DispatchedTokens:
+    """The rest of the all-gather transport's prepare: gather the output of
+    `quantize_for_dispatch` and the routing (no LoRA, no DBO, weights after)."""
+    experts = kernel.fused_experts
+    assert isinstance(experts, mk.FusedMoEExpertsModular)
+    a1q, scales, a1q_scale = quantized
+    # The group as the transport's prepare looks it up.
+    gathered = naive_dp_ep.get_ep_group().dispatch(
+        a1q,
+        topk_weights,
+        topk_ids,
+        is_sequence_parallel=False,
+        extra_tensors=scales,
+    )
+    if scales is None:
+        assert len(gathered) == 3
+        a1q, topk_weights, topk_ids = gathered
+    else:
+        assert len(gathered) == 4
+        a1q, topk_weights, topk_ids, extras = gathered
+        a1q_scale = naive_dp_ep._unwrap_scale_and_prepare_for_moe(
+            list(extras), experts.quant_config
+        )
+    return DispatchedTokens(
+        a1q,
+        a1q_scale,
+        None,
+        topk_weights,
+        topk_ids,
         experts.workspace_dtype(x.dtype),
         (*x.shape[:-1], experts.output_hidden_dim(x.size(-1))),
     )

@@ -836,12 +836,6 @@ def _own_region_pairs(worker) -> list[bw.RegionPair]:
     return pairs
 
 
-def _own_pairs(worker) -> tuple[list[int], list[int]]:
-    """The (regions, groups) a worker reads when paired with an identical peer."""
-    pairs = _own_region_pairs(worker)
-    return pair_locals(pairs), pair_groups(pairs)
-
-
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("kda_only_tensor", [False, True])
 def test_mla_hybrid_groups_read_only_their_own_regions(kda_only_tensor):

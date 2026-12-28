@@ -503,11 +503,64 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=8, static_k=8192),
         8: SkinnyGemmConfig(8, 128, 2, k_unroll=1, vector_width=8, static_k=8192),
     },
+    # Muse-Spark-Open TP8 fused QKV + output-gate projection.
+    (2304, 8192): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 64, 3, k_unroll=4, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 4, vector_width=4, static_k=8192),
+    },
+    # Muse-Spark-Open TP8 attention output projection.
+    (8192, 1024): {
+        1: SkinnyGemmConfig(1, 128, 4, k_unroll=2, vector_width=4, static_k=1024),
+    },
+    # Muse-Spark-Open MoE pooler (replicated).
+    (4096, 8192): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 64, 4, vector_width=4, static_k=8192),
+    },
+    # Muse-Spark-Open MoE unpooler (replicated).
+    (8192, 4096): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=4, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=2, vector_width=4, static_k=4096),
+    },
+}
+
+# H200, measured on Muse Glimmer 30B TP=1 local shapes.
+SM90_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # Muse-Glimmer-30B Fused QKV projection.
+    (4608, 6656): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=6656),
+        2: SkinnyGemmConfig(2, 64, 4, vector_width=4, static_k=6656),
+        4: SkinnyGemmConfig(4, 32, 3, k_unroll=4, static_k=6656),
+    },
+    # Muse-Glimmer-30B Output gate projection.
+    (4096, 6656): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=6656),
+        2: SkinnyGemmConfig(2, 64, 4, k_unroll=2, vector_width=4, static_k=6656),
+        4: SkinnyGemmConfig(4, 64, 4, vector_width=4, static_k=6656),
+    },
+    # Muse-Glimmer-30B Attention output projection.
+    (6656, 4096): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 256, 2, vector_width=4, static_k=4096),
+    },
+    # Muse-Glimmer-30B MLP down projection.
+    (6656, 19968): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=19968),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=19968),
+    },
+    # Muse-Glimmer-30B Fused gate/up projection.
+    (39936, 6656): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=6656),
+        2: SkinnyGemmConfig(2, 32, 2, k_unroll=4, vector_width=4, static_k=6656),
+    },
 }
 
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
+    (9, 0): SM90_SKINNY_GEMM_PLANS,
     (10, 0): SM100_SKINNY_GEMM_PLANS,
     # B300: every entry also beats cuBLAS by at least 10% on SM103.
     (10, 3): SM100_SKINNY_GEMM_PLANS,
