@@ -171,9 +171,6 @@ __global__ void wait_lse_combine_kernel(
       if (isnan(value) || value == CUDART_INF_F) {
         value = -CUDART_INF_F;
       }
-      if (is_lse_base_on_e) {
-        value *= CUDART_L2E_F;
-      }
       weights[source_rank] = value;
       lse_max = fmaxf(lse_max, value);
     }
@@ -181,14 +178,17 @@ __global__ void wait_lse_combine_kernel(
       lse_max = 0.0f;
     }
 
+    // Subtract lse_max before converting bases so large shared LSE offsets
+    // do not lose precision in relative weights.
+    float lse_scale = is_lse_base_on_e ? CUDART_L2E_F : 1.0f;
     float lse_sum = 0.0f;
     for (int64_t source_rank = 0; source_rank < world_size; ++source_rank) {
-      lse_sum += exp2f(weights[source_rank] - lse_max);
+      lse_sum += exp2f((weights[source_rank] - lse_max) * lse_scale);
     }
     float inverse_lse_sum = lse_sum > 0.0f ? 1.0f / lse_sum : 0.0f;
     for (int64_t source_rank = 0; source_rank < world_size; ++source_rank) {
       weights[source_rank] =
-          exp2f(weights[source_rank] - lse_max) * inverse_lse_sum;
+          exp2f((weights[source_rank] - lse_max) * lse_scale) * inverse_lse_sum;
     }
   }
   __syncthreads();

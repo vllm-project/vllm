@@ -375,8 +375,6 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
                     magnitude = bits & Int32(0x7FFFFFFF)
                     if magnitude > Int32(0x7F800000) or bits == Int32(0x7F800000):
                         value = Float32(neg_inf)
-                    # Subtract lse_max before converting bases so large shared LSE
-                    # offsets do not lose precision in relative weights.
                     weights[source] = value
                     lse_max = cute.arch.fmax(lse_max, value)
                 if lse_max == Float32(neg_inf):
