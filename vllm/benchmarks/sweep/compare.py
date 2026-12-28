@@ -63,7 +63,8 @@ def compare(
     metrics: list[str],
 ) -> "pd.DataFrame":
     records = [
-        {"bench_comb": _bench_comb(path).removeprefix("-"), **run_data}
+        {"bench_comb": _bench_comb(path).removeprefix("-"), "_dir": path.parent.name}
+        | run_data
         for path in sorted(experiment_dir.rglob("summary.json"))
         for run_data in _json_load_bytes(path)
     ]
@@ -86,6 +87,8 @@ def compare(
             f"Need runs with {compare_by}={baseline} and runs with another value. "
             f"Found values: {sorted(set(df['_value']))}"
         )
+    if (df.groupby(["bench_comb", "_value"])["_dir"].nunique() > 1).any():
+        raise ValueError(f"--serve-params entries must differ only in {compare_by}")
 
     rows = list[dict[str, object]]()
     skipped = list[str]()

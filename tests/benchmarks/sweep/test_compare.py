@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -90,7 +91,7 @@ def test_compare_baseline_without_param(tmp_path: Path):
     rows = _by_metric(_compare(tmp_path, baseline="None"))
 
     assert rows["request_throughput"]["delta_pct"] == pytest.approx(-20.0)
-    assert rows["median_ttft_ms"]["overhead_pct"] == 0.0
+    assert math.copysign(1, rows["median_ttft_ms"]["overhead_pct"]) == 1  # not -0.0
 
 
 def test_compare_uncomparable_values_are_nan(tmp_path: Path):
@@ -113,6 +114,16 @@ def test_compare_invalid_inputs(tmp_path: Path, compare_by, baseline, match):
 
     with pytest.raises(ValueError, match=match):
         _compare(tmp_path, baseline=baseline, compare_by=compare_by)
+
+
+def test_compare_rejects_other_serve_params(tmp_path: Path):
+    # e.g. max_num_seqs 16 and 64 crossed with events off/on
+    _write_comb(tmp_path, "SERVE--s16_off", _run(False, 10.0))
+    _write_comb(tmp_path, "SERVE--s64_off", _run(False, 100.0))
+    _write_comb(tmp_path, "SERVE--s16_on", _run(True, 10.0))
+
+    with pytest.raises(ValueError, match="must differ only in"):
+        _compare(tmp_path)
 
 
 def test_compare_only_baseline(tmp_path: Path):
