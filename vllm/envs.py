@@ -2537,12 +2537,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_XPU_INC_WNA16_BACKEND", "auto", ["auto", "ark", "w4a16", "w4a8"]
     ),
     # Kernel backend for Kimi KDA layers on XPU. "auto" runs the
-    # vllm-xpu-kernels SYCL ops and falls back to Triton for inputs they do not
-    # cover; "sycl" requires the SYCL ops; "triton" always uses Triton (not
-    # allowed with a bounded gate, whose Triton chunk prefill does not run on
-    # XPU). Applies to every KDA stage without an explicit
-    # --kda-prefill-backend / --kda-decode-backend (which take precedence);
-    # a non-auto value that differs from such an explicit choice raises.
+    # vllm-xpu-kernels SYCL ops and falls back to Triton when they are missing
+    # or do not cover the inputs; "sycl" requires the SYCL ops and never falls
+    # back; "triton" always uses Triton. Applies to every KDA stage without an
+    # explicit --kda-prefill-backend / --kda-decode-backend (which take
+    # precedence); a non-auto value that differs from such an explicit choice
+    # raises.
     "VLLM_XPU_KDA_BACKEND": env_with_choices(
         "VLLM_XPU_KDA_BACKEND", "auto", ["auto", "sycl", "triton"]
     ),

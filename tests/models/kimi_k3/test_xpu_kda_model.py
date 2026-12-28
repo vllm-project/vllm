@@ -14,7 +14,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tests.models.kimi_k3.xpu_kda_utils import require_kda_ops
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
@@ -223,15 +222,15 @@ def test_rejects_backend_options_xpu_cannot_honor(
         ("triton", {"kda_decode_backend": "auto"}),
     ],
 )
-def test_triton_prefill_rejects_bounded_gate(
+def test_triton_prefill_accepts_bounded_gate(
     tmp_path, monkeypatch, dist_init, full_rank, env, additional_config
 ):
     monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", env)
     vllm_config = _vllm_config(
         tmp_path, full_rank, -5.0, additional_config=additional_config
     )
-    with pytest.raises(ValueError, match="bounded gate"):
-        _build(_layer_cls(full_rank), vllm_config)
+    ops = _build(_layer_cls(full_rank), vllm_config)._kda_ops
+    assert ops.chunk_kda_with_fused_gate.args == ("triton",)
 
 
 @pytest.mark.parametrize("full_rank", [True, False])
@@ -239,8 +238,7 @@ def test_triton_decode_accepts_bounded_gate(
     tmp_path, monkeypatch, dist_init, full_rank
 ):
     """The Triton recurrent kernels support the bounded gate; the prefill
-    stays on SYCL."""
-    require_kda_ops()
+    stays on "auto"."""
     from vllm.models.kimi_k3.xpu.ops import kda as xpu_ops
 
     monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", "auto")
@@ -527,7 +525,6 @@ def test_full_rank_recoverssm_verify_matches_nvidia_layer(
 
 def test_no_metadata_leaves_caches_untouched(tmp_path, dist_init):
     """Profiling runs carry no attention metadata."""
-    require_kda_ops()  # The bounded gate needs the SYCL prefill.
     from vllm.forward_context import set_forward_context
     from vllm.models.kimi_k3.xpu.kda import KimiK3DeltaAttention
 

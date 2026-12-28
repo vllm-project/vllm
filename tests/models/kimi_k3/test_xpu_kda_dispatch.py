@@ -181,13 +181,8 @@ def _assert_forwarded(call, args, kwargs):
             assert got[key] is value, key
 
 
-def _run(name, args, kwargs, backend=None):
-    fn = (
-        getattr(kda, name)
-        if backend is None
-        else getattr(kda.get_kda_ops(backend), name)
-    )
-    return fn(*args, **kwargs)
+def _run(name, args, kwargs):
+    return getattr(kda, name)(*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -209,18 +204,13 @@ def test_missing_module_falls_back(monkeypatch, calls, triton, missing):
         assert not kda.xpu_kda_recurrent_available()
         with pytest.raises(RuntimeError, match="no kda_interface"):
             kda.get_kda_ops("sycl")
-        with pytest.raises(RuntimeError, match="gate_lower_bound"):
-            kda.get_kda_ops("auto", bounded_gate=True)
-        ops = kda.get_kda_ops("auto")
-        for name in ENTRIES:
-            args, kwargs = _inputs(name)
-            assert getattr(ops, name)(*args, **kwargs) == "triton"
-            _assert_forwarded(calls[-1], args, kwargs)
-        assert [c[0] for c in calls] == ["triton"] * 3
-        args, kwargs = _inputs(PREFILL, lower_bound=-5.0)
-        with pytest.raises(RuntimeError, match="no kda_interface"):
-            _run(PREFILL, args, kwargs)
-        assert len(calls) == 3
+        for lower_bound in (None, -5.0):
+            ops = kda.get_kda_ops("auto", bounded_gate=lower_bound is not None)
+            for name in ENTRIES:
+                args, kwargs = _inputs(name, lower_bound=lower_bound)
+                assert getattr(ops, name)(*args, **kwargs) == "triton"
+                _assert_forwarded(calls[-1], args, kwargs)
+        assert [c[0] for c in calls] == ["triton"] * 6
     finally:
         kda._sycl_interface.cache_clear()
 
@@ -252,17 +242,15 @@ def test_broken_module_is_not_treated_as_missing(monkeypatch, error):
     ],
 )
 def test_unavailable_prefill_op(monkeypatch, calls, triton, reason):
-    """Prefill falls back (unless bounded); recurrent keeps using SYCL."""
+    """The bounded-gate prefill falls back; recurrent keeps using SYCL."""
     _install(monkeypatch, Kernels(calls, prefill_reason=reason))
     assert not kda.xpu_kda_prefill_available()
     assert kda.xpu_kda_recurrent_available()
     with pytest.raises(RuntimeError, match="incompatible schema|not registered"):
         kda.get_kda_ops("sycl")
-    with pytest.raises(RuntimeError, match="gate_lower_bound"):
-        kda.check_bounded_gate_prefill_supported()
-    ops = kda.get_kda_ops("auto")
+    ops = kda.get_kda_ops("auto", bounded_gate=True)
     for name in ENTRIES:
-        args, kwargs = _inputs(name)
+        args, kwargs = _inputs(name, lower_bound=-5.0)
         getattr(ops, name)(*args, **kwargs)
     assert [c[:2] for c in calls] == [
         ("triton", PREFILL),
@@ -327,35 +315,15 @@ def test_auto_falls_back_on_rejected_inputs(kernels, calls, triton, name, inputs
 
 
 @pytest.mark.parametrize("name,inputs", list(_rejected_cases()))
-def test_bounded_gate_on_rejected_inputs(kernels, calls, triton, name, inputs):
-    """A bounded-gate prefill the SYCL op cannot run raises before Triton;
-    the Triton recurrent kernels do support the bounded gate."""
+def test_bounded_gate_falls_back_on_rejected_inputs(
+    kernels, calls, triton, name, inputs
+):
+    """Triton serves a bounded gate too, prefill included."""
+    ops = kda.get_kda_ops("auto", bounded_gate=True)
     args, kwargs = _inputs(name, lower_bound=-5.0, **inputs)
-    if name != PREFILL:
-        assert _run(name, args, kwargs) == "triton"
-        return
-    with pytest.raises(RuntimeError) as e:
-        _run(name, args, kwargs)
-    assert not calls and not triton.loaded
-    assert PREFILL in str(e.value) and "lower_bound=-5.0" in str(e.value)
-
-
-def test_bounded_non_square_prefill_raises(kernels, calls, triton):
-    """The SYCL op is present and the gate bounded, but K=128 != V=64: this
-    used to run the Triton bounded-gate prefill."""
-    args, kwargs = _inputs(PREFILL, K=128, V=64, lower_bound=-5.0)
-    with pytest.raises(RuntimeError) as e:
-        kda.chunk_kda_with_fused_gate(*args, **kwargs)
-    message = str(e.value)
-    for part in (
-        PREFILL,
-        "non-square heads K=128, V=64",
-        "q=[1, 3, 2, 128] torch.bfloat16",
-        "v=[1, 3, 2, 64] torch.bfloat16",
-        "lower_bound=-5.0",
-    ):
-        assert part in message
-    assert not calls and not triton.loaded
+    assert getattr(ops, name)(*args, **kwargs) == "triton"
+    assert len(calls) == 1
+    _assert_forwarded(calls[0], args, kwargs)
 
 
 @pytest.mark.parametrize("backend", ["auto", "sycl"])
@@ -363,9 +331,10 @@ def test_bounded_non_square_prefill_raises(kernels, calls, triton):
 def test_errors_after_sycl_started_propagate(monkeypatch, calls, triton, backend, name):
     """A failure once the op runs may have updated state: never retry."""
     _install(monkeypatch, Kernels(calls, error=RuntimeError("device lost")))
-    args, kwargs = _inputs(name)
+    ops = kda.get_kda_ops(backend, bounded_gate=True)
+    args, kwargs = _inputs(name, lower_bound=-5.0)
     with pytest.raises(RuntimeError, match="device lost"):
-        _run(name, args, kwargs, backend)
+        getattr(ops, name)(*args, **kwargs)
     assert [c[0] for c in calls] == ["sycl"]
     assert not triton.loaded
 
@@ -395,20 +364,13 @@ def test_triton_backend(monkeypatch, calls, triton):
         raise AssertionError("the triton backend probed the SYCL ops")
 
     monkeypatch.setattr(kda, "_sycl_interface", unused)
-    with pytest.raises(ValueError, match="bounded gate"):
-        kda.get_kda_ops("triton", bounded_gate=True)
-    ops = kda.get_kda_ops("triton")
-    for name in ENTRIES:
-        args, kwargs = _inputs(name)
-        assert getattr(ops, name)(*args, **kwargs) == "triton"
-        _assert_forwarded(calls[-1], args, kwargs)
-    # A bounded gate is still refused at run time for the prefill only.
-    args, kwargs = _inputs(PREFILL, lower_bound=-5.0)
-    with pytest.raises(RuntimeError, match="backend 'triton'"):
-        ops.chunk_kda_with_fused_gate(*args, **kwargs)
-    args, kwargs = _inputs(RECURRENT, lower_bound=-5.0)
-    assert ops.fused_recurrent_kda(*args, **kwargs) == "triton"
-    assert len(calls) == 4
+    for lower_bound in (None, -5.0):
+        ops = kda.get_kda_ops("triton", bounded_gate=lower_bound is not None)
+        for name in ENTRIES:
+            args, kwargs = _inputs(name, lower_bound=lower_bound)
+            assert getattr(ops, name)(*args, **kwargs) == "triton"
+            _assert_forwarded(calls[-1], args, kwargs)
+    assert len(calls) == 6
 
 
 def test_keyword_calls(kernels, calls, triton):
@@ -458,7 +420,8 @@ def _stages(ops, lower_bound=None):
 )
 def test_per_stage_backends(kernels, calls, triton, backend, stages, expected):
     """A stage keyword overrides `backend` for that stage only."""
-    assert _stages(kda.get_kda_ops(backend, **stages)) == expected
+    ops = kda.get_kda_ops(backend, bounded_gate=True, **stages)
+    assert _stages(ops, lower_bound=-5.0) == expected
     assert [c[0] for c in calls] == expected
 
 
@@ -468,21 +431,8 @@ def test_per_stage_auto_keeps_the_public_functions(kernels):
     assert ops.fused_recurrent_kda_packed_decode is (
         kda.fused_recurrent_kda_packed_decode
     )
-    ops = kda.get_kda_ops(recurrent_backend="triton")
-    assert ops.chunk_kda_with_fused_gate is kda.chunk_kda_with_fused_gate
-
-
-def test_per_stage_bounded_gate(kernels, calls, triton):
-    """Only a Triton prefill refuses the bounded gate."""
-    for stages in (
-        dict(prefill_backend="triton"),
-        dict(prefill_backend="triton", recurrent_backend="sycl"),
-        dict(backend="triton", recurrent_backend="auto"),
-    ):
-        with pytest.raises(ValueError, match="prefill backend 'triton'.*bounded"):
-            kda.get_kda_ops(bounded_gate=True, **stages)
     ops = kda.get_kda_ops(bounded_gate=True, recurrent_backend="triton")
-    assert _stages(ops, lower_bound=-5.0) == ["sycl", "triton", "triton"]
+    assert ops.chunk_kda_with_fused_gate is kda.chunk_kda_with_fused_gate
 
 
 def test_per_stage_sycl_needs_only_its_op(monkeypatch, calls, triton):

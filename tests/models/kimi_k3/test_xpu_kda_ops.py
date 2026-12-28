@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The XPU KDA wrappers must match the recurrence of the Triton functions
-they replace, and fall back to Triton for inputs the SYCL ops do not cover
-(except a bounded-gate prefill, which raises). Routing without the SYCL ops is
-covered by test_xpu_kda_dispatch.py.
-The reference transcribes the Triton kernels' per-token math in PyTorch,
-because the Triton bounded-gate chunk kernel does not run on XPU."""
+they replace, and fall back to Triton for inputs the SYCL ops do not cover.
+Routing without the SYCL ops is covered by test_xpu_kda_dispatch.py.
+The reference transcribes the Triton kernels' per-token math in PyTorch."""
 
 import importlib
 from types import SimpleNamespace
@@ -412,17 +410,13 @@ def _non_square_prefill_args(V: int) -> tuple[tuple, dict]:
 
 
 @torch.inference_mode()
-def test_bounded_gate_prefill_never_runs_triton(triton_calls) -> None:
-    """With the SYCL op present, a bounded-gate prefill it does not cover
-    (K=128, V=64) raises instead of running the Triton bounded-gate chunk
-    prefill, which does not run on XPU."""
+def test_bounded_gate_prefill_falls_back(triton_calls) -> None:
+    """A bounded-gate prefill the SYCL op does not cover (K=128, V=64) runs
+    on Triton."""
     xpu_kda, calls = triton_calls
     args, kwargs = _non_square_prefill_args(V=D // 2)
-    with pytest.raises(RuntimeError, match="non-square heads") as e:
-        xpu_kda.chunk_kda_with_fused_gate(*args, lower_bound=-5.0, **kwargs)
-    assert "lower_bound=-5.0" in str(e.value)
-    assert "v=[1, 4, 4, 64] torch.bfloat16" in str(e.value)
-    assert not calls
+    xpu_kda.chunk_kda_with_fused_gate(*args, lower_bound=-5.0, **kwargs)
+    assert calls == ["chunk_kda_with_fused_gate"]
 
 
 @torch.inference_mode()
