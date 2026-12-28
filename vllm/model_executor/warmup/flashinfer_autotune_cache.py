@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -68,6 +68,17 @@ def _flashinfer_identity() -> object:
     return _collect_metadata()
 
 
+def linear_kernels(
+    model: "torch.nn.Module",
+) -> Iterator[tuple["torch.nn.Module", object]]:
+    """Yield each layer with the linear kernel of its quant method or scheme."""
+    for module in model.modules():
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            if kernel is not None:
+                yield module, kernel
+
+
 def _flashinfer_autotune_skip_ops(
     vllm_config: VllmConfig, model: "torch.nn.Module"
 ) -> set[str] | None:
@@ -86,14 +97,12 @@ def _flashinfer_autotune_skip_ops(
         # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
         # an extensible KV cache has not committed yet.
         skip_ops.add("trtllm_batch_decode_mla")
-    for module in model.modules():
-        for holder_name in ("quant_method", "scheme"):
-            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                skip_ops.add("fp4_gemm")
+    for _, kernel in linear_kernels(model):
+        # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
+        # fallback is already the heuristic; all mm_fp4 backends share
+        # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
+        if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+            skip_ops.add("fp4_gemm")
     return skip_ops or None
 
 
@@ -279,11 +288,7 @@ def _cutedsl_replay_buckets(file_configs: dict) -> tuple[int, ...] | None:
 def load_flashinfer_autotune_cache(
     runner: "GPUModelRunner", cache_path: Path, tuner, tune_group: "GroupCoordinator"
 ) -> tuple[bool, tuple[int, ...] | None]:
-    """Agree on the legacy cache hit before the tuning sweep.
-
-    An empty tuple skips replay. If any winning profile is unreadable, all
-    ranks get None and replay every candidate in the same order.
-    """
+    """Agree on a cache hit and replay order. () skips replay, None replays all."""
     config = runner.vllm_config
     cache_group = tune_group
     # MoE dummy runs also synchronize DP peers within the same pipeline stage.
@@ -324,11 +329,9 @@ def load_flashinfer_autotune_cache(
 def flashinfer_autotune_buckets(
     runner: "GPUModelRunner", num_tokens: int
 ) -> tuple[int, tuple[int, ...]]:
-    """Use the same candidate buckets for tuning and replay."""
     import vllm.utils.flashinfer as fi_utils
 
-    # The drafter may use more tokens than this pass in the same dummy run.
-    # Include its max M when building the autotune buckets.
+    # The drafter may use more tokens than the target in the same dummy run.
     max_tuning_tokens = num_tokens
     speculator = runner.speculator
     if speculator is not None:
@@ -346,26 +349,13 @@ def flashinfer_autotune_buckets(
     return max_tuning_tokens, tuning_buckets
 
 
-def _map_to_hybrid_bucket_uncapped(bucket: int) -> int:
-    try:
-        from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
-    except ImportError:
-        return bucket
-    return map_to_hybrid_bucket_uncapped(bucket)
-
-
 def warmup_cached_cutedsl_winners(
     runner: "GPUModelRunner",
     cached_buckets: tuple[int, ...] | None,
     token_counts: tuple[int, ...],
-    run_mm_encoder: Callable[["GPUModelRunner"], None],
     *,
     skip_attn: bool,
-    **autotune_kwargs,
 ) -> None:
-    """Compile the selected executors without profiling tactics again."""
-    from vllm.utils.flashinfer import autotune
-
     candidates = {
         bucket
         for num_tokens in token_counts
@@ -375,28 +365,32 @@ def warmup_cached_cutedsl_winners(
     if cached_buckets is not None:
         # Off-grid maxima can be stored as either the capped or the rounded M.
         cached = set(cached_buckets)
-        candidates = {
-            b
-            for b in candidates
-            if b in cached or _map_to_hybrid_bucket_uncapped(b) in cached
-        }
-    with torch.inference_mode(), autotune(tune_mode=False, **autotune_kwargs):
-        if candidates:
-            buckets = sorted(candidates)
-            logger.info("Warming up cached FlashInfer CuTeDSL buckets %s.", buckets)
-            # Only a model with an already loaded indexer needs this extra pass.
-            attention = sys.modules.get("vllm.models.deepseek_v41.attention")
-            for bucket in buckets:
-                runner._dummy_run(
-                    num_tokens=bucket,
-                    skip_eplb=True,
-                    is_profile=True,
-                    randomize_inputs=True,
-                    skip_attn=skip_attn,
-                )
-                if attention is not None:
-                    attention.autotune_indexer_wq_b(runner.get_model(), bucket)
-        run_mm_encoder(runner)
+        try:
+            from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
+        except ImportError:
+            candidates &= cached
+        else:
+            candidates = {
+                b
+                for b in candidates
+                if b in cached or map_to_hybrid_bucket_uncapped(b) in cached
+            }
+    if not candidates:
+        return
+
+    buckets = sorted(candidates)
+    logger.info("Warming up cached FlashInfer CuTeDSL buckets %s.", buckets)
+    attention = sys.modules.get("vllm.models.deepseek_v41.attention")
+    for bucket in buckets:
+        runner._dummy_run(
+            num_tokens=bucket,
+            skip_eplb=True,
+            is_profile=True,
+            randomize_inputs=True,
+            skip_attn=skip_attn,
+        )
+        if attention is not None:
+            attention.autotune_indexer_wq_b(runner.get_model(), bucket)
 
 
 def is_flashinfer_autotune_enabled(vllm_config: VllmConfig) -> bool:
