@@ -587,9 +587,7 @@ class AuxOutputWorkerConnector(ABC):
             or not get_tp_group().is_first_rank
         ):
             return
-        self._pcp_manager.restore_buffer(
-            self._capturer.device_buffer, write=self._owns_output()
-        )
+        self._pcp_manager.restore_buffer(self._capturer.device_buffer)
 
     def close(self) -> None:
         with self._lock:

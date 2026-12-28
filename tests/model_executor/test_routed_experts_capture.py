@@ -945,7 +945,7 @@ def _run_pcp_step(
         )
         groups.append(_FakePCPGroup(rank_inputs, pcp_rank))
         with patch.object(pcp_manager_module, "get_pcp_group", return_value=groups[-1]):
-            manager.restore_buffer(capturer.device_buffer, write=pcp_rank == 0)
+            manager.restore_buffer(capturer.device_buffer)
     return capturers, groups
 
 
@@ -966,15 +966,12 @@ def test_pcp_capture_restores_global_batch_rows(
 
     for group in groups:
         assert group.calls == [torch.Size([num_padded, 2, 2])]
-    rank0, rank1 = capturers
-    torch.testing.assert_close(rank0.device_buffer[:10], _expected_pcp_rows(10, 2))
-    assert (rank0.device_buffer[10:] == -1).all()
-    # Other ranks publish nothing and keep their own rows.
-    for layer_id in range(2):
+    # Every PCP rank restores the same global rows; only rank 0 publishes them.
+    for capturer in capturers:
         torch.testing.assert_close(
-            rank1.device_buffer[:num_padded, layer_id],
-            _pcp_rank_rows(decodes, num_padded, layer_id)[1],
+            capturer.device_buffer[:10], _expected_pcp_rows(10, 2)
         )
+        assert (capturer.device_buffer[10:] == -1).all()
 
 
 @pytest.mark.parametrize("layout", ["local", "dp_gathered"])
@@ -1223,9 +1220,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
     )
     assert connector.prepare_output(Mock()) is None
     if tp_first:
-        pcp_manager.restore_buffer.assert_called_once_with(
-            capturer.device_buffer, write=False
-        )
+        pcp_manager.restore_buffer.assert_called_once_with(capturer.device_buffer)
     else:
         pcp_manager.restore_buffer.assert_not_called()
     capturer.snapshot_routing_data.assert_not_called()
