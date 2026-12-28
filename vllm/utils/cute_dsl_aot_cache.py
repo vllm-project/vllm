@@ -37,9 +37,12 @@ function, so settings made through them apply to the kernel that runs. Using
 any other attribute (`export_to_c`, ...) compiles the kernel for real first,
 reported to the JIT monitor like a `cute.compile` call, so callers that export
 or inspect the result keep working; from then on calls, `to()` and `library`
-use the compiled kernel too. An entry that
-passes its checksum but fails to load is replaced by the recompiled result,
-unless another process has already replaced it.
+use the compiled kernel too. A hit keeps the arguments that hold device memory
+(`from_dlpack` tensors) until its first call and then only weakly, so that
+call's activations are freed as on a miss; a compile after that works while
+the caller still has those arguments and raises once they are gone. An entry
+that passes its checksum but fails to load is replaced by the recompiled
+result, unless another process has already replaced it.
 
 A compile runs uncached when its key cannot be computed exactly (torch tensors
 or opaque objects among the arguments, unreadable code, no CUDA device), when
@@ -82,6 +85,7 @@ import tempfile
 import threading
 import time
 import types
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -962,6 +966,88 @@ def _export(
 _LOADED_ATTRIBUTES = frozenset({"to", "library"})
 
 
+class _WeakArg:
+    """A compile argument that holds device memory, referenced weakly by a hit."""
+
+    __slots__ = ("ref", "kind")
+
+    def __init__(self, value: Any) -> None:
+        self.ref = weakref.ref(value)
+        self.kind = _qualname(type(value))
+
+
+def _holds_device_memory(value: Any) -> bool:
+    """Whether `value` keeps device memory alive: a `from_dlpack` tensor holds
+    its source's DLPack capsule. Fake tensors, pointers, streams and scalars
+    hold none, so a hit keeps them as they are."""
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(value, torch.Tensor):
+        return True
+    return "_dlpack_data" in (getattr(value, "__dict__", None) or {})
+
+
+def _weaken(value: Any, pinned: list, depth: int = 0) -> Any:
+    """`value` with every argument that holds device memory replaced by a
+    `_WeakArg`, through tuples, lists and dicts. Those arguments are appended
+    to `pinned`, which keeps them until the hit's first call."""
+    if depth > 32:
+        return value
+    if type(value) in (tuple, list):
+        return type(value)(_weaken(v, pinned, depth + 1) for v in value)
+    if type(value) is dict:
+        return {k: _weaken(v, pinned, depth + 1) for k, v in value.items()}
+    if _holds_device_memory(value):
+        try:
+            weak = _WeakArg(value)
+        except TypeError:
+            return value
+        pinned.append(value)
+        return weak
+    return value
+
+
+def _resolve(value: Any, name: str) -> Any:
+    """The arguments `_weaken` stood in for; raises if one is gone."""
+    if type(value) in (tuple, list):
+        return type(value)(_resolve(v, name) for v in value)
+    if type(value) is dict:
+        return {k: _resolve(v, name) for k, v in value.items()}
+    if isinstance(value, _WeakArg):
+        target = value.ref()
+        if target is None:
+            raise RuntimeError(
+                f"Cannot compile the VLLM_CUTE_DSL_AOT_CACHE hit {name} for export: "
+                f"its {value.kind} argument from the cute.compile call is gone. Use "
+                "attributes such as export_to_c while that call's arguments are alive."
+            )
+        return target
+    return value
+
+
+def _compile_later(
+    compile_: Callable, compiler: Any, func: Any, args: tuple, kwargs: dict, name: str
+) -> tuple[Callable[[], Any], list]:
+    """A hit's deferred compile, and the arguments it pins until the first call.
+
+    The compile refers weakly to the arguments that keep device memory alive
+    (the activations the kernel was compiled with, such as the q/k/v of a ViT
+    attention). `_LoadedKernel` keeps them strongly only until its first call,
+    so callers that export or inspect the result right after `cute.compile`
+    work as on a miss. The activations are then freed instead of staying
+    allocated for the life of the process, where memory profiling would count
+    them against the KV cache.
+    """
+    pinned: list = []
+    weak_args, weak_kwargs = _weaken(args, pinned), _weaken(kwargs, pinned)
+
+    def compile_now():
+        return compile_(
+            compiler, func, *_resolve(weak_args, name), **_resolve(weak_kwargs, name)
+        )
+
+    return compile_now, pinned
+
+
 class _LoadedKernel:
     """A kernel loaded from the cache.
 
@@ -975,20 +1061,37 @@ class _LoadedKernel:
     through `cute.compile`, so it is reported to the JIT monitor itself.
     """
 
-    __slots__ = ("_name", "_fn", "_module", "_compile_fn", "_compiled", "_lock")
+    __slots__ = (
+        "_name",
+        "_fn",
+        "_module",
+        "_compile_fn",
+        "_pinned",
+        "_compiled",
+        "_lock",
+    )
 
     def __init__(
-        self, name: str, fn: Callable, module: Any, compile_fn: Callable
+        self,
+        name: str,
+        fn: Callable,
+        module: Any,
+        compile_fn: Callable,
+        pinned: list | None = None,
     ) -> None:
         self._name = name
         self._fn = fn
         # Keep the loaded library alive while its function can be called.
         self._module = module  # unref: ignore[unused-attribute]
-        self._compile_fn = compile_fn
+        self._compile_fn: Callable | None = compile_fn
+        # The compile arguments that hold device memory, until the first call.
+        self._pinned = pinned or None
         self._compiled: Any = None
         self._lock = threading.Lock()
 
     def __call__(self, *args, **kwargs):
+        if self._pinned is not None:
+            self._pinned = None
         compiled = self._compiled
         return (self._fn if compiled is None else compiled)(*args, **kwargs)
 
@@ -999,7 +1102,9 @@ class _LoadedKernel:
             if self._compiled is None:
                 jit_monitor.report_cutedsl_compile(self._name)
                 logger.debug("Compiling AOT cache hit %s for export.", self._name)
+                assert self._compile_fn is not None
                 self._compiled = self._compile_fn()
+                self._compile_fn = self._pinned = None
                 _record("deferred_compiles")
             return self._compiled
 
@@ -1018,7 +1123,12 @@ class _LoadedKernel:
 
 
 def _load(
-    metadata: bytes, obj: bytes, owner: Any, name: str, compile_fn: Callable
+    metadata: bytes,
+    obj: bytes,
+    owner: Any,
+    name: str,
+    compile_fn: Callable,
+    pinned: list | None = None,
 ) -> _LoadedKernel:
     import cutlass.cute as cute
 
@@ -1040,7 +1150,7 @@ def _load(
     for attr in meta.get("deleted", ()):
         with contextlib.suppress(AttributeError):
             delattr(owner, attr)
-    return _LoadedKernel(name, fn, module, compile_fn)
+    return _LoadedKernel(name, fn, module, compile_fn, pinned)
 
 
 def _name(func: Any) -> str:
@@ -1139,9 +1249,10 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
             _record("invalid_entries")
             entry = None
         if entry is not None:
+            later, pinned = _compile_later(compile_, self, func, args, kwargs, name)
             try:
                 kernel = _timed(
-                    "load_s", lambda: _load(*entry, owner, name, compile_now)
+                    "load_s", lambda: _load(*entry, owner, name, later, pinned)
                 )
             except Exception as e:
                 logger.warning(

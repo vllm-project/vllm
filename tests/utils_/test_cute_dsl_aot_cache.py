@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ast
+import gc
 import hashlib
 import importlib.util
 import io
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
+import weakref
 from contextlib import suppress
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -938,6 +940,85 @@ def loaded_functions(aot_runtime, monkeypatch):
     return loaded, compiles
 
 
+class _DlpackLike:
+    """Stands in for a from_dlpack tensor: it holds its source's DLPack capsule."""
+
+    def __init__(self) -> None:
+        self._dlpack_data = object()
+
+
+class _NoMemory:
+    """Stands in for a fake tensor, pointer or stream: no device memory."""
+
+
+def test_a_hit_pins_device_memory_arguments_until_its_first_call():
+    """A hit must not pin the activations it was compiled with (such as a ViT
+    attention's q/k/v) for the life of the process: memory profiling counts
+    them against the KV cache. It keeps them until its first call, so a caller
+    can export right after cute.compile as on a miss."""
+    calls = []
+
+    def compile_(compiler, func, *args, **kwargs):
+        calls.append((compiler, func, args, kwargs))
+        return "compiled"
+
+    tensor, other = _DlpackLike(), _NoMemory()
+    later, pinned = aot._compile_later(
+        compile_, "compiler", "func", (tensor, [tensor, 3], other), {"out": tensor}, "k"
+    )
+    kernel = aot._LoadedKernel("k", lambda *a: "ran", None, later, pinned)
+    ref = weakref.ref(tensor)
+    del tensor, pinned
+    gc.collect()
+    assert ref() is not None
+
+    assert later() == "compiled"
+    compiler, func, args, kwargs = calls.pop()
+    assert (compiler, func) == ("compiler", "func")
+    assert args[0] is ref() and args[1] == [ref(), 3] and args[2] is other
+    assert kwargs == {"out": ref()}
+    del args, kwargs
+
+    assert kernel() == "ran"
+    gc.collect()
+    assert ref() is None
+    with pytest.raises(RuntimeError, match="is gone"):
+        later()
+
+
+def test_a_hit_keeps_arguments_without_device_memory():
+    """Fake tensors and the like hold no memory and may be gone when a caller
+    exports later, so a hit keeps them, also after its first call."""
+    other = _NoMemory()
+    ref = weakref.ref(other)
+    later, pinned = aot._compile_later(
+        lambda c, f, *a, **k: a, None, None, (other,), {}, "k"
+    )
+    kernel = aot._LoadedKernel("k", lambda *a: None, None, later, pinned)
+    del other
+    kernel()
+    gc.collect()
+    assert pinned == [] and ref() is not None and later()[0] is ref()
+
+
+def test_a_hit_does_not_keep_the_arguments_of_cute_compile(aot_runtime):
+    CompileCallable, Compiled = aot_runtime
+    assert aot.maybe_enable_cute_dsl_aot_cache()
+
+    def kernel(_tensor):
+        return Compiled()
+
+    CompileCallable()._compile(kernel, _DlpackLike())
+    tensor = _DlpackLike()
+    hit = CompileCallable()._compile(kernel, tensor)
+    assert isinstance(hit, aot._LoadedKernel)
+    assert hit() == "loaded"
+    ref = weakref.ref(tensor)
+    del tensor
+    gc.collect()
+    assert ref() is None
+
+
 def test_a_hit_configures_the_kernel_it_runs(loaded_functions):
     """Kimi K3's prepare_shared_carveout sets a driver attribute on the kernel
     in `compiled.library`, then launches through `compiled(...)`."""
@@ -1119,6 +1200,27 @@ def _case(case: str) -> None:
             compiled.export_to_c(path, function_name="exported")
             module = cute.runtime.load_module(path, enable_tvm_ffi=True)
         result["export_correct"] = doubles(module["exported"])
+    if case == "dlpack":
+        from cutlass.cute.runtime import from_dlpack
+
+        x = torch.arange(1 << 20, dtype=torch.float32, device="cuda")
+        y = torch.zeros_like(x)
+        fn = cute.compile(
+            kernel,
+            from_dlpack(x, assumed_align=16).mark_layout_dynamic(),
+            from_dlpack(y, assumed_align=16).mark_layout_dynamic(),
+            1,
+            make_fake_stream(use_tvm_ffi_env_stream=True),
+            unroll=1,
+            options="--enable-tvm-ffi",
+        )
+        refs = [weakref.ref(x), weakref.ref(y)]
+        del x, y
+        gc.collect()
+        result["dlpack_kept_until_call"] = all(r() is not None for r in refs)
+        result["dlpack_correct"] = doubles(fn)
+        gc.collect()
+        result["dlpack_released"] = all(r() is None for r in refs)
     if case == "monitor":
         jit_monitor.activate(mode="error")
         before = aot.get_aot_cache_stats()
@@ -1160,6 +1262,18 @@ def test_a_hit_can_still_be_exported(tmp_path):
     result = _run("export", tmp_path)
     assert result["hits"] == 1 and result["deferred_compiles"] == 1
     assert result["correct"] and result["export_correct"]
+
+
+@_needs_cute_dsl
+def test_a_hit_frees_the_tensors_it_was_compiled_with(tmp_path):
+    """A hit compiled from real (from_dlpack) tensors keeps them until its
+    first call, then lets them go."""
+    first = _run("dlpack", tmp_path)
+    assert first["correct"] and first["dlpack_correct"]
+    second = _run("dlpack", tmp_path)
+    assert second["hits"] == 2 and second.get("misses", 0) == 0
+    assert second["dlpack_correct"] and second["dlpack_kept_until_call"]
+    assert second["dlpack_released"]
 
 
 @_needs_cute_dsl
