@@ -1,0 +1,984 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Persistent SM90 CuTe-DSL Low-Row MoE stage for Qwen4-35B-A3B.
+
+Fuses the ENTIRE MoE block into one persistent multi-CTA stage:
+  1. Router GEMM (256 routed + 1 shared gate, K=2048)
+  2. Warp-parallel FP32 Softmax + Top-8 + Renormalization + O(M*8) Unique Expert Union
+     on CTA 0, overlapped with zeroing L2-resident `moe_acc[M, 2048]` on CTAs 1..N-1
+  3. Flat `(slot, row_tile4)` Fused FC1 (gate + up + SiLU(gate) * up) reading vLLM's
+     w13_weight IN-PLACE (`32 KB/SM` in flight, `ctz_u32` active-token iteration)
+  4. Flat `(slot, col_tile32)` Fused FC2 (down_proj + routing-weight scale + L2
+     `red.global.add.f32` accumulation into `moe_acc[M, 2048]`, `32 KB/SM` in flight,
+     zero local-memory spills, zero wave-tail imbalance)
+  5. Vectorized FP32 `moe_acc` -> BF16 `blk_out` store (can be fused into next HC).
+
+Zero extra memory copies for the 256 routed experts (reads vLLM w13/w2 in place).
+"""
+
+import cutlass
+import cutlass.cute as cute
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
+
+from ..config import HIDDEN, MOE_INTER, N_EXPERTS, TOPK
+from ..sync import (
+    ctz_u32,
+    dot8_bf16,
+    f32_round_bf16,
+    f32_to_bf16_u32,
+    f32x2_to_bf16x2,
+    grid_barrier,
+    ld_global_f32,
+    ld_global_i32,
+    ld_global_u32,
+    ld_global_v4,
+    ld_global_v4_nc,
+    mma_m16n8k16_bf16,
+    red_add_global_f32,
+    sigmoid_f32,
+    silu_f32,
+    st_global_f32,
+    st_global_i32,
+    st_global_u16,
+    st_global_u32,
+    st_global_v4,
+    warp_reduce_sum_f32,
+)
+
+SHARED_EID = N_EXPERTS  # 256
+W13_EXPERT_BYTES = 2 * MOE_INTER * HIDDEN * 2  # 4,194,304 bytes
+W2_EXPERT_BYTES = HIDDEN * MOE_INTER * 2  # 2,097,152 bytes
+
+
+@cute.jit
+def _warp_reduce_max_f32(val: Float32) -> Float32:
+    for off in cutlass.range_constexpr(5):
+        other = cute.arch.shuffle_sync_bfly(val, offset=16 >> off)
+        if other > val:
+            val = other
+    return val
+
+
+@cute.jit
+def _warp_argmax_f32(val: Float32, idx: Int32) -> tuple[Float32, Int32]:
+    for off in cutlass.range_constexpr(5):
+        step: cutlass.Constexpr[int] = 16 >> off
+        o_val = cute.arch.shuffle_sync_bfly(val, offset=step)
+        o_idx = cute.arch.shuffle_sync_bfly(idx, offset=step)
+        if (o_val > val) or ((o_val == val) and (o_idx < idx)):
+            val = o_val
+            idx = o_idx
+    return val, idx
+
+
+@cute.jit
+def stage_moe_router(
+    x_addr: Int64,
+    w_gate_addr: Int64,
+    w_sh_gate_addr: Int64,
+    router_logits_addr: Int64,
+    shared_gate_addr: Int64,
+    smem_f32: cute.Tensor,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+) -> None:
+    """Compute 256 routed logits + 1 shared-expert sigmoid gate (2 rows/CTA)."""
+    sub = tidx >> Int32(8)  # 0 or 1
+    sub_tidx = tidx & Int32(255)
+    sub_warp = sub_tidx >> Int32(5)  # 0..7
+    lane_id = tidx & Int32(31)
+    k_byte = Int64(sub_tidx) * Int64(16)
+
+    x_regs = cute.make_rmem_tensor((num_tokens, 4), Uint32)
+    for t in cutlass.range_constexpr(num_tokens):
+        x0, x1, x2, x3 = ld_global_v4(
+            x_addr + Int64(t) * Int64(HIDDEN) * Int64(2) + k_byte
+        )
+        x_regs[t, 0] = x0
+        x_regs[t, 1] = x1
+        x_regs[t, 2] = x2
+        x_regs[t, 3] = x3
+
+    total_rows: cutlass.Constexpr[int] = N_EXPERTS + 1  # 257
+    pair = bidx
+    while pair * Int32(2) < Int32(total_rows):
+        row = pair * Int32(2) + sub
+        active = row < Int32(total_rows)
+
+        if active:
+            w_addr = w_sh_gate_addr + k_byte
+            if row < Int32(N_EXPERTS):
+                w_addr = w_gate_addr + Int64(row) * Int64(HIDDEN) * Int64(2) + k_byte
+            w0, w1, w2, w3 = ld_global_v4_nc(w_addr)
+
+            for t in cutlass.range_constexpr(num_tokens):
+                dot = dot8_bf16(
+                    x_regs[t, 0],
+                    x_regs[t, 1],
+                    x_regs[t, 2],
+                    x_regs[t, 3],
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    Float32(0.0),
+                )
+                dot = warp_reduce_sum_f32(dot)
+                if lane_id == Int32(0):
+                    smem_f32[
+                        (sub * Int32(num_tokens) + Int32(t)) * Int32(8) + sub_warp
+                    ] = dot
+        cute.arch.sync_threads()
+
+        if tidx < Int32(2 * num_tokens):
+            which = tidx // Int32(num_tokens)
+            t_idx = tidx % Int32(num_tokens)
+            cur_row = pair * Int32(2) + which
+            if cur_row < Int32(total_rows):
+                base = (which * Int32(num_tokens) + t_idx) * Int32(8)
+                tot = Float32(0.0)
+                for w in cutlass.range_constexpr(8):
+                    tot = tot + smem_f32[base + Int32(w)]
+                v = f32_round_bf16(tot)
+                if cur_row < Int32(N_EXPERTS):
+                    st_global_f32(
+                        router_logits_addr
+                        + (Int64(t_idx) * Int64(N_EXPERTS) + Int64(cur_row)) * Int64(4),
+                        v,
+                    )
+                else:
+                    st_global_f32(
+                        shared_gate_addr + Int64(t_idx) * Int64(4),
+                        sigmoid_f32(v),
+                    )
+        cute.arch.sync_threads()
+        pair = pair + Int32(num_blocks)
+
+
+@cute.jit
+def stage_moe_topk_and_zero_acc(
+    router_logits_addr: Int64,
+    shared_gate_addr: Int64,
+    unique_experts_addr: Int64,
+    num_unique_addr: Int64,
+    slot_row_mask_addr: Int64,
+    slot_row_weight_addr: Int64,
+    moe_acc_addr: Int64,
+    smem_f32: cute.Tensor,
+    smem_i32: cute.Tensor,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+) -> None:
+    """CTA 0 computes Softmax + Top-8 + Renorm + Unique Expert Union while
+    CTAs 1..num_blocks-1 zero `moe_acc[M, 2048]` in parallel (zero extra time!)."""
+    if bidx == Int32(0):
+        warp_id = tidx >> Int32(5)
+        lane_id = tidx & Int32(31)
+
+        if tidx < Int32(N_EXPERTS):
+            smem_i32[Int32(256) + tidx] = Int32(-1)
+
+        if warp_id < Int32(num_tokens):
+            t = warp_id
+            vals = cute.make_rmem_tensor((8,), Float32)
+            base_addr = router_logits_addr + (
+                Int64(t) * Int64(N_EXPERTS) + Int64(lane_id) * Int64(8)
+            ) * Int64(4)
+            local_max = Float32(-1e30)
+            for i in cutlass.range_constexpr(8):
+                v = ld_global_f32(base_addr + Int64(i * 4))
+                vals[i] = v
+                if v > local_max:
+                    local_max = v
+            row_max = _warp_reduce_max_f32(local_max)
+
+            local_sum = Float32(0.0)
+            for i in cutlass.range_constexpr(8):
+                e = cute.math.exp(vals[i] - row_max)
+                vals[i] = e
+                local_sum = local_sum + e
+            inv_sum = cute.math.rcp(warp_reduce_sum_f32(local_sum), approx=False)
+            for i in cutlass.range_constexpr(8):
+                vals[i] = vals[i] * inv_sum
+
+            w_sum = Float32(0.0)
+            for k in cutlass.range_constexpr(TOPK):
+                b_val = Float32(-1.0)
+                b_idx = Int32(N_EXPERTS)
+                for i in cutlass.range_constexpr(8):
+                    cand_idx = lane_id * Int32(8) + Int32(i)
+                    v = vals[i]
+                    if v > b_val:
+                        b_val = v
+                        b_idx = cand_idx
+                win_val, win_idx = _warp_argmax_f32(b_val, b_idx)
+                # Guard against NaN/Inf logits (e.g. uninitialized dummy warmup):
+                # never emit out-of-bounds expert index >= N_EXPERTS.
+                if (win_idx < Int32(0)) or (win_idx >= Int32(N_EXPERTS)):
+                    win_idx = Int32(k)
+                    win_val = Float32(1.0 / TOPK)
+                if (win_idx >> Int32(3)) == lane_id:
+                    local_pos = win_idx & Int32(7)
+                    for i in cutlass.range_constexpr(8):
+                        if Int32(i) == local_pos:
+                            vals[i] = Float32(-1.0)
+                if lane_id == Int32(0):
+                    smem_i32[t * Int32(TOPK) + Int32(k)] = win_idx
+                    smem_f32[t * Int32(TOPK) + Int32(k)] = win_val
+                    w_sum = w_sum + win_val
+
+            if lane_id == Int32(0):
+                inv_w = (
+                    cute.math.rcp(w_sum, approx=False)
+                    if w_sum > Float32(0.0)
+                    else Float32(0.0)
+                )
+                for k in cutlass.range_constexpr(TOPK):
+                    smem_f32[t * Int32(TOPK) + Int32(k)] = (
+                        smem_f32[t * Int32(TOPK) + Int32(k)] * inv_w
+                    )
+
+        cute.arch.sync_threads()
+
+        if tidx == Int32(0):
+            num_u = Int32(0)
+            for t in cutlass.range_constexpr(num_tokens):
+                for k in cutlass.range_constexpr(TOPK):
+                    eid = smem_i32[Int32(t * TOPK + k)]
+                    w = smem_f32[Int32(t * TOPK + k)]
+                    slot = smem_i32[Int32(256) + eid]
+                    if slot < Int32(0):
+                        slot = num_u
+                        num_u = num_u + Int32(1)
+                        smem_i32[Int32(256) + eid] = slot
+                        st_global_i32(unique_experts_addr + Int64(slot) * Int64(4), eid)
+                        st_global_u32(
+                            slot_row_mask_addr + Int64(slot) * Int64(4),
+                            Uint32(1 << t),
+                        )
+                    else:
+                        prev_m = ld_global_u32(
+                            slot_row_mask_addr + Int64(slot) * Int64(4)
+                        )
+                        st_global_u32(
+                            slot_row_mask_addr + Int64(slot) * Int64(4),
+                            prev_m | Uint32(1 << t),
+                        )
+                    st_global_f32(
+                        slot_row_weight_addr
+                        + (Int64(slot) * Int64(num_tokens) + Int64(t)) * Int64(4),
+                        w,
+                    )
+
+            sh_slot = num_u
+            num_u = num_u + Int32(1)
+            st_global_i32(
+                unique_experts_addr + Int64(sh_slot) * Int64(4), Int32(SHARED_EID)
+            )
+            all_mask: cutlass.Constexpr[int] = (1 << num_tokens) - 1
+            st_global_u32(
+                slot_row_mask_addr + Int64(sh_slot) * Int64(4), Uint32(all_mask)
+            )
+            for t in cutlass.range_constexpr(num_tokens):
+                sh_w = ld_global_f32(shared_gate_addr + Int64(t) * Int64(4))
+                st_global_f32(
+                    slot_row_weight_addr
+                    + (Int64(sh_slot) * Int64(num_tokens) + Int64(t)) * Int64(4),
+                    sh_w,
+                )
+            st_global_i32(num_unique_addr, num_u)
+        cute.arch.sync_threads()
+    else:
+        # CTAs 1..num_blocks-1 zero `moe_acc[M, 2048]` FP32 in 16-byte chunks
+        # Total 16B chunks = M * 2048 / 4 = M * 512 (1 CTA = 512 threads = 1 token!)
+        t = bidx - Int32(1)
+        z = Uint32(0)
+        while t < Int32(num_tokens):
+            st_global_v4(
+                moe_acc_addr
+                + (Int64(t) * Int64(HIDDEN) * Int64(4))
+                + Int64(tidx) * Int64(16),
+                z,
+                z,
+                z,
+                z,
+            )
+            t = t + Int32(num_blocks - 1)
+
+
+@cute.jit
+def stage_moe_fc1_silu(
+    x_addr: Int64,
+    w13_addr: Int64,
+    w_sh13_addr: Int64,
+    unique_experts_addr: Int64,
+    num_unique_addr: Int64,
+    slot_row_mask_addr: Int64,
+    moe_mid_addr: Int64,
+    smem_f32: cute.Tensor,
+    smem_i32: cute.Tensor,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+    tp_size: cutlass.Constexpr[int] = 1,
+) -> None:
+    """Fused MoE FC1 (gate + up + SiLU(gate)*up) for TP=1/2/4/8.
+
+    `M == 1`: flat `(slot, row_tile4)` contiguous-row streaming GEMV.
+    `M >= 2`: flat `(slot, row_tile16)` 128-bit permuted-K `mma_m16n8k16_bf16` MMA.
+    """
+    moe_inter: cutlass.Constexpr[int] = MOE_INTER // tp_size  # 512, 256, 128, 64
+    w13_exp_bytes: cutlass.Constexpr[int] = 2 * moe_inter * HIDDEN * 2
+    row_stride: cutlass.Constexpr[int] = HIDDEN * 2  # 4096 bytes
+    num_u = ld_global_i32(num_unique_addr)
+
+    if cutlass.const_expr(num_tokens == 1):
+        sub = tidx >> Int32(8)
+        sub_tidx = tidx & Int32(255)
+        sub_warp = sub_tidx >> Int32(5)
+        lane_id = tidx & Int32(31)
+        k_byte = Int64(sub_tidx) * Int64(16)
+
+        x0, x1, x2, x3 = ld_global_v4(x_addr + k_byte)
+        tiles_per_expert: cutlass.Constexpr[int] = moe_inter // 4  # 128, 64, 32, 16
+        total_tasks = num_u * Int32(tiles_per_expert)
+
+        task = bidx
+        while task < total_tasks:
+            slot = task // Int32(tiles_per_expert)
+            n_base = (task % Int32(tiles_per_expert)) * Int32(4)
+            eid = ld_global_i32(unique_experts_addr + Int64(slot) * Int64(4))
+
+            w_exp = w13_addr + Int64(eid) * Int64(w13_exp_bytes)
+            if eid == Int32(SHARED_EID):
+                w_exp = w_sh13_addr
+
+            w_row0 = (
+                w_exp
+                + Int64(sub * Int32(moe_inter) + n_base) * Int64(row_stride)
+                + k_byte
+            )
+            w00, w01, w02, w03 = ld_global_v4_nc(w_row0)
+            w10, w11, w12, w13 = ld_global_v4_nc(w_row0 + Int64(row_stride))
+            w20, w21, w22, w23 = ld_global_v4_nc(w_row0 + Int64(2 * row_stride))
+            w30, w31, w32, w33 = ld_global_v4_nc(w_row0 + Int64(3 * row_stride))
+
+            d0 = warp_reduce_sum_f32(
+                dot8_bf16(x0, x1, x2, x3, w00, w01, w02, w03, Float32(0.0))
+            )
+            d1 = warp_reduce_sum_f32(
+                dot8_bf16(x0, x1, x2, x3, w10, w11, w12, w13, Float32(0.0))
+            )
+            d2 = warp_reduce_sum_f32(
+                dot8_bf16(x0, x1, x2, x3, w20, w21, w22, w23, Float32(0.0))
+            )
+            d3 = warp_reduce_sum_f32(
+                dot8_bf16(x0, x1, x2, x3, w30, w31, w32, w33, Float32(0.0))
+            )
+            if lane_id == Int32(0):
+                sbase = sub * Int32(32) + sub_warp
+                smem_f32[sbase] = d0
+                smem_f32[sbase + Int32(8)] = d1
+                smem_f32[sbase + Int32(16)] = d2
+                smem_f32[sbase + Int32(24)] = d3
+            cute.arch.sync_threads()
+
+            if tidx < Int32(4):
+                g_sum = Float32(0.0)
+                u_sum = Float32(0.0)
+                for w in cutlass.range_constexpr(8):
+                    g_sum = g_sum + smem_f32[tidx * Int32(8) + Int32(w)]
+                    u_sum = u_sum + smem_f32[Int32(32) + tidx * Int32(8) + Int32(w)]
+                mid = silu_f32(f32_round_bf16(g_sum)) * f32_round_bf16(u_sum)
+                st_global_u16(
+                    moe_mid_addr
+                    + (Int64(slot) * Int64(moe_inter) + Int64(n_base + tidx))
+                    * Int64(2),
+                    f32_to_bf16_u32(mid),
+                )
+            cute.arch.sync_threads()
+            task = task + Int32(num_blocks)
+    else:
+        warp_id = tidx >> Int32(5)  # 0..15
+        lane_id = tidx & Int32(31)
+        sub = warp_id >> Int32(3)  # 0 (gate) or 1 (up)
+        sk = warp_id & Int32(7)  # 0..7 (K-slice of 256)
+        grp = lane_id >> Int32(2)  # 0..7 (active token slot)
+        tid = lane_id & Int32(3)  # 0..3
+
+        k_base = sk * Int32(256) + tid * Int32(8)
+        tiles_per_expert: cutlass.Constexpr[int] = moe_inter // 16  # 32, 16, 8, 4
+        total_tasks = num_u * Int32(tiles_per_expert)
+
+        task = bidx
+        while task < total_tasks:
+            slot = task // Int32(tiles_per_expert)
+            n_base = (task % Int32(tiles_per_expert)) * Int32(16)
+
+            eid = ld_global_i32(unique_experts_addr + Int64(slot) * Int64(4))
+            mask = ld_global_u32(slot_row_mask_addr + Int64(slot) * Int64(4))
+
+            my_tok = Int32(-1)
+            idx = Int32(0)
+            rem = mask
+            while rem != Uint32(0):
+                t = ctz_u32(rem)
+                rem = rem & (rem - Uint32(1))
+                if idx == grp:
+                    my_tok = t
+                if tidx == Int32(0):
+                    smem_i32[idx] = t
+                idx = idx + Int32(1)
+            if tidx == Int32(0):
+                smem_i32[Int32(8)] = idx
+
+            w_exp = w13_addr + Int64(eid) * Int64(w13_exp_bytes)
+            if eid == Int32(SHARED_EID):
+                w_exp = w_sh13_addr
+
+            w0_p = (
+                w_exp
+                + Int64(sub * Int32(moe_inter) + n_base + grp) * Int64(row_stride)
+                + Int64(k_base) * Int64(2)
+            )
+            w8_p = w0_p + Int64(8 * row_stride)
+
+            c0 = Float32(0.0)
+            c1 = Float32(0.0)
+            c2 = Float32(0.0)
+            c3 = Float32(0.0)
+            xb_base = (
+                x_addr + Int64(my_tok) * Int64(row_stride) + Int64(k_base) * Int64(2)
+            )
+            for chunk in cutlass.range_constexpr(4):
+                off = Int64(chunk * 128)
+                a00, a01, a02, a03 = ld_global_v4_nc(w0_p + off)
+                b00, b01, b02, b03 = ld_global_v4_nc(w8_p + off)
+                a10, a11, a12, a13 = ld_global_v4_nc(w0_p + off + Int64(64))
+                b10, b11, b12, b13 = ld_global_v4_nc(w8_p + off + Int64(64))
+
+                x00 = Uint32(0)
+                x01 = Uint32(0)
+                x02 = Uint32(0)
+                x03 = Uint32(0)
+                if my_tok >= Int32(0):
+                    x00, x01, x02, x03 = ld_global_v4(xb_base + off)
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a00, b00, a01, b01, x00, x01, c0, c1, c2, c3
+                )
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a02, b02, a03, b03, x02, x03, c0, c1, c2, c3
+                )
+
+                if my_tok >= Int32(0):
+                    x00, x01, x02, x03 = ld_global_v4(xb_base + off + Int64(64))
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a10, b10, a11, b11, x00, x01, c0, c1, c2, c3
+                )
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a12, b12, a13, b13, x02, x03, c0, c1, c2, c3
+                )
+
+            sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
+            smem_f32[sbase] = c0
+            smem_f32[sbase + Int32(1)] = c1
+            smem_f32[sbase + Int32(2)] = c2
+            smem_f32[sbase + Int32(3)] = c3
+            cute.arch.sync_threads()
+
+            if tidx < Int32(128):
+                ln = tidx >> Int32(2)
+                el = tidx & Int32(3)
+                j = (ln & Int32(3)) * Int32(2) + (el & Int32(1))
+                if j < smem_i32[Int32(8)]:
+                    real_t = smem_i32[j]
+                    g_sum = Float32(0.0)
+                    u_sum = Float32(0.0)
+                    for w in cutlass.range_constexpr(8):
+                        g_sum = (
+                            g_sum
+                            + smem_f32[(Int32(w) * Int32(32) + ln) * Int32(4) + el]
+                        )
+                        u_sum = (
+                            u_sum
+                            + smem_f32[(Int32(8 + w) * Int32(32) + ln) * Int32(4) + el]
+                        )
+                    mid = silu_f32(f32_round_bf16(g_sum)) * f32_round_bf16(u_sum)
+                    rr = (ln >> Int32(2)) + ((el >> Int32(1)) * Int32(8))
+                    st_global_u16(
+                        moe_mid_addr
+                        + (
+                            (Int64(slot) * Int64(num_tokens) + Int64(real_t))
+                            * Int64(moe_inter)
+                            + Int64(n_base + rr)
+                        )
+                        * Int64(2),
+                        f32_to_bf16_u32(mid),
+                    )
+            cute.arch.sync_threads()
+            task = task + Int32(num_blocks)
+
+
+@cute.jit
+def stage_moe_fc2_reduce(
+    w2_addr: Int64,
+    w_sh2_addr: Int64,
+    unique_experts_addr: Int64,
+    num_unique_addr: Int64,
+    slot_row_mask_addr: Int64,
+    slot_row_weight_addr: Int64,
+    moe_mid_addr: Int64,
+    moe_acc_addr: Int64,
+    smem_f32: cute.Tensor,
+    smem_i32: cute.Tensor,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+    tp_size: cutlass.Constexpr[int] = 1,
+) -> None:
+    """Fused MoE FC2 + L2 FP32 reduction into `moe_acc` or local P2P slot."""
+    moe_inter: cutlass.Constexpr[int] = MOE_INTER // tp_size  # 512, 256, 128, 64
+    w2_exp_bytes: cutlass.Constexpr[int] = HIDDEN * moe_inter * 2
+    row_stride: cutlass.Constexpr[int] = moe_inter * 2  # 1024, 512, 256, 128
+    num_u = ld_global_i32(num_unique_addr)
+
+    if cutlass.const_expr(num_tokens == 1):
+        if cutlass.const_expr(tp_size == 1):
+            grp = tidx >> Int32(6)
+            gtid = tidx & Int32(63)
+            gwarp = (tidx >> Int32(5)) & Int32(1)
+            lane_id = tidx & Int32(31)
+            k_byte = Int64(gtid) * Int64(16)
+
+            tiles_per_expert: cutlass.Constexpr[int] = HIDDEN // 32  # 64
+            total_tasks = num_u * Int32(tiles_per_expert)
+
+            task = bidx
+            while task < total_tasks:
+                slot = task >> Int32(6)
+                col_base = (task & Int32(63)) * Int32(32)
+                col0 = col_base + grp * Int32(4)
+
+                eid = ld_global_i32(unique_experts_addr + Int64(slot) * Int64(4))
+                w2_exp = w2_addr + Int64(eid) * Int64(w2_exp_bytes)
+                if eid == Int32(SHARED_EID):
+                    w2_exp = w_sh2_addr
+
+                w_row0 = w2_exp + Int64(col0) * Int64(row_stride) + k_byte
+                w00, w01, w02, w03 = ld_global_v4_nc(w_row0)
+                w10, w11, w12, w13 = ld_global_v4_nc(w_row0 + Int64(row_stride))
+                w20, w21, w22, w23 = ld_global_v4_nc(w_row0 + Int64(2 * row_stride))
+                w30, w31, w32, w33 = ld_global_v4_nc(w_row0 + Int64(3 * row_stride))
+
+                m0, m1, m2, m3 = ld_global_v4(
+                    moe_mid_addr + Int64(slot) * Int64(row_stride) + k_byte
+                )
+                p0 = warp_reduce_sum_f32(
+                    dot8_bf16(m0, m1, m2, m3, w00, w01, w02, w03, Float32(0.0))
+                )
+                p1 = warp_reduce_sum_f32(
+                    dot8_bf16(m0, m1, m2, m3, w10, w11, w12, w13, Float32(0.0))
+                )
+                p2 = warp_reduce_sum_f32(
+                    dot8_bf16(m0, m1, m2, m3, w20, w21, w22, w23, Float32(0.0))
+                )
+                p3 = warp_reduce_sum_f32(
+                    dot8_bf16(m0, m1, m2, m3, w30, w31, w32, w33, Float32(0.0))
+                )
+                if lane_id == Int32(0):
+                    sbase = (grp * Int32(2) + gwarp) * Int32(4)
+                    smem_f32[sbase] = p0
+                    smem_f32[sbase + Int32(1)] = p1
+                    smem_f32[sbase + Int32(2)] = p2
+                    smem_f32[sbase + Int32(3)] = p3
+                cute.arch.sync_threads()
+
+                if tidx < Int32(32):
+                    g_out = tidx >> Int32(2)
+                    r = tidx & Int32(3)
+                    w_tok = ld_global_f32(slot_row_weight_addr + Int64(slot) * Int64(4))
+                    v = (
+                        smem_f32[(g_out * Int32(2)) * Int32(4) + r]
+                        + smem_f32[(g_out * Int32(2) + Int32(1)) * Int32(4) + r]
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr + Int64(col_base + tidx) * Int64(4),
+                        w_tok * v,
+                    )
+                cute.arch.sync_threads()
+                task = task + Int32(num_blocks)
+        else:
+            # TP=2 (32 thr/row), TP=4 (16 thr/row), TP=8 (8 thr/row):
+            # 100% in-warp butterfly reduction -> ZERO SMEM, ZERO sync_threads()!
+            thr_per_row: cutlass.Constexpr[int] = moe_inter // 8  # 32, 16, 8
+            grps: cutlass.Constexpr[int] = 512 // thr_per_row  # 16, 32, 64
+            cols_per_task: cutlass.Constexpr[int] = grps * 4  # 64, 128, 256
+            tiles_per_expert: cutlass.Constexpr[int] = HIDDEN // cols_per_task
+            shfl_steps: cutlass.Constexpr[int] = (
+                5 if tp_size == 2 else (4 if tp_size == 4 else 3)
+            )
+
+            grp = tidx // Int32(thr_per_row)
+            gtid = tidx % Int32(thr_per_row)
+            k_byte = Int64(gtid) * Int64(16)
+            total_tasks = num_u * Int32(tiles_per_expert)
+
+            task = bidx
+            while task < total_tasks:
+                slot = task // Int32(tiles_per_expert)
+                col_base = (task % Int32(tiles_per_expert)) * Int32(cols_per_task)
+                col0 = col_base + grp * Int32(4)
+
+                eid = ld_global_i32(unique_experts_addr + Int64(slot) * Int64(4))
+                w2_exp = w2_addr + Int64(eid) * Int64(w2_exp_bytes)
+                if eid == Int32(SHARED_EID):
+                    w2_exp = w_sh2_addr
+
+                w_row0 = w2_exp + Int64(col0) * Int64(row_stride) + k_byte
+                w00, w01, w02, w03 = ld_global_v4_nc(w_row0)
+                w10, w11, w12, w13 = ld_global_v4_nc(w_row0 + Int64(row_stride))
+                w20, w21, w22, w23 = ld_global_v4_nc(w_row0 + Int64(2 * row_stride))
+                w30, w31, w32, w33 = ld_global_v4_nc(w_row0 + Int64(3 * row_stride))
+
+                m0, m1, m2, m3 = ld_global_v4(
+                    moe_mid_addr + Int64(slot) * Int64(row_stride) + k_byte
+                )
+                p0 = dot8_bf16(m0, m1, m2, m3, w00, w01, w02, w03, Float32(0.0))
+                p1 = dot8_bf16(m0, m1, m2, m3, w10, w11, w12, w13, Float32(0.0))
+                p2 = dot8_bf16(m0, m1, m2, m3, w20, w21, w22, w23, Float32(0.0))
+                p3 = dot8_bf16(m0, m1, m2, m3, w30, w31, w32, w33, Float32(0.0))
+                for s_i in cutlass.range_constexpr(shfl_steps):
+                    off_sh: cutlass.Constexpr[int] = (thr_per_row >> 1) >> s_i
+                    p0 = p0 + cute.arch.shuffle_sync_bfly(p0, offset=off_sh)
+                    p1 = p1 + cute.arch.shuffle_sync_bfly(p1, offset=off_sh)
+                    p2 = p2 + cute.arch.shuffle_sync_bfly(p2, offset=off_sh)
+                    p3 = p3 + cute.arch.shuffle_sync_bfly(p3, offset=off_sh)
+
+                if gtid == Int32(0):
+                    w_tok = ld_global_f32(slot_row_weight_addr + Int64(slot) * Int64(4))
+                    red_add_global_f32(
+                        moe_acc_addr + Int64(col0) * Int64(4), w_tok * p0
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr + Int64(col0 + Int32(1)) * Int64(4), w_tok * p1
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr + Int64(col0 + Int32(2)) * Int64(4), w_tok * p2
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr + Int64(col0 + Int32(3)) * Int64(4), w_tok * p3
+                    )
+                task = task + Int32(num_blocks)
+    else:
+        sk_warps: cutlass.Constexpr[int] = (
+            4 if tp_size == 1 else (2 if tp_size == 2 else 1)
+        )
+        rt_per_cta: cutlass.Constexpr[int] = 16 // sk_warps  # 4, 8, 16, 16
+        cols_per_task: cutlass.Constexpr[int] = rt_per_cta * 16  # 64, 128, 256, 256
+        k_per_warp: cutlass.Constexpr[int] = moe_inter // sk_warps  # 128, 128, 128, 64
+        k_chunks: cutlass.Constexpr[int] = k_per_warp // 64  # 2, 2, 2, 1
+
+        warp_id = tidx >> Int32(5)
+        lane_id = tidx & Int32(31)
+        rt = warp_id // Int32(sk_warps)
+        sk = warp_id % Int32(sk_warps)
+        grp = lane_id >> Int32(2)
+        tid = lane_id & Int32(3)
+
+        k_base = sk * Int32(k_per_warp) + tid * Int32(8)
+        tiles_per_expert: cutlass.Constexpr[int] = HIDDEN // cols_per_task
+        total_tasks = num_u * Int32(tiles_per_expert)
+
+        task = bidx
+        while task < total_tasks:
+            slot = task // Int32(tiles_per_expert)
+            col_base = (task % Int32(tiles_per_expert)) * Int32(cols_per_task)
+
+            eid = ld_global_i32(unique_experts_addr + Int64(slot) * Int64(4))
+            mask = ld_global_u32(slot_row_mask_addr + Int64(slot) * Int64(4))
+
+            my_tok = Int32(-1)
+            idx = Int32(0)
+            rem = mask
+            while rem != Uint32(0):
+                t = ctz_u32(rem)
+                rem = rem & (rem - Uint32(1))
+                if idx == grp:
+                    my_tok = t
+                if tidx == Int32(0):
+                    smem_i32[idx] = t
+                idx = idx + Int32(1)
+            if tidx == Int32(0):
+                smem_i32[Int32(8)] = idx
+
+            w2_exp = w2_addr + Int64(eid) * Int64(w2_exp_bytes)
+            if eid == Int32(SHARED_EID):
+                w2_exp = w_sh2_addr
+
+            col0 = col_base + rt * Int32(16) + grp
+            w0_p = w2_exp + Int64(col0) * Int64(row_stride) + Int64(k_base) * Int64(2)
+            w8_p = w0_p + Int64(8 * row_stride)
+
+            mb_base = (
+                moe_mid_addr
+                + (Int64(slot) * Int64(num_tokens) + Int64(my_tok)) * Int64(row_stride)
+                + Int64(k_base) * Int64(2)
+            )
+            c0 = Float32(0.0)
+            c1 = Float32(0.0)
+            c2 = Float32(0.0)
+            c3 = Float32(0.0)
+            for k_it in cutlass.range_constexpr(k_chunks):
+                off = Int64(k_it * 128)
+                a00, a01, a02, a03 = ld_global_v4_nc(w0_p + off)
+                b00, b01, b02, b03 = ld_global_v4_nc(w8_p + off)
+                a10, a11, a12, a13 = ld_global_v4_nc(w0_p + off + Int64(64))
+                b10, b11, b12, b13 = ld_global_v4_nc(w8_p + off + Int64(64))
+
+                x00 = Uint32(0)
+                x01 = Uint32(0)
+                x02 = Uint32(0)
+                x03 = Uint32(0)
+                if my_tok >= Int32(0):
+                    x00, x01, x02, x03 = ld_global_v4(mb_base + off)
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a00, b00, a01, b01, x00, x01, c0, c1, c2, c3
+                )
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a02, b02, a03, b03, x02, x03, c0, c1, c2, c3
+                )
+
+                if my_tok >= Int32(0):
+                    x00, x01, x02, x03 = ld_global_v4(mb_base + off + Int64(64))
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a10, b10, a11, b11, x00, x01, c0, c1, c2, c3
+                )
+                c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                    a12, b12, a13, b13, x02, x03, c0, c1, c2, c3
+                )
+
+            if cutlass.const_expr(sk_warps == 1):
+                # TP=4/8: each warp holds final sums directly (no Split-K SMEM needed!)
+                cute.arch.sync_threads()
+                j0 = tid * Int32(2)
+                j1 = j0 + Int32(1)
+                n_act = smem_i32[Int32(8)]
+                if j0 < n_act:
+                    rt0 = smem_i32[j0]
+                    wt0 = ld_global_f32(
+                        slot_row_weight_addr
+                        + (Int64(slot) * Int64(num_tokens) + Int64(rt0)) * Int64(4)
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr
+                        + (Int64(rt0) * Int64(HIDDEN) + Int64(col0)) * Int64(4),
+                        wt0 * c0,
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr
+                        + (Int64(rt0) * Int64(HIDDEN) + Int64(col0 + Int32(8)))
+                        * Int64(4),
+                        wt0 * c2,
+                    )
+                if j1 < n_act:
+                    rt1 = smem_i32[j1]
+                    wt1 = ld_global_f32(
+                        slot_row_weight_addr
+                        + (Int64(slot) * Int64(num_tokens) + Int64(rt1)) * Int64(4)
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr
+                        + (Int64(rt1) * Int64(HIDDEN) + Int64(col0)) * Int64(4),
+                        wt1 * c1,
+                    )
+                    red_add_global_f32(
+                        moe_acc_addr
+                        + (Int64(rt1) * Int64(HIDDEN) + Int64(col0 + Int32(8)))
+                        * Int64(4),
+                        wt1 * c3,
+                    )
+                cute.arch.sync_threads()
+            else:
+                sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
+                smem_f32[sbase] = c0
+                smem_f32[sbase + Int32(1)] = c1
+                smem_f32[sbase + Int32(2)] = c2
+                smem_f32[sbase + Int32(3)] = c3
+                cute.arch.sync_threads()
+
+                passes: cutlass.Constexpr[int] = rt_per_cta // 4  # 1 (TP=1) or 2 (TP=2)
+                for p_i in cutlass.range_constexpr(passes):
+                    rt_out = Int32(p_i * 4) + (tidx >> Int32(7))
+                    ln = (tidx >> Int32(2)) & Int32(31)
+                    el = tidx & Int32(3)
+                    j = (ln & Int32(3)) * Int32(2) + (el & Int32(1))
+                    if j < smem_i32[Int32(8)]:
+                        real_t = smem_i32[j]
+                        w_tok = ld_global_f32(
+                            slot_row_weight_addr
+                            + (Int64(slot) * Int64(num_tokens) + Int64(real_t))
+                            * Int64(4)
+                        )
+                        w0_i = rt_out * Int32(sk_warps)
+                        v = Float32(0.0)
+                        for w in cutlass.range_constexpr(sk_warps):
+                            v = (
+                                v
+                                + smem_f32[
+                                    ((w0_i + Int32(w)) * Int32(32) + ln) * Int32(4) + el
+                                ]
+                            )
+                        out_col = (
+                            col_base
+                            + rt_out * Int32(16)
+                            + (ln >> Int32(2))
+                            + ((el >> Int32(1)) * Int32(8))
+                        )
+                        red_add_global_f32(
+                            moe_acc_addr
+                            + (Int64(real_t) * Int64(HIDDEN) + Int64(out_col))
+                            * Int64(4),
+                            w_tok * v,
+                        )
+                cute.arch.sync_threads()
+            task = task + Int32(num_blocks)
+
+
+@cute.jit
+def stage_moe_acc_to_bf16(
+    moe_acc_addr: Int64,
+    blk_out_addr: Int64,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+) -> None:
+    """Convert L2-resident FP32 `moe_acc[M, 2048]` to BF16 `blk_out[M, 2048]`."""
+    # Each CTA processes 1 token (512 threads * 4 floats = 2048!)
+    t = bidx
+    while t < Int32(num_tokens):
+        col = tidx * Int32(4)
+        base_f32 = moe_acc_addr + (Int64(t) * Int64(HIDDEN) + Int64(col)) * Int64(4)
+        f0 = ld_global_f32(base_f32)
+        f1 = ld_global_f32(base_f32 + Int64(4))
+        f2 = ld_global_f32(base_f32 + Int64(8))
+        f3 = ld_global_f32(base_f32 + Int64(12))
+        base_bf = blk_out_addr + (Int64(t) * Int64(HIDDEN) + Int64(col)) * Int64(2)
+        st_global_u32(base_bf, f32x2_to_bf16x2(f0, f1))
+        st_global_u32(base_bf + Int64(4), f32x2_to_bf16x2(f2, f3))
+        t = t + Int32(num_blocks)
+
+
+@cute.jit
+def run_moe_stage(
+    x_addr: Int64,
+    w_gate_addr: Int64,
+    w_sh_gate_addr: Int64,
+    w13_addr: Int64,
+    w2_addr: Int64,
+    w_sh13_addr: Int64,
+    w_sh2_addr: Int64,
+    router_logits_addr: Int64,
+    shared_gate_addr: Int64,
+    unique_experts_addr: Int64,
+    num_unique_addr: Int64,
+    slot_row_mask_addr: Int64,
+    slot_row_weight_addr: Int64,
+    moe_mid_addr: Int64,
+    moe_acc_addr: Int64,
+    blk_out_addr: Int64,
+    sync_addr: Int64,
+    phase: Uint64,
+    smem_f32: cute.Tensor,
+    smem_i32: cute.Tensor,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+    emit_bf16: cutlass.Constexpr[bool] = True,
+    tp_size: cutlass.Constexpr[int] = 1,
+) -> Uint64:
+    """Execute one complete fused MoE block (Router + Top8 + FC1 + FC2 + Shared)."""
+    stage_moe_router(
+        x_addr,
+        w_gate_addr,
+        w_sh_gate_addr,
+        router_logits_addr,
+        shared_gate_addr,
+        smem_f32,
+        bidx,
+        tidx,
+        num_tokens,
+        num_blocks,
+    )
+    phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+
+    stage_moe_topk_and_zero_acc(
+        router_logits_addr,
+        shared_gate_addr,
+        unique_experts_addr,
+        num_unique_addr,
+        slot_row_mask_addr,
+        slot_row_weight_addr,
+        moe_acc_addr,
+        smem_f32,
+        smem_i32,
+        bidx,
+        tidx,
+        num_tokens,
+        num_blocks,
+    )
+    phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+
+    stage_moe_fc1_silu(
+        x_addr,
+        w13_addr,
+        w_sh13_addr,
+        unique_experts_addr,
+        num_unique_addr,
+        slot_row_mask_addr,
+        moe_mid_addr,
+        smem_f32,
+        smem_i32,
+        bidx,
+        tidx,
+        num_tokens,
+        num_blocks,
+        tp_size,
+    )
+    phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+
+    stage_moe_fc2_reduce(
+        w2_addr,
+        w_sh2_addr,
+        unique_experts_addr,
+        num_unique_addr,
+        slot_row_mask_addr,
+        slot_row_weight_addr,
+        moe_mid_addr,
+        moe_acc_addr,
+        smem_f32,
+        smem_i32,
+        bidx,
+        tidx,
+        num_tokens,
+        num_blocks,
+        tp_size,
+    )
+    if cutlass.const_expr(emit_bf16):
+        phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+        stage_moe_acc_to_bf16(
+            moe_acc_addr,
+            blk_out_addr,
+            bidx,
+            tidx,
+            num_tokens,
+            num_blocks,
+        )
+    return phase

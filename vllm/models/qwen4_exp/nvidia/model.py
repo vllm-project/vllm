@@ -104,6 +104,7 @@ from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .specialized_decode.runtime import build_specialized_decode
 
 
 def without_modelopt_fp4(
@@ -603,20 +604,21 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             )
         else:
             self._mtp_hidden_buffer = None
+        self.mono = build_specialized_decode(self, vllm_config)
 
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
-        if all(buffer is None or not buffer.is_meta for buffer in buffers):
-            return
-        # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
-        device = next((p.device for p in self.parameters() if p.is_cuda), None)
-        if device is None:
-            return
-        for buffer in buffers:
-            if buffer is not None and buffer.is_meta:
-                torch.utils.swap_tensors(
-                    buffer, torch.empty_like(buffer, device=device)
-                )
+        if not all(buffer is None or not buffer.is_meta for buffer in buffers):
+            # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            if device is not None:
+                for buffer in buffers:
+                    if buffer is not None and buffer.is_meta:
+                        torch.utils.swap_tensors(
+                            buffer, torch.empty_like(buffer, device=device)
+                        )
+        if self.mono is not None:
+            self.mono.build()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -651,6 +653,22 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if (
+            self.mono is not None
+            and deepstack_input_embeds is None
+            and not getattr(self, "aux_hidden_state_layers", ())
+            and intermediate_tensors is None
+        ):
+            mono_out = self.mono.try_forward(
+                input_ids=input_ids,
+                positions=positions,
+                inputs_embeds=inputs_embeds,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+            )
+            if mono_out is not None:
+                return mono_out
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds

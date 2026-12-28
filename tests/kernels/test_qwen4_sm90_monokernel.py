@@ -1,0 +1,619 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Unit and numerical parity tests for the SM90 Qwen4-35B-A3B persistent monokernel."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm.models.qwen4_exp.nvidia.specialized_decode.mono import config as C
+from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.layout import (
+    ALIGN_BYTES,
+    compute_scratch_layout,
+)
+from vllm.models.qwen4_exp.nvidia.specialized_decode.runtime import _build_split_plan
+from vllm.platforms import current_platform
+
+
+def _require_sm90_cutedsl() -> None:
+    if not (current_platform.is_cuda() and current_platform.is_device_capability(90)):
+        pytest.skip("SM90 Hopper GPU required")
+    pytest.importorskip("cutlass.cute")
+
+
+def test_scratch_layout_alignment_and_bounds():
+    for max_t in (1, 4, 8, 16):
+        lay = compute_scratch_layout(max_t)
+        offsets = [
+            lay.h_off,
+            lay.xn_off,
+            lay.low_off,
+            lay.inj_off,
+            lay.blk_in_off,
+            lay.blk_out_off,
+            lay.qkvz_off,
+            lay.ba_off,
+            lay.gdn_out_off,
+            lay.router_logits_off,
+            lay.shared_gate_off,
+            lay.topk_ids_off,
+            lay.topk_weights_off,
+            lay.unique_experts_off,
+            lay.num_unique_off,
+            lay.slot_row_mask_off,
+            lay.slot_row_weight_off,
+            lay.moe_mid_off,
+            lay.moe_acc_off,
+            lay.total_bytes,
+        ]
+        for off in offsets:
+            assert off % ALIGN_BYTES == 0
+        for a, b in zip(offsets, offsets[1:]):
+            assert a < b
+        # Keep scratch compact (< 4 MB) so activations stay L2-resident on H20/H100
+        assert lay.total_bytes < 4 * 1024 * 1024
+
+
+def test_split_plan_qwen4_35b_40_layers():
+    layer_types = [
+        "indexed_attention" if (i + 1) % 4 == 0 else "linear_attention"
+        for i in range(40)
+    ]
+    specs = _build_split_plan(layer_types, ple_layers={0})
+    # Layer 0 has PLE (index 0 when ple_layer_ids=[1] -> 0-based 0):
+    # [0,1,2|3], [3|4,5,6|7], ..., [35|36,37,38|39], [39+final] = 11 launches
+    assert len(specs) == 11
+    assert specs[0].lead_qsa is None
+    assert specs[0].gdn_layers == (0, 1, 2)
+    assert specs[0].trail_qsa == 3
+    assert not specs[0].final_mix
+
+    # With PLE on layer 1 (ple_layers={1}): 12 launches ([0], [1,2|3], ..., [39+final])
+    specs_ple1 = _build_split_plan(layer_types, ple_layers={1})
+    assert len(specs_ple1) == 12
+    assert specs_ple1[0].gdn_layers == (0,)
+    assert specs_ple1[0].trail_qsa is None
+    assert specs_ple1[1].gdn_layers == (1, 2)
+    assert specs_ple1[1].trail_qsa == 3
+    assert specs_ple1[-1].lead_qsa == 39
+    assert specs_ple1[-1].gdn_layers == ()
+    assert specs_ple1[-1].final_mix
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4, 8])
+def test_sm90_hc_stage_parity(num_tokens: int):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu import hc_down_silu
+    from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix_small_m import (
+        hc_up_gate_mix_small_m,
+    )
+    from vllm.models.qwen4_exp.nvidia.ops.hc import hc_combine_norm
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.hc import (
+        run_hc_stage,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.sync import (
+        SYNC_STATE_U64S,
+        barrier_init,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(0)
+
+    h = torch.randn(num_tokens, C.HC_DIM, dtype=torch.bfloat16, device=dev)
+    blk = torch.randn(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev)
+    inj = torch.randn(num_tokens, C.HC, dtype=torch.bfloat16, device=dev)
+    norm_w = torch.randn(C.HC_DIM, dtype=torch.bfloat16, device=dev) * 0.1
+    w_down = torch.randn(272, C.HC_DIM, dtype=torch.bfloat16, device=dev) * 0.02
+    w_up = torch.randn(C.HC_DIM, C.HC_LOWRANK, dtype=torch.bfloat16, device=dev) * 0.02
+
+    ref_h, xn_ref = hc_combine_norm(h, blk, inj, norm_w, C.EPS, C.HC)
+    low_ref, ref_inj = hc_down_silu(xn_ref, w_down, C.HC_LOWRANK, C.HC)
+    ref_blk_in = hc_up_gate_mix_small_m(low_ref, xn_ref, w_up)
+
+    lay = compute_scratch_layout(num_tokens)
+    scratch = torch.empty(lay.total_bytes, dtype=torch.uint8, device=dev)
+    sync = torch.zeros(SYNC_STATE_U64S, dtype=torch.int64, device=dev)
+    sync[3] = C.DEFAULT_DEADLINE_NS
+    out_h = torch.empty_like(h)
+    out_blk_in = torch.empty_like(ref_blk_in)
+    out_inj = torch.empty_like(ref_inj)
+
+    @cute.kernel
+    def k(
+        hi: Int64,
+        ho: Int64,
+        bo: Int64,
+        pi: Int64,
+        nw: Int64,
+        wd: Int64,
+        wu: Int64,
+        xn: Int64,
+        lw: Int64,
+        io: Int64,
+        bi: Int64,
+        sy: Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        phase = barrier_init(sy)
+        run_hc_stage(
+            hi,
+            ho,
+            bo,
+            pi,
+            nw,
+            wd,
+            wu,
+            xn,
+            lw,
+            io,
+            bi,
+            sy,
+            phase,
+            sf,
+            bidx,
+            tidx,
+            num_tokens,
+            num_blocks,
+            True,
+            True,
+            True,
+        )
+
+    @cute.jit
+    def ll(
+        hi: Int64,
+        ho: Int64,
+        bo: Int64,
+        pi: Int64,
+        nw: Int64,
+        wd: Int64,
+        wu: Int64,
+        xn: Int64,
+        lw: Int64,
+        io: Int64,
+        bi: Int64,
+        sy: Int64,
+        st: CUstream,
+    ):
+        k(hi, ho, bo, pi, nw, wd, wu, xn, lw, io, bi, sy).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(h.data_ptr()),
+        Int64(out_h.data_ptr()),
+        Int64(blk.data_ptr()),
+        Int64(inj.data_ptr()),
+        Int64(norm_w.data_ptr()),
+        Int64(w_down.data_ptr()),
+        Int64(w_up.data_ptr()),
+        Int64(scratch.data_ptr() + lay.xn_off),
+        Int64(scratch.data_ptr() + lay.low_off),
+        Int64(out_inj.data_ptr()),
+        Int64(out_blk_in.data_ptr()),
+        Int64(sync.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    assert sync[2].item() == 0
+    assert (out_h.float() - ref_h.float()).abs().max().item() <= 1e-2
+    assert (out_inj.float() - ref_inj.float()).abs().max().item() <= 2e-2
+    assert (out_blk_in.float() - ref_blk_in.float()).abs().max().item() <= 2e-2
+
+
+@pytest.mark.parametrize(
+    "num_tokens,tp_size", [(1, 1), (4, 1), (1, 2), (4, 2), (1, 4), (4, 4), (1, 8)]
+)
+def test_sm90_moe_stage_parity(num_tokens: int, tp_size: int):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.moe import (
+        run_moe_stage,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.sync import (
+        SYNC_STATE_U64S,
+        barrier_init,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(1 + tp_size)
+
+    moe_inter = C.MOE_INTER // tp_size
+    x = torch.randn(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.5
+    w_gate = torch.randn(C.N_EXPERTS, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.05
+    w_sh_gate = torch.randn(1, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.05
+    w13 = (
+        torch.randn(
+            C.N_EXPERTS, 2 * moe_inter, C.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
+        * 0.02
+    )
+    w2 = (
+        torch.randn(C.N_EXPERTS, C.HIDDEN, moe_inter, dtype=torch.bfloat16, device=dev)
+        * 0.02
+    )
+    w_sh13 = (
+        torch.randn(2 * moe_inter, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    )
+    w_sh2 = torch.randn(C.HIDDEN, moe_inter, dtype=torch.bfloat16, device=dev) * 0.02
+
+    logits = F.linear(x, w_gate)
+    probs = torch.softmax(logits.float(), dim=-1)
+    topk_w, topk_ids = torch.topk(probs, k=C.TOPK, dim=-1)
+    topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
+    ref = torch.zeros_like(x, dtype=torch.float32)
+    for t in range(num_tokens):
+        xt = x[t : t + 1]
+        for k in range(C.TOPK):
+            eid = topk_ids[t, k].item()
+            g, u = F.linear(xt, w13[eid]).chunk(2, dim=-1)
+            mid = (F.silu(g.float()) * u.float()).to(torch.bfloat16)
+            ref[t] += topk_w[t, k] * F.linear(mid, w2[eid])[0].float()
+        sg, su = F.linear(xt, w_sh13).chunk(2, dim=-1)
+        sh_mid = (F.silu(sg.float()) * su.float()).to(torch.bfloat16)
+        sh_gate = torch.sigmoid(F.linear(xt, w_sh_gate).float())
+        ref[t] += sh_gate[0, 0] * F.linear(sh_mid, w_sh2)[0].float()
+    ref = ref.to(torch.bfloat16)
+
+    lay = compute_scratch_layout(num_tokens)
+    sc = torch.empty(lay.total_bytes, dtype=torch.uint8, device=dev)
+    sync = torch.zeros(SYNC_STATE_U64S, dtype=torch.int64, device=dev)
+    sync[3] = C.DEFAULT_DEADLINE_NS
+    out = torch.empty_like(x)
+
+    @cute.kernel
+    def k(
+        xa: Int64,
+        wg: Int64,
+        wsg: Int64,
+        w13a: Int64,
+        w2a: Int64,
+        ws13: Int64,
+        ws2: Int64,
+        s: Int64,
+        o: Int64,
+        sy: Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        si = al.allocate_tensor(Int32, cute.make_layout((512,)), byte_alignment=16)
+        phase = barrier_init(sy)
+        run_moe_stage(
+            xa,
+            wg,
+            wsg,
+            w13a,
+            w2a,
+            ws13,
+            ws2,
+            s + Int64(lay.router_logits_off),
+            s + Int64(lay.shared_gate_off),
+            s + Int64(lay.unique_experts_off),
+            s + Int64(lay.num_unique_off),
+            s + Int64(lay.slot_row_mask_off),
+            s + Int64(lay.slot_row_weight_off),
+            s + Int64(lay.moe_mid_off),
+            s + Int64(lay.moe_acc_off),
+            o,
+            sy,
+            phase,
+            sf,
+            si,
+            bidx,
+            tidx,
+            num_tokens,
+            num_blocks,
+            True,
+            tp_size,
+        )
+
+    @cute.jit
+    def ll(
+        xa: Int64,
+        wg: Int64,
+        wsg: Int64,
+        w13a: Int64,
+        w2a: Int64,
+        ws13: Int64,
+        ws2: Int64,
+        s: Int64,
+        o: Int64,
+        sy: Int64,
+        st: CUstream,
+    ):
+        k(xa, wg, wsg, w13a, w2a, ws13, ws2, s, o, sy).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(w_gate.data_ptr()),
+        Int64(w_sh_gate.data_ptr()),
+        Int64(w13.data_ptr()),
+        Int64(w2.data_ptr()),
+        Int64(w_sh13.data_ptr()),
+        Int64(w_sh2.data_ptr()),
+        Int64(sc.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(sync.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    assert sync[2].item() == 0
+    max_err = (out.float() - ref.float()).abs().max().item()
+    assert max_err <= 2e-2
+
+
+@pytest.mark.parametrize(
+    "nreq,ntok,tp_size",
+    [(1, 1, 1), (4, 1, 1), (1, 4, 1), (1, 1, 2), (4, 1, 2), (1, 1, 4), (4, 1, 8)],
+)
+def test_sm90_gdn_stage_parity(nreq: int, ntok: int, tp_size: int):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.gdn import (
+        run_gdn_stage,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.sync import (
+        SYNC_STATE_U64S,
+        barrier_init,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(7 + nreq + ntok + tp_size)
+
+    M = nreq * ntok
+    is_spec = ntok > 1
+    conv_len = (C.GDN_CONV_K - 1) + (ntok - 1)
+    gdn_hk = C.GDN_HK // tp_size
+    gdn_hv = C.GDN_HV // tp_size
+    gdn_key_dim = C.GDN_KEY_DIM // tp_size
+    gdn_val_dim = C.GDN_VAL_DIM // tp_size
+    gdn_conv_dim = C.GDN_CONV_DIM // tp_size
+    gdn_qkvz = C.GDN_QKVZ // tp_size
+
+    x = torch.randn(M, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.3
+    w_qkvz = torch.randn(gdn_qkvz, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    w_ba = torch.randn(2 * gdn_hv, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    conv_w = (
+        torch.randn(gdn_conv_dim, C.GDN_CONV_K, dtype=torch.bfloat16, device=dev) * 0.2
+    )
+    a_log = torch.randn(gdn_hv, dtype=torch.float32, device=dev) * 0.5
+    dt_bias = torch.randn(gdn_hv, dtype=torch.float32, device=dev) * 0.2
+    norm_w = torch.randn(C.GDN_DV, dtype=torch.float32, device=dev) * 0.5 + 1.0
+    w_out = torch.randn(C.HIDDEN, gdn_val_dim, dtype=torch.bfloat16, device=dev) * 0.02
+
+    num_slots = M + 4
+    conv_state = (
+        torch.randn(num_slots, conv_len, gdn_conv_dim, dtype=torch.bfloat16, device=dev)
+        * 0.2
+    )
+    ssm_state = (
+        torch.randn(
+            num_slots, gdn_hv, C.GDN_DV, C.GDN_DK, dtype=torch.bfloat16, device=dev
+        )
+        * 0.1
+    )
+    sidx = torch.arange(1, 1 + M, dtype=torch.int32, device=dev).view(nreq, ntok)
+    nacc = torch.randint(1, ntok + 1, (nreq,), dtype=torch.int32, device=dev)
+
+    # Eager reference
+    qkvz = F.linear(x, w_qkvz)
+    ba = F.linear(x, w_ba)
+    qkv = qkvz[:, :gdn_conv_dim].clone()
+    z = qkvz[:, gdn_conv_dim:].view(M, gdn_hv, C.GDN_DV)
+    b_all, a_all = ba.chunk(2, dim=-1)
+    ref_cs = conv_state.clone()
+    ref_ss = ssm_state.clone()
+    gdn_out = torch.empty(M, gdn_hv, C.GDN_DV, dtype=torch.bfloat16, device=dev)
+    for r in range(nreq):
+        slot0 = sidx[r, 0].item()
+        win_off = (nacc[r].item() - 1) if is_spec else 0
+        h0, h1, h2 = (
+            ref_cs[slot0, win_off].float(),
+            ref_cs[slot0, win_off + 1].float(),
+            ref_cs[slot0, win_off + 2].float(),
+        )
+        if is_spec:
+            ref_cs[slot0, 0] = h1.to(torch.bfloat16)
+            ref_cs[slot0, 1] = h2.to(torch.bfloat16)
+        H = ref_ss[sidx[r, win_off].item()].float()
+        for step in range(ntok):
+            t = r * ntok + step
+            xc = qkv[t].float()
+            y = (
+                conv_w[:, 0].float() * h0
+                + conv_w[:, 1].float() * h1
+                + conv_w[:, 2].float() * h2
+                + conv_w[:, 3].float() * xc
+            )
+            y = F.silu(y).to(torch.bfloat16)
+            if is_spec:
+                ref_cs[slot0, 2 + step] = xc.to(torch.bfloat16)
+            h0, h1, h2 = h1, h2, xc
+            q = y[:gdn_key_dim].view(gdn_hk, C.GDN_DK).float()
+            k = y[gdn_key_dim : 2 * gdn_key_dim].view(gdn_hk, C.GDN_DK).float()
+            v = y[2 * gdn_key_dim :].view(gdn_hv, C.GDN_DV).float()
+            q = (
+                q
+                * torch.rsqrt((q * q).sum(-1, keepdim=True) + C.EPS)
+                * (C.GDN_DK**-0.5)
+            ).repeat_interleave(2, 0)
+            k = (
+                k * torch.rsqrt((k * k).sum(-1, keepdim=True) + C.EPS)
+            ).repeat_interleave(2, 0)
+            sp = F.softplus(
+                a_all[t].float() + dt_bias.float(), beta=1.0, threshold=20.0
+            )
+            decay = torch.exp(-torch.exp(a_log.float()) * sp).view(gdn_hv, 1, 1)
+            beta = torch.sigmoid(b_all[t].float()).view(gdn_hv, 1)
+            H = H * decay
+            v_err = (v - (H * k[:, None, :]).sum(-1)) * beta
+            H = H + v_err[:, :, None] * k[:, None, :]
+            o = (H * q[:, None, :]).sum(-1).to(torch.bfloat16).float()
+            ref_ss[sidx[r, step].item()] = H.to(torch.bfloat16)
+            rrms = torch.rsqrt((o * o).mean(-1, keepdim=True) + C.EPS)
+            gdn_out[t] = (o * rrms * norm_w.float() * torch.sigmoid(z[t].float())).to(
+                torch.bfloat16
+            )
+        if not is_spec:
+            ref_cs[slot0, 0] = h0.to(torch.bfloat16)
+            ref_cs[slot0, 1] = h1.to(torch.bfloat16)
+            ref_cs[slot0, 2] = h2.to(torch.bfloat16)
+    ref_out = F.linear(gdn_out.view(M, gdn_val_dim), w_out)
+
+    cs_mono = conv_state.clone()
+    ss_mono = ssm_state.clone()
+    out_mono = torch.empty_like(x)
+    lay = compute_scratch_layout(M)
+    sc = torch.empty(lay.total_bytes, dtype=torch.uint8, device=dev)
+    sync = torch.zeros(SYNC_STATE_U64S, dtype=torch.int64, device=dev)
+    sync[3] = C.DEFAULT_DEADLINE_NS
+
+    @cute.kernel
+    def k(
+        xa: Int64,
+        wq: Int64,
+        wba: Int64,
+        cw: Int64,
+        alog: Int64,
+        dtb: Int64,
+        nw: Int64,
+        wo: Int64,
+        cs_a: Int64,
+        ss_a: Int64,
+        si: Int64,
+        na: Int64,
+        s: Int64,
+        o: Int64,
+        sy: Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        phase = barrier_init(sy)
+        run_gdn_stage(
+            xa,
+            wq,
+            wba,
+            cw,
+            alog,
+            dtb,
+            nw,
+            wo,
+            cs_a,
+            ss_a,
+            si,
+            na,
+            s + Int64(lay.qkvz_off),
+            s + Int64(lay.ba_off),
+            s + Int64(lay.gdn_out_off),
+            o,
+            sy,
+            phase,
+            sf,
+            bidx,
+            tidx,
+            nreq,
+            ntok,
+            num_blocks,
+            conv_len * gdn_conv_dim,
+            1,
+            gdn_conv_dim,
+            gdn_hv * C.GDN_DV * C.GDN_DK,
+            ntok,
+            True,
+            is_spec,
+            True,
+            tp_size,
+        )
+
+    @cute.jit
+    def ll(
+        xa: Int64,
+        wq: Int64,
+        wba: Int64,
+        cw: Int64,
+        alog: Int64,
+        dtb: Int64,
+        nw: Int64,
+        wo: Int64,
+        cs_a: Int64,
+        ss_a: Int64,
+        si: Int64,
+        na: Int64,
+        s: Int64,
+        o: Int64,
+        sy: Int64,
+        st: CUstream,
+    ):
+        k(xa, wq, wba, cw, alog, dtb, nw, wo, cs_a, ss_a, si, na, s, o, sy).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(w_qkvz.data_ptr()),
+        Int64(w_ba.data_ptr()),
+        Int64(conv_w.data_ptr()),
+        Int64(a_log.data_ptr()),
+        Int64(dt_bias.data_ptr()),
+        Int64(norm_w.data_ptr()),
+        Int64(w_out.data_ptr()),
+        Int64(cs_mono.data_ptr()),
+        Int64(ss_mono.data_ptr()),
+        Int64(sidx.data_ptr()),
+        Int64(nacc.data_ptr()),
+        Int64(sc.data_ptr()),
+        Int64(out_mono.data_ptr()),
+        Int64(sync.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    assert sync[2].item() == 0
+    assert (out_mono.float() - ref_out.float()).abs().max().item() <= 2e-2
+    assert (cs_mono.float() - ref_cs.float()).abs().max().item() <= 2e-2
+    assert (ss_mono.float() - ref_ss.float()).abs().max().item() <= 2e-2

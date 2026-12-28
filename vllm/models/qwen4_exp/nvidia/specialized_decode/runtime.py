@@ -1,0 +1,669 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""vLLM runtime for the NVIDIA SM90 Qwen4-35B-A3B monokernel (`--monokernel`).
+
+Collapses the 30 GDN layers, 40 MoE blocks (routed + shared), and 81 HyperConnection
+modules of a pure decode or uniform MTP-verify step (`num_tokens <= MAX_T`) into 12
+persistent SM90 CuTe-DSL launches (`2 CTAs/SM x 512 threads`), while keeping the
+embedding, PLE block, and 10 QSA sparse-attention modules in stock vLLM inside the
+same FULL CUDA graph.
+
+Zero extra weight copies for the 256 routed experts: `w13_weight` and `w2_weight`
+are read directly in-place from vLLM's FusedMoE parameters.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+import torch
+
+from vllm.logger import init_logger
+
+from .mono import config as C
+from .mono.kernel import PTRS_PER_LAYER
+from .mono.p2p import SM90P2PComm
+from .mono.runner import LaunchKey, SM90MonoRunner
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class _LaunchSpec:
+    """One persistent launch in the 40-layer Qwen4-35B-A3B split plan."""
+
+    lead_qsa: int | None  # QSA layer whose (mlp_hc -> MoE) opens this launch
+    gdn_layers: tuple[int, ...]  # Consecutive GDN layers in this launch
+    trail_qsa: int | None  # Next QSA layer whose attn_hc closes this launch
+    final_mix: bool = False  # Ends with model-level hyper_connection_mixer
+
+
+def _build_split_plan(
+    layer_types: list[str], ple_layers: set[int]
+) -> list[_LaunchSpec]:
+    """Partition Qwen4-35B-A3B layers into persistent launches:
+    `[0] [1,2|3] [3|4,5,6|7] ... [35|36,37,38|39] [39+final]`."""
+    n = len(layer_types)
+    specs: list[_LaunchSpec] = []
+    i = 0
+    while i < n:
+        lead_qsa: int | None = None
+        if layer_types[i] != "linear_attention":
+            lead_qsa = i
+            i += 1
+        gdns: list[int] = []
+        while i < n and layer_types[i] == "linear_attention":
+            if gdns and i in ple_layers:
+                # PLE materializes `h` before layer `i`; end current launch first.
+                break
+            if lead_qsa is not None and i in ple_layers:
+                break
+            gdns.append(i)
+            i += 1
+        trail_qsa: int | None = None
+        if i < n and layer_types[i] != "linear_attention" and i not in ple_layers:
+            trail_qsa = i
+        final_mix = i == n
+        specs.append(
+            _LaunchSpec(
+                lead_qsa=lead_qsa,
+                gdn_layers=tuple(gdns),
+                trail_qsa=trail_qsa,
+                final_mix=final_mix,
+            )
+        )
+    return specs
+
+
+def unsupported(vllm_config: VllmConfig) -> list[str]:
+    """Reasons `--monokernel` cannot run on this NVIDIA deployment (empty = OK)."""
+    from vllm.platforms import current_platform
+
+    reasons: list[str] = []
+    pc, mc, cc = (
+        vllm_config.parallel_config,
+        vllm_config.model_config,
+        vllm_config.cache_config,
+    )
+    if not current_platform.is_cuda():
+        reasons.append("not CUDA")
+    elif not current_platform.is_device_capability(90):
+        cap = current_platform.get_device_capability()
+        reasons.append(f"compute capability {cap} (SM90 Hopper only)")
+    try:
+        import cutlass.cute  # noqa: F401
+    except ImportError:
+        reasons.append("cutlass.cute (CuTe-DSL) is not installed")
+
+    if pc.tensor_parallel_size not in (1, 2, 4, 8):
+        reasons.append(
+            f"tensor parallel size {pc.tensor_parallel_size} (supported: 1, 2, 4, 8)"
+        )
+    for what, size in (
+        ("pipeline", pc.pipeline_parallel_size),
+        ("data", pc.data_parallel_size),
+    ):
+        if size != 1:
+            reasons.append(f"{what} parallel size {size}")
+    if pc.enable_expert_parallel:
+        reasons.append("expert parallelism")
+    if getattr(pc, "use_sequence_parallel_moe", False):
+        reasons.append("sequence-parallel MoE / HC")
+    if getattr(cc, "use_replayssm", False):
+        reasons.append("ReplaySSM")
+    if mc.dtype != torch.bfloat16:
+        reasons.append(f"model dtype {mc.dtype} (requires bfloat16)")
+    if vllm_config.quant_config is not None:
+        reasons.append(
+            f"quantization {vllm_config.quant_config.get_name()} (BF16 only)"
+        )
+    if vllm_config.lora_config is not None:
+        reasons.append("LoRA")
+
+    spec = vllm_config.speculative_config
+    if spec is not None:
+        if spec.method != "mtp":
+            reasons.append(f"speculative method {spec.method}")
+        elif spec.num_speculative_tokens + 1 > C.MAX_L:
+            reasons.append(
+                f"{spec.num_speculative_tokens} speculative tokens (max {C.MAX_L - 1})"
+            )
+
+    t = mc.hf_text_config
+    expected = {
+        "hidden_size": C.HIDDEN,
+        "hc_count": C.HC,
+        "hc_lowrank": C.HC_LOWRANK,
+        "linear_num_value_heads": C.GDN_HV,
+        "linear_num_key_heads": C.GDN_HK,
+        "linear_key_head_dim": C.GDN_DK,
+        "linear_value_head_dim": C.GDN_DV,
+        "linear_conv_kernel_dim": C.GDN_CONV_K,
+        "num_experts": C.N_EXPERTS,
+        "num_experts_per_tok": C.TOPK,
+        "moe_intermediate_size": C.MOE_INTER,
+        "shared_expert_intermediate_size": C.MOE_INTER,
+    }
+    for attr, want in expected.items():
+        got = getattr(t, attr, None)
+        if got != want:
+            reasons.append(f"{attr}={got} (expected {want})")
+    return reasons
+
+
+def _routed_experts(experts):
+    return getattr(experts, "routed_experts", experts)
+
+
+class SM90MonoDecode:
+    """NVIDIA SM90 persistent monokernel executor for one `Qwen4ExpModel`."""
+
+    def __init__(self, model, vllm_config: VllmConfig) -> None:
+        self.model = model
+        self.vllm_config = vllm_config
+        t = vllm_config.model_config.hf_text_config
+        spec = vllm_config.speculative_config
+        self.L = 1 if spec is None else spec.num_speculative_tokens + 1
+        self.max_reqs = min(C.MAX_R, C.MAX_T // self.L)
+        self.ple_layers = {i - 1 for i in (t.ple_layer_ids or [])}
+        self.specs = _build_split_plan(list(t.layer_types), self.ple_layers)
+        self.first_gdn_layer = next(
+            i for i, k in enumerate(t.layer_types) if k == "linear_attention"
+        )
+        self.gate_sigmoid = getattr(t, "output_gate_type", "silu") == "sigmoid"
+
+        self.runner: SM90MonoRunner | None = None
+        self.p2p: SM90P2PComm | None = None
+        self.tp_size: int = 1
+        self.tp_rank: int = 0
+        # Keep small FP32/contiguous parameter views alive for the lifetime of the model
+        self._aux_tensors: list[torch.Tensor] = []
+        self._layer_static_ptrs: dict[int, list[int]] = {}
+        self._final_mix_ptrs: list[int] = []
+        self._tables: list[torch.Tensor] = []
+        self._cache_key: tuple | None = None
+        self._kv_group_rep: dict[int, int] = {}
+        self._conv_strides: tuple[int, int, int] | None = None
+        self._ssm_stride: int = 0
+        self._ssm_bf16: bool = True
+
+        # Fixed CUDA-graph-safe working buffers
+        self.h_buf: torch.Tensor | None = None
+        self.blk_buf: torch.Tensor | None = None
+        self.inj_buf: torch.Tensor | None = None
+        self.sample_out: torch.Tensor | None = None
+        self.sidx: torch.Tensor | None = None
+        self.nacc: torch.Tensor | None = None
+
+    def _keep_contiguous(
+        self, t: torch.Tensor, dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        out = t.detach()
+        if dtype is not None and out.dtype != dtype:
+            out = out.to(dtype)
+        if not out.is_contiguous():
+            out = out.contiguous()
+        if out is not t:
+            self._aux_tensors.append(out)
+        return out
+
+    def build(self) -> None:
+        """Capture weight pointers, setup NVLink P2P (TP>1), and allocate buffers."""
+        from vllm.distributed.parallel_state import get_tp_group
+
+        layers = self.model.layers
+        dev = next(p.device for p in self.model.parameters() if p.is_cuda)
+        tp_group = get_tp_group()
+        self.tp_size = tp_group.world_size
+        self.tp_rank = tp_group.rank_in_group
+        tp = self.tp_size
+
+        self.runner = SM90MonoRunner(dev, ctas_per_sm=2)
+        if tp > 1:
+            self.p2p = SM90P2PComm(tp_group.cpu_group, dev)
+        else:
+            self.p2p = None
+
+        self._aux_tensors.clear()
+        self._layer_static_ptrs.clear()
+
+        moe_inter_local = C.MOE_INTER // tp
+        gdn_qkvz_local = C.GDN_QKVZ // tp
+        gdn_ba_local = (2 * C.GDN_HV) // tp
+        gdn_conv_local = C.GDN_CONV_DIM // tp
+        gdn_hv_local = C.GDN_HV // tp
+        gdn_val_local = C.GDN_VAL_DIM // tp
+
+        for i, layer in enumerate(layers):
+            row = [0] * PTRS_PER_LAYER
+            # 0..2: attn_hc
+            ahc = layer.attn_hyper_connection
+            t0 = self._keep_contiguous(ahc.hc_norm.weight)
+            t1 = self._keep_contiguous(ahc.input_mix_weight_down_block_inject.weight)
+            t2 = self._keep_contiguous(ahc.input_mix_weight_up.weight)
+            assert t0.numel() == C.HC_DIM, f"ahc norm {t0.shape}"
+            assert t1.shape[0] >= C.HC_LOWRANK + C.HC and t1.shape[1] == C.HC_DIM, (
+                f"ahc down {t1.shape}"
+            )
+            assert tuple(t2.shape) == (C.HC_DIM, C.HC_LOWRANK), f"ahc up {t2.shape}"
+            row[0], row[1], row[2] = t0.data_ptr(), t1.data_ptr(), t2.data_ptr()
+
+            # 3..9: gdn weights (10..11 filled by _bind() once KV caches exist)
+            if layer.layer_type == "linear_attention":
+                att = layer.linear_attn
+                g3 = self._keep_contiguous(att.in_proj_qkvz.weight)
+                g4 = self._keep_contiguous(att.in_proj_ba.weight)
+                g5 = self._keep_contiguous(att.conv1d.weight.squeeze(1), torch.bfloat16)
+                g6 = self._keep_contiguous(att.A_log, torch.float32)
+                g7 = self._keep_contiguous(att.dt_bias, torch.float32)
+                g8 = self._keep_contiguous(att.norm.weight, torch.float32)
+                g9 = self._keep_contiguous(att.out_proj.weight)
+                assert tuple(g3.shape) == (gdn_qkvz_local, C.HIDDEN), f"qkvz {g3.shape}"
+                assert tuple(g4.shape) == (gdn_ba_local, C.HIDDEN), f"ba {g4.shape}"
+                assert tuple(g5.shape) == (gdn_conv_local, C.GDN_CONV_K), (
+                    f"conv {g5.shape}"
+                )
+                assert tuple(g6.shape) == (gdn_hv_local,), f"A_log {g6.shape}"
+                assert tuple(g7.shape) == (gdn_hv_local,), f"dt_bias {g7.shape}"
+                assert tuple(g8.shape) == (C.GDN_DV,), f"gdn norm {g8.shape}"
+                assert tuple(g9.shape) == (C.HIDDEN, gdn_val_local), (
+                    f"out_proj {g9.shape}"
+                )
+                row[3], row[4], row[5] = g3.data_ptr(), g4.data_ptr(), g5.data_ptr()
+                row[6], row[7], row[8], row[9] = (
+                    g6.data_ptr(),
+                    g7.data_ptr(),
+                    g8.data_ptr(),
+                    g9.data_ptr(),
+                )
+
+            # 12..14: mlp_hc
+            mhc = layer.mlp_hyper_connection
+            m0 = self._keep_contiguous(mhc.hc_norm.weight)
+            m1 = self._keep_contiguous(mhc.input_mix_weight_down_block_inject.weight)
+            m2 = self._keep_contiguous(mhc.input_mix_weight_up.weight)
+            assert m0.numel() == C.HC_DIM, f"mhc norm {m0.shape}"
+            assert m1.shape[0] >= C.HC_LOWRANK + C.HC and m1.shape[1] == C.HC_DIM, (
+                f"mhc down {m1.shape}"
+            )
+            assert tuple(m2.shape) == (C.HC_DIM, C.HC_LOWRANK), f"mhc up {m2.shape}"
+            row[12], row[13], row[14] = m0.data_ptr(), m1.data_ptr(), m2.data_ptr()
+
+            # 15..20: moe (w13 & w2 read strictly IN-PLACE!)
+            mlp = layer.mlp
+            experts = _routed_experts(mlp.experts)
+            w13 = experts.w13_weight.data
+            w2 = experts.w2_weight.data
+            if not (w13.is_contiguous() and w2.is_contiguous()):
+                raise ValueError(
+                    f"SM90 monokernel requires contiguous w13/w2 on layer {i}"
+                )
+            assert w13.shape[0] >= C.N_EXPERTS and tuple(w13.shape[1:]) == (
+                2 * moe_inter_local,
+                C.HIDDEN,
+            ), f"w13 {w13.shape}"
+            assert w2.shape[0] >= C.N_EXPERTS and tuple(w2.shape[1:]) == (
+                C.HIDDEN,
+                moe_inter_local,
+            ), f"w2 {w2.shape}"
+            wg = self._keep_contiguous(mlp.gate.weight, torch.bfloat16)
+            wsg = self._keep_contiguous(mlp.shared_expert_gate.weight, torch.bfloat16)
+            assert tuple(wg.shape) == (C.N_EXPERTS, C.HIDDEN), f"gate {wg.shape}"
+            assert wsg.shape[0] >= 1 and wsg.shape[1] == C.HIDDEN, (
+                f"sh_gate {wsg.shape}"
+            )
+            row[15] = wg.data_ptr()
+            row[16] = wsg.data_ptr()
+            row[17] = w13.data_ptr()
+            row[18] = w2.data_ptr()
+            if mlp.shared_expert is not None:
+                wsh13 = self._keep_contiguous(
+                    mlp.shared_expert.gate_up_proj.weight, torch.bfloat16
+                )
+                wsh2 = self._keep_contiguous(
+                    mlp.shared_expert.down_proj.weight, torch.bfloat16
+                )
+                assert tuple(wsh13.shape) == (2 * moe_inter_local, C.HIDDEN), (
+                    f"sh13 {wsh13.shape}"
+                )
+                assert tuple(wsh2.shape) == (C.HIDDEN, moe_inter_local), (
+                    f"sh2 {wsh2.shape}"
+                )
+                row[19] = wsh13.data_ptr()
+                row[20] = wsh2.data_ptr()
+            else:
+                row[19] = w13[C.N_EXPERTS].data_ptr()
+                row[20] = w2[C.N_EXPERTS].data_ptr()
+
+            self._layer_static_ptrs[i] = row
+
+        # Final mixer pointers
+        fm = self.model.hyper_connection_mixer
+        assert fm is not None
+        f_row = [0] * PTRS_PER_LAYER
+        f_row[0] = self._keep_contiguous(fm.hc_norm.weight).data_ptr()
+        f_row[1] = self._keep_contiguous(fm.input_mix_weight_down.weight).data_ptr()
+        f_row[2] = self._keep_contiguous(fm.input_mix_weight_up.weight).data_ptr()
+        self._final_mix_ptrs = f_row
+
+        # Fixed working buffers (tiny: < 1 MB total!)
+        self.h_buf = torch.empty(2, C.MAX_T, C.HC_DIM, dtype=torch.bfloat16, device=dev)
+        self.blk_buf = torch.empty(
+            2, C.MAX_T, C.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
+        self.inj_buf = torch.empty(2, C.MAX_T, C.HC, dtype=torch.bfloat16, device=dev)
+        self.sample_out = torch.empty(
+            C.MAX_T, C.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
+        # Up to num_gdn_layers KV-cache groups (Qwen4-35B-A3B has 3 GDN groups)
+        n_gdn_total = sum(1 for lyr in layers if lyr.layer_type == "linear_attention")
+        self.sidx = torch.zeros(
+            n_gdn_total, C.MAX_R, self.L, dtype=torch.int32, device=dev
+        )
+        self.nacc = torch.ones(C.MAX_R, dtype=torch.int32, device=dev)
+
+        logger.info(
+            "Qwen4 SM90 monokernel ready (TP=%d, rank=%d, NVLink P2P=%s): "
+            "%d launches (%d CTAs = %dx%d SMs), up to %d reqs x %d tok, "
+            "zero extra expert weight copies.",
+            self.tp_size,
+            self.tp_rank,
+            self.p2p is not None,
+            len(self.specs),
+            self.runner.num_blocks,
+            self.runner.ctas_per_sm,
+            self.runner.num_sms,
+            self.max_reqs,
+            self.L,
+        )
+
+    def _caches_unbound(self) -> bool:
+        kv = self.model.layers[self.first_gdn_layer].linear_attn.kv_cache
+        return not kv or kv[0].numel() == 0
+
+    def _bind_caches(self, md: dict) -> None:
+        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+        caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        group_ids: dict[int, int] = {}
+        layer_to_group: dict[int, int] = {}
+        group_rep: dict[int, int] = {}
+        for i, layer in enumerate(self.model.layers):
+            if layer.layer_type != "linear_attention":
+                continue
+            kv = layer.linear_attn.kv_cache
+            conv = kv[0] if is_conv_state_dim_first() else kv[0].transpose(-1, -2)
+            caches[i] = (conv, kv[1])
+            mid = id(md[layer.linear_attn.prefix])
+            gid = group_ids.setdefault(mid, len(group_ids))
+            layer_to_group[i] = gid
+            group_rep.setdefault(gid, i)
+
+        key = (
+            tuple((c.data_ptr(), s.data_ptr()) for c, s in caches.values()),
+            tuple(layer_to_group.items()),
+        )
+        if key == self._cache_key:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "SM90 monokernel _bind_caches called inside CUDA graph capture"
+            )
+
+        conv0, ssm0 = next(iter(caches.values()))
+        self._conv_strides = (conv0.stride(0), conv0.stride(1), conv0.stride(2))
+        self._ssm_stride = ssm0.stride(0)
+        self._ssm_bf16 = ssm0.dtype == torch.bfloat16
+        self._kv_group_rep = group_rep
+
+        assert self.runner is not None and self.sidx is not None
+        dev = self.runner.device
+        tables: list[torch.Tensor] = []
+        for spec in self.specs:
+            rows: list[list[int]] = []
+            if spec.lead_qsa is not None:
+                rows.append(list(self._layer_static_ptrs[spec.lead_qsa]))
+            for gi in spec.gdn_layers:
+                r = list(self._layer_static_ptrs[gi])
+                c, s = caches[gi]
+                r[10] = c.data_ptr()
+                r[11] = s.data_ptr()
+                r[21] = self.sidx[layer_to_group[gi]].data_ptr()
+                rows.append(r)
+            if spec.trail_qsa is not None:
+                rows.append(list(self._layer_static_ptrs[spec.trail_qsa]))
+            elif spec.final_mix:
+                rows.append(list(self._final_mix_ptrs))
+            tables.append(torch.tensor(rows, dtype=torch.int64, device=dev))
+
+        self._tables = tables
+        self._cache_key = key
+
+    def _launch_key(self, spec: _LaunchSpec, nreq: int) -> LaunchKey:
+        assert self._conv_strides is not None and self.sidx is not None
+        return LaunchKey(
+            nreq=nreq,
+            ntok=self.L,
+            lead_moe=spec.lead_qsa is not None,
+            lead_combine=False,
+            trail_mix=spec.trail_qsa is not None,
+            final_mix=spec.final_mix,
+            conv_slot_stride=self._conv_strides[0],
+            conv_ch_stride=self._conv_strides[1],
+            conv_win_stride=self._conv_strides[2],
+            ssm_slot_stride=self._ssm_stride,
+            sidx_row_stride=self.sidx.stride(1),
+            ssm_bf16=self._ssm_bf16,
+            gate_sigmoid=self.gate_sigmoid,
+            tp_size=self.tp_size,
+        )
+
+    def _capture_warmup(self) -> bool:
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+        from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+        ctx = get_forward_context()
+        if (
+            ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or ctx.is_padding is None
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        with gpu_sync_allowed():
+            return bool(ctx.is_padding.all())
+
+    def try_forward(
+        self,
+        *,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Run the SM90 persistent monokernel if step qualifies, else None."""
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+
+        if self.runner is None or not is_forward_context_available():
+            return None
+        ctx = get_forward_context()
+        if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return None
+        md = ctx.attn_metadata
+        if not isinstance(md, dict):
+            return None
+
+        g0 = self.model.layers[self.first_gdn_layer].linear_attn
+        m = cast("GDNAttentionMetadata | None", md.get(g0.prefix))
+        if m is None or m.num_prefills:
+            return None
+        rows = positions.shape[-1]
+        if rows % self.L:
+            return None
+        R = rows // self.L
+        if not (1 <= R <= self.max_reqs):
+            return None
+        if self.L > 1:
+            si, acc = m.spec_state_indices_tensor, m.num_accepted_tokens
+            if (
+                m.num_decodes
+                or not 1 <= m.num_spec_decodes <= R
+                or m.num_spec_decode_tokens != m.num_spec_decodes * self.L
+                or si is None
+                or tuple(si.shape) != (R, self.L)
+                or acc is None
+                or acc.shape[0] != R
+            ):
+                return None
+        else:
+            si = m.non_spec_state_indices_tensor
+            acc = None
+            if (
+                m.num_spec_decodes
+                or not 1 <= m.num_decodes <= R
+                or si is None
+                or tuple(si.shape) != (R,)
+            ):
+                return None
+
+        if self._caches_unbound():
+            return None
+
+        self._bind_caches(md)
+
+        assert (
+            self.h_buf is not None
+            and self.blk_buf is not None
+            and self.inj_buf is not None
+            and self.sample_out is not None
+            and self.sidx is not None
+            and self.nacc is not None
+        )
+
+        S = R * self.L
+        for gid, rep_layer in self._kv_group_rep.items():
+            mg = cast(
+                "GDNAttentionMetadata",
+                md[self.model.layers[rep_layer].linear_attn.prefix],
+            )
+            if self.L > 1:
+                assert mg.spec_state_indices_tensor is not None
+                self.sidx[gid, :R].copy_(mg.spec_state_indices_tensor)
+            else:
+                assert mg.non_spec_state_indices_tensor is not None
+                self.sidx[gid, :R, 0].copy_(mg.non_spec_state_indices_tensor)
+        if self.L > 1:
+            assert acc is not None
+            self.nacc[:R].copy_(acc)
+
+        # Embedding -> expand to 4 HC streams
+        model = self.model
+        if inputs_embeds is not None:
+            emb = inputs_embeds
+        else:
+            assert input_ids is not None
+            emb = model.embed_input_ids(input_ids)
+        h_cur = self.h_buf[0, :S]
+        h_cur.copy_(torch.cat([emb] * C.HC, dim=-1))
+        h_ping = 0
+
+        # Pre-start PLE prefetch on layer 0/1 if present
+        if model.start_layer < model.end_layer:
+            model._start_layer_ple_prefetch(
+                model.layers[model.start_layer],
+                input_ids,
+                query_start_loc,
+                ngram_context,
+            )
+
+        qsa_attn_out: torch.Tensor | None = None
+        qsa_inj: torch.Tensor | None = None
+        pending_blk: torch.Tensor | None = None
+        pending_inj: torch.Tensor | None = None
+
+        for li, spec in enumerate(self.specs):
+            # If the next GDN layer has PLE, materialize combine + run PLE first
+            if spec.gdn_layers and spec.gdn_layers[0] in self.ple_layers:
+                ple_layer = model.layers[spec.gdn_layers[0]]
+                model._start_layer_ple_prefetch(
+                    ple_layer, input_ids, query_start_loc, ngram_context
+                )
+                if pending_blk is not None:
+                    h_cur = ple_layer.attn_hyper_connection.combine(
+                        h_cur, pending_blk, pending_inj
+                    )
+                    pending_blk = pending_inj = None
+                h_cur = ple_layer.ple(h_cur, input_ids, query_start_loc, ngram_context)
+                self.h_buf[h_ping, :S].copy_(h_cur)
+                h_cur = self.h_buf[h_ping, :S]
+
+            h_next = self.h_buf[1 - h_ping, :S]
+            blk_out_dst = (
+                self.sample_out[:S] if spec.final_mix else self.blk_buf[li % 2, :S]
+            )
+            inj_out_dst = self.inj_buf[li % 2, :S]
+
+            key = self._launch_key(spec, R)
+            self.runner.launch(
+                key,
+                h_in=h_cur,
+                h_out=h_next,
+                ptrs=self._tables[li],
+                n_gdn=len(spec.gdn_layers),
+                sidx=self.sidx[0, :R],
+                nacc=self.nacc[:R],
+                blk_in_ext=qsa_attn_out,
+                inj_in_ext=qsa_inj,
+                blk_out_ext=blk_out_dst,
+                inj_out_ext=inj_out_dst,
+                peer_bases=self.p2p.peer_bases if self.p2p is not None else None,
+                tp_rank=self.tp_rank,
+            )
+
+            h_ping = 1 - h_ping
+            h_cur = h_next
+            qsa_attn_out = None
+            qsa_inj = None
+
+            if spec.trail_qsa is not None:
+                # Run vLLM's stock QSA self_attn inside the same FULL CUDA graph!
+                qsa_layer = model.layers[spec.trail_qsa]
+                qsa_attn_out = qsa_layer.self_attn(
+                    hidden_states=blk_out_dst, positions=positions
+                ).contiguous()
+                qsa_inj = inj_out_dst
+                pending_blk = None
+                pending_inj = None
+            elif not spec.final_mix:
+                pending_blk = blk_out_dst
+                pending_inj = inj_out_dst
+
+        if model._mtp_hidden_buffer is not None:
+            model._mtp_hidden_buffer[:S].copy_(h_cur)
+
+        if self._capture_warmup():
+            return None
+        return self.sample_out[:S]
+
+
+def build_specialized_decode(model, vllm_config: VllmConfig) -> SM90MonoDecode | None:
+    """Build `SM90MonoDecode` when `--monokernel` is enabled, else return None."""
+    if not vllm_config.kernel_config.monokernel:
+        return None
+    reasons = unsupported(vllm_config)
+    if reasons:
+        raise ValueError(
+            "Qwen4 SM90 --monokernel is unsupported for this deployment: "
+            + "; ".join(reasons)
+        )
+    return SM90MonoDecode(model, vllm_config)
