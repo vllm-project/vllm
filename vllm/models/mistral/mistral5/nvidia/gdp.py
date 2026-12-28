@@ -521,6 +521,41 @@ def cake_window_slots(
     return snapshot_slots, snapshot_slots.gather(1, last_accepted)[:, 0]
 
 
+_GroupWindowSlots = tuple[
+    torch.Tensor, torch.Tensor, int, tuple[torch.Tensor, torch.Tensor]
+]
+_WINDOW_SLOTS: tuple[object, list[_GroupWindowSlots]] | None = None
+
+
+def group_window_slots(
+    metadata: GDNAttentionMetadata,
+    state_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build `cake_window_slots` once per KV-cache group per forward."""
+    global _WINDOW_SLOTS
+    context = get_forward_context()
+    if _WINDOW_SLOTS is None or _WINDOW_SLOTS[0] is not context:
+        _WINDOW_SLOTS = (context, [])
+    group_indices = metadata.spec_state_indices_tensor
+    accepted = metadata.num_accepted_tokens
+    assert group_indices is not None and accepted is not None, (
+        f"Speculative windows need slots and accepted counts, got {group_indices=} "
+        f"{accepted=}"
+    )
+    num_windows = state_indices.shape[0]
+    for key_indices, key_accepted, key_windows, slots in _WINDOW_SLOTS[1]:
+        if (
+            key_indices is group_indices
+            and key_accepted is accepted
+            and key_windows == num_windows
+        ):
+            return slots
+    slots = cake_window_slots(state_indices, num_accepted_tokens)
+    _WINDOW_SLOTS[1].append((group_indices, accepted, num_windows, slots))
+    return slots
+
+
 def gated_delta_net_decode_fp32_state(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -534,6 +569,7 @@ def gated_delta_net_decode_fp32_state(
     state_indices: torch.Tensor,
     num_accepted_tokens: torch.Tensor | None,
     output: torch.Tensor,
+    window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """`gated_delta_net_decode` over a float32 `ssm_state`, in FlashInfer's Cake
     Gated DeltaProduct kernel, which applies each token's updates without
@@ -555,6 +591,8 @@ def gated_delta_net_decode_fp32_state(
             negative slots are skipped.
         num_accepted_tokens: [sequences] accepted token counts per window, or None.
         output: [tokens, heads, value_dim], written in place.
+        window_slots: optional precomputed (snapshot_slots, read_slots) from
+            `group_window_slots`, skipping the per-call `cake_window_slots`.
 
     """
     num_tokens, num_heads, key_dim = q.shape
@@ -566,6 +604,8 @@ def gated_delta_net_decode_fp32_state(
     if width == 1:
         # Decodes update their slot in place, without snapshots.
         read_slots, snapshot_slots = state_indices[:, 0], None
+    elif window_slots is not None:
+        snapshot_slots, read_slots = window_slots
     else:
         assert num_accepted_tokens is not None, "Windows need their accepted counts"
         snapshot_slots, read_slots = cake_window_slots(
@@ -1123,6 +1163,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert isinstance(weight, torch.Tensor), (
             f"Expected an unquantized decay/beta weight, got {type(weight)}"
         )
+        kv_out = window_slots = None
+        if (
+            num_accepted is not None
+            and state_indices.shape[1] in self.cake_windows
+            and num_tokens == state_indices.numel()
+        ):
+            k_out = mixed_qkv.new_empty(
+                num_tokens, self.num_householder, self.local_k_heads, self.head_k_dim
+            )
+            v_out = mixed_qkv.new_empty(
+                num_tokens, self.num_householder, self.local_v_heads, self.head_v_dim
+            )
+            kv_out = (k_out, v_out)
+            window_slots = group_window_slots(metadata, state_indices, num_accepted)
         decay, beta_logits = gdn_decode_prep(
             mixed_qkv,
             conv_state,
@@ -1135,6 +1189,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             NULL_BLOCK_ID,
             query_start_loc=conv_qsl,
             num_accepted_tokens=num_accepted,
+            kv_out=kv_out,
         )
         self._decode(
             mixed_qkv,
@@ -1144,6 +1199,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             query_start_loc,
             num_accepted,
             output[:num_tokens],
+            kv_out,
+            window_slots,
         )
 
     def _forward_core(
@@ -1286,13 +1343,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         query_start_loc: torch.Tensor,
         num_accepted_tokens: torch.Tensor | None,
         output: torch.Tensor,
+        kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """The delta rule over convolved windows of tokens, in Cake when it runs
         their width and every window is full. Ragged windows, where a proposer
         drafted fewer tokens, take FLA, which reads them from `query_start_loc`.
         Updates their slots and writes their outputs in place. `beta_logits` are
-        [tokens, heads, householder]."""
+        [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
+        update-major k and v instead of `mixed_qkv`; `window_slots` are the
+        windows' `cake_window_slots`."""
         q, k, v = self._split_qkv(mixed_qkv)
+        if kv_out is not None:
+            k, v = kv_out[0].transpose(1, 2), kv_out[1].transpose(1, 2)
         ssm_state = self.kv_cache[1]
         if (
             state_indices.shape[1] in self.cake_windows
@@ -1311,6 +1374,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 state_indices,
                 num_accepted_tokens,
                 output,
+                window_slots,
             )
             return
         g, beta = self._gates(decay, beta_logits)

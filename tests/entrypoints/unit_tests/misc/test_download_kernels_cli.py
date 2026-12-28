@@ -156,6 +156,19 @@ def test_kernel_warning_asks_only_for_kernels_published_for_the_gpu(
     assert ("Run `vllm download-kernels`" in caplog_vllm.text) == warns
 
 
+def test_download_kernels_explains_non_cuda_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm: pytest.LogCaptureFixture
+):
+    """`--torch-backend=auto` installs CPU PyTorch without an NVIDIA driver, and
+    reinstalling vLLM keeps it, so FlashInfer can be installed beside it."""
+    monkeypatch.setattr(fi.torch.version, "cuda", None)
+    monkeypatch.setattr(download_kernels, "find_spec", lambda name: object())
+    monkeypatch.setattr(subprocess, "run", pytest.fail)
+
+    assert download_kernels._download_flashinfer_kernels(dry_run=False) == 0
+    assert "is not a CUDA build" in caplog_vllm.text
+
+
 def test_download_kernels_skips_without_flashinfer(monkeypatch: pytest.MonkeyPatch):
     """Builds without FlashInfer (CPU, ROCm, XPU) have nothing to download."""
     monkeypatch.setattr(download_kernels, "find_spec", lambda name: None)
