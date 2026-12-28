@@ -71,6 +71,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
     sp_all_gather,
     sp_padding_mask,
     sp_reduce_scatter,
@@ -331,6 +332,22 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _shard_prefill_mhc(vllm_config: VllmConfig) -> bool:
+    """Whether large batches run the mHC on this rank's token shard only, while
+    the attention and the experts keep the full batch."""
+    parallel_config = vllm_config.parallel_config
+    return (
+        current_platform.is_device_capability(90)
+        and parallel_config.tensor_parallel_size == 8
+        and not parallel_config.enable_expert_parallel
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and not parallel_config.use_ubatching
+        and vllm_config.lora_config is None
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 def _shard_fused_wqa_wkv(vllm_config: VllmConfig) -> bool:
     """Whether large batches shard fused_wqa_wkv by token and all-gather the output."""
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
@@ -389,6 +406,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         run_gemm_rs: bool = False,
         mhc_stream: torch.cuda.Stream | None = None,
         fuse_mhc_all_reduce: bool = False,
+        shard_prefill_mhc: bool = False,
     ):
         super().__init__()
 
@@ -396,6 +414,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.mhc_stream = mhc_stream
         self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
+        self.shard_prefill_mhc = shard_prefill_mhc
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
 
         self.engram: Engram | None = None
@@ -424,7 +443,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
         )
-        if self.use_sequence_parallel or fuse_mhc_all_reduce:
+        if self.use_sequence_parallel or fuse_mhc_all_reduce or shard_prefill_mhc:
             self.attn.wo_b.reduce_results = False
             if run_gemm_rs:
                 # Binds only when wo_b's kernel and shape qualify; otherwise
@@ -435,7 +454,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             vllm_config,
             prefix=f"{prefix}.ffn",
             use_sequence_parallel=self.use_sequence_parallel,
-            reduce_results=not fuse_mhc_all_reduce,
+            reduce_results=not (fuse_mhc_all_reduce or shard_prefill_mhc),
         )
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -735,14 +754,18 @@ class DeepseekV4DecoderLayer(nn.Module):
             if capture_previous_aux:
                 previous_aux = aux
 
-        if self.use_sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
+        full_num_tokens = positions.shape[0]
+        mhc_sharded = x.shape[0] < full_num_tokens
+        if self.use_sequence_parallel or mhc_sharded:
+            x = sp_all_gather(x)[:full_num_tokens]
 
         x = self.attn(positions, x, None)
         # With GEMM-RS bound, the attention output is already this rank's
         # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
         if self.use_sequence_parallel and self.attn.gemm_rs is None:
             x = sp_reduce_scatter(x)
+        elif self.shard_prefill_mhc:
+            x = self._deferred_reduce(x, mhc_sharded)
 
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
@@ -769,11 +792,24 @@ class DeepseekV4DecoderLayer(nn.Module):
         if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
+        elif self.shard_prefill_mhc:
+            if mhc_sharded:
+                x = sp_all_gather(x)[:full_num_tokens]
+            x = self._deferred_reduce(
+                self.ffn(x, input_ids, mega_gate_metadata), mhc_sharded
+            )
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+
+    @staticmethod
+    def _deferred_reduce(x: torch.Tensor, mhc_sharded: bool) -> torch.Tensor:
+        """Sum a sublayer's TP partial, for this rank's shard or every token."""
+        if mhc_sharded:
+            return sp_reduce_scatter(x)
+        return tensor_model_parallel_all_reduce(x)
 
     def write_kv(
         self,
@@ -914,6 +950,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
         if self.fuse_mhc_all_reduce:
             init_mhc_all_reduce(vllm_config)
+        self.shard_prefill_mhc = _shard_prefill_mhc(vllm_config)
 
         # Reserved topk indices buffer for all Indexer layers to reuse.
         self.topk_indices_buffer = torch.empty(
@@ -997,6 +1034,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 run_gemm_rs=self.run_gemm_rs,
                 mhc_stream=mhc_stream,
                 fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                shard_prefill_mhc=self.shard_prefill_mhc,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -1304,6 +1342,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 streams=streams,
             )
 
+        mhc_sharded = is_sequence_parallel_active(
+            self.shard_prefill_mhc, full_num_tokens, envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        )
+        if mhc_sharded:
+            hidden_states = sp_shard(hidden_states)
+
         residual, post_mix, res_mix = None, None, None
         pre_mix: torch.Tensor | None = None
         if not get_pp_group().is_first_rank:
@@ -1323,6 +1367,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_hashes,
             engram_mask,
         )
+        if mhc_sharded:
+            # The replay batch picks its rows from the full batch.
+            assert isinstance(hidden_states, torch.Tensor)
+            hidden_states, residual, post_mix, res_mix, pre_mix = (
+                sp_all_gather(state)[:full_num_tokens]
+                for state in (hidden_states, residual, post_mix, res_mix, pre_mix)
+            )
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
@@ -1443,7 +1494,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                if self.use_sequence_parallel:
+                if (
+                    self.use_sequence_parallel
+                    or previous_aux.shape[0] < full_num_tokens
+                ):
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None

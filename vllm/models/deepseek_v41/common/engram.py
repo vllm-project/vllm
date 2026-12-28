@@ -1932,9 +1932,10 @@ class Engram(nn.Module):
         hash_ids: torch.Tensor,
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
-        tokens, pre sequence-parallel shard); token_mask: [T], False shuts
-        the gate so those positions pass through untouched."""
+        """hidden_states: [T, hc_mult, dim], or this rank's token shard of it;
+        hash_ids: [T, n_hash_cols] (all tokens, pre sequence-parallel shard);
+        token_mask: [T], False shuts the gate so those positions pass through
+        untouched."""
         if self._batch is not None:
             kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
         else:
@@ -1943,13 +1944,16 @@ class Engram(nn.Module):
             kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel or hidden_states.shape[0] < num_kv_tokens:
             tp_size = get_tensor_model_parallel_world_size()
             tp_rank = get_tensor_model_parallel_rank()
             shard_size = (num_kv_tokens + tp_size - 1) // tp_size
             assert hidden_states.shape[0] == shard_size
             start = min(tp_rank * shard_size, num_kv_tokens)
             num_kv_tokens = min(shard_size, num_kv_tokens - start)
+            if not self.use_sequence_parallel:
+                # Every rank's wkv covered the full batch.
+                kv = kv[start : start + num_kv_tokens]
             if token_mask is not None:
                 token_mask = token_mask[start : start + num_kv_tokens]
 

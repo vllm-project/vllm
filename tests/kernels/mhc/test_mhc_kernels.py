@@ -582,6 +582,7 @@ def test_deepseek_v41_decoder_mixes_match_torch(
     decoder.hc_post_alpha = 2.0
     decoder.use_sequence_parallel = False
     decoder.fuse_mhc_all_reduce = False
+    decoder.shard_prefill_mhc = False
     decoder.hc_attn_boundary_weight = decoder.hc_ffn_boundary_weight = None
     decoder.mhc_stream = None
     if mhc_mode != "disabled":
@@ -727,6 +728,7 @@ def test_deepseek_v41_capture_previous_aux(entry, monkeypatch, default_vllm_conf
     decoder.hc_post_alpha = 2.0
     decoder.use_sequence_parallel = False
     decoder.fuse_mhc_all_reduce = False
+    decoder.shard_prefill_mhc = False
     decoder.hc_attn_boundary_weight = decoder.hc_ffn_boundary_weight = None
     decoder.mhc_stream = None
     decoder.engram = None
