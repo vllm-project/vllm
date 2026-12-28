@@ -7,21 +7,23 @@ from typing import Any
 import pytest
 import torch
 
-import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler as sched_mod
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config import LoRAConfig, MultiModalConfig
 from vllm.config.ec_transfer import ECTransferConfig
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
-    ECCPUConnectorMetadata,
-    ECCPUWorkerMetadata,
-)
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
+    ECCPUConnectorMetadata,
+    ECCPUWorkerMetadata,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
+    ECCPUScheduler,
 )
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
@@ -963,7 +965,7 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     after the READ settles, and not lost with the closed session."""
     from unittest.mock import MagicMock
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu.session import ConsumerXfer
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import ConsumerXfer
 
     s = _consumer_sched(monkeypatch)
     assert s._cache.alloc("h1", 2, (1, _HID)) is not None
@@ -1014,21 +1016,21 @@ def test_peer_down_reclaims_blocks_with_nixl_deferred_agent_removal(monkeypatch)
 
     import msgspec
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
         NixlDataTransport,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
         XferAck,
         XferStatus,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
         ConsumerSession,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import (
         serialize_region_layout,
     )
 
-    nixl_path = "vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl"
+    nixl_path = "vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl"
     nixl = MagicMock()
     nixl.get_agent_metadata.return_value = b"consumer-meta"
     nixl.get_reg_descs.return_value = MagicMock()
@@ -1132,18 +1134,18 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
 
     import msgspec
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
         NixlDataTransport,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
         XferAck,
         XferStatus,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
         _CONSUMER_QUARANTINE_TIMEOUT_S,
         ConsumerSession,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import (
         serialize_region_layout,
     )
 
@@ -1153,7 +1155,7 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
     clock = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
 
-    nixl_path = "vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl"
+    nixl_path = "vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl"
     nixl = MagicMock()
     nixl.get_agent_metadata.return_value = b"consumer-meta"
     nixl.get_reg_descs.return_value = MagicMock()

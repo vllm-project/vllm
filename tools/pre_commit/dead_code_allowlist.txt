@@ -69,7 +69,6 @@ vllm/distributed/device_communicators/pynccl_wrapper.py:unused-attribute:ncclDat
 vllm/distributed/device_communicators/pynccl_wrapper.py:unused-attribute:ncclDataTypeEnum.ncclUint64
 vllm/distributed/device_communicators/pynccl_wrapper.py:unused-attribute:ncclRedOpTypeEnum.ncclNumOps
 vllm/distributed/device_communicators/pynccl_wrapper.py:unused-method:NCCLLibrary.ncclCommDestroy
-vllm/distributed/ec_transfer/ec_connector/base.py:unused-method:ECConnectorBase.register_caches
 vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics._ec_transfer_config
 vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics._labelnames
 vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics.per_engine_labelvalues

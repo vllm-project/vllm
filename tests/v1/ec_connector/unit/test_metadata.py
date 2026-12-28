@@ -3,7 +3,7 @@
 """Unit tests for ECCPUConnectorMetadata."""
 
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
     ECCPUConnectorMetadata,
 )
 

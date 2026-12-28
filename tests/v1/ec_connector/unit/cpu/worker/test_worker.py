@@ -32,13 +32,13 @@ import pytest
 import torch
 
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
-    ECCPUConnectorMetadata,
-)
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
+    ECCPUConnectorMetadata,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker import (
     ECCPUTransferDirection,
     ECCPUWorker,
     Transfer,
@@ -144,19 +144,19 @@ def make_worker():
         pcp_group.rank_in_group = pcp_rank
         with (
             patch(
-                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.create_ec_shared_region",
+                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.create_ec_shared_region",
                 return_value=region,
             ),
             patch(
-                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.is_pin_memory_available",
+                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.is_pin_memory_available",
                 return_value=pin_memory_available,
             ),
             patch(
-                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.get_tensor_model_parallel_rank",
+                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.get_tensor_model_parallel_rank",
                 return_value=tp_rank,
             ),
             patch(
-                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.get_pcp_group",
+                "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.get_pcp_group",
                 return_value=pcp_group,
             ),
         ):
@@ -225,7 +225,7 @@ def test_save_path_delegates_transfer_submission(make_worker):
     platform.current_stream.return_value = Mock()
     platform.stream.return_value = contextlib.nullcontext()
     with patch(
-        "vllm.distributed.ec_transfer.ec_connector.cpu.worker.current_platform",
+        "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.current_platform",
         platform,
     ):
         worker.save_caches({"h": src}, "h", _meta(saves={"h": [3]}))
@@ -255,11 +255,11 @@ def test_load_path_delegates_transfer_submission(make_worker):
     platform.stream.return_value = contextlib.nullcontext()
     with (
         patch(
-            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.current_platform",
+            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.current_platform",
             platform,
         ),
         patch(
-            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.torch.empty",
+            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.torch.empty",
             return_value=dst_buf,
         ),
     ):
@@ -528,7 +528,7 @@ def test_start_load_caches_batches_independent_entries(
     captured: list[list[int]] = []
 
     with patch(
-        "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
+        "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.swap_blocks_batch",
         side_effect=lambda src, dst, sizes, **kw: captured.append(sizes.tolist()),
     ):
         meta = _meta(loads=loads)
@@ -951,7 +951,9 @@ def test_collect_stats_false_skips_transfer_timing_events_and_stats(
 ):
     from contextlib import nullcontext
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu import worker as worker_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
+        worker as worker_mod,
+    )
 
     worker = make_worker()
     worker.set_collect_stats(False)
@@ -1000,7 +1002,9 @@ def test_collect_stats_false_skips_transfer_timing_events_and_stats(
 def test_collect_stats_false_preserves_debug_timing_without_stats(
     make_worker, monkeypatch
 ):
-    from vllm.distributed.ec_transfer.ec_connector.cpu import worker as worker_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
+        worker as worker_mod,
+    )
 
     worker = make_worker()
     worker.set_collect_stats(False)
@@ -1038,19 +1042,19 @@ def test_init_pins_memory_when_available(pin_available, expected_pinned):
     pcp_group.rank_in_group = 0
     with (
         patch(
-            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.create_ec_shared_region",
+            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.create_ec_shared_region",
             return_value=region,
         ),
         patch(
-            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.is_pin_memory_available",
+            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.is_pin_memory_available",
             return_value=pin_available,
         ),
         patch(
-            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.get_tensor_model_parallel_rank",
+            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.get_tensor_model_parallel_rank",
             return_value=0,
         ),
         patch(
-            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.get_pcp_group",
+            "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.get_pcp_group",
             return_value=pcp_group,
         ),
     ):
@@ -1112,8 +1116,10 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch, collect_s
     ECSharedRegion, with real accelerator transfers and stream coordination,
     and the event-driven mark_ready path.
     """
-    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
     from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
+        scheduler as sched_mod,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
         ECCPUScheduler,
     )
 

@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
 
-import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
+    ECCPUScheduler,
+)
 
 _N, _BS = 16, 64
 

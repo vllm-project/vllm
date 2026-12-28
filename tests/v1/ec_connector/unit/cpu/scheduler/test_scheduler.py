@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
@@ -14,16 +14,21 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorRole,
     ECLookupResult,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
-    ECCPUWorkerMetadata,
-)
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferReq, XferStatus
-from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
-from vllm.distributed.ec_transfer.ec_connector.cpu.session import ProducerSession
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
+    ECCPUWorkerMetadata,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
+    XferReq,
+    XferStatus,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import ProducerSession
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
+    ECCPUScheduler,
+)
 from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
 
 _N = 16

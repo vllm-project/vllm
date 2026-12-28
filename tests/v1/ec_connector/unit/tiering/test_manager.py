@@ -1183,7 +1183,9 @@ def test_default_connector_hooks_preserve_cpu_cache(indexed_scheduler):
 def test_gpu_republish_writes_through_to_filesystem(
     indexed_scheduler, tmp_path, full_filesystem
 ):
-    from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+    from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
+        ECCPUWorkerMetadata,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
 

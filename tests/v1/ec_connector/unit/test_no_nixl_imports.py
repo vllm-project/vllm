@@ -15,17 +15,12 @@ _CPU = "vllm.distributed.ec_transfer.ec_connector.cpu"
 
 GATE_OFF_MODULES = [
     f"{_CPU}.connector",
-    f"{_CPU}.common",
-    f"{_CPU}.scheduler",
-    f"{_CPU}.worker",
+    f"{_CPU}.metadata",
+    f"{_CPU}.scheduler.scheduler",
+    f"{_CPU}.worker.worker",
 ]
 
-P2P_MODULES = [
-    f"{_CPU}.control.zmq",
-    f"{_CPU}.data.nixl",
-    f"{_CPU}.protocol",
-    f"{_CPU}.session",
-]
+P2P_PACKAGE = f"{_CPU}.p2p"
 
 
 def test_gate_off_path_does_not_import_nixl():
@@ -50,7 +45,7 @@ def test_gate_off_path_does_not_import_nixl():
             importlib.import_module(mod)
 
         assert not attempted, f"NIXL imported: {{attempted}}"
-        leaked = [m for m in {P2P_MODULES!r} if m in sys.modules]
+        leaked = [m for m in sys.modules if m.startswith({P2P_PACKAGE!r})]
         assert not leaked, f"P2P modules imported: {{leaked}}"
     """)
     result = subprocess.run(

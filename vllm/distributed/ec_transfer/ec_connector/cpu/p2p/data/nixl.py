@@ -6,11 +6,11 @@ import time
 import uuid
 from typing import Any
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
     DataTransport,
     PartialTransferError,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import (
     PeerAddr,
     build_block_descs_array,
     deserialize_region_layout,

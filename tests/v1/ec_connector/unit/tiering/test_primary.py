@@ -76,7 +76,7 @@ def test_coalesced_views_round_trip_full_blocks_through_filesystem(tmp_path) -> 
 
 def test_tiering_borrows_cpu_scheduler_objects_and_leaves_cleanup_to_owner(monkeypatch):
     from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
-    from vllm.distributed.ec_transfer.ec_connector.cpu import scheduler as cpu
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import scheduler as cpu
     from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
         ECTieringScheduler,
     )

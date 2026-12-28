@@ -5,7 +5,7 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import PeerAddr
 
 
 class PartialTransferError(RuntimeError):
