@@ -308,7 +308,8 @@ class AsyncLookupManager(ABC):
                 break
 
     def shutdown(self) -> None:
-        """Stop the worker thread and drain completed lookups."""
+        """Discard pending probes and wait for the active lookup to finish."""
+        self.reset()
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
         self._thread.join()
         self.drain_results()
