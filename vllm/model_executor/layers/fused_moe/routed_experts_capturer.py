@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import torch
 
@@ -18,9 +18,6 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +89,8 @@ class RoutedExpertsCapturer:
           worst-case step (`max_num_batched_tokens` tokens).
         - Every routed layer overwrites the current step's token rows.
         - Under PCP, layers write this PCP rank's padded rows and
-          `restore_pcp_rows` maps them to the global batch after the forward.
+          the AuxOutput connector maps them to the global batch after the
+          forward.
     """
 
     # Layer id -> row on the layer axis; `None` indexes rows by layer id.
@@ -163,10 +161,6 @@ class RoutedExpertsCapturer:
         local_topk_ids = self.restore_rows(topk_ids, get_forward_context())
         offset = dbo_current_ubatch_token_offset()
         self.device_buffer[offset : offset + len(local_topk_ids), slot] = local_topk_ids
-
-    def restore_pcp_rows(self, pcp_manager: PCPManager, write: bool) -> None:
-        """Map the step's PCP rank rows to global batch order in `device_buffer`."""
-        pcp_manager.restore_buffer(self.device_buffer, write=write)
 
     def _restore_local_topk_ids(
         self, topk_ids: torch.Tensor, ctx: ForwardContext

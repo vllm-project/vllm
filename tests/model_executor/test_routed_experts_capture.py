@@ -945,7 +945,7 @@ def _run_pcp_step(
         )
         groups.append(_FakePCPGroup(rank_inputs, pcp_rank))
         with patch.object(pcp_manager_module, "get_pcp_group", return_value=groups[-1]):
-            capturer.restore_pcp_rows(manager, write=pcp_rank == 0)
+            manager.restore_buffer(capturer.device_buffer, write=pcp_rank == 0)
     return capturers, groups
 
 
@@ -1223,9 +1223,11 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
     )
     assert connector.prepare_output(Mock()) is None
     if tp_first:
-        capturer.restore_pcp_rows.assert_called_once_with(pcp_manager, write=False)
+        pcp_manager.restore_buffer.assert_called_once_with(
+            capturer.device_buffer, write=False
+        )
     else:
-        capturer.restore_pcp_rows.assert_not_called()
+        pcp_manager.restore_buffer.assert_not_called()
     capturer.snapshot_routing_data.assert_not_called()
 
 
