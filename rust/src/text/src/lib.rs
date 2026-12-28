@@ -55,6 +55,9 @@ trait_set! {
 pub struct PromptEcho {
     pub text: String,
     pub special_tokens_mask: Vec<bool>,
+    /// Truncated echoes omit added tokens. Original prompts keep their
+    /// logprob entries at zero width.
+    pub truncated: bool,
 }
 
 impl From<&str> for PromptEcho {
@@ -134,7 +137,8 @@ impl TextRequestProcessor {
     ) -> Result<Vec<u32>> {
         match (prompt, prompt_truncation) {
             (Prompt::Text(text), Some(truncation)) => {
-                let (ids, _) = self.truncate_text(&text, add_special_tokens, truncation)?;
+                let (ids, ..) =
+                    self.tokenize_text_with_mask(&text, add_special_tokens, Some(truncation))?;
                 Ok(ids)
             }
             (Prompt::Text(text), None) => Ok(self.tokenizer().encode(&text, add_special_tokens)?),
@@ -149,13 +153,13 @@ impl TextRequestProcessor {
         }
     }
 
-    /// Return the retained IDs and, only when text was cut, the mask for rebuilding it.
-    fn truncate_text(
+    /// Keep the mask aligned with the retained IDs even when the prompt fits.
+    fn tokenize_text_with_mask(
         &self,
         text: &str,
         add_special_tokens: bool,
-        truncation: PromptTruncation,
-    ) -> Result<(Vec<u32>, Option<Vec<bool>>)> {
+        truncation: Option<PromptTruncation>,
+    ) -> Result<(Vec<u32>, Vec<bool>, bool)> {
         let tokenizer = self.tokenizer();
         let (mut ids, mut mask) = if add_special_tokens {
             let encoding = tokenizer.encode_with_special_tokens_mask(text)?;
@@ -164,9 +168,11 @@ impl TextRequestProcessor {
             (tokenizer.encode(text, false)?, None)
         };
         let original_len = ids.len();
-        truncation.apply(&mut ids, mask.as_mut(), self.max_model_len)?;
+        if let Some(truncation) = truncation {
+            truncation.apply(&mut ids, mask.as_mut(), self.max_model_len)?;
+        }
         let truncated = ids.len() < original_len;
-        Ok((ids, truncated.then(|| mask.unwrap_or_default())))
+        Ok((ids, mask.unwrap_or_default(), truncated))
     }
 
     /// Echo the original spelling if it fits, otherwise decode just the retained text.
@@ -174,28 +180,31 @@ impl TextRequestProcessor {
         &self,
         text: &str,
         add_special_tokens: bool,
-        truncation: PromptTruncation,
+        truncation: Option<PromptTruncation>,
     ) -> Result<(Vec<u32>, PromptEcho)> {
-        let (ids, mask) = self.truncate_text(text, add_special_tokens, truncation)?;
-        let Some(mask) = mask else {
-            return Ok((ids, text.into()));
+        let (ids, mask, truncated) =
+            self.tokenize_text_with_mask(text, add_special_tokens, truncation)?;
+        let special_tokens_mask = if mask.contains(&true) {
+            mask
+        } else {
+            Vec::new()
         };
-        let tokenizer = self.tokenizer();
-        let echo = if mask.contains(&true) {
+        let text = if !truncated {
+            text.to_owned()
+        } else if special_tokens_mask.is_empty() {
+            self.tokenizer().decode(&ids, false)?
+        } else {
             let visible: Vec<_> = ids
                 .iter()
-                .zip(&mask)
+                .zip(&special_tokens_mask)
                 .filter_map(|(&id, &added)| (!added).then_some(id))
                 .collect();
-            PromptEcho {
-                text: tokenizer.decode(&visible, false)?,
-                special_tokens_mask: mask,
-            }
-        } else {
-            PromptEcho {
-                text: tokenizer.decode(&ids, false)?,
-                ..Default::default()
-            }
+            self.tokenizer().decode(&visible, false)?
+        };
+        let echo = PromptEcho {
+            text,
+            special_tokens_mask,
+            truncated,
         };
         Ok((ids, echo))
     }

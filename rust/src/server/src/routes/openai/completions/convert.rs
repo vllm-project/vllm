@@ -309,9 +309,12 @@ fn completion_echo_text(
     }
 
     if let Prompt::Text(text) = &request.prompt {
-        let Some(truncation) = request.prompt_truncation.take() else {
+        let truncation = request.prompt_truncation.take();
+        let needs_mask =
+            request.add_special_tokens && request.sampling_params.prompt_logprobs.is_some();
+        if truncation.is_none() && !needs_mask {
             return Ok(Some(text.as_str().into()));
-        };
+        }
         let (ids, echo) = processor
             .tokenize_for_echo(text, request.add_special_tokens, truncation)
             .map_err(|error| text_request_error("failed to prepare the echoed prompt", error))?;

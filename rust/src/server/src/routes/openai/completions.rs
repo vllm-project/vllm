@@ -804,14 +804,15 @@ fn echoed_prompt_logprobs_to_openai(
     if return_token_ids {
         return Ok((LogProbs::default(), 0));
     }
-    let mask = &prompt.special_tokens_mask;
+    let mask = prompt.special_tokens_mask.as_slice();
+    let omitted = if prompt.truncated { mask } else { &[] };
     let mut logprobs = match prompt_logprobs {
         Some(scores) => {
-            decoded_prompt_logprobs_to_openai(scores, mask, return_tokens_as_token_ids)?
+            decoded_prompt_logprobs_to_openai(scores, omitted, return_tokens_as_token_ids)?
         }
         None => unscored_prompt_logprobs(
             prompt_token_ids,
-            mask,
+            omitted,
             tokenizer,
             return_tokens_as_token_ids,
         )?,
@@ -821,22 +822,39 @@ fn echoed_prompt_logprobs_to_openai(
         return Ok((logprobs, end));
     }
     let end = text_len(&prompt.text);
-    if mask.is_empty()
-        || logprobs.tokens.iter().flat_map(|piece| piece.bytes()).eq(prompt.text.bytes())
-    {
+    if mask.is_empty() {
+        return Ok((logprobs, end));
+    }
+
+    // An inserted BOS keeps its logprob slot only on an untruncated prompt.
+    // In either case it contributes no characters to the echo.
+    let reported = prompt_token_ids
+        .iter()
+        .zip(mask)
+        .filter(|&(_, &added)| !prompt.truncated || !added);
+    let pieces = reported
+        .clone()
+        .zip(&logprobs.tokens)
+        .map(|((_, &added), piece)| if added { "" } else { piece.as_str() });
+    let mut offset = 0_u32;
+    if pieces.clone().flat_map(str::bytes).eq(prompt.text.bytes()) {
+        if !prompt.truncated {
+            for (piece, start) in pieces.zip(&mut logprobs.text_offset) {
+                *start = offset;
+                offset = offset.saturating_add(text_len(piece));
+            }
+        }
         return Ok((logprobs, end));
     }
 
     // A hidden BOS changes how Metaspace decodes the first visible token.
     // Keep the scored pieces, but measure offsets in the echoed text.
     let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
-    let mut offset = 0_u32;
-    let visible = prompt_token_ids
-        .iter()
-        .zip(mask)
-        .filter_map(|(&id, &added)| (!added).then_some(id));
-    for (id, start) in visible.zip(&mut logprobs.text_offset) {
+    for ((&id, &added), start) in reported.zip(&mut logprobs.text_offset) {
         *start = offset;
+        if added {
+            continue;
+        }
         let before = decoder.output().len();
         decoder.push_token(id).map_err(|error| {
             server_error!(
@@ -1824,6 +1842,7 @@ mod tests {
         let prompt = super::PromptEcho {
             text: "ab".into(),
             special_tokens_mask: vec![true, false, false],
+            truncated: true,
         };
         let scores = DecodedPromptLogprobs {
             first_token_id: 256,
