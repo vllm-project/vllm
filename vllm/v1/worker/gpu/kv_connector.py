@@ -17,7 +17,10 @@ from vllm.distributed.kv_transfer import (
     kv_transfer_state,
 )
 from vllm.distributed.kv_transfer.kv_checksum.worker import create_kv_checksum_worker
-from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    copy_kv_blocks,
+    merge_invalid_block_ids,
+)
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -58,6 +61,10 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
     dst.failed_recving |= src.failed_recving
     dst.failed_sync_recving |= src.failed_sync_recving
     dst.invalid_block_ids |= src.invalid_block_ids
+    if src.invalid_block_ids_by_group:
+        dst.invalid_block_ids_by_group = merge_invalid_block_ids(
+            dst.invalid_block_ids_by_group, src.invalid_block_ids_by_group
+        )
     if src.kv_checksums:
         dst.kv_checksums = (dst.kv_checksums or []) + src.kv_checksums
     if (src_meta := src.kv_connector_worker_meta) is not None:
@@ -403,6 +410,7 @@ class ActiveKVConnector(KVConnector):
             finished_recving=results.finished_recving or None,
             failed_recving=results.failed_recving,
             failed_sync_recving=results.failed_sync_recving,
+            invalid_block_ids_by_group=results.invalid_block_ids_by_group,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
         )
 
@@ -418,7 +426,11 @@ class ActiveKVConnector(KVConnector):
             # checksums, which follow this step's GPU work, by no earlier one.
             # Later results must not overtake them.
             first_taker = self._held_results[-1][0] if self._held_results else 0
-            if self._has_sync_loads or kv_checksums is not None:
+            if (
+                self._has_sync_loads
+                or results.invalid_block_ids_by_group
+                or kv_checksums is not None
+            ):
                 first_taker = self._last_taker
             if self._held_results and self._held_results[-1][0] == first_taker:
                 _, held, held_checksums = self._held_results[-1]

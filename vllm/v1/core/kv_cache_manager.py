@@ -1032,15 +1032,21 @@ class KVCacheManager:
         return tuple(clipped_block_ids)
 
     def get_block_ids_from_token(
-        self, request_id: str, start_token: int
+        self,
+        request_id: str,
+        start_token: int,
+        *,
+        request_blocks: KVCacheBlocks | None = None,
     ) -> tuple[list[int], ...]:
         """Get the non-null block ids holding the request's KV from
         `start_token` on, in every KV cache group. Recurrent-state blocks
         before `start_token` are prefix-cache checkpoints, not later state."""
+        if request_blocks is None:
+            request_blocks = self.get_blocks(request_id)
         block_ids: list[list[int]] = []
         for manager, blocks in zip(
             self.coordinator.single_type_managers,
-            self.get_blocks(request_id).blocks,
+            request_blocks.blocks,
         ):
             if not isinstance(manager, CrossAttentionManager):
                 # The manager's block size includes DCP sharding.
@@ -1049,15 +1055,21 @@ class KVCacheManager:
         return tuple(block_ids)
 
     def get_block_ids_from_first_of(
-        self, request_id: str, block_ids: Sequence[Collection[int]]
+        self,
+        request_id: str,
+        block_ids: Sequence[Collection[int]],
+        *,
+        request_blocks: KVCacheBlocks | None = None,
     ) -> tuple[list[int], ...] | None:
         """Get the request's non-null block ids, in every KV cache group, from
         the first token it holds in `block_ids` (one collection per group)
         on. Returns None if the request holds none of them."""
+        if request_blocks is None:
+            request_blocks = self.get_blocks(request_id)
         first_token: int | None = None
         for manager, blocks, group_block_ids in zip(
             self.coordinator.single_type_managers,
-            self.get_blocks(request_id).blocks,
+            request_blocks.blocks,
             block_ids,
         ):
             for idx, block in enumerate(blocks):
@@ -1073,7 +1085,9 @@ class KVCacheManager:
                 break
         if first_token is None:
             return None
-        return self.get_block_ids_from_token(request_id, first_token)
+        return self.get_block_ids_from_token(
+            request_id, first_token, request_blocks=request_blocks
+        )
 
     def evict_blocks_by_group(self, block_ids: Sequence[set[int]]) -> None:
         """Evict blocks from the prefix cache, given one set of block IDs per

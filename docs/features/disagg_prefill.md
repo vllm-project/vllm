@@ -199,6 +199,25 @@ The figure below shows how the worker connector works with the attention module 
 
 ![Disaggregated prefilling workflow](../assets/features/disagg_prefill/workflow.png)
 
+### Reporting synchronous load failures
+
+A connector that restores KV during a forward pass can report failed reads in
+`get_transfer_results()` even when the running request had no new external
+prefix hit. Return one set of local block IDs per KV cache group, in group order.
+For example, if only block 8 in the second group failed, return
+`KVConnectorTransferResults(invalid_block_ids_by_group=(set(), {8}))`.
+Use `()` when no reads failed.
+
+Report failures once with the forward that consumed the KV. Finish all writes
+to the affected blocks and suppress dependent saves before reporting. vLLM
+merges reports by group across workers and child connectors, discards affected
+outputs, and evicts the invalid suffix across groups. With
+`kv_load_failure_policy="recompute"`, requests restart from the valid local
+prefix. With `"fail"`, affected requests finish with an error.
+
+Single-group connectors can keep using `get_block_ids_with_load_errors()`.
+Use `failed_recving` for asynchronous receive failures in multi-group layouts.
+
 ## Third-party contributions
 
 Disaggregated prefilling is highly related to infrastructure, so vLLM relies on third-party connectors for production-level disaggregated prefilling (and vLLM team will actively review and merge new PRs for third-party connectors).

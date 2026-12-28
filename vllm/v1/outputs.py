@@ -272,6 +272,8 @@ class KVConnectorOutput:
     expected_finished_count: int = 0
     # KV checksum records produced this step, concatenated across workers.
     kv_checksums: list[KVChecksumRecord] | None = None
+    # Failed synchronous reads, indexed by KV cache group.
+    invalid_block_ids_by_group: tuple[set[int], ...] = ()
 
     def is_empty(self):
         return (
@@ -280,6 +282,7 @@ class KVConnectorOutput:
             and not self.kv_connector_stats
             and not self.kv_cache_events
             and not self.invalid_block_ids
+            and not self.invalid_block_ids_by_group
             and not self.failed_recving
             and not self.failed_sync_recving
             and not self.kv_connector_worker_meta

@@ -456,6 +456,25 @@ def test_polling_paused_from_take_until_next_step(monkeypatch: pytest.MonkeyPatc
     assert connector.next_poll_time() is not None
 
 
+def test_grouped_load_failure_stays_with_running_step(monkeypatch: pytest.MonkeyPatch):
+    """A read with no new external hit still belongs to its own forward."""
+    failures = (set(), {7})
+    connector = _polling_connector(
+        monkeypatch, KVConnectorTransferResults(invalid_block_ids_by_group=failures)
+    )
+    earlier_take = connector.transfer_results_taker()
+    connector.pre_forward(_scheduler_output(False))
+    take = connector.transfer_results_taker()
+    assert earlier_take is not None and take is not None
+    connector.post_forward(set())
+
+    earlier, current = _empty_output(), _empty_output()
+    earlier_take(earlier)
+    take(current)
+    assert earlier.kv_connector_output.is_empty()
+    assert current.kv_connector_output.invalid_block_ids_by_group == failures
+
+
 def test_sync_load_failures_stay_with_their_step(monkeypatch: pytest.MonkeyPatch):
     """An earlier pending output must not take a later step's sync load failures,
     nor anything collected after them."""

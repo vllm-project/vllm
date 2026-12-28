@@ -13,6 +13,7 @@ from vllm.config import VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.utils import merge_invalid_block_ids
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
     KVConnectorBase_V1,
@@ -543,6 +544,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             child_results = c.get_transfer_results(finished_req_ids)
             results.kv_checksums.update(child_results.kv_checksums)
             results.failed_sync_recving.update(child_results.failed_sync_recving)
+            if child_results.invalid_block_ids_by_group:
+                results.invalid_block_ids_by_group = merge_invalid_block_ids(
+                    results.invalid_block_ids_by_group,
+                    child_results.invalid_block_ids_by_group,
+                )
             if not self._range_load:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)

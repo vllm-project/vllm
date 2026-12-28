@@ -108,7 +108,7 @@ logger = init_logger(__name__)
 
 @dataclass(slots=True)
 class KVConnectorTransferResults:
-    """Asynchronous transfer completions from one worker snapshot.
+    """Transfer completions and load failures from one worker snapshot.
 
     Failed receives also appear in `finished_recving` so the scheduler can
     release the request from its transfer wait state.
@@ -128,6 +128,11 @@ class KVConnectorTransferResults:
     # request from scratch, without loading it again, or fails it, per
     # kv_load_failure_policy.
     failed_sync_recving: set[str] = field(default_factory=set)
+    invalid_block_ids_by_group: tuple[set[int], ...] = ()
+    """Blocks a synchronous read failed to load, in KV cache group order.
+    Report once with the forward that consumed them, even if it had no new
+    external hit. Stop writes to these blocks and suppress dependent saves
+    before reporting. Use `()` when there are no failures."""
 
 
 class SupportsHMA(ABC):
@@ -559,6 +564,8 @@ class KVConnectorBase_V1(ABC):
             Empty set if no load errors occurred.
 
         Notes:
+            - Only for a single KV cache group. For synchronous reads across
+              groups, use `KVConnectorTransferResults.invalid_block_ids_by_group`.
             - Applies to both sync- and async-loading requests.
             - Async loading: failed blocks may be reported in any forward pass
               up to and including the pass where the request ID is returned by
