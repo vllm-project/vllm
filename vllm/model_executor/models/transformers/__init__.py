@@ -83,7 +83,7 @@ def vllm_attention_forward(
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
     check_sinks(module, self_attn, kwargs.get("s_aux"))
-    _, num_heads, num_tokens, head_dim_qk = query.shape
+    num_tokens, head_dim_qk = query.shape[-2:]
     head_dim_v = value.shape[-1]
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
     query, key, value = (x.reshape(num_tokens, -1) for x in (query, key, value))
@@ -95,8 +95,9 @@ def vllm_attention_forward(
         value = F.pad(value.view(-1, head_dim_v), (0, head_dim_qk - head_dim_v))
         value = value.reshape(num_tokens, -1)
     attn_output = self_attn.forward(query, key, value)
-    # [batch=1, num_tokens, heads, head_dim], as the eager interface returns
-    attn_output = attn_output.view(1, num_tokens, num_heads, head_dim_qk)
+    # [batch=1, num_tokens, heads, head_dim], as the eager interface returns. The
+    # query has another number of heads if `q_proj` has its own TP size.
+    attn_output = attn_output.view(1, num_tokens, -1, head_dim_qk)
     if pad_value:
         attn_output = attn_output[..., :head_dim_v].contiguous()
     return attn_output, None

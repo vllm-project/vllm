@@ -1064,12 +1064,20 @@ def test_attention_scale_rejects_unresolvable_expression():
 
 
 @pytest.mark.parametrize(
-    "impl,out_dim,v_head_dim", [("vllm", 16, 16), ("vllm", 16, 8), ("vllm_mla", 8, 8)]
+    "impl,heads,out_dim,v_head_dim",
+    [
+        ("vllm", 4, 16, 16),
+        ("vllm", 2, 16, 16),  # `-tp.q_proj`: more heads in the query
+        ("vllm", 4, 16, 8),
+        ("vllm_mla", 4, 8, 8),
+    ],
 )
-def test_attention_output_is_per_head(impl: str, out_dim: int, v_head_dim: int):
+def test_attention_output_is_per_head(
+    impl: str, heads: int, out_dim: int, v_head_dim: int
+):
     """Like eager, the interfaces return `[batch, tokens, heads, v_head_dim]`."""
     query, value = torch.randn(1, 4, 5, 16), torch.randn(1, 4, 5, v_head_dim)
-    per_head = torch.randn(1, 5, 4, out_dim)  # what vLLM's attention layer computes
+    per_head = torch.randn(1, 5, heads, out_dim)  # what vLLM's attention layer computes
     module = SimpleNamespace(attn=SimpleNamespace(v_head_dim=v_head_dim))
     module.attn.forward = lambda *args, **kwargs: per_head.view(5, -1)
     output, _ = ALL_ATTENTION_FUNCTIONS[impl](module, query, query, value, None)
