@@ -49,16 +49,12 @@ except (ImportError, AttributeError):
     all_ranks_support_mnnvl = None  # type: ignore[assignment]
     is_mnnvl_fabric_supported = None  # type: ignore[assignment]
 
-# Workspace for standalone allreduce and non-quant ar+rms fusion
-_fi_ar_workspace = None
-# Extra workspace for quant fusion patterns. This may use either the primary
-# allreduce backend or a fallback backend when the primary workspace is not
-# available on the current topology.
-_fi_ar_quant_workspace = None
-# Creation is collective, so a failed attempt must not be retried on every
-# all-reduce call.
-_fi_ar_workspace_failed = False
-_fi_ar_quant_workspace_failed = False
+# Workspaces by row size in bytes, None where creation failed: creation is
+# collective, so a failed attempt must not be retried on every all-reduce call.
+# TODO(https://github.com/vllm-project/vllm/issues/76954): share one workspace
+# again once the FlashInfer pin has the fix. Until then, a one-shot MNNVL all-reduce
+# can corrupt a later one whose rows have another size.
+_fi_ar_workspaces: dict[int, Any] = {}
 _fi_ar_workspace_groups: dict[int, ProcessGroup] = {}
 
 
@@ -228,15 +224,16 @@ def get_fi_ar_workspace(
     dtype: torch.dtype,
     group: ProcessGroup,
 ):
-    """Return the allreduce workspace for non-quant patterns, initializing if needed.
+    """Return the allreduce workspace for this row size, initializing if needed.
 
-    Used by AllReduceFusionPass (non-quant patterns) and FlashInferAllReduce
-    for standalone allreduce. Backend is controlled by
-    VLLM_FLASHINFER_ALLREDUCE_BACKEND env var.
+    Shared by AllReduceFusionPass and FlashInferAllReduce. Backend is controlled by
+    VLLM_FLASHINFER_ALLREDUCE_BACKEND env var. With `auto` this prefers mnnvl and
+    falls back to trtllm only on single-node topologies where mnnvl multicast is
+    unavailable.
     """
-    global _fi_ar_workspace, _fi_ar_workspace_failed
-    if _fi_ar_workspace is not None or _fi_ar_workspace_failed:
-        return _fi_ar_workspace
+    row_bytes = hidden_dim * dtype.itemsize
+    if row_bytes in _fi_ar_workspaces:
+        return _fi_ar_workspaces[row_bytes]
 
     backend, allow_trtllm_fallback = _resolve_fi_ar_backend(group)
 
@@ -254,144 +251,48 @@ def get_fi_ar_workspace(
         and (max_size := _get_tuned_standalone_max_size(world_size, backend, group))
         is not None
     ):
-        element_size = torch.empty((), dtype=dtype, device="cpu").element_size()
-        max_token_num = max(max_token_num, max_size // (hidden_dim * element_size))
+        max_token_num = max(max_token_num, max_size // row_bytes)
 
-    def _get_or_create(be: str):
-        # Reuse the quant workspace if it was already created with the same backend
-        if _fi_ar_quant_workspace is not None and _fi_ar_quant_workspace.backend == be:
-            return _fi_ar_quant_workspace
-        return _create_workspace(
-            be, world_size, rank, max_token_num, hidden_dim, dtype, group
-        )
-
-    _fi_ar_workspace = _get_or_create(backend)
-    if _fi_ar_workspace is None and allow_trtllm_fallback and backend != "trtllm":
+    args = (world_size, rank, max_token_num, hidden_dim, dtype, group)
+    workspace = _create_workspace(backend, *args)
+    if workspace is None and allow_trtllm_fallback and backend != "trtllm":
         logger.warning_once(
             "FlashInfer mnnvl allreduce workspace unavailable (likely no NVSwitch "
             "multicast support); falling back to trtllm backend for single node."
         )
         backend = "trtllm"
-        _fi_ar_workspace = _get_or_create(backend)
+        workspace = _create_workspace(backend, *args)
 
-    if _fi_ar_workspace is not None:
+    if workspace is not None:
         logger.info_once(
             "Initialized FlashInfer Allreduce norm fusion workspace "
             f"with backend={backend}"
         )
     else:
-        _fi_ar_workspace_failed = True
         logger.error_once(
             "Failed to initialize FlashInfer Allreduce norm fusion workspace "
             f"with backend={backend}"
         )
 
-    return _fi_ar_workspace
-
-
-def get_fi_ar_quant_workspace(
-    world_size: int,
-    rank: int,
-    max_token_num: int,
-    hidden_dim: int,
-    dtype: torch.dtype,
-    group: ProcessGroup,
-):
-    """Return the allreduce workspace for quant patterns, initializing if needed.
-
-    Backend is controlled by VLLM_FLASHINFER_ALLREDUCE_BACKEND env var, matching
-    non-quant fusion. With `auto` this prefers mnnvl and falls back to trtllm
-    only on single-node topologies where mnnvl multicast is unavailable.
-    """
-    global _fi_ar_quant_workspace, _fi_ar_quant_workspace_failed
-    if _fi_ar_quant_workspace is not None or _fi_ar_quant_workspace_failed:
-        return _fi_ar_quant_workspace
-
-    backend, allow_trtllm_fallback = _resolve_fi_ar_backend(group)
-
-    if backend is None:
-        return None
-
-    if backend == "trtllm" and _node_count(group) > 1:
-        raise ValueError(
-            "Flashinfer allreduce quantization fusion is not supported for "
-            "multi-node allreduce with 'trtllm' backend. Please use 'mnnvl' "
-            "backend instead."
-        )
-
-    # Reuse the non-quant workspace if it was already created with the same
-    # backend.
-    if _fi_ar_workspace is not None and _fi_ar_workspace.backend == backend:
-        _fi_ar_quant_workspace = _fi_ar_workspace
-        return _fi_ar_quant_workspace
-
-    if (
-        _fi_ar_workspace is not None
-        and _fi_ar_workspace.backend == "trtllm"
-        and allow_trtllm_fallback
-        and backend != "trtllm"
-    ):
-        _fi_ar_quant_workspace = _fi_ar_workspace
-        return _fi_ar_quant_workspace
-
-    _fi_ar_quant_workspace = _create_workspace(
-        backend, world_size, rank, max_token_num, hidden_dim, dtype, group
-    )
-    if _fi_ar_quant_workspace is None and allow_trtllm_fallback and backend != "trtllm":
-        logger.warning_once(
-            "FlashInfer mnnvl allreduce quantization fusion workspace unavailable "
-            "(likely no NVSwitch multicast support); falling back to trtllm "
-            "backend for single node."
-        )
-        backend = "trtllm"
-        if _fi_ar_workspace is not None and _fi_ar_workspace.backend == backend:
-            _fi_ar_quant_workspace = _fi_ar_workspace
-        else:
-            _fi_ar_quant_workspace = _create_workspace(
-                backend, world_size, rank, max_token_num, hidden_dim, dtype, group
-            )
-
-    if _fi_ar_quant_workspace is not None:
-        logger.info_once(
-            "Initialized FlashInfer Allreduce norm quantization "
-            f"fusion workspace with backend={backend}"
-        )
-    else:
-        _fi_ar_quant_workspace_failed = True
-        logger.error_once(
-            "Failed to initialize FlashInfer Allreduce norm quantization "
-            f"fusion workspace with backend={backend}"
-        )
-
-    return _fi_ar_quant_workspace
+    _fi_ar_workspaces[row_bytes] = workspace
+    return workspace
 
 
 _fi_ar_workspace_lock = threading.Lock()
 
 
 def destroy_fi_ar_workspace():
-    global _fi_ar_workspace, _fi_ar_quant_workspace
-    global _fi_ar_workspace_failed, _fi_ar_quant_workspace_failed
     with _fi_ar_workspace_lock:
-        is_alias = _fi_ar_workspace is _fi_ar_quant_workspace
-
-        if _fi_ar_workspace is not None:
-            _fi_ar_workspace.destroy()
-        if _fi_ar_quant_workspace is not None and not is_alias:
-            _fi_ar_quant_workspace.destroy()
-
-        _fi_ar_workspace = _fi_ar_quant_workspace = None
-        _fi_ar_workspace_failed = _fi_ar_quant_workspace_failed = False
+        for workspace in _fi_ar_workspaces.values():
+            if workspace is not None:
+                workspace.destroy()
+        _fi_ar_workspaces.clear()
         _fi_ar_workspace_groups.clear()
 
 
 def _fi_ar_workspaces_for_group(group: ProcessGroup) -> list[Any]:
-    workspaces = [_fi_ar_workspace]
-    if _fi_ar_quant_workspace is not _fi_ar_workspace:
-        workspaces.append(_fi_ar_quant_workspace)
-
     group_workspaces = []
-    for workspace in workspaces:
+    for workspace in _fi_ar_workspaces.values():
         if workspace is None:
             continue
         workspace_group = _fi_ar_workspace_groups.get(id(workspace))
@@ -493,9 +394,8 @@ class FlashInferAllReduce:
         """Return how many rows of this width and dtype fit in the size cutoff."""
         return self.max_workspace_size // (hidden_dim * dtype.itemsize)
 
-    def _ensure_workspace(self, hidden_dim: int, dtype: torch.dtype) -> bool:
-        """Ensure the all reduce workspace is initialized."""
-        workspace = get_fi_ar_workspace(
+    def _get_workspace(self, hidden_dim: int, dtype: torch.dtype):
+        return get_fi_ar_workspace(
             world_size=self.world_size,
             rank=self.rank,
             max_token_num=self.max_num_tokens(hidden_dim, dtype),
@@ -503,10 +403,6 @@ class FlashInferAllReduce:
             dtype=dtype,
             group=self.group,
         )
-        if workspace is None:
-            self.disabled = True
-            return False
-        return True
 
     def should_use_fi_ar(self, input_tensor: torch.Tensor) -> bool:
         if self.disabled:
@@ -528,9 +424,6 @@ class FlashInferAllReduce:
         ):
             return False
 
-        if input_tensor.nbytes > self.max_workspace_size:
-            return False
-
         num_tokens, hidden_dim = input_tensor.shape
         element_size = input_tensor.element_size()
 
@@ -539,18 +432,12 @@ class FlashInferAllReduce:
         if hidden_dim == 0 or hidden_dim * element_size % 16 != 0:
             return False
 
-        if not self._ensure_workspace(hidden_dim, input_tensor.dtype):
+        # Before the size bound, so that the memory profiling run, whose batch may
+        # exceed it, creates the workspace of every row size the model uses.
+        workspace = self._get_workspace(hidden_dim, input_tensor.dtype)
+        if workspace is None or input_tensor.nbytes > self.max_workspace_size:
             return False
 
-        workspace = get_fi_ar_workspace(
-            world_size=self.world_size,
-            rank=self.rank,
-            max_token_num=self.max_num_tokens(hidden_dim, input_tensor.dtype),
-            hidden_dim=hidden_dim,
-            dtype=input_tensor.dtype,
-            group=self.group,
-        )
-        assert workspace is not None
         # The size bound above uses the full allocation budget, but mnnvl's
         # Lamport buffers rotate through three slots, so only ~1/3 is usable per
         # call. Asking the workspace directly to reject sizes the kernel can't fit.
@@ -563,14 +450,7 @@ class FlashInferAllReduce:
 
     def all_reduce(self, input_tensor: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = input_tensor.shape
-        workspace = get_fi_ar_workspace(
-            world_size=self.world_size,
-            rank=self.rank,
-            max_token_num=self.max_num_tokens(hidden_dim, input_tensor.dtype),
-            hidden_dim=hidden_dim,
-            dtype=input_tensor.dtype,
-            group=self.group,
-        )
+        workspace = self._get_workspace(hidden_dim, input_tensor.dtype)
         return flashinfer_comm.allreduce_fusion(
             input=input_tensor,
             workspace=workspace,
