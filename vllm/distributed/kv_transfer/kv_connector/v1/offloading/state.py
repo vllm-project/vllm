@@ -79,6 +79,11 @@ class GroupOffloadConfig(NamedTuple):
             self.manager_cls, RSWAManager
         )
 
+    @property
+    def is_chunked_local(self) -> bool:
+        """Whether a hit reads only the attention chunk it ends in, from its start."""
+        return issubclass(self.manager_cls, ChunkedLocalAttentionManager)
+
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
         if not issubclass(self.manager_cls, DFlashSlidingWindowManager):

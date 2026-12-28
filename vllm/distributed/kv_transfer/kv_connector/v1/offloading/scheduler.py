@@ -61,7 +61,6 @@ from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
-    ChunkedLocalAttentionManager,
     FullAttentionManager,
     MambaManager,
 )
@@ -570,16 +569,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self,
         keys: Sequence[OffloadKey],
         first_needed_idx: int,
+        end_idx: int,
         req_context: ReqContext,
         *,
         probe: _LookupProbe,
         results: dict[OffloadKey, LookupResult],
     ) -> int | None:
-        """End index of the hit run in `keys` from `first_needed_idx` on; a load
+        """End index of the hit run in `keys[first_needed_idx:end_idx]`; a load
         does not read the chunks below it. None if not converged."""
-        if first_needed_idx >= len(keys):
-            return len(keys)
-        scan_keys = keys[first_needed_idx:]
+        if first_needed_idx >= end_idx:
+            return end_idx
+        scan_keys = keys[first_needed_idx:end_idx]
         _ensure_results(
             self.manager,
             results,
@@ -588,7 +588,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             record_sync=probe.scheduling,
         )
         defer_lookup = False
-        boundary = len(keys)
+        boundary = end_idx
         for offset, key in enumerate(scan_keys):
             match results[key]:
                 case LookupResult.HIT:
@@ -637,11 +637,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 end_idx -= 1
                 continue
             first_idx = max(end_idx - window, 0)
-            if any(key not in results for key in scan.keys[first_idx:end_idx]):
+            if any(scan.keys[i] not in results for i in range(first_idx, end_idx)):
                 fetch_gap(end_tokens)
             hit_end_idx = self._anchored_window_lookup(
-                scan.keys[:end_idx],
+                scan.keys,
                 first_idx,
+                end_idx,
                 req_context,
                 probe=probe,
                 results=results,
@@ -1129,11 +1130,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     num_hit_chunks = self._anchored_window_lookup(
                         scan.keys,
                         max(scan.start_chunk_idx, anchor_chunk) - scan.start_chunk_idx,
+                        len(scan.keys),
                         req_context,
                         probe=probe,
                         results=results,
                     )
-                elif issubclass(group_config.manager_cls, ChunkedLocalAttentionManager):
+                elif group_config.is_chunked_local:
                     num_hit_chunks = self._chunked_local_lookup(
                         req_status,
                         scan,
