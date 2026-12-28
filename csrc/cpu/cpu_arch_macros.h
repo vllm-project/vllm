@@ -23,10 +23,10 @@
       const __m512 vec_log2_flt_max = _mm512_set1_ps(127.99f);                 \
       auto fast_exp2_vec = [&](const __m512 y_in)                              \
                                __attribute__((always_inline)) -> __m512 {      \
-        __mmask16 gt_min =                                                     \
-            _mm512_cmp_ps_mask(y_in, vec_log2_flt_min, _CMP_GE_OQ);            \
-        __m512 y = _mm512_max_ps(_mm512_min_ps(y_in, vec_log2_flt_max),        \
-                                 vec_log2_flt_min);                            \
+        __mmask16 not_lt_min =                                                 \
+            _mm512_cmp_ps_mask(y_in, vec_log2_flt_min, _CMP_NLT_UQ);           \
+        __m512 y = _mm512_max_ps(vec_log2_flt_min,                             \
+                                 _mm512_min_ps(vec_log2_flt_max, y_in));       \
         __m512 n = _mm512_roundscale_ps(                                       \
             y, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);                 \
         __m512 f = _mm512_sub_ps(y, n);                                        \
@@ -35,7 +35,7 @@
         p = _mm512_fmadd_ps(f, p, vec_exp2_c2);                                \
         p = _mm512_fmadd_ps(f, p, vec_exp2_c1);                                \
         p = _mm512_fmadd_ps(f, p, vec_one);                                    \
-        return _mm512_maskz_scalef_ps(gt_min, p, n);                           \
+        return _mm512_maskz_scalef_ps(not_lt_min, p, n);                       \
       };                                                                       \
       auto fast_exp = [&](const vec_op::FP32Vec16& vec)                        \
                           __attribute__((always_inline)) {                     \

@@ -1766,6 +1766,63 @@ def test_amx_fp8_multi_tile_rescale() -> None:
     )
 
 
+@pytest.mark.parametrize("isa", ["vec", "vec16", "amx"])
+def test_cpu_attn_nan_key_propagates(isa: str) -> None:
+    if isa == "amx" and not torch.cpu._is_amx_tile_supported():
+        pytest.skip("no AMX support")
+    dtype = torch.bfloat16 if isa == "amx" else torch.float32
+    head_size = 48 if isa == "vec16" else 64
+    block_size = 32
+    kv_len = 8
+    query = torch.ones((1, 1, head_size), dtype=dtype)
+    key = torch.ones((kv_len, 1, head_size), dtype=dtype)
+    key[0, 0, 0] = float("nan")
+    value = torch.ones((kv_len, 1, head_size), dtype=dtype)
+    key_cache = torch.zeros((1, 1, block_size, head_size), dtype=dtype)
+    value_cache = torch.zeros_like(key_cache)
+    cpu_attn_reshape_and_cache(
+        key=key,
+        value=value,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        slot_mapping=torch.arange(kv_len, dtype=torch.int64),
+        isa=isa,
+    )
+    query_start_loc = torch.tensor([0, 1], dtype=torch.int32)
+    seq_lens = torch.tensor([kv_len], dtype=torch.int32)
+    metadata = cpu_attn_get_scheduler_metadata(
+        num_reqs=1,
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=head_size,
+        seq_lens=seq_lens,
+        dtype=dtype,
+        query_start_loc=query_start_loc,
+        causal=True,
+        sliding_window_size=-1,
+        isa=isa,
+        enable_kv_split=False,
+    )
+    output = torch.empty_like(query)
+    cpu_attention_with_kv_cache(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        output=output,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        scale=head_size**-0.5,
+        causal=True,
+        alibi_slopes=None,
+        sliding_window=-1,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        softcap=0,
+        scheduler_metadata=metadata,
+        s_aux=None,
+    )
+    assert torch.isnan(output).all()
+
+
 def _select_attn_backend(kv_cache_dtype: str, use_mla: bool = False) -> str:
     config = AttentionSelectorConfig(
         head_size=576 if use_mla else 64,

@@ -119,7 +119,7 @@ __attribute__((target("avx10.2"), noinline)) float softmax_exp_and_quant_row(
   // 2^-120 underflows to 0.0 in FP16/FP8).
   auto fast_exp2_deg3 = [&](const __m512 y_in)
                             __attribute__((always_inline)) -> __m512 {
-    __m512 y = _mm512_max_ps(_mm512_min_ps(y_in, y_max), y_min);
+    __m512 y = _mm512_max_ps(y_min, _mm512_min_ps(y_max, y_in));
     __m512 n =
         _mm512_roundscale_ps(y, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     __m512 f = _mm512_sub_ps(y, n);
