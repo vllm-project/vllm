@@ -67,7 +67,7 @@ A `summary` response's `metrics` looks like:
 | `num_accepted_draft_tokens` | Total accepted draft tokens, excluding bonus tokens. |
 | `num_draft_tokens` | Total draft tokens proposed by the draft model. Includes tokens rejected by structured-output grammars or skipped by adaptive verification. Excludes the slots that an n-gram or suffix lookup could not fill, unless verification accepted them. |
 | `num_spec_tokens` | Configured `num_speculative_tokens` (`k`), i.e. the maximum draft length per step. |
-| `num_verified_draft_tokens` | Total draft tokens the target model ran a forward pass on, excluding bonus tokens. Smaller than `num_draft_tokens` when adaptive verification skips draft tokens, or when synchronous scheduling drops grammar-invalid draft tokens before the forward pass. |
+| `num_verified_draft_tokens` | Total draft tokens the target model ran a forward pass on, excluding bonus tokens. Smaller than `num_draft_tokens` when adaptive verification skips draft tokens, or when synchronous scheduling drops grammar-invalid draft tokens before the forward pass. The slots that an n-gram or suffix lookup could not fill also go through the forward pass, but count here only when they are accepted. |
 
 The counts always satisfy `num_draft_tokens >= num_verified_draft_tokens >= num_accepted_draft_tokens`, both in total and at each step.
 

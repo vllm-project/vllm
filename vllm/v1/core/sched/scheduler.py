@@ -2798,9 +2798,6 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
 
-                # An accepted slot is a draft, also when the speculator filled it.
-                num_draft_tokens = max(num_draft_tokens, num_accepted)
-                num_verified = max(num_verified, num_accepted)
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,

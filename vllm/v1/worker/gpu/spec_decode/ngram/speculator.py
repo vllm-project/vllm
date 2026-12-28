@@ -98,7 +98,7 @@ def _ngram_finalize_kernel(
     scratch_ptr,  # *int64  [B, scratch_stride]
     scratch_stride,
     drafts_ptr,  # *int64  [B, K]  (output)
-    num_valid_ptr,  # *int32  [B]  (output)
+    num_drafted_ptr,  # *int32  [max_num_reqs]  (output)
     L,
     N_BLOCKS,
     K: tl.constexpr,
@@ -147,7 +147,7 @@ def _ngram_finalize_kernel(
     # ordinary (rejectable) drafts, so the fill value only affects efficiency.
     out = tl.where(slot_valid, gathered, last_tok)
     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_in_range)
-    tl.store(num_valid_ptr + b, tl.sum(slot_valid.to(tl.int32), axis=0))
+    tl.store(num_drafted_ptr + req_state_idx, tl.sum(slot_valid.to(tl.int32), axis=0))
 
 
 class NgramGPUSpeculator(BaseSpeculator):
@@ -204,7 +204,7 @@ class NgramGPUSpeculator(BaseSpeculator):
             dtype=torch.int64,
             device=device,
         )
-        self.num_valid_draft_tokens = torch.zeros(
+        self.num_drafted_per_req = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
 
@@ -270,7 +270,7 @@ class NgramGPUSpeculator(BaseSpeculator):
             self.scratch,
             self.scratch.stride(0),
             self.drafts,
-            self.num_valid_draft_tokens,
+            self.num_drafted_per_req,
             self.max_model_len,
             self.n_blocks,
             self.num_speculative_steps,
