@@ -1580,10 +1580,16 @@ class NemotronDecisionPrompt:
         self.state_end = self._state_end_token(hf_config)
         self.max_questions: int = config["max_questions"]
         self.max_input_tokens: int = config["max_input_tokens"]
+        limit = config.get(
+            "max_candidates_per_read", self.max_questions * MAX_LOGPROB_TOKEN_IDS
+        )
+        if type(limit) is not int or limit < 2:
+            raise ValueError("max_candidates_per_read must be an integer of at least 2")
+        self.max_candidates_per_read: int = limit
         self.temperature: dict[str, float] = config.get("temperature", {})
         # A read returns the logprobs of at most MAX_LOGPROB_TOKEN_IDS codes.
         self.labels: dict[str, list[str]] = {
-            kind: labels[:MAX_LOGPROB_TOKEN_IDS]
+            kind: labels[: min(limit, MAX_LOGPROB_TOKEN_IDS)]
             for kind, labels in config["labels"].items()
         }
         self.codes = {
@@ -1951,23 +1957,27 @@ class NemotronDecisionStrategy(ReadStrategy):
     def _packs(
         self, prompts: list[list[int]], codes: Sequence[Sequence[int]], shared: int
     ) -> list[list[int]]:
-        """The questions of each engine request: as many as fit a step and
-        `MAX_KEY_ROWS`, or one each when nothing is `shared`. Only a read's
+        """Pack consecutive questions within the step, key row and candidate
+        limits, or one each when nothing is `shared`. Only a read's
         last question can have more than `max_row_codes` options."""
         if not shared:
             return [[i] for i in range(len(prompts))]
         packs: list[list[int]] = []
         lengths: list[int] = []
+        candidates = 0
         for i, ids in enumerate(prompts):
             rest = len(ids) - shared
             if (
                 not packs
+                or candidates + len(codes[i]) > self.prompt.max_candidates_per_read
                 or sum(lengths) + rest > self.max_prompt_tokens
                 or key_rows([*lengths, rest]) > MAX_KEY_ROWS
                 or len(codes[packs[-1][-1]]) > self.max_row_codes
             ):
                 packs.append([])
                 lengths = [shared]
+                candidates = 0
+            candidates += len(codes[i])
             packs[-1].append(i)
             lengths.append(rest)
         return packs
