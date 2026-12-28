@@ -12,6 +12,7 @@ from safetensors.torch import load_file, save_file
 
 import vllm
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.openai.models.protocol import BaseModelPath, LoRAModulePath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
@@ -222,8 +223,15 @@ async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
     await models.init_static_loras()
     a, b = models.lora_requests["a"], models.lora_requests["b"]
 
+    # Keep B's session open even if generation finishes before the unload checks.
+    finish_input = asyncio.Event()
+
+    async def inputs():
+        yield StreamingInput(prompt=PROMPTS[0])
+        await finish_input.wait()
+
     stream = engine.generate(
-        PROMPTS[0],
+        inputs(),
         vllm.SamplingParams(temperature=0, max_tokens=32, ignore_eos=True),
         request_id="busy",
         lora_request=b,
@@ -244,9 +252,10 @@ async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
             "stale", PROMPTS[0], vllm.SamplingParams(), lora_request=a
         )
 
+    finish_input.set()
     async for output in stream:
         last = output
-    assert last.finished and last.outputs[0].finish_reason == "length"
+    assert last.outputs[0].finish_reason == "length"
 
     loaded = await models.load_lora_adapter(
         LoadLoRAAdapterRequest(lora_name="c", lora_path=path)

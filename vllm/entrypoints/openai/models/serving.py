@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from asyncio import Lock
+import asyncio
 from collections import defaultdict
 from http import HTTPStatus
 
@@ -127,7 +127,8 @@ class OpenAIServingModels:
             self.lora_resolvers.append(
                 LoRAResolverRegistry.get_resolver(lora_resolver_name)
             )
-        self.lora_resolver_lock: dict[str, Lock] = defaultdict(Lock)
+        self.lora_resolver_lock: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._resolver_tasks: set[asyncio.Task] = set()
 
         self.model_config = self.engine_client.model_config
         self.renderer = self.engine_client.renderer
@@ -336,6 +337,16 @@ class OpenAIServingModels:
             ErrorResponse (400) if adapter(s) are found but none load.
 
         """
+        if not self._use_static_dp_lora:
+            return await self._resolve_lora(lora_name)
+
+        # A disconnect must not separate the DP load from its registration.
+        task = asyncio.create_task(self._resolve_lora(lora_name))
+        self._resolver_tasks.add(task)
+        task.add_done_callback(self._resolver_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _resolve_lora(self, lora_name: str) -> LoRARequest | ErrorResponse:
         async with self.lora_resolver_lock[lora_name]:
             # First check if this LoRA is already loaded
             if lora_name in self.lora_requests:
@@ -365,7 +376,7 @@ class OpenAIServingModels:
                             resolver.__class__.__name__,
                         )
                         return lora_request
-                    except BaseException as e:
+                    except Exception as e:
                         logger.warning(
                             "Failed to load LoRA '%s' resolved by %s: %s. "
                             "Trying next resolver.",
