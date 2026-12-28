@@ -35,7 +35,7 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 On hybrid Mamba models, adding an image to a prompt can reuse a checkpoint from the previous prompt, even when the previous image was followed by a long text tail. The checkpoint falls on the last common block boundary covered by the final multimodal input and the text before it. When a draft model requires extra tokens for hashing, the boundary moves back far enough to keep those tokens within the shared prefix.
 
-The scheduler splits prefill at these boundaries so the shared inputs keep the same chunk sizes when another image is appended. This can increase the number of prefill steps. The final input's checkpoint is retained even with sparse retention. Prefix caching on hybrid models requires chunked multimodal inputs, so leave `--disable-chunked-mm-input` unset.
+With chunked prefill enabled, the scheduler splits prefill at these boundaries so the shared inputs keep the same chunk sizes when another image is appended. This can increase the number of prefill steps. Sparse retention keeps the final input's checkpoint when prefill materializes it. Prefix caching on hybrid models requires chunked multimodal inputs, so leave `--disable-chunked-mm-input` unset.
 
 ### Decode checkpoint alignment
 

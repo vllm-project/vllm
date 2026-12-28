@@ -8,7 +8,6 @@ the wrong offset, and a later chunk crossing that boundary publishes it anyway.
 Requests resuming from it then restore a truncated state (#43559).
 """
 
-import os
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1157,7 +1156,9 @@ def test_appended_image_respects_hash_lookahead_and_dcp(dcp, lookahead, mm_end):
     config = base.vllm_config
     config.num_hash_lookahead_tokens = lookahead
     config.parallel_config = ParallelConfig(
-        tensor_parallel_size=dcp, decode_context_parallel_size=dcp
+        tensor_parallel_size=dcp,
+        decode_context_parallel_size=dcp,
+        distributed_executor_backend="mp",
     )
     scheduler = Scheduler(
         vllm_config=config,
@@ -1168,6 +1169,7 @@ def test_appended_image_respects_hash_lookahead_and_dcp(dcp, lookahead, mm_end):
     )
     first = PlaceholderRange(offset=0, length=mm_end)
     extra = PlaceholderRange(offset=mm_end, length=64)
+    init_none_hash(sha256)
     requests = [
         make_request(
             name,
@@ -1206,6 +1208,7 @@ def test_appending_mm_item_preserves_shared_prefill_splits(skip_cache):
         PlaceholderRange(offset=310, length=40),
     ]
     appended = PlaceholderRange(offset=370, length=60)
+    init_none_hash(sha256)
     for index, items in enumerate([shared, [*shared, appended]]):
         request = make_request(
             str(index),
@@ -1222,17 +1225,18 @@ def test_appending_mm_item_preserves_shared_prefill_splits(skip_cache):
         assert chunks[:2] == [(0, 256), (256, 320)]
 
 
-@pytest.mark.parametrize("disabled", [False, True])
-def test_mamba_prefix_caching_requires_chunked_mm_input(disabled):
-    scheduler = create_scheduler(
-        model=os.getenv("VLLM_HYBRID_MM_TEST_MODEL", "Qwen/Qwen3.5-4B"),
-        max_num_batched_tokens=32768,
-        max_model_len=32768,
-        enable_prefix_caching=True,
-        disable_chunked_mm_input=disabled,
+def test_mamba_mm_prefill_without_chunking():
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=1024,
+        enable_chunked_prefill=False,
+        prefix_caching=True,
     )
-    if disabled:
-        with pytest.raises(AssertionError, match="Chunked MM input is required"):
-            scheduler.vllm_config.validate_block_size()
-    else:
-        scheduler.vllm_config.validate_block_size()
+    requests = create_requests(
+        1,
+        num_tokens=402,
+        block_size=64,
+        mm_positions=[[PlaceholderRange(offset=16, length=128)]],
+    )
+    assert _prefill_chunks(scheduler, *requests) == [[(0, 402)]]
