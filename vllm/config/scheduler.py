@@ -497,6 +497,16 @@ class SchedulerConfig:
                 f"greater than max_num_seqs ({self.max_num_seqs})."
             )
 
+        if (
+            self.max_num_scheduled_tokens is not None
+            and self.max_num_scheduled_tokens > self.max_num_batched_tokens
+        ):
+            raise ValueError(
+                f"max_num_scheduled_tokens ({self.max_num_scheduled_tokens}) "
+                "cannot be greater than max_num_batched_tokens "
+                f"({self.max_num_batched_tokens})."
+            )
+
         if self.max_num_batched_tokens > self.max_num_seqs * max_model_len:
             logger.warning(
                 "max_num_batched_tokens (%d) exceeds max_num_seqs "
