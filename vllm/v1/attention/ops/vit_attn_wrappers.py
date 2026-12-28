@@ -214,12 +214,17 @@ def vit_torch_sdpa_wrapper(
             continue
         count = sum(1 for _ in run)
         end = start + seq_len * count
-        q_i, k_i, v_i = (
-            x[:, start:end].unflatten(1, (count, seq_len)).flatten(0, 1)
-            for x in (q, k, v)
-        )
+        if count == 1:
+            q_i, k_i, v_i = (x[:, start:end] for x in (q, k, v))
+        else:
+            q_i, k_i, v_i = (
+                x[:, start:end].unflatten(1, (count, seq_len)).flatten(0, 1)
+                for x in (q, k, v)
+            )
         output = apply_sdpa(q_i, k_i, v_i, scale=scale, enable_gqa=enable_gqa)
-        outputs.append(output.unflatten(0, (q.shape[0], count)).flatten(1, 2))
+        if count > 1:
+            output = output.unflatten(0, (q.shape[0], count)).flatten(1, 2)
+        outputs.append(output)
         start = end
     if not outputs:
         return q.new_empty((q.shape[0], 0, q.shape[2], v.shape[3]))
