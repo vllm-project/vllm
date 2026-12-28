@@ -61,10 +61,61 @@ def test_uneven_sources(fanout):
     assert torch.equal(full.weights, compact.weights)
 
 
+def test_topk_not_divisible_by_fanout():
+    # Source 0 targets [1, 2, 3, 1, 2]. Each padded source adds three primaries.
+    plan = synthetic_plan([1, 0, 0, 0], topk=5, hidden=4, fanout=3)
+    assert remote_row_counts(plan) == (5, 12, 3)
+    full = replay(plan, dedup=False)
+    compact = replay(plan, dedup=True)
+    assert (full.remote_rows, full.remote_bytes) == (5, 40)
+    assert (compact.remote_rows, compact.remote_bytes) == (3, 24)
+    assert torch.equal(full.hidden, compact.hidden)
+    assert torch.equal(full.weights, compact.weights)
+
+
 def test_invalid_routes():
     plan = synthetic_plan([3, 4], topk=4, hidden=8, fanout=1)
     plan.dst[0, 0, 1] = plan.dst[0, 0, 0]
     with pytest.raises(ValueError, match="distinct"):
+        replay(plan, dedup=True)
+
+
+@pytest.mark.parametrize("dst", [[[2, -3], [0, -2]], [[2, -4], [3, 1]]])
+def test_masked_slot_collision(dst):
+    # The masked duplicate aliases a primary from the same or another source.
+    plan = synthetic_plan([1, 1], topk=2, hidden=4, fanout=1)
+    plan.dst = torch.tensor(dst)
+    plan.valid = torch.tensor([[[True, False]], [[True, True]]])
+    with pytest.raises(ValueError, match="distinct"):
+        replay(plan, dedup=True)
+
+
+def test_out_of_range_padding_sentinels():
+    plan = synthetic_plan([1, 0], topk=2, hidden=4, fanout=1)
+    # Both sentinels decode to the first slot past the end of the buffer.
+    plan.dst[1, 0] = torch.tensor([4, -5])
+    assert replay(plan, dedup=True).remote_rows == 1
+    plan.valid = torch.ones_like(plan.valid)
+    with pytest.raises(ValueError, match="in-range"):
+        replay(plan, dedup=True)
+
+
+@pytest.mark.parametrize("nvs", [True, 1.0])
+def test_invalid_snapshot_nvs(nvs):
+    plan = synthetic_plan([1, 1], topk=1, hidden=4, fanout=1)
+    plan.nvs = nvs
+    with pytest.raises(ValueError, match="nvs must be a positive integer"):
+        replay(plan, dedup=False)
+
+
+@pytest.mark.parametrize("hidden,topk", [(0, 1), (4, 0)])
+def test_empty_snapshot_dimensions(hidden, topk):
+    plan = synthetic_plan([1, 1], topk=1, hidden=4, fanout=1)
+    plan.x = plan.x[..., :hidden]
+    plan.weights = plan.weights[..., :topk]
+    plan.dst = plan.dst[..., :topk]
+    plan.valid = plan.valid[..., :topk]
+    with pytest.raises(ValueError, match="positive"):
         replay(plan, dedup=True)
 
 

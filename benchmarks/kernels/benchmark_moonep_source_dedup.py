@@ -2,15 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Replay MoonEP source deduplication on CPU with a fixed dispatch plan.
 
-Run: python benchmarks/kernels/benchmark_moonep_source_dedup.py --tokens 32,8,0,5
-For --plan, torch.save a dict of CPU tensors and an integer nvs=plan.NvS.
-Stack the per-source plan.dst arrays in rank order as dst [R, S*K]. Supply
-x [R,S,H], weights [R,S,K] (FP32) and valid [R,S,K] (bool) from the same
-step. Mark padded and invalid routes in valid and preserve the original
-signs in dst. For each source token and destination rank, MoonEP 7745ffa
-marks the first top-k entry nonnegative and encodes later entries as
--slot-1. Thus -1 targets slot zero. Replay checks the unfiltered plan,
-ignoring out-of-range padding sentinels.
+    python benchmarks/kernels/benchmark_moonep_source_dedup.py --tokens 32,8,0,5
+    python benchmarks/kernels/benchmark_moonep_source_dedup.py --plan plan.pt
+
+For each source token and destination rank, MoonEP 7745ffa marks the first
+top-k entry nonnegative and encodes later entries as -slot-1. Thus -1
+targets slot zero. All in-range slots must be distinct, including padding.
+Only masked routes may use out-of-range sentinels.
 
 The switch changes this reference only. MoonEP 7745ffa already deduplicates.
 Each mode reports the same three plan counts. remote_rows_without_dedup
@@ -20,6 +18,41 @@ destinations in the original plan, including padding. It describes the
 encoded plan, not measured traffic. remote_rows follows the selected mode.
 Bytes count logical remote activation payload, excluding metadata, routing
 weights and local copies. CPU replay time does not predict device latency.
+
+To capture one eager step of MoonEPPrepareAndFinalize.prepare, use a fresh
+directory for the same layer and EP group. Before _pad_to_capacity replaces
+negative expert IDs, keep the route mask on each rank. Exclude any existing
+padded tokens too. A zero weight alone does not identify padding.
+
+    keep = topk_ids >= 0
+
+Immediately after dispatch, save its padded inputs and original signed dst.
+Use the logical stride plan.NvS, which can exceed the last segment end.
+
+    from vllm.distributed import get_ep_group
+
+    rank = get_ep_group().rank_in_group
+    valid = torch.zeros_like(topk_ids, dtype=torch.bool)
+    valid[:keep.size(0)] = keep
+    part = {"x": a1.detach().cpu(), "weights": topk_weights.detach().cpu(),
+            "dst": plan.dst.cpu(), "valid": valid.cpu(), "nvs": plan.NvS,
+            "ranks": plan.R}
+    torch.save(part, f"rank-{rank}.pt")
+
+Collect the files and stack them offline in EP rank order. The snapshot has
+x [R,S,H], dst [R,S*K], FP32 weights and boolean valid [R,S,K].
+
+    import torch
+
+    def read(rank):
+        return torch.load(f"rank-{rank}.pt", map_location="cpu", weights_only=True)
+
+    first = read(0)
+    parts = [first] + [read(i) for i in range(1, first["ranks"])]
+    assert all(p["nvs"] == first["nvs"] and p["ranks"] == len(parts) for p in parts)
+    keys = ("x", "dst", "weights", "valid")
+    data = {k: torch.stack([p[k] for p in parts]) for k in keys}
+    torch.save({**data, "nvs": first["nvs"]}, "plan.pt")
 """
 
 import argparse
@@ -59,34 +92,50 @@ def _decode_slots(signed: torch.Tensor) -> torch.Tensor:
     return torch.where(signed < 0, -signed - 1, signed)
 
 
-def _valid_routes(plan: Plan) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return destination slots and (source rank, token, destination rank) keys."""
+def _validate_plan(plan: Plan, *, check_primaries: bool) -> None:
     x, dst, weights, valid = plan.x, plan.dst, plan.weights, plan.valid
-    ranks, tokens, _ = x.shape
-    if weights.ndim != 3 or weights.shape[:2] != (ranks, tokens):
+    if type(plan.nvs) is not int or plan.nvs <= 0:
+        raise ValueError("nvs must be a positive integer")
+    if x.ndim != 3 or weights.ndim != 3 or weights.shape[:2] != x.shape[:2]:
         raise ValueError("Expected weights [R,S,K] matching x [R,S,H]")
+    ranks, tokens, hidden = x.shape
+    if hidden == 0 or weights.size(2) == 0:
+        raise ValueError("Hidden size H and top-k K must be positive")
     if weights.dtype != torch.float32 or valid.dtype != torch.bool:
         raise ValueError("Expected FP32 weights and a boolean valid mask")
     if valid.shape != weights.shape or dst.dtype not in (torch.int32, torch.int64):
         raise ValueError("Expected valid [R,S,K] and integer destinations")
     if dst.shape not in (weights.shape, (ranks, tokens * weights.size(2))):
         raise ValueError("Expected dst [R,S,K] or [R,S*K]")
-    if plan.nvs <= 0:
-        raise ValueError("nvs must be positive")
 
-    source, token, _ = valid.nonzero(as_tuple=True)
-    slots = _decode_slots(dst.reshape_as(valid)[valid].long())
-    if (slots >= ranks * plan.nvs).any() or slots.unique().numel() != slots.numel():
-        raise ValueError("Valid routes need distinct in-range destination slots")
+    # Masking changes the replay workload, but every original in-range route
+    # still owns a slot. Only masked out-of-range sentinels can be ignored.
+    signed = dst.reshape_as(valid).long()
+    slots = _decode_slots(signed)
+    in_range = slots < ranks * plan.nvs
+    if (valid & ~in_range).any():
+        raise ValueError("Valid routes need in-range destination slots")
+    used = slots[in_range]
+    if used.unique().numel() != used.numel():
+        raise ValueError("Routes need distinct destination slots, including padding")
+    if check_primaries:
+        _validate_primary_encoding(signed, slots // plan.nvs, ranks)
 
+
+def _valid_routes(plan: Plan) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return destination slots and (source rank, token, destination rank) keys."""
+    ranks, tokens, _ = plan.x.shape
+    source, token, _ = plan.valid.nonzero(as_tuple=True)
+    slots = _decode_slots(plan.dst.reshape_as(plan.valid)[plan.valid].long())
     # Recompute groups after filtering, even if a saved primary is invalid.
     # The source token identifies an activation, never its per-expert weight.
     send_keys = (source * tokens + token) * ranks + slots // plan.nvs
     return slots, send_keys
 
 
-def remote_row_counts(plan: Plan) -> RemoteRowCounts:
-    """Report raw flags even for malformed groups, which replay rejects."""
+def remote_row_counts(plan: Plan, *, check_primaries: bool = False) -> RemoteRowCounts:
+    """Allow inspection of malformed primary flags unless checking for replay."""
+    _validate_plan(plan, check_primaries=check_primaries)
     ranks, tokens, _ = plan.x.shape
     _, keys = _valid_routes(plan)
     source_ranks = keys // (tokens * ranks)
@@ -105,16 +154,17 @@ def remote_row_counts(plan: Plan) -> RemoteRowCounts:
     )
 
 
-def _validate_primary_encoding(plan: Plan) -> None:
+def _validate_primary_encoding(
+    signed: torch.Tensor, destinations: torch.Tensor, ranks: int
+) -> None:
     # MoonEP elects the smallest top-k index on the receiving rank. Group
     # destinations stably within each source token to preserve that order.
-    signed = plan.dst.reshape_as(plan.valid).long()
-    dest, order = (_decode_slots(signed) // plan.nvs).sort(dim=-1, stable=True)
+    dest, order = destinations.sort(dim=-1, stable=True)
     first = torch.ones_like(dest, dtype=torch.bool)
     first[..., 1:] = dest[..., 1:] != dest[..., :-1]
     primary = signed.gather(-1, order) >= 0
     # An in-range primary can be masked while its duplicates remain valid.
-    bad = (dest < plan.x.size(0)) & (primary != first)
+    bad = (dest < ranks) & (primary != first)
     if bad.any():
         src, token, i = bad.nonzero()[0].tolist()
         raise ValueError(
@@ -125,16 +175,15 @@ def _validate_primary_encoding(plan: Plan) -> None:
 
 
 def replay(plan: Plan, *, dedup: bool) -> Result:
-    """Check the original primary flags before replaying the valid routes."""
-    return _replay(plan, dedup=dedup, check_primaries=True)
+    """Check the original layout before replaying the valid routes."""
+    _validate_plan(plan, check_primaries=True)
+    return _replay(plan, dedup=dedup)
 
 
-def _replay(plan: Plan, *, dedup: bool, check_primaries: bool) -> Result:
+def _replay(plan: Plan, *, dedup: bool) -> Result:
     x, weights, valid = plan.x, plan.weights, plan.valid
     ranks, tokens, hidden = x.shape
     slots, send_keys = _valid_routes(plan)
-    if check_primaries:
-        _validate_primary_encoding(plan)
     if dedup:
         send_keys, restore = torch.unique(send_keys, return_inverse=True)
     else:
@@ -182,8 +231,12 @@ def load_plan(source: str | BinaryIO) -> Plan:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", help="Saved torch dictionary, see module docstring")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--plan", help="Replay a saved snapshot instead of synthetic routes"
+    )
     parser.add_argument("--tokens", default="128,128,128,128", help="Counts by rank")
     parser.add_argument("--topk", type=int, default=8)
     parser.add_argument("--hidden", type=int, default=256)
@@ -200,20 +253,20 @@ def main() -> None:
         sizes = [int(t) for t in args.tokens.split(",")]
         plan = synthetic_plan(sizes, args.topk, args.hidden, args.fanout)
 
-    counts = remote_row_counts(plan)
+    # Validate this fixed snapshot once, outside both replay modes and timing.
+    counts = remote_row_counts(plan, check_primaries=True)
     baseline = None
     for mode in ["off", "on"] if args.mode == "both" else [args.mode]:
         dedup = mode == "on"
-        result = replay(plan, dedup=dedup)
+        result = _replay(plan, dedup=dedup)
         if baseline is not None:
             torch.testing.assert_close(result.hidden, baseline.hidden, atol=0, rtol=0)
             torch.testing.assert_close(result.weights, baseline.weights, atol=0, rtol=0)
         baseline = result
-        # The untimed replay already validated this fixed plan.
         times = []
         for _ in range(args.iters):
             start = time.perf_counter_ns()
-            _replay(plan, dedup=dedup, check_primaries=False)
+            _replay(plan, dedup=dedup)
             times.append((time.perf_counter_ns() - start) / 1e6)
         print(
             json.dumps(
