@@ -66,6 +66,10 @@ def test_invalid_routes():
     plan.dst[0, 0, 1] = plan.dst[0, 0, 0]
     with pytest.raises(ValueError, match="distinct"):
         replay(plan, dedup=True)
+
+
+def test_all_routes_masked():
+    plan = synthetic_plan([3, 4], topk=4, hidden=8, fanout=1)
     plan.valid = torch.zeros_like(plan.valid)
     out = replay(plan, dedup=True)
     assert out.remote_rows == out.remote_bytes == 0
@@ -95,6 +99,45 @@ def test_primary_flags_do_not_change_ideal_groups():
         assert counts.remote_rows_without_dedup == 4
         assert counts.signed_primary_remote_rows == primaries
         assert counts.ideal_dedup_remote_rows == 2
+
+
+@pytest.mark.parametrize(
+    "dst",
+    [
+        [-5, 1, -7, -4],  # No primary for the remote destination.
+        [4, 1, 6, -4],  # Two primaries with another destination in between.
+        [-5, 1, 6, -4],  # Only the later route is marked primary.
+        [4, -2, -7, -4],  # No primary for the local destination.
+    ],
+)
+@pytest.mark.parametrize("dedup", [False, True])
+def test_invalid_primary_encoding(dst, dedup):
+    plan = synthetic_plan([1, 1], topk=4, hidden=4, fanout=2)
+    plan.dst[0, 0] = torch.tensor(dst)
+    with pytest.raises(ValueError, match="exactly one primary"):
+        replay(plan, dedup=dedup)
+
+
+def test_masked_duplicate_cannot_be_a_second_primary():
+    plan = synthetic_plan([1, 1], topk=2, hidden=4, fanout=1)
+    plan.valid = plan.valid.clone()
+    plan.valid[0, 0, 1] = False
+    plan.dst[0, 0, 1] = 3
+    with pytest.raises(ValueError, match="source=0, token=0, destination=1"):
+        replay(plan, dedup=True)
+
+
+def test_invalid_primary_groups_can_cancel_out(tmp_path, monkeypatch, capsys):
+    plan = synthetic_plan([1, 1], topk=2, hidden=4, fanout=1)
+    # Two primaries from source 0 and none from source 1 give the right total.
+    plan.dst = torch.tensor([[2, 3], [-1, -2]])
+    assert remote_row_counts(plan) == (4, 2, 2)
+    path = tmp_path / "plan.pt"
+    torch.save(vars(plan), path)
+    monkeypatch.setattr(sys, "argv", ["replay", "--plan", str(path)])
+    with pytest.raises(ValueError, match="source=0, token=0, destination=1"):
+        main()
+    assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("mode", ["off", "on", "both"])
