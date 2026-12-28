@@ -1292,8 +1292,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # A boundary past the block of anchor_boundary also loads that
         # block's complete chunk. Probe it with the highest candidate first;
-        # the rest is only probed when that boundary misses. Partial tails use
-        # one block per chunk, so a block index is a chunk index.
+        # probe the rest on a miss or retry. Partial tails use one block per
+        # chunk, so a block index is a chunk index.
         bridge_chunk_idx = anchor_boundary // block_size
         bridge_boundary = (bridge_chunk_idx + 1) * block_size
         # Bridge keys that the complete-chunk lookup did not confirm.
@@ -1404,18 +1404,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Try the highest boundary before walking back over the rest; the
         # bridge may have tightened the bound below some of them.
+        retry_extending = False
         for boundary, keys_for_boundary in extending:
             if boundary > max_boundary:
                 continue
             outcome = apply_boundary(boundary, keys_for_boundary)
             if outcome is None:
-                return None
+                retry_extending = True
+                break
             if outcome.hit:
                 return boundary - local_tokens
             pending |= outcome.pending
 
-        # A tail below the anchor is only needed on a miss: build and probe the
-        # rest in one call, skipping those the bridge tightened the bound below.
+        # Queue shorter tails in the same step even if a longer one may
+        # still win. Only consider their results after the retry resolves.
         remaining = [
             (boundary, boundary_keys_for(boundary))
             for boundary in sibling_boundaries
@@ -1433,6 +1435,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_context,
                 record_sync=probe.scheduling,
             )
+        if retry_extending:
+            return None
         for boundary, keys_for_boundary in remaining:
             # A complete chunk this boundary also loads must be pending too.
             outcome = apply_boundary(boundary, keys_for_boundary)
