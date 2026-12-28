@@ -7081,7 +7081,7 @@ def test_padding_only_pcp_batch_builds_no_decode_metadata(
             vllm_config,
             torch.device(DEVICE_TYPE),
         )
-        assert builder.dcp_shardq is None
+        assert builder.shardq_planner is None
 
         def _metadata(common, num_decodes):
             return FlashMLASparseMetadata(

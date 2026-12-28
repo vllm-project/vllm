@@ -52,7 +52,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQMetadata, build_shardq_split
+from vllm.v1.attention.ops.shardq import ShardQMetadata, make_shardq_planner
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -1036,17 +1036,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        # Whether a main MLA layer reads these indexers' top-k token-sharded.
-        # Under DCP the MLA layer's gathered context plans them instead
-        # (vllm.v1.attention.ops.dcp_shardq).
-        layers = self.vllm_config.compilation_config.static_forward_context
-        self.use_shardq = self.dcp_world_size == 1 and any(
-            getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
-        )
-        self.use_q_proj_pcp = all(
-            getattr(layers.get(name), "use_q_proj_pcp", False)
-            for name in self.layer_names
-        )
+        self.shardq_planner = make_shardq_planner(self, self.dcp_world_size)
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1597,11 +1587,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
         split = (
-            build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
-            )
-            if self.use_shardq
-            else None
+            self.shardq_planner(common_attn_metadata) if self.shardq_planner else None
         )
         if split is not None and split.q_proj_pcp:
             # Score local decode rows through the same causal prefill chunks.

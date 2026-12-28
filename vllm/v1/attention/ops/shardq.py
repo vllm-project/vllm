@@ -18,18 +18,21 @@ one Triton kernel, or fall back to NCCL when that group has no symmetric
 memory.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
-from vllm.config.parallel import ParallelGroup
-from vllm.distributed.parallel_state import get_pcp_group
+from vllm.config import CUDAGraphMode, ParallelGroup
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -44,7 +47,11 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
-    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
+    from vllm.v1.attention.backend import AttentionMetadataBuilder
+    from vllm.v1.attention.ops.dcp_shardq.context import (
+        DcpShardQContext,
+        DcpShardQPlanner,
+    )
 
 
 @dataclass(slots=True)
@@ -71,6 +78,67 @@ class ShardQMetadata:
     # Under DCP, the gathered context this rank's tokens attend instead of the
     # DCP-local caches (vllm.v1.attention.ops.dcp_shardq).
     gathered_context: "DcpShardQContext | None" = None
+
+
+def can_use_shardq(
+    vllm_config: "VllmConfig", *, supports_shardq: bool, supports_dcp_shardq: bool
+) -> bool:
+    """Check sparse MLA's parallel layout before backend-specific restrictions."""
+    pc = vllm_config.parallel_config
+    pcp = pc.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size
+    if pc.prefill_context_parallel_size > 1 or pcp == 1:
+        return False
+    dcp = pc.decode_context_parallel_size
+    indexer_dcp = pc.for_group(ParallelGroup.INDEXER).decode_context_parallel_size
+    if max(dcp, indexer_dcp) > 1 and not (
+        pcp == dcp == indexer_dcp == pc.tensor_parallel_size
+    ):
+        raise ValueError(
+            "ShardQ with DCP currently requires pcp.attention, dcp and "
+            "dcp.indexer to all equal tp."
+        )
+    mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    if not supports_shardq or mode.mixed_mode() == CUDAGraphMode.FULL:
+        return False
+    if dcp == 1:
+        return True
+    # The gathered context needs interleave 1 and a dedicated symmetric workspace.
+    transfer = vllm_config.kv_transfer_config
+    return (
+        supports_dcp_shardq
+        and (transfer is None or transfer.kv_role != "kv_consumer")
+        and pc.cp_kv_cache_interleave_size == 1
+        and not pc.use_ubatching
+        and current_platform.is_device_capability_family(100)
+        and has_cutedsl()
+        and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
+    )
+
+
+def make_shardq_planner(
+    builder: "AttentionMetadataBuilder", dcp_world_size: int
+) -> Callable[[CommonAttentionMetadata], ShardQMetadata | None] | None:
+    """Resolve layer capabilities once, leaving batch checks to each step."""
+    config = builder.vllm_config
+    context = config.compilation_config.static_forward_context
+    layers = [context.get(name) for name in builder.layer_names]
+    if not any(getattr(layer, "use_shardq", False) for layer in layers):
+        return None
+    if dcp_world_size == 1:
+        # All projections must agree on the contiguous token layout.
+        q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
+        return partial(build_shardq_split, vllm_config=config, q_proj_pcp=q_proj_pcp)
+
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+    from vllm.v1.attention.ops.dcp_shardq.context import make_dcp_shardq_planner
+
+    # Under DCP the MLA gather plans the indexer's tokens too.
+    if not isinstance(layers[0], MLAAttention):
+        return None
+    plan_dcp = make_dcp_shardq_planner(builder.kv_cache_spec, layers[0], builder.device)
+    if plan_dcp is None:
+        return None
+    return partial(build_shardq_split, vllm_config=config, plan_dcp=plan_dcp)
 
 
 def can_use_q_proj_pcp(
@@ -105,12 +173,13 @@ def build_shardq_split(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
     q_proj_pcp: bool = False,
+    plan_dcp: "DcpShardQPlanner | None" = None,
 ) -> ShardQMetadata | None:
     """This step's split over the attention PCP ranks of the tokens after the
     decodes (requests of at most `max_decode_query_len` tokens). None when
     too few tokens follow the decodes, none of their requests is longer than
-    the top-k, their mean context is too short, a rank would own no tokens, or
-    the decode boundary does not match the sparse-MLA metadata's.
+    the top-k, their mean context is too short, a rank would own no tokens,
+    the decode boundary differs from sparse MLA's, or DCP cannot gather the context.
     """
     decode_threshold = max_decode_query_len(vllm_config)
     num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -179,6 +248,13 @@ def build_shardq_split(
     # virtually never look like that.
     if min(num_tokens_per_rank) == 0:
         return None
+    local_ids = rank_token_ids[rank]
+    gathered_context = None
+    if plan_dcp is not None:
+        gathered_context = plan_dcp(common_attn_metadata, num_decode_tokens, local_ids)
+        if gathered_context is None:
+            # The step does not fit the workspace. Keep the whole step on DCP.
+            return None
     rank_offsets = np.r_[0, np.cumsum(num_tokens_per_rank)]
     local = slice(rank_offsets[rank], rank_offsets[rank + 1])
     device = common_attn_metadata.query_start_loc.device
@@ -190,7 +266,8 @@ def build_shardq_split(
         token_ids=token_ids,
         rank_offsets=async_tensor_h2d(rank_offsets, device=device),
         local_token_ids=token_ids[local],
-        local_token_ids_cpu=rank_token_ids[rank],
+        local_token_ids_cpu=local_ids,
+        gathered_context=gathered_context,
     )
 
 

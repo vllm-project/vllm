@@ -637,7 +637,6 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 layer.bind_kv_cache(
                     torch.empty(1, 1, MLA_BLOCK, mla_bytes, dtype=torch.uint8).cuda()
                 )
-            assert builder.dcp_shardq is not None
             # The push kernel's key holds the whole indexer entry.
             push_key = dict(
                 world=world, mla_token_bytes=mla_bytes, index_token_bytes=INDEX_ENTRY
@@ -750,6 +749,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 ), name
                 # The indexer scores the one-token requests as decodes.
                 assert index_metadata.num_decode_tokens == num_decode_tokens, name
+                # MLA plans the gathered context, so the indexer must not split twice.
+                assert index_metadata.prefill is not None
+                assert index_metadata.prefill.shardq_split is None, name
                 shardq = metadata.shardq
                 assert shardq is not None, name
                 context = shardq.gathered_context
