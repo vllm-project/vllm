@@ -27,9 +27,13 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.attention.attention import set_default_quant_scales
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     MergedColumnParallelLinear,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors import (
+    compressed_tensors,
 )
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineLinearMethod,
@@ -336,6 +340,35 @@ class TestReloadEqualsColdStart:
         assert any(not torch.equal(after[n][1], before[n][1]) for n in names)
         _assert_same(after, _state(_cold_start(_checkpoint(1.01))), names=names)
         assert _ptrs(after, names) == _ptrs(before, names)
+
+
+@torch.no_grad()
+def test_direct_reload_restores_omitted_kv_scales():
+    weights = {**_checkpoint(), "self_attn.k_scale": torch.tensor([0.25])}
+    with _DEVICE:
+        model = _ToyModel()
+        layer = torch.nn.Module()
+        layer.kv_cache_dtype = "fp8"
+        set_default_quant_scales(layer, register_buffer=True)
+        layer.quant_method = compressed_tensors.CompressedTensorsKVCacheMethod(
+            compressed_tensors.CompressedTensorsConfig(
+                {}, [], "nvfp4-pack-quantized", kv_cache_scheme=None
+            )
+        )
+        layer.quant_method.create_weights(layer)
+        model.self_attn = layer
+    track_loaded_params(model)
+    model.load_weights(weights.items())
+    process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
+    before = _state(model)
+
+    for param in layer.parameters():
+        param.fill_(7)  # Simulate discarded storage.
+    _reload(model, weights)
+
+    _assert_same(_state(model), before, addresses=True)
+    assert layer._k_scale_float == 0.25
+    assert layer._v_scale_float == 1
 
 
 class TestUnsent:
