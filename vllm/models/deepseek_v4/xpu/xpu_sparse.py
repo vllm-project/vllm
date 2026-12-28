@@ -205,7 +205,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             self._init_replicated_sp_shardq_weights(vllm_config, prefix)
             if self.indexer is not None:
                 self.indexer.k_cache.use_shardq = True
-                self.indexer.k_cache.use_sp_shardq = True
+                self.indexer.k_cache.use_q_proj_pcp = True
                 self.indexer._shardq_shard = None
 
     def _init_replicated_sp_shardq_weights(
