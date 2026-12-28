@@ -734,6 +734,9 @@ class IndexerScore:
             cute.arch.mbarrier_wait(sc_empty + stage, ph)
         key_bytes = FP4_TILE_BYTES if self.fp4 else TILE * DIM
         with cute.arch.elect_one():
+            if cutlass.const_expr(not self.fp4):
+                # sSc: generic reads before the async-proxy refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.mbarrier_arrive_and_expect_tx(
                 kv_full + stage, key_bytes + TILE * 4
             )
@@ -1111,6 +1114,9 @@ class IndexerScore:
                             cute.arch.mbarrier_wait(sc_empty + stage, ph)
                         key_bytes = FP4_TILE_BYTES if self.fp4 else TILE * DIM
                         with cute.arch.elect_one():
+                            if cutlass.const_expr(not self.fp4):
+                                # sSc: as in issue_tile.
+                                cute.arch.fence_proxy("async.shared", space="cta")
                             cute.arch.mbarrier_arrive_and_expect_tx(
                                 kv_full + stage, key_bytes + TILE * 4
                             )

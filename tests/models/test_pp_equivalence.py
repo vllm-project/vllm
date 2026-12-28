@@ -203,6 +203,10 @@ def _hf_overrides(hf_config, *, arch: str, info: _HfExamplesInfo, num_layers: in
         exist_overrides={**info.hf_overrides, **MOE_ON_EVERY_STAGE.get(arch, {})},
         num_hidden_layers=num_layers,
     )
+    if arch == "EkaV1ForCausalLM":
+        # EKA-1 needs one hybrid_override_pattern slot per layer.
+        pattern = hf_config.hybrid_override_pattern
+        hf_config.hybrid_override_pattern = (pattern * num_layers)[:num_layers]
     if arch not in hf_config.architectures:
         # The example of some text-only classes is a multimodal checkpoint; build
         # the class under test from its text config.

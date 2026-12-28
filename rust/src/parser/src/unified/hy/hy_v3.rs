@@ -146,7 +146,7 @@ mod tests {
             output.events,
             vec![
                 UnifiedParserEvent::Reasoning(pieces[0].clone()),
-                UnifiedParserEvent::Text(pieces[2].clone()),
+                UnifiedParserEvent::text(pieces[2].clone()),
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),
@@ -170,6 +170,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
                 tool_choice: &ToolChoice::required(),
+                commentary: None,
             })
             .unwrap()
             .unwrap();
@@ -200,6 +201,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 })
                 .unwrap()
                 .unwrap();
