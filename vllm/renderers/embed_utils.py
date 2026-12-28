@@ -7,7 +7,7 @@ import torch
 
 from vllm.exceptions import VLLMValidationError
 from vllm.utils.async_utils import make_async
-from vllm.utils.sparse_utils import load_torch_payload
+from vllm.utils.sparse_utils import TensorDecodeBudget, load_torch_payload
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 def safe_load_prompt_embeds(
     model_config: "ModelConfig",
     embed: bytes | str,
+    budget: TensorDecodeBudget | None = None,
 ) -> torch.Tensor:
     if not model_config.enable_prompt_embeds:
         raise VLLMValidationError(
@@ -26,7 +27,7 @@ def safe_load_prompt_embeds(
     # Decode before loading so a body which is not base64 keeps raising
     # binascii.Error, which is a ValueError and already answered 400.
     payload: Final = pybase64.b64decode(embed, validate=True)
-    tensor = load_torch_payload(payload, parameter="prompt_embeds")
+    tensor = load_torch_payload(payload, parameter="prompt_embeds", budget=budget)
 
     if tensor.dim() > 2:
         tensor = tensor.squeeze(0)
@@ -68,7 +69,18 @@ def safe_load_prompt_embeds(
                 f"type, cannot safely cast to the model's dtype {expected_dtype}.",
                 parameter="prompt_embeds",
             )
-        tensor = tensor.to(expected_dtype)
+        cast_bytes = tensor.numel() * expected_dtype.itemsize
+        if budget is not None:
+            budget.reserve(cast_bytes, parameter="prompt_embeds")
+        try:
+            cast_tensor = tensor.to(expected_dtype)
+        except BaseException:
+            if budget is not None:
+                budget.release(cast_bytes)
+            raise
+        if budget is not None:
+            budget.release(tensor.untyped_storage().nbytes())
+        tensor = cast_tensor
 
     return tensor
 
