@@ -11,6 +11,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -193,7 +194,7 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float16"),
         cache=OffloadingCacheConfig(
-            tokens_per_hash=16, blocks_per_chunk=1, hash_algo="sha256"
+            tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,

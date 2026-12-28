@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO, make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -94,7 +94,9 @@ def _make_offloading_config(
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test/model", dtype="float16"),
         cache=OffloadingCacheConfig(
-            tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk, hash_algo="sha256"
+            tokens_per_hash=16,
+            blocks_per_chunk=blocks_per_chunk,
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,

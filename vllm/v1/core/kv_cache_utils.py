@@ -140,6 +140,11 @@ def get_none_hash_seed() -> str:
     return _NONE_HASH_SEED
 
 
+def none_hash_initialized() -> bool:
+    """Return whether `init_none_hash` has set NONE_HASH."""
+    return "NONE_HASH" in globals()
+
+
 def init_none_hash(hash_fn: Callable[[Any], bytes]):
     global NONE_HASH, _NONE_HASH_SEED
 

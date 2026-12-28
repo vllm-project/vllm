@@ -15,6 +15,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingParallelConfig,
 )
 
+TEST_HASH_ALGO = "sha256"
+
 
 def positions_for(keys: Sized) -> range:
     """End-token positions for a prefix of 16-token chunks."""
@@ -79,7 +81,7 @@ def make_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
-            hash_algo="sha256",
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
