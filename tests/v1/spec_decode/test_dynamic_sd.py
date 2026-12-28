@@ -272,6 +272,7 @@ def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
         num_speculative_tokens=3,
         num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 2, 2), (3, 16, 1)],
         enable_prefix_caching=True,
+        per_request_spec_decode_metrics="summary",
     )
     first, second, joining = create_requests(3, num_tokens=33, same_prompt=True)
     scheduler.add_request(first)
@@ -291,3 +292,28 @@ def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
     assert (
         out.scheduled_spec_decode_tokens.get(joining.request_id, []) == expected_padding
     )
+
+    # The worker's fresh draft buffer contains zeros. These rows are rejected
+    # as placeholders during sampling, even if the worker reports them as drafts.
+    draft_counts = [len(tokens) for tokens in drafts]
+    results = scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[*ids, joining.request_id],
+            sampled_token_ids=[[102], [103], [104]],
+            num_drafted_tokens_per_req=[*draft_counts, 3],
+            num_verified_tokens_per_req=[*draft_counts, len(expected_padding)],
+        ),
+    )
+    assert joining.num_computed_tokens == 33
+    assert joining.spec_decode_metrics is not None
+    assert joining.spec_decode_metrics.to_dict()["acceptance_histogram"] == [0] * 4
+    scheduler_stats = results[0].scheduler_stats
+    assert scheduler_stats is not None
+    stats = scheduler_stats.spec_decoding_stats
+    if any(draft_counts):
+        assert stats is not None
+        assert stats.num_drafts == sum(count > 0 for count in draft_counts)
+        assert stats.num_draft_tokens == stats.num_verified_tokens == sum(draft_counts)
+    else:
+        assert stats is None

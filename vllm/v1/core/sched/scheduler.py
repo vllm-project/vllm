@@ -2763,6 +2763,12 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        # Draft slots on a just-admitted request are padding for graph replay.
+        padded_req_ids = {
+            req.req_id
+            for req in scheduler_output.scheduled_new_reqs
+            if req.req_id in scheduler_output.scheduled_spec_decode_tokens
+        }
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2807,13 +2813,6 @@ class Scheduler(SchedulerInterface):
             if scheduled_spec_token_ids and (
                 generated_token_ids or self.num_sampled_tokens_per_step == 0
             ):
-                if num_drafted_tokens_per_req is not None:
-                    assert num_verified_tokens_per_req is not None
-                    num_draft_tokens = num_drafted_tokens_per_req[req_index]
-                    num_verified = num_verified_tokens_per_req[req_index]
-                else:
-                    # The (out-of-tree) model runner does not report the counts.
-                    num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
@@ -2827,19 +2826,27 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
 
-                spec_decoding_stats = self.make_spec_decoding_stats(
-                    spec_decoding_stats,
-                    num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_verified_tokens=num_verified,
-                )
-                if request.spec_decode_metrics is not None:
-                    request.spec_decode_metrics.observe(
+                if req_id not in padded_req_ids:
+                    if num_drafted_tokens_per_req is not None:
+                        assert num_verified_tokens_per_req is not None
+                        num_draft_tokens = num_drafted_tokens_per_req[req_index]
+                        num_verified = num_verified_tokens_per_req[req_index]
+                    else:
+                        # The (out-of-tree) model runner does not report the counts.
+                        num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+                    spec_decoding_stats = self.make_spec_decoding_stats(
+                        spec_decoding_stats,
                         num_draft_tokens=num_draft_tokens,
-                        num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
+                        num_accepted_tokens=num_accepted,
                         num_verified_tokens=num_verified,
                     )
+                    if request.spec_decode_metrics is not None:
+                        request.spec_decode_metrics.observe(
+                            num_draft_tokens=num_draft_tokens,
+                            num_accepted=num_accepted,
+                            detailed=self.spec_decode_metrics_level == "detailed",
+                            num_verified_tokens=num_verified,
+                        )
 
             # Frees inputs held back by pending output placeholders.
             if request.has_encoder_inputs:
