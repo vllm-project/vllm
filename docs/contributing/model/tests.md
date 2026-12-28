@@ -23,6 +23,10 @@ This enables a unit test that loads dummy weights to ensure that the model can b
     CI should not depend on checkpoints hosted on personal Hugging Face accounts, which can be changed or deleted at any time.
     If a test needs such a checkpoint (e.g. a tiny random model or LoRA you created), ask a maintainer to transfer or copy it into the [vllm-project](https://hf.co/vllm) organization and add it to the [CI collection](https://hf.co/collections/vllm/ci-69cbfc30455b12ac0c6b9b91).
 
+### Specialized decode numerics
+
+If your model ships a hand-written kernel that replaces a whole decoder layer (a `specialized_decode/` or `mono/` package under `vllm/models/`), it is held to a derived numerical bound rather than to a tolerance you choose. See [Specialized Decode Numerics](specialized_decode_numerics.md). CI reports a package without one as a warning, not a failure.
+
 ## Optional Tests
 
 These tests are optional to get your PR merged into vLLM library.
