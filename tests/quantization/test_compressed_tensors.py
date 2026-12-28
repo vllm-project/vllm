@@ -16,14 +16,16 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 
+from tests.config_utils import create_test_model_config
 from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import load_model_without_vllm_runner
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
     Fp8BlockLinearKernel,
+    Rdna3FlydslW8A16Fp8LinearKernel,
     TorchW8A16Fp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8 import (
@@ -69,7 +71,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
 # AITER only supports per-channel-per-channel INT8 gemm
@@ -377,20 +379,27 @@ def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="TorchW8A16Fp8LinearKernel serves FP8 weight-only on ROCm",
+    reason="FP8 weight-only kernels on ROCm",
 )
 @pytest.mark.parametrize("strategy", ["channel", "tensor"])
 @pytest.mark.parametrize(
-    "widths,k", [([768, 768], 1536), ([512, 256], 1024), ([1024], 384)]
+    "widths,k,dtype",
+    [
+        ([768, 768], 1536, torch.bfloat16),
+        ([512, 256], 1024, torch.bfloat16),
+        ([1024], 384, torch.bfloat16),
+        ([2048, 768], 2112, torch.bfloat16),
+        ([2816], 2112, torch.bfloat16),
+        ([2816], 2112, torch.float16),
+    ],
 )
 @override_parallel_groups(SingleRankGroup())
-def test_compressed_tensors_w8a16_fp8_torch_kernel(
-    default_vllm_config, strategy, widths, k
+def test_compressed_tensors_w8a16_fp8_rocm_kernel(
+    default_vllm_config, strategy, widths, k, dtype
 ):
-    """FP8 weight-only checkpoints dequantize the (K, N) weight the scheme
-    hands over, scaling each output channel. The square fused layer catches a
-    scale applied along K, which a shape check would miss."""
-    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    """The square layer catches scales applied along K. On gfx1151, only
+    BF16 inputs should use the packed kernel for the 2816-wide layers."""
+    default_vllm_config.model_config = create_test_model_config(dtype=dtype)
     n = sum(widths)
     weights = QuantizationArgs(
         num_bits=8, type="float", strategy=strategy, symmetric=True
@@ -398,7 +407,8 @@ def test_compressed_tensors_w8a16_fp8_torch_kernel(
     config = CompressedTensorsConfig.from_config(
         {"format": "float-quantized", "config_groups": {}}
     )
-    scheme = config._get_scheme_from_parts(weights, None)
+    with set_default_torch_dtype(dtype):
+        scheme = config._get_scheme_from_parts(weights, None)
     assert isinstance(scheme, CompressedTensorsW8A16Fp8)
 
     set_random_seed(0)
@@ -410,7 +420,7 @@ def test_compressed_tensors_w8a16_fp8_torch_kernel(
             output_partition_sizes=widths,
             input_size=k,
             output_size=n,
-            params_dtype=torch.bfloat16,
+            params_dtype=dtype,
             weight_loader=None,
         )
         if strategy == "channel":
@@ -421,14 +431,65 @@ def test_compressed_tensors_w8a16_fp8_torch_kernel(
             layer.weight_scale.copy_(shard_scales)
             channel_scale = shard_scales.repeat_interleave(torch.tensor(widths))
         layer.weight.copy_(torch.randn(n, k).to(torch.float8_e4m3fn))
-        x = torch.randn(16, k, dtype=torch.bfloat16)
-    assert isinstance(scheme.linear_kernel, TorchW8A16Fp8LinearKernel)
-    ref_weight = layer.weight.float() * channel_scale[:, None]
+        x = torch.randn(16, k, dtype=dtype)
+    packed = (
+        k == 2112
+        and dtype == torch.bfloat16
+        and Rdna3FlydslW8A16Fp8LinearKernel.is_supported()[0]
+    )
+    expected = Rdna3FlydslW8A16Fp8LinearKernel if packed else TorchW8A16Fp8LinearKernel
+    assert isinstance(scheme.linear_kernel, expected)
+    weight = layer.weight.float()
+    ref_weight = weight * channel_scale[:, None]
 
     scheme.process_weights_after_loading(layer)
 
+    if packed:
+        assert layer.weight.nbytes == n * k
+        assert layer.weight.dtype == torch.uint8
+        assert layer.weight.ndim == 4
+        scalar = strategy == "tensor" and len(widths) == 1
+        assert layer.weight_scale.shape == ((1,) if scalar else (n,))
+        result = scheme.apply_weights(layer, x)
+        reference = (x.float() @ weight.t()) * channel_scale
+        torch.testing.assert_close(
+            result.float(),
+            reference,
+            atol=1e-4,
+            rtol=4e-3,
+        )
+        if strategy == "channel" and len(widths) == 1:
+            # Exercise partial tiles and both ends of K with the same panels.
+            for m in (49, 97):
+                prompt = x.new_zeros((m, k))
+                index = torch.arange(m, device=x.device) * (k - 1) // (m - 1)
+                prompt.scatter_(1, index[:, None], 1)
+                y = scheme.apply_weights(layer, prompt)
+                assert torch.equal(y, ref_weight[:, index].t().to(dtype))
+        if scalar:
+            torch.library.opcheck(
+                torch.ops.vllm.rdna3_fp8_w8a16,
+                (x, layer.weight, layer.weight_scale),
+            )
+            # Check both sides of the launch boundary and a one-row tail.
+            prompt = x.new_zeros((8193, k))
+            rows = [0, 8191, 8192]
+            prompt[rows] = x[:3]
+            y = scheme.apply_weights(layer, prompt)
+            torch.testing.assert_close(
+                y[rows].float(), reference[:3], atol=1e-4, rtol=4e-3
+            )
+            assert not y[1:8191].count_nonzero()
+        unaligned = x.new_empty(x.numel() + 1)[1:].view_as(x)
+        unaligned.copy_(x)
+        bias = torch.randn(n, device=x.device, dtype=x.dtype)
+        y = scheme.apply_weights(layer, unaligned.view(2, 8, k), bias)
+        assert torch.equal(y, (result + bias).view(2, 8, n))
+        assert scheme.apply_weights(layer, x[:0]).shape == (0, n)
+        return
+
     assert layer.weight.shape == (n, k)
-    assert torch.equal(layer.weight, ref_weight.to(torch.bfloat16))
+    assert torch.equal(layer.weight, ref_weight.to(dtype))
     torch.testing.assert_close(
         scheme.apply_weights(layer, x).float(),
         x.float() @ ref_weight.t(),

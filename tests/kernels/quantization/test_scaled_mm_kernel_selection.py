@@ -80,6 +80,22 @@ def test_auto_linear_backend_is_unchanged_without_overrides():
             )
 
 
+def test_gfx1151_w8a16_fp8_warmup_covers_dynamic_rows():
+    """The last workgroup may need an ungrouped tile between two M ceilings."""
+    from vllm.model_executor.kernels.linear.fp8.rdna3.config_selector import (
+        select_tile,
+    )
+    from vllm.model_executor.kernels.linear.fp8.rdna3_flydsl import _GEMM
+
+    n, k = 4096, 4096
+    device = torch.device("cuda:0")
+    keys = _GEMM.get_warmup_keys(n, k, n, device, max_m=2048)
+    assert set(keys) == {
+        _GEMM.dispatch(n, k, n, select_tile(m, n, k), device) for m in range(1, 2049)
+    }
+    assert len(keys) == len(set(keys))
+
+
 def test_linear_backend_override_is_quantization_specific():
     config = VllmConfig(
         kernel_config=KernelConfig(

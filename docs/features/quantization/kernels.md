@@ -79,3 +79,23 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+## FP8 W8A16 on Radeon 8060S (gfx1151)
+
+On gfx1151 with FlyDSL 0.4.1 or newer, automatic selection uses
+`Rdna3FlydslW8A16Fp8LinearKernel` for supported dense FP8 W8A16 projections
+with BF16 inputs and outputs. Each layer packs its E4M3FN weights once at
+load time and keeps one byte per weight. The same packed buffer serves both
+prefill and decode. The kernel applies per-tensor or per-output-channel
+scales after FP32 accumulation, so rounding can differ from expanding the
+weights to BF16 before matrix multiplication.
+
+The Torch fallback handles unsupported checkpoint shapes and FP16 inputs.
+Installing FlyDSL leaves FP8 activation recipes unchanged. To require FlyDSL
+for every FP8 weight-only linear layer, use the per-quantization override.
+Replace `flydsl` with `torch` to compare the same checkpoint on the fallback.
+
+```bash
+vllm serve <model> --dtype bfloat16 \
+  --kernel-config '{"linear_backend_per_quant":{"w8a16_fp8":"flydsl"}}'
+```

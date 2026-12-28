@@ -637,8 +637,8 @@ class KernelConfig:
     - "deep_gemm": Use DeepGEMM kernels
     - "torch": Use PyTorch native scaled_mm kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
-    - "flydsl": Use FlyDSL MXFP4 weights with static or per-token FP8 activations on
-      ROCm RDNA4 (gfx1200/gfx1201)
+    - "flydsl": Use FlyDSL FP8 weight-only kernels on gfx1151 or MXFP4 weights
+      with static or per-token FP8 activations on RDNA4 (gfx1200/gfx1201)
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
