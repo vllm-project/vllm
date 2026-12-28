@@ -67,6 +67,7 @@ def _specialize_skinny_gemm(graph: fx.GraphModule, lower: int) -> fx.GraphModule
 
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
         SM90_DECODE_MLP_PLANS,
+        get_skinny_gemm_plan,
     )
 
     replace = set()
@@ -80,7 +81,8 @@ def _specialize_skinny_gemm(graph: fx.GraphModule, lower: int) -> fx.GraphModule
         if value is None or not all(type(d) is int for d in value.shape):
             continue
         plan = SM90_DECODE_MLP_PLANS.get(tuple(value.shape))
-        if plan and lower > max(plan):
+        # Other architectures can own longer plans for the same weight.
+        if plan and lower > max(plan) and get_skinny_gemm_plan(*value.shape) is plan:
             replace.add(node.name)
 
     if not replace:

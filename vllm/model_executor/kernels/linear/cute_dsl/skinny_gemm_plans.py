@@ -526,7 +526,24 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+# A sharded QKV can have the same local shape as an unsharded O projection.
+SM90_TP1_ONLY_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    (2048, 2048): {
+        1: SkinnyGemmConfig(1, 128, 4, k_unroll=1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=4, static_k=2048),
+    },
+    (2048, 6144): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=8, static_k=6144),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=8, static_k=6144),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=1, vector_width=8, static_k=6144),
+    },
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 256, 2, k_unroll=1, vector_width=4, static_k=2048),
+    },
+}
+
 SM90_DECODE_MLP_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    **SM90_TP1_ONLY_PLANS,
     # SM90, BF16 MLP down and fused gate/up (TP1).
     (3584, 18944): {
         1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4),

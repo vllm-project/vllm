@@ -684,6 +684,7 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     """Mark `layer` for the skinny GEMM if its weight shape has a plan."""
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
         SM90_DECODE_MLP_PLANS,
+        SM90_TP1_ONLY_PLANS,
         get_skinny_gemm_plan,
     )
 
@@ -700,6 +701,12 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
         # These MLP plans target full decode graph replay. Avoid marking
         # eager-only layers, even on token counts that would fall through.
         if SM90_DECODE_MLP_PLANS.get(tuple(weight.shape)) is plan:
+            if (
+                getattr(layer, "tp_size", 1) != 1
+                and SM90_TP1_ONLY_PLANS.get(tuple(weight.shape)) is plan
+            ):
+                return
+
             from vllm.config import get_current_vllm_config_or_none
 
             cfg = get_current_vllm_config_or_none()

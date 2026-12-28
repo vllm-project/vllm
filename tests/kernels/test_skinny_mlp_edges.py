@@ -28,7 +28,7 @@ def configuration(monkeypatch, endpoints):
     return comp
 
 
-@pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (12, 1), (8, 0)])
+@pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (12, 1), (8, 0), None])
 def test_table_isolation(monkeypatch, cc):
     table = plans.SKINNY_GEMM_PLANS_BY_CAPABILITY.get(cc, {})
     monkeypatch.setattr(plans, "get_skinny_gemm_plan", lambda n, k: table.get((n, k)))
@@ -38,7 +38,9 @@ def test_table_isolation(monkeypatch, cc):
             weight=torch.empty(*shape, dtype=torch.bfloat16, device="meta")
         )
         maybe_use_skinny_gemm(layer)
-        assert getattr(layer, "use_skinny_gemm", False) == (cc == (9, 0))
+        assert getattr(layer, "use_skinny_gemm", False) == (shape in table)
+        selected = table.get(shape)
+        assert (selected is plans.SM90_DECODE_MLP_PLANS[shape]) == (cc == (9, 0))
     assert config.compile_ranges_endpoints == (
         [4, 16, 8192] if cc == (9, 0) else [16, 8192]
     )
