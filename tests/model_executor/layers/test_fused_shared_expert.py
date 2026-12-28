@@ -27,7 +27,10 @@ from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_r
 )
 from vllm.model_executor.layers.quantization.experts_int8 import ExpertsInt8Config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptMxFp8Config,
+)
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -2058,6 +2061,45 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
         assert reason == (
             "MXFP8 excludes routed and shared experts inconsistently at "
             "model.layers.0.mlp.shared_experts"
+        )
+
+
+@pytest.mark.parametrize("gate_up_stored_as_mxfp8", [True, False])
+def test_online_shared_expert_fse_requires_one_stored_format(
+    gate_up_stored_as_mxfp8: bool,
+) -> None:
+    """OnlineSharedExpertLoader loads all shared projections in one stored
+    format, so FSE is refused when they are stored differently, even if all of
+    them run with the routed experts' keys."""
+    shared_prefix = "model.layers.0.mlp.shared_experts"
+    projections = ["down_proj"]
+    if gate_up_stored_as_mxfp8:
+        projections += ["gate_proj", "up_proj"]
+    quant_config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.layers.0.mlp.experts.0.gate_proj": {"quant_algo": "MXFP8"},
+                **{
+                    f"{shared_prefix}.{p}": {"quant_algo": "MXFP8"} for p in projections
+                },
+            },
+        }
+    )
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*.shared_experts.*": "mxfp8"})
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        quant_config, "model.layers.0.mlp.experts", shared_prefix
+    )
+
+    assert compatible is gate_up_stored_as_mxfp8
+    assert (reason is None) is compatible
+    if reason is not None:
+        assert reason.startswith(
+            f"shared expert projections at {shared_prefix} are stored in "
+            "different formats"
         )
 
 

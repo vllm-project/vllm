@@ -1866,47 +1866,75 @@ def test_modelopt_mixed_precision_dispatches_linear_layer(
     assert method.spec.activation is expected_activation
 
 
-def test_modelopt_nvfp4_experts_quant_keys():
-    """ModelOpt NVFP4 routed experts run with the keys of their quant_algo, also
-    in a mixed-precision checkpoint; an activation override replaces the
-    checkpoint's activation key."""
+@pytest.mark.parametrize(
+    "args, w4a4_activation",
+    [
+        (None, kNvfp4Dynamic),
+        (
+            QuantizationConfigArgs(moe={"activation": "nvfp4_per_token"}),
+            kNvfp4DynamicToken,
+        ),
+        # ModelOptNvFp4FusedMoE ignores these.
+        (QuantizationConfigArgs(moe={"activation": None}), kNvfp4Dynamic),
+        (
+            QuantizationConfigArgs(
+                targets={"*.experts": {"activation": "nvfp4_per_token"}}
+            ),
+            kNvfp4Dynamic,
+        ),
+    ],
+)
+def test_modelopt_nvfp4_experts_quant_keys(args, w4a4_activation):
+    """ModelOpt routed experts kept as stored run with the keys of their
+    quant_algo, also in a mixed-precision checkpoint. Like
+    ModelOptNvFp4FusedMoE, only NVFP4 W4A4 experts take the MoE activation
+    override."""
+    from vllm.model_executor.layers.linear import LinearBase
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
     from vllm.model_executor.layers.quantization.utils.config_utils import (
-        get_checkpoint_quant_keys,
         get_effective_quant_keys,
     )
 
+    def from_config(cls, hf_config):
+        # As get_quant_config builds a ModelOpt config with online arguments.
+        config = cls.from_config({**hf_config, "_online_quantization_args": args})
+        if args is not None:
+            config.online_quantization_config = OnlineQuantizationConfig(args)
+        return config
+
     experts = [f"model.layers.{i}.mlp.experts" for i in range(4)]
-    nvfp4 = ModelOptNvFp4Config(
-        is_checkpoint_nvfp4_serialized=True, exclude_modules=["model.layers.1.*"]
+    nvfp4 = from_config(
+        ModelOptNvFp4Config, {"quant_algo": "NVFP4", "ignore": ["model.layers.1.*"]}
     )
-    mixed = _mixed_precision_config(
+    mixed = from_config(
+        ModelOptMixedPrecisionConfig,
         {
-            experts[0]: {"quant_algo": "NVFP4"},
-            experts[1]: {"quant_algo": "W4A16_NVFP4"},
-            experts[2]: {"quant_algo": "MXFP8"},
-        }
+            "quant_algo": "MIXED_PRECISION",
+            "ignore": ["model.layers.4.*"],
+            "quantized_layers": {
+                experts[0]: {"quant_algo": "NVFP4"},
+                experts[1]: {"quant_algo": "W4A16_NVFP4"},
+                experts[2]: {"quant_algo": "MXFP8"},
+                "model.layers.4.mlp.gate_proj": {"quant_algo": "NVFP4"},
+                "model.layers.4.mlp.up_proj": {"quant_algo": "MXFP8"},
+            },
+        },
     )
     for config, prefix, keys in [
-        (nvfp4, experts[0], (kNvfp4Static, kNvfp4Dynamic)),
+        (nvfp4, experts[0], (kNvfp4Static, w4a4_activation)),
         (nvfp4, experts[1], (None, None)),
-        (mixed, experts[0], (kNvfp4Static, kNvfp4Dynamic)),
+        (mixed, experts[0], (kNvfp4Static, w4a4_activation)),
         (mixed, experts[1], (kNvfp4Static, None)),
         (mixed, experts[2], (kMxfp8Static, None)),
         (mixed, experts[3], (None, None)),
     ]:
-        assert get_checkpoint_quant_keys(config, prefix, RoutedExperts) == keys
-
-    mixed.online_quantization_config = OnlineQuantizationConfig(
-        QuantizationConfigArgs(moe={"activation": "nvfp4_per_token"})
-    )
-    assert get_effective_quant_keys(mixed, experts[0], RoutedExperts) == (
-        kNvfp4Static,
-        kNvfp4DynamicToken,
-    )
-    assert get_effective_quant_keys(mixed, experts[3], RoutedExperts) == (None, None)
+        assert get_effective_quant_keys(config, prefix, RoutedExperts) == keys
+    # Excluded before the formats of its shards are looked up.
+    assert get_effective_quant_keys(
+        mixed, "model.layers.4.mlp.gate_up_proj", LinearBase
+    ) == (None, None)
 
 
 def test_modelopt_mixed_precision_builds_w4a16_sibling_config():

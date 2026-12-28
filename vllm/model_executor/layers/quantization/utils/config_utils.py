@@ -65,9 +65,8 @@ def get_effective_quant_keys(
     layer_type: "type[torch.nn.Module]",
 ) -> tuple["QuantKey | None", "QuantKey | None"]:
     """Return the (weight, activation) keys a layer runs with: its online
-    quantization target if any, else its checkpoint format with the user's
-    activation override. `None` denotes an unquantized weight, or an
-    unknown/unquantized activation.
+    quantization target if any, else its checkpoint format. `None` denotes an
+    unquantized weight, or an unknown/unquantized activation.
 
     Raises:
         NotImplementedError: If the checkpoint format can not be determined.
@@ -76,9 +75,11 @@ def get_effective_quant_keys(
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     online_quant_config = quant_config.online_quantization_config
-    if online_quant_config is None:
-        return get_checkpoint_quant_keys(quant_config, prefix, layer_type)
-    target = online_quant_config.resolve_quant_method_cls(layer_type, prefix)
+    target = (
+        online_quant_config.resolve_quant_method_cls(layer_type, prefix)
+        if online_quant_config is not None
+        else None
+    )
     if target is not None:
         _, _, _, quant_spec, method_cls = target
         if method_cls in (None, UnquantizedLinearMethod):
@@ -87,13 +88,7 @@ def get_effective_quant_keys(
         # activation key: the user override when explicit, else the method's
         # default.
         return quant_spec.weight, quant_spec.activation
-    weight_key, activation_key = get_checkpoint_quant_keys(
-        quant_config, prefix, layer_type
-    )
-    override = online_quant_config.get_activation_override(layer_type, prefix)
-    if weight_key is not None and override is not None:
-        activation_key = override.activation
-    return weight_key, activation_key
+    return get_checkpoint_quant_keys(quant_config, prefix, layer_type)
 
 
 def get_checkpoint_quant_keys(
@@ -126,8 +121,10 @@ def get_checkpoint_quant_keys(
         )
         return weight_key, activation_key
     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        if quant_config.is_layer_excluded(prefix):
+            return None, None
         algo = quant_config._resolve_quant_algo(prefix)
-        if algo is None or quant_config.is_layer_excluded(prefix):
+        if algo is None:
             return None, None
         if algo in LINEAR_ALGOS:
             # The sub-config of the layer's format answers below.
@@ -143,6 +140,9 @@ def get_checkpoint_quant_keys(
         if quant_config.is_layer_excluded(prefix):
             return None, None
         spec, _, _ = resolve(quant_config.quant_method, quant_config, prefix)
+        if issubclass(layer_type, RoutedExperts) and spec.activation is not None:
+            # ModelOptNvFp4FusedMoE runs W4A4 experts with this override.
+            return spec.weight, quant_config.moe_activation_override or spec.activation
         return spec.weight, spec.activation
     raise NotImplementedError(
         f"Cannot determine the checkpoint format of {type(quant_config).__name__}."
@@ -208,8 +208,9 @@ def is_shared_expert_quant_fse_compatible(
         )
         if is_online_quantized:
             # Only check that the routed and shared experts run with the same
-            # keys. Unsupported loading paths (e.g. the format the shared expert
-            # is stored in) raise NotImplementedError at weight loading.
+            # keys, and that the shared expert is stored in one format.
+            # Unsupported loading paths (e.g. that format) raise
+            # NotImplementedError at weight loading.
             try:
                 if (
                     isinstance(
@@ -230,6 +231,16 @@ def is_shared_expert_quant_fse_compatible(
                     get_effective_quant_keys(quant_config, prefix, LinearBase)
                     for prefix in shared_prefixes
                 }
+                # OnlineSharedExpertLoader loads all shared projections in one
+                # stored format; AITER MegaMoE loads them itself.
+                stored_weight_keys = (
+                    set()
+                    if moe_backend == "aiter_mega_moe"
+                    else {
+                        get_checkpoint_quant_keys(quant_config, prefix, LinearBase)[0]
+                        for prefix in shared_prefixes
+                    }
+                )
             except NotImplementedError as e:
                 logger.warning_once(str(e))
                 return False, str(e)
@@ -245,6 +256,11 @@ def is_shared_expert_quant_fse_compatible(
                         f"{shared_expert_prefix} do not match the routed expert keys "
                         f"{routed_keys}"
                     ),
+                )
+            if len(stored_weight_keys) > 1:
+                return False, (
+                    f"shared expert projections at {shared_expert_prefix} are "
+                    f"stored in different formats {stored_weight_keys}"
                 )
             return True, None
 
