@@ -736,6 +736,17 @@ def test_offline_config_factories_isolate_instances_and_recover_cache():
     assert recovered.hf_config.hidden_size == 256
 
 
+@pytest.mark.parametrize("invalid_size", [0, 0.0, -1.0, float("inf"), float("nan")])
+def test_kv_offloading_size_must_be_positive(invalid_size):
+    with pytest.raises(ValidationError, match="kv_offloading_size"):
+        CacheConfig(kv_offloading_size=invalid_size)
+
+
+def test_kv_offloading_size_none_or_positive_is_allowed():
+    assert CacheConfig(kv_offloading_size=None).kv_offloading_size is None
+    assert CacheConfig(kv_offloading_size=1.5).kv_offloading_size == 1.5
+
+
 def test_offline_config_factories_validate_arguments():
     """Invalid `hf_config` types and conflicting `model_config` arguments fail
     fast with clear errors."""
