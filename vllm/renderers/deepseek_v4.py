@@ -10,6 +10,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
+from vllm.tokenizers.deepseek_v41 import ends_with_updated_tool_schemas
 from vllm.utils.async_utils import make_async
 
 from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
@@ -37,6 +38,12 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         self._apply_chat_template_async = make_async(
             self._apply_chat_template, executor=self._executor
         )
+
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # V4 closes the assistant turn even with continue_final_message.
+        return False
 
     def _apply_chat_template(self, *args, **kwargs):
         return self.get_tokenizer().apply_chat_template(*args, **kwargs), None
@@ -126,6 +133,16 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         # The next turn of a long conversation reuses this turn's ids.
         if self.tokenizer is not None:
             self._prefix_token_cache = PrefixTokenCache.maybe_create(self.tokenizer)
+
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        role = messages[-1]["role"] if messages else None
+        if params.continue_final_message:
+            return role == "assistant"
+        if params.add_generation_prompt or role not in ("user", "developer", "system"):
+            return False
+        return not params.has_tools or not ends_with_updated_tool_schemas(messages)
 
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
