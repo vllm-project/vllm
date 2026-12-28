@@ -1036,7 +1036,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        self.shardq_planner = make_shardq_planner(self, self.dcp_world_size)
+        # Under DCP the MLA gather plans the indexer's tokens too.
+        context = self.vllm_config.compilation_config.static_forward_context
+        self.shardq_planner = (
+            make_shardq_planner(
+                self.vllm_config, [context.get(name) for name in self.layer_names]
+            )
+            if self.dcp_world_size == 1
+            else None
+        )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):

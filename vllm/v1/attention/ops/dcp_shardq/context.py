@@ -29,6 +29,7 @@ import vllm.envs as envs
 from vllm.distributed import get_dcp_group
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -38,7 +39,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     build_prefill_chunk_metadata,
     get_max_prefill_buffer_size,
 )
-from vllm.v1.attention.ops.cp_common import symm_mem
+from vllm.v1.attention.ops.cp_common import direct_cp_enabled, symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
@@ -54,6 +55,19 @@ INDEX_SCALE_BYTES = 4
 DcpShardQPlanner = Callable[
     [CommonAttentionMetadata, int, np.ndarray], "DcpShardQContext | None"
 ]
+
+
+def can_gather_dcp_context(vllm_config: "VllmConfig") -> bool:
+    """The CuTe DSL gather needs interleave 1 and a dedicated symmetric workspace."""
+    transfer = vllm_config.kv_transfer_config
+    pc = vllm_config.parallel_config
+    return (
+        (transfer is None or transfer.kv_role != "kv_consumer")
+        and pc.cp_kv_cache_interleave_size == 1
+        and not pc.use_ubatching
+        and has_cutedsl()
+        and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
+    )
 
 
 def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttention") -> tuple[int, int]:
@@ -226,7 +240,7 @@ class DcpShardQContext:
         """Copy this rank's KV shard of the prefill requests from one layer's
         DCP-local caches into the workspaces at `dst_addrs`."""
         if self.max_local_pages:
-            # gather imports cutlass, so import it only on the SM100 path.
+            # Import cutlass only when using the DCP gather.
             from vllm.v1.attention.ops.dcp_shardq.gather import (
                 DCP_CONTEXT_PUSH_KERNEL,
             )
@@ -391,7 +405,7 @@ def make_dcp_shardq_planner(
             "the DCP path."
         )
         return None
-    # gather imports cutlass, so import it only on the SM100 path.
+    # Import cutlass only when using the DCP gather.
     from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
 
     vllm_config = mla_layer._vllm_config

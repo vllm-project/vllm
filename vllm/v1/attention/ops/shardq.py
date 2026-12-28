@@ -28,11 +28,10 @@ import torch
 import torch.distributed as dist
 
 from vllm.config import CUDAGraphMode, ParallelGroup
-from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
-    from vllm.v1.attention.backend import AttentionMetadataBuilder
     from vllm.v1.attention.ops.dcp_shardq.context import (
         DcpShardQContext,
         DcpShardQPlanner,
@@ -102,43 +100,32 @@ def can_use_shardq(
         return False
     if dcp == 1:
         return True
-    # The gathered context needs interleave 1 and a dedicated symmetric workspace.
-    transfer = vllm_config.kv_transfer_config
-    return (
-        supports_dcp_shardq
-        and (transfer is None or transfer.kv_role != "kv_consumer")
-        and pc.cp_kv_cache_interleave_size == 1
-        and not pc.use_ubatching
-        and current_platform.is_device_capability_family(100)
-        and has_cutedsl()
-        and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
-    )
+    if not supports_dcp_shardq:
+        return False
+
+    from vllm.v1.attention.ops.dcp_shardq.context import can_gather_dcp_context
+
+    return can_gather_dcp_context(vllm_config)
 
 
 def make_shardq_planner(
-    builder: "AttentionMetadataBuilder", dcp_world_size: int
+    vllm_config: "VllmConfig",
+    layers: list[object],
+    *,
+    make_dcp_planner: Callable[[], "DcpShardQPlanner | None"] | None = None,
 ) -> Callable[[CommonAttentionMetadata], ShardQMetadata | None] | None:
     """Resolve layer capabilities once, leaving batch checks to each step."""
-    config = builder.vllm_config
-    context = config.compilation_config.static_forward_context
-    layers = [context.get(name) for name in builder.layer_names]
     if not any(getattr(layer, "use_shardq", False) for layer in layers):
         return None
-    if dcp_world_size == 1:
-        # All projections must agree on the contiguous token layout.
-        q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
-        return partial(build_shardq_split, vllm_config=config, q_proj_pcp=q_proj_pcp)
+    if make_dcp_planner is not None:
+        plan_dcp = make_dcp_planner()
+        if plan_dcp is None:
+            return None
+        return partial(build_shardq_split, vllm_config=vllm_config, plan_dcp=plan_dcp)
 
-    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
-    from vllm.v1.attention.ops.dcp_shardq.context import make_dcp_shardq_planner
-
-    # Under DCP the MLA gather plans the indexer's tokens too.
-    if not isinstance(layers[0], MLAAttention):
-        return None
-    plan_dcp = make_dcp_shardq_planner(builder.kv_cache_spec, layers[0], builder.device)
-    if plan_dcp is None:
-        return None
-    return partial(build_shardq_split, vllm_config=config, plan_dcp=plan_dcp)
+    # All projections must agree on the contiguous token layout.
+    q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
+    return partial(build_shardq_split, vllm_config=vllm_config, q_proj_pcp=q_proj_pcp)
 
 
 def can_use_q_proj_pcp(

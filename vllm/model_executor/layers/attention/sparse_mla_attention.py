@@ -18,6 +18,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBaseImpl,
     MLACommonDecodeMetadata,
     MLACommonMetadata,
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQPlanner
     from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
@@ -332,9 +334,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         workspace_head_size = (
             self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         )
-        attention_layer = vllm_config.compilation_config.static_forward_context[
-            layer_names[0]
-        ]
+        context = vllm_config.compilation_config.static_forward_context
+        layers = [context[name] for name in layer_names]
+        attention_layer = layers[0]
         layer_prefill_backend = attention_layer.prefill_backend
         kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
@@ -405,7 +407,20 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.shardq_planner = make_shardq_planner(self, self.dcp_world_size)
+
+        def make_dcp_planner() -> "DcpShardQPlanner | None":
+            from vllm.v1.attention.ops.dcp_shardq.context import (
+                make_dcp_shardq_planner,
+            )
+
+            assert isinstance(attention_layer, MLAAttention)
+            return make_dcp_shardq_planner(kv_cache_spec, attention_layer, device)
+
+        self.shardq_planner = make_shardq_planner(
+            vllm_config,
+            layers,
+            make_dcp_planner=make_dcp_planner if self.dcp_world_size > 1 else None,
+        )
 
     def _init_reorder_batch_threshold(
         self,
