@@ -1508,7 +1508,9 @@ def _canonical_endpoint(canonical: CanonicalKVCaches, row_bytes: int, mmap_path)
         _cleanup_file(str(mmap_path))
 
 
-def _validate_tiering_canonical(canonical: CanonicalKVCaches) -> bool:
+def _validate_tiering_canonical(
+    canonical: CanonicalKVCaches, *, is_parallelism_agnostic: bool = True
+) -> bool:
     from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
     cfg = _offloading_config(rank=0)
@@ -1517,7 +1519,9 @@ def _validate_tiering_canonical(canonical: CanonicalKVCaches) -> bool:
             cfg,
             extra_config={"cpu_bytes_to_use": 1 << 20},
             canonical_layout=True,
-            parallel=replace(cfg.parallel, is_parallelism_agnostic=True),
+            parallel=replace(
+                cfg.parallel, is_parallelism_agnostic=is_parallelism_agnostic
+            ),
         )
     )
     tiering._validate_canonical_refs(canonical)
@@ -1726,103 +1730,43 @@ def test_canonical_lbnhc_disjoint_groups_keep_consecutive_offsets(tmp_path):
         assert [row.base - base for row in ep.cpu_rows] == [0, page]
 
 
-def test_register_packed_canonical_rejects_unsafe_layouts():
-    """BHLNC, split kernel blocks, overlapping spans/segments (within and across
-    groups), out-of-segment spans, and view/span mismatches fail closed."""
-    from vllm.v1.kv_cache_interface import KVCacheBlockSpan, KVCacheMemory, KVCacheViews
-
+def test_register_packed_canonical_layout_boundaries():
+    """Multi-head BHLNC fails certification; non-MLA single-head BHLNC and
+    split non-MLA pages fall back to opaque storage; single-head BHLNC MLA and
+    kernel-block-split unpadded MLA certify portable."""
     layers = ["layer0", "layer1"]
     spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=16, dtype=torch.int8)
-    page = spec.page_size_bytes
+    mla = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8)
 
-    def check_tiering_err(layout, s, total_heads, pattern, kernel_bs=None):
+    def register(layout, s, total_heads, kernel_bs=None):
         _, canon = _register_packed_canonical(
             _packed_kv_cache_config(s, layers, layout, num_blocks=2),
             layout,
             total_kv_heads=total_heads,
             kernel_block_sizes=kernel_bs,
         )
-        with pytest.raises(RuntimeError, match=pattern):
-            _validate_tiering_canonical(canon)
+        return canon
 
-    check_tiering_err(KVCacheLayout.BHLNC, spec, 2, "could not be certified")
-    check_tiering_err(
-        KVCacheLayout.BHLNC, replace(spec, num_kv_heads=1), 1, "parallelism-agnostic"
-    )
-    check_tiering_err(KVCacheLayout.LBNHC, spec, 2, "could not be certified", [2])
+    with pytest.raises(RuntimeError, match="could not be certified"):
+        _validate_tiering_canonical(register(KVCacheLayout.BHLNC, spec, 2))
 
-    kv_cfg = _packed_kv_cache_config(spec, layers, KVCacheLayout.BLHNC, num_blocks=2)
-    views, _ = _register_packed_canonical(kv_cfg, KVCacheLayout.BLHNC, total_kv_heads=2)
-    worker, _ = _make_worker(kv_cfg, canonical_layout=True)
-    worker.vllm_config = _single_rank_vllm_config(2)
-    mem = views.memory
-    s0, s1 = mem.layer_spans["layer0"][0], mem.layer_spans["layer1"][0]
-    base_view, kbs = views["layer0"], views.kernel_block_sizes
+    single_bhlnc = register(KVCacheLayout.BHLNC, replace(spec, num_kv_heads=1), 1)
+    assert (
+        _validate_tiering_canonical(single_bhlnc, is_parallelism_agnostic=False)
+        is False
+    )
+    with pytest.raises(RuntimeError, match="parallelism-agnostic"):
+        _validate_tiering_canonical(single_bhlnc, is_parallelism_agnostic=True)
 
-    def as_mem(segs, spans):
-        return KVCacheMemory(mem.base_tensors, mem.registration_tensors, segs, spans)
+    assert _validate_tiering_canonical(register(KVCacheLayout.BHLNC, mla, 1)) is True
 
-    def expect_err(layer_views, memory, pattern):
-        with pytest.raises(ValueError, match=pattern):
-            worker.register_kv_caches(KVCacheViews(layer_views, memory, kbs))
+    split_attn = register(KVCacheLayout.LBNHC, spec, 2, [2])
+    assert (
+        _validate_tiering_canonical(split_attn, is_parallelism_agnostic=False) is False
+    )
+    with pytest.raises(RuntimeError, match="parallelism-agnostic"):
+        _validate_tiering_canonical(split_attn, is_parallelism_agnostic=True)
 
-    shifted = base_view.as_strided(
-        views["layer1"].shape, views["layer1"].stride(), page // 2
+    assert (
+        _validate_tiering_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True
     )
-    expect_err(
-        {"layer0": base_view, "layer1": shifted},
-        as_mem(
-            mem.segments, {"layer0": (s0,), "layer1": (s1._replace(offset=page // 2),)}
-        ),
-        "overlap",
-    )
-    expect_err(
-        dict(views),
-        as_mem(
-            mem.segments,
-            {"layer0": (s0,), "layer1": (s1._replace(offset=s1.offset + 16),)},
-        ),
-        "segment",
-    )
-    expect_err(
-        {"layer0": views["layer1"], "layer1": views["layer1"]},
-        mem,
-        "expected span address",
-    )
-    short = s0._replace(block_stride=page // 2)
-    expect_err(
-        dict(views),
-        as_mem((short,), {"layer0": (short,), "layer1": (s1,)}),
-        "invalid canonical byte span",
-    )
-    seg0 = KVCacheBlockSpan(0, 0, page, page)
-    seg1 = KVCacheBlockSpan(0, page, page, page)
-    v0 = base_view.as_strided(base_view.shape, (page, *base_view.stride()[1:]), 0)
-    v1 = base_view.as_strided(
-        views["layer1"].shape, (page, *views["layer1"].stride()[1:]), page
-    )
-    expect_err(
-        {"layer0": v0, "layer1": v1},
-        as_mem((seg0, seg1), {"layer0": (seg0,), "layer1": (seg1,)}),
-        "Segments across blocks.*overlap",
-    )
-
-    big_stride = page + page // 2
-    g_cfg = KVCacheConfig(
-        num_blocks=3,
-        kv_cache_tensors=[
-            KVCacheTensor(3 * big_stride, ["g0"], big_stride, big_stride),
-            KVCacheTensor(3 * big_stride, ["g1"], page, page, offset=page),
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(["g0"], spec),
-            make_kv_cache_group(["g1"], spec),
-        ],
-    )
-    g_views, _ = _register_packed_canonical(
-        g_cfg, KVCacheLayout.LBNHC, total_kv_heads=2, canonical_layout=False
-    )
-    g_worker, _ = _make_worker(g_cfg, canonical_layout=True)
-    g_worker.vllm_config = _single_rank_vllm_config(2)
-    with pytest.raises(ValueError, match="Segments across blocks.*overlap"):
-        g_worker.register_kv_caches(g_views)

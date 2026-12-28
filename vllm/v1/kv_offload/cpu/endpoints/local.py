@@ -60,12 +60,11 @@ def _canonical_tensor_layout(
 ) -> list[tuple[int, int]]:
     """Per-tensor `(row_offset, canonical_block_bytes)` within a chunk row.
 
-    Non-packed layouts (`v2-nhd` / `v2-hnd`) lay out every canonical tensor
-    consecutively from byte 0 in ascending `tensor_idx` order so existing files
-    stay byte-compatible even with disjoint cache groups. Packed layouts
-    (`v2-blhnc` / `v2-blnhc`) have disjoint per-layer tensors per group and
-    reset each group to byte 0 so mixed-page-size groups fit within
-    `row_stride`.
+    Non-packed layouts (`packed=False`) place tensors consecutively from byte 0
+    in ascending `tensor_idx` order across all groups, keeping row offsets
+    contiguous even when groups are disjoint. Packed layouts (`packed=True`)
+    have disjoint per-layer tensors per group and reset each group to byte 0 so
+    mixed-page-size groups fit within `row_stride`.
     """
     sizes = _canonical_block_sizes(layer_refs_per_group, num_tensors)
     if not packed:

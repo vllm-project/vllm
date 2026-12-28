@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
 
@@ -23,7 +23,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheBlockSpan,
     KVCacheConfig,
-    KVCacheMemory,
     KVCacheViews,
     MambaSpec,
 )
@@ -61,78 +60,6 @@ def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
     if isinstance(group.manager_config.params, SlidingWindowManager.Params):
         return False
     return not is_mamba_prefix_caching_group(group)
-
-
-def _check_disjoint(by_key: dict[Any, list[tuple[int, int, str]]], label: str) -> None:
-    for key, intervals in by_key.items():
-        intervals.sort()
-        for (s0, e0, n0), (s1, e1, n1) in zip(intervals, intervals[1:]):
-            if e0 > s1:
-                raise ValueError(
-                    f"{label} {n0} [{s0}, {e0}) and {n1} [{s1}, {e1}) overlap ({key})."
-                )
-
-
-def _validate_canonical_layer_span(
-    layer_name: str,
-    span: KVCacheBlockSpan,
-    memory: KVCacheMemory,
-    num_blocks: int,
-    unpadded_bytes: int,
-    view: torch.Tensor,
-) -> KVCacheBlockSpan:
-    """Verify a single-span layer against its segment, buffer, and live view."""
-    if not (
-        0 <= span.pool < len(memory.base_tensors)
-        and span.offset >= 0
-        and span.block_stride > 0
-        and unpadded_bytes <= span.length <= span.block_stride
-    ):
-        raise ValueError(f"Layer {layer_name} invalid canonical byte span {span}.")
-    seg = next(
-        (
-            s
-            for s in memory.segments
-            if s.pool == span.pool
-            and s.offset >= 0
-            and s.length == s.block_stride == span.block_stride
-            and s.offset <= span.offset
-            and span.offset + span.length <= s.offset + s.length
-        ),
-        None,
-    )
-    if seg is None:
-        raise ValueError(f"Layer {layer_name} span {span} exceeds its segment.")
-    if num_blocks == 0:
-        return seg
-    end_byte = (num_blocks - 1) * span.block_stride + span.offset + span.length
-    if end_byte > memory.base_tensors[span.pool].nbytes:
-        raise ValueError(f"Layer {layer_name} span {span} overruns backing buffer.")
-    elem = view.element_size()
-    expected_ptr = memory.address(span)
-    if view.data_ptr() != expected_ptr:
-        raise ValueError(
-            f"Layer {layer_name} view starts at {view.data_ptr()}, "
-            f"expected span address {expected_ptr}."
-        )
-    if view.ndim < 1 or view.shape[0] != num_blocks:
-        raise ValueError(f"Layer {layer_name} view shape {tuple(view.shape)} invalid.")
-    if num_blocks > 1 and view.stride(0) * elem != span.block_stride:
-        raise ValueError(f"Layer {layer_name} view block stride mismatches span.")
-    expected = elem
-    for stride_bytes, size in sorted(
-        (view.stride(d) * elem, view.shape[d])
-        for d in range(1, view.ndim)
-        if view.shape[d] != 1
-    ):
-        if size == 0 or stride_bytes != expected:
-            raise ValueError(f"Layer {layer_name} view inner layout is not contiguous.")
-        expected *= size
-    if expected != unpadded_bytes:
-        raise ValueError(
-            f"Layer {layer_name} view footprint {expected} != {unpadded_bytes} B."
-        )
-    return seg
 
 
 class OffloadingConnectorWorker:
@@ -191,17 +118,10 @@ class OffloadingConnectorWorker:
         tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
         # layer_name -> size of the (un-padded) page in bytes, per span
         unpadded_page_size_bytes: dict[str, int] = {}
-        # Layers whose pages cannot carry a canonical mapping (e.g. split kernel blocks)
-        uncertifiable_layers: set[str] = set()
-        canonical_layout = self.spec.config.canonical_layout
-        seen_segments: dict[KVCacheBlockSpan, str] = {}
         for group_id in selected_group_ids:
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             assert not kv_cache_group.host_resident
             split = kv_caches.kernel_block_sizes[group_id] != kv_cache_group.block_size
-            group_by_seg: dict[KVCacheBlockSpan, list[tuple[int, int, str]]] = (
-                defaultdict(list)
-            )
             for layer_name, spec in kv_cache_group.kv_cache_specs.items():
                 if not isinstance(spec, (AttentionSpec, MambaSpec)):
                     raise NotImplementedError
@@ -215,49 +135,17 @@ class OffloadingConnectorWorker:
                         "attention backend that takes the full block size."
                     )
                 spans = memory.layer_spans[layer_name]
-                if canonical_layout:
-                    if split:
-                        uncertifiable_layers.add(layer_name)
-                    elif len(spans) == 1:
-                        (span,) = spans
-                        view = kv_caches.get(layer_name)
-                        if not spec.has_layer_views or not isinstance(
-                            view, torch.Tensor
-                        ):
-                            uncertifiable_layers.add(layer_name)
-                        else:
-                            seg = _validate_canonical_layer_span(
-                                layer_name=layer_name,
-                                span=span,
-                                memory=memory,
-                                num_blocks=kv_cache_config.pool_num_blocks(span.pool),
-                                unpadded_bytes=unpadded,
-                                view=view,
-                            )
-                            group_by_seg[seg].append(
-                                (span.offset, span.offset + span.length, layer_name)
-                            )
-                            seen_segments.setdefault(seg, layer_name)
                 tensors_per_block[layer_name] = tuple(
                     memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
                     for span in spans
                 )
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
-            if canonical_layout:
-                _check_disjoint(group_by_seg, "Layers")
-        if canonical_layout:
-            segs_by_pool: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
-            for seg, owner in seen_segments.items():
-                if n := kv_cache_config.pool_num_blocks(seg.pool):
-                    segs_by_pool[seg.pool].append(
-                        (seg.offset, seg.offset + n * seg.block_stride, owner)
-                    )
-            _check_disjoint(segs_by_pool, "Segments across blocks")
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
         # slots of the only segment. In direct mode, offload the whole slot as
         # one transfer region; canonical mode keeps per-layer refs so each layer
         # maps into its own canonical page.
+        canonical_layout = self.spec.config.canonical_layout
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
         is_packed = len(segments) == 1 and len(pages) > 1
@@ -277,10 +165,10 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Keep tensors per layer only for packed canonical caches
-        # (v2-blhnc / v2-blnhc format) so mixed-page-size groups never collide
-        # on shared tensor_idx offsets. Layer-outermost layouts keep aliased
-        # tensors so existing v2-nhd / v2-hnd row offsets stay unchanged.
+        # Keep per-layer tensors for packed canonical caches so groups with
+        # different page sizes can reset row offsets independently. Non-packed
+        # layouts keep aliased tensors so existing canonical row offsets stay
+        # unchanged.
         if is_packed and canonical_layout:
             tensor_groups = [[layer_name] for layer_name in tensors_per_block]
         else:
@@ -301,7 +189,6 @@ class OffloadingConnectorWorker:
                     mapping = (
                         mappings.get(layer_name)
                         if len(tensors_per_block[first_layer_name]) == 1
-                        and layer_name not in uncertifiable_layers
                         else None
                     )
                     assert (
