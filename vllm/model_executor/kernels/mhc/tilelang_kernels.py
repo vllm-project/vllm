@@ -461,11 +461,9 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             sumsq_per_pos = T.alloc_fragment(hidden_block, T.float32)
             T.clear(sumsq_per_pos)
 
-            for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
-                xs = T.alloc_shared((hc_mult, hidden_block), T.bfloat16)
+            for i0_h in T.serial(hidden_size // hidden_block):
                 xl = T.alloc_fragment((hc_mult, hidden_block), T.float32)
-                T.copy(residual[i, 0, i0_h * hidden_block], xs)
-                T.copy(xs, xl)
+                T.copy(residual[i, 0, i0_h * hidden_block], xl)
 
                 ol = T.alloc_fragment(hidden_block, T.float32)
                 T.clear(ol)
@@ -726,6 +724,10 @@ def mhc_fused_tilelang(
 
     h_iters = h_per_split // n_thr
     num_warps = n_thr // 32
+
+    # Lets TileLang drop floor-division and bounds checks in the inner loop.
+    T.assume(split_k > 0)
+    T.assume(split_k * n_thr <= h)
 
     with T.Kernel(m, n_tiles, split_k, threads=n_thr) as (i_n, i_nt, i_ks):
         tid = T.get_thread_binding()

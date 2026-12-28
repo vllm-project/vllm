@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import numpy as np
 import pytest
 import torch
 from transformers import GPT2Config
@@ -67,6 +68,21 @@ def test_require_mm_embeds(vllm_runner):
             {
                 "prompt": "<image>",
                 "multi_modal_data": {"image": torch.empty(1, 1, 1)},
+            }
+        )
+
+
+def test_require_uint8_pixels_with_device_normalize(vllm_runner):
+    with (
+        vllm_runner(
+            "llava-hf/llava-1.5-7b-hf", enforce_eager=True, load_format="dummy"
+        ) as runner,
+        pytest.raises(VLLMValidationError, match="--no-mm-device-do-normalize"),
+    ):
+        runner.llm.generate(
+            {
+                "prompt": "<image>",
+                "multi_modal_data": {"image": np.zeros((32, 32, 3), np.float32)},
             }
         )
 

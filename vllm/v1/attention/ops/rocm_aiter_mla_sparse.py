@@ -13,8 +13,7 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.distributed import get_tp_group
+from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -23,7 +22,6 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
     LayerNameType,
-    async_tensor_h2d,
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
@@ -39,7 +37,6 @@ if current_platform.is_rocm():
     from vllm.platforms.rocm import (
         _ON_GFX942,
         _ON_GFX950,
-        _ON_GFX1151,
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
@@ -47,7 +44,6 @@ if current_platform.is_rocm():
 else:
     _ON_GFX942 = False
     _ON_GFX950 = False
-    _ON_GFX1151 = False
     _ON_GFX1250 = False
     _ON_RDNA = False
 
@@ -1499,14 +1495,11 @@ def exchange_shardq_topk(
     if split is None or not _gathers_shardq_topk(k_cache_prefix):
         return
     start = split.num_decode_tokens
-    sizes = split.num_tokens_per_rank.tolist()
-    group = get_tp_group()
+    sizes = split.num_tokens_per_rank
+    group = get_pcp_group(ParallelGroup.ATTENTION)
     local = topk_buffer[start : start + sizes[group.rank_in_group], :width]
     gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
-    if (rows := prefill_metadata.shardq_rows) is None:
-        rows = async_tensor_h2d(split.token_ids + start, device=topk_buffer.device)
-        prefill_metadata.shardq_rows = rows
-    topk_buffer[:, :width].index_copy_(0, rows, gathered)
+    topk_buffer[start:, :width].index_copy_(0, split.token_ids, gathered)
 
 
 def rocm_aiter_sparse_attn_indexer_fake(
@@ -1678,6 +1671,7 @@ def rocm_aiter_sparse_attn_indexer(
     has_decode = layer_attn_metadata.num_decodes > 0
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
+    pcp_partitioned = layer_attn_metadata.pcp_partitioned
     topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
@@ -1685,7 +1679,7 @@ def rocm_aiter_sparse_attn_indexer(
     # Keep PCP padding so every rank contributes the same all-gather shape.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
-        if use_pcp and num_tokens > k.shape[0]:
+        if pcp_partitioned:
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
     elif not skip_k_cache_insert:
@@ -1696,7 +1690,7 @@ def rocm_aiter_sparse_attn_indexer(
             k,
             slot_mapping,
             num_decode_tokens,
-            use_pcp,
+            pcp_partitioned,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
         indexer_k_quant_and_cache_triton(

@@ -169,7 +169,7 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
 @pytest.mark.parametrize("world", [2, 4])
 def test_shardq_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
-    from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
+    from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 
     def sets(t):
         return t.sort(dim=-1).values
@@ -182,11 +182,19 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
-    token_ids, counts = zigzag_split(np.array([new for _, new in REQUESTS]), world)
-    split = ShardQSplit(0, token_ids, counts)
-    for rank in range(world):
-        start = counts[:rank].sum()
-        tokens = token_ids[start : start + counts[rank]]
+    query_lens = np.array([new for _, new in REQUESTS])
+    rank_token_ids = [
+        segment_token_ids(segments, np.r_[0, np.cumsum(query_lens)])
+        for segments in zigzag_partition(query_lens, world)
+    ]
+    token_ids = np.concatenate(rank_token_ids)
+    # What the layer reads of the attention PCP batch.
+    split = SimpleNamespace(
+        num_decode_tokens=0,
+        num_tokens_per_rank=list(map(len, rank_token_ids)),
+        token_ids=torch.from_numpy(token_ids).cuda(),
+    )
+    for rank, tokens in enumerate(rank_token_ids):
         mine = torch.from_numpy(tokens).cuda()
         gathered: list[torch.Tensor] = []
 
@@ -196,7 +204,9 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).cuda()]
 
         group = SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(
+            rocm_aiter_mla_sparse, "get_pcp_group", lambda _, g=group: g
+        )
         # Rows of other ranks hold junk, never the replicated selection.
         cand = torch.randint(0, 400, ref_cand.shape, dtype=torch.int32, device="cuda")
         outs = (

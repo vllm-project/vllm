@@ -20,8 +20,10 @@ import pytest
 import torch
 from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
+from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
+from tests.config_utils import create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -39,6 +41,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -51,6 +54,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
+from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
@@ -148,6 +152,7 @@ def test_dspark_adaptive_verification_separates_graph_cache():
         # Per-tensor FP8 is refused for the Muse Spark draft.
         ("MuseSparkDSparkModel", "quantization", "fp8"),
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
+        ("DSparkV41DraftModel", "target_lm_head_quantization", "fp8"),
     ],
 )
 def test_dspark_refuses_unsupported_draft_quantization(architecture, field, value):
@@ -170,6 +175,51 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
     )
     setattr(spec, field, value)
     with pytest.raises(ValueError, match=field):
+        DSparkSpeculatorConfig.apply_options(spec)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "gfx950", "elastic_ep", "accepted"),
+    [
+        (2, True, False, True),
+        (1, True, False, False),
+        (4, True, False, False),
+        (2, False, False, False),
+        (2, True, True, False),
+    ],
+)
+def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
+    monkeypatch, tp_size, gfx950, elastic_ep, accepted
+):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability: capability == ((9, 5) if gfx950 else (9, 4)),
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="dspark"),
+        architectures=["DSparkV41DraftModel"],
+        dtype=torch.bfloat16,
+        head_dtype=torch.bfloat16,
+    )
+    spec = SimpleNamespace(
+        draft_model_config=model_config,
+        target_model_config=model_config,
+        target_parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp_size, enable_elastic_ep=elastic_ep
+        ),
+        dspark_draft_topk=None,
+        use_confidence_head=None,
+        quantization=None,
+        draft_lm_head_quantization=QuantizationConfigArgs(
+            lm_head="fp8_per_channel"
+        ).lm_head,
+        target_lm_head_quantization="fp8",
+        num_speculative_tokens=7,
+    )
+    refusal = pytest.raises(ValueError, match="target_lm_head_quantization")
+    with nullcontext() if accepted else refusal:
         DSparkSpeculatorConfig.apply_options(spec)
 
 
@@ -637,6 +687,131 @@ def test_nvfp4_ds_mla_accepts_decode_context_parallelism(dcp_size):
     )
 
 
+_TINY_MLA = dict(
+    vocab_size=1024,
+    hidden_size=256,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    kv_lora_rank=512,
+    qk_nope_head_dim=128,
+    qk_rope_head_dim=64,
+    v_head_dim=128,
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "cache_dtype", "skip_layers", "draft_dtype", "fp8_prefill", "error"),
+    [
+        ("dense", "nvfp4", False, None, True, None),
+        ("sparse", "nvfp4", False, None, False, "not supported with this MLA"),
+        # A draft with another KV dtype does not exempt the target's own.
+        ("sparse", "nvfp4", False, "fp8", False, "not supported with this MLA"),
+        ("dense", "nvfp4_4over6", False, None, False, "not supported with this MLA"),
+        ("hybrid", "nvfp4", False, None, False, None),
+        ("hybrid", "nvfp4", True, None, False, "skip-layers"),
+        ("dense", "nvfp4", False, "fp8", True, "FP8 prefill"),
+        ("dense", "fp8", False, "nvfp4", True, "FP8 prefill"),
+        ("dense", "nvfp4", False, "fp8", False, None),
+        ("dense", "nvfp4", False, "auto", True, None),
+    ],
+)
+def test_nvfp4_kv_cache_with_mla_config_checks(
+    tmp_path, model, cache_dtype, skip_layers, draft_dtype, fp8_prefill, error
+):
+    # Plain nvfp4 is the dense-MLA layout. Sparse MLA, skip layers on hybrid
+    # MLA, and an MLA draft that mixes nvfp4 and fp8 under FP8 prefill (whose
+    # context workspace is typed by the target's KV dtype) fail at startup.
+    from transformers import DeepseekV2Config
+
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+
+    hf_configs = {
+        "dense": DeepseekV2Config(architectures=["DeepseekV2ForCausalLM"], **_TINY_MLA),
+        "sparse": DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"], index_topk=2048, **_TINY_MLA
+        ),
+        "hybrid": KimiLinearConfig(
+            architectures=["KimiLinearForCausalLM"],
+            linear_attn_config={"kda_layers": [1], "full_attn_layers": [2]},
+            **_TINY_MLA,
+        ),
+    }
+    model_configs = {}
+    for name in {model, "dense"}:
+        _write_json(tmp_path / name / "config.json", hf_configs[name].to_dict())
+        model_configs[name] = ModelConfig(
+            model=str(tmp_path / name), tokenizer_mode="skip", max_model_len=2048
+        )
+
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            cache_dtype=cache_dtype,
+            kv_cache_dtype_skip_layers=["0"] if skip_layers else [],
+        ),
+        attention_config=AttentionConfig(use_prefill_query_quantization=fp8_prefill),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    config.model_config = model_configs[model]
+    if draft_dtype is not None:
+        config.speculative_config = SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path / "dense"),
+            num_speculative_tokens=1,
+            kv_cache_dtype=draft_dtype,
+            target_model_config=config.model_config,
+            target_parallel_config=config.parallel_config,
+        )
+
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        config.validate_nvfp4_kv_cache_with_mla()  # ty: ignore[not-callable]
+
+
+@pytest.mark.parametrize(
+    ("target_sparse", "draft_sparse", "error"),
+    [
+        # Kimi-K3.1's DSpark: a dense MLA draft on a sparse MLA target.
+        (True, False, None),
+        (False, True, "speculative_config.kv_cache_dtype"),
+    ],
+)
+def test_nvfp4_mla_draft_cache_is_checked_against_the_draft(
+    tmp_path, target_sparse, draft_sparse, error
+):
+    # Draft loaders rebuild the VllmConfig with the draft's KV dtype but keep
+    # the target's model config, so an nvfp4 draft cache must be checked
+    # against the draft model, not the target.
+    from transformers import DeepseekV2Config
+
+    for name, sparse in (("target", target_sparse), ("draft", draft_sparse)):
+        hf_config = DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"],
+            **({"index_topk": 2048} if sparse else {}),
+            **_TINY_MLA,
+        )
+        _write_json(tmp_path / name / "config.json", hf_config.to_dict())
+    parallel_config = ParallelConfig()
+    model_config = ModelConfig(
+        model=str(tmp_path / "target"), tokenizer_mode="skip", max_model_len=2048
+    )
+    config = VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        cache_config=CacheConfig(cache_dtype="fp8_e4m3"),
+        speculative_config=SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path / "draft"),
+            num_speculative_tokens=1,
+            kv_cache_dtype="nvfp4",
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        config.speculative_config.apply_draft_overrides(config)
+
+
 def test_per_request_spec_decode_metrics_requires_spec_decode():
     # The flag only makes sense with speculative decoding configured; enabling
     # it without --speculative-config should fail fast rather than silently
@@ -852,6 +1027,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
+            max_dcp_size=2,
             cp_kv_cache_interleave_size=3,
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
@@ -1006,6 +1182,23 @@ def test_hisparse_rejects_pipeline_parallelism(monkeypatch):
             attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
             parallel_config=ParallelConfig(pipeline_parallel_size=2),
         )
+
+
+def test_hisparse_microbatches_only_decode_steps(monkeypatch):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        parallel_config=ParallelConfig(
+            enable_dbo=True,
+            all2all_backend="deepep_low_latency",
+            dbo_decode_token_threshold=8,
+            dbo_prefill_token_threshold=8,
+        ),
+    )
+    assert config.parallel_config.dbo_decode_token_threshold == 8
+    assert config.parallel_config.dbo_prefill_token_threshold == sys.maxsize
 
 
 def test_hisparse_rejects_full_cudagraph_mode(monkeypatch):
@@ -1395,6 +1588,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     default_breakable_cudagraph_architectures.cache_clear()
 
     model_config = SimpleNamespace(
@@ -1430,36 +1624,54 @@ def test_dsa_models_default_to_breakable_cudagraph(
 
 
 @pytest.mark.parametrize(
-    ("architecture", "is_rocm", "expected"),
+    ("architecture", "platform", "expected"),
     [
-        ("DeepseekV32ForCausalLM", False, True),
-        ("DeepseekV32ForCausalLM", True, False),
-        ("DeepseekV32MTPModel", False, True),
-        ("DeepseekV32MTPModel", True, True),
-        ("GlmMoeDsaForCausalLM", False, True),
-        ("GlmMoeDsaForCausalLM", True, True),
-        ("Glm5NextForCausalLM", False, True),
-        ("Glm5NextForConditionalGeneration", False, True),
-        ("Glm5NextMTPModel", False, True),
-        ("Qwen4ExpForCausalLM", False, True),
-        ("Qwen4ExpForCausalLM", True, True),
-        ("Qwen4ExpForConditionalGeneration", False, True),
-        ("Qwen4ExpForConditionalGeneration", True, True),
-        ("Qwen4MoeForConditionalGeneration", False, True),
-        ("Qwen4MoeForConditionalGeneration", True, True),
-        ("Qwen4ExpMTP", False, True),
-        ("Qwen4ExpMTP", True, True),
-        ("Qwen3_5ForConditionalGeneration", True, True),
+        ("DeepseekV32ForCausalLM", "cuda", True),
+        ("DeepseekV32ForCausalLM", "rocm", False),
+        ("DeepseekV32MTPModel", "cuda", True),
+        ("DeepseekV32MTPModel", "rocm", True),
+        ("GlmMoeDsaForCausalLM", "cuda", True),
+        ("GlmMoeDsaForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cuda", True),
+        ("BailingMoeV3ForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cpu", False),
+        ("BailingMoeV3VLForConditionalGeneration", "cuda", True),
+        ("BailingMoeV3VLForConditionalGeneration", "rocm", True),
+        ("BailingMoeV3VLForConditionalGeneration", "cpu", False),
+        ("BailingMoeV3MTPModel", "cuda", True),
+        ("BailingMoeV3MTPModel", "rocm", True),
+        ("BailingMoeV3MTPModel", "cpu", False),
+        ("Glm5NextForCausalLM", "cuda", True),
+        ("Glm5NextForConditionalGeneration", "cuda", True),
+        ("Glm5NextMTPModel", "cuda", True),
+        ("Qwen4ExpForCausalLM", "cuda", True),
+        ("Qwen4ExpForCausalLM", "rocm", True),
+        ("Qwen4ExpForConditionalGeneration", "cuda", True),
+        ("Qwen4ExpForConditionalGeneration", "rocm", True),
+        ("Qwen4MoeForConditionalGeneration", "cuda", True),
+        ("Qwen4MoeForConditionalGeneration", "rocm", True),
+        ("Qwen4ExpMTP", "cuda", True),
+        ("Qwen4ExpMTP", "rocm", True),
+        ("Qwen3_5ForConditionalGeneration", "rocm", True),
+        # CPU captures no CUDA graphs; BCG only disables torch.compile.
+        ("DeepseekV32ForCausalLM", "cpu", False),
+        ("Qwen4ExpForCausalLM", "cpu", False),
+        ("Qwen4MoeForConditionalGeneration", "cpu", False),
+        ("Qwen4ExpMTP", "cpu", False),
+        ("Qwen3_5ForConditionalGeneration", "cpu", False),
     ],
 )
 def test_breakable_cudagraph_platform_default(
-    monkeypatch, architecture, is_rocm, expected
+    monkeypatch, architecture, platform, expected
 ):
     from vllm.config.vllm import default_breakable_cudagraph_architectures
     from vllm.platforms import current_platform
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: is_rocm)
+    for name in ("cuda", "rocm", "xpu", "cpu"):
+        monkeypatch.setattr(
+            current_platform, f"is_{name}", lambda n=name: n == platform
+        )
     default_breakable_cudagraph_architectures.cache_clear()
     config = SimpleNamespace(
         model_config=SimpleNamespace(architectures=[architecture]),
@@ -2043,6 +2255,130 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
+    return _parallel_config(
+        tensor_parallel_size=4,
+        prefill_context_parallel_size=model_pcp,
+        decode_context_parallel_size=model_dcp,
+        tensor_parallel_group_sizes=tp or {},
+        prefill_context_parallel_group_sizes=pcp or {},
+        decode_context_parallel_group_sizes=dcp or {},
+    )
+
+
+def test_deprecated_dcp_q_replicate(monkeypatch, tmp_path):
+    """The environment wins, and models that never replicated queries ignore it."""
+
+    def q_sizes(hf_config, replicate=None):
+        path = tmp_path / hf_config.model_type
+        hf_config.save_pretrained(path)
+        config = VllmConfig(
+            model_config=ModelConfig(str(path), skip_tokenizer_init=True),
+            parallel_config=_parallel_config(
+                tensor_parallel_size=4,
+                decode_context_parallel_size=2,
+                dcp_q_replicate=replicate,
+            ),
+        )
+        return config.parallel_config.tensor_parallel_group_sizes
+
+    deepseek = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    assert q_sizes(deepseek, True) == {"q_proj": 2}
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
+    assert q_sizes(deepseek, True) == {"q_proj": 4}
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    gemma = Gemma2Config(architectures=["Gemma2ForCausalLM"], num_key_value_heads=1)
+    assert q_sizes(gemma) == {}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "dcp, groups, shard_q, expected",
+    [
+        (1, {}, {}, {"attention": 4}),
+        (4, {}, {}, {"attention": 4}),
+        (2, {}, {}, {}),
+        # The deprecated settings only fill in the sizes that are unset.
+        (1, {}, {"mode": "fuse_sp"}, {"attention": 4, "q_proj": 4}),
+        (1, {"attention": 2}, {"mode": "fuse_sp"}, {"attention": 2}),
+        (1, {}, {"mode": "fuse_sp", "enabled": False}, {}),
+    ],
+)
+def test_shardq_group_defaults(dcp, groups, shard_q, expected):
+    config = VllmConfig(
+        model_config=ModelConfig(
+            hf_overrides={
+                "architectures": ["DeepseekV32ForCausalLM"],
+                "num_key_value_heads": 1,
+                "num_experts": 8,
+                "index_topk": 2048,
+            }
+        ),
+        parallel_config=_parallel_config(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            decode_context_parallel_size=dcp,
+            prefill_context_parallel_group_sizes=groups,
+        ),
+        attention_config=AttentionConfig(
+            sparse_mla_shard_q=shard_q.get("enabled"),
+            sparse_mla_shard_q_mode=shard_q.get("mode"),
+        ),
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "sizes",
+    [{"pcp": {"q_proj": 2}}, {"pcp": {"q_proj": 4}, "dcp": {"indexer": 4}}],
+    ids=["not equal to tp", "with dcp"],
+)
+def test_unsupported_q_proj_pcp_fails(sizes):
+    with pytest.raises(ValueError, match="-pcp.q_proj requires"):
+        create_test_vllm_config(parallel_config=_group_config(**sizes))
+
+
+@pytest.mark.parametrize(
+    "sizes, group, expected",
+    [
+        ({"model_dcp": 4}, "attention", (1, 1, 4)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "q_proj", (2, 1, 2)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "indexer", (2, 1, 2)),
+        ({"dcp": {"indexer": 4}}, "indexer", (4, 1, 4)),
+        ({"dcp": {"attention": 4, "attention.indexer": 1}}, "indexer", (1, 1, 1)),
+        ({"pcp": {"attention": 4}}, "attention", (1, 4, 1)),
+        ({"tp": {"attention": 2}}, "attention", (2, 2, 1)),
+        ({"tp": {"attention": 1}, "pcp": {"q_proj": 4}}, "attention", (1, 4, 1)),
+        ({"pcp": {"attention": 4}}, "indexer", (1, 1, 1)),
+    ],
+)
+def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
+    config = _group_config(**sizes)
+    assert config.for_group(ParallelGroup(group)) == GroupParallelConfig(*expected)
+    assert config.world_size == 4
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
+        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
+        ({"dcp": {"indexer": 3}}, "divisible"),
+        ({"pcp": {"attention": 3}}, "pcp.attention=3 must divide tp=4"),
+        ({"pcp": {"attention": 4}, "model_pcp": 2}, "requires pcp=1"),
+        ({"tp": {"attention": 1}, "pcp": {"attention": 2}}, "must equal tp"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _group_config(**sizes)
 
 
 @pytest.fixture
@@ -3705,7 +4041,7 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
-    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 4)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 0)
     target_parallel_config = _eplb_parallel_config(0)
     target_parallel_config.enable_elastic_ep = True
 
@@ -3733,8 +4069,9 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("draft_enable_eplb", [True, False])
+def test_dspark_moe_draft_rejects_elastic_ep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft_enable_eplb: bool
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
@@ -3742,28 +4079,14 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
     target_parallel_config = _eplb_parallel_config(4)
     target_parallel_config.enable_elastic_ep = True
 
-    with pytest.raises(
-        ValueError,
-        match=(
-            "EPLB for a DSpark draft is not supported with Elastic EP. "
-            "Set speculative_config.draft_enable_eplb=false to disable draft EPLB."
-        ),
-    ):
+    with pytest.raises(ValueError, match="Elastic EP does not support MoE draft"):
         SpeculativeConfig(
             method="dspark",
             num_speculative_tokens=1,
             target_model_config=target_model_config,
             target_parallel_config=target_parallel_config,
+            draft_enable_eplb=draft_enable_eplb,
         )
-
-    speculative_config = SpeculativeConfig(
-        method="dspark",
-        num_speculative_tokens=1,
-        target_model_config=target_model_config,
-        target_parallel_config=target_parallel_config,
-        draft_enable_eplb=False,
-    )
-    assert not speculative_config.draft_enable_eplb
 
 
 @pytest.mark.skip_global_cleanup
@@ -5100,6 +5423,7 @@ def test_validate_mamba_align_subblock_prefill():
         model_config=SimpleNamespace(is_hybrid=True),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192,
@@ -5411,6 +5735,10 @@ def test_scheduler_config_init():
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
         print(SchedulerConfig.default_factory().max_model_len)
+
+
+def test_prefill_progress_is_off_by_default():
+    assert SchedulerConfig.default_factory().enable_prefill_progress is False
 
 
 def test_eplb_num_redundant_experts_default():
