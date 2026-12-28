@@ -1917,6 +1917,11 @@ class NemotronDecisionStrategy(ReadStrategy):
             else model_config.max_logprobs
         )
 
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        # Reject a full queue before rendering. If packing is possible,
+        # the exact number of reads is known only after tokenization.
+        return len(questions) if self.cannot_pack else 1
+
     def limits(self) -> DecisionLimits:
         return DecisionLimits(
             max_questions=self.prompt.max_questions,
@@ -2044,6 +2049,8 @@ class NemotronDecisionStrategy(ReadStrategy):
                 )
         codes = [self.prompt.codes[q.type][: len(q.options)] for q in asked]
         packs = self._packs(prompts, codes, shared)
+        if not self.cannot_pack and len(packs) > 1:
+            self.context.engine_client.check_admission(len(packs))
         inputs: list[list[int]] = []
         params: list[SamplingParams] = []
         row_masks: list[list[int]] = []
