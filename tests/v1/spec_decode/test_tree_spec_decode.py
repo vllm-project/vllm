@@ -1533,20 +1533,20 @@ def test_dual_plane_3d_split_kv_varlen_padded_and_universal_scratch_cap(monkeypa
     )
     assert reduce_calls == [64], "Varlen FULL graph T=64 (R_pad=64) must activate 3D"
 
-    # Case 2: MQA-256 (H_q=64, H_kv=1, D=256, seq_threshold_3D=128) at T=32
-    # exceeds the universal FP32 scratch-element cap (T_cap=16) and stays 2D.
+    # Case 2: MQA-256 (H_q=64, H_kv=1, D=256, seq_threshold_3D=128) at T=80
+    # exceeds the universal 64 MiB FP32 scratch-element cap (T_cap=64) and stays 2D.
     reduce_calls.clear()
-    t_mqa, h_q2, h_kv2, d2 = 32, 64, 1, 256
+    t_mqa, h_q2, h_kv2, d2 = 80, 64, 1, 256
     q2 = torch.randn((t_mqa, h_q2, d2), dtype=torch.bfloat16, device=device)
     k2 = torch.randn((t_mqa, h_kv2, d2), dtype=torch.bfloat16, device=device)
     v2 = torch.randn((t_mqa, h_kv2, d2), dtype=torch.bfloat16, device=device)
     kc2 = torch.randn((16, 16, h_kv2, d2), dtype=torch.bfloat16, device=device)
     vc2 = torch.randn_like(kc2)
     out2 = torch.empty_like(q2)
-    bt2 = torch.zeros((2, 8), dtype=torch.int32, device=device)
-    qsl2 = torch.tensor([0, 16, 32], dtype=torch.int32, device=device)
-    sl2 = torch.tensor([128, 128], dtype=torch.int32, device=device)
-    am2 = torch.ones((2, 16), dtype=torch.int64, device=device)
+    bt2 = torch.zeros((5, 8), dtype=torch.int32, device=device)
+    qsl2 = torch.tensor([0, 16, 32, 48, 64, 80], dtype=torch.int32, device=device)
+    sl2 = torch.full((5,), 128, dtype=torch.int32, device=device)
+    am2 = torch.ones((5, 16), dtype=torch.int64, device=device)
     so2 = torch.empty((t_mqa, h_q2, segs, d2), dtype=torch.float32, device=device)
     sm2 = torch.empty((t_mqa, h_q2, segs), dtype=torch.float32, device=device)
     se2 = torch.empty((t_mqa, h_q2, segs), dtype=torch.float32, device=device)
@@ -2807,8 +2807,12 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         block_sizes=[16],
         _slot_mapping_enabled=[True],
     )
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
     runner.attn_groups = [[t_grp]]
-    runner.speculator = SimpleNamespace(attn_groups=[[d_grp]])
+    draft_spec = DFlashSpeculator.__new__(DFlashSpeculator)
+    draft_spec.attn_groups = [[d_grp]]
+    runner.speculator = draft_spec
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     assert not runner._can_stage_dummy_writable_blocks(2, 4, 14)
     assert runner._can_stage_dummy_writable_blocks(1, 4, 0)
@@ -2828,8 +2832,10 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
             zero_block_ids=lambda ids: installed_ids.append(list(ids))
         )
         runner._zero_probe_blocks(1, 3)
-        assert installed_ids == [[1, 2]]
-        assert len(zeroer_calls) == 1
+        assert installed_ids == []
+        assert len(zeroer_calls) == 2
+        assert zeroer_calls[1][0] == [t_grp, d_grp]
+        assert zeroer_calls[1][3] == [1, 2]
     finally:
         mr_mod.KVBlockZeroer = orig_zeroer
 
@@ -2893,6 +2899,7 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
     het_zeroed: list[list[int]] = []
     het_runner = GPUModelRunner.__new__(GPUModelRunner)
     het_runner.device = torch.device("cpu")
+    het_runner.speculator = None
     het_runner.kv_block_zeroer = SimpleNamespace(
         zero_block_ids=lambda ids: het_zeroed.append(list(ids))
     )
@@ -5767,6 +5774,15 @@ def test_dp_tree_zero_budget_unifies_pricing_and_use_tree_verify(monkeypatch):
             broadcast_object=lambda obj, src=0: obj,
         ),
     )
+    monkeypatch.setattr(
+        av_mod,
+        "get_dp_group",
+        lambda: SimpleNamespace(
+            world_size=2,
+            rank_in_group=0,
+            broadcast_object=lambda obj, src=0: obj,
+        ),
+    )
     req_states = SimpleNamespace(
         max_num_reqs=8,
         max_num_batched_tokens=64,
@@ -5930,7 +5946,10 @@ def test_temperature_bank_pigeonhole_and_2bank_global_refit_counter_sync():
         assert not est._maybe_refit(
             use_warmup=False, num_reqs=2, bank_obs_counts=(1, 1)
         )
-    assert est._bank_steps_since_refit == [19, 19]
+    assert est._bank_steps_since_refit == [
+        OnlineAcceptanceEstimator.REFIT_INTERVAL - 1,
+        OnlineAcceptanceEstimator.REFIT_INTERVAL - 1,
+    ]
     assert est._maybe_refit(use_warmup=False, num_reqs=2, bank_obs_counts=None)
     assert calls == 1
     assert est._bank_steps_since_refit == [0, 0]
@@ -5943,11 +5962,8 @@ def test_temperature_bank_pigeonhole_and_2bank_global_refit_counter_sync():
 def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape():
     """_can_stage_dummy_writable_blocks must forward reserved_pool0_blocks and
     _probe_pool0_ref_shape so precheck agrees 1:1 with set_dummy_probe_context."""
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        FullAttentionManager,
-        KVCacheGroup,
-    )
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import set_dummy_probe_context
@@ -5971,7 +5987,11 @@ def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape()
         _slot_mapping_enabled=[True],
     )
     assert runner._can_stage_dummy_writable_blocks(2, 4, 16)
+    # 2 reqs * 1 write block + 1 read-only prefix block = 3 blocks required.
+    # reserved_pool0_blocks=3 leaves span=3 (exact fit); 4 leaves span=2 (fails).
     runner._probe_mamba_plan = SimpleNamespace(reserved_pool0_blocks=3)
+    assert runner._can_stage_dummy_writable_blocks(2, 4, 16)
+    runner._probe_mamba_plan = SimpleNamespace(reserved_pool0_blocks=4)
     assert not runner._can_stage_dummy_writable_blocks(2, 4, 16)
 
     bufs = InputBuffers(max_num_reqs=4, max_num_tokens=16, device=torch.device("cpu"))
@@ -5986,7 +6006,7 @@ def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape()
         max_model_len=128,
         kv_cache_groups=runner.kv_cache_config.kv_cache_groups,
         avoid_null_block=True,
-        reserved_pool0_blocks=3,
+        reserved_pool0_blocks=4,
     ) == (0, -1)
 
 
@@ -6029,3 +6049,56 @@ def test_count_decode_temperature_banks_pigeonhole_tight_budget():
         num_draft_tokens=6,
     )
     assert runner._count_decode_temperature_banks(ib_full, 2) == (1, 1)
+
+
+def test_tree_3d_token_cap_64mib_budget():
+    """3D split-KV scratch cap covers 256 tokens on 32Q/8KV/D=128 (C=1..16)."""
+    from vllm.v1.attention.ops.triton_tree_attention import tree_3d_token_cap
+
+    assert tree_3d_token_cap(16, 8, 32, 128, 16) == 256
+    assert tree_3d_token_cap(16, 8, 64, 128, 16) == 128
+
+
+@requires_cuda
+def test_predict_from_probs_fused_cumprod_matches_torch_cumprod():
+    """Fused predict_from_probs writes calibrated conditional probs and exact
+    cumulative survival in one Triton launch across both temperature banks."""
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+
+    device = torch.device("cuda")
+    est = OnlineAcceptanceEstimator(
+        max_num_reqs=8,
+        num_speculative_steps=5,
+        num_cells=10,
+        device=device,
+        num_banks=2,
+    )
+    est.slope.copy_(torch.tensor([1.2, 0.7], device=device))
+    est.intercepts.copy_(
+        torch.tensor(
+            [0.1, -0.1, 0.0, -0.2, 0.05, -0.3, -0.2, -0.1, 0.0, 0.1],
+            device=device,
+        )
+    )
+    probs = torch.tensor(
+        [
+            [0.9, 0.8, 0.7, 0.6, 0.5],
+            [0.6, 0.5, 0.4, 0.3, 0.2],
+            [0.8, 0.7, 0.6, 0.5, 0.4],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    idx_map = torch.tensor([1, 3, -1], dtype=torch.int64, device=device)
+    temp = torch.tensor([0.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0], device=device)
+    cond_out = torch.full_like(probs, -9.0)
+    surv_out = torch.full_like(probs, -9.0)
+    est.predict_from_probs(probs, idx_map, cond_out, temp, cumprod_out=surv_out)
+
+    expected_surv = torch.cumprod(cond_out[:2], dim=1)
+    assert torch.allclose(surv_out[:2], expected_surv, atol=1e-6)
+    # Padded row (idx_map == -1) must remain untouched.
+    assert torch.all(cond_out[2] == -9.0)
+    assert torch.all(surv_out[2] == -9.0)

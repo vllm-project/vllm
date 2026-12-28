@@ -457,6 +457,8 @@ def _predict_from_probs_kernel(
     cell_ids_stride,
     conf_ptr,
     conf_stride,
+    cumprod_ptr,
+    cumprod_stride,
     slope_ptr,
     intercepts_ptr,
     probs_ptr,
@@ -469,16 +471,17 @@ def _predict_from_probs_kernel(
     NUM_BANKS: tl.constexpr,
     MAX_LOG_ODDS: tl.constexpr,
     HAS_TEMP: tl.constexpr,
+    WRITE_CUMPROD: tl.constexpr = False,
 ):
     """Calibrate per-step conditional head probabilities via 2-bank log-odds IRLS.
 
     With identity initialization (`slope=1, bias=0`), `sigmoid(logit(p)) == p`
     on cold start; subsequent online refits remove systematic head bias across
     both greedy (`T == 0`) and stochastic (`T > 0`) banks without a vocab scan.
+    When `WRITE_CUMPROD` is enabled, also writes cumulative survival products
+    into `cumprod_ptr` in the same launch.
     """
-    pid = tl.program_id(0).to(tl.int64)
-    batch_idx = pid // NUM_SPECULATIVE_STEPS
-    step = pid % NUM_SPECULATIVE_STEPS
+    batch_idx = tl.program_id(0).to(tl.int64)
     if batch_idx >= num_reqs:
         return
 
@@ -488,36 +491,47 @@ def _predict_from_probs_kernel(
     if req_state_idx < 0:
         return
 
-    raw_p = tl.load(probs_ptr + batch_idx * probs_stride + step).to(tl.float32)
-    valid = (raw_p == raw_p) & (raw_p >= 0.0) & (raw_p <= 1.0)
-    clamped = tl.minimum(tl.maximum(tl.where(valid, raw_p, 0.5), 1.0e-7), 1.0 - 1.0e-7)
-    feature = tl.log(clamped / (1.0 - clamped))
-    feature = tl.minimum(tl.maximum(feature, -MAX_LOG_ODDS), MAX_LOG_ODDS)
-
-    tl.store(features_ptr + req_state_idx * features_stride + step, feature)
-    tl.store(valid_ptr + req_state_idx * valid_stride + step, valid)
-
     if NUM_BANKS > 1:
         if HAS_TEMP:
             temp = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
             bank = tl.where(temp > 0.0, 1, 0).to(tl.int64)
         else:
             bank = tl.full((), 0, tl.int64)
-        cell = bank * NUM_SPECULATIVE_STEPS + step
         weight = tl.load(slope_ptr + bank)
-        bias = tl.load(intercepts_ptr + cell)
-        tl.store(
-            cell_ids_ptr + req_state_idx * cell_ids_stride + step,
-            tl.where(valid, cell.to(tl.int32), -1),
-        )
     else:
+        bank = tl.full((), 0, tl.int64)
         weight = tl.load(slope_ptr)
-        bias = tl.load(intercepts_ptr + step)
 
-    prob = tl.sigmoid(weight * feature + bias)
-    prob = tl.where(valid, prob, 0.0)
-    tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
-    tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
+    running_surv = tl.full((), 1.0, tl.float32)
+    for step in tl.static_range(NUM_SPECULATIVE_STEPS):
+        raw_p = tl.load(probs_ptr + batch_idx * probs_stride + step).to(tl.float32)
+        valid = (raw_p == raw_p) & (raw_p >= 0.0) & (raw_p <= 1.0)
+        clamped = tl.minimum(
+            tl.maximum(tl.where(valid, raw_p, 0.5), 1.0e-7), 1.0 - 1.0e-7
+        )
+        feature = tl.log(clamped / (1.0 - clamped))
+        feature = tl.minimum(tl.maximum(feature, -MAX_LOG_ODDS), MAX_LOG_ODDS)
+
+        tl.store(features_ptr + req_state_idx * features_stride + step, feature)
+        tl.store(valid_ptr + req_state_idx * valid_stride + step, valid)
+
+        if NUM_BANKS > 1:
+            cell = bank * NUM_SPECULATIVE_STEPS + step
+            bias = tl.load(intercepts_ptr + cell)
+            tl.store(
+                cell_ids_ptr + req_state_idx * cell_ids_stride + step,
+                tl.where(valid, cell.to(tl.int32), -1),
+            )
+        else:
+            bias = tl.load(intercepts_ptr + step)
+
+        prob = tl.sigmoid(weight * feature + bias)
+        prob = tl.where(valid, prob, 0.0)
+        tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
+        tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
+        if WRITE_CUMPROD:
+            running_surv = running_surv * prob
+            tl.store(cumprod_ptr + batch_idx * cumprod_stride + step, running_surv)
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -932,30 +946,34 @@ class OnlineAcceptanceEstimator:
             dummy_temp = torch.zeros(1, dtype=torch.float32, device=self.device)
             assert self.cell_ids is not None
             for has_temp in (True, False):
-                _predict_from_probs_kernel[(self.num_speculative_steps,)](
-                    self.features,
-                    self.features.stride(0),
-                    self.predictions,
-                    self.predictions.stride(0),
-                    self.valid,
-                    self.valid.stride(0),
-                    self.cell_ids,
-                    self.cell_ids.stride(0),
-                    dummy_out,
-                    dummy_out.stride(0),
-                    self.slope,
-                    self.intercepts,
-                    dummy_probs,
-                    dummy_probs.stride(0),
-                    inert_idx,
-                    inert_idx.stride(0),
-                    dummy_temp,
-                    1,
-                    NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
-                    NUM_BANKS=self.num_banks,
-                    MAX_LOG_ODDS=_MAX_LOG_ODDS,
-                    HAS_TEMP=has_temp,
-                )
+                for write_cumprod in (False, True):
+                    _predict_from_probs_kernel[(1,)](
+                        self.features,
+                        self.features.stride(0),
+                        self.predictions,
+                        self.predictions.stride(0),
+                        self.valid,
+                        self.valid.stride(0),
+                        self.cell_ids,
+                        self.cell_ids.stride(0),
+                        dummy_out,
+                        dummy_out.stride(0),
+                        dummy_out,
+                        dummy_out.stride(0),
+                        self.slope,
+                        self.intercepts,
+                        dummy_probs,
+                        dummy_probs.stride(0),
+                        inert_idx,
+                        inert_idx.stride(0),
+                        dummy_temp,
+                        1,
+                        NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
+                        NUM_BANKS=self.num_banks,
+                        MAX_LOG_ODDS=_MAX_LOG_ODDS,
+                        HAS_TEMP=has_temp,
+                        WRITE_CUMPROD=write_cumprod,
+                    )
             _accumulate_kernel[(self.num_cells,)](
                 self.info,
                 self.grad,
@@ -1283,6 +1301,8 @@ class OnlineAcceptanceEstimator:
         idx_mapping: torch.Tensor,
         confidence_probs: torch.Tensor,
         temperature: torch.Tensor | None = None,
+        *,
+        cumprod_out: torch.Tensor | None = None,
     ) -> None:
         """Calibrate `[num_reqs, num_speculative_steps]` head probabilities online."""
         num_reqs = int(probs.shape[0])
@@ -1291,7 +1311,9 @@ class OnlineAcceptanceEstimator:
         cell_ids_arg = self.cell_ids if self.cell_ids is not None else self.valid
         has_temp = temperature is not None
         temp_arg = temperature if temperature is not None else confidence_probs
-        _predict_from_probs_kernel[(num_reqs * self.num_speculative_steps,)](
+        write_cumprod = cumprod_out is not None
+        cumprod_arg = cumprod_out if cumprod_out is not None else confidence_probs
+        _predict_from_probs_kernel[(num_reqs,)](
             self.features,
             self.features.stride(0),
             self.predictions,
@@ -1302,6 +1324,8 @@ class OnlineAcceptanceEstimator:
             cell_ids_arg.stride(0),
             confidence_probs,
             confidence_probs.stride(0),
+            cumprod_arg,
+            cumprod_arg.stride(0),
             self.slope,
             self.intercepts,
             probs,
@@ -1314,4 +1338,5 @@ class OnlineAcceptanceEstimator:
             NUM_BANKS=self.num_banks,
             MAX_LOG_ODDS=_MAX_LOG_ODDS,
             HAS_TEMP=has_temp,
+            WRITE_CUMPROD=write_cumprod,
         )

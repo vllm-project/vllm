@@ -1593,6 +1593,17 @@ class FlashAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
 
         # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        if attn_metadata.spec_tree_ancestor_masks is not None:
+            return self._forward_spec_tree_verify(
+                query=query,
+                key=key,
+                value=value,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                output=output,
+                attn_metadata=attn_metadata,
+            )
+
         # Fix degenerate strides on size-1 dims (e.g. num_kv_heads=1 with TP).
         # FA3/4 on H100+ uses TMA, which requires ≥16-byte stride alignment.
         # See vllm.utils.torch_utils.canonicalize_singleton_dim_strides.
@@ -1610,17 +1621,6 @@ class FlashAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
                 fixed_v.stride(),
             )
         key_cache, value_cache = fixed_k, fixed_v
-
-        if attn_metadata.spec_tree_ancestor_masks is not None:
-            return self._forward_spec_tree_verify(
-                query=query,
-                key=key,
-                value=value,
-                key_cache=key_cache,
-                value_cache=value_cache,
-                output=output,
-                attn_metadata=attn_metadata,
-            )
 
         if is_quantized_kv_cache(self.kv_cache_dtype):
             # queries are quantized in the attention layer

@@ -16,6 +16,11 @@ from vllm.v1.worker.gpu.async_utils import stream
 from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 
 _RATE_EPS = 1e-6
+_CF_PROB_EPS = 1e-4
+_CF_LOGIT_CLAMP = 20.0
+_CF_ENV_CLAMP = 0.95
+_CF_D0_PRIOR = 8.0
+_CF_BETA_CLAMP = 6.0
 
 
 class AVProbeBatch(TypedDict):
@@ -73,17 +78,21 @@ def fill_unobserved_survival(
         np.minimum.accumulate(ema[:width]) if ema is not None else cold_prior[:width]
     )
     if num_obs > 0:
+        # Precision-weighted shrinkage toward `prior_fb` (1 pseudo-observation)
+        # prevents a few stale straggler slots from overriding an entire fresh
+        # batch while converging to the observed mean as coverage grows.
         if valid_cols is not None:
             obs_valid = obs_mask[:, None] & valid_cols
-            col_counts = obs_valid.sum(axis=0)
-            fallback = np.where(
-                col_counts > 0,
-                np.where(obs_valid, filled, 0.0).sum(axis=0)
-                / np.maximum(col_counts, 1),
-                prior_fb,
+            col_counts = obs_valid.sum(axis=0).astype(np.float64)
+            col_sums = np.where(obs_valid, filled, 0.0).sum(axis=0, dtype=np.float64)
+            fallback = ((col_sums + prior_fb) / (col_counts + 1.0)).astype(
+                np.float32, copy=False
             )
         else:
-            fallback = filled[obs_mask].mean(axis=0)
+            fallback = (
+                (filled[obs_mask].sum(axis=0, dtype=np.float64) + prior_fb)
+                / (float(num_obs) + 1.0)
+            ).astype(np.float32, copy=False)
         if monotone:
             fallback = np.minimum.accumulate(fallback)
     else:
@@ -92,19 +101,87 @@ def fill_unobserved_survival(
     return filled, num_obs
 
 
+def estimate_counterfactual_survival(
+    obs_surv: np.ndarray,
+    target_width: int,
+    *,
+    to_tree: bool,
+    d0: float,
+    beta: np.ndarray,
+) -> np.ndarray:
+    """Estimate inactive-mode survival from live active-mode rows (`B >= 1`).
+
+    Uses the paired depth-1 log-odds calibration offset `d0` and exact depth-1
+    Bernoulli variance envelope `phi(p0) = p0 * (1 - p0)`:
+      - `S_T[j] = S_C[j] + u_j * (1 - S_C[j])` (`u_j >= 0`),
+        `S_C[j] * (1 + u_j)` (`u_j < 0`)
+      - with exact analytic inverse for `TREE -> CHAIN`, preserving monotonicity.
+    """
+    num_rows = obs_surv.shape[0]
+    if num_rows <= 0 or target_width <= 0:
+        return np.zeros((num_rows, max(0, target_width)), dtype=np.float32)
+    if obs_surv.shape[1] == 0:
+        return np.zeros((num_rows, target_width), dtype=np.float32)
+
+    src0 = obs_surv[:, 0].astype(np.float64, copy=False)
+    pos0 = src0 > 0.0
+    p0_clip = np.clip(src0, _CF_PROB_EPS, 1.0 - _CF_PROB_EPS)
+    logit0 = np.log(p0_clip / (1.0 - p0_clip))
+    shifted0 = logit0 - float(d0) if to_tree else logit0 + float(d0)
+    shifted0 = np.clip(shifted0, -_CF_LOGIT_CLAMP, _CF_LOGIT_CLAMP)
+    dst0 = np.where(pos0, 1.0 / (1.0 + np.exp(-shifted0)), 0.0)
+
+    out = np.zeros((num_rows, target_width), dtype=np.float64)
+    out[:, 0] = dst0
+    if target_width > 1:
+        p0_chain = src0 if to_tree else dst0
+        phi = np.clip(p0_chain, 0.0, 1.0) * (1.0 - np.clip(p0_chain, 0.0, 1.0))
+        b_len = min(len(beta), target_width)
+        b_slice = np.zeros(target_width - 1, dtype=np.float64)
+        if b_len > 1:
+            b_slice[: b_len - 1] = beta[1:b_len]
+        u = np.clip(phi[:, None] * b_slice[None, :], -_CF_ENV_CLAMP, _CF_ENV_CLAMP)
+        src_ext = np.zeros((num_rows, target_width - 1), dtype=np.float64)
+        copy_w = min(obs_surv.shape[1] - 1, target_width - 1)
+        if copy_w > 0:
+            src_ext[:, :copy_w] = obs_surv[:, 1 : 1 + copy_w]
+        if to_tree:
+            vals = np.where(
+                u >= 0.0,
+                src_ext + u * (1.0 - src_ext),
+                src_ext * (1.0 + u),
+            )
+        else:
+            vals = np.where(
+                u >= 0.0,
+                (src_ext - u) / np.maximum(1.0 - u, _CF_PROB_EPS),
+                src_ext / np.maximum(1.0 + u, _CF_PROB_EPS),
+            )
+        out[:, 1:] = np.clip(vals, 0.0, 1.0)
+    np.clip(out, 0.0, 1.0, out=out)
+    out = np.minimum.accumulate(out, axis=1)
+    return out.astype(np.float32, copy=False)
+
+
 def score_budget_curve(
     survival: np.ndarray,
     num_sampling_reqs: int,
     max_budget: int,
     verify_ms: np.ndarray,
-    draft_ms: float,
+    draft_ms: float | np.ndarray,
     commit_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     *,
     compute_rate_ub: bool = False,
 ) -> tuple[float, float, float]:
     """Return `(best_y, best_w, max_rate_ub)` over budgets `g = 0..max_budget`."""
     y0 = float(num_sampling_reqs)
-    w0 = max(float(verify_ms[0]) + draft_ms, _RATE_EPS)
+    if isinstance(draft_ms, np.ndarray) and draft_ms.ndim > 0:
+        draft_0 = float(draft_ms[0])
+        draft_pos: float | np.ndarray = draft_ms[1:]
+    else:
+        draft_0 = float(draft_ms)
+        draft_pos = draft_0
+    w0 = max(float(verify_ms[0]) + draft_0, _RATE_EPS)
     best_y, best_w = y0, w0
     best_rate = y0 / w0
     rate_ub = best_rate if compute_rate_ub else 0.0
@@ -118,7 +195,7 @@ def score_budget_curve(
         commit_ms: np.ndarray | float = (
             commit_fn(expected) if commit_fn is not None else 0.0
         )
-        costs = np.maximum(verify_ms[1:] + commit_ms + draft_ms, _RATE_EPS)
+        costs = np.maximum(verify_ms[1:] + commit_ms + draft_pos, _RATE_EPS)
         rates = expected / costs
         best_idx = int(np.argmax(rates))
         if float(rates[best_idx]) > best_rate:
@@ -554,7 +631,8 @@ def emit_chain_l1_probes(
                     ctx_hi = l1
                 else:
                     ctx_hi = l0
-                if ctx_hi <= l0:
+                min_ctx_hi = min(l1, max(l0 + 512, l1 // 4))
+                if ctx_hi < min_ctx_hi:
                     continue
                 yield from emit_once(
                     t_eager,
@@ -612,10 +690,15 @@ class AsyncChainConfidenceRing:
         self.stale_observed = [
             np.zeros(max_num_reqs, dtype=np.bool_) for _ in range(num_slots)
         ]
+        self.gpu_obs_round = np.full(max_num_reqs, -1, dtype=np.int64)
+        self.stale_obs_round = [
+            np.full(max_num_reqs, -1, dtype=np.int64) for _ in range(num_slots)
+        ]
         self.stale_idx = 0
         self.last_completed_seq = 0
         self.last_completed_conf: np.ndarray | None = None
         self.last_completed_obs: np.ndarray | None = None
+        self.last_completed_obs_round: np.ndarray | None = None
         cold = cold_prior if cold_prior is not None else 1.0
         for slot in self.stale_confidences:
             slot.np[:] = cold
@@ -626,12 +709,14 @@ class AsyncChainConfidenceRing:
             cold = self.cold_prior if self.cold_prior is not None else 1.0
             self.stale_confidences[slot_idx].np[resets] = cold
             self.stale_observed[slot_idx][resets] = False
+            self.stale_obs_round[slot_idx][resets] = -1
             resets.clear()
         self.stale_synced[slot_idx] = True
         if self.stale_write_seq[slot_idx] > self.last_completed_seq:
             self.last_completed_seq = self.stale_write_seq[slot_idx]
             self.last_completed_conf = self.stale_confidences[slot_idx].np.copy()
             self.last_completed_obs = self.stale_observed[slot_idx].copy()
+            self.last_completed_obs_round = self.stale_obs_round[slot_idx].copy()
 
     def _drain_ready_slots(self) -> None:
         """Finalize all completed D2H ring slots without ever blocking the host."""
@@ -651,30 +736,35 @@ class AsyncChainConfidenceRing:
                 best_seq = seq
         return best_idx if best_idx >= 0 else None
 
-    def read_snapshot_with_seq(
+    def read_snapshot_with_round(
         self, slots: np.ndarray, width: int
-    ) -> tuple[np.ndarray, np.ndarray, int]:
-        """Non-blocking read of `(chain_conf[B, width], chain_obs[B], seq)`."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+        """Non-blocking read of `(chain_conf[B, width], obs[B], obs_round[B], seq)`."""
         read_idx = self._latest_ready_slot()
         read_seq = self.stale_write_seq[read_idx] if read_idx is not None else 0
         if self.last_completed_conf is not None and self.last_completed_seq > read_seq:
             assert self.last_completed_obs is not None
+            assert self.last_completed_obs_round is not None
             return (
                 self.last_completed_conf[slots, :width],
                 self.last_completed_obs[slots],
+                self.last_completed_obs_round[slots],
                 self.last_completed_seq,
             )
         if read_idx is not None:
             return (
                 self.stale_confidences[read_idx].np[slots, :width],
                 self.stale_observed[read_idx][slots],
+                self.stale_obs_round[read_idx][slots],
                 read_seq,
             )
         if self.last_completed_conf is not None:
             assert self.last_completed_obs is not None
+            assert self.last_completed_obs_round is not None
             return (
                 self.last_completed_conf[slots, :width],
                 self.last_completed_obs[slots],
+                self.last_completed_obs_round[slots],
                 self.last_completed_seq,
             )
         if self.cold_prior is not None:
@@ -683,21 +773,45 @@ class AsyncChainConfidenceRing:
             ).copy()
         else:
             conf = np.zeros((len(slots), width), dtype=np.float32)
-        return conf, np.zeros(len(slots), dtype=np.bool_), 0
+        return (
+            conf,
+            np.zeros(len(slots), dtype=np.bool_),
+            np.full(len(slots), -1, dtype=np.int64),
+            0,
+        )
+
+    def read_snapshot_with_seq(
+        self, slots: np.ndarray, width: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Non-blocking read of `(chain_conf[B, width], chain_obs[B], seq)`."""
+        conf, obs, _, seq = self.read_snapshot_with_round(slots, width)
+        return conf, obs, seq
+
+    def clear_obs_rounds(self) -> None:
+        """Clear all round stamps (e.g. across a drained DP resize)."""
+        self.gpu_obs_round.fill(-1)
+        for arr in self.stale_obs_round:
+            arr.fill(-1)
+        if self.last_completed_obs_round is not None:
+            self.last_completed_obs_round.fill(-1)
 
     def reset_slot(self, req_idx: int) -> None:
         self.gpu_observed[req_idx] = False
+        self.gpu_obs_round[req_idx] = -1
         cold = self.cold_prior if self.cold_prior is not None else 1.0
         for i, buf in enumerate(self.stale_confidences):
             if self.stale_synced[i]:
                 buf.np[req_idx] = cold
                 self.stale_observed[i][req_idx] = False
+                self.stale_obs_round[i][req_idx] = -1
             else:
                 self.pending_resets[i].append(req_idx)
         if self.last_completed_conf is not None:
             assert self.last_completed_obs is not None
+            assert self.last_completed_obs_round is not None
             self.last_completed_conf[req_idx] = cold
             self.last_completed_obs[req_idx] = False
+            self.last_completed_obs_round[req_idx] = -1
 
     def record(
         self,
@@ -705,9 +819,13 @@ class AsyncChainConfidenceRing:
         obs_idx: np.ndarray | None,
         copy_stream: torch.Stream,
         device: torch.device,
+        *,
+        serving_round: int = -1,
     ) -> None:
         if obs_idx is not None:
             self.gpu_observed[obs_idx] = True
+            if serving_round >= 0:
+                self.gpu_obs_round[obs_idx] = int(serving_round)
         num_slots = len(self.stale_confidences)
         write_idx = -1
         for off in range(num_slots):
@@ -727,6 +845,7 @@ class AsyncChainConfidenceRing:
         write_slot = self.stale_confidences[write_idx]
         write_slot.gpu.copy_(gpu_probs)
         self.stale_observed[write_idx][:] = self.gpu_observed
+        self.stale_obs_round[write_idx][:] = self.gpu_obs_round
         current_stream = torch.accelerator.current_stream(device)
         copy_stream.wait_stream(current_stream)
         with stream(copy_stream, current_stream):

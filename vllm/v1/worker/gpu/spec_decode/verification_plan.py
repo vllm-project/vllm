@@ -572,9 +572,21 @@ def resolve_dp_mode_consensus(
         policy_state.probe_hold_steps = 0
         return only, None
 
-    # Ensure incumbent is legal; otherwise adopt highest-capability legal mode.
+    # Ensure incumbent is legal; otherwise adopt the highest-rate legal mode
+    # (tie-breaking TREE > CHAIN > SKIP) so stripping a mode such as SKIP never
+    # forces a blind jump to an inferior mode.
+    group_y: dict[ProposalMode, int] | None = None
+    group_w: dict[ProposalMode, int] | None = None
     if policy_state.incumbent not in legal_modes:
-        policy_state.reset_for_incumbent(legal_modes[0])
+        group_y, group_w = _aggregate_group_metrics(forecasts, legal_modes)
+        best_legal = legal_modes[0]
+        for cand in legal_modes[1:]:
+            if (
+                group_y[cand] * group_w[best_legal]
+                > group_y[best_legal] * group_w[cand]
+            ):
+                best_legal = cand
+        policy_state.reset_for_incumbent(best_legal)
 
     # Second round of a pipeline-aware calibration probe: hold the probed mode
     # through its verify-grade-refit cycle so post-refit calibrated predictions
@@ -594,7 +606,8 @@ def resolve_dp_mode_consensus(
         policy_state.probe_hold_mode = None
         policy_state.probe_hold_steps = 0
 
-    group_y, group_w = _aggregate_group_metrics(forecasts, legal_modes)
+    if group_y is None or group_w is None:
+        group_y, group_w = _aggregate_group_metrics(forecasts, legal_modes)
 
     # Exact integer comparison: mode a beats mode b iff y_a * w_b > y_b * w_a.
     # Tie-break order: incumbent > TREE > CHAIN > SKIP.

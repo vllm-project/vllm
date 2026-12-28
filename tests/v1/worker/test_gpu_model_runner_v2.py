@@ -372,6 +372,8 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
         num_new_sampled_tokens_per_step=1,
     )
     runner.speculator = None
+    runner.spec_tree_inputs = None
+    runner.sampler = None
     runner.batch_sharder = None
     runner.req_states = []
     runner.input_buffers = SimpleNamespace(query_start_loc=None)
@@ -1155,3 +1157,44 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             )
             assert cached_positions.tolist() == positions.tolist()
             assert torch.equal(cached, hidden)
+
+
+def test_kv_block_zeroer_scope_target_only_serving_vs_draft_probe_cleanup(monkeypatch):
+    """Serving-step zeroer stays target-only; AV probe cleanup also zeroes draft KV."""
+    captured: list[tuple[list[object], list[int]]] = []
+
+    class _FakeZeroer:
+        def __init__(self, device, *, attn_groups_iter, **kwargs):
+            self.groups = list(attn_groups_iter)
+            self.zeroed: list[int] = []
+            captured.append((self.groups, self.zeroed))
+
+        def zero_block_ids(self, block_ids):
+            self.zeroed.extend(block_ids)
+
+    monkeypatch.setattr(model_runner_module, "KVBlockZeroer", _FakeZeroer)
+
+    target_group = object()
+    draft_group = object()
+    runner = object.__new__(GPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.attn_groups = [[target_group]]
+    runner.kernel_block_sizes = [16]
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.kv_cache_config = SimpleNamespace(num_blocks=8)
+    runner.extensible_kv_cache = None
+    runner.kv_block_zeroer = None
+    spec = Mock(spec=model_runner_module.DraftModelSpeculator)
+    spec.attn_groups = [[draft_group]]
+    runner.speculator = spec
+
+    runner._init_kv_zero_meta()
+    assert len(captured) == 1
+    assert captured[0][0] == [target_group]
+    serving_zeroer = runner.kv_block_zeroer
+
+    runner._zero_probe_blocks(1, 3, ranges={1: 3})
+    assert len(captured) == 2
+    assert captured[1][0] == [target_group, draft_group]
+    assert captured[1][1] == [1, 2]
+    assert runner.kv_block_zeroer is serving_zeroer

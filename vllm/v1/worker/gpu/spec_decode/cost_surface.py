@@ -96,6 +96,33 @@ def _effective_ctx_delta(
     return float(_effective_ctx_deltas(ctx, ref_ctx, ctx_windows).sum())
 
 
+def _prefill_attn_pairs(
+    q: float | np.ndarray,
+    c: float | np.ndarray,
+    ctx_windows: CtxWindows = (),
+) -> np.ndarray:
+    """Layer-weighted causal attention pairs for prefill chunks of length `q`
+    starting at prior context `c`, respecting finite sliding windows."""
+    qv = np.maximum(0.0, np.atleast_1d(np.asarray(q, dtype=np.float64)))
+    cv = np.maximum(0.0, np.atleast_1d(np.asarray(c, dtype=np.float64)))
+    if qv.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    if not ctx_windows:
+        return qv * (cv + 0.5 * qv)
+    total = np.zeros_like(qv, dtype=np.float64)
+    for weight, window in ctx_windows:
+        if window is None:
+            total += weight * (qv * (cv + 0.5 * qv))
+        elif window > 0:
+            win = float(window)
+            c_lo = np.minimum(cv, win)
+            c_hi = np.minimum(cv + qv, win)
+            span1 = np.maximum(0.0, c_hi - c_lo)
+            span2 = np.maximum(0.0, qv - span1)
+            total += weight * (span1 * (c_lo + 0.5 * span1) + span2 * win)
+    return total
+
+
 def select_ref_context_len(samples: list[StepTimingSample]) -> int:
     """Pick the short-context anchor from active FULL-graph probes when present."""
     full_active = [s.context_len for s in samples if s.full_cudagraph]
@@ -323,6 +350,8 @@ class CostSurface2D:
     # Factorized ordinary-chain verify and per-proposal-mode draft surfaces.
     chain_verify: ChainVerifySurface | None = None
     draft_chain_ms: np.ndarray | None = None
+    draft_tok_slope_ms: float = 0.0
+    prefill_tree_excess_per_pair_ms: float = 0.0
     has_skip_draft_probes: bool = True
     _full_caps: tuple[int, ...] = field(default=(), init=False, repr=False)
     _main_lut: tuple[np.ndarray, np.ndarray, np.ndarray] | None = field(
@@ -858,6 +887,23 @@ class CostSurface2D:
             0.0,
         )
 
+    def estimate_prefill_tree_excess_ms(
+        self,
+        non_draft_tokens: np.ndarray,
+        context_lens: np.ndarray,
+    ) -> float:
+        """Measured Triton-vs-native excess latency for multi-token prefill rows."""
+        rate = self.prefill_tree_excess_per_pair_ms
+        if rate <= 0.0 or len(non_draft_tokens) == 0:
+            return 0.0
+        q = np.asarray(non_draft_tokens, dtype=np.float64)
+        pref = q > 1.0
+        if not np.any(pref):
+            return 0.0
+        qp = q[pref]
+        cp = np.maximum(0.0, np.asarray(context_lens, dtype=np.float64)[pref])
+        return rate * float(_prefill_attn_pairs(qp, cp, self.ctx_windows).sum())
+
     def _eval_serial_slope(
         self,
         ts: np.ndarray,
@@ -1290,6 +1336,14 @@ class CostSurface2D:
         )
         return max(bw_ms, serial_ms)
 
+    def draft_overflow_tokens(
+        self, num_target_tokens: float | np.ndarray
+    ) -> float | np.ndarray:
+        """Target tokens exceeding the captured draft graph context cap."""
+        if self.cudagraph_limit > 0:
+            return np.maximum(0.0, num_target_tokens - float(self.cudagraph_limit))
+        return np.maximum(0.0, num_target_tokens)
+
     def estimate_draft_components_for_mode(
         self,
         num_reqs: int,
@@ -1297,6 +1351,7 @@ class CostSurface2D:
         *,
         proposal_mode: ProposalMode,
         context_lens: np.ndarray | None = None,
+        num_target_tokens: int | float | None = None,
     ) -> tuple[float, float]:
         """Predict uncalibrated `(draft_base_ms, draft_ctx_ms)` for `ProposalMode`."""
         req_idx = min(max(0, int(num_reqs)), len(self.draft_active_ms) - 1)
@@ -1309,6 +1364,10 @@ class CostSurface2D:
             base = float(self.draft_chain_ms[req_idx])
         else:
             base = float(self.draft_active_ms[req_idx])
+        if num_target_tokens is not None and self.draft_tok_slope_ms > 0.0:
+            base += self.draft_tok_slope_ms * float(
+                self.draft_overflow_tokens(float(num_target_tokens))
+            )
         return base, draft_ctx_delta
 
     def estimate_draft_ms_for_mode(
@@ -1320,6 +1379,7 @@ class CostSurface2D:
         kappa_draft: float = 1.0,
         kappa_draft_ctx: float | None = None,
         context_lens: np.ndarray | None = None,
+        num_target_tokens: int | float | None = None,
     ) -> float:
         """Predict drafter latency for `ProposalMode` (`SKIP`, `CHAIN`, or `TREE`)."""
         base, draft_ctx_delta = self.estimate_draft_components_for_mode(
@@ -1327,6 +1387,7 @@ class CostSurface2D:
             mean_context_len,
             proposal_mode=proposal_mode,
             context_lens=context_lens,
+            num_target_tokens=num_target_tokens,
         )
         k_ctx = kappa_draft if kappa_draft_ctx is None else kappa_draft_ctx
         return base * kappa_draft + draft_ctx_delta * k_ctx
@@ -1724,6 +1785,8 @@ _FULL_SLOPE_PRIOR_WEIGHT = 32.0
 def _fit_full_graph_lines(
     full_obs: Mapping[tuple[int, int], list[float]],
     capture_sizes: Sequence[int],
+    *,
+    obs_b_bounds: dict[int, tuple[float, float]] | None = None,
 ) -> tuple[dict[int, FullGraphLine], set[int]]:
     """Fit per-FULL-graph `V_C(B, T) = interp(B, bs_C, a_C) + d_C * T`.
 
@@ -1797,6 +1860,8 @@ def _fit_full_graph_lines(
         if slope < 1e-10:
             slope = 0.0
         bs = np.unique(b_col)
+        if obs_b_bounds is not None:
+            obs_b_bounds[cap] = (float(bs[0]), float(bs[-1]))
         intercepts = isotonic_nondecreasing(
             np.asarray(
                 [
@@ -1858,6 +1923,7 @@ def _fit_full_graph_lines(
 def _summarize_pad_cost_ratio(
     full_lines: Mapping[int, FullGraphLine],
     identified_caps: set[int],
+    obs_b_bounds: Mapping[int, tuple[float, float]] | None = None,
 ) -> float:
     """Diagnostic ratio in [0, 1]: 1 = flat padded graphs, 0 = linear active-T."""
     caps = sorted(full_lines)
@@ -1870,8 +1936,13 @@ def _summarize_pad_cost_ratio(
             continue
         bs_lo, a_lo, d_lo = full_lines[c_lo]
         bs_hi, a_hi, d_hi = full_lines[c_hi]
-        b_lo = max(float(bs_lo[0]), float(bs_hi[0]))
-        b_hi = min(float(bs_lo[-1]), float(bs_hi[-1]))
+        b_lo, b_hi = 0.0, -1.0
+        if obs_b_bounds is not None and c_lo in obs_b_bounds and c_hi in obs_b_bounds:
+            obs_lo, obs_hi = obs_b_bounds[c_lo], obs_b_bounds[c_hi]
+            b_lo, b_hi = max(obs_lo[0], obs_hi[0]), min(obs_lo[1], obs_hi[1])
+        if b_lo > b_hi:
+            b_lo = max(float(bs_lo[0]), float(bs_hi[0]))
+            b_hi = min(float(bs_lo[-1]), float(bs_hi[-1]))
         if b_lo > b_hi:
             continue
         b_ref = 0.5 * (b_lo + b_hi)
@@ -2018,18 +2089,62 @@ class _PartitionedSamples:
     chain_draft_eager_groups: defaultdict[int, list[float]]
     tree_draft_groups: defaultdict[int, list[float]]
     tree_draft_eager_groups: defaultdict[int, list[float]]
+    draft_bt_groups: defaultdict[tuple[int, bool, int], defaultdict[int, list[float]]]
     ordinary_groups: defaultdict[int, list[float]]
     has_chain_verify_probes: bool
     separate_ordinary: bool
     chain_ref_ctx: int
+    prefill_tree_excess_per_pair_ms: float
 
 
 def _partition_profile_samples(
     samples: list[StepTimingSample],
     verify_samples: list[StepTimingSample],
     ref_ctx: int,
+    *,
+    cudagraph_limit: int = 0,
+    ctx_windows: CtxWindows = (),
 ) -> _PartitionedSamples:
     """Group raw profiling samples by verify layout, proposal mode, and context."""
+    prefill_tree_by_t: defaultdict[int, list[float]] = defaultdict(list)
+    prefill_ord_by_t: defaultdict[int, list[float]] = defaultdict(list)
+    if cudagraph_limit > 0:
+        for s in verify_samples:
+            if (
+                not s.full_cudagraph
+                and not s.skip_drafts
+                and s.proposal_mode != ProposalMode.CHAIN
+                and s.num_reqs == 1
+                and s.num_target_tokens > cudagraph_limit
+                and s.context_len == ref_ctx
+            ):
+                (prefill_tree_by_t if s.tree_verify else prefill_ord_by_t)[
+                    s.num_target_tokens
+                ].append(s.forward_ms)
+    matched_prefill_ts = {t for t in prefill_tree_by_t if t in prefill_ord_by_t}
+    prefill_excess_rates: list[float] = []
+    for t in sorted(matched_prefill_ts):
+        work = float(_prefill_attn_pairs(float(t), float(ref_ctx), ctx_windows).sum())
+        if work > 0.0:
+            delta = float(np.median(prefill_tree_by_t[t])) - float(
+                np.median(prefill_ord_by_t[t])
+            )
+            prefill_excess_rates.append(max(0.0, delta / work))
+    prefill_tree_excess_per_pair_ms = (
+        float(np.median(prefill_excess_rates)) if prefill_excess_rates else 0.0
+    )
+
+    def _is_matched_prefill_probe(s: StepTimingSample) -> bool:
+        return (
+            bool(matched_prefill_ts)
+            and not s.full_cudagraph
+            and not s.skip_drafts
+            and s.proposal_mode != ProposalMode.CHAIN
+            and s.num_reqs == 1
+            and s.context_len == ref_ctx
+            and s.num_target_tokens in matched_prefill_ts
+        )
+
     full_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
     eager_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
     eager_tree_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
@@ -2056,6 +2171,9 @@ def _partition_profile_samples(
     chain_draft_eager_groups: defaultdict[int, list[float]] = defaultdict(list)
     tree_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
     tree_draft_eager_groups: defaultdict[int, list[float]] = defaultdict(list)
+    draft_bt_groups: defaultdict[
+        tuple[int, bool, int], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
     ordinary_groups: defaultdict[int, list[float]] = defaultdict(list)
 
     chain_full_ctxs = [
@@ -2088,6 +2206,8 @@ def _partition_profile_samples(
     max_short_ctx = max(ref_ctx, chain_ref_ctx)
 
     for s in samples:
+        if _is_matched_prefill_probe(s):
+            continue
         is_skip_mode = s.skip_drafts or s.proposal_mode == ProposalMode.SKIP
         is_chain_mode = not is_skip_mode and s.proposal_mode == ProposalMode.CHAIN
         is_tree_mode_sample = not is_skip_mode and s.proposal_mode == ProposalMode.TREE
@@ -2101,6 +2221,9 @@ def _partition_profile_samples(
                     else chain_draft_eager_groups
                 )
                 target_grp[s.num_reqs].append(s.drafter_ms)
+                draft_bt_groups[(1, bool(s.draft_full_cudagraph), s.num_reqs)][
+                    s.num_target_tokens
+                ].append(s.drafter_ms)
             elif is_tree_mode_sample and s.context_len <= ref_ctx:
                 target_grp = (
                     tree_draft_groups
@@ -2108,6 +2231,13 @@ def _partition_profile_samples(
                     else tree_draft_eager_groups
                 )
                 target_grp[s.num_reqs].append(s.drafter_ms)
+                draft_bt_groups[(0, bool(s.draft_full_cudagraph), s.num_reqs)][
+                    s.num_target_tokens
+                ].append(s.drafter_ms)
+            elif not is_skip_mode and s.context_len <= ref_ctx:
+                draft_bt_groups[(0, bool(s.draft_full_cudagraph), s.num_reqs)][
+                    s.num_target_tokens
+                ].append(s.drafter_ms)
         if (
             not s.tree_verify
             and s.context_len == ord_ref_ctx
@@ -2130,6 +2260,8 @@ def _partition_profile_samples(
     )
 
     for s in verify_samples:
+        if _is_matched_prefill_probe(s):
+            continue
         if (
             not s.tree_verify
             and has_chain_verify_probes
@@ -2141,6 +2273,8 @@ def _partition_profile_samples(
                 chain_eager_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
 
     for s in verify_samples:
+        if _is_matched_prefill_probe(s):
+            continue
         full_cg = bool(s.full_cudagraph)
         tree_v = bool(s.tree_verify)
         is_chain_probe = s.proposal_mode == ProposalMode.CHAIN
@@ -2194,10 +2328,12 @@ def _partition_profile_samples(
         chain_draft_eager_groups=chain_draft_eager_groups,
         tree_draft_groups=tree_draft_groups,
         tree_draft_eager_groups=tree_draft_eager_groups,
+        draft_bt_groups=draft_bt_groups,
         ordinary_groups=ordinary_groups,
         has_chain_verify_probes=has_chain_verify_probes,
         separate_ordinary=separate_ordinary,
         chain_ref_ctx=chain_ref_ctx,
+        prefill_tree_excess_per_pair_ms=prefill_tree_excess_per_pair_ms,
     )
 
 
@@ -2205,8 +2341,15 @@ def _fit_draft_curves_1d(
     part: _PartitionedSamples,
     draft_active_table: np.ndarray,
     max_num_reqs: int,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, bool]:
-    """Fit monotone 1D draft latency curves for TREE, CHAIN, and SKIP modes."""
+    cudagraph_limit: int = 0,
+) -> tuple[
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray,
+    bool,
+    float,
+]:
+    """Fit monotone draft latency curves and overflow target-token spill slope."""
 
     def _merge(
         primary: Mapping[int, list[float]], fallback: Mapping[int, list[float]]
@@ -2234,14 +2377,68 @@ def _fit_draft_curves_1d(
             0.0,
         )
 
-    fit_tree = _fit_1d(_merge(part.tree_draft_groups, part.tree_draft_eager_groups))
+    def _excess(t_val: float) -> float:
+        return (
+            max(0.0, t_val - float(cudagraph_limit))
+            if cudagraph_limit > 0
+            else max(0.0, t_val)
+        )
+
+    # Fit shared non-negative within-(mode, draft_cg, B) overflow slope on
+    # `excess = max(0, T - cudagraph_limit)` (zero inside captured FULL graphs,
+    # linear above the graph context cap where eager context-KV spill runs).
+    dt_num = 0.0
+    dt_den = 0.0
+    max_phys_slope = float("inf")
+    for tmap in part.draft_bt_groups.values():
+        by_excess: defaultdict[float, list[float]] = defaultdict(list)
+        for t_val, vals in tmap.items():
+            ex = _excess(float(t_val))
+            y_med = float(np.median(vals))
+            by_excess[ex].append(y_med)
+            if ex > 0.0:
+                max_phys_slope = min(max_phys_slope, max(0.0, y_med / ex))
+        if len(by_excess) < 2:
+            continue
+        pts = [(ex, float(np.median(ys))) for ex, ys in sorted(by_excess.items())]
+        ts = np.asarray([p[0] for p in pts], dtype=np.float64)
+        ys = np.asarray([p[1] for p in pts], dtype=np.float64)
+        tc = ts - float(np.mean(ts))
+        yc = ys - float(np.mean(ys))
+        dt_num += float(tc @ yc)
+        dt_den += float(tc @ tc)
+    draft_tok_slope = max(0.0, dt_num / dt_den) if dt_den > 1e-9 else 0.0
+    if max_phys_slope < float("inf"):
+        draft_tok_slope = min(draft_tok_slope, max_phys_slope)
+    if draft_tok_slope < 1e-10:
+        draft_tok_slope = 0.0
+
+    if draft_tok_slope > 0.0:
+        tree_p: defaultdict[int, list[float]] = defaultdict(list)
+        tree_e: defaultdict[int, list[float]] = defaultdict(list)
+        chain_p: defaultdict[int, list[float]] = defaultdict(list)
+        chain_e: defaultdict[int, list[float]] = defaultdict(list)
+        for (mode_id, is_full_cg, b), tmap in part.draft_bt_groups.items():
+            dst = (
+                (chain_p if is_full_cg else chain_e)
+                if mode_id == 1
+                else (tree_p if is_full_cg else tree_e)
+            )
+            for t_val, vals in tmap.items():
+                ex = _excess(float(t_val))
+                dst[b].append(max(0.0, float(np.median(vals)) - draft_tok_slope * ex))
+        fit_tree = _fit_1d(_merge(tree_p, tree_e))
+        draft_chain_ms = _fit_1d(_merge(chain_p, chain_e))
+    else:
+        fit_tree = _fit_1d(_merge(part.tree_draft_groups, part.tree_draft_eager_groups))
+        draft_chain_ms = _fit_1d(
+            _merge(part.chain_draft_groups, part.chain_draft_eager_groups)
+        )
+
     effective_draft_active = (
         fit_tree
         if fit_tree is not None
         else draft_active_table.astype(np.float64, copy=True)
-    )
-    draft_chain_ms = _fit_1d(
-        _merge(part.chain_draft_groups, part.chain_draft_eager_groups)
     )
     has_skip_draft_probes = bool(part.skip_draft_groups)
     fit_skip = _fit_1d(part.skip_draft_groups)
@@ -2250,7 +2447,13 @@ def _fit_draft_curves_1d(
         if fit_skip is not None
         else np.zeros(max_num_reqs + 1, dtype=np.float64)
     )
-    return effective_draft_active, draft_chain_ms, draft_skip_ms, has_skip_draft_probes
+    return (
+        effective_draft_active,
+        draft_chain_ms,
+        draft_skip_ms,
+        has_skip_draft_probes,
+        draft_tok_slope,
+    )
 
 
 def _fit_eager_ctx_params(
@@ -2418,7 +2621,13 @@ def build_cost_surface_2d(
     # TREE anchors as long-context probes and substitute CHAIN timings.
     tree_verify_samples = [s for s in verify_samples if s.tree_verify]
     ref_ctx = select_ref_context_len(tree_verify_samples or verify_samples)
-    part = _partition_profile_samples(samples, verify_samples, ref_ctx)
+    part = _partition_profile_samples(
+        samples,
+        verify_samples,
+        ref_ctx,
+        cudagraph_limit=cudagraph_limit,
+        ctx_windows=ctx_windows,
+    )
 
     if not part.full_obs and not part.eager_obs:
         return None
@@ -2445,10 +2654,13 @@ def build_cost_surface_2d(
 
     pad_cost_ratio = 1.0
     if capture_sizes and part.full_obs:
+        obs_b_bounds: dict[int, tuple[float, float]] = {}
         full_graph_lines, identified_caps = _fit_full_graph_lines(
-            part.full_obs, capture_sizes
+            part.full_obs, capture_sizes, obs_b_bounds=obs_b_bounds
         )
-        pad_cost_ratio = _summarize_pad_cost_ratio(full_graph_lines, identified_caps)
+        pad_cost_ratio = _summarize_pad_cost_ratio(
+            full_graph_lines, identified_caps, obs_b_bounds
+        )
 
     # Fallback / legacy combined 2D grid (keeping eager tail separated above
     # cudagraph_limit when FULL observations exist).
@@ -2502,7 +2714,8 @@ def build_cost_surface_2d(
         draft_chain_ms,
         draft_skip_ms,
         has_skip_draft_probes,
-    ) = _fit_draft_curves_1d(part, draft_active_table, max_num_reqs)
+        draft_tok_slope_ms,
+    ) = _fit_draft_curves_1d(part, draft_active_table, max_num_reqs, cudagraph_limit)
     chain_verify = _build_chain_verify_surface(
         part, ref_ctx, ctx_windows, capture_sizes
     )
@@ -2556,5 +2769,7 @@ def build_cost_surface_2d(
         eager_ordinary_grid=eager_ordinary_grid,
         chain_verify=chain_verify,
         draft_chain_ms=draft_chain_ms,
+        draft_tok_slope_ms=draft_tok_slope_ms,
+        prefill_tree_excess_per_pair_ms=part.prefill_tree_excess_per_pair_ms,
         has_skip_draft_probes=has_skip_draft_probes,
     )

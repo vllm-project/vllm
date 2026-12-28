@@ -57,10 +57,10 @@ class StepTimingEvents:
     commit_end: torch.Event = field(default_factory=_timing_event)
     drafter_start: torch.Event = field(default_factory=_timing_event)
     drafter_end: torch.Event = field(default_factory=_timing_event)
-    forward_wall_ms: float = 0.0
-    drafter_wall_ms: float = 0.0
     commit_recorded: bool = False
     committed_tokens: int = 0
+    forward_wall_ms: float = 0.0
+    drafter_wall_ms: float = 0.0
 
 
 class _PendingStepBatch(NamedTuple):
@@ -108,13 +108,13 @@ class StepTimingCollector:
         timed[-1][0].drafter_end.synchronize()
         for ev, batch in timed:
             fwd_ms = ev.forward_start.elapsed_time(ev.forward_end)
+            draft_ms = ev.drafter_start.elapsed_time(ev.drafter_end)
             samples.append(
                 StepTimingSample(
                     fwd_ms if batch.full_cudagraph else max(fwd_ms, ev.forward_wall_ms),
-                    max(
-                        ev.drafter_start.elapsed_time(ev.drafter_end),
-                        ev.drafter_wall_ms,
-                    ),
+                    draft_ms
+                    if batch.draft_full_cudagraph
+                    else max(draft_ms, ev.drafter_wall_ms),
                     batch.num_tokens,
                     batch.num_reqs,
                     batch.full_cudagraph,

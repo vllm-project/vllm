@@ -927,6 +927,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.chain_num_drafts if self.speculator is not None else 0
             ),
             supports_mixed_prefill_tree_verify=self.supports_mixed_prefill_tree_verify,
+            temperature_np=(
+                self.sampler.sampling_states.temperature.np
+                if self.sampler is not None
+                else None
+            ),
         )
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
@@ -1084,10 +1089,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
 
-    def _build_kv_block_zeroer(self) -> KVBlockZeroer:
+    def _build_kv_block_zeroer(self, *, include_draft: bool = False) -> KVBlockZeroer:
         draft_attn_groups = (
             self.speculator.attn_groups
-            if isinstance(self.speculator, DraftModelSpeculator)
+            if include_draft and isinstance(self.speculator, DraftModelSpeculator)
             else []
         )
         return KVBlockZeroer(
@@ -1726,9 +1731,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for b in range(max(start_blk, int(lo)), min(int(hi), committed))
         ]
         if block_ids:
-            (self.kv_block_zeroer or self._build_kv_block_zeroer()).zero_block_ids(
-                block_ids
+            has_draft_attn = isinstance(self.speculator, DraftModelSpeculator) and bool(
+                self.speculator.attn_groups
             )
+            zeroer = (
+                self._build_kv_block_zeroer(include_draft=True)
+                if has_draft_attn
+                else (self.kv_block_zeroer or self._build_kv_block_zeroer())
+            )
+            zeroer.zero_block_ids(block_ids)
 
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
@@ -3381,6 +3392,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if verification_plan is not None
             else num_spec_tokens
         )
+        draft_tokens: torch.Tensor | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             self.speculator.prepare_propose(
@@ -3474,8 +3486,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
-            # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            # not have a speculator (i.e. self.speculator is None). Reuse the local
+            # proposal tensor when neither structured-output async copy nor PP
+            # broadcast needs a fresh unaliased gather allocation.
+            if (
+                draft_tokens is None
+                or input_batch.has_structured_output_reqs
+                or self.pp_handler is not None
+            ):
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :publish_spec_tokens]
             )
@@ -3685,6 +3704,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         decode_slots = input_batch.idx_mapping_np[decode_mask]
         if decode_slots.size == 0:
             return (0, 0)
+        if self.sampler is None:
+            return None
         is_stoch = self.sampler.sampling_states.temperature.np[decode_slots] > 0.0
         n_stoch = int(np.count_nonzero(is_stoch))
         n_greedy = int(decode_slots.size) - n_stoch

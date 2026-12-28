@@ -291,6 +291,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         if dummy_run:
             # Dummy block tables are placeholders: write no context K/V.
             self._context_slot_mappings[:, :num_context].fill_(PAD_SLOT_ID)
+            if num_target_tokens > num_context:
+                # Match live eager spill compute cost when target tokens exceed
+                # the graph's context cap without writing to dummy KV slots.
+                self._precompute_context_kv(
+                    num_context, num_target_tokens, dummy_run=True
+                )
         elif num_target_tokens <= num_context:
             # Rows past the batch keep stale positions but write no K/V.
             self._context_slot_mappings[:, num_target_tokens:num_context].fill_(

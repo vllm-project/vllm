@@ -102,6 +102,7 @@ class DSparkSpeculator(DFlashSpeculator):
         self.hidden_states = torch.zeros(
             self.max_num_tokens, draft_hidden, dtype=self.dtype, device=device
         )
+        self._chain_cumprod_src: torch.Tensor | None = None
 
         self._step_cols = torch.arange(
             self.num_speculative_steps, dtype=torch.int32, device=device
@@ -652,13 +653,24 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.chain_acceptance_estimator is not None
         ):
             assert self._chain_cond_probs is not None
+            cumprod_dst = (
+                self.draft_token_confidence_probs[:num_reqs, :k_chain]
+                if (
+                    self.enable_adaptive_verification
+                    and self.draft_token_confidence_probs is not None
+                )
+                else None
+            )
+            out_cond = self._chain_cond_probs[:num_reqs, :k_chain]
             self.chain_acceptance_estimator.predict_from_probs(
                 confidence,
                 idx_map[:, 0],
-                self._chain_cond_probs[:num_reqs, :k_chain],
+                out_cond,
                 self.temperature,
+                cumprod_out=cumprod_dst,
             )
-            return self._chain_cond_probs[:num_reqs, :k_chain]
+            self._chain_cumprod_src = out_cond if cumprod_dst is not None else None
+            return out_cond
         if confidence is None and self.chain_acceptance_estimator is not None:
             assert self._chain_cond_probs is not None
             return self._chain_cond_probs[:num_reqs, :k_chain]
@@ -681,18 +693,22 @@ class DSparkSpeculator(DFlashSpeculator):
             :, :k_chain
         ]
         out_tokens = self.draft_tokens[:num_reqs, :k_chain]
+        self._chain_cumprod_src = None
         confidence = self._sample_chain_from_staged(
             num_reqs, sample_hidden, idx_map, sample_pos, out_tokens
         )
+        cumprod_fused = confidence is not None and confidence is self._chain_cumprod_src
+        self._chain_cumprod_src = None
         if k_chain < n_tree:
             self.draft_tokens[:num_reqs, k_chain:n_tree].fill_(-1)
         if self.enable_adaptive_verification:
             assert self.draft_token_confidence_probs is not None
             if confidence is not None:
-                _cumulative_product_last_dim(
-                    confidence,
-                    self.draft_token_confidence_probs[:num_reqs, :k_chain],
-                )
+                if not cumprod_fused:
+                    _cumulative_product_last_dim(
+                        confidence,
+                        self.draft_token_confidence_probs[:num_reqs, :k_chain],
+                    )
             elif (
                 self.use_confidence_head or self.chain_acceptance_estimator is not None
             ):

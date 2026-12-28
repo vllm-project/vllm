@@ -66,7 +66,7 @@ def tree_3d_token_cap(
     num_segments: int = 16,
 ) -> int:
     """Uniform FP32 split-KV scratch token cap across GQA/MQA, head_dim, segments."""
-    return (seq_threshold_3d * num_kv_heads * 16 * 16 * 128) // max(
+    return (seq_threshold_3d * num_kv_heads * 64 * 16 * 128) // max(
         1, num_q_heads * num_segments * head_dim_p
     )
 
