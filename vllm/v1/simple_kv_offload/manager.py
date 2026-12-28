@@ -409,6 +409,16 @@ class SimpleCPUOffloadScheduler:
                 hit_length,
                 num_computed_tokens,
             )
+            if self._lazy_mode and self.vllm_config.cache_config.enable_snapshot_cache:
+                # The load takes its GPU blocks before the end-of-step scan.
+                gpu_ids, cpu_ids, *_ = self._prepare_lazy_store_specs(
+                    None, num_load_blocks=len(pin_blocks)
+                )
+                stores = self._pending_finished_stores.setdefault(
+                    request.request_id, TransferMeta([], [])
+                )
+                stores.gpu_block_ids += gpu_ids
+                stores.cpu_block_ids += cpu_ids
             return hit_length, True
         return 0, False
 
@@ -554,7 +564,7 @@ class SimpleCPUOffloadScheduler:
             self._store_event_to_blocks[store_event] = TransferMeta(
                 store_gpu, store_cpu, store_meta
             )
-            if store_req_ids:  # For eager mode only, track req->blocks mapping
+            if store_req_ids and not self._lazy_mode:  # Track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
                 for req_id in store_req_ids:
                     store_state = self._reqs_to_store.get(req_id)
@@ -610,7 +620,7 @@ class SimpleCPUOffloadScheduler:
             return self._prepare_eager_store_specs(scheduler_output)
 
     def _prepare_lazy_store_specs(
-        self, scheduler_output: SchedulerOutput
+        self, scheduler_output: SchedulerOutput | None, num_load_blocks: int = 0
     ) -> tuple[
         list[int],
         list[int],
@@ -641,7 +651,10 @@ class SimpleCPUOffloadScheduler:
                 return [], [], [], None
 
             num_gpu_free = kv_cache_manager.get_num_free_blocks()
-            if (
+            if scheduler_output is None:
+                # Look further, since blocks being copied can't be reused yet.
+                target += 4 * num_load_blocks
+            elif (
                 scheduler_output.scheduled_new_reqs
                 or scheduler_output.finished_req_ids
                 or self._reqs_to_load
