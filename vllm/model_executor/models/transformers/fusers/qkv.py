@@ -10,6 +10,7 @@ from torch import fx, nn
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import QKVParallelLinear
+from vllm.model_executor.models.transformers.fusers.attention import qkv_parallel_group
 from vllm.model_executor.models.transformers.fusers.base import (
     StackedFuser,
     fused_head_size,
@@ -194,6 +195,7 @@ class QKVFuser(StackedFuser):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
+            parallel_group=qkv_parallel_group(module),
             disable_tp=not shard_merged(prefix, names, self.o_name, tp_plan),
         )
         logger.debug(
