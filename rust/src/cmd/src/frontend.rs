@@ -4,7 +4,6 @@
 //! The serving commands of `vllm-rs`: `frontend`, `serve` and `render`.
 
 mod cli;
-mod dry_run;
 
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -24,6 +23,7 @@ use self::cli::{
 };
 pub use self::cli::{FrontendCommand, ListenerArgs, ServerArgs, StructuredOutputsConfig};
 use crate::process::{execute, raise_nofile_limit, shutdown_signal};
+use crate::verdict;
 
 /// Reason that caused a managed `serve` session to stop.
 #[derive(Debug)]
@@ -70,7 +70,7 @@ async fn run_frontend(args: FrontendArgs) -> Result<()> {
             // the check itself broke.
             Err(error @ ArgsJsonError::Malformed(_)) => return Err(error.into()),
         };
-        return dry_run::report(outcome);
+        return verdict::report(outcome);
     }
     args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
 }

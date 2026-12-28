@@ -41,6 +41,15 @@ pub fn prepare_process() {
     }
 }
 
+/// Check the arguments of the online serving benchmark without running it: no
+/// files are read and no requests are sent.
+pub fn check(args: &BenchServeArgs) -> anyhow::Result<()> {
+    if args.compare.is_none() {
+        BenchConfig::from_args(args)?;
+    }
+    Ok(())
+}
+
 /// Run the online serving benchmark.
 pub async fn run(args: BenchServeArgs) -> anyhow::Result<()> {
     // --- Compare mode: no server needed, just diff two JSON files ---
