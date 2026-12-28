@@ -55,8 +55,8 @@ Subscribers detect loss as a gap in sequence numbers. A sequence number that goe
 If `replay_endpoint` is set, a ZeroMQ ROUTER socket serves the most recent `buffer_steps` batches:
 
 - **Request.** Send an empty delimiter frame followed by the first wanted sequence number, as an 8-byte big-endian unsigned integer. Use a DEALER socket: a REQ socket accepts only the first message of the reply.
-- **Reply.** The publisher sends the retained batches with sequence numbers at or above the requested one, oldest first. Each uses the same three frames as live messages.
-- **End marker.** The reply ends with an empty topic frame, a sequence frame holding -1 as an 8-byte big-endian *signed* integer (`0xFFFFFFFFFFFFFFFF`), and an empty payload.
+- **Reply.** The publisher sends the retained batches with sequence numbers at or above the requested one, oldest first. Each arrives as an empty delimiter frame followed by the same three frames as live messages.
+- **End marker.** The reply ends with an empty delimiter frame, an empty topic frame, a sequence frame holding -1 as an 8-byte big-endian *signed* integer (`0xFFFFFFFFFFFFFFFF`), and an empty payload.
 
 If the first replayed batch is newer than the requested one, the missing batches are gone. The subscriber then drops what it holds for that publisher and rebuilds from the events that follow.
 
@@ -165,7 +165,7 @@ How hashes are grouped into events is unspecified. An emitter can send one event
 
 - when a freed block is reallocated for new data (freeing a block alone emits nothing);
 - when a [partial block](#partial-blocks) is replaced or promoted to a full block;
-- when a failed KV load or a fault-tolerance check invalidates the block. Failed loads that are recomputed keep their blocks.
+- when a failed synchronous KV load or a fault-tolerance check invalidates the block. The scheduler evicts the failed block and the blocks after it in the request before it applies `kv_load_failure_policy`, so the removal fires under `recompute` as well as `fail`. Blocks of a failed asynchronous load were never announced, so they have no removal.
 
 Every announced copy is withdrawn exactly once when it leaves the prefix cache, unless an `AllBlocksCleared` covers it.
 
@@ -176,6 +176,8 @@ Every announced copy is withdrawn exactly once when it leaves the prefix cache, 
 The event carries no scope. Consumers drop the `GPU` entries reported by that publisher and DP rank and keep the entries of other tiers, as [snapshots](#how-a-snapshot-is-built) do. Later removals for hashes they no longer hold are no-ops.
 
 Not every source is reset with the GPU pool, and not every source emits the event; see [Event sources](#event-sources). A tier that keeps its copies through a reset does not announce them again.
+
+A reset that includes the connector clears the `OffloadingConnector` CPU tier and the `UMBPStoreConnector` store without an event of any kind. A consumer keeps their `CPU` entries although the copies are gone.
 
 ### Reuse reports
 
@@ -223,10 +225,10 @@ Sources differ in what they emit besides `BlockStored`:
 | GPU prefix cache | `GPU` | yes | yes | Sets `session_id`. |
 | HiSparse host pool | `CPU` | yes | yes | Reset together with the GPU pool, and emits its own event. |
 | `SimpleCPUOffloadConnector` | `CPU`, or `STORAGE` in disk mode | yes | when the reset includes the connector | Sets `locality` to `LOCAL`. |
-| `OffloadingConnector` CPU tier | `CPU` | yes | no | Hash-only stores unless `self_describing_kv_events` is enabled. Leaves `extra_keys` unset. |
+| `OffloadingConnector` CPU tier | `CPU` | yes | no | Hash-only stores unless `self_describing_kv_events` is enabled. Leaves `extra_keys` unset. A reset that includes the connector clears the tier without an event. |
 | `OffloadingConnector` FS and OBJ tiers | `STORAGE` | no | no | Emit only with the tier's `enable_kv_events`. Set `locality` when the tier configures it. |
 | `OffloadingConnector` KVCR tier | `CPU` or `STORAGE` | yes | no | Sets `ownership` to `kvcr`. |
-| `UMBPStoreConnector` | `CPU` | yes | no | Sets `locality` to `LOCAL`. Leaves `lora_id` and `lora_name` unset. Announces no new store once it tracks `kv_event_max_objects` copies. |
+| `UMBPStoreConnector` | `CPU` | yes | no | Sets `locality` to `LOCAL`. Leaves `lora_id` and `lora_name` unset. Announces no new store once it tracks `kv_event_max_objects` copies. A reset that includes the connector clears the store without an event. |
 | `MooncakeStoreConnector` | `cpu` | no | no | Leaves `lora_id` and `lora_name` unset. |
 | `LMCacheConnectorV1` | set by LMCache | no | no | LMCache defines the hashes, block size and medium. |
 | `FlexKVConnectorV1` | set by FlexKV | set by FlexKV | set by FlexKV | Events come from the FlexKV library. |
@@ -411,7 +413,7 @@ Hash inputs tag each extra key with its source. Events publish them untagged:
 
 | Source | Hash input | `extra_keys` entry |
 | --- | --- | --- |
-| LoRA | `("lora", name, path)` | `name` |
+| LoRA | `("lora", name, path)`, followed by `lora_version` when the request sets it | `name` |
 | Multimodal input | `("mm", identifier, offset)` | `[identifier, offset]` |
 | Cache salt, first block only | `("cache_salt", salt)` | `salt` |
 | Prompt embeddings | `("prompt_embeds", digest)` | `digest` |
@@ -420,12 +422,12 @@ Hash inputs tag each extra key with its source. Events publish them untagged:
 
 With EAGLE-style speculative decoding, the drafter's KV at the end of a block depends on the `L` tokens that follow it, so each hash covers those tokens as well. The extra keys in the hash input become `(extra_keys, *lookahead_tokens)`, and `lookahead_token_ids` publishes those tokens for each hash.
 
-Lookahead hashes are on by default for the methods that need them. `disable_lookahead_block_hashes` in `--speculative-config` turns them off, and servers with different settings produce different hashes for the same tokens.
+Lookahead hashes are always on for the methods that need them.
 
 ### Recomputing hashes from events
 
 - Integer hashes are truncated, so a consumer that reproduces the chain recomputes it from tokens and cannot continue from a published parent.
-- The adapter path is not published, so hashes of LoRA blocks cannot be reproduced from events.
+- The adapter path and `lora_version` are not published, so hashes of LoRA blocks cannot be reproduced from events.
 - The hashing block size is not published. For a group whose block spans several hashing units, `extra_keys` describe the whole block.
 
 ## Compatibility
