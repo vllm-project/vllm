@@ -682,6 +682,11 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
+    "Qwen3_5MoeTextModel": _HfExamplesInfo(
+        "vllm/Qwen3.5-35B-A3B-text-only",
+        max_model_len=4096,
+        hf_overrides={"architectures": ["Qwen3_5MoeTextModel"]},
+    ),
     "Qwen3_5TextModel": _HfExamplesInfo(
         "buddhist-nlp/mitra-qwen35-2b-embedder-sentence-alignment"
     ),
