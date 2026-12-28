@@ -84,6 +84,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         self.use_custom_allreduce = use_custom_allreduce
+        self._suspended_context_backend: torch.distributed.ProcessGroupNCCL | None = (
+            None
+        )
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
@@ -990,17 +993,55 @@ class CudaCommunicator(DeviceCommunicatorBase):
         bd = ctx.batch_descriptor
         return bd is not None and bd.uniform
 
+    def _active_context_backend(self):
+        # Context gathers and broadcasts use c10d independently of PyNCCL.
+        if (
+            self.unique_name.partition(":")[0] not in ("dcp", "pcp")
+            or not current_platform.is_cuda()
+            or self._suspended_context_backend is not None
+        ):
+            return None
+
+        # Probing a lazy group must not initialize it. Agree over Gloo before
+        # any rank enters the collective suspend call.
+        backend = None
+        state = "unsupported"
+        if self.device_group is not None:
+            backend = self.device_group._get_backend(self.device)
+            if isinstance(backend, torch.distributed.ProcessGroupNCCL) and callable(
+                getattr(backend, "_is_initialized", None)
+            ):
+                if not backend._is_initialized():
+                    state = "idle"
+                elif callable(getattr(backend, "suspend", None)) and callable(
+                    getattr(backend, "resume", None)
+                ):
+                    state = "active"
+
+        states = [None] * self.world_size
+        torch.distributed.all_gather_object(states, state, group=self.cpu_group)
+        if state == "unsupported" or any(s != state for s in states):
+            raise RuntimeError(f"Cannot suspend NCCL for {self.unique_name}: {states}")
+        return backend if state == "active" else None
+
     def suspend(self) -> None:
         from .flashinfer_all_reduce import checkpoint_prepare_fi_ar_workspaces
 
+        context_backend = self._active_context_backend()
         # FlashInfer AR syncs over the gloo cpu_group, so order vs. NCCL is free.
         checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
         if self.pynccl_comm is not None:
             self.pynccl_comm.suspend()
+        if context_backend is not None:
+            context_backend.suspend()
+            self._suspended_context_backend = context_backend
 
     def resume(self) -> None:
         from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
 
+        if self._suspended_context_backend is not None:
+            self._suspended_context_backend.resume()
+            self._suspended_context_backend = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.resume()
         checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
