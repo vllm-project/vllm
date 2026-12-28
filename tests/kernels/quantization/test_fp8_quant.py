@@ -8,7 +8,6 @@ import vllm._custom_ops as ops
 from tests.kernels.quant_utils import (
     FP8_DTYPE,
     as_float32_tensor,
-    get_fp8_min_max,
     ref_dynamic_per_tensor_fp8_quant,
     ref_dynamic_per_token_quant,
 )
