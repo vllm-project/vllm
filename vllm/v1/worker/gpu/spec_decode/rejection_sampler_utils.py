@@ -1102,13 +1102,14 @@ def _compute_target_argmax_from_logits(
         other=float("-inf"),
     )
     local_max = tl.where(local_max != local_max, float("-inf"), local_max)
-    block_start = tl.argmax(local_max, axis=0).to(tl.int64) * VOCAB_BLOCK_SIZE
+    block_start = tl.argmax(local_max, axis=0) * VOCAB_BLOCK_SIZE
+    target_row_ptr = target_logits_ptr + logit_idx * target_logits_stride
     best_logit = tl.full((), float("-inf"), tl.float32)
     best_token = block_start
     for offset in range(0, VOCAB_BLOCK_SIZE, CHUNK_SIZE):
         tokens = block_start + offset + tl.arange(0, CHUNK_SIZE)
         logits = tl.load(
-            target_logits_ptr + logit_idx * target_logits_stride + tokens,
+            target_row_ptr + tokens,
             mask=tokens < vocab_size,
             other=float("-inf"),
         ).to(tl.float32)
@@ -1118,7 +1119,7 @@ def _compute_target_argmax_from_logits(
             chunk_max > best_logit, block_start + offset + chunk_argmax, best_token
         )
         best_logit = tl.maximum(best_logit, chunk_max)
-    return best_token
+    return best_token.to(tl.int64)
 
 
 @triton.jit
@@ -1143,10 +1144,10 @@ def _insert_resampled_kernel(
     draft_sampled_ptr,
     # [max_num_reqs]
     temp_ptr,
-    # [num_logits, V]
+    # [num_logits, V], None unless SYNTHETIC_MODE and HAS_DRAFT_LOGITS
     target_logits_ptr,
     target_logits_stride,
-    # [num_logits, num_blocks]
+    # [num_logits, num_blocks], None unless SYNTHETIC_MODE and HAS_DRAFT_LOGITS
     target_local_max_ptr,
     target_local_max_stride,
     vocab_size,
@@ -1232,7 +1233,7 @@ def _insert_resampled_kernel(
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         VOCAB_BLOCK_SIZE,
-                        CHUNK_SIZE=1024,
+                        CHUNK_SIZE=256,
                     )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
@@ -1576,7 +1577,10 @@ def rejection_sample(
         draft_temp_ptr=draft_temperature,
     )
 
-    # Insert the resampled tokens into the output sampled.
+    # Insert the resampled tokens into the output sampled. Pass the target logits
+    # only if the kernel can read them, so that their dtype and alignment do not
+    # add kernel specializations.
+    needs_target_recovery = synthetic_conditional_rates is not None and has_draft_logits
     _insert_resampled_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -1590,10 +1594,10 @@ def rejection_sample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
-        target_logits,
-        target_logits.stride(0),
-        target_local_max,
-        target_local_max.stride(0),
+        target_logits if needs_target_recovery else None,
+        target_logits.stride(0) if needs_target_recovery else 0,
+        target_local_max if needs_target_recovery else None,
+        target_local_max.stride(0) if needs_target_recovery else 0,
         vocab_size,
         vocab_num_blocks,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,

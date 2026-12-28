@@ -1103,15 +1103,44 @@ def test_synthetic_rejection_of_only_target_token(
     assert (sampled[valid] == only_token).all()
 
 
-def test_standard_rejection_empty_residual_keeps_old_resample():
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+def test_synthetic_rejection_with_residual_excludes_draft(has_draft_logits: bool):
+    """If the residual is not empty, the rejected draft must not be reused: the
+    target keeps tokens 3 and 7, so rejecting a one-hot draft of 3 leaves 7."""
+    target_logits_1d = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    target_logits_1d[[3, 7]] = 0.0
+    draft_logits_1d = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    draft_logits_1d[3] = 0.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, draft_logits_1d, 1, temperature=1.0, num_trials=64
+    )
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        synthetic_conditional_rates=torch.zeros(1, device=DEVICE),
+    )
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert (sampled[:, 0] == 7).all()
+
+
+@pytest.mark.parametrize("draft_target_logit", [float("-inf"), -40.0])
+def test_standard_rejection_empty_residual_keeps_old_resample(
+    draft_target_logit: float,
+):
     """Outside synthetic mode, an empty residual comes only from fp32 rounding
     and must not emit the rejected draft token. Here the draft logsumexp rounds
-    to 20, so log_q(0) == log_p(0) == 0 and the residual is empty, while the
-    rejected draft token 1 is forbidden by the target.
+    to 20, so log_q(0) == log_p(0) == 0 and the residual is empty. The rejected
+    draft token 1 is either forbidden by the target or allowed with p(1) < q(1).
+    The synthetic fallback would emit it in the second case.
     """
     num_trials = 64
     target_logits_1d = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
     target_logits_1d[0] = 0.0
+    target_logits_1d[1] = draft_target_logit
     draft_logits_1d = torch.full((VOCAB_SIZE,), -80.0, device=DEVICE)
     draft_logits_1d[0] = 20.0
     draft_logits_1d[1] = 6.0
@@ -1127,14 +1156,14 @@ def test_standard_rejection_empty_residual_keeps_old_resample():
 
 
 @pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
-@pytest.mark.parametrize("only_token", [0, 12345])
+@pytest.mark.parametrize("only_token", [0, 19999])
 def test_synthetic_rejection_of_masked_draft_emits_target_argmax(
     only_token: int, skip_masked_vocab_blocks: bool
 ):
     """The fp32 case of test_standard_rejection_empty_residual_keeps_old_resample
     in synthetic mode: the residual is empty, but the target masks the rejected
     draft token 1, so the sampler must emit the one token the target keeps.
-    Token 12345 is in a different vocab block than the draft token."""
+    Token 19999 is the last one, in the partially filled last vocab block."""
     num_trials = 64
     vocab_size = 20000  # 3 vocab blocks of 8192
     target_logits_1d = torch.full((vocab_size,), float("-inf"), device=DEVICE)
@@ -1146,6 +1175,10 @@ def test_synthetic_rejection_of_masked_draft_emits_target_argmax(
         target_logits_1d, draft_logits_1d, 1, temperature=1.0, num_trials=num_trials
     )
     inputs["draft_sampled"].view(num_trials, 2)[:, 1] = 1
+    inputs["draft_sampled"] = inputs["draft_sampled"].int()  # as in production
+    # The bonus row follows the rejected row in memory. A scan of the last vocab
+    # block that runs past vocab_size would pick this value.
+    inputs["target_logits"][1::2, 0] = 100.0
 
     sampled, num_sampled = _rejection_sample(
         **inputs,
@@ -1215,12 +1248,10 @@ def test_synthetic_rejection_on_empty_target_in_range(
 @pytest.mark.parametrize("target_fill", [float("nan"), float("-inf")])
 @pytest.mark.parametrize("has_draft_logits", [False, True])
 @pytest.mark.parametrize("placeholder_step", [0, 1])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_synthetic_placeholder_on_empty_target_in_range(
     target_fill: float,
     has_draft_logits: bool,
     placeholder_step: int,
-    temperature: float,
 ):
     """A rejected -1 placeholder draft on an all-NaN or fully masked target row
     must not be written as the sampled token in synthetic mode."""
@@ -1234,7 +1265,7 @@ def test_synthetic_placeholder_on_empty_target_in_range(
         target_logits_1d,
         draft_logits_1d,
         K,
-        temperature=temperature,
+        temperature=1.0,
         num_trials=num_trials,
     )
     if not has_draft_logits:

@@ -231,6 +231,7 @@ def test_synthetic_rejection_keeps_only_top_p_token(
     ) as runner:
         llm = runner.llm
         [token] = llm.get_tokenizer().encode(" fox", add_special_tokens=False)
+        assert token != 0  # 0 is what an empty residual used to yield.
         params = SamplingParams(
             temperature=1.0,
             top_p=1e-6,
