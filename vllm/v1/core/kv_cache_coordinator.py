@@ -375,7 +375,7 @@ class KVCacheCoordinator(ABC):
     def emit_cached_block_events(
         self,
         request: Request,
-        computed_blocks: tuple[list[KVCacheBlock], ...],
+        computed_blocks: tuple[Sequence[KVCacheBlock], ...],
         num_computed_tokens: int | None = None,
     ) -> None:
         for group_idx, group_blocks in enumerate(computed_blocks):

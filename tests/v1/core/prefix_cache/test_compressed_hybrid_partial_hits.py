@@ -14,6 +14,7 @@ from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
@@ -632,6 +633,7 @@ def test_admission_rechecks_a_shorter_partial_hit():
 
 def test_cold_miss_short_circuits_without_losing_junction_learning():
     manager = build_manager(make_ascend_dsv4_kv_config())
+    assert isinstance(manager.coordinator, HybridKVCacheCoordinator)
     assert manager.coordinator._can_short_circuit_miss is True
 
     # Pure cold miss on an empty cache stops after the first group's miss.
