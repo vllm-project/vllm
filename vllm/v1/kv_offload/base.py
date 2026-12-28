@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Generic,
     NamedTuple,
     NewType,
     Protocol,
@@ -19,6 +20,7 @@ from typing import (
 
 import numpy as np
 import torch
+from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -211,6 +213,9 @@ class LoadStoreSpec:
     """
 
 
+_LoadStoreSpecT = TypeVar("_LoadStoreSpecT", bound=LoadStoreSpec, default=LoadStoreSpec)
+
+
 @runtime_checkable
 class SupportsChunkSelection(Protocol):
     """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
@@ -219,11 +224,11 @@ class SupportsChunkSelection(Protocol):
 
 
 @dataclass(slots=True)
-class PrepareStoreOutput:
+class PrepareStoreOutput(Generic[_LoadStoreSpecT]):
     # Accepted keys in offered order. When store_spec implements
     # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
-    store_spec: LoadStoreSpec
+    store_spec: _LoadStoreSpecT
     evicted_keys: list[OffloadKey]
     # Offered keys to offer again because the manager had no room. Within a
     # group (get_offload_group_idx), they are the offered keys from the first

@@ -349,7 +349,7 @@ def test_swa_offload_window_covers_unaligned_hit(
             prefix_cache_retention_interval=None,
             prefix_match_unit=None,
         ),
-        parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(world_size=1, max_dcp_size=1),
     )
     sched = OffloadingConnectorScheduler(
         spec,
@@ -438,6 +438,238 @@ def test_swa_offload_window_covers_unaligned_hit(
     if needs_left:
         assert {left_key, swa[end - 1]} <= set(job.keys)
     manager.complete_load(job.keys, state.make_req_context())
+
+
+def _chunked_local_groups() -> list[KVCacheGroup]:
+    """Full attention plus Llama 4 style chunked local attention, with 16-token
+    blocks and 64-token attention chunks."""
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    return [
+        make_kv_cache_group(["full"], attention),
+        make_kv_cache_group(
+            ["local"],
+            ChunkedLocalAttentionManager.layer_config(
+                attention, attention_chunk_size=64
+            ),
+        ),
+    ]
+
+
+def _chunked_local_tier(
+    blocks_per_chunk: int = 1, num_cpu_chunks: int = 64
+) -> tuple[CPUOffloadingManager, Callable[[], OffloadingConnectorScheduler]]:
+    """A CPU tier of num_cpu_chunks chunks for _chunked_local_groups(), and a
+    factory of schedulers that share it."""
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "blocks_per_chunk": blocks_per_chunk,
+            # A chunk of these one-head layers fits in one aligned page.
+            "cpu_bytes_to_use": num_cpu_chunks * CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+        },
+    )
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=64, kv_cache_tensors=[], kv_cache_groups=_chunked_local_groups()
+        )
+    )
+    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
+    assert spec.num_chunks == num_cpu_chunks
+    manager = spec.get_manager(None)
+    assert isinstance(manager, CPUOffloadingManager)
+    return manager, lambda: OffloadingConnectorScheduler(spec, config, kv_config)
+
+
+def _chunked_local_request(
+    scheduler: OffloadingConnectorScheduler, num_tokens: int, blocks_per_chunk: int = 1
+) -> tuple[Request, list[OffloadKey], list[OffloadKey]]:
+    """Admit a prompt of num_tokens + 1 equal tokens, so a hit can reach
+    num_tokens and all such requests share a prefix. Also returns the keys of
+    its full and chunked-local chunks."""
+    request = create_request(
+        num_tokens=num_tokens + 1, common_prefix_len=num_tokens + 1, block_size=16
+    )
+    scheduler.on_new_request(request)
+    hashes = request.block_hashes[blocks_per_chunk - 1 :: blocks_per_chunk]
+    full, local = ([make_offload_key(h, group) for h in hashes] for group in (0, 1))
+    return request, full, local
+
+
+def _store_chunks(
+    manager: CPUOffloadingManager,
+    *runs: tuple[list[OffloadKey], int],
+    tokens_per_chunk: int = 16,
+) -> None:
+    """Store runs of one group's keys, each run starting at a chunk index."""
+    positions = {
+        key: (start + i + 1) * tokens_per_chunk
+        for keys, start in runs
+        for i, key in enumerate(keys)
+    }
+    keys = list(positions)
+    producer = ReqContext("producer")
+    store = manager.prepare_store(
+        keys,
+        [positions[key] for key in keys],
+        producer,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert store is not None and not store.evicted_keys
+    manager.complete_store(
+        store.keys_to_store,
+        [positions[key] for key in store.keys_to_store],
+        producer,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+
+def _chunked_local_load_keys(
+    scheduler: OffloadingConnectorScheduler, request: Request, num_tokens: int
+) -> tuple[OffloadKey, ...]:
+    """Allocate the hit with the real block managers; return the load's keys."""
+    pool = BlockPool(64, enable_caching=True, hash_block_size=16)
+    managers = [
+        group.manager_cls(
+            group,
+            block_pool=pool,
+            enable_caching=True,
+            kv_cache_group_id=i,
+            scheduler_block_size=16,
+        )
+        for i, group in enumerate(_chunked_local_groups())
+    ]
+    for m in managers:
+        m.add_local_computed_blocks(request.request_id, [], 0, num_tokens)
+    for m in managers:
+        m.allocate_external_computed_blocks(request.request_id, 0, num_tokens)
+    blocks = KVCacheBlocks(tuple(m.req_to_blocks[request.request_id] for m in managers))
+    scheduler.update_state_after_alloc(request, blocks, num_tokens)
+    [job] = scheduler._job_statuses.values()
+    return job.keys
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
+@pytest.mark.parametrize("num_tokens", [64, 96, 128, 160, 192])
+def test_chunked_local_commit_names_only_the_chunks_the_load_reads(
+    blocks_per_chunk, num_tokens
+):
+    """The allocator nulls the blocks before the attention chunk that holds the
+    next token, so the load never reads their chunks. The commit must not name
+    them either, or a manager that pins the commit holds them for nothing."""
+    manager, new_scheduler = _chunked_local_tier(blocks_per_chunk)
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(
+        scheduler, num_tokens, blocks_per_chunk
+    )
+    _store_chunks(
+        manager, (full, 0), (local, 0), tokens_per_chunk=16 * blocks_per_chunk
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (num_tokens, True)
+    attention_chunk = local[num_tokens // 64 * 64 // (16 * blocks_per_chunk) :]
+    committed = set(scheduler._req_status[request.request_id].load_sources)
+    assert committed == set(full + attention_chunk)
+    load_keys = _chunked_local_load_keys(scheduler, request, num_tokens)
+    assert set(load_keys) == committed
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_chunked_local_load_window_starts_at_the_attention_chunk(blocks_per_chunk):
+    _, new_scheduler = _chunked_local_tier(blocks_per_chunk)
+    window = new_scheduler().config.kv_group_configs[1].load_window_size_in_chunks
+    if blocks_per_chunk == 1:
+        # 64-token attention chunks over 16-token offload chunks
+        assert [window(n) for n in (64, 65, 80, 96, 127, 128)] == [0, 1, 1, 2, 4, 0]
+    else:
+        # 48-token offload chunks: 64 and 128 fall inside a chunk
+        assert [window(n) for n in (64, 96, 128, 129, 144)] == [0, 1, 0, 1, 1]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("before", ["missing", "pending"])
+def test_chunked_local_lookup_skips_chunks_before_the_attention_chunk(before):
+    """Only the attention chunk being read decides a chunked-local hit."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 96)
+    # A 96-token hit reads the attention chunk local[4:6].
+    _store_chunks(manager, (full, 0), (local[4:], 4))
+    if before == "pending":
+        store = manager.prepare_store(
+            local[:4],
+            [16, 32, 48, 64],
+            ReqContext("producer"),
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+        assert store is not None
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert set(committed) == set(full + local[4:])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_local_stored", [0, 4])
+def test_chunked_local_lookup_on_an_attention_chunk_boundary_needs_no_chunks(
+    num_local_stored,
+):
+    """A hit that ends on an attention chunk boundary reads no chunked-local
+    chunk, so its zero load window is a full hit whatever the tier holds."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 128)
+    # Nothing of the local group, or only its first attention chunk local[:4].
+    _store_chunks(manager, (full, 0), (local[:num_local_stored], 0))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert set(committed) == set(full)
+    load_keys = _chunked_local_load_keys(scheduler, request, 128)
+    assert set(load_keys) == set(full)
+
+
+@pytest.mark.cpu_test
+def test_chunked_local_hit_survives_eviction_of_unread_chunks():
+    """A load refreshes only the chunks it reads, so the CPU tier evicts the
+    chunks before the attention chunk first. The next lookup of the same
+    prefix must not need them."""
+    # Room for exactly the 12 chunks of a 96-token prefix.
+    manager, new_scheduler = _chunked_local_tier(num_cpu_chunks=12)
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 96)
+    _store_chunks(manager, (full, 0), (local, 0))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
+    load_keys = _chunked_local_load_keys(scheduler, request, 96)
+    assert set(load_keys) == set(full + local[4:])
+    context = scheduler._req_status[request.request_id].make_req_context()
+    manager.complete_load(load_keys, context)
+
+    other = ReqContext("other")
+    positions = {make_offload_key(f"x{i}".encode(), 0): 16 * (i + 1) for i in range(4)}
+    store = manager.prepare_store(
+        list(positions),
+        list(positions.values()),
+        other,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert store is not None and set(store.evicted_keys) == set(local[:4])
+    manager.complete_store(
+        store.keys_to_store,
+        [positions[key] for key in store.keys_to_store],
+        other,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+    # A new scheduler: the first one still counts its load as in flight.
+    scheduler = new_scheduler()
+    request, _, _ = _chunked_local_request(scheduler, 96)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
 
 
 def _make_partial_tail_scheduler(
@@ -3881,6 +4113,44 @@ def test_cache_reset_without_in_flight_jobs_holds_nothing():
         assert scheduler.reset_prefix_cache(reset_connector=True)
 
         assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
+def test_tiering_on_preemption_cascades_to_secondary(tmp_path, monkeypatch):
+    """Tiering preemption spills cascade to secondary with no eager stores."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}],
+        num_blocks=16,
+        model=str(model),
+        store_trigger="on_preemption",
+    )
+    try:
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+        req = create_request(request_id=0, num_tokens=8, block_size=4)
+        scheduler.add_request(req)
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and not meta.store_jobs
+        scheduler.update_from_output(out, create_model_runner_output([req]))
+
+        pool = scheduler.kv_cache_manager.block_pool
+        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        try:
+            out = scheduler.schedule()
+            assert out.preempted_req_ids == {req.request_id}
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+            _report_jobs(scheduler, out, set(meta.store_jobs))
+            assert len(secondary.chunks) == 2
+        finally:
+            pool.free_blocks(held)
     finally:
         scheduler.shutdown()
 
@@ -11688,6 +11958,80 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
                 break
         assert followup.is_finished()
         assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
+    """A KV-pressure preemption must not discard the recovered finish checkpoint."""
+    engine = _make_sparse_mamba_offload_engine(num_blocks=16)
+    try:
+        producer = create_request(num_tokens=52, block_size=16, max_tokens=56)
+        engine.add_request(producer)
+        for _ in range(16):
+            step = engine.schedule()
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            engine.update_from_output(
+                step, _sparse_mamba_runner_output(producer, meta.store_jobs)
+            )
+            if producer.num_computed_tokens == 64:
+                break
+        assert producer.num_computed_tokens == 64
+
+        pool = engine.kv_cache_manager.block_pool
+        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        try:
+            preempt = engine.schedule()
+            assert preempt.preempted_req_ids == {producer.request_id}
+            preempt_meta = preempt.kv_connector_metadata
+            assert isinstance(preempt_meta, OffloadingConnectorMetadata)
+            _report_jobs(engine, preempt, set(preempt_meta.store_jobs))
+        finally:
+            pool.free_blocks(held)
+
+        for _ in range(64):
+            step = engine.schedule()
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            if producer.request_id in step.num_scheduled_tokens:
+                result = _sparse_mamba_runner_output(producer, meta.store_jobs)
+            else:
+                result = create_model_runner_output(
+                    [],
+                    finished_recving={job.req_id for job in meta.load_jobs.values()},
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(
+                            [*meta.store_jobs, *meta.load_jobs], 1
+                        ),
+                    ),
+                )
+            engine.update_from_output(step, result)
+            if producer.is_finished():
+                break
+        assert producer.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert producer.num_preemptions == 1
+        assert producer.num_computed_tokens == 107
+
+        sources = pool.get_cached_block(producer.block_hashes[5], [1])
+        assert sources is not None
+        [source] = sources
+        finish = engine.schedule()
+        finish_meta = finish.kv_connector_metadata
+        assert isinstance(finish_meta, OffloadingConnectorMetadata)
+        jobs = finish_meta.store_jobs
+        assert any(
+            isinstance(job.src_spec, GPULoadStoreSpec)
+            and job.src_spec.block_ids.tolist() == [source.block_id]
+            for job in jobs.values()
+        )
+        _report_jobs(engine, finish, set(jobs))
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        key = make_offload_key(producer.block_hashes[5], 1)
+        assert manager.lookup([key], ReqContext(req_id="probe"))[0] is LookupResult.HIT
     finally:
         engine.shutdown()
 
