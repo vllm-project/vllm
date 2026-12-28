@@ -4,7 +4,6 @@
 import string
 from collections.abc import Sequence
 from typing import cast
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -12,7 +11,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 from vllm.reasoning.k2_horizon_reasoning_parser import K2HorizonReasoningParser
-from vllm.renderers import BaseRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import TokenizerLike
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -91,11 +90,10 @@ def test_reasoning_effort_precedence_and_default():
         reasoning_effort="medium",
         chat_template_kwargs={"reasoning_effort": "low"},
     )
-    resolved_kwargs = BaseRenderer.resolve_chat_params(
-        MagicMock(chat_template_config=None),
-        request.build_chat_params(),
-        template_kwargs={"reasoning_effort": "high"},
-    ).chat_template_kwargs
+    config = ChatTemplateConfig(
+        default_chat_template_kwargs={"reasoning_effort": "high"}
+    )
+    resolved_kwargs = request.build_chat_params().resolve(config).chat_template_kwargs
 
     parser = K2HorizonReasoningParser(
         tokenizer,

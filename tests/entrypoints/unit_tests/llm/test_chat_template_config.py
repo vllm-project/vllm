@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from vllm.renderers import ChatParams
+from vllm.renderers import RawChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
@@ -26,12 +26,12 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
         assert runner.llm.chat_template == template.read_text(encoding="utf-8")
         mm_kwargs = {"fps": None, "num_frames": 16, "detail": "auto"}
         resolved = runner.llm.renderer.resolve_chat_params(
-            ChatParams(mm_processor_kwargs=mm_kwargs.copy())
+            RawChatParams(mm_processor_kwargs=mm_kwargs.copy())
         )
         assert resolved.mm_processor_kwargs == mm_kwargs
         renderer = runner.llm.renderer
         chat_params = renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs={"tokenize": True})
+            RawChatParams(chat_template_kwargs={"tokenize": True})
         )
         _, (rendered,) = renderer.render_chat([messages], chat_params)
         assert rendered["prompt"] == "Hi default"

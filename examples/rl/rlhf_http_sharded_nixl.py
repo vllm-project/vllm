@@ -38,13 +38,7 @@ import sys
 import time
 
 import torch
-from rdt_vllm_serve import (
-    http_generate,
-    pause_generation,
-    resume_generation,
-    shutdown_server,
-    wait_for_server,
-)
+from rdt_vllm_serve import http_generate, shutdown_server, wait_for_server
 from rdt_weight_source import CheckpointNameSource
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -113,12 +107,10 @@ def generate() -> list[str]:
 
 
 def sync(engine, label: str) -> None:
-    """One weight sync with generation paused around it."""
-    pause_generation(VLLM_ENDPOINT)
+    """One weight sync; `send_weights` pauses generation around it."""
     t0 = time.perf_counter()
     engine.send_weights()
     print(f"[sync] {label} took {time.perf_counter() - t0:.3f}s", flush=True)
-    resume_generation(VLLM_ENDPOINT)
 
 
 def show(label: str, outputs: list[str]) -> None:

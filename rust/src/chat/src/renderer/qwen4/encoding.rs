@@ -15,7 +15,9 @@ use super::super::tool_reference::run_schema_lines;
 use super::super::{MediaPartSource, tool_call_arguments_or_empty};
 use crate::error::{Result, invalid_chat_template_kwargs, invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, OperatorText, ResolvedToolContext,
+};
 use crate::{
     AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue, Error,
 };
@@ -200,7 +202,9 @@ pub(super) fn render_request_with_media_order(
     let last_user = messages
         .iter()
         .rposition(|item| matches!(item.message, ChatMessage::User { .. }));
-    let tools = request.initial_tools();
+    // Qwen4 has no form for tools declared at a message, so they are listed
+    // up front with the request's.
+    let tools = request.listed_tools();
     let tool_context = &request.tool_context;
     let mut out = Qwen4TokenWriter::new(tokenizer);
 
@@ -213,8 +217,16 @@ pub(super) fn render_request_with_media_order(
     )?;
     for (normalized_index, item) in messages.iter().enumerate() {
         match item.message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { content }
+            | ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text: Some(OperatorText { content, .. }),
+                ..
+            } => {
                 render_system(&mut out, tool_context, content, item.message_index, &[])?;
+            }
+            ChatMessage::ToolDeclaration { text: None, .. } => {
+                unreachable!("`normalize_messages` skips it")
             }
             ChatMessage::User { content } => {
                 out.control(&format!("{IM_START}user\n"))?;
@@ -255,6 +267,10 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
     let mut index = 0;
     while index < request.messages.len() {
         let message = &request.messages[index];
+        if message.only_declares_tools() {
+            index += 1;
+            continue;
+        }
         if let ChatMessage::Assistant { content } = message {
             id_index = HashMap::new();
             for (position, call) in content.tool_calls().enumerate() {
@@ -280,6 +296,12 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
         let mut unresolved = false;
         while index < request.messages.len() {
             let message = &request.messages[index];
+            // Skipped inside the run too, so the tool results around it stay
+            // one run.
+            if message.only_declares_tools() {
+                index += 1;
+                continue;
+            }
             let ChatMessage::ToolResponse { tool_call_id, .. } = message else {
                 break;
             };
@@ -339,7 +361,7 @@ fn render_assistant(
     let mut text_parts: Vec<&str> = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
