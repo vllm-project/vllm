@@ -285,6 +285,8 @@ async def serve_http(
         # engines: their exit is part of the shutdown, not a failure.
         server.shutdown_requested = True
         app.state.draining = True
+        if engine_client is not None:
+            engine_client.start_draining()
 
     engine_client = app.state.engine_client
     keep_alive_on_engine_death = getattr(app.state, "keep_alive_on_engine_death", None)

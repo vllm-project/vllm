@@ -778,6 +778,66 @@ async def test_renderer_stays_open_during_drain():
         assert response.choices[0].finish_reason == "length"
 
 
+@pytest.mark.skip_rust_frontend(
+    "closes its listener when shutdown starts instead of answering 503"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_server_count", [1, 2])
+async def test_new_stream_during_drain_gets_503(api_server_count):
+    """A streaming request that arrives during the drain is rejected before its
+    response starts, not with an error inside a 200 stream."""
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        "60",
+        "--api-server-count",
+        str(api_server_count),
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args, auto_port=True) as remote_server:
+        client = remote_server.get_async_client(timeout=60)
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=4000,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"))
+        remote_server.proc.send_signal(signal.SIGTERM)
+
+        async def new_stream() -> httpx.Response:
+            # A new connection each time, so that every API server gets some.
+            async with httpx.AsyncClient() as http_client:
+                return await http_client.post(
+                    remote_server.url_for("v1", "completions"),
+                    json={
+                        "model": MODEL_NAME,
+                        "prompt": "Hello",
+                        "max_tokens": 1,
+                        "stream": True,
+                    },
+                )
+
+        # The signal takes a moment to reach every API server.
+        await asyncio.sleep(1)
+        responses = await asyncio.gather(*(new_stream() for _ in range(8)))
+        assert not inflight_request.done()
+        assert [r.status_code for r in responses] == [503] * 8
+
+        completion = await inflight_request
+        assert completion.choices[0].finish_reason == "length"
+
+
 @pytest.mark.asyncio
 async def test_multi_api_server_shutdown():
     """Verify shutdown works with multiple API servers."""

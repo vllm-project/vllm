@@ -168,6 +168,7 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         """
         if self.engine_client.errored:
             raise self.engine_client.dead_error
+        self.engine_client.check_draining()
         self.engine_client.check_admission(n)
 
     def create_streaming_error_response(
@@ -256,7 +257,12 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
     async def _with_kv_transfer_rejection_cleanup(
         self,
         awaitable: Awaitable[_T],
-        request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
+        request: (
+            ChatCompletionRequest
+            | CompletionRequest
+            | ResponsesRequest
+            | GenerateRequest
+        ),
         raw_request: Request | None,
     ) -> _T:
         """Wrap a `create_*` coroutine so that, if it raises or returns an

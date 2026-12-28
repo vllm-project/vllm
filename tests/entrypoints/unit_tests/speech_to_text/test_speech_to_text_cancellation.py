@@ -39,6 +39,7 @@ async def test_non_streaming_cancel_aborts_engine_requests(
 ):
     engine_client = SimpleNamespace(
         errored=False,
+        check_draining=Mock(),
         check_admission=Mock(),
         generate=Mock(side_effect=lambda *_args, **_kwargs: _never_finishes()),
         abort=AsyncMock(),
@@ -112,6 +113,7 @@ async def test_non_streaming_cancel_advances_all_chunk_generators(monkeypatch):
     started_request_ids: list[str] = []
     engine_client = SimpleNamespace(
         errored=False,
+        check_draining=Mock(),
         check_admission=Mock(),
         generate=Mock(
             side_effect=lambda *_args, **_kwargs: _records_start_then_never_finishes(
@@ -243,6 +245,7 @@ async def test_language_detection_preserves_data_parallel_rank():
 async def test_temperature_fallback_preserves_data_parallel_rank(monkeypatch):
     engine_client = SimpleNamespace(
         errored=False,
+        check_draining=Mock(),
         check_admission=Mock(),
         generate=Mock(side_effect=lambda *_args, **_kwargs: _never_finishes()),
         abort=AsyncMock(),

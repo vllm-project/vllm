@@ -95,6 +95,20 @@ class EngineClient(ABC):
 
         """
 
+    def start_draining(self) -> None:  # noqa: B027
+        """Make `check_draining` reject new requests from now on."""
+
+    def check_draining(self) -> None:  # noqa: B027
+        """Reject a new request if the server is shutting down.
+
+        Called before a response is started, like `check_admission`. A request
+        that passes just before the drain starts is left to the engine.
+
+        Raises:
+            RetryableRequestError: If the server is shutting down.
+
+        """
+
     @abstractmethod
     def generate(
         self,
