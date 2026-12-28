@@ -65,14 +65,16 @@ class KDARecoverSSMDeferred:
     state_indices: torch.Tensor = field(repr=False, compare=False)
     flushed: bool = False
 
-    def flush(self) -> None:
+    def flush(self) -> bool:
         """Fold the step's pending replays into the checkpoints (every KDA layer,
-        once per step) before a verify that does not replay them."""
+        once per step) before a verify that does not replay them. Returns whether
+        this call launched the fold."""
         if self.flushed:
-            return
+            return False
         self.flushed = True
         rows = self.state_indices.shape[0]
         self.context.flush(self.state_indices, self.record_rows[:rows], self.pending)
+        return True
 
 
 @dataclass
