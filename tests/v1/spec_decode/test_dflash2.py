@@ -588,6 +588,25 @@ def test_draft_scales_embedding_rows(monkeypatch, model_name, nested):
     torch.testing.assert_close(model.embed_input_ids(input_ids), weight[input_ids] * 4)
 
 
+@pytest.mark.skip_global_cleanup
+def test_beam_draft_reads_top_level_embedding_scale(monkeypatch):
+    """The ROCm Beam draft reads `input_embedding_scale` itself."""
+    from vllm.config import set_current_vllm_config
+    from vllm.models.beam.amd.dflash2 import DFlash2BeamModel
+
+    hf_config = _dflash2_hf_config(None, None, 5)
+    hf_config.num_hidden_layers = 0
+    hf_config.dflash_config["target_layer_ids"] = [0]
+    hf_config.input_embedding_scale = 4.0
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
+    with set_current_vllm_config(vllm_config):
+        model = DFlash2BeamModel(vllm_config=vllm_config)
+    weight = torch.nn.init.normal_(model.embed_tokens.weight)
+    input_ids = torch.arange(hf_config.vocab_size)
+
+    torch.testing.assert_close(model.embed_input_ids(input_ids), weight[input_ids] * 4)
+
+
 def _dflash2_hf_config(dflash_flag, top_level_flag, block_size):
     hf_config = SimpleNamespace(
         vocab_size=1000,
