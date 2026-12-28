@@ -697,6 +697,10 @@ layout the checkpoint's `config.json` names under the same key, which
   step, or gathers more than 1,048,576 key rows, is split into several reads,
   and `usage` counts each read once. Only the last question of a read can have
   more options than `--max-logprobs`.
+- With `--max-num-queued-reqs`, each read counts as one request against the
+  queue limit. For example, two questions packed into one read need one
+  slot. The same questions read separately need two. If the reads exceed
+  the available slots, the server returns HTTP 503.
 - A raw generation request is read packed when its `vllm_xargs` have
   `segment_lengths`: the number of shared tokens, then of each question's
   tokens. Lengths that are not two or more positive integers return 400, as
