@@ -60,6 +60,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
+from vllm.v1.core.sched.priority_admission import PriorityAdmission
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -446,6 +447,7 @@ class Scheduler(SchedulerInterface):
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
+        self.priority_admission = PriorityAdmission.create(self)
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -871,6 +873,10 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        admission = self.priority_admission
+        if admission is not None:
+            admission.start_step(defer_prefills, scheduled_timestamp)
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -900,6 +906,10 @@ class Scheduler(SchedulerInterface):
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
+                req_index += 1
+                continue
+
+            if admission is not None and admission.is_held(request):
                 req_index += 1
                 continue
 
@@ -1240,6 +1250,13 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if admission is not None and admission.keeps_out(request):
+                    if request_queue is not self.kv_holding_waiting:
+                        stopped_on_kv = True
+                        break
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1696,6 +1713,11 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
+                    if admission is not None and admission.on_refusal(
+                        request, new_computed_blocks
+                    ):
+                        skip_request(request_queue)
+                        continue
                     break
 
                 if num_recyclable_hit_blocks:

@@ -92,6 +92,18 @@ You can monitor the number of preemption requests through Prometheus metrics exp
 
 In vLLM V1, the default preemption mode is `RECOMPUTE` rather than `SWAP`, as recomputation has lower overhead in the V1 architecture.
 
+### Preemption for Higher-Priority Requests
+
+With `--scheduling-policy priority`, a waiting request does not preempt running requests by default: while the KV cache is full, even one of the highest priority waits until running requests free enough of it.
+
+With `--max-priority-preemptions-per-step N`, the step after one in which the KV cache had no room for a waiting request preempts up to `N` running requests of a lower priority (a higher `priority` value) for it: the lowest priority first, then the latest arrival, until the blocks that it lacked are free, and none if `N` would not be enough. It is off by default (`0`).
+
+Use it when latency-sensitive requests share an engine with requests that fill the KV cache. The preempted requests pay for it: they are recomputed unless prefix caching or KV offloading keeps their KV, so start with a small `N`. It makes KV cache room only: a request that waits for a running slot (`--max-num-seqs`) preempts none.
+
+```bash
+vllm serve <model> --scheduling-policy priority --max-priority-preemptions-per-step 2
+```
+
 ## Chunked Prefill
 
 Chunked prefill allows vLLM to process large prefills in smaller chunks and batch them together with decode requests. This feature helps improve both throughput and latency by better balancing compute-bound (prefill) and memory-bound (decode) operations.

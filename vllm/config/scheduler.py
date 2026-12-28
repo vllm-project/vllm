@@ -212,6 +212,14 @@ class SchedulerConfig:
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties)."""
 
+    max_priority_preemptions_per_step: int = Field(default=0, ge=0)
+    """With the priority policy, the most running requests that a step may preempt
+    for a waiting request that the KV cache had no room for: only those of a
+    strictly lower priority, the lowest first, then the latest arrival, until the
+    blocks that it lacked are free, and none if this many would not be enough. It
+    makes KV cache room only: a request that waits for a running slot preempts none.
+    0 (the default) disables it."""
+
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
     partially schedule a multimodal item. Only used in V1
@@ -391,6 +399,7 @@ class SchedulerConfig:
             "max_num_encoder_input_tokens",
             "encoder_cache_size",
             "policy",
+            "max_priority_preemptions_per_step",
             "disable_chunked_mm_input",
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
@@ -436,6 +445,12 @@ class SchedulerConfig:
             raise ValueError(
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
+            )
+
+        if self.max_priority_preemptions_per_step and self.policy != "priority":
+            raise ValueError(
+                "max_priority_preemptions_per_step requires the priority "
+                f"scheduling policy, not {self.policy!r}."
             )
 
         self.verify_max_model_len(max_model_len)
