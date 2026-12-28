@@ -13,7 +13,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops.pcp import (
-    PCPTokenMapping,
+    PCPGlobalContext,
     QuerySegment,
     segment_token_ids,
     zigzag_partition,
@@ -33,27 +33,12 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
-class PCPGlobalContext:
-    """Batch and cache views in global request order for one PCP step.
-
-    Layers such as Mamba update recurrent state in causal order across all
-    requests, including those owned by other ranks. The token mapping restores
-    this order after gathering and selects the local output rows.
-    """
-
-    batch: InputBatch
-    mapping: PCPTokenMapping
-    block_tables: tuple[torch.Tensor, ...]
-    slot_mappings: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
     """Per-step metadata of a PCP-partitioned batch.
 
     Presence on `InputBatch.pcp` marks the batch as PCP-partitioned (see
     `CommonAttentionMetadata.pcp_partitioned`). Unsharded capture and dummy
-    batches omit partition statistics but can still carry the global context.
+    batches omit partition statistics.
     """
 
     # Unpadded token count before PCP partitioning. Under adaptive verification,
@@ -66,7 +51,6 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
-    global_context: PCPGlobalContext | None = None
 
 
 class PCPManager:
@@ -137,6 +121,7 @@ class PCPManager:
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         """Attach the KV block tables, which only exist after KV cache init."""
+        self.global_context: PCPGlobalContext | None = None
         self._block_tables = block_tables
         if block_tables is not None:
             self.cp_interleave = block_tables.cp_interleave
@@ -415,13 +400,16 @@ class PCPManager:
             assert self._local_gather_idx is not None
             local = self._local_gather_idx
             restore[batch.num_tokens :].zero_()
+        n = batch.num_reqs
         return PCPGlobalContext(
-            batch,
-            PCPTokenMapping(
-                restore, local, self.input_buffers.is_padding[:local_tokens]
-            ),
-            tuple(t[: batch.num_reqs] for t in self._block_tables.input_block_tables),
-            self._global_batch_slot_mappings[:, : batch.num_tokens],
+            restore_indices=restore,
+            local_indices=local,
+            local_padding=self.input_buffers.is_padding[:local_tokens],
+            block_tables=tuple(t[:n] for t in self._block_tables.input_block_tables),
+            slot_mappings=self._global_batch_slot_mappings[:, : batch.num_tokens],
+            query_start_loc=batch.query_start_loc[: n + 1],
+            query_start_loc_cpu=torch.from_numpy(batch.query_start_loc_np[: n + 1]),
+            seq_lens=batch.seq_lens[:n],
         )
 
     def partition_batch(
@@ -607,6 +595,9 @@ class PCPManager:
             )
 
         # Sampling uses the global batch after the hidden states are restored.
+        self.global_context = self._build_global_context(
+            global_batch, num_local_tokens_padded
+        )
         self._local_batch = replace(
             input_batch,
             req_ids=local_req_ids,
@@ -623,9 +614,6 @@ class PCPManager:
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
-                global_context=self._build_global_context(
-                    global_batch, num_local_tokens_padded
-                ),
                 global_num_tokens=global_batch.num_tokens,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
@@ -688,11 +676,7 @@ class PCPManager:
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
-            pcp=PCPBatchMetadata(
-                global_context=self._build_global_context(
-                    input_batch, num_tokens, dummy=True
-                )
-            ),
+            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -703,6 +687,14 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
+        # Unsharded dummy runs bypass partition_batch. Use the staged views
+        # so subsequent profiling context updates reach both layouts.
+        if self._needs_global_context:
+            self._global_batch = input_batch
+            self._local_batch = None
+            self.global_context = self._build_global_context(
+                input_batch, num_tokens, dummy=True
+            )
         return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:

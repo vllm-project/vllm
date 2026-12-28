@@ -13,19 +13,13 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.gdn_attn import (
-    GDNAttentionMetadata,
-    GDNAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
-from vllm.v1.attention.backends.mla.indexer import (
-    Glm5NextIndexerMetadataBuilder,
-    KpoolTailBackend,
-)
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.ops.pcp import PCPGlobalContext
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -51,11 +45,14 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
+    pcp: PCPGlobalContext | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
+        if self.pcp is not None:
+            kwargs["pcp"] = self.pcp
         if (
             self.mamba_prefill_checkpoints is not None
             and (ckpts := self.mamba_prefill_checkpoints.get(kv_cache_group_id))
@@ -205,8 +202,8 @@ class MambaHybridModelState(DefaultModelState):
         """
         if not self.prefix_caching:
             return
-        if input_batch.pcp is not None and input_batch.pcp.global_context is not None:
-            input_batch = input_batch.pcp.global_context.batch
+        if self.pcp_manager is not None and input_batch.pcp is not None:
+            input_batch = self.pcp_manager.global_batch
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
             return
@@ -263,59 +260,14 @@ class MambaHybridModelState(DefaultModelState):
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
-        global_ctx = input_batch.pcp.global_context if input_batch.pcp else None
-        batch = global_ctx.batch if global_ctx else input_batch
-        is_prefilling_np = batch.is_prefilling_np
-        if batch.prefill_runs_as_decode_np is not None:
-            # A prompt tail the scheduler padded with placeholder drafts must run
-            # as a spec-decode row: the prefill kernels can't roll them back.
-            is_prefilling_np = is_prefilling_np & ~batch.prefill_runs_as_decode_np
-
-        local_metadata = {}
-        if global_ctx is not None:
-            local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-            global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-            writes = {}
-            for i, groups in enumerate(attn_groups):
-                for group in groups:
-                    if (
-                        isinstance(group.kv_cache_spec, MambaSpec)
-                        or group.backend is KpoolTailBackend
-                    ):
-                        global_groups[i].append(group)
-                        continue
-                    local_groups[i].append(group)
-                    if group.metadata_builders and isinstance(
-                        builder := group.get_metadata_builder(),
-                        Glm5NextIndexerMetadataBuilder,
-                    ):
-                        # Consume the global table before local query planning
-                        # reuses the group's kernel-block buffer.
-                        writes[group.layer_names[0]] = builder.build_pcp_writes(
-                            global_ctx.mapping,
-                            global_ctx.slot_mappings[i],
-                            group.map_to_kernel_block_table(global_ctx.block_tables[i]),
-                            batch.query_start_loc,
-                            batch.query_start_loc_np,
-                            batch.seq_lens,
-                            batch.positions,
-                            is_prefilling_np,
-                        )
-            local_metadata = super().prepare_attn(
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                local_groups,
-                kv_cache_config,
-                for_capture,
-            )
-            for name, write in writes.items():
-                local_metadata[name].pcp_writes = write
-            input_batch = batch
-            attn_groups = global_groups
-            block_tables = global_ctx.block_tables
-            slot_mappings = global_ctx.slot_mappings
+        pcp_global_ctx = None
+        if input_batch.pcp is not None:
+            # Recurrent state follows global requests, even on idle ranks.
+            assert self.pcp_manager is not None
+            pcp_global_ctx = self.pcp_manager.global_context
+            assert pcp_global_ctx is not None
+            local_batch = input_batch
+            input_batch = self.pcp_manager.global_batch
 
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
@@ -336,6 +288,11 @@ class MambaHybridModelState(DefaultModelState):
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 
+        is_prefilling_np = input_batch.is_prefilling_np
+        if input_batch.prefill_runs_as_decode_np is not None:
+            # A prompt tail the scheduler padded with placeholder drafts must run
+            # as a spec-decode row: the prefill kernels can't roll them back.
+            is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
         is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
         # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
@@ -399,8 +356,43 @@ class MambaHybridModelState(DefaultModelState):
                             None if accepted is None else accepted[:graph_size],
                         )
 
+        if pcp_global_ctx is not None:
+            pcp_global_ctx.num_decodes = num_reqs - int(
+                np.count_nonzero(is_prefilling_np)
+            )
+            # Keep the cache group ids, including groups with both layouts.
+            local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+            global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+            for i, groups in enumerate(attn_groups):
+                for group in groups:
+                    if (
+                        isinstance(group.kv_cache_spec, MambaSpec)
+                        or group.backend.uses_global_pcp_batch
+                    ):
+                        global_groups[i].append(group)
+                    else:
+                        local_groups[i].append(group)
+
+            local_metadata = super().prepare_attn(
+                local_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                local_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                model_specific_attn_metadata=MambaHybridAttnMetadata(
+                    is_prefilling=torch.from_numpy(local_batch.is_prefilling_np),
+                    pcp=pcp_global_ctx,
+                ),
+            )
+            attn_groups = global_groups
+            block_tables = pcp_global_ctx.block_tables
+            slot_mappings = pcp_global_ctx.slot_mappings
+
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
+            pcp=pcp_global_ctx,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
@@ -423,12 +415,8 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
-            pcp_partitioned=input_batch.pcp is not None,
         )
-        if global_ctx is not None:
-            for metadata in attn_metadata.values():
-                if isinstance(metadata, GDNAttentionMetadata):
-                    metadata.pcp = global_ctx.mapping
+        if pcp_global_ctx is not None:
             attn_metadata.update(local_metadata)
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

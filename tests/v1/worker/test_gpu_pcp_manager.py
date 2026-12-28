@@ -339,7 +339,8 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)
     captured, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
-    mapping = captured.pcp.global_context.mapping
+    assert manager.global_batch is captured
+    ctx = manager.global_context
 
     batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
     batch.input_ids.copy_(torch.arange(7))
@@ -347,12 +348,21 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     rank_rows = torch.tensor([[0, 1, 6, 0], [2, 3, 4, 5]])
     assert local.input_ids.tolist() == rank_rows[pcp_rank].tolist()
     # The captured views share the sampling and partition indices on replay.
-    assert mapping.restore_indices.data_ptr() == manager._hidden_restore_idx.data_ptr()
-    assert mapping.local_indices.data_ptr() == manager._local_gather_idx.data_ptr()
-    causal = mapping.gather(rank_rows.reshape(-1, 1))
+    assert ctx.restore_indices.data_ptr() == manager._hidden_restore_idx.data_ptr()
+    assert ctx.local_indices.data_ptr() == manager._local_gather_idx.data_ptr()
+    causal = ctx.gather(rank_rows.reshape(-1, 1))
     assert causal[:7, 0].tolist() == list(range(7))
     expected = [10, 11, 16, 0] if pcp_rank == 0 else [12, 13, 14, 15]
-    assert mapping.scatter(causal + 10)[:, 0].tolist() == expected
+    assert ctx.scatter(causal + 10)[:, 0].tolist() == expected
+
+    # An unsharded dummy step must not inherit the preceding partition.
+    dummy = InputBatch.make_dummy(2, 2, buffers, max_query_len=1)
+    staged, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
+    assert manager.global_batch is staged
+    assert manager.global_context.block_tables[0].shape[0] == 2
+    assert manager.global_context.slot_mappings.shape == (1, 2)
+    manager.prepare_draft_prefill(staged, staged.input_ids)
+    assert manager.draft_prefill_batch is None
 
 
 def _profile_desc(batch: InputBatch) -> BatchExecutionDescriptor:

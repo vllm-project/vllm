@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash recurrent state and Kpool cache under PCP."""
 
-import numpy as np
 import pytest
 import torch
 from transformers import Glm5NextConfig, Glm5NextTextConfig
@@ -30,21 +29,21 @@ from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla import compressor_utils
 from vllm.v1.attention.backends.mla import indexer as mla_indexer
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
     Glm5NextIndexerBackend,
+    KpoolTailBackend,
 )
-from vllm.v1.attention.ops import pcp
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-from vllm.v1.worker.gpu.pcp_manager import (
-    PCPBatchMetadata,
-    PCPGlobalContext,
-    PCPManager,
-)
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -96,7 +95,8 @@ def test_glm5next_pcp_graph_modes(hybrid_config, mode):
 
 
 @pytest.fixture
-def kda_state(hybrid_config, dist_init):
+def kda_state(hybrid_config, dist_init, monkeypatch):
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     device = torch.device("cpu")
     state = MambaHybridModelState(hybrid_config, torch.nn.Identity(), None, device)
     spec = MambaSpec(
@@ -111,27 +111,33 @@ def kda_state(hybrid_config, dist_init):
         yield state, group, kv
 
 
+def _partition(state, batch, desc, block_sizes, rank=0, world=2):
+    device = torch.device("cpu")
+    tables = BlockTables(block_sizes, 4, 8, [1] * len(block_sizes), device)
+    state.pcp_manager = PCPManager(
+        world,
+        rank,
+        device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=8,
+        block_tables=tables,
+        needs_global_context=True,
+    )
+    local = state.pcp_manager.partition_batch(batch, desc)
+    return local, state.pcp_manager.global_context
+
+
 def test_kda_idle_rank_updates_global_state(hybrid_config, kda_state):
     state, group, kv = kda_state
     device = torch.device("cpu")
     batch = InputBatch.make_dummy(
         1, 1, InputBuffers(2, 2, device), max_query_len=1, is_padding=False
     )
-    local = InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device), max_query_len=1)
-    local.num_tokens = 0
-    local.query_start_loc.zero_()
-    local.query_start_loc_np.fill(0)
-    mapping = pcp.PCPTokenMapping(
-        torch.tensor([0, 0]), torch.tensor([0]), torch.tensor([True])
-    )
-    local.pcp = PCPBatchMetadata(
-        global_context=PCPGlobalContext(
-            batch,
-            mapping,
-            (torch.tensor([[8]], dtype=torch.int32),),
-            torch.tensor([[-1]]),
-        )
-    )
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 1, None)
+    local, ctx = _partition(state, batch, desc, [128], rank=1)
+    ctx.block_tables[0].fill_(8)
+    ctx.slot_mappings.fill_(-1)
     metadata = state.prepare_attn(
         local,
         CUDAGraphMode.NONE,
@@ -154,10 +160,13 @@ def test_piecewise_pcp_updates_only_live_global_rows(
 ):
     state, group, kv = kda_state
     device = torch.device("cpu")
-    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     monkeypatch.setattr(mla_indexer, "has_deep_gemm", lambda: False)
     spec = MLAAttentionSpec(
-        block_size=8, num_kv_heads=1, head_size=1, dtype=torch.uint8, tokens_per_state=2
+        block_size=256,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.uint8,
+        tokens_per_state=2,
     )
     assert (
         Glm5NextIndexerBackend.get_builder_cls().get_cudagraph_support(
@@ -168,30 +177,26 @@ def test_piecewise_pcp_updates_only_live_global_rows(
     index = AttentionGroup(Glm5NextIndexerBackend, ["index"], spec, 1)
     kv.kv_cache_groups.append(new_kv_cache_group(["index"], spec))
     index.create_metadata_builders(
-        hybrid_config, device, kv_cache_group=kv.kv_cache_groups[1]
-    )
-    tables = BlockTables([128, 8], 4, 8, [1, 1], device)
-    manager = PCPManager(
-        2,
-        0,
+        hybrid_config,
         device,
-        shard_decode_requests=True,
-        max_num_reqs=4,
-        max_num_tokens=8,
-        block_tables=tables,
-        needs_global_context=True,
+        kernel_block_size=128,
+        kv_cache_group=kv.kv_cache_groups[1],
     )
     buffers = InputBuffers(4, 8, device)
     # Three requests share a four-token PIECEWISE graph on each rank.
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 4, None)
     batch = InputBatch.make_dummy(3, 4, buffers, uniform_token_count=1)
-    local = manager.partition_batch(batch, desc)
+    local, ctx = _partition(state, batch, desc, [128, 256])
+    manager = state.pcp_manager
     local_tables = manager.get_dummy_block_tables(2)
     local_slots = manager.get_dummy_slot_mappings(4)
-    local.pcp.global_context.block_tables[0][:, 0] = torch.tensor([4, 5, 6])
-    local.pcp.global_context.slot_mappings[1] = torch.tensor([8, 10, 12])
+    ctx.block_tables[0][:, 0] = torch.tensor([4, 5, 6])
+    ctx.block_tables[1][:, 0] = torch.tensor([4, 5, 6])
+    ctx.slot_mappings[1] = torch.tensor([8, 10, 12])
+    local_tables[1][:, 0] = torch.tensor([4, 6])
 
-    def compress(out, slots, *args):
+    def compress(out, slots, starts, seq_lens, blocks, *args):
+        assert blocks[:, 0].tolist() == [8, 10, 12]
         out[: len(slots)].copy_(slots // 2)
 
     monkeypatch.setattr(compressor_utils, "_COMPRESSED_SLOT_MAPPING_KERNEL", compress)
@@ -204,26 +209,34 @@ def test_piecewise_pcp_updates_only_live_global_rows(
         kv,
     )
     kda, indexer = metadata["kda"], metadata["index"]
+    assert kda.pcp is indexer.pcp_writes.pcp is ctx
     assert indexer.num_decode_tokens == 2
+    assert indexer.block_table[:, 0].tolist() == [8, 12]
     assert kda.num_actual_tokens == indexer.pcp_writes.num_decode_tokens == 3
     assert kda.non_spec_query_start_loc.tolist() == [0, 1, 2, 3]
     assert kda.non_spec_state_indices_tensor.tolist() == [4, 5, 6]
     assert indexer.pcp_writes.slot_mapping.tolist() == [4, 5, 6]
 
 
-def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, dist_init, monkeypatch):
-    # Simulate rank-major rows after the collective using a singleton group.
-    packet = torch.tensor([[0, 10], [4, 14], [0, 0], [1, 11], [2, 12], [3, 13]])
-    mapping = pcp.PCPTokenMapping(
-        torch.tensor([0, 3, 4, 5, 1, 0]),
-        torch.tensor([0]),
-        torch.tensor([True]),
-    )
+def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, kda_state, monkeypatch):
     spec = MLAAttentionSpec(
         block_size=8, num_kv_heads=1, head_size=1, dtype=torch.uint8, tokens_per_state=2
     )
-    builder = Glm5NextIndexerBackend.get_builder_cls()(
-        spec, ["index"], hybrid_config, torch.device("cpu"), block_table_width=1
+    state, _, _ = kda_state
+    device = torch.device("cpu")
+    ring = AttentionSpec(
+        block_size=2, num_kv_heads=2, head_size=1, dtype=torch.bfloat16
+    )
+    kv = KVCacheConfig(
+        12,
+        [],
+        [new_kv_cache_group(["index"], spec), new_kv_cache_group(["tail"], ring)],
+    )
+    tail = AttentionGroup(KpoolTailBackend, ["tail"], ring, 1)
+    tail.create_metadata_builders(hybrid_config, device)
+    index = AttentionGroup(Glm5NextIndexerBackend, ["index"], spec, 0)
+    index.create_metadata_builders(
+        hybrid_config, device, kv_cache_group=kv.kv_cache_groups[0]
     )
 
     def compress_slots(out, slots, starts, seq_lens, blocks, block_size, ratio, *args):
@@ -234,23 +247,37 @@ def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, dist_init, monkeyp
     monkeypatch.setattr(
         compressor_utils, "_COMPRESSED_SLOT_MAPPING_KERNEL", compress_slots
     )
-    starts = torch.tensor([0, 1, 3, 5], dtype=torch.int32)
-    writes = builder.build_pcp_writes(
-        mapping,
-        torch.arange(5),
-        torch.ones(3, 1),
-        starts,
-        starts.numpy(),
-        torch.tensor([4, 6, 2]),
-        torch.tensor([3, 4, 5, 0, 1]),
-        np.array([False, False, True]),
+    batch = InputBatch.make_dummy(3, 5, InputBuffers(3, 5, device))
+    batch.seq_lens[:] = torch.tensor([4, 6, 2])
+    batch.positions[:] = torch.tensor([3, 4, 5, 0, 1])
+    batch.seq_lens_cpu_upper_bound.copy_(batch.seq_lens)
+    batch.is_prefilling_np[:] = [False, True, True]
+    # The second request verifies a padded prompt tail as a decode.
+    batch.prefill_runs_as_decode_np = batch.idx_mapping_np == 1
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 5, None)
+    local, ctx = _partition(state, batch, desc, [8, 2], rank=2, world=3)
+    ctx.block_tables[0].fill_(1)
+    ctx.block_tables[1][:, 0] = torch.tensor([5, 6, 7])
+    ctx.slot_mappings.copy_(torch.arange(5))
+    # Simulate the rank-major all-gather on a singleton process group.
+    packet = torch.tensor(
+        [[0, 10], [1, 11], [3, 13], [2, 12], [4, 14], [0, 0]] + [[0, 0]] * 3
     )
-    meta = DeepseekV32IndexerMetadata(
-        torch.tensor([0]), 0, torch.full((6,), -1), 0, 0, 0, 0, pcp_writes=writes
+    metadata = state.prepare_attn(
+        local,
+        CUDAGraphMode.NONE,
+        (torch.zeros(1, 1, dtype=torch.int32),) * 2,
+        torch.full((2, len(packet)), -1),
+        [[index], [tail]],
+        kv,
     )
-    tail = DeepseekV32IndexerMetadata(
-        torch.tensor([4, 6, 2]), 6, torch.arange(10, 15), 2, 3, 1, 2
-    )
+    assert metadata["index"].num_decode_tokens == 0
+    tail_metadata = metadata["tail"]
+    assert tail_metadata.num_decode_tokens == 3
+    assert tail_metadata.num_prefill_tokens == 2
+    assert tail_metadata.seq_lens.tolist() == [4, 6, 2]
+    assert tail_metadata.max_seq_len == 6
+    assert not tail_metadata.pcp_partitioned
     calls = {}
 
     def compress(cache, keys, gates, ape, slots, **kwargs):
@@ -278,8 +305,8 @@ def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, dist_init, monkeyp
         update,
     )
     empty = torch.empty(0)
-    topk = torch.zeros(6, 4, dtype=torch.int32)
-    with set_forward_context({"index": meta, "tail": tail}, hybrid_config):
+    topk = torch.zeros(len(packet), 4, dtype=torch.int32)
+    with set_forward_context(metadata, hybrid_config):
         sparse_indexer.sparse_attn_indexer_kpool(
             hidden_states=packet,
             k_cache_prefix="index",
@@ -304,10 +331,10 @@ def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, dist_init, monkeyp
         )
     assert (topk == -1).all()
     assert calls["pool"] == ([[[3], [4]]], [9])
-    assert calls["tail"] == ([[13], [14]], [13, 14])
+    assert calls["tail"] == ([[13], [14]], [14, 15])
     assert calls["decode"] == (
         [[0, 0], [1, 2]],
-        [[10, -1], [11, 12]],
+        [[11, -1], [12, 13]],
         [[5, -1], [-1, 7]],
         [[3, -1], [4, 5]],
     )

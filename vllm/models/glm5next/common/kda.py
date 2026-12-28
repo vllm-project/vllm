@@ -66,13 +66,11 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
-from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.attention.ops.pcp import PCPTokenMapping
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -413,47 +411,6 @@ def _resolve_kda_decode_backend(
             "bfloat16 recurrent state and a bounded gate."
         )
     return "triton"
-
-
-def _pcp_mapping(layer_name: str) -> PCPTokenMapping | None:
-    # Profiling can omit the recurrent layers' metadata.
-    metadata = get_forward_context().attn_metadata
-    assert metadata is None or isinstance(metadata, dict)
-    layer = metadata.get(layer_name) if metadata else None
-    assert layer is None or isinstance(layer, GDNAttentionMetadata)
-    return layer.pcp if layer is not None else None
-
-
-def pcp_causal_gather(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
-    mapping = _pcp_mapping(layer_name)
-    if mapping is None:
-        return get_pcp_group().all_gather(x.contiguous(), dim=0)
-    return mapping.gather(x)
-
-
-def pcp_causal_scatter(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
-    mapping = _pcp_mapping(layer_name)
-    if mapping is None:
-        return x[: x.shape[0] // pcp_size].clone()
-    return mapping.scatter(x)
-
-
-direct_register_custom_op(
-    op_name="pcp_causal_gather",
-    op_func=pcp_causal_gather,
-    mutates_args=[],
-    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
-        (x.shape[0] * pcp_size, x.shape[1])
-    ),
-)
-direct_register_custom_op(
-    op_name="pcp_causal_scatter",
-    op_func=pcp_causal_scatter,
-    mutates_args=[],
-    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
-        (x.shape[0] // pcp_size, x.shape[1])
-    ),
-)
 
 
 class Glm5NextLinearAttentionBackend(GDNAttentionBackend):

@@ -52,7 +52,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.pcp import PCPTokenMapping
+from vllm.v1.attention.ops.pcp import PCPGlobalContext
 from vllm.v1.attention.ops.shardq import ShardQMetadata, build_shardq_split
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -275,6 +275,8 @@ class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
 
 class KpoolTailBackend(DeepseekV32IndexerBackend):
     """Storage-only backend for the GLM-5.3-Flash kpool tail cache."""
+
+    uses_global_pcp_batch = True
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -724,13 +726,11 @@ class DeepSeekV32IndexerDecodeMetadata:
 
 @dataclass
 class KpoolPCPWrites:
-    mapping: PCPTokenMapping
+    pcp: PCPGlobalContext
     slot_mapping: torch.Tensor
-    positions: torch.Tensor
     num_decode_tokens: int
     decode_start_loc: torch.Tensor
     max_decode_len: int
-    decode_is_uniform: bool
 
 
 @dataclass
@@ -872,9 +872,19 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(common_attn_metadata)
-        )
+        pcp = common_attn_metadata.pcp
+        if pcp is not None:
+            # Multi-token verification rows share the indexer's decode boundary.
+            num_decodes = pcp.num_decodes
+            num_decode_tokens = pcp.num_decode_tokens
+            num_prefills = common_attn_metadata.num_reqs - num_decodes
+            num_prefill_tokens = (
+                common_attn_metadata.num_actual_tokens - num_decode_tokens
+            )
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(common_attn_metadata)
+            )
         slot_mapping = common_attn_metadata.slot_mapping
         positions = common_attn_metadata.positions
         if positions is not None:
@@ -1031,7 +1041,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # so this is None; its own split uses self.decode_threshold.
     reorder_batch_threshold: int | None = None
     requires_block_table_width = True
-    causal_pcp_writes = False
 
     @classmethod
     def get_cudagraph_support(
@@ -1556,7 +1565,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         compressed_slot_mapping = slot_mapping
         if self.compress_ratio > 1 and not (
-            self.causal_pcp_writes and common_attn_metadata.pcp_partitioned
+            self.causal_pcp_writes and common_attn_metadata.pcp is not None
         ):
             padded_num_tokens = num_tokens
             local_slot_mapping = slot_mapping
@@ -2016,41 +2025,49 @@ class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             return AttentionCGSupport.NEVER
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-    def build_pcp_writes(
+    def build(
         self,
-        mapping: PCPTokenMapping,
-        slot_mapping: torch.Tensor,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        *,
+        pcp_block_table: torch.Tensor | None = None,
+        pcp_slot_mapping: torch.Tensor | None = None,
+    ) -> DeepseekV32IndexerMetadata:
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if common_attn_metadata.pcp is not None:
+            assert pcp_block_table is not None and pcp_slot_mapping is not None
+            metadata.pcp_writes = self._build_pcp_writes(
+                common_attn_metadata.pcp, pcp_block_table, pcp_slot_mapping
+            )
+        return metadata
+
+    def _build_pcp_writes(
+        self,
+        pcp: PCPGlobalContext,
         block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        query_start_loc_np: np.ndarray,
-        seq_lens: torch.Tensor,
-        positions: torch.Tensor,
-        is_prefilling: np.ndarray,
+        slot_mapping: torch.Tensor,
     ) -> KpoolPCPWrites:
-        # Only the write slots need the global block table. Query planning
-        # and sparse scoring stay local, including for short zigzag segments.
         slots = get_compressed_slot_mapping(
             slot_mapping.numel(),
             slot_mapping,
-            query_start_loc,
-            seq_lens,
+            pcp.query_start_loc,
+            pcp.seq_lens,
             block_table,
             self.kv_cache_spec.num_states,
             self.compress_ratio,
             out=self.compressed_slot_mapping_buffer,
         )
-        has_prefill = is_prefilling.any()
-        num_decodes = int(np.argmax(is_prefilling)) if has_prefill else len(seq_lens)
-        starts = query_start_loc_np[: num_decodes + 1]
-        width = int(np.diff(starts).max(initial=0))
+        num_decodes = pcp.num_decodes
+        num_decode_tokens = pcp.num_decode_tokens
+        starts = pcp.query_start_loc_cpu[: num_decodes + 1]
+        width = int(starts.diff().max()) if num_decodes else 0
         return KpoolPCPWrites(
-            mapping,
+            pcp,
             slots,
-            positions,
-            int(starts[-1]),
-            query_start_loc[: num_decodes + 1],
+            num_decode_tokens,
+            pcp.query_start_loc[: num_decodes + 1],
             width,
-            int(starts[-1]) == num_decodes * width,
         )
 
 

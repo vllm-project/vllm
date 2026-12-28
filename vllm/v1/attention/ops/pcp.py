@@ -10,15 +10,32 @@ from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
+from vllm.forward_context import get_forward_context
+from vllm.utils.torch_utils import direct_register_custom_op
 
 
-@dataclass(frozen=True, slots=True)
-class PCPTokenMapping:
-    """Padded rank-major rows to causal order, and back to this rank."""
+@dataclass(slots=True)
+class PCPGlobalContext:
+    """Shared views for causal state and cache updates across PCP ranks.
+
+    Gather restores global token order from padded rank-major rows. Scatter
+    selects this rank's outputs, masking any padding.
+    """
 
     restore_indices: torch.Tensor
     local_indices: torch.Tensor
     local_padding: torch.Tensor
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
+    query_start_loc: torch.Tensor
+    query_start_loc_cpu: torch.Tensor
+    seq_lens: torch.Tensor
+    # Set by the hybrid model state after classifying prompt tails.
+    num_decodes: int = 0
+
+    @property
+    def num_decode_tokens(self) -> int:
+        return int(self.query_start_loc_cpu[self.num_decodes])
 
     def gather(self, rows: torch.Tensor) -> torch.Tensor:
         gathered = get_pcp_group().all_gather(rows.contiguous(), dim=0)
@@ -28,6 +45,50 @@ class PCPTokenMapping:
         return rows.index_select(0, self.local_indices).masked_fill_(
             self.local_padding[:, None], 0
         )
+
+
+def _pcp_context(layer_name: str) -> PCPGlobalContext | None:
+    # Profiling can omit the recurrent layers' metadata.
+    metadata = get_forward_context().attn_metadata
+    assert metadata is None or isinstance(metadata, dict)
+    layer = metadata.get(layer_name) if metadata else None
+    if layer is None:
+        return None
+    ctx = getattr(layer, "pcp", None)
+    assert isinstance(ctx, PCPGlobalContext)
+    return ctx
+
+
+def pcp_causal_gather(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    ctx = _pcp_context(layer_name)
+    if ctx is None:
+        return get_pcp_group().all_gather(x.contiguous(), dim=0)
+    return ctx.gather(x)
+
+
+def pcp_causal_scatter(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    ctx = _pcp_context(layer_name)
+    if ctx is None:
+        return x[: x.shape[0] // pcp_size].clone()
+    return ctx.scatter(x)
+
+
+direct_register_custom_op(
+    op_name="pcp_causal_gather",
+    op_func=pcp_causal_gather,
+    mutates_args=[],
+    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
+        (x.shape[0] * pcp_size, x.shape[1])
+    ),
+)
+direct_register_custom_op(
+    op_name="pcp_causal_scatter",
+    op_func=pcp_causal_scatter,
+    mutates_args=[],
+    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
+        (x.shape[0] // pcp_size, x.shape[1])
+    ),
+)
 
 
 class QuerySegment(NamedTuple):

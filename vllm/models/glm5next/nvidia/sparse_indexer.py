@@ -119,21 +119,22 @@ def _write_kpool_cache(
     ape: torch.Tensor,
     kv_cache: torch.Tensor,
     tail_cache: torch.Tensor | None,
-    tail_slots: torch.Tensor | None,
+    tail: DeepseekV32IndexerMetadata | None,
     kpool: int,
     head_dim: int,
     round_scale: bool,
     stage: Any,
 ) -> None:
     """Update pools and tails in request order before scoring local queries."""
+    tail_slots = tail.slot_mapping if tail is not None else None
     writes = metadata.pcp_writes
     if writes is not None:
         # Every rank participates, including ranks with no local queries.
-        packet = writes.mapping.gather(torch.cat((k, gate), dim=-1))
+        packet = writes.pcp.gather(torch.cat((k, gate), dim=-1))
         slots = writes.slot_mapping
         # The tail kernel expects packed rows, not strided column slices.
         k, gate = (x.contiguous() for x in packet[: slots.numel()].chunk(2, dim=-1))
-        positions = writes.positions
+        positions = tail.positions if tail is not None else None
         ndecode = writes.num_decode_tokens
     else:
         slots = metadata.slot_mapping
@@ -167,7 +168,7 @@ def _write_kpool_cache(
     if writes is not None:
         num_requests = writes.decode_start_loc.numel() - 1
         width = writes.max_decode_len
-        uniform = writes.decode_is_uniform and ndecode == num_requests * width
+        uniform = ndecode == num_requests * width
         lens = None if uniform else writes.decode_start_loc.diff()
     else:
         decode = metadata.decode
@@ -348,7 +349,7 @@ def sparse_attn_indexer_kpool(
                 compress_ape,
                 kv_cache,
                 tail_kv_cache,
-                tail.slot_mapping if tail is not None else None,
+                tail,
                 index_kpool,
                 head_dim,
                 scale_fmt is not None,

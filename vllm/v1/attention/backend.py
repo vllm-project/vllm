@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.ops.pcp import PCPGlobalContext
     from vllm.v1.kv_cache_interface import (
         KVCacheLayout,
         KVCacheSpec,
@@ -63,6 +64,9 @@ class AttentionBackend(ABC):
         "float16",
         "bfloat16",
     ]
+
+    # Storage-only backends can consume the unpartitioned batch under PCP.
+    uses_global_pcp_batch: ClassVar[bool] = False
 
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
@@ -453,6 +457,9 @@ class CommonAttentionMetadata:
     describes the runtime forward layout only; the physical PCP topology lives
     in ParallelConfig."""
 
+    pcp: "PCPGlobalContext | None" = None
+    """Global token order and cache views for causal PCP updates."""
+
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
     num_logits_indices: int | None = None
@@ -600,6 +607,8 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support updating the block table in existing
     # metadata
     supports_update_block_table: bool = False
+    # The builder writes cache entries in global PCP request order.
+    causal_pcp_writes: ClassVar[bool] = False
     # Whether the builder constructor requires the block-table width.
     requires_block_table_width: ClassVar[bool] = False
     # Whether update_draft_decode_metadata() can regenerate all decode metadata
