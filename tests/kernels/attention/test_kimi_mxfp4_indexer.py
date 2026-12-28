@@ -392,7 +392,9 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
     config.attention_config.sparse_mla_shard_q_min_tokens = 1024
     config.attention_config.sparse_mla_shard_q_min_avg_context = None
     monkeypatch.setattr(
-        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1)
+        shardq,
+        "get_pcp_group",
+        lambda _: SimpleNamespace(world_size=2, rank_in_group=1),
     )
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=[length], query_lens=[length]),
