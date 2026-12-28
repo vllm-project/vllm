@@ -367,11 +367,12 @@ def test_peer_window_reaches_accepted(local, remote):
 def test_peer_window_reaches_differing_extra_retained_tokens_rejected():
     # A producer without extra retained tokens and a decoder with two would
     # start the sliding-window span one block apart (window 128, block 32,
-    # 192 tokens: block 2 against block 1); the handshake refuses the pair.
+    # 192 loaded tokens: block 2 against block 1); the handshake refuses the pair.
     producer = _scheduler("kv_producer", extra_retained_tokens=0)
     consumer = _scheduler("kv_consumer", lookahead=6, extra_retained_tokens=2)
-    assert producer._prompt_block_span(SWA, 192) != consumer._prompt_block_span(
-        SWA, 192
+    req = SimpleNamespace(num_prompt_tokens=193)
+    assert producer._prompt_block_span(SWA, req) != consumer._prompt_block_span(
+        SWA, req
     )
     with pytest.raises(ValueError, match="sliding-window reach"):
         moriio_common.validate_peer_window_reaches(
