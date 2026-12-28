@@ -1162,7 +1162,7 @@ def test_hisparse_finish_forward_orders_next_forward_after_dma(monkeypatch):
 
     worker.finish_forward()
 
-    current_stream.wait_event.assert_called_once_with(worker.host_write_event)
+    worker.host_write_event.wait.assert_called_once_with(current_stream)
     assert not worker._dma_submitted
 
 
@@ -1324,10 +1324,8 @@ def test_hisparse_step_waits_for_previous_host_write(monkeypatch, is_host_writer
         None,
     )
 
-    assert stream.wait_event.call_args_list == [
-        call(host_write_events[1]),
-        call(host_write_events[0]),
-    ]
+    host_write_events[1].wait.assert_called_once_with(stream)
+    host_write_events[0].wait.assert_called_once_with(stream)
     assert worker.host_write_event is host_write_events[1]
 
 
