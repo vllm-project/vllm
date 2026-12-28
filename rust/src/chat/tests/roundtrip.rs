@@ -711,8 +711,7 @@ roundtrip_tests! {
     gemma4_hf => [tool_call_mix],
     kimi_k25 => [continue_final_message, tool_call_mix], // Kimi K2.5 strips reasoning in history
     // K3 drops plain-assistant reasoning in history; tool-call turns keep it.
-    // TODO: enable `continue_final_message` once the renderer supports it.
-    kimi_k3 => [tool_call_mix],
+    kimi_k3 => [continue_final_message, tool_call_mix],
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
@@ -724,88 +723,6 @@ roundtrip_tests! {
     inkling => [reasoning_and_content, tool_call_mix],
     ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
     mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
-}
-
-#[tokio::test]
-async fn roundtrip_kimi_k31_continue_final_message() -> Result<()> {
-    let case = RoundtripCase {
-        model_id: "moonshotai/Kimi-K3.1-Pro",
-        // Scripted continuations may end before the assistant's stop suffix.
-        assistant_stop_suffix: "",
-        ..RoundtripCase::kimi_k3()
-    };
-    let backends = load_roundtrip_backends(&case).await?;
-    let tokenizer = backends.text_backend.tokenizer();
-    let renderer = backends.chat_backend.chat_renderer();
-    let prefix = "BEGIN: <|open|>think<|sep|> ";
-    let mut request = ChatRequest::for_test();
-    request.messages.push(ChatMessage::assistant_text(prefix));
-    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
-
-    let prompt = renderer.render(&request)?.prompt;
-    let Prompt::TokenIds(prompt_ids) = &prompt else {
-        bail!("the Kimi renderer must return prompt token IDs");
-    };
-    let mut expected_tail = tokenizer.encode(
-        "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
-        false,
-    )?;
-    expected_tail.extend(tokenizer.encode_ordinary(prefix)?);
-    assert!(
-        prompt_ids.ends_with(&expected_tail),
-        "prompt must end in the open response prefix"
-    );
-
-    for completion in [
-        "OK<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>",
-        "OK",
-    ] {
-        let completion = Prompt::TokenIds(tokenizer.encode(completion, false)?);
-        let rendered = RenderedTurn {
-            prompt: prompt.clone(),
-            completion,
-        };
-        let parsed = parse_completion(&case, &backends, &request, &rendered).await?;
-        assert_eq!(parsed.message.text(), "OK");
-        assert_eq!(parsed.message.reasoning(), None);
-    }
-
-    let reasoning = "Step 1. ";
-    *request.messages.last_mut().unwrap() = ChatMessage::assistant_blocks(vec![
-        AssistantContentBlock::Reasoning {
-            text: reasoning.into(),
-        },
-        AssistantContentBlock::Text {
-            text: String::new(),
-            phase: None,
-        },
-    ]);
-    let prompt = renderer.render(&request)?.prompt;
-    let Prompt::TokenIds(prompt_ids) = &prompt else {
-        bail!("the Kimi renderer must return prompt token IDs");
-    };
-    let mut expected_tail = tokenizer.encode(
-        "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>",
-        false,
-    )?;
-    expected_tail.extend(tokenizer.encode_ordinary(reasoning)?);
-    assert!(prompt_ids.ends_with(&expected_tail));
-    for (completion, content) in [
-        (
-            "Step 2.<|close|>think<|sep|><|open|>response<|sep|>OK<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>",
-            "OK",
-        ),
-        ("Step 2.", ""),
-    ] {
-        let rendered = RenderedTurn {
-            prompt: prompt.clone(),
-            completion: Prompt::TokenIds(tokenizer.encode(completion, false)?),
-        };
-        let parsed = parse_completion(&case, &backends, &request, &rendered).await?;
-        assert_eq!(parsed.message.reasoning().as_deref(), Some("Step 2."));
-        assert_eq!(parsed.message.text(), content);
-    }
-    Ok(())
 }
 
 /// The registry with the model families built into `vllm-chat`.
