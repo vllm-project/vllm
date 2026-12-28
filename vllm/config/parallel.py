@@ -1359,7 +1359,12 @@ class ParallelConfig:
             self.data_parallel_size = envs.VLLM_DP_SIZE
             self.data_parallel_rank = envs.VLLM_DP_RANK
             self.data_parallel_rank_local = envs.VLLM_DP_RANK_LOCAL
-            self.data_parallel_master_ip = envs.VLLM_DP_MASTER_IP
+            if self.data_parallel_backend != "ray":
+                # The ray backend resolves data_parallel_master_ip in
+                # EngineArgs (host IP or --data-parallel-address) and matches
+                # it against the master's `node:<ip>` resource. The env
+                # default 127.0.0.1 would not match the master node.
+                self.data_parallel_master_ip = envs.VLLM_DP_MASTER_IP
             self.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
 
             if self.data_parallel_size > 1 and self.is_moe_model is False:
