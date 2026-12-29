@@ -1297,3 +1297,64 @@ def test_snapshot_partial_promotion_and_eviction_clears_all_aliases():
     pool.evict_blocks({blk.block_id})
     snap.apply(pool.take_events())
     assert sum(counts(wire(snap.export())).values()) == 0
+
+
+def test_snapshot_partial_alias_learned_junction_and_eviction_clears_all():
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    pool = BlockPool(5, True, 64, enable_kv_cache_events=True)
+    snap = KVCacheSnapshot()
+    blk = pool.get_new_blocks(1)[0]
+    req = make_request("junction", list(range(256)), 64, sha256)
+
+    # 1) Partial alias at 128 -> 1 live reference (parent 64 not yet taught).
+    pool.cache_partial_block(req, blk, 128, 0, 256, keep_existing_hashes=True)
+    snap.apply(pool.take_events())
+    assert snap._references == 1
+    assert sum(counts(wire(snap.export())).values()) == 0
+
+    # 2) Promote to full block 256 while preserving 128 -> 2 live references.
+    pool.cache_full_blocks(req, [blk], 0, 1, 256, 0, keep_partial_hashes=True)
+    snap.apply(pool.take_events())
+    assert snap._references == 2
+    assert sum(counts(wire(snap.export())).values()) == 1
+
+    # 3) Add learned-junction alias at 64 (parent=None) -> all 3 buildable.
+    pool.cache_partial_block(req, blk, 64, 0, 256, keep_existing_hashes=True)
+    snap.apply(pool.take_events())
+    assert snap._references == 3
+    assert sum(counts(wire(snap.export())).values()) == 3
+
+    # 4) Re-registering an existing alias must be a no-op for events/refcounts.
+    pool.cache_partial_block(req, blk, 64, 0, 256, keep_existing_hashes=True)
+    assert pool.take_events() == []
+    assert snap._references == 3
+    assert sum(counts(wire(snap.export())).values()) == 3
+
+    # 5) Moving hashes to a private copy transfers aliases without new events.
+    dst = pool.get_new_blocks(1)[0]
+    pool.move_block_hashes(blk, dst)
+    assert pool.take_events() == []
+    assert snap._references == 3
+
+    # 6) Evicting the destination removes all three aliases cleanly.
+    pool.free_blocks([blk, dst])
+    pool.evict_blocks({dst.block_id})
+    snap.apply(pool.take_events())
+    assert snap._references == 0
+    assert sum(counts(wire(snap.export())).values()) == 0
+
+    # 7) Cache reset clears any remaining partial aliases cleanly.
+    blk2 = pool.get_new_blocks(1)[0]
+    pool.cache_partial_block(req, blk2, 64, 0, 256, keep_existing_hashes=True)
+    snap.apply(pool.take_events())
+    assert snap._references == 1
+    pool.free_blocks([blk2])
+    assert pool.reset_prefix_cache()
+    snap.apply(pool.take_events())
+    assert snap._references == 0
+    assert sum(counts(wire(snap.export())).values()) == 0

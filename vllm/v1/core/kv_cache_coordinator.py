@@ -98,6 +98,7 @@ class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
     enable_partial_hash_hits = False
+    enable_compressed_partial_hits = False
 
     def __init__(
         self,
@@ -770,20 +771,17 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self._cache_commit_alignment = (
             1 if mamba_partial else cache_hit_alignment_tokens
         )
+        self.enable_compressed_partial_hits = (
+            self.enable_partial_hash_hits and not mamba_partial
+        )
         for manager in self.single_type_managers:
-            manager.compressed_partial_hits = (
-                self.enable_partial_hash_hits and not mamba_partial
-            )
+            manager.compressed_partial_hits = self.enable_compressed_partial_hits
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         # Only native compressed attention groups: a first-group miss bounds
         # all later lookups by zero. Exclude managers with independent hits.
-        self._can_short_circuit_miss = (
-            self.enable_partial_hash_hits
-            and not mamba_partial
-            and all(
-                type(m) in (FullAttentionManager, SlidingWindowManager)
-                for m in self.single_type_managers
-            )
+        self._can_short_circuit_miss = self.enable_compressed_partial_hits and all(
+            type(m) in (FullAttentionManager, SlidingWindowManager)
+            for m in self.single_type_managers
         )
         self.verify_and_split_kv_cache_groups()
 

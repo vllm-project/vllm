@@ -723,3 +723,41 @@ def test_idle_partial_hit_retry_cap_guards():
     held = manager.block_pool.get_new_blocks(1)
     assert manager.get_idle_partial_hit_retry_cap(blocks, hit, None) is None
     manager.block_pool.free_blocks(held)
+
+
+def test_mamba_partial_hits_bypass_compressed_capacity_guards():
+    from tests.v1.core.test_prefix_caching import _make_hybrid_kv_cache_config
+
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(32, 32, ["full", "mamba"]),
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+    assert manager.enable_partial_hash_hits is True
+    assert manager.enable_compressed_partial_hits is False
+
+    # Mamba caches partial checkpoints at hash-aligned chunk boundaries.
+    tokens = list(range(20))
+    owner = make_request("mamba_owner", tokens, 4, sha256)
+    for chunk in (16, 4):
+        manager.new_step_starts()
+        assert manager.allocate_slots(owner, chunk) is not None
+        owner.num_computed_tokens += chunk
+        _, retained_copies = manager.take_kv_cache_block_copies()
+        manager.block_pool.free_blocks(retained_copies)
+    _, retained_ckpts = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained_ckpts)
+    _finish(manager, owner)
+    assert manager.get_num_free_blocks() == manager.block_pool.num_gpu_blocks - 1
+
+    ext = make_request("mamba_ext", tokens + [9000] * 8, 4, sha256)
+    with patch.object(
+        manager,
+        "_partial_hit_exceeds_pool_capacity",
+        wraps=manager._partial_hit_exceeds_pool_capacity,
+    ) as cap_spy:
+        blocks, hit, _ = manager.get_computed_blocks(ext, num_extra_tokens=4)
+        assert hit == 16
+        assert cap_spy.call_count == 0
+    assert manager.get_idle_partial_hit_retry_cap(blocks, hit, None) is None

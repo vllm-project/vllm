@@ -530,6 +530,48 @@ class BlockPool:
 
         _flush_run(num_cached_blocks)
 
+    def _build_partial_block_stored_event(
+        self,
+        request: Request,
+        block_hash: BlockHash,
+        num_tokens: int,
+        kv_cache_group_id: int,
+    ) -> BlockStored:
+        """Build a `BlockStored` KV event for a single partial-block entry."""
+        parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
+            request, num_tokens
+        )
+        parent_block_hash = (
+            maybe_convert_block_hash(parent_hash) if parent_hash is not None else None
+        )
+        block_end = num_tokens
+        curr_mm_idx = 0
+        mm_features = request.mm_features
+        if block_start > 0 and mm_features:
+            last_mm_pos = mm_features[-1].mm_position
+            if last_mm_pos.offset + last_mm_pos.length > block_start:
+                curr_mm_idx, _ = get_mm_features_in_window(
+                    mm_features, block_start, block_end
+                )
+        extra_keys, _ = self.generate_event_extra_keys(
+            request, block_start, block_end, curr_mm_idx
+        )
+        return self._build_block_stored_event(
+            request,
+            block_hashes=[maybe_convert_block_hash(block_hash)],
+            parent_block_hash=parent_block_hash,
+            start_token_idx=block_start,
+            end_token_idx=block_end,
+            block_size=block_end - block_start,
+            kv_cache_group_id=kv_cache_group_id,
+            extra_keys_list=[extra_keys],
+            lookahead_token_ids=(
+                [self.get_lookahead_token_ids(request, block_end)]
+                if self.num_hash_lookahead_tokens
+                else None
+            ),
+        )
+
     def emit_cached_partial_block_event(
         self,
         request: Request,
@@ -559,41 +601,9 @@ class BlockPool:
             is None
         ):
             return
-        parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
-            request, num_tokens
-        )
-        parent_block_hash = (
-            maybe_convert_block_hash(parent_hash) if parent_hash is not None else None
-        )
-        block_end = num_tokens
-        curr_mm_idx = 0
-        mm_features = request.mm_features
-        if block_start > 0 and mm_features:
-            last_mm_pos = mm_features[-1].mm_position
-            if last_mm_pos.offset + last_mm_pos.length > block_start:
-                curr_mm_idx, _ = get_mm_features_in_window(
-                    mm_features, block_start, block_end
-                )
-        extra_keys, _ = self.generate_event_extra_keys(
-            request, block_start, block_end, curr_mm_idx
-        )
         self.kv_event_queue.append(
-            BlockStored(
-                block_hashes=[maybe_convert_block_hash(block_hash)],
-                parent_block_hash=parent_block_hash,
-                token_ids=request.all_token_ids[block_start:block_end],
-                block_size=block_end - block_start,
-                lora_id=request.lora_request.adapter_id
-                if request.lora_request
-                else None,
-                medium=self.medium,
-                lora_name=request.lora_request.name if request.lora_request else None,
-                extra_keys=to_event_extra_keys([extra_keys]),
-                group_idx=kv_cache_group_id,
-                session_id=request.session_id,
-                lookahead_token_ids=[self.get_lookahead_token_ids(request, block_end)]
-                if self.num_hash_lookahead_tokens
-                else None,
+            self._build_partial_block_stored_event(
+                request, block_hash, num_tokens, kv_cache_group_id
             )
         )
 
@@ -685,47 +695,9 @@ class BlockPool:
         if newly_populated:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events and not already_cached:
-            parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
-                request, num_tokens
-            )
-            parent_block_hash = (
-                maybe_convert_block_hash(parent_hash)
-                if parent_hash is not None
-                else None
-            )
-            block_end = num_tokens
-            curr_mm_idx = 0
-            mm_features = request.mm_features
-            if block_start > 0 and mm_features:
-                last_mm_pos = mm_features[-1].mm_position
-                if last_mm_pos.offset + last_mm_pos.length > block_start:
-                    curr_mm_idx, _ = get_mm_features_in_window(
-                        mm_features, block_start, block_end
-                    )
-            extra_keys, _ = self.generate_event_extra_keys(
-                request, block_start, block_end, curr_mm_idx
-            )
             self.kv_event_queue.append(
-                BlockStored(
-                    block_hashes=[maybe_convert_block_hash(block_hash)],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=request.all_token_ids[block_start:block_end],
-                    block_size=block_end - block_start,
-                    lora_id=request.lora_request.adapter_id
-                    if request.lora_request
-                    else None,
-                    medium=self.medium,
-                    lora_name=request.lora_request.name
-                    if request.lora_request
-                    else None,
-                    extra_keys=to_event_extra_keys([extra_keys]),
-                    group_idx=kv_cache_group_id,
-                    session_id=request.session_id,
-                    lookahead_token_ids=[
-                        self.get_lookahead_token_ids(request, block_end)
-                    ]
-                    if self.num_hash_lookahead_tokens
-                    else None,
+                self._build_partial_block_stored_event(
+                    request, block_hash, num_tokens, kv_cache_group_id
                 )
             )
         return block_hash_with_group_id

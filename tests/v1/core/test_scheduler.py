@@ -3128,6 +3128,115 @@ def test_prefix_lm_scheduler_compatible_with_deferred_hit_events(tmp_path):
         assert list(req.output_token_ids) == [42]
 
 
+def test_spec_decode_padded_partial_hit_survives_long_prefill_threshold(tmp_path):
+    """A 1-token tail padded for uniform spec decode must not be clipped by
+    long_prefill_token_threshold, while unpadded long prefills still are."""
+    from tests.v1.core.prefix_cache.test_compressed_hybrid_partial_hits import (
+        make_cuda_dsv4_kv_config,
+    )
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    OPTConfig(
+        architectures=["OPTForCausalLM"], max_position_embeddings=8192
+    ).save_pretrained(tmp_path)
+    spec = SpeculativeConfig(model="ngram", num_speculative_tokens=5)
+    spec.method = "mtp"
+    base = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=8192,
+        max_num_batched_tokens=2048,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        num_blocks=256,
+        block_size=256,
+        speculative_config=spec,
+        long_prefill_token_threshold=4,
+    )
+    base.scheduler_config.long_prefill_token_threshold_adaptive = False
+    scheduler = Scheduler(
+        vllm_config=base.vllm_config,
+        structured_output_manager=base.structured_output_manager,
+        kv_cache_config=make_cuda_dsv4_kv_config(num_blocks=256),
+        block_size=256,
+        hash_block_size=4,
+    )
+    assert scheduler.num_spec_tokens == 5
+    assert scheduler.dynamic_sd_lookup is None
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256, scheduler.num_hash_lookahead_tokens)
+
+    # 1) Warm a 129-token prompt so the 128-token partial alias is cached.
+    prompt = list(range(129))
+    seed = Request(
+        "seed",
+        prompt,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(seed)
+    while not seed.is_finished():
+        out = scheduler.schedule()
+        _model_output(scheduler, out, [[] if seed.is_prefill_chunk else [42]])
+
+    # 2) Resend the 129-token prompt alongside another waiting request so
+    # long_prefill_token_threshold=4 is active. The 1-token tail pads to 6
+    # uniform spec slots and must not be clipped to 4; the second request's
+    # uncached 20-token prefill is still clipped to 4 without spec padding.
+    resend = Request(
+        "resend",
+        prompt,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    other = Request(
+        "other",
+        [5000 + i for i in range(20)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(resend)
+    scheduler.add_request(other)
+    out = scheduler.schedule()
+    by_id = {r.req_id: r for r in out.scheduled_new_reqs}
+    assert by_id["resend"].num_computed_tokens == 128
+    assert out.num_scheduled_tokens["resend"] == 6
+    assert out.scheduled_spec_decode_tokens["resend"] == [-1] * 5
+    assert out.num_scheduled_tokens["other"] == 4
+    assert "other" not in out.scheduled_spec_decode_tokens
+
+    # 3) A threshold of 1 clipping a multi-token remainder past a 128-token hit
+    # (where num_computed_tokens > 0 would otherwise qualify for padding) must
+    # not add speculative padding.
+    scheduler.finish_requests(["resend", "other"], RequestStatus.FINISHED_ABORTED)
+    scheduler.scheduler_config.long_prefill_token_threshold = 1
+    long_a = Request(
+        "long_a",
+        prompt + [6000, 6001],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    long_b = Request(
+        "long_b",
+        [7000 + i for i in range(20)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(long_a)
+    scheduler.add_request(long_b)
+    out2 = scheduler.schedule()
+    by_id2 = {r.req_id: r for r in out2.scheduled_new_reqs}
+    assert by_id2["long_a"].num_computed_tokens == 128
+    assert out2.num_scheduled_tokens["long_a"] == 1
+    assert "long_a" not in out2.scheduled_spec_decode_tokens
+
+
 def test_full_sequence_admission_covers_the_first_decode_step():
     """Admission counts the first spec decode step, so a request whose step
     needs a block the pool lacks waits instead of being preempted after its

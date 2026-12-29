@@ -770,7 +770,8 @@ class Scheduler(SchedulerInterface):
                 if getattr(self, "scheduler_reserve_full_isl", False)
                 else 0,
             )
-            if connector is None and self.kv_cache_manager.enable_partial_hash_hits
+            if connector is None
+            and self.kv_cache_manager.enable_compressed_partial_hits
             else 0
         )
         blocks, num_local, shared_prefix_boundary = (
@@ -1323,8 +1324,7 @@ class Scheduler(SchedulerInterface):
                     defer_hit_events = (
                         self.enable_kv_cache_events
                         and self.connector is None
-                        and not self.has_mamba_layers
-                        and self.kv_cache_manager.enable_partial_hash_hits
+                        and self.kv_cache_manager.enable_compressed_partial_hits
                         and getattr(request, "kv_cache_report_mode", "incremental")
                         == "full"
                     )
@@ -1592,7 +1592,10 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
-                    if 0 < long_prefill_token_threshold < num_new_tokens:
+                    if (
+                        not pad_spec_decode
+                        and 0 < long_prefill_token_threshold < num_new_tokens
+                    ):
                         num_new_tokens = long_prefill_token_threshold
 
                     # chunked prefill has to be enabled explicitly to allow
@@ -1748,7 +1751,7 @@ class Scheduler(SchedulerInterface):
                     # pool. Retry this same queue head with a shorter whole-
                     # block (or cold) cap and recompute all step budgets.
                     if (
-                        self.kv_cache_manager.enable_partial_hash_hits
+                        self.kv_cache_manager.enable_compressed_partial_hits
                         and did_prefix_cache_lookup
                         and num_new_local_computed_tokens > 0
                         and not self.running

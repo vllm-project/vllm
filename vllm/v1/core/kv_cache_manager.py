@@ -310,6 +310,11 @@ class KVCacheManager:
         return self.coordinator.enable_partial_hash_hits
 
     @property
+    def enable_compressed_partial_hits(self) -> bool:
+        """Whether non-Mamba compressed hybrid partial hash hits are enabled."""
+        return self.coordinator.enable_compressed_partial_hits
+
+    @property
     def group_block_sizes(self) -> tuple[int, ...]:
         """Effective block size of each KV cache group."""
         return self.coordinator.group_block_sizes
@@ -481,7 +486,8 @@ class KVCacheManager:
             request.num_computed_tokens + num_new_computed_tokens
         )
         if not any(
-            manager._has_partial_local_hit(blocks, num_local_computed_tokens)
+            manager.compressed_partial_hits
+            and manager._has_partial_local_hit(blocks, num_local_computed_tokens)
             for manager, blocks in zip(
                 self.coordinator.single_type_managers, computed_blocks
             )
@@ -517,7 +523,7 @@ class KVCacheManager:
         cold retry (`0`).
         """
         if (
-            not self.enable_partial_hash_hits
+            not self.enable_compressed_partial_hits
             or hit <= 0
             or (previous_cap is not None and previous_cap <= 0)
             or self.get_num_free_blocks() != self.block_pool.num_gpu_blocks - 1
@@ -588,7 +594,7 @@ class KVCacheManager:
         # block boundaries until the returned hit is affordable or 0.
         while (
             num_new_computed_tokens > 0
-            and self.coordinator.enable_partial_hash_hits
+            and self.coordinator.enable_compressed_partial_hits
             # Every effective group block size divides the scheduler block.
             and (request.num_computed_tokens + num_new_computed_tokens)
             % self.coordinator.scheduler_block_size
