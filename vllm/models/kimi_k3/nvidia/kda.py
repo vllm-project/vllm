@@ -1000,9 +1000,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             core_attn_out=core_attn_out,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
-        return self._o_proj(core_attn_out)
-
-    def _o_proj(self, core_attn_out: torch.Tensor) -> torch.Tensor:
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(core_attn_out):
             return self.gemm_rs_ar.apply(core_attn_out, self.o_proj)
         return self.o_proj(core_attn_out)[0]
