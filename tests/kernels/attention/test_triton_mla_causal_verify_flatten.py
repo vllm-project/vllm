@@ -246,6 +246,11 @@ def test_decode_lse_is_fp32_for_bf16_query(dcp_world_size):
     assert captured["lse"].shape == (len(CONTEXT_LENS), NUM_HEADS)
 
 
+@pytest.mark.parametrize("split_len", [0, 1024])
+def test_there_is_always_a_kv_split(split_len: int):
+    assert _compute_num_kv_splits(0, 304, split_len) == 1
+
+
 def test_workspace_reservation_is_sized_by_the_sliding_window():
     """The builder reserves after memory profiling, so reserving max_model_len's
     splits for a windowed layer would grow the workspace past what the KV cache

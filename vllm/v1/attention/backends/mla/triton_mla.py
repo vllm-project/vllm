@@ -54,7 +54,7 @@ _BI_MAX_SPLITS = 128
 def _compute_num_kv_splits(max_seq_len: int, sm_count: int, split_len: int = 0) -> int:
     # Power of 2 to avoid excessive kernel instantiations.
     if split_len:
-        return triton.next_power_of_2(cdiv(max_seq_len, split_len))
+        return triton.next_power_of_2(max(1, cdiv(max_seq_len, split_len)))
     # Capped by an SM-based maximum (occupancy multiplier allows multiple blocks
     # per SM for latency hiding).
     ideal_splits = triton.next_power_of_2(max(1, max_seq_len // _MIN_WORK_PER_SPLIT))
