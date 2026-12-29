@@ -5438,6 +5438,35 @@ def test_prefetch_rollback_contains_cleanup_errors(monkeypatch):
     assert not mgr.has_pending_work()
 
 
+def test_prefetch_rolls_back_when_key_registration_fails(monkeypatch):
+    mgr, (first, failing) = _make_hint_tiering_with_tiers(
+        2, ["test_metrics_0", "test_metrics_1"]
+    )
+    finished = []
+
+    def fail_on_request_keys(keys, positions, ctx):
+        raise RuntimeError("key registration failed")
+
+    original_finish = first.on_request_finished
+
+    def finish_first(ctx):
+        finished.append(ctx.req_id)
+        original_finish(ctx)
+
+    monkeypatch.setattr(failing, "on_request_keys", fail_on_request_keys)
+    monkeypatch.setattr(first, "on_request_finished", finish_first)
+
+    with pytest.raises(RuntimeError, match="key registration failed"):
+        mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+
+    (hint_id,) = finished
+    assert hint_id.startswith("kv-prefetch-")
+    assert hint_id not in mgr._req_state
+    assert hint_id not in mgr._metrics._request_states
+    assert mgr._prefetch_jobs == {}
+    assert not mgr.has_pending_work()
+
+
 def test_prefetch_caps_open_hint_jobs(monkeypatch):
     from vllm.v1.kv_offload.tiering import manager as manager_module
 

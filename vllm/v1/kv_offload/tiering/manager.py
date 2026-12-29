@@ -1329,14 +1329,25 @@ class TieringOffloadingManager(OffloadingManager):
             num_tokens=None,
         )
         self.on_new_request(job_context)
-        self.on_request_keys(keys, positions, job_context)
-        self._prefetch_jobs[job_context.req_id] = PrefetchJob(
-            req_context=job_context,
-            keys=tuple(keys),
-            positions=tuple(positions),
-            retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
-        )
-        self._metrics.on_prefetch_hint_accepted()
+        try:
+            self.on_request_keys(keys, positions, job_context)
+            self._prefetch_jobs[job_context.req_id] = PrefetchJob(
+                req_context=job_context,
+                keys=tuple(keys),
+                positions=tuple(positions),
+                retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
+            )
+            self._metrics.on_prefetch_hint_accepted()
+        except Exception:
+            self._prefetch_jobs.pop(job_context.req_id, None)
+            try:
+                self.on_request_finished(job_context)
+            except Exception:
+                logger.exception(
+                    "Failed to roll back registration of prefetch request %s",
+                    job_context.req_id,
+                )
+            raise
 
     def _advance_prefetch_jobs(self) -> None:
         """Converge, commit, promote, and close every open hint's job."""
