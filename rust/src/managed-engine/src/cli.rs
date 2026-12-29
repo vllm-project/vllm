@@ -688,10 +688,21 @@ fn append_json_list(
     };
     let mut segments = path.split('.');
     let leaf_key = segments.next_back().expect("validated dotted path is non-empty");
+    let mut traversed = String::new();
     for key in segments {
+        if !traversed.is_empty() {
+            traversed.push('.');
+        }
+        traversed.push_str(key);
         let entry = map.entry(key.to_owned()).or_insert_with(|| Value::Object(Map::new()));
         if !entry.is_object() {
-            *entry = Value::Object(Map::new());
+            return Err(subcmd.clone().error(
+                ErrorKind::InvalidValue,
+                format!(
+                    "cannot append to non-array JSON field '{path}' in --{flag}: '{traversed}' is not an object (found {})",
+                    json_value_type_name(entry)
+                ),
+            ));
         }
         let Value::Object(next) = entry else {
             unreachable!();

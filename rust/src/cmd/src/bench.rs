@@ -168,6 +168,21 @@ mod tests {
                 "--extra-body.nested.stop+",
                 "cannot append to non-array JSON field 'nested.stop' in --extra-body (found string)",
             ),
+            (
+                r#"{"nested": "scalar"}"#,
+                "--extra-body.nested.stop+",
+                "cannot append to non-array JSON field 'nested.stop' in --extra-body: 'nested' is not an object (found string)",
+            ),
+            (
+                r#"{"nested": ["x"]}"#,
+                "--extra-body.nested.stop+",
+                "cannot append to non-array JSON field 'nested.stop' in --extra-body: 'nested' is not an object (found array)",
+            ),
+            (
+                r#"{"a": {"b": 42}}"#,
+                "--extra-body.a.b.stop+",
+                "cannot append to non-array JSON field 'a.b.stop' in --extra-body: 'a.b' is not an object (found number)",
+            ),
         ] {
             let args = if flag.contains('=') {
                 vec!["vllm-rs", "bench", "serve", "--extra-body", raw, flag]
