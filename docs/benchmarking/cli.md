@@ -944,6 +944,10 @@ With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
 attention mask is passed to the model. If the tokenizer has no padding token,
 the benchmark uses its end-of-sequence token for padding.
 
+With `--backend hf`, output token counts include every sequence generated for
+each prompt with `--n`. The count includes the end-of-sequence token and excludes
+batch padding after it.
+
 #### VisionArena Benchmark for Vision Language Models
 
 ```bash
