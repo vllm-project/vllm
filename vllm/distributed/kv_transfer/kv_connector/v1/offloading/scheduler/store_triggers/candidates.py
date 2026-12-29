@@ -512,26 +512,48 @@ def _reachable_store_block_mask(
     )
 
 
-def _decode_window(
-    config: SchedulerOffloadConfig,
-    req_status: RequestOffloadState,
-    group_idx: int,
-) -> range | None:
-    """Bound the running reuse scan and identify the window to store at finish."""
-    group = config.kv_group_configs[group_idx]
-    req = req_status.req
+def decode_alignment(
+    config: SchedulerOffloadConfig, group: GroupOffloadConfig
+) -> int | None:
+    """Alignment in chunks for groups that can store a decode window."""
     if (
-        config.offload_prompt_only
+        config.retention_interval != 0
+        or config.offload_prompt_only
         or config.blocks_per_chunk != 1
         or group.manager_cls not in (SlidingWindowManager, SparseSlidingWindowManager)
-        or req.resumable
     ):
         return None
-    alignment = _final_swa_alignment_blocks(config, group)
-    if alignment is None:
+    return _final_swa_alignment_blocks(config, group)
+
+
+def _decode_window_end(
+    req_status: RequestOffloadState, group_idx: int, alignment: int
+) -> int:
+    """Watch the first window even when lookahead delays its last hash."""
+    req = req_status.req
+    group = req_status.config.kv_group_configs[group_idx]
+    limit = min(req.num_computed_tokens - req.num_in_flight_tokens, req.num_tokens - 1)
+    if req_status.max_offload_tokens is not None:
+        limit = min(limit, req_status.max_offload_tokens)
+    chunks = req_status.storable_chunks(
+        group, req_status.group_states[group_idx], limit
+    )
+    end = chunks - chunks % alignment
+    if end <= 0 and req.status is RequestStatus.RUNNING:
+        return alignment if limit >= alignment * group.tokens_per_chunk else 0
+    return end
+
+
+def _decode_window(
+    config: SchedulerOffloadConfig, req_status: RequestOffloadState, group_idx: int
+) -> range | None:
+    """The complete window a finished request can store."""
+    group = config.kv_group_configs[group_idx]
+    alignment = decode_alignment(config, group)
+    req = req_status.req
+    if alignment is None or req.resumable:
         return None
-    running = req.status is RequestStatus.RUNNING
-    if not running and req.status not in (
+    if req.status not in (
         RequestStatus.FINISHED_STOPPED,
         RequestStatus.FINISHED_LENGTH_CAPPED,
         RequestStatus.FINISHED_REPETITION,
@@ -539,30 +561,16 @@ def _decode_window(
         RequestStatus.FINISHED_ABORTED,
     ):
         return None
-    # A declined store can leave the cursor inside the first window. Follow
-    # confirmed, keyed KV even if the cursor has not crossed that boundary.
-    confirmed = req.num_computed_tokens - req.num_in_flight_tokens
-    limit = min(confirmed, req.num_tokens - 1)
-    if req_status.max_offload_tokens is not None:
-        limit = min(limit, req_status.max_offload_tokens)
+    end = _decode_window_end(req_status, group_idx, alignment)
+    if end * group.tokens_per_chunk <= req.num_prompt_tokens:
+        return None
     state = req_status.group_states[group_idx]
-    chunks = req_status.storable_chunks(group, state, limit)
-    end = chunks - chunks % alignment
-    if end <= 0:
-        if not running or limit < alignment * group.tokens_per_chunk:
-            return None
-        # Core can release the first window before lookahead supplies its
-        # last hash. Watch those pages now, but never store an unkeyed tail.
-        end = alignment
     # An aligned hit has no right padding.
     window = group.sliding_window_size_in_chunks
     assert window is not None
     tail = range(max(0, end - window), end)
     # A resume needs the whole window, including any pages below the cursor.
-    if not running and (
-        end * group.tokens_per_chunk <= req.num_prompt_tokens
-        or not all(state.block_ids[i] for i in tail)
-    ):
+    if not all(state.block_ids[i] for i in tail):
         return None
     return tail
 
@@ -571,16 +579,19 @@ def final_swa_tail_start_chunk(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
     config_group_idx: int,
+    decode_alignment_chunks: int | None = None,
 ) -> int | None:
     """The lowest chunk that a finish-time store of the final SWA tail can read.
 
-    Sparse retention can revisit the window ending at the last aligned
-    decode boundary. Dense retention revisits the final partial segment.
+    With sparse retention the cursor can pass the decode window before
+    the request finishes. With dense retention the current segment start
+    bounds the final partial segment because the committed prefix grows.
 
     Args:
         config: the scheduler offloading config.
         req_status: the request.
         config_group_idx: the index of the group in the offloading config.
+        decode_alignment_chunks: precomputed alignment for decode windows.
 
     Returns:
         The first chunk of the final tail, or None if the group has no final
@@ -589,11 +600,25 @@ def final_swa_tail_start_chunk(
     """
     group_config = config.kv_group_configs[config_group_idx]
     if config.retention_interval == 0:
-        # Store progress can pass a window before EOS makes it reachable.
-        tail = _decode_window(config, req_status, config_group_idx)
-        return tail.start if tail is not None else None
+        if req_status.req.status is not RequestStatus.RUNNING:
+            tail = _decode_window(config, req_status, config_group_idx)
+            return tail.start if tail is not None else None
+        if decode_alignment_chunks is None:
+            decode_alignment_chunks = decode_alignment(config, group_config)
+        if decode_alignment_chunks is None or req_status.req.resumable:
+            return None
+        # The reuse scan only needs a lower bound. Check page availability
+        # when the request finishes.
+        end = _decode_window_end(req_status, config_group_idx, decode_alignment_chunks)
+        if end <= 0:
+            return None
+        window = group_config.sliding_window_size_in_chunks
+        assert window is not None
+        return max(0, end - window)
+    if config.retention_interval is not None:
+        return None
     alignment_blocks = _final_swa_alignment_blocks(config, group_config)
-    if alignment_blocks is None or config.retention_interval is not None:
+    if alignment_blocks is None:
         return None
     num_chunks = req_status.storable_chunks(
         group_config,
