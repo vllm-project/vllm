@@ -118,6 +118,23 @@ class MooncakeConnectorScheduler:
         self.blocks_per_sw = [
             sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
+        # Precompute only transfer groups that need block clipping on hot path.
+        self._sw_clip_groups: tuple[tuple[int, int], ...] = (
+            tuple((i, n) for i, n in enumerate(self.blocks_per_sw) if n)
+            if self._is_hma_required
+            else ()
+        )
+        sw_indices = {i for i, _ in self._sw_clip_groups}
+        self._mamba_clip_groups: tuple[tuple[int, int], ...] = (
+            tuple(
+                (i, group.manager_config.params.num_speculative_blocks)
+                for i, group in enumerate(kv_cache_config.transfer_groups)
+                if i not in sw_indices
+                and isinstance(group.manager_config.params, MambaManager.Params)
+            )
+            if (self._layerwise and self._has_mamba)
+            else ()
+        )
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
             self._pending_layerwise_sends: set[str] = set()
@@ -135,19 +152,25 @@ class MooncakeConnectorScheduler:
             selected = list(block_ids)
         else:
             selected = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-        clip_ssm = self._layerwise and self._has_mamba
-        if not self._is_hma_required and not clip_ssm:
-            return selected
-        for i, blocks in enumerate(selected):
-            if self._is_hma_required and (n_sw := self.blocks_per_sw[i]):
-                selected[i] = blocks[-n_sw:]
-            elif clip_ssm:
-                params = self.kv_cache_config.transfer_groups[i].manager_config.params
-                if isinstance(params, MambaManager.Params):
-                    selected[i] = clip_ssm_state_blocks(
-                        blocks, params.num_speculative_blocks
-                    )
+        for i, n_sw in self._sw_clip_groups:
+            selected[i] = selected[i][-n_sw:]
+        for i, num_spec in self._mamba_clip_groups:
+            selected[i] = clip_ssm_state_blocks(selected[i], num_spec)
         return selected
+
+    @staticmethod
+    def _remote_prefill_route(
+        params: dict[str, Any] | None,
+    ) -> tuple[EngineId, str, TransferId] | None:
+        """Return (remote_engine_id, remote_bootstrap_addr, transfer_id) if valid."""
+        if not params or not params.get("do_remote_prefill"):
+            return None
+        remote_engine_id = params.get("remote_engine_id")
+        remote_bootstrap_addr = params.get("remote_bootstrap_addr")
+        transfer_id = params.get("transfer_id")
+        if remote_engine_id and remote_bootstrap_addr and transfer_id:
+            return remote_engine_id, remote_bootstrap_addr, transfer_id
+        return None
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
@@ -271,20 +294,9 @@ class MooncakeConnectorScheduler:
         ):
             self._truncate_mamba_request_for_prefill(request)
 
-        if (
-            self._kv_lease_duration is not None
-            and params is not None
-            and params.get("do_remote_prefill")
-            and all(
-                params.get(p)
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            )
-        ):
-            self._lease_reqs[request.request_id] = (
-                params["remote_engine_id"],
-                params["remote_bootstrap_addr"],
-                params["transfer_id"],
-            )
+        route = self._remote_prefill_route(params)
+        if self._kv_lease_duration is not None and route is not None:
+            self._lease_reqs[request.request_id] = route
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         # Failed pulls are reported here too.
@@ -333,7 +345,7 @@ class MooncakeConnectorScheduler:
         if not params:
             return 0, False
 
-        if params.get("do_remote_prefill"):
+        if self._remote_prefill_route(params) is not None:
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
             count = self._get_remote_prefill_token_count(request) - num_computed_tokens
@@ -359,11 +371,8 @@ class MooncakeConnectorScheduler:
             return
 
         if params.get("do_remote_prefill"):
-            assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            ):
+            if self._remote_prefill_route(params) is not None:
+                assert not self.is_kv_producer
                 # Zero means no load, including when MultiConnector chose
                 # another connector. Still notify P to release its blocks.
                 unhashed_block_ids = (
@@ -381,14 +390,14 @@ class MooncakeConnectorScheduler:
                     # This pull only releases P's blocks and never reaches
                     # finished_recving, so stop renewing the lease now.
                     self._lease_reqs.pop(request.request_id, None)
-            else:
+                # Only trigger 1 KV transfer per request once Mooncake claims it.
+                params["do_remote_prefill"] = False
+            elif not self.is_kv_producer:
                 logger.warning(
                     "Got invalid KVTransferParams: %s. This "
                     "request will not utilize KVTransfer",
                     params,
                 )
-            # Only trigger 1 KV transfer per request.
-            params["do_remote_prefill"] = False
 
         elif params.get("do_remote_decode"):
             assert not self.is_kv_consumer
@@ -490,7 +499,7 @@ class MooncakeConnectorScheduler:
         if not params or not params.get("transfer_id"):
             return False, None
 
-        if params.get("do_remote_prefill"):
+        if self._remote_prefill_route(params) is not None:
             # If do_remote_prefill is still True when the request is finished,
             # update_state_after_alloc must not have been called (the request
             # must have been aborted before it was scheduled).

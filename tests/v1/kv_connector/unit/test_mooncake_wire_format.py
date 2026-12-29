@@ -43,8 +43,37 @@ def test_transfer_region_array_like_wire_contract():
     decoded_generic = msgspec.msgpack.decode(raw)
     assert isinstance(decoded_generic, list)
     assert len(decoded_generic) == 8
+    # Positional field-order golden check (array_like=True relies on index order).
+    assert decoded_generic[0] == "model.layers.0.self_attn.attn"
+    assert decoded_generic[1] == 0x1000
+    assert decoded_generic[2] == 4096
+    assert decoded_generic[3] == 2048
+    assert decoded_generic[4] == 1
+    assert decoded_generic[5] == 512
+    assert decoded_generic[6] == [0, 1024]
+    assert decoded_generic[7] == {"k": [0, [1, 2, 4], [8, 4, 1]]}
     decoded = msgspec.msgpack.decode(raw, type=TransferRegion)
     assert decoded == region
+
+    # Older peer payload omitting optional trailing fields must still decode.
+    legacy_raw = _ENCODER.encode(["l0", 0x1000, 1024, 1024])
+    legacy = msgspec.msgpack.decode(legacy_raw, type=TransferRegion)
+    assert legacy == TransferRegion("l0", 0x1000, 1024, 1024)
+
+
+def test_heartbeat_and_pull_tagged_union_are_disjoint():
+    """Lease heartbeat payloads must not decode as PullMessage and vice versa."""
+    hb_raw = _ENCODER.encode(MooncakeLeaseHeartbeat(lease_transfer_ids=["t1"]))
+    pull_decoder = msgspec.msgpack.Decoder(PullMessage)
+    with pytest.raises(msgspec.DecodeError):
+        pull_decoder.decode(hb_raw)
+
+    pull_raw = _ENCODER.encode(
+        MooncakePullDone(engine_id="d0", tp_rank=0, pp_rank=0, transfer_ids=["t1"])
+    )
+    assert msgspec.msgpack.decode(pull_raw, type=MooncakeLeaseHeartbeat) == (
+        MooncakeLeaseHeartbeat(lease_transfer_ids=[])
+    )
 
 
 def test_push_response_status_and_minimal_bytes():

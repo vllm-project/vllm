@@ -12,7 +12,6 @@ Implementation modules live under:
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.base_worker import (
     MooncakeBaseWorker,
-    _load_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.connector import (
     MooncakeBaseConnector,
@@ -63,6 +62,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.push_worker import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.scheduler import (
     MooncakeConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
+    _load_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.te import (
     TransferEngineBackend,

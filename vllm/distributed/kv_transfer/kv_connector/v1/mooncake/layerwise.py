@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.kv_layout import (
     RegisteredKVLayout,
+    classify_kv_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -39,9 +40,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     BlockCopy,
+    PreparedBlockPair,
     TransferLayout,
     pair_transfer_layers,
-    plan_block_descriptors,
+    plan_prepared_block_descriptors,
+    prepare_block_pair,
     slice_layer_copies,
 )
 from vllm.logger import init_logger
@@ -51,7 +54,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
-    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
@@ -105,6 +107,35 @@ class _BlockSlice:
     source: tuple[int, ...]
     destination: tuple[int, ...]
     end_tokens: int
+    _prepared: dict[int, PreparedBlockPair] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    def prepared(self, split: int) -> PreparedBlockPair:
+        pair = self._prepared.get(split)
+        if pair is None:
+            pair = prepare_block_pair(self.source, self.destination, split)
+            self._prepared[split] = pair
+        return pair
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedLayerwiseLayout:
+    """Validated derived layout metadata committed atomically after registration."""
+
+    layer_index_by_name: dict[str, int]
+    layer_meta: dict[str, _LayerMeta]
+    prefix_layer_names: tuple[str, ...]
+    cache_specs: dict[str, str]
+
+
+def _prune_expired(retired: OrderedDict[str, float], now: float) -> None:
+    """Pop expired entries from the front of a monotonic-expiry OrderedDict."""
+    while retired:
+        first_key, deadline = next(iter(retired.items()))
+        if deadline > now:
+            break
+        retired.pop(first_key)
 
 
 def _build_pending_block_slice(
@@ -257,8 +288,8 @@ class RequestState:
     preempted: bool = False
     sent_tokens: dict[tuple[WorkerKey, str], int] = field(default_factory=dict)
     submitted_tokens: dict[tuple[WorkerKey, str], int] = field(default_factory=dict)
-    available_tokens: dict[int, int] = field(default_factory=dict)
-    dirty_layers: set[int] = field(default_factory=set)
+    available_tokens: dict[str, int] = field(default_factory=dict)
+    dirty_layers: set[str] = field(default_factory=set)
     sealed: bool = False
     error: str | None = None
     ack_scheduled_workers: set[WorkerKey] = field(default_factory=set)
@@ -278,11 +309,11 @@ class RequestState:
         self.dirty_layers.clear()
         self.sealed = False
 
-    def mark_layer_available(self, layer_index: int, end_tokens: int) -> None:
-        prev = self.available_tokens.get(layer_index)
+    def mark_layer_available(self, layer_name: str, end_tokens: int) -> None:
+        prev = self.available_tokens.get(layer_name)
         if prev is None or end_tokens > prev:
-            self.available_tokens[layer_index] = end_tokens
-        self.dirty_layers.add(layer_index)
+            self.available_tokens[layer_name] = end_tokens
+        self.dirty_layers.add(layer_name)
 
     def update_from_metadata(self, metadata: PushReqMeta) -> None:
         """Apply the current prefill step's request metadata."""
@@ -320,7 +351,6 @@ class LayerTransfer(NamedTuple):
 @dataclass(frozen=True)
 class PeerLayout:
     layers: dict[str, LayerTransfer]
-    remote_kv_cache_names: dict[int, list[str]]
     covered_layers: list[str]
     expected_workers: frozenset[WorkerKey]
 
@@ -348,7 +378,7 @@ class MooncakeLayerwiseRequestHandler:
         self._engine = engine
         self._ack_contexts: dict[tuple[str, WorkerKey], DecodeBatch] = {}
         self._layouts: OrderedDict[tuple[Any, ...], PeerLayout] = OrderedDict()
-        self._retired: dict[str, float] = {}
+        self._retired: OrderedDict[str, float] = OrderedDict()
         self.send_ready_queue: SimpleQueue[Destination] = SimpleQueue()
 
     def get_decode_ready_requests(self) -> Iterator[Destination]:
@@ -360,9 +390,9 @@ class MooncakeLayerwiseRequestHandler:
                 return
 
     def retire(self, transfer_id: str, deadline: float) -> None:
-        now = time.monotonic()
-        self._retired = {key: end for key, end in self._retired.items() if end > now}
+        _prune_expired(self._retired, time.monotonic())
         self._retired[transfer_id] = deadline
+        self._retired.move_to_end(transfer_id)
 
     def schedule_completion_ack(
         self,
@@ -430,14 +460,8 @@ class MooncakeLayerwiseRequestHandler:
                 await sock.send_multipart((identity, host.encode_response(response)))
                 return
             layers = engine.prepare_regions(meta)
-            remote_kv_cache_names: dict[int, list[str]] = {}
-            for name in layers:
-                remote_kv_cache_names.setdefault(
-                    engine.layer_index_by_name[name], []
-                ).append(name)
             layout = PeerLayout(
                 layers,
-                remote_kv_cache_names,
                 sorted(layers),
                 frozenset(
                     (meta.remote_engine_id, tp, pp, pcp)
@@ -542,10 +566,10 @@ class LayerwiseWriteEngine:
         # Shared across layer submissions within one forward, then cleared.
         self.cached_block_slices: dict[tuple, _BlockSlice | None] = {}
         self._ready_event: torch.Event | None = None
-        self.retired_transfer_expiry_times: dict[str, float] = {}
+        self.retired_transfer_expiry_times: OrderedDict[str, float] = OrderedDict()
         self.layer_index_by_name: dict[str, int] = {}
         self._layer_meta: dict[str, _LayerMeta] = {}
-        self._prefix_layer_indices: set[int] = set()
+        self._prefix_layer_names: tuple[str, ...] = ()
         self.cache_specs: dict[str, str] = {}
         self._lease_renewals: SimpleQueue[tuple[TransferId, float]] = SimpleQueue()
 
@@ -554,13 +578,16 @@ class LayerwiseWriteEngine:
         return [(tasks, future) for future, tasks in self._pending_batches.items()]
 
     def queue_lease_renewals(
-        self, transfer_ids: list[TransferId], lease_duration: float
+        self, transfer_ids: list[TransferId], lease_extension_s: float
     ) -> None:
-        deadline = time.monotonic() + lease_duration * 2 / 3
+        deadline = time.monotonic() + lease_extension_s
         for transfer_id in transfer_ids:
             self._lease_renewals.put((transfer_id, deadline))
 
-    def init_layout(self, candidate_layout: TransferLayout) -> None:
+    def prepare_layout(
+        self, candidate_layout: TransferLayout
+    ) -> _PreparedLayerwiseLayout:
+        """Pure pre-registration validation returning derived layout metadata."""
         writers: dict[tuple[int, int, int, int], str] = {}
         for region in candidate_layout.layers.values():
             key = (
@@ -579,21 +606,11 @@ class LayerwiseWriteEngine:
         if layer_index_by_name.keys() != specs.keys():
             raise ValueError("Registration collapsed cache writer identities")
         layer_meta: dict[str, _LayerMeta] = {}
+        prefix_layer_names: list[str] = []
         for name, layer_index in layer_index_by_name.items():
             group_index = kv_cfg.transfer_group_index_by_layer[name]
             group = kv_cfg.transfer_groups[group_index]
-            if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
-                kind = "state"
-            elif issubclass(group.manager_cls, SlidingWindowManager):
-                kind = "window"
-            else:
-                kind = "attention"
-            params = group.manager_config.params
-            num_spec = (
-                params.num_speculative_blocks
-                if isinstance(params, MambaManager.Params)
-                else 0
-            )
+            kind, num_spec = classify_kv_group(group)
             layer_meta[name] = _LayerMeta(
                 group_index=group_index,
                 layer_index=layer_index,
@@ -601,28 +618,33 @@ class LayerwiseWriteEngine:
                 kind=kind,
                 num_speculative_blocks=num_spec,
             )
-        prefix_layer_indices = {
-            index
-            for index in layer_index_by_name.values()
-            if all(
-                issubclass(
-                    kv_cfg.transfer_groups[layer_meta[name].group_index].manager_cls,
-                    FullAttentionManager,
-                )
+            if (
+                issubclass(group.manager_cls, FullAttentionManager)
                 and specs[name].tokens_per_state == 1
-                for name, layer_index in layer_index_by_name.items()
-                if layer_index == index
-            )
-        }
+            ):
+                prefix_layer_names.append(name)
         cache_specs = {
             name: self._spec_signature(name, layer_meta[name].group_index)
             for name in specs
         }
-        # Commit all derived layout metadata atomically after validation.
-        self.layer_index_by_name = layer_index_by_name
-        self._layer_meta = layer_meta
-        self._prefix_layer_indices = prefix_layer_indices
-        self.cache_specs = cache_specs
+        return _PreparedLayerwiseLayout(
+            layer_index_by_name=layer_index_by_name,
+            layer_meta=layer_meta,
+            prefix_layer_names=tuple(prefix_layer_names),
+            cache_specs=cache_specs,
+        )
+
+    def commit_layout(self, prepared: _PreparedLayerwiseLayout) -> None:
+        self.layer_index_by_name = prepared.layer_index_by_name
+        self._layer_meta = prepared.layer_meta
+        self._prefix_layer_names = prepared.prefix_layer_names
+        self.cache_specs = prepared.cache_specs
+
+    def rollback_layout(self) -> None:
+        self.layer_index_by_name = {}
+        self._layer_meta = {}
+        self._prefix_layer_names = ()
+        self.cache_specs = {}
 
     def _spec_signature(self, kv_cache_name: str, group_index: int) -> str:
         spec = self._kv_layout.layer_specs[kv_cache_name]
@@ -749,12 +771,11 @@ class LayerwiseWriteEngine:
         # Sends may outlive the forward that submitted them. Only completed
         # transfers may publish progress or allow source blocks to be released.
         self.finish_pending_send()
-        pending_ids = {tid for tid, _, _ in self._in_flight_keys}
         now = time.monotonic()
         finished: set[str] = aborted_finished
         to_retire: list[str] = []
         for transfer_id, state in self.requests_to_send.items():
-            if transfer_id in pending_ids:
+            if transfer_id in self._transfer_futures:
                 continue
             if now >= state.deadline and state.error is None:
                 state.error = "P transfer expired"
@@ -777,11 +798,7 @@ class LayerwiseWriteEngine:
         for transfer_id in to_retire:
             self._retire_request(transfer_id)
         if self.retired_transfer_expiry_times:
-            self.retired_transfer_expiry_times = {
-                transfer_id: deadline
-                for transfer_id, deadline in self.retired_transfer_expiry_times.items()
-                if deadline > now
-            }
+            _prune_expired(self.retired_transfer_expiry_times, now)
         return finished or None, None
 
     def _aborted_transfer_ids(self, metadata: MooncakeConnectorMetadata) -> set[str]:
@@ -824,9 +841,9 @@ class LayerwiseWriteEngine:
                 self.requests_to_send[request.transfer_id] = state
             state.update_from_metadata(request)
             if request.num_computed_tokens:
-                for layer_index in self._prefix_layer_indices:
-                    state.mark_layer_available(layer_index, request.num_computed_tokens)
-                cached_prefix_available |= bool(self._prefix_layer_indices)
+                for layer_name in self._prefix_layer_names:
+                    state.mark_layer_available(layer_name, request.num_computed_tokens)
+                cached_prefix_available |= bool(self._prefix_layer_names)
         return cached_prefix_available
 
     def _seal_finished_prefills(self, metadata: MooncakeConnectorMetadata) -> None:
@@ -904,20 +921,28 @@ class LayerwiseWriteEngine:
     ) -> SendResult:
         """Executor: prepare and send one destination's batch."""
         result = SendResult()
-        batches: dict[tuple, list[BlockCopy]] = defaultdict(list)
+        batches: dict[
+            tuple[int, tuple[int, ...], tuple[int, ...]],
+            tuple[_BlockSlice, list[BlockCopy]],
+        ] = {}
         for task in tasks:
             name = task.kv_cache_name
             layer = task.destination.layout.layers[name]
             blocks = task.blocks
             if blocks.source:
                 key = (layer.split, blocks.source, blocks.destination)
-                batches[key].extend(layer.copies)
+                entry = batches.get(key)
+                if entry is None:
+                    batches[key] = (blocks, list(layer.copies))
+                else:
+                    entry[1].extend(layer.copies)
             result.progress.append(
                 (task.transfer_id, task.destination.worker_key, name, blocks.end_tokens)
             )
 
-        sources, targets, sizes = plan_block_descriptors(
-            (split, src, dst, copies) for (split, src, dst), copies in batches.items()
+        sources, targets, sizes = plan_prepared_block_descriptors(
+            (blocks.prepared(split), copies)
+            for (split, _, _), (blocks, copies) in batches.items()
         )
         event.synchronize()
         if len(sources):
@@ -989,9 +1014,10 @@ class LayerwiseWriteEngine:
         for transfer_id, worker_key, layer_name, end in result.progress:
             state = self.requests_to_send[transfer_id]
             state.sent_tokens[worker_key, layer_name] = end
-            layer_index = self.layer_index_by_name[layer_name]
-            if state.available_tokens.get(layer_index, 0) > end or state.sealed:
-                state.dirty_layers.add(layer_index)
+            if state.available_tokens.get(layer_name, 0) > end or (
+                state.sealed and end < state.num_prompt_tokens
+            ):
+                state.dirty_layers.add(layer_name)
 
     def finish_pending_send(
         self, *, wait: bool = False, aborted_transfer_ids: set[str] | None = None
@@ -1035,7 +1061,7 @@ class LayerwiseWriteEngine:
             return None
         num_external_tokens = meta.req_num_external_tokens[destination.remote_req_id]
         token_start = state.num_prompt_tokens - num_external_tokens
-        available_tokens = state.available_tokens[layer_meta.layer_index]
+        available_tokens = state.available_tokens[kv_cache_name]
         final_layer_ready = state.sealed or (
             state.is_final_chunk and available_tokens == state.scheduled_end_tokens
         )
@@ -1089,35 +1115,34 @@ class LayerwiseWriteEngine:
             ):
                 continue
             layers_to_scan = state.dirty_layers
-            remaining_dirty: set[int] = set()
+            state.dirty_layers = set()
             for worker_key, destination in state.destinations.items():
                 if (
                     worker_key in state.ack_scheduled_workers
                     or not destination.required_layers
                 ):
                     continue
-                remote_kv_cache_names = destination.layout.remote_kv_cache_names
+                peer_layers = destination.layout.layers
                 session = destination.session
                 try:
-                    for layer_index in layers_to_scan:
-                        for kv_cache_name in remote_kv_cache_names.get(layer_index, ()):
-                            if (state.transfer_id, worker_key, kv_cache_name) in (
-                                in_flight
-                            ):
-                                remaining_dirty.add(layer_index)
-                                continue
-                            task = self._build_layer_transfer_task(
-                                state,
-                                destination,
-                                kv_cache_name,
-                                self.cached_block_slices,
-                            )
-                            if task is not None:
-                                session_tasks.setdefault(session, []).append(task)
+                    for kv_cache_name in layers_to_scan:
+                        if kv_cache_name not in peer_layers:
+                            continue
+                        if (state.transfer_id, worker_key, kv_cache_name) in in_flight:
+                            # Completion callback will re-mark dirty if newer
+                            # tokens arrived or the request was sealed.
+                            continue
+                        task = self._build_layer_transfer_task(
+                            state,
+                            destination,
+                            kv_cache_name,
+                            self.cached_block_slices,
+                        )
+                        if task is not None:
+                            session_tasks.setdefault(session, []).append(task)
                 except ValueError as exc:
                     state.error = str(exc)
                     break
-            state.dirty_layers = remaining_dirty
         if session_tasks and self._ready_event is not None:
             executor = self.host._sender_executor
             for session, tasks in session_tasks.items():
@@ -1201,6 +1226,7 @@ class LayerwiseWriteEngine:
         if self.host.pcp_rank == 0:
             deadline = time.monotonic() + self._worker_config.abort_request_timeout
             self.retired_transfer_expiry_times[transfer_id] = deadline
+            self.retired_transfer_expiry_times.move_to_end(transfer_id)
             self.host.sender_loop.call_soon_threadsafe(
                 self.request_handler.retire,
                 transfer_id,
@@ -1222,7 +1248,7 @@ class LayerwiseWriteEngine:
             return
         for transfer_id in self.prefilling_transfer_ids:
             state = self.requests_to_send[transfer_id]
-            state.mark_layer_available(layer_index, state.scheduled_end_tokens)
+            state.mark_layer_available(layer_name, state.scheduled_end_tokens)
         interval = self._connector_config.layerwise_transfer_interval
         assert interval is not None
         if interval > 1:
@@ -1238,13 +1264,13 @@ class LayerwiseWriteEngine:
         if not self._is_producer or not self.prefilling_transfer_ids:
             return
         self._ready_event = self._record_event()
-        layer_indices = set(self.layer_index_by_name.values())
+        all_layer_names = tuple(self._layer_meta)
         for transfer_id in self.prefilling_transfer_ids:
             state = self.requests_to_send[transfer_id]
             if state.is_final_chunk:
                 state.sealed = True
-                for layer_index in layer_indices:
-                    state.mark_layer_available(layer_index, state.scheduled_end_tokens)
+                for layer_name in all_layer_names:
+                    state.mark_layer_available(layer_name, state.scheduled_end_tokens)
         self.process_pending_transfers()
         self.cached_block_slices.clear()
         self.prefilling_transfer_ids = ()

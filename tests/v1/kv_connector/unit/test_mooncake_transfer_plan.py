@@ -42,3 +42,18 @@ def test_plan_block_descriptors_merges_and_normalizes_batches():
         6000 + 9 * 128,
     ]
     assert sizes.tolist() == [3 * 64, 32, 32, 32, 32]
+
+
+def test_plan_block_descriptors_rejects_negative_block_ids():
+    """Negative and overflowing block IDs must raise ValueError, never wrap."""
+    import pytest
+
+    packed = BlockCopy(src=1000, dst=2000, size=64, src_stride=64, dst_stride=64)
+    for split in (1, 2):
+        for bad_id in (-1, -(2**63) + 1):
+            with pytest.raises(ValueError, match="non-negative"):
+                plan_block_descriptors([(split, [0], [bad_id], [packed])])
+            with pytest.raises(ValueError, match="non-negative"):
+                plan_block_descriptors([(split, [bad_id], [0], [packed])])
+    with pytest.raises(ValueError, match="overflows"):
+        plan_block_descriptors([(2, [2**62], [0], [packed])])

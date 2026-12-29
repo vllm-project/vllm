@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 EngineKind = Literal["te", "tent"]
@@ -192,8 +191,10 @@ def _parse_lease(duration: Any) -> float | None:
     if duration is None:
         return None
     duration = float(duration)
-    if duration <= 0:
-        raise ValueError(f"kv_lease_duration must be positive, got {duration}.")
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError(
+            f"kv_lease_duration must be a finite positive number, got {duration}."
+        )
     return duration
 
 
@@ -328,7 +329,7 @@ def resolve_worker_config(
 
 
 def _validate_layerwise_config(
-    vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> None:
     transfer = vllm_config.kv_transfer_config
     if transfer is None or transfer.kv_role not in ("kv_producer", "kv_consumer"):

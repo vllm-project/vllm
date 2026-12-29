@@ -179,6 +179,115 @@ def test_mooncake_forbidden_import_edges():
         )
 
 
+def test_shims_are_reexports_only():
+    """Shims may only contain a docstring, imports, and a literal __all__."""
+    pkg_root = Path(mooncake.__file__).parent
+    for shim_name in sorted(_SHIMS):
+        tree = ast.parse((pkg_root / f"{shim_name}.py").read_text())
+        for idx, stmt in enumerate(tree.body):
+            if (
+                idx == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                continue
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "__all__"
+                and isinstance(stmt.value, (ast.List, ast.Tuple))
+                and all(
+                    isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    for elt in stmt.value.elts
+                )
+            ):
+                continue
+            raise AssertionError(
+                f"Shim {shim_name}.py must contain only re-exports; "
+                f"found {type(stmt).__name__} at line {stmt.lineno}"
+            )
+
+
+def test_package_initializers_are_empty():
+    """Keep __init__.py files empty so implicit import edges cannot creep in."""
+    pkg_root = Path(mooncake.__file__).parent
+    for init_path in sorted(pkg_root.rglob("__init__.py")):
+        tree = ast.parse(init_path.read_text())
+        assert not tree.body, (
+            f"Initializer {init_path.relative_to(pkg_root)} must stay empty"
+        )
+
+
+def test_backend_ownership():
+    """Concrete transfer backend implementations belong only under transfer/."""
+    internal_deps, external_deps = _build_package_graph()
+    concrete_backends = {"transfer.te", "transfer.tent"}
+    allowed = {"transfer.factory", "transfer.te", "transfer.tent"} | _SHIMS
+    for mod, deps in internal_deps.items():
+        if mod in allowed:
+            continue
+        leaked = deps & concrete_backends
+        assert not leaked, (
+            f"Module {mod!r} imports concrete backend(s) {sorted(leaked)}; "
+            "route through transfer.factory / transfer.backend instead"
+        )
+        assert "mooncake" not in external_deps[mod], (
+            f"Module {mod!r} imports native mooncake directly; "
+            "route through transfer.factory / transfer.te"
+        )
+
+
+def test_worker_direction_boundaries():
+    """Push and Pull workers stay independent; base_worker stays variant-free."""
+    assert not issubclass(
+        pull_worker.MooncakePullConnectorWorker,
+        push_worker.MooncakeConnectorWorker,
+    )
+    assert not issubclass(
+        push_worker.MooncakeConnectorWorker,
+        pull_worker.MooncakePullConnectorWorker,
+    )
+    pkg_root = Path(mooncake.__file__).parent
+    base_src = (pkg_root / "base_worker.py").read_text()
+    assert "layerwise" not in base_src.lower(), (
+        "base_worker.py must not reference layerwise"
+    )
+    tree = ast.parse(base_src)
+    referenced_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            referenced_names.add(node.name)
+    forbidden_attrs = (
+        "_layerwise_engine",
+        "_leases",
+        "_pcp_armed_reqs",
+        "_reader_executor",
+    )
+    for attr in forbidden_attrs:
+        assert attr not in referenced_names, (
+            f"base_worker.py must not reference variant-specific symbol {attr!r}"
+        )
+
+
+def test_leaf_module_dependencies():
+    """Pin exact internal dependency sets of leaf modules to prevent drift."""
+    internal_deps, external_deps = _build_package_graph()
+    assert internal_deps["metadata"] == set()
+    assert internal_deps["config"] == set()
+    assert internal_deps["protocol"] <= {"metadata"}
+    assert internal_deps["transfer_plan"] <= {"metadata", "protocol"}
+    for leaf in ("metadata", "config", "protocol", "transfer_plan"):
+        assert "zmq" not in external_deps[leaf], f"Leaf {leaf!r} must not import zmq"
+
+
 def test_mooncake_shims_and_factory_preserve_class_identity():
     assert mooncake_connector.MooncakeBaseConnector is connector.MooncakeBaseConnector
     assert mooncake_connector.MooncakeConnector is connector.MooncakeConnector
@@ -226,7 +335,8 @@ def test_connector_shutdown_forwards_to_worker_idempotently():
     conn.connector_worker = worker
 
     conn.shutdown()
-    worker.shutdown.assert_called_once_with()
+    conn.shutdown()
+    assert worker.shutdown.call_count == 2
 
     # Scheduler-only connector (no worker) shuts down cleanly as a no-op.
     sched_conn = connector.MooncakePullConnector.__new__(
@@ -438,3 +548,319 @@ def test_layerwise_check_coverage_skips_empty_local_block_ids():
     }
 
     assert engine.check_coverage(response, pull_metas) == ["active-req"]
+
+
+def test_layerwise_per_writer_readiness_does_not_copy_sibling_writer_early():
+    """Two distinct KV cache writers sharing layer index 0 must track readiness
+    independently so saving writer A never submits writer B before B runs."""
+    from collections import defaultdict
+    from concurrent.futures import Future
+    from queue import SimpleQueue
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.layerwise import (
+        Destination,
+        LayerTransfer,
+        LayerwiseWriteEngine,
+        PeerLayout,
+        RequestState,
+        _LayerMeta,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
+        BlockCopy,
+    )
+
+    engine = LayerwiseWriteEngine.__new__(LayerwiseWriteEngine)
+    engine._is_producer = True
+    engine.logical_block_size = 16
+    engine._connector_config = SimpleNamespace(layerwise_transfer_interval=1)  # type: ignore[assignment]
+    engine._worker_config = SimpleNamespace(abort_request_timeout=300.0)  # type: ignore[assignment]
+    engine.layer_index_by_name = {
+        "model.layers.0.self_attn": 0,
+        "model.layers.0.other_attn": 0,
+    }
+    engine._layer_meta = {
+        "model.layers.0.self_attn": _LayerMeta(0, 0, 16, "attention", 0),
+        "model.layers.0.other_attn": _LayerMeta(0, 0, 16, "attention", 0),
+    }
+    engine._prefix_layer_names = ()
+    engine._saved_layer_indices = set()
+    engine.cached_block_slices = {}
+    engine._pending_batches = {}
+    engine._completed_sends = SimpleQueue()
+    engine._lease_renewals = SimpleQueue()
+    engine._transfer_futures = defaultdict(set)
+    engine._in_flight_keys = set()
+    engine._dest_futures = defaultdict(set)
+    engine.retired_transfer_expiry_times = __import__("collections").OrderedDict()
+    engine.request_handler = SimpleNamespace(  # type: ignore[assignment]
+        get_decode_ready_requests=lambda: (),
+        schedule_completion_ack=lambda *a, **kw: None,
+    )
+
+    submitted_names: list[str] = []
+
+    class _RecordingExec:
+        def submit(self, _fn, _session, tasks, _ev):
+            submitted_names.extend(t.kv_cache_name for t in tasks)
+            return Future()
+
+    engine.host = SimpleNamespace(  # type: ignore[assignment]
+        _sender_executor=_RecordingExec(), pcp_rank=0, record_kv_expired=lambda: None
+    )
+    engine._record_event = lambda: object()  # type: ignore[method-assign, assignment]
+
+    wk = ("127.0.0.1", 10000, 0, 0, 0)
+    pl = PeerLayout(
+        layers={
+            "model.layers.0.self_attn": LayerTransfer(
+                0, 1, [BlockCopy(0, 0, 1024, 1024, 1024)]
+            ),
+            "model.layers.0.other_attn": LayerTransfer(
+                0, 1, [BlockCopy(2048, 2048, 1024, 1024, 1024)]
+            ),
+        },
+        covered_layers=["model.layers.0.other_attn", "model.layers.0.self_attn"],
+        expected_workers=frozenset({wk}),
+    )
+    st = RequestState("t-0")
+    st.req_id = "r-0"
+    st.block_ids = ((0,),)
+    st.num_prompt_tokens = 16
+    st.scheduled_end_tokens = 16
+    meta = SimpleNamespace(
+        remote_hostname="127.0.0.1",
+        remote_port=10000,
+        remote_tp_rank=0,
+        remote_pp_rank=0,
+        remote_pcp_rank=0,
+        worker_key=wk,
+        req_blocks={"d-0": ("t-0", [[0]])},
+        req_num_external_tokens={"d-0": 16},
+    )
+    st.destinations[wk] = Destination(
+        remote_req_id="d-0",
+        meta=meta,  # type: ignore[arg-type]
+        layout=pl,
+        required_layers=("model.layers.0.self_attn", "model.layers.0.other_attn"),
+    )
+    engine.requests_to_send = {"t-0": st}
+    engine.prefilling_transfer_ids = ("t-0",)
+
+    engine.save_kv_layer("model.layers.0.self_attn")
+    assert submitted_names == ["model.layers.0.self_attn"]
+
+    engine.save_kv_layer("model.layers.0.other_attn")
+    assert submitted_names == [
+        "model.layers.0.self_attn",
+        "model.layers.0.other_attn",
+    ]
+
+
+def test_config_rejects_non_finite_lease_duration():
+    """kv_lease_duration must reject NaN, inf, and non-positive values."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+        _parse_lease,
+    )
+
+    for bad in ("nan", "inf", "-inf", float("nan"), float("inf"), 0, -1):
+        with pytest.raises(ValueError, match="finite positive"):
+            _parse_lease(bad)
+    assert _parse_lease(30) == 30.0
+    assert _parse_lease(None) is None
+
+
+def test_scheduler_ignores_invalid_remote_prefill_route():
+    """Missing routing fields must not commit a request to WAITING_FOR_REMOTE_KVS
+    or crash with KeyError if cancelled before scheduling."""
+    from types import SimpleNamespace
+
+    sched = scheduler.MooncakeConnectorScheduler.__new__(
+        scheduler.MooncakeConnectorScheduler
+    )
+    sched.is_kv_producer = False
+    sched._lease_reqs = {}
+    sched._reqs_need_recv = {}
+
+    for missing in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id"):
+        params = {
+            "do_remote_prefill": True,
+            "remote_engine_id": "p0",
+            "remote_bootstrap_addr": "http://p0:8998",
+            "transfer_id": "t-1",
+        }
+        del params[missing]
+        req = SimpleNamespace(
+            request_id=f"req-{missing}",
+            kv_transfer_params=params,
+            status=None,
+        )
+        assert sched.get_num_new_matched_tokens(req, 0) == (0, False)  # type: ignore[arg-type]
+        # Shared flag must remain untouched for sibling MultiConnector backends.
+        assert params["do_remote_prefill"] is True
+        # Pre-schedule cancellation must not queue an incomplete release.
+        assert sched.request_finished(req, ()) == (False, None)  # type: ignore[arg-type]
+        assert params["do_remote_prefill"] is True
+        assert req.request_id not in sched._reqs_need_recv
+
+    # MultiConnector mixed-role: Mooncake kv_producer sees a NIXL kv_consumer
+    # request (missing Mooncake routing fields) without raising AssertionError.
+    sched.is_kv_producer = True
+    nixl_params = {"do_remote_prefill": True, "remote_engine_id": "nixl-0"}
+    nixl_req = SimpleNamespace(
+        request_id="req-nixl", kv_transfer_params=nixl_params, status=None
+    )
+    assert sched.get_num_new_matched_tokens(nixl_req, 0) == (0, False)  # type: ignore[arg-type]
+    sched.update_state_after_alloc(nixl_req, None, 0)  # type: ignore[arg-type]
+    assert sched.request_finished(nixl_req, ()) == (False, None)  # type: ignore[arg-type]
+    assert nixl_params["do_remote_prefill"] is True
+
+
+@pytest.mark.asyncio
+async def test_listener_ignores_malformed_multipart_frames():
+    """A malformed 3-frame ZMQ message must be dropped without killing the loop."""
+    import asyncio
+    import threading
+
+    import zmq
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import control
+
+    handled: list[bytes] = []
+
+    class _FakeSock:
+        def __init__(self):
+            self._msgs = [
+                [b"id", b"extra", b"bad"],
+                [b"id", b"good"],
+            ]
+
+        def setsockopt(self, *_args):
+            pass
+
+        def bind_to_random_port(self, _addr: str) -> int:
+            return 54321
+
+        async def recv_multipart(self):
+            if self._msgs:
+                return self._msgs.pop(0)
+            await done_event.wait()
+            raise zmq.ContextTerminated()
+
+        def close(self, linger: int = 0):
+            pass
+
+    class _FakeCtx:
+        def socket(self, _kind):
+            return _FakeSock()
+
+    ready = threading.Event()
+    done_event = asyncio.Event()
+
+    async def _noop_register():
+        pass
+
+    async def _no_control(_id, _data, _sock):
+        return False
+
+    async def _handle(_sock, _id, data):
+        handled.append(data)
+        done_event.set()
+
+    await control.run_sender_listener(
+        _FakeCtx(),  # type: ignore[arg-type]
+        "127.0.0.1",
+        ready,
+        on_port_bound=lambda _p: None,
+        register=_noop_register,
+        handle_control=_no_control,
+        handle_request=_handle,
+        expire_loop=None,
+    )
+    assert ready.is_set()
+    assert handled == [b"good"]
+
+
+def test_register_kv_caches_reuses_listener_on_reregister(monkeypatch):
+    """A second register_kv_caches() must reuse the already-running listener
+    rather than binding a new port and rolling back the active layout."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import control
+
+    listener_calls = 0
+
+    def _fake_wait_listener_ready(loop, coro, ready_event, *, connector_timeout):
+        nonlocal listener_calls
+        listener_calls += 1
+        coro.close()
+        ready_event.set()
+
+    monkeypatch.setattr(control, "wait_listener_ready", _fake_wait_listener_ready)
+    worker = base_worker.MooncakeBaseWorker.__new__(base_worker.MooncakeBaseWorker)
+    worker.use_mla = False
+    worker._listener_started = False
+    worker.worker_config = SimpleNamespace(  # type: ignore[assignment]
+        needs_bootstrap_registration=True, connector_timeout=5.0
+    )
+    worker._kv_layout = MagicMock()
+    worker.sender_loop = MagicMock()
+
+    worker.register_kv_caches(MagicMock())
+    worker.register_kv_caches(MagicMock())
+    assert listener_calls == 1
+    assert worker._kv_layout.register.call_count == 2
+
+
+def test_rollback_registration_preserves_state_on_unregister_failure():
+    """If unregister_regions raises during rollback, ownership state must remain
+    intact so a later unregister()/shutdown() can retry cleanly."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.kv_layout import (
+        RegisteredKVLayout,
+    )
+
+    vllm_cfg = SimpleNamespace(speculative_config=None)
+    kv_cfg = SimpleNamespace(
+        transfer_group_ids=(),
+        transfer_groups=(),
+        transfer_group_index_by_layer={},
+        hisparse_shared_host_pool=False,
+    )
+    backend = MagicMock()
+    backend.unregister_regions.side_effect = [RuntimeError("RDMA busy"), None]
+    layout = RegisteredKVLayout(
+        vllm_cfg,  # type: ignore[arg-type]
+        kv_cfg,  # type: ignore[arg-type]
+        tp=(1, 0),
+        pp_size=1,
+        backend=backend,
+    )
+    layout.layout_id = 42
+    layout.seen_base_addresses = [0x1000]
+    layout._kv_data_lens = [4096]
+    layout._kv_unregistered = False
+
+    with pytest.raises(RuntimeError, match="RDMA busy"):
+        layout.rollback_registration()
+
+    # Ownership state preserved and flagged for shutdown retry.
+    assert layout.layout_id == 42
+    assert layout.seen_base_addresses == [0x1000]
+    assert layout.has_pending_unregister is True
+
+    # Worker shutdown drains the pending rollback unregister cleanly.
+    worker = base_worker.MooncakeBaseWorker.__new__(base_worker.MooncakeBaseWorker)
+    worker._shutdown = False
+    worker.is_kv_consumer = True
+    worker.is_kv_producer = True
+    worker._kv_layout = layout
+    worker.transfer_backend = backend
+    worker.shutdown()
+    assert backend.unregister_regions.call_count == 2
+    assert layout.layout_id == 0
+    assert not layout.seen_base_addresses
+    assert layout.has_pending_unregister is False

@@ -483,7 +483,14 @@ async def run_sender_listener(
             sender_tasks.add(asyncio.create_task(expire_loop()))
         ready_event.set()
         while True:
-            identity, metadata_bytes = await sock.recv_multipart()
+            frames = await sock.recv_multipart()
+            if len(frames) != 2:
+                logger.error(
+                    "Ignoring malformed Mooncake message with %d frames (expected 2).",
+                    len(frames),
+                )
+                continue
+            identity, metadata_bytes = frames
             # Handle lease control inline so it never queues behind transfers,
             # isolating malformed/failing control frames from the accept loop.
             try:

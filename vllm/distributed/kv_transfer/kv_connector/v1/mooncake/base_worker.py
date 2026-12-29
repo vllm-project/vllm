@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import msgspec
 import numpy as np
@@ -68,14 +68,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend impo
     TransferState,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
+    DEFAULT_TRANSFER_TIMEOUT_S,
+    _load_transfer_engine,
     create_transfer_backend,
     resolve_transfer_engine_with_sources,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.te import (
-    TransferEngineBackend,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
-    DEFAULT_TRANSFER_TIMEOUT_S,
+    shared_engine_for,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_registry import (  # noqa: E501
     clear_shared_transfer_engine,
@@ -95,8 +92,7 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip, make_zmq_path
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheViews
+from vllm.v1.kv_cache_interface import KVCacheViews
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -114,25 +110,6 @@ def _drain(items: set[ReqId]) -> set[ReqId]:
     return drained
 
 
-def _load_transfer_engine() -> type | None:
-    """Imports the classic engine only when the TE backend is selected.
-
-    The TENT module and the engine bundled with older Mooncake releases link
-    different asio builds, so loading the classic engine on a TENT worker can
-    make `import tent` fail with an undefined symbol.
-    """
-    try:
-        from mooncake.engine import TransferEngine
-    except ImportError:
-        logger.warning(
-            "Please install mooncake by following the instructions at "
-            "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "
-            "to run VLLM with MooncakeTransferEngine."
-        )
-        return None
-    return TransferEngine
-
-
 class MooncakeBaseWorker:
     """Shared worker lifecycle, layout registration, discovery, and ledger."""
 
@@ -145,10 +122,6 @@ class MooncakeBaseWorker:
 
     @property
     def _select_all_remote_pp_stages(self) -> bool:
-        return False
-
-    @property
-    def _allow_partial_layer_pairing(self) -> bool:
         return False
 
     def _drain_before_loop_stop(self) -> None:
@@ -176,10 +149,6 @@ class MooncakeBaseWorker:
     def _layout(self) -> TransferLayout:
         return self._kv_layout.layout
 
-    @_layout.setter
-    def _layout(self, value: TransferLayout) -> None:
-        self._kv_layout.layout = value
-
     @property
     def _kv_layout_id(self) -> int:
         return self._kv_layout.layout_id
@@ -195,10 +164,6 @@ class MooncakeBaseWorker:
     @property
     def device_kv_caches(self) -> KVCacheViews | dict[str, torch.Tensor]:
         return self._kv_layout.device_kv_caches
-
-    @property
-    def _layer_specs(self) -> dict[str, KVCacheSpec]:
-        return self._kv_layout.layer_specs
 
     # Direct delegations to PeerDirectory (single source of truth).
     @property
@@ -284,11 +249,7 @@ class MooncakeBaseWorker:
             self.hostname,
             self.rpc_port,
         )
-        self._shared_engine = (
-            self.transfer_backend.engine
-            if isinstance(self.transfer_backend, TransferEngineBackend)
-            else None
-        )
+        self._shared_engine = shared_engine_for(self.transfer_backend)
         if self._shared_engine is not None:
             register_shared_transfer_engine(
                 engine=self._shared_engine,
@@ -311,6 +272,7 @@ class MooncakeBaseWorker:
     ) -> None:
         cfg = self.worker_config
         self.side_channel_port: int = 0
+        self._listener_started: bool = False
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -318,7 +280,11 @@ class MooncakeBaseWorker:
         assert (parallel_config := vllm_config.parallel_config)
         dp_rank = parallel_config.data_parallel_index
         dp_local_rank = parallel_config.data_parallel_rank_local
-        self.dp_rank = dp_local_rank if parallel_config.local_engines_only else dp_rank
+        self.dp_rank: int = (
+            dp_local_rank
+            if parallel_config.local_engines_only and dp_local_rank is not None
+            else dp_rank
+        )
         self.pp_size = parallel_config.pipeline_parallel_size
         self.pp_rank = get_pp_group().rank_in_group
 
@@ -450,6 +416,16 @@ class MooncakeBaseWorker:
                 ctx.term()
             else:
                 ctx.destroy(linger=0)
+        kv_layout = getattr(self, "_kv_layout", None)
+        if kv_layout is not None and getattr(
+            kv_layout, "has_pending_unregister", False
+        ):
+            try:
+                kv_layout.drain_pending_unregisters()
+            except Exception:
+                logger.exception(
+                    "Failed to drain pending KV unregistrations during shutdown"
+                )
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
 
@@ -503,25 +479,44 @@ class MooncakeBaseWorker:
         return result.error or f"Mooncake transfer engine state {result.state.name}"
 
     def _invalidate_peer_layouts(self) -> None:
-        """Hook called before re-registering KV caches."""
+        """Hook called after registering a new KV layout."""
 
-    def _on_kv_layout_ready(self, candidate_layout: TransferLayout) -> None:
-        """Hook called after regions are built and before backend registration."""
+    def _prepare_kv_layout(self, candidate_layout: TransferLayout) -> Any:
+        """Pure pre-registration validation hook returning optional commit state."""
+        return None
+
+    def _commit_kv_layout(self, prepared: Any) -> None:
+        """Commit derived layout state after backend registration succeeds."""
+
+    def _rollback_kv_layout(self) -> None:
+        """Undo derived layout state if post-registration listener startup fails."""
 
     def register_kv_caches(self, kv_caches: KVCacheViews) -> None:
-        """Register the KV Cache data in mooncake."""
+        """Register the KV Cache data in mooncake transactionally."""
         logger.info("Registering KV_Caches. use_mla: %s", self.use_mla)
+        self._kv_layout.register(
+            kv_caches,
+            prepare=self._prepare_kv_layout,
+            commit=self._commit_kv_layout,
+        )
         self._invalidate_peer_layouts()
-        self._kv_layout.register(kv_caches, before_register=self._on_kv_layout_ready)
-        if not self.worker_config.needs_bootstrap_registration:
+        if not self.worker_config.needs_bootstrap_registration or getattr(
+            self, "_listener_started", False
+        ):
             return
         ready_event = threading.Event()
-        control.wait_listener_ready(
-            self.sender_loop,
-            self._mooncake_sender_listener(ready_event),
-            ready_event,
-            connector_timeout=self.worker_config.connector_timeout,
-        )
+        try:
+            control.wait_listener_ready(
+                self.sender_loop,
+                self._mooncake_sender_listener(ready_event),
+                ready_event,
+                connector_timeout=self.worker_config.connector_timeout,
+            )
+        except BaseException:
+            self._kv_layout.rollback_registration()
+            self._rollback_kv_layout()
+            raise
+        self._listener_started = True
 
     def unregister_kv_caches(self) -> None:
         self._kv_layout.unregister()
@@ -587,17 +582,22 @@ class MooncakeBaseWorker:
         await sock.send_multipart((identity, self._encoder.encode(response)))
         return True
 
+    def _apply_lease_renewal(
+        self, transfer_ids: list[TransferId], lease_extension_s: float
+    ) -> None:
+        new_expire_time = time.perf_counter() + lease_extension_s
+        for transfer_id in transfer_ids:
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if send_meta is not None:
+                send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
+
     def _renew_kv_leases(self, transfer_ids: list[TransferId]) -> MooncakeXferResponse:
         if self._kv_lease_duration is None:
             return MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.ERROR,
                 err_msg="kv_lease_duration is not set on this prefill instance.",
             )
-        new_expire_time = time.perf_counter() + self._kv_lease_duration * 2 / 3
-        for transfer_id in transfer_ids:
-            send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is not None:
-                send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
+        self._apply_lease_renewal(transfer_ids, self._kv_lease_duration * 2 / 3)
         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
 
     async def _handle_sender_request(
@@ -915,22 +915,45 @@ class MooncakeBaseWorker:
                 response.err_msg,
             )
 
+    def _safe_receive_kv(
+        self,
+        remote_engine_id: EngineId,
+        pull_metas: dict[ReqId, PullReqMeta],
+    ) -> None:
+        try:
+            self.receive_kv(remote_engine_id, pull_metas)
+        except Exception as e:
+            self._handle_failed_recv(
+                pull_metas,
+                list(pull_metas),
+                f"failed to start KV receive from {remote_engine_id}: {e}",
+            )
+
     async def handle_new_engine_id(
         self,
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ) -> None:
-        remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
-        await self._query_bootstrap(remote_bootstrap_addr)
-        if not self._peers.has_engine(remote_engine_id):
+        try:
+            remote_bootstrap_addr = next(
+                iter(pull_metas.values())
+            ).remote_bootstrap_addr
+            await self._query_bootstrap(remote_bootstrap_addr)
+            if not self._peers.has_engine(remote_engine_id):
+                self._handle_failed_recv(
+                    pull_metas,
+                    list(pull_metas),
+                    f"remote engine_id {remote_engine_id} not found from bootstrap "
+                    f"server {remote_bootstrap_addr}",
+                )
+                return
+            self._safe_receive_kv(remote_engine_id, pull_metas)
+        except Exception as e:
             self._handle_failed_recv(
                 pull_metas,
                 list(pull_metas),
-                f"remote engine_id {remote_engine_id} not found from bootstrap "
-                f"server {remote_bootstrap_addr}",
+                f"bootstrap discovery failed for {remote_engine_id}: {e}",
             )
-            return
-        self.receive_kv(remote_engine_id, pull_metas)
 
     async def _start_load_kv(
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
@@ -941,7 +964,7 @@ class MooncakeBaseWorker:
                     self.handle_new_engine_id(remote_engine_id, pull_metas)
                 )
             else:
-                self.receive_kv(remote_engine_id, pull_metas)
+                self._safe_receive_kv(remote_engine_id, pull_metas)
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
@@ -1026,18 +1049,13 @@ class MooncakeBaseWorker:
     def _plan_layer_copies(
         self, producer: TransferLayout, consumer: TransferLayout
     ) -> TransferPlan:
-        mamba_groups = frozenset(
-            i
-            for i, group in enumerate(self.kv_cache_config.transfer_groups)
-            if issubclass(group.manager_cls, MambaManager)
-        )
         return plan_layer_copies(
             producer,
             consumer,
-            allow_partial=self._allow_partial_layer_pairing,
+            allow_partial=False,
             use_mla=self.use_mla,
-            layer_specs=self._layer_specs,
-            mamba_groups=mamba_groups,
+            layer_specs=self._kv_layout.layer_specs,
+            mamba_groups=self._kv_layout.mamba_groups,
         )
 
     def _prepare_pull_plan(self, meta: MooncakeXferMetadata) -> TransferPlan:

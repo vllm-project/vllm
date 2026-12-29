@@ -113,7 +113,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, Generic[WorkerT]):
                 raise ValueError(
                     f"{type(self).__name__} does not support transfer_mode='layerwise'."
                 )
-            _validate_layerwise_config(vllm_config, role, kv_cache_config)
+            _validate_layerwise_config(vllm_config, kv_cache_config)
         parallel = vllm_config.parallel_config
         if parallel.prefill_context_parallel_size > 1:
             if not self._supports_pcp:

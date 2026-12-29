@@ -6,7 +6,7 @@ import os
 import secrets
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch
 
@@ -30,6 +30,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import 
 )
 from vllm.logger import init_logger
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVCacheViews
 
@@ -37,6 +42,26 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
+
+_PreparedT = TypeVar("_PreparedT")
+
+
+def classify_kv_group(group: Any) -> tuple[str, int]:
+    """Classify a KV transfer group into (kind, num_speculative_blocks).
+
+    Single source of truth shared by layout registration and layerwise staging.
+    """
+    if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
+        kind = "state"
+    elif issubclass(group.manager_cls, SlidingWindowManager):
+        kind = "window"
+    else:
+        kind = "attention"
+    params = group.manager_config.params
+    num_spec = (
+        params.num_speculative_blocks if isinstance(params, MambaManager.Params) else 0
+    )
+    return kind, num_spec
 
 
 def memory_regions(base_addrs: list[int], lengths: list[int]) -> list[MemoryRegion]:
@@ -112,16 +137,27 @@ class RegisteredKVLayout:
         self.seen_base_addresses: list[int] = []
         self._kv_data_lens: list[int] = []
         self._kv_unregistered: bool = False
+        self._pending_unregister: list[MemoryRegion] = []
+        self._rollback_pending: bool = False
         self.device_kv_caches: KVCacheViews | dict[str, torch.Tensor] = {}
         self.layer_specs: dict[str, KVCacheSpec] = {
             name: layer_spec
             for group in kv_cache_config.transfer_groups
             for name, layer_spec in group.kv_cache_specs.items()
         }
+        self.mamba_groups: frozenset[int] = frozenset(
+            i
+            for i, group in enumerate(kv_cache_config.transfer_groups)
+            if issubclass(group.manager_cls, MambaManager)
+        )
 
     @property
     def regions(self) -> list[TransferRegion]:
         return list(self.layout.layers.values())
+
+    @property
+    def has_pending_unregister(self) -> bool:
+        return bool(self._pending_unregister) or self._rollback_pending
 
     @property
     def memory_regions(self) -> list[MemoryRegion]:
@@ -159,7 +195,8 @@ class RegisteredKVLayout:
         self,
         kv_caches: KVCacheViews,
         *,
-        before_register: Callable[[TransferLayout], None] | None = None,
+        prepare: Callable[[TransferLayout], _PreparedT] | None = None,
+        commit: Callable[[_PreparedT | None], None] | None = None,
     ) -> None:
         """Build TransferRegions, validate, register with backend, then commit."""
         config = self.kv_cache_config
@@ -233,9 +270,19 @@ class RegisteredKVLayout:
             self.layout, splits=splits, layers=layers, layer_views=layer_views
         )
         candidate_regions = memory_regions(candidate_addrs, candidate_lens)
-        if before_register is not None:
-            before_register(candidate_layout)
+        prepared = prepare(candidate_layout) if prepare is not None else None
         self._backend.register_regions(candidate_regions)
+
+        # Unregister regions owned exclusively by a replaced layout so old
+        # buffers never stay pinned in the backend after their tensors free.
+        stale_regions: list[MemoryRegion] = []
+        if self.seen_base_addresses and not self._kv_unregistered:
+            new_keys = set(zip(candidate_addrs, candidate_lens, strict=True))
+            stale_regions = [
+                region
+                for region in self.memory_regions
+                if (region.base_addr, region.length) not in new_keys
+            ]
 
         # Commit published state only after validation and backend registration.
         self.layout_id = candidate_layout_id
@@ -243,14 +290,52 @@ class RegisteredKVLayout:
         self._kv_data_lens = candidate_lens
         self.layout = candidate_layout
         self._kv_unregistered = False
+        self._rollback_pending = False
         self.device_kv_caches = kv_caches
+        if commit is not None:
+            commit(prepared)
+        if stale_regions:
+            try:
+                self._backend.unregister_regions(stale_regions)
+            except Exception:
+                self._pending_unregister.extend(stale_regions)
+                raise
         logger.debug("Registered %d layer regions", len(layers))
 
+    def rollback_registration(self) -> None:
+        """Undo a committed registration (e.g. if listener startup fails).
+
+        Ownership state is cleared only after backend unregistration succeeds so
+        a failed unregister leaves regions tracked for retry/shutdown.
+        """
+        if self.seen_base_addresses and not self._kv_unregistered:
+            self._rollback_pending = True
+            self._backend.unregister_regions(self.memory_regions)
+            self._rollback_pending = False
+        self.layout_id = 0
+        self.seen_base_addresses = []
+        self._kv_data_lens = []
+        self._kv_unregistered = False
+        self.device_kv_caches = {}
+        self.layout = replace(self.layout, splits=[], layers={}, layer_views={})
+
+    def drain_pending_unregisters(self) -> None:
+        """Retry any unregistrations deferred by an earlier failure."""
+        if self._pending_unregister:
+            self._backend.unregister_regions(self._pending_unregister)
+            self._pending_unregister.clear()
+        if self._rollback_pending:
+            self.rollback_registration()
+
     def unregister(self) -> None:
+        if self._pending_unregister:
+            self._backend.unregister_regions(self._pending_unregister)
+            self._pending_unregister.clear()
         if self._kv_unregistered or not self.seen_base_addresses:
             return
         self._backend.unregister_regions(self.memory_regions)
         self._kv_unregistered = True
+        self._rollback_pending = False
 
     def restore(self) -> None:
         if not self._kv_unregistered:

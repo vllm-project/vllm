@@ -169,6 +169,10 @@ class ReadLeases:
             readers.pop(reader)
         return not readers
 
+    def has_holders(self, transfer_id: TransferId) -> bool:
+        """Whether any reader still holds an active lease on this transfer."""
+        return bool(self._held.get(transfer_id))
+
     def holders(self, transfer_id: TransferId) -> list[ReaderKey]:
         """Readers that still hold a lease on this transfer."""
         return list(self._held.get(transfer_id, ()))
@@ -250,11 +254,12 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
     ############################################################
 
     def _resolve_expected_readers(
-        self, send_meta: SendBlockMeta, reader_tp_size: int, reader_pp_size: int
+        self,
+        send_meta: SendBlockMeta,
+        expected: int,
+        reader_tp_size: int,
+        reader_pp_size: int,
     ) -> None:
-        expected = self._expected_peer_workers(
-            self.transfer_topo.handshake_target_ranks(reader_tp_size), reader_pp_size
-        )
         if send_meta.need_send and send_meta.need_send != expected:
             raise RuntimeError(
                 f"Transfer {send_meta.transfer_id} is read by "
@@ -268,7 +273,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
             return
         if not send_meta.need_send:
             return
-        if self._leases.holders(send_meta.transfer_id):
+        if self._leases.has_holders(send_meta.transfer_id):
             return
         if self._leases.reported(send_meta.transfer_id) < send_meta.need_send:
             return
@@ -347,15 +352,9 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
     async def _wait_for_blocks(
         self, d_req_id: ReqId, send_meta: SendBlockMeta
     ) -> tuple[ReqId, SendBlockMeta]:
-        wait_tasks = {
-            asyncio.create_task(send_meta.ready.wait()),
-            asyncio.create_task(send_meta.aborted.wait()),
-        }
-        try:
-            await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in wait_tasks:
-                task.cancel()
+        # _drop_transfer(abort=True) sets both `aborted` and `ready`, so
+        # awaiting `ready` wakes on both normal completion and abort.
+        await send_meta.ready.wait()
         return d_req_id, send_meta
 
     def _admit_pull_transfer(
@@ -414,6 +413,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
 
+        expected_readers = self._expected_peer_workers(remote_tp_ranks, request.pp_size)
         resolved: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
         kv_checksums: dict[ReqId, bytes] = {}
         err_reqs: list[ReqId] = []
@@ -439,7 +439,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                     send_meta = self._make_send_placeholder(transfer_id)
                     self.reqs_need_send[transfer_id] = send_meta
                 self._resolve_expected_readers(
-                    send_meta, request.tp_size, request.pp_size
+                    send_meta, expected_readers, request.tp_size, request.pp_size
                 )
 
                 if not needs_data:
