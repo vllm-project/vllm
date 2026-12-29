@@ -1000,6 +1000,7 @@ fn default_healthy_ft_status(rank: u32) -> JsonMap<String, JsonValue> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::time::Duration;
 
     use tokio::runtime::Builder;
@@ -1072,10 +1073,7 @@ mod tests {
             // after spawning the send but before Add can enter the socket queue.
             assert!(futures::poll!(send.as_mut()).is_pending());
             drop(send);
-            assert!(matches!(
-                abort_rx.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ));
+            assert_matches!(abort_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
             let abort = std::thread::scope(|scope| {
                 scope
@@ -1109,16 +1107,10 @@ mod tests {
         health.changed().await.expect("health sender remains open");
         assert!(!inner.is_healthy());
         assert!(!*health.borrow());
-        assert!(matches!(
-            inner.health_error().as_deref(),
-            Some(Error::EngineCoreDead)
-        ));
+        assert_matches!(inner.health_error().as_deref(), Some(Error::EngineCoreDead));
         assert!(!*inner.subscribe_health().borrow());
 
         inner.close_registries(Arc::new(client_closed!("shutdown")));
-        assert!(matches!(
-            inner.health_error().as_deref(),
-            Some(Error::EngineCoreDead)
-        ));
+        assert_matches!(inner.health_error().as_deref(), Some(Error::EngineCoreDead));
     }
 }

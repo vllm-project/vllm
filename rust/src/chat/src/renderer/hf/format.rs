@@ -482,9 +482,14 @@ pub(super) fn probe_tool() -> TemplateTool {
 }
 
 /// Whether `prompt` contains every expected text and no content-part list,
-/// which MiniJinja prints as `[{"type": "text", "text": ...}]`.
+/// which MiniJinja prints as `[{'type': 'text', 'text': ...}]` and `tojson` as
+/// `[{"type": "text", "text": ...}]`.
 fn renders_texts(prompt: &str, expected: &[&str]) -> bool {
-    const PART_TYPES: [&str; 4] = [
+    const PART_TYPES: [&str; 8] = [
+        "'type': 'text'",
+        "'type': 'image'",
+        "'type': 'video'",
+        "'type': 'audio'",
         r#""type": "text""#,
         r#""type": "image""#,
         r#""type": "video""#,
@@ -759,6 +764,12 @@ mod tests {
                 "{%- for m in messages %}<{{ m.role }}>{{ m.content }}{%- endfor %}",
                 vec![user_text_parts()],
             ),
+            // LFM2.5: content that is not a string is printed as JSON.
+            (
+                "strings_or_json",
+                "{%- for m in messages %}<{{ m.role }}>{{ m.content if m.content is string else m.content | tojson }}{%- endfor %}",
+                vec![user_text_parts()],
+            ),
             // Qwen3.5.
             (
                 "parts_every_role",
@@ -889,6 +900,7 @@ mod tests {
             .join("\n");
         expect![[r#"
             strings                    string               string=true  parts=[] media=[]
+            strings_or_json            string               string=true  parts=[] media=[]
             parts_every_role           openai,openai        string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
             tool_content_printed       openai,string        string=true  parts=[user,system,developer,assistant] media=[]
             system_content_printed     string,openai        string=true  parts=[user] media=[image]

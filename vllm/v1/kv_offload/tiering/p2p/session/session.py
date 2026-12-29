@@ -383,7 +383,7 @@ class P2PSession:
                 self.peer_id,
                 envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
             )
-            self._mark_dead("handshake timed out")
+            self._disconnect("handshake timed out")
 
         loads = self._client.collect_results()
         stores = self._server.collect_results()
@@ -659,8 +659,8 @@ class P2PSession:
 
     def _on_connect(self, msg: dict) -> None:
         # Validation failures here mean an incompatible or malicious peer.
-        # Mark the connection dead so the manager reaps the session;
-        # don't call add_remote_peer or send connect_ack.
+        # Disconnect so the manager reaps the session and the peer learns at
+        # once; don't call add_remote_peer or send connect_ack.
         if self._send_ready or self._pending_registration is not None:
             # Either the handshake completed (we hold the peer's ack) or a
             # registration for this peer is already in flight. A second
@@ -711,7 +711,7 @@ class P2PSession:
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
-            self._mark_dead(f"rejected peer connect: {exc}")
+            self._disconnect(f"rejected peer connect: {exc}")
             return
 
         # ConnectAckMsg is deferred to _poll_registration once the
