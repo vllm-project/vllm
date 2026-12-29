@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
+from vllm.v1.kv_cache_interface import MambaPrefillCheckpoints
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -505,8 +506,8 @@ class CommonAttentionMetadata:
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads `rswa_window` from model config."""
 
-    mamba_prefill_checkpoints: dict[int, tuple[int, int]] | None = None
-    """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
+    mamba_prefill_checkpoints: dict[int, MambaPrefillCheckpoints] | None = None
+    """Sparse map from row index to (offset, block ID) pairs for
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 

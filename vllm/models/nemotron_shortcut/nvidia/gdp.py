@@ -523,22 +523,26 @@ class GDPStateManager(MambaManager):
     _steps_since_refresh = 0
 
     @override
-    def _select_prefill_checkpoint(
+    def _select_prefill_checkpoints(
         self,
         query_start: int,
         query_end: int,
         prefill_end: int,
         num_prompt_tokens: int | None,
         retention_interval: int | None,
-    ) -> int:
-        exact = super()._select_prefill_checkpoint(
+    ) -> tuple[int, ...]:
+        positions = super()._select_prefill_checkpoints(
             query_start, query_end, prefill_end, num_prompt_tokens, retention_interval
         )
         # If the last chunk crosses a page, saving that boundary handles
         # tail edits at the cost of replaying the tail on unchanged returns.
-        if query_start <= 0 or self.block_size != self.scheduler_block_size:
-            return exact
-        page = round_down(exact, self.block_size)
+        if (
+            len(positions) != 1
+            or query_start <= 0
+            or self.block_size != self.scheduler_block_size
+        ):
+            return positions
+        page = round_down(positions[0], self.block_size)
         if page == query_start + self.block_size and is_mamba_prefill_checkpoint_valid(
             query_start,
             query_end,
@@ -546,8 +550,8 @@ class GDPStateManager(MambaManager):
             self.block_pool.hash_block_size,
             self.prefill_checkpoint_alignment,
         ):
-            return page
-        return exact
+            return (page,)
+        return positions
 
     @override
     def new_step_starts(self) -> None:

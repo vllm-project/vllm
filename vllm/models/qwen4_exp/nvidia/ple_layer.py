@@ -193,6 +193,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             num_spec=self.num_spec_tokens,
         )
 
+    supports_dual_prefill_checkpoints = True
+
     def get_cache_checkpoint_alignment(self) -> int | None:
         return 1
 

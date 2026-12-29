@@ -850,7 +850,7 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
     ]
     slot_mappings = torch.zeros(3, 1000, dtype=torch.int64)
 
-    def _run(raw_ckpts: dict[int, dict[str, tuple[int, int]]] | None):
+    def _run(raw_ckpts: dict[int, dict[str, list[tuple[int, int]]]] | None):
         aligned = align_mamba_prefill_checkpoints(raw_ckpts, ["req_0", "req_1"])
         if runner_kind == "gpu":
             return gpu_attn_utils.build_attn_metadata(
@@ -890,7 +890,7 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
 
     # 1. Both Mamba groups receive their own detached checkpoint blocks;
     #    full attention receives none; cached_metadata reuse is bypassed.
-    meta_both = _run({1: {"req_0": (768, 42)}, 2: {"req_0": (768, 1042)}})
+    meta_both = _run({1: {"req_0": [(768, 42)]}, 2: {"req_0": [(768, 1042)]}})
     assert meta_both["attn.0"].mamba_prefill_checkpoints is None
     assert meta_both["mamba.1"].checkpoint_meta is not None
     assert meta_both["mamba.2"].checkpoint_meta is not None
@@ -906,7 +906,7 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
     ]
 
     # 2. Only group 1 has a checkpoint -> group 2 still gets checkpoint_meta=None.
-    meta_one = _run({1: {"req_0": (768, 42)}})
+    meta_one = _run({1: {"req_0": [(768, 42)]}})
     assert meta_one["mamba.1"].checkpoint_meta is not None
     assert meta_one["mamba.1"].checkpoint_meta.state_indices.tolist() == [
         42,

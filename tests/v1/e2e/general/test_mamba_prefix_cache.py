@@ -701,7 +701,7 @@ def _run_mamba_prefix_cache_mrv2(
         req_id = scheduler_output.scheduled_new_reqs[0].req_id
         return [
             [
-                state[checkpoints[group_id][req_id][1]].clone()
+                state[checkpoints[group_id][req_id][0][1]].clone()
                 for state in forward_context[layer_name].kv_cache
             ]
             for group_ids in get_mamba_groups(kv_cache_config).values()
@@ -998,7 +998,7 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
                         ckpts = scheduler_output.mamba_prefill_checkpoints
                         assert ckpts is not None
                         req_id = next(iter(scheduler_output.num_scheduled_tokens))
-                        block_id = ckpts[group_id][req_id][1]
+                        block_id = ckpts[group_id][req_id][0][1]
                     else:
                         block_id = int(
                             captured["block_tables"][group_id][0, col].item()

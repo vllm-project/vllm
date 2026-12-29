@@ -185,10 +185,9 @@ def chunk_gated_delta_rule(
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
         checkpoint_state (Optional[torch.Tensor]):
-            Contiguous buffer of shape `[N, H, V, K]`; row `n` receives the state of
-            sequence `n` after `checkpoint_offsets[n]` tokens.
+            Contiguous `[N * slots, H, V, K]` buffer, in sequence-major order.
         checkpoint_offsets (Optional[torch.Tensor]):
-            Token offsets of shape `[N]`, `0` for none. Only multiples of the 64-token
+            Token offsets of shape `[N]` or `[N, 2]`, `0` for none. Only multiples of the 64-token
             chunk below the sequence length are stored.
     Returns:
         o (torch.Tensor):
@@ -246,17 +245,19 @@ def chunk_gated_delta_rule(
     if checkpoint_state is not None:
         N = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
         # Checked here: input_guard would write into a contiguous copy.
-        if checkpoint_state.shape != (N, *v.shape[-2:], k.shape[-1]) or not (
+        assert checkpoint_offsets is not None
+        slots = 2 if checkpoint_offsets.shape == (N, 2) else 1
+        if checkpoint_state.shape != (N * slots, *v.shape[-2:], k.shape[-1]) or not (
             checkpoint_state.is_contiguous()
         ):
             raise ValueError(
-                f"checkpoint_state must be a contiguous [N, H, V, K] buffer for "
+                f"checkpoint_state must be a contiguous [N * slots, H, V, K] buffer for "
                 f"{N} sequences, got shape {tuple(checkpoint_state.shape)} and "
                 f"strides {checkpoint_state.stride()}"
             )
-        if checkpoint_offsets.shape != (N,):
+        if checkpoint_offsets.shape not in ((N,), (N, 2)):
             raise ValueError(
-                f"checkpoint_offsets must have shape [{N}], got "
+                f"checkpoint_offsets must have shape [{N}] or [{N}, 2], got "
                 f"{tuple(checkpoint_offsets.shape)}"
             )
     if scale is None:
