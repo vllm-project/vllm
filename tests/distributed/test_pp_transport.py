@@ -174,6 +174,8 @@ class PPTransportWorker:
                     for _ in range(20):
                         lag @ lag
                 rows, sent = _rows(step), step % 100
+                if transport == "nccl" and step % 5 == 2:
+                    rows = 0
                 if broadcast is not None:
                     tokens = torch.full(
                         (rows,), base + step, dtype=torch.int64, device="cuda"
@@ -207,6 +209,7 @@ class PPTransportWorker:
                 assert r.shape == (rows, WIDTH), step
                 assert (h == base + sent + hops).all(), step
                 assert (r == hops - sent).all(), step
+            chain.wait_sends()
             torch.accelerator.synchronize()
             # A stage's last metadata send completes only once the next stage
             # receives it, so no stage may exit before the chain is done.
@@ -494,6 +497,11 @@ def test_one_rank_failing_setup_gives_the_same_choice_everywhere():
 @_multi_gpu(num_gpus=4)
 def test_copy_engine_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2)
+
+
+@_multi_gpu(num_gpus=4)
+def test_nccl_pp4():
+    _run_scenario("run_chain", 4, copy_engines=False, transport="nccl")
 
 
 @_multi_gpu(num_gpus=4)

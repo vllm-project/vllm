@@ -97,7 +97,8 @@ class _RetainedHandle:
         self._waited = False
 
     def is_completed(self) -> bool:
-        return all(w.is_completed() for w in self._works)
+        # Only an explicit wait reliably releases Gloo's source buffers.
+        return self._waited
 
     def wait(self) -> None:
         if self._waited:
@@ -1164,9 +1165,8 @@ class GroupCoordinator:
         is then guaranteed complete, so `wait()` on it is ~instant and only
         serves to drop the retained refs.
 
-        Metadata-only entries (`handles[1:]` empty, e.g. an empty
-        `IntermediateTensors`) have no reliable completion signal; drop them
-        best-effort without blocking on the gloo metadata wait.
+        Metadata-only entries stay retained until their caller waits the
+        metadata handle. Querying it is conservative and never blocks here.
         """
         pending = getattr(self, "_pending_isends", None)
         if pending is None:
@@ -1175,10 +1175,7 @@ class GroupCoordinator:
             self._pending_isends = pending = deque()
         while pending:
             handles, _ = pending[0]
-            tensor_handles = handles[1:]
-            if not tensor_handles:
-                pending.popleft()
-                continue
+            tensor_handles = handles[1:] or handles
             if not all(h.is_completed() for h in tensor_handles):
                 # The oldest send is still in flight; FIFO ordering means the
                 # rest are no further along, so stop here.
@@ -1186,7 +1183,24 @@ class GroupCoordinator:
             handles[0].wait()
             pending.popleft()
 
+    def prepare_p2p(self) -> None:
+        """Collectively enable batched device P2P on this group.
+
+        Only transports using batched P2P should call this. Other callers
+        retain the per-tensor path without allocating backend resources.
+        """
+        if getattr(self, "_p2p_prepared", False):
+            return
+        if self.world_size > 2 and torch.device(self.device).type != "cpu":
+            # First-use batched P2P needs participation by the full group.
+            torch.distributed.all_reduce(
+                torch.zeros(1, device=self.device), group=self.device_group
+            )
+        self._p2p_prepared = True
+
     def _batch_p2p(self, p2p_ops: list[P2POp]) -> list[Handle]:
+        if not getattr(self, "_p2p_prepared", False):
+            return [op.op(op.tensor, op.peer, op.group) for op in p2p_ops]
         if self.device_communicator is None:
             return torch.distributed.batch_isend_irecv(p2p_ops)
         return self.device_communicator.batch_p2p(p2p_ops)
@@ -1207,6 +1221,9 @@ class GroupCoordinator:
         sends are still in flight. Callers that do keep the handles may
         `wait()` them as before; the retention entry is dropped on reap
         either way.
+
+        Metadata-only callers must wait the returned metadata handle to
+        allow its retained buffers to be reclaimed.
         """
         if self.world_size <= 1:
             return []
@@ -2471,12 +2488,6 @@ def initialize_model_parallel(
     _PP = init_model_parallel_group(
         group_ranks, get_world_group().local_rank, backend, group_name="pp"
     )
-    if _PP.world_size > 1 and torch.device(_PP.device).type != "cpu":
-        # Initialize the full PP communicator before adjacent-stage batched P2P.
-        torch.distributed.all_reduce(
-            torch.zeros(1, device=_PP.device), group=_PP.device_group
-        )
-
     # Build one PP group per rank for `single_pp_stage()`.
     global _PP_SINGLE_STAGE, _PP_BROADCAST
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
