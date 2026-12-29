@@ -1903,7 +1903,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 # An anchored window of a smaller boundary is part of the hit's.
                 continue
             tokens_per_chunk = group_config.tokens_per_chunk
-            local_chunks = req_status.num_locally_computed_tokens // tokens_per_chunk
             offload_keys = req_status.group_states[group_idx].offload_keys
             # The first chunk and the end of what a load to each boundary reads.
             windows: list[tuple[int, int]] = []
@@ -1911,10 +1910,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             chunk_idxs: list[int] = []
             next_chunk_idx = 0
             for boundary in loadable:
-                window = group_config.load_window_size_in_chunks(boundary)
-                assert window is not None
                 end_chunk_idx = boundary // tokens_per_chunk
-                start_chunk_idx = max(local_chunks, end_chunk_idx - window)
+                start_chunk_idx = self._first_chunk_to_load(
+                    req_status, group_config, boundary
+                )
                 windows.append((start_chunk_idx, end_chunk_idx))
                 chunk_idxs.extend(
                     range(max(start_chunk_idx, next_chunk_idx), end_chunk_idx)
@@ -2006,24 +2005,35 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> Iterator[tuple[GroupOffloadConfig, RequestGroupState, int]]:
         """Yield each group with the first chunk a load to `num_cached_tokens`
         reads."""
-        local_tokens = req_status.num_locally_computed_tokens
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
-            start_chunk_idx = local_tokens // group_config.tokens_per_chunk
-            anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
-            if anchor_chunk is not None:
-                # The generic window would include chunks that were never stored.
-                start_chunk_idx = max(start_chunk_idx, anchor_chunk)
-                yield group_config, group_state, start_chunk_idx
-                continue
-            # Device blocks are not allocated yet: sparse groups load only
-            # their window.
-            window = group_config.load_window_size_in_chunks(num_cached_tokens)
-            if window is not None:
-                num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
-                start_chunk_idx = max(start_chunk_idx, num_chunks - window)
+            start_chunk_idx = self._first_chunk_to_load(
+                req_status, group_config, num_cached_tokens
+            )
             yield group_config, group_state, start_chunk_idx
+
+    def _first_chunk_to_load(
+        self,
+        req_status: RequestOffloadState,
+        group_config: GroupOffloadConfig,
+        num_cached_tokens: int,
+    ) -> int:
+        """The first chunk a load to `num_cached_tokens` reads in one group."""
+        start_chunk_idx = (
+            req_status.num_locally_computed_tokens // group_config.tokens_per_chunk
+        )
+        anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
+        if anchor_chunk is not None:
+            # The generic window would include chunks that were never stored.
+            return max(start_chunk_idx, anchor_chunk)
+        # Device blocks are not allocated yet: sparse groups load only
+        # their window.
+        window = group_config.load_window_size_in_chunks(num_cached_tokens)
+        if window is None:
+            return start_chunk_idx
+        num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
+        return max(start_chunk_idx, num_chunks - window)
 
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
