@@ -396,6 +396,9 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
 
+On Qwen3-VL, chunked prefill can split a pruned video within a frame.
+The retained tokens use the same M-RoPE positions as in a single prefill step.
+
 ### Audio Inputs
 
 You can pass a tuple `(array, sampling_rate)` to the `'audio'` field of the multi-modal dictionary.
