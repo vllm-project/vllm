@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -50,7 +52,7 @@ HF_ACCURACY_SKIP_REASON = (
 )
 @torch.inference_mode()
 def test_moss_audio_encoder_without_host_sync(dist_init) -> None:
-    """A padded batch matches per-clip encoding without blocking on the GPU."""
+    """Batches match per-clip encoding without blocking on the GPU."""
     torch.manual_seed(0)
     config = MossAudioEncoderConfig(
         d_model=64,
@@ -62,32 +64,44 @@ def test_moss_audio_encoder_without_host_sync(dist_init) -> None:
         downsample_hidden_size=8,
         n_window=16,
         conv_chunksize=2,
-        deepstack_encoder_layer_indexes=[0],
+        deepstack_encoder_layer_indexes=[0, 1],
     )
     encoder = MossAudioEncoder(config).to(current_platform.device_type).eval()
     for parameter in encoder.parameters():
         parameter.normal_(std=0.2)
 
+    # Capturing one layer each keeps the expected values independent of layer order.
+    references = []
+    for layer_idx in config.deepstack_encoder_layer_indexes:
+        reference = MossAudioEncoder(
+            replace(config, deepstack_encoder_layer_indexes=[layer_idx])
+        )
+        reference.load_state_dict(encoder.state_dict())
+        references.append(reference.to(current_platform.device_type).eval())
+
+    def encode_clip(clip: torch.Tensor, length: int) -> list[torch.Tensor]:
+        outputs = [ref(clip[None], torch.tensor([length])) for ref in references]
+        return [outputs[0][0], *(deepstack[0] for _, deepstack in outputs)]
+
     # Multiples of 8 keep the strided convolutions from reading past a clip's end.
-    feature_lens = torch.tensor([8, 24, 40, 64])
+    lengths = [8, 24, 40, 64]
     features = torch.randn(
         4, config.num_mel_bins, 64, device=current_platform.device_type
     )
-    singles = [encoder(features[i : i + 1], feature_lens[i : i + 1]) for i in range(4)]
-    previous_mode = torch.cuda.get_sync_debug_mode()
-    try:
-        torch.cuda.set_sync_debug_mode("error")
-        hidden, deepstack = encoder(features, feature_lens)
-    finally:
-        torch.cuda.set_sync_debug_mode(previous_mode)
-
-    for actual, expected in (
-        (hidden, [single[0] for single in singles]),
-        (deepstack[0], [single[1][0] for single in singles]),
+    for args, clip_lengths in (
+        ((features, torch.tensor(lengths)), lengths),
+        ((features,), [64] * 4),
+        ((features[0],), [64]),
     ):
-        torch.testing.assert_close(
-            actual, torch.cat(expected, dim=1), rtol=1e-4, atol=1e-4
-        )
+        clips = [encode_clip(*clip) for clip in zip(features, clip_lengths)]
+        expected = [torch.cat(parts, dim=1) for parts in zip(*clips)]
+        previous_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            hidden, deepstack = encoder(*args)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_mode)
+        torch.testing.assert_close([hidden, *deepstack], expected, rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.core_model
