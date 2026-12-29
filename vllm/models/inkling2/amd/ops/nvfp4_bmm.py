@@ -37,6 +37,7 @@ def _e2m1_to_fp32_scaled(code):
     return bits.to(tl.float16, bitcast=True).to(tl.float32)
 
 
+# Avoids Triton 3.8 RDNA4 FP8 emulation; removable after triton-lang/triton#11809.
 @triton.jit
 def _e4m3_to_fp32_scaled(code):
     """`fp32` values times `2^-8` of `tl.float8e4nv` (`fp8_e4m3fn`) tensor
