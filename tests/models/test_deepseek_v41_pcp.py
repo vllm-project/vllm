@@ -441,27 +441,3 @@ def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
     ):
         assert attention(torch.arange(2), hidden_states) is hidden_states
     base_forward.assert_called_once()
-
-def test_compressor_metadata_builder_retains_full_ring_tail_with_kv_transfer():
-    from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
-
-    for spec_cfg, kv_cfg, expected_full_tail in (
-        (None, None, False),
-        (object(), None, True),
-        (None, object(), True),
-    ):
-        builder = CompressorMetadataBuilder.__new__(CompressorMetadataBuilder)
-        builder.capacity = 8
-        builder.vllm_config = SimpleNamespace(
-            speculative_config=spec_cfg,
-            kv_transfer_config=kv_cfg,
-        )
-        builder.tail_size = (
-            builder.capacity
-            if (
-                builder.vllm_config.speculative_config is not None
-                or builder.vllm_config.kv_transfer_config is not None
-            )
-            else 1
-        )
-        assert builder.tail_size == (8 if expected_full_tail else 1)
