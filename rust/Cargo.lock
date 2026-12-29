@@ -5697,6 +5697,7 @@ dependencies = [
 name = "vllm-tracing"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "expect-test",
  "indexmap 2.15.0",
  "serde",

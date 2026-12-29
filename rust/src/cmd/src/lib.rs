@@ -20,7 +20,6 @@ use std::process::ExitCode;
 
 use thiserror_ext::AsReport as _;
 use tracing::error;
-use vllm_tracing::LogLevel;
 
 use crate::command::{Cli, Command};
 pub use crate::frontend::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
@@ -34,15 +33,15 @@ pub fn run() -> ExitCode {
             "serve" | "frontend" => "RustFrontend",
             _ => "Rust",
         };
-    // Parsing warns about no-op arguments before `--log-level` is known.
+    // Parsing warns about no-op arguments before the logging arguments are known.
     let cli = {
-        let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
+        let _guard = vllm_tracing::set_default_tracing(process_label);
         Cli::parse()
     };
 
     let result = match cli.command {
         Command::Frontend(command) => command.run(process_label),
-        Command::Bench(command) => command.run(),
+        Command::Bench { logging, command } => command.run(logging),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

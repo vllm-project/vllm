@@ -27,7 +27,7 @@ use vllm_llm::{
 use vllm_server::{LlmSource, ModelRegistry, Server, ServerConfig};
 use vllm_text::TextBackend as _;
 use vllm_text::backend::hf::{HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles};
-use vllm_tracing::{LogFormatter, LogLevel, LogStream};
+use vllm_tracing::LogConfig;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,17 +43,17 @@ struct Args {
     listeners: ListenerArgs,
     #[command(flatten)]
     server: ServerArgs,
+    #[command(flatten)]
+    logging: LogConfig,
 }
 
 fn main() -> Result<()> {
-    // Before parsing, which warns about arguments that have no effect.
-    vllm_tracing::init_tracing(
-        "Example",
-        LogLevel::from_env(),
-        LogFormatter::default(),
-        LogStream::from_env(),
-    );
-    let args = Args::parse();
+    // Parsing warns about arguments that have no effect.
+    let args = {
+        let _guard = vllm_tracing::set_default_tracing("Example");
+        Args::parse()
+    };
+    vllm_tracing::init_tracing("Example", args.logging.clone());
     raise_nofile_limit();
     build_runtime()?.block_on(async { serve(args, shutdown_signal()).await })
 }

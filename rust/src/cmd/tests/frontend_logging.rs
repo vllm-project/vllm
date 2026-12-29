@@ -100,3 +100,31 @@ fn logs_follow_python_logging_stream_and_prefix() {
     assert_eq!(stdout, "");
     assert!(stderr.starts_with("[node0] (RustFrontend pid="), "{stderr}");
 }
+
+/// The variables are flags of every command, so a value no command implements
+/// is a usage error rather than a silent default.
+#[test]
+fn unknown_logging_env_values_are_refused() {
+    let commands: [&[&str]; 4] = [
+        &["frontend", "--dry-run", "--args-json", "{}"],
+        &["serve", "model"],
+        &["render", "model"],
+        &["bench", "serve"],
+    ];
+    let envs = [
+        ("VLLM_LOGGING_LEVEL", "verbose"),
+        ("VLLM_LOGGING_STREAM", "ext://sys.stdin"),
+        ("VLLM_LOGGING_COLOR", "true"),
+    ];
+    for args in commands {
+        for env in envs {
+            let output = Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
+                .args(args)
+                .envs([env])
+                .output()
+                .expect("run vllm-rs");
+            assert_eq!(output.status.code(), Some(2), "{args:?} {env:?}");
+            assert!(output.stdout.is_empty(), "{args:?} {env:?}");
+        }
+    }
+}

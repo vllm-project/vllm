@@ -45,12 +45,7 @@ impl FrontendCommand {
     /// Run this process's command: set up its logging and open-file limit, then
     /// run it on a new runtime.
     pub fn run(self, process_label: &str) -> Result<()> {
-        vllm_tracing::init_tracing(
-            process_label,
-            self.log_level(),
-            self.log_formatter(),
-            self.log_stream(),
-        );
+        vllm_tracing::init_tracing(process_label, self.log_config());
         raise_nofile_limit();
         match self {
             Self::Frontend(args) => execute(run_frontend(args)),

@@ -4,7 +4,7 @@
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use vllm_tracing::{LogFormatter, LogLevel};
+use vllm_tracing::{LogConfig, LogFormatter, LogLevel};
 
 use super::parse_json;
 
@@ -27,26 +27,31 @@ pub struct LoggingArgs {
     /// sends the resolved `log_level` and `formatter`.
     #[arg(long, value_parser = parse_json::<LoggingConfig>, value_name = "JSON")]
     pub logging_config: Option<LoggingConfig>,
+
+    /// The defaults that the arguments above override.
+    #[command(flatten)]
+    pub base: LogConfig,
 }
 
 impl LoggingArgs {
+    /// The logging of the Rust frontend itself.
+    pub fn log_config(&self) -> LogConfig {
+        let formatter = self.logging_config.as_ref().and_then(|config| config.formatter);
+        LogConfig {
+            level: self.effective_log_level(),
+            formatter: formatter.unwrap_or(self.base.formatter),
+            ..self.base.clone()
+        }
+    }
+
     /// The level of the Rust frontend's own logs, with Python's precedence:
     /// `--log-level`, then `--logging-config.log_level`, then
     /// `VLLM_LOGGING_LEVEL`, then `INFO`. `RUST_LOG` still refines it per
     /// target (`vllm_tracing`).
-    pub fn effective_log_level(&self) -> LogLevel {
+    fn effective_log_level(&self) -> LogLevel {
         self.log_level
             .or_else(|| self.logging_config.as_ref()?.log_level)
-            .unwrap_or_else(LogLevel::from_env)
-    }
-
-    /// The formatter of the Rust frontend's own logs,
-    /// `--logging-config.formatter`, `text` by default.
-    pub fn log_formatter(&self) -> LogFormatter {
-        self.logging_config
-            .as_ref()
-            .and_then(|config| config.formatter)
-            .unwrap_or_default()
+            .unwrap_or(self.base.level)
     }
 
     /// Return the logging config as JSON for managed Python engine forwarding,

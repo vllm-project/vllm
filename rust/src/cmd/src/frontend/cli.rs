@@ -54,7 +54,7 @@ use vllm_server::{
     RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
-use vllm_tracing::{LogFormatter, LogLevel, LogStream};
+use vllm_tracing::{LogConfig, LogLevel, LogStream};
 
 pub use crate::frontend::cli::args_json::ArgsJsonError;
 use crate::frontend::cli::args_json::parse_runtime_args_json;
@@ -86,30 +86,17 @@ pub enum FrontendCommand {
 }
 
 impl FrontendCommand {
-    /// The level of the Rust frontend's own logs for this command.
-    pub fn log_level(&self) -> LogLevel {
-        self.logging().map_or_else(LogLevel::from_env, LoggingArgs::effective_log_level)
-    }
-
-    /// The formatter of the Rust frontend's own logs for this command.
-    pub fn log_formatter(&self) -> LogFormatter {
-        self.logging().map_or_else(LogFormatter::default, LoggingArgs::log_formatter)
-    }
-
-    /// Where the Rust frontend's own logs go for this command: stderr for a
-    /// dry run, whose verdict is on stdout.
-    pub fn log_stream(&self) -> LogStream {
+    /// The logging of the Rust frontend itself for this command.
+    pub fn log_config(&self) -> LogConfig {
         match self {
-            Self::Frontend(args) if args.dry_run => LogStream::Stderr,
-            _ => LogStream::from_env(),
-        }
-    }
-
-    fn logging(&self) -> Option<&LoggingArgs> {
-        match self {
-            Self::Serve(args) => Some(&args.logging),
-            Self::Frontend(args) => Some(&args.logging),
-            Self::Render(_) => None,
+            // The verdict of a dry run is on stdout.
+            Self::Frontend(args) if args.dry_run => LogConfig {
+                stream: LogStream::Stderr,
+                ..args.logging.log_config()
+            },
+            Self::Frontend(args) => args.logging.log_config(),
+            Self::Serve(args) => args.logging.log_config(),
+            Self::Render(args) => args.logging.clone(),
         }
     }
 
@@ -267,6 +254,9 @@ pub struct RenderArgs {
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
+    /// Logging of this process.
+    #[command(flatten)]
+    logging: LogConfig,
 }
 
 impl RenderArgs {
