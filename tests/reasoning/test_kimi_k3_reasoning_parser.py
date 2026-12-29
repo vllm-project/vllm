@@ -588,9 +588,10 @@ def _parse_pieces(pieces: list[str], *, streaming: bool) -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
-def test_response_close_quoted_in_reasoning_is_not_a_skipped_think_channel(streaming):
+@pytest.mark.parametrize("marker", [RESPONSE_CLOSE, THINK_CLOSE])
+def test_marker_quoted_in_reasoning_does_not_end_it(marker, streaming):
     """Only the marker's token ids leave the think channel, not its spelling."""
-    quoted = f"The block ends with {RESPONSE_CLOSE} so I answer."
+    quoted = f"The block ends with {marker} so I answer."
     pieces = [
         *quoted,
         THINK_CLOSE,
@@ -601,6 +602,13 @@ def test_response_close_quoted_in_reasoning_is_not_a_skipped_think_channel(strea
     ]
 
     assert _parse_pieces(pieces, streaming=streaming) == (quoted, "Answer.")
+    assert _parse_pieces([*quoted], streaming=streaming) == (quoted, "")
+
+
+def test_reopened_think_block_is_the_reasoning():
+    pieces = [THINK_CLOSE, THINK_OPEN, "step", THINK_CLOSE, RESPONSE_OPEN, "Answer."]
+
+    assert _parse_pieces(pieces, streaming=False) == ("step", "Answer.")
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
@@ -625,3 +633,26 @@ def test_end_detection_and_token_count_follow_implicit_think_exits():
     # A skipped-channel reply holds no reasoning tokens.
     assert parser.count_reasoning_tokens([*reply, *closer]) == 0
     assert parser.count_reasoning_tokens([*reply, *opener, *reply]) == len(reply)
+
+
+@pytest.mark.parametrize("with_close", [False, True])
+def test_streaming_waits_for_marker_text_held_back_by_stop_strings(with_close):
+    marker = (THINK_CLOSE if with_close else "") + RESPONSE_OPEN
+    marker_ids = (CLOSE_IDS if with_close else []) + RESPONSE_OPEN_IDS
+    # A stop string holds back the end of the text, but not its token ids.
+    chunks = [
+        ("pl", _ids("plan")),
+        ("an" + marker[:8], marker_ids),
+        (marker[8:24], _ids("ans")),
+        (marker[24:] + "answer", _ids("wer")),
+    ]
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
+    request = ChatCompletionRequest(model="test-model", messages=[])
+    reasoning, content = "", ""
+    for i, (text, ids) in enumerate(chunks):
+        delta = parser.parse_delta(text, ids, request, finished=i == len(chunks) - 1)
+        if delta is not None:
+            reasoning += delta.reasoning or ""
+            content += delta.content or ""
+
+    assert (reasoning, content) == ("plan", "answer")
