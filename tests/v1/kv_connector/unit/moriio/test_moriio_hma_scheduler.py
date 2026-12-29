@@ -131,17 +131,10 @@ class _FakeWorker(moriio_connector.MoRIIOConnectorWorker):  # type: ignore[name-
             setattr(self, k, v)
 
 
-class _FakeBlocks:
-    def __init__(self, all_groups):
-        self._all_groups = all_groups
-
-    def get_block_ids(self):
-        return self._all_groups
-
-    @property
-    def blocks(self):
-        # Blocks with no prefix-cache hit.
-        return tuple([KVCacheBlock(i) for i in group] for group in self._all_groups)
+def _make_blocks(all_groups):
+    return KVCacheBlocks(
+        tuple([KVCacheBlock(i) for i in group] for group in all_groups)
+    )
 
 
 def _slot_strided(num_slots, per_slot_shape, slot_stride, dtype=torch.bfloat16):
@@ -888,7 +881,7 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens, cached_pages):
     consumer = _glm5_next_mtp_scheduler()
     d_request = _make_read_request(p_params["remote_block_ids"], 1501)
     # The decode's MLA group holds one extra local block for the spec tail.
-    d_blocks = _FakeBlocks(([200, 201], [100, 101, 102], [300]))
+    d_blocks = _make_blocks(([200, 201], [100, 101, 102], [300]))
     consumer.update_state_after_alloc(
         d_request, d_blocks, num_external_tokens=external_tokens
     )
@@ -1215,7 +1208,7 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
     )
     req.request_id = "req"
     sched.update_state_after_alloc(
-        req, _FakeBlocks(([10, 11, 12], [1, 2, 3])), external_tokens
+        req, _make_blocks(([10, 11, 12], [1, 2, 3])), external_tokens
     )
     if external_tokens:
         sched.send_notify_block.assert_called_once_with(
@@ -1687,7 +1680,7 @@ def test_update_state_drops_decode_recompute_tail_block(
     sched._has_mamba = has_mamba
     remote_blocks = [[10, 11], [91]] if has_mamba else [[10, 11]]
     request = _make_read_request(remote_blocks)
-    blocks = _FakeBlocks(
+    blocks = _make_blocks(
         all_groups=([100, 101, 102], [200, 201, 202])
         if has_mamba
         else ([100, 101, 102],),
@@ -1750,7 +1743,7 @@ def test_read_meta_orders_reads_after_stream_work(
         local_blocks = ([100, 101, 102],)
     scheduler.update_state_after_alloc(
         _make_read_request(remote_blocks),
-        _FakeBlocks(local_blocks),
+        _make_blocks(local_blocks),
         num_external_tokens=num_external_tokens,
     )
     output = SchedulerOutput.make_empty()
@@ -1784,7 +1777,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
     request.num_computed_tokens = num_computed_tokens
     scheduler.update_state_after_alloc(
         request,
-        _FakeBlocks(([200, 201], [100, 101, 102], [300])),
+        _make_blocks(([200, 201], [100, 101, 102], [300])),
         num_external_tokens=num_computed_tokens,
     )
     output = SchedulerOutput.make_empty()
@@ -1800,7 +1793,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
 def _mixed_precision_read_step(scheduler, local_block_ids):
     scheduler.update_state_after_alloc(
         _make_read_request([[10, 11]]),
-        _FakeBlocks((local_block_ids,)),
+        _make_blocks((local_block_ids,)),
         num_external_tokens=127,
     )
     step = SchedulerOutput.make_empty()
@@ -1877,7 +1870,7 @@ def test_update_state_rejects_incomplete_attention_tables(local, remote):
     request = _make_read_request([remote, [92]], num_prompt_tokens=257)
     with pytest.raises(moriio_common.MoRIIOError, match="do not cover"):
         sched.update_state_after_alloc(
-            request, _FakeBlocks((local, [202])), num_external_tokens=128
+            request, _make_blocks((local, [202])), num_external_tokens=128
         )
 
 
@@ -1885,7 +1878,7 @@ def test_update_state_rejects_incomplete_attention_tables(local, remote):
 def test_update_state_selects_missing_attention_pages(local_tokens):
     sched = _make_read_scheduler()
     request = _make_read_request([[10, 11], [90]], num_prompt_tokens=257)
-    blocks = _FakeBlocks(([100, 101, 102], [200]))
+    blocks = _make_blocks(([100, 101, 102], [200]))
     external, asynchronous = sched.get_num_new_matched_tokens(request, local_tokens)
     assert (external, asynchronous) == (256 - local_tokens, False)
     sched.update_state_after_alloc(request, blocks, external)
@@ -1910,7 +1903,7 @@ def test_update_state_uses_final_external_token_count(external):
     request = _make_read_request([[10, 11], [90]], num_prompt_tokens=257)
     assert sched.get_num_new_matched_tokens(request, 128) == (128, False)
     sched.update_state_after_alloc(
-        request, _FakeBlocks(([100, 101, 102], [200])), external
+        request, _make_blocks(([100, 101, 102], [200])), external
     )
     assert sched._reqs_need_recv["req"][1][0] == (
         [101] if external == 128 else [100, 101]
@@ -1925,7 +1918,7 @@ def test_update_state_pairs_trimmed_mamba_state_with_remote_state():
     sched._max_decode_tail_blocks = 2
     request = _make_read_request([[10, 11], [90]])
     # Mamba group: [null, running state, scratch, scratch].
-    blocks = _FakeBlocks(all_groups=([100, 101, 102, 103], [200, 201, 202, 203]))
+    blocks = _make_blocks(all_groups=([100, 101, 102, 103], [200, 201, 202, 203]))
 
     sched.update_state_after_alloc(request, blocks, num_external_tokens=256)
 
@@ -1939,7 +1932,7 @@ def test_update_state_full_local_hit_queues_no_hybrid_reads():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100], [200])),
+        _make_blocks(all_groups=([100], [200])),
         num_external_tokens=0,
     )
 
@@ -2041,7 +2034,7 @@ def test_update_state_preserves_each_mamba_group():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100], [200], [300])),
+        _make_blocks(all_groups=([100], [200], [300])),
         num_external_tokens=64,
     )
 
@@ -2109,7 +2102,7 @@ def test_update_state_aligns_attention_only_decode_tail():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100, 101, 102],)),
+        _make_blocks(all_groups=([100, 101, 102],)),
         num_external_tokens=256,
     )
 
@@ -2136,7 +2129,7 @@ def test_read_producer_does_not_queue_write_only_save_state():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100, 101], [200])),
+        _make_blocks(all_groups=([100, 101], [200])),
         num_external_tokens=0,
     )
 
@@ -2164,7 +2157,7 @@ def test_write_producer_queues_grouped_attention_blocks():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100, 101],)),
+        _make_blocks(all_groups=([100, 101],)),
         num_external_tokens=0,
     )
 
@@ -2490,7 +2483,7 @@ def test_read_rematch_after_alloc_keeps_queued_transfer():
     assert sched.get_num_new_matched_tokens(request, 0) == (256, False)
 
     sched.update_state_after_alloc(
-        request, _FakeBlocks(all_groups=([100, 101], [200])), num_external_tokens=256
+        request, _make_blocks(all_groups=([100, 101], [200])), num_external_tokens=256
     )
 
     assert sched._reqs_need_recv["req"][1] == [[100, 101], [200]]
