@@ -16,7 +16,7 @@ A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent de
 1. **Zero-Reset Monotonic Acquire/Release Grid Barrier (`mono/sync.py`)**:
    - CUDA-graph-safe 64-bit monotonic `atom.add.acq_rel.gpu` barrier (`1.40 µs/barrier` across 156 H20 CTAs) with a hardware `%globaltimer` deadline guard so a kernel bug can never hang a GPU.
 2. **In-Kernel SM90 NVLink P2P One-Shot AllReduce Fused into HC (`mono/p2p.py`, `mono/stages/hc.py`)**:
-   - Dedicated 256 KB symmetric `cudaMalloc` + CUDA IPC buffers (4-slot ring, race-free without extra release barriers) and system-scope `st.release.sys.global.u64` / `ld.acquire.sys.global.u64` (`4.46 µs/AllReduce` measured across 70 consecutive CUDA-graph AllReduces on 2× H20 NV18).
+   - Dedicated 524 KB symmetric `cudaMalloc` + CUDA IPC buffers (4-slot ring × 128 KB for up to `MAX_T=16`, race-free without extra release barriers) and system-scope `st.release.sys.global.u64` / `ld.acquire.sys.global.u64` (`4.46 µs/AllReduce` measured across 70 consecutive CUDA-graph AllReduces on 2× H20 NV18).
    - Eliminates **all 80/80 target AllReduces** (30 GDN + 40 MoE + 10 QSA `o_proj`) and **both MTP draft AllReduces** per step by reading peer partial sums directly over NVLink inside `stage_hc_combine_norm`.
 3. **In-Register SM90 FP8 W8A16 Dequant (`mono/sync.py`, `mono/stages/{gdn,moe_fp8,qsa_proj}.py`)**:
    - Reads vLLM's FP8 (`float8_e4m3fn`) GDN, QSA (`qkv_proj` + `o_proj`), and MoE weights strictly in-place (zero extra weight copies; ~34 GiB total for 40L Qwen4-35B-A3B, zero-copy view for column-major `[K, N]` per-tensor linears).
@@ -24,12 +24,13 @@ A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent de
    - Eliminates stock FP8's dynamic activation-quantization kernel launches and skinny W8A8 overhead, reversing the stock FP8 decode regression on H20.
 4. **Fused QSA Projections (`mono/stages/qsa_proj.py`, `qsa.py:forward_core_only`)**:
    - Fuses all 10 QSA `qkv_proj` (+ fused indexer Q/K, `[9856/5248/3200/2176, 2048]` across `TP=1/2/4/8`) into the trailing `attn_hc` launch (`14.6 µs/layer` in FP8 `M=4`), and reuses `stage_gdn_out_proj` (`[2048, 4096/TP]`) for `qsa.o_proj` at the start of the next launch to fuse the final 10/80 NVLink P2P AllReduces.
-5. **Hybrid Streaming GEMV + Active-Token-Aware MoE + Permuted-K Tensor Core MMA + Adaptive `MAX_T=16` (`mono/stages/{hc,gdn,moe,moe_fp8}.py`)**:
-   - `M == 1` (`HC` `up_gate_mix` 512B/warp zero-SMEM GEMV, GDN/QSA, BF16 MoE `n_act <= 4`): contiguous-row streaming GEMV (`ld.global.nc.L1::no_allocate.v4.u32`) for peak HBM3 burst efficiency.
-   - FP8 MoE `n_act >= 2` and BF16 MoE `n_act >= 5` (plus `M >= 2` GDN/HC/QSA): 128-bit permuted-K `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (dequantizes FP8 weights once per tile for all active tokens, flat-lining `M=2/4/8` MoE at `~51 µs/layer` vs `104–142 µs` scalar), with dual-N-tile weight reuse supporting up to `MAX_T = 16` (`c=16` decode / `c=4` MTP3).
+5. **Hybrid 2-Row/Warp Zero-Sync GEMV + Active-Token-Aware MoE + Permuted-K Tensor Core MMA + Adaptive `MAX_T=16` (`mono/stages/{hc,gdn,moe,moe_fp8,qsa_proj}.py`)**:
+   - `M == 1` (`HC` `up_gate_mix`, `MoE FC1` BF16/FP8, `GDN in_proj` BF16/FP8, `QSA qkv_proj` BF16/FP8, BF16 MoE `n_act <= 4`): **2-row/warp (1-warp-per-gate/up-pair) zero-SMEM, zero-`sync_threads()` 512B/warp streaming GEMV** (`ld.global.nc.L1::no_allocate.v4.u32`), doubling memory-level parallelism and halving L1 activation loads (`MoE FC1`: `19.47 -> 8.77 µs` **2.22×**, `GDN in_proj`: `13.98 -> 11.61 µs` **1.20×**, `QSA qkv_proj`: `16.56 -> 8.85 µs` **1.87×**; `-0.577 ms` across 40L, single idle-H20 `M=1` FP8 persistent launch `0.302 -> 0.238 ms` **-21.2%**).
+   - FP8 MoE `n_act >= 2` and BF16 MoE `n_act >= 5` (plus `M >= 2` GDN/HC/QSA): 128-bit permuted-K `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (dequantizes FP8 weights once per tile for all active tokens, flat-lining `M=2/4/8` MoE at `~51 µs/layer` vs `104–142 µs` scalar; single `M=4` FP8 launch `0.829 -> 0.300 ms` **2.76×**), with dual-N-tile weight reuse supporting up to `MAX_T = 16` (`c=16` decode / `c=4` MTP3).
    - **Pareto-Optimal Runtime Dispatch**: Automatically dispatches up to `M <= 8` on `TP <= 2` (seamlessly handing off larger batches to stock cuBLAS/W8A8 so `c >= 16` never regresses) and up to `M <= 16` on `TP >= 4` where 80+ fused NVLink P2P AllReduces dominate.
-6. **Zero Extra Expert Memory**:
+6. **Zero Extra Expert Memory & Fast Startup JIT (`mono/kernel.py`, `mono/runner.py`, `runtime.py`)**:
    - Reads vLLM's FusedMoE `w13_weight` and `w2_weight` strictly in-place (0 GB additional GPU RAM), and fuses FP32 `moe_acc` directly into the next `stage_hc_combine_norm` (deleting 40 `acc_to_bf16` passes + 40 grid barriers).
+   - Compile-time `has_gdn: bool` dead-code elimination omits the GDN stage from non-GDN launches (Target Launch 10 & MTP Draft Launches 1/2), and a process-wide `_COMPILE_CACHE` with canonicalized non-GDN `LaunchKey` shares compiled binaries between `SM90MonoDecode` and `SM90MonoMTP` — cutting CUDA Graph capture time by **-53%** in FP8 Decode (`70s -> 33s`, `init engine` `134.3s -> 77.1s` **-43%**) and **-67%** in FP8 + MTP3 (`113s -> 37s`, `init engine` `236.9s -> 89.1s` **-62%**).
 
 ## Verification & Benchmarks (NVIDIA H20 SM90, NV18 NVSwitch, 40L Qwen4-35B-A3B)
 

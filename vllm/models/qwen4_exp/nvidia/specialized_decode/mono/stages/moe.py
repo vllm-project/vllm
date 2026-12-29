@@ -341,71 +341,41 @@ def stage_moe_fc1_silu(
     num_u = ld_global_i32(num_unique_addr)
 
     if cutlass.const_expr(num_tokens == 1):
-        sub = tidx >> Int32(8)
-        sub_tidx = tidx & Int32(255)
-        sub_warp = sub_tidx >> Int32(5)
+        # 1 warp = 1 (gate, up) row pair across K=2048 BF16 (8 x 512B/warp):
+        # ZERO SMEM, ZERO sync_threads()!
+        warp_id = tidx >> Int32(5)
         lane_id = tidx & Int32(31)
-        k_byte = Int64(sub_tidx) * Int64(16)
+        k_lane = Int64(lane_id) * Int64(16)
+        total_rows = num_u * Int32(moe_inter)
 
-        x0, x1, x2, x3 = ld_global_v4(x_addr + k_byte)
-        tiles_per_expert: cutlass.Constexpr[int] = moe_inter // 4  # 128, 64, 32, 16
-        total_tasks = num_u * Int32(tiles_per_expert)
-
-        task = bidx
-        while task < total_tasks:
-            slot = task // Int32(tiles_per_expert)
-            n_base = (task % Int32(tiles_per_expert)) * Int32(4)
+        r = bidx * Int32(16) + warp_id
+        while r < total_rows:
+            slot = r // Int32(moe_inter)
+            row = r % Int32(moe_inter)
             eid = ld_global_i32(unique_experts_addr + Int64(slot) * Int64(4))
 
             w_exp = w13_addr + Int64(eid) * Int64(w13_exp_bytes)
             if eid == Int32(SHARED_EID):
                 w_exp = w_sh13_addr
 
-            w_row0 = (
-                w_exp
-                + Int64(sub * Int32(moe_inter) + n_base) * Int64(row_stride)
-                + k_byte
-            )
-            w00, w01, w02, w03 = ld_global_v4_nc(w_row0)
-            w10, w11, w12, w13 = ld_global_v4_nc(w_row0 + Int64(row_stride))
-            w20, w21, w22, w23 = ld_global_v4_nc(w_row0 + Int64(2 * row_stride))
-            w30, w31, w32, w33 = ld_global_v4_nc(w_row0 + Int64(3 * row_stride))
+            wg_row = w_exp + Int64(row) * Int64(row_stride) + k_lane
+            wu_row = wg_row + Int64(moe_inter * row_stride)
+            g_acc = Float32(0.0)
+            u_acc = Float32(0.0)
+            for kc in cutlass.range_constexpr(8):
+                ko = Int64(kc * 512)
+                x0, x1, x2, x3 = ld_global_v4(x_addr + ko + k_lane)
+                g0, g1, g2, g3 = ld_global_v4_nc(wg_row + ko)
+                u0, u1, u2, u3 = ld_global_v4_nc(wu_row + ko)
+                g_acc = dot8_bf16(x0, x1, x2, x3, g0, g1, g2, g3, g_acc)
+                u_acc = dot8_bf16(x0, x1, x2, x3, u0, u1, u2, u3, u_acc)
 
-            d0 = warp_reduce_sum_f32(
-                dot8_bf16(x0, x1, x2, x3, w00, w01, w02, w03, Float32(0.0))
-            )
-            d1 = warp_reduce_sum_f32(
-                dot8_bf16(x0, x1, x2, x3, w10, w11, w12, w13, Float32(0.0))
-            )
-            d2 = warp_reduce_sum_f32(
-                dot8_bf16(x0, x1, x2, x3, w20, w21, w22, w23, Float32(0.0))
-            )
-            d3 = warp_reduce_sum_f32(
-                dot8_bf16(x0, x1, x2, x3, w30, w31, w32, w33, Float32(0.0))
-            )
+            g_sum = warp_reduce_sum_f32(g_acc)
+            u_sum = warp_reduce_sum_f32(u_acc)
             if lane_id == Int32(0):
-                sbase = sub * Int32(32) + sub_warp
-                smem_f32[sbase] = d0
-                smem_f32[sbase + Int32(8)] = d1
-                smem_f32[sbase + Int32(16)] = d2
-                smem_f32[sbase + Int32(24)] = d3
-            cute.arch.sync_threads()
-
-            if tidx < Int32(4):
-                g_sum = Float32(0.0)
-                u_sum = Float32(0.0)
-                for w in cutlass.range_constexpr(8):
-                    g_sum = g_sum + smem_f32[tidx * Int32(8) + Int32(w)]
-                    u_sum = u_sum + smem_f32[Int32(32) + tidx * Int32(8) + Int32(w)]
                 mid = silu_f32(f32_round_bf16(g_sum)) * f32_round_bf16(u_sum)
-                st_global_u16(
-                    moe_mid_addr
-                    + (Int64(slot) * Int64(moe_inter) + Int64(n_base + tidx))
-                    * Int64(2),
-                    f32_to_bf16_u32(mid),
-                )
-            cute.arch.sync_threads()
-            task = task + Int32(num_blocks)
+                st_global_u16(moe_mid_addr + Int64(r) * Int64(2), f32_to_bf16_u32(mid))
+            r = r + Int32(num_blocks * 16)
     else:
         warp_id = tidx >> Int32(5)  # 0..15
         lane_id = tidx & Int32(31)

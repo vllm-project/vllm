@@ -90,117 +90,94 @@ def stage_gdn_in_proj(
     gdn_in_total: cutlass.Constexpr[int] = gdn_qkvz + gdn_ba_dim
 
     if cutlass.const_expr(num_tokens == 1):
-        if cutlass.const_expr(fp8_mode == 0):
-            sub = tidx >> Int32(8)
-            sub_tidx = tidx & Int32(255)
-            sub_warp = sub_tidx >> Int32(5)
-            lane_id = tidx & Int32(31)
-            k_byte = Int64(sub_tidx) * Int64(16)
+        # 1 warp = 2 rows simultaneously across K=2048 (2x MLP, 1x x-load/pair,
+        # ZERO SMEM, ZERO sync_threads()!).
+        warp_id = tidx >> Int32(5)
+        lane_id = tidx & Int32(31)
+        k_lane_w = Int64(lane_id) * Int64(16)
+        k_lane_x = Int64(lane_id) * Int64(32)
+        k_blk_lane = lane_id >> Int32(3)
 
-            x0, x1, x2, x3 = ld_global_v4(x_addr + k_byte)
+        row = (bidx * Int32(16) + warp_id) * Int32(2)
+        while row < Int32(gdn_in_total):
+            local_row = row
+            w_src = w_qkvz_addr
+            s_src = s_qkvz_addr
+            if row >= Int32(gdn_qkvz):
+                local_row = row - Int32(gdn_qkvz)
+                w_src = w_ba_addr
+                s_src = s_ba_addr
 
-            total_tasks: cutlass.Constexpr[int] = gdn_in_total // 8
-            task = bidx
-            while task < Int32(total_tasks):
-                row_base = task * Int32(8) + sub * Int32(4)
-                w_base = w_qkvz_addr + Int64(row_base) * Int64(row_stride) + k_byte
-                if row_base >= Int32(gdn_qkvz):
-                    w_base = (
-                        w_ba_addr
-                        + Int64(row_base - Int32(gdn_qkvz)) * Int64(row_stride)
-                        + k_byte
+            w0_row = w_src + Int64(local_row) * Int64(w_row_stride) + k_lane_w
+            w1_row = w0_row + Int64(w_row_stride)
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            if cutlass.const_expr(fp8_mode == 0):
+                for kc in cutlass.range_constexpr(8):
+                    ko = Int64(kc * 512)
+                    x0, x1, x2, x3 = ld_global_v4(x_addr + ko + k_lane_w)
+                    wa0, wa1, wa2, wa3 = ld_global_v4_nc(w0_row + ko)
+                    wb0, wb1, wb2, wb3 = ld_global_v4_nc(w1_row + ko)
+                    acc0 = dot8_bf16(x0, x1, x2, x3, wa0, wa1, wa2, wa3, acc0)
+                    acc1 = dot8_bf16(x0, x1, x2, x3, wb0, wb1, wb2, wb3, acc1)
+            elif cutlass.const_expr(fp8_mode == 1):
+                sc = ld_global_f32(s_src)
+                for kc in cutlass.range_constexpr(4):
+                    kw = Int64(kc * 512)
+                    kx = Int64(kc * 1024) + k_lane_x
+                    xa0, xa1, xa2, xa3 = ld_global_v4(x_addr + kx)
+                    xb0, xb1, xb2, xb3 = ld_global_v4(x_addr + kx + Int64(16))
+                    wa0, wa1, wa2, wa3 = ld_global_v4_nc(w0_row + kw)
+                    wb0, wb1, wb2, wb3 = ld_global_v4_nc(w1_row + kw)
+                    acc0 = dot16_bf16_fp8(
+                        xa0,
+                        xa1,
+                        xa2,
+                        xa3,
+                        xb0,
+                        xb1,
+                        xb2,
+                        xb3,
+                        wa0,
+                        wa1,
+                        wa2,
+                        wa3,
+                        acc0,
                     )
-
-                w00, w01, w02, w03 = ld_global_v4_nc(w_base)
-                w10, w11, w12, w13 = ld_global_v4_nc(w_base + Int64(row_stride))
-                w20, w21, w22, w23 = ld_global_v4_nc(w_base + Int64(2 * row_stride))
-                w30, w31, w32, w33 = ld_global_v4_nc(w_base + Int64(3 * row_stride))
-
-                d0 = warp_reduce_sum_f32(
-                    dot8_bf16(x0, x1, x2, x3, w00, w01, w02, w03, Float32(0.0))
-                )
-                d1 = warp_reduce_sum_f32(
-                    dot8_bf16(x0, x1, x2, x3, w10, w11, w12, w13, Float32(0.0))
-                )
-                d2 = warp_reduce_sum_f32(
-                    dot8_bf16(x0, x1, x2, x3, w20, w21, w22, w23, Float32(0.0))
-                )
-                d3 = warp_reduce_sum_f32(
-                    dot8_bf16(x0, x1, x2, x3, w30, w31, w32, w33, Float32(0.0))
-                )
-                if lane_id == Int32(0):
-                    sbase = sub * Int32(32) + sub_warp
-                    smem_f32[sbase] = d0
-                    smem_f32[sbase + Int32(8)] = d1
-                    smem_f32[sbase + Int32(16)] = d2
-                    smem_f32[sbase + Int32(24)] = d3
-                cute.arch.sync_threads()
-
-                if tidx < Int32(8):
-                    sbase = tidx * Int32(8)
-                    tot = Float32(0.0)
-                    for w in cutlass.range_constexpr(8):
-                        tot = tot + smem_f32[sbase + Int32(w)]
-                    out_row = task * Int32(8) + tidx
-                    if out_row < Int32(gdn_qkvz):
-                        st_global_u16(
-                            qkvz_addr + Int64(out_row) * Int64(2), f32_to_bf16_u32(tot)
-                        )
-                    else:
-                        st_global_u16(
-                            ba_addr + Int64(out_row - Int32(gdn_qkvz)) * Int64(2),
-                            f32_to_bf16_u32(tot),
-                        )
-                cute.arch.sync_threads()
-                task = task + Int32(num_blocks)
-        else:
-            # FP8 M==1: 16 FP8/thr (128 thr/row, 4 groups x 4 rows = 16 rows/CTA)
-            grp = tidx >> Int32(7)  # 0..3
-            gtid = tidx & Int32(127)  # 0..127
-            gwarp = gtid >> Int32(5)  # 0..3
-            lane_id = tidx & Int32(31)
-            k_byte_w = Int64(gtid) * Int64(16)
-            k_byte_x = Int64(gtid) * Int64(32)
-            k_blk = gtid >> Int32(3)  # 0..15
-
-            xa0, xa1, xa2, xa3 = ld_global_v4(x_addr + k_byte_x)
-            xb0, xb1, xb2, xb3 = ld_global_v4(x_addr + k_byte_x + Int64(16))
-
-            total_tasks: cutlass.Constexpr[int] = (gdn_in_total + 15) // 16
-            task = bidx
-            while task < Int32(total_tasks):
-                row_base = task * Int32(16) + grp * Int32(4)
-                if row_base < Int32(gdn_in_total):
-                    local_row = row_base
-                    w_src = w_qkvz_addr
-                    s_src = s_qkvz_addr
-                    if row_base >= Int32(gdn_qkvz):
-                        local_row = row_base - Int32(gdn_qkvz)
-                        w_src = w_ba_addr
-                        s_src = s_ba_addr
-
-                    sc = Float32(1.0)
-                    if cutlass.const_expr(fp8_mode == 1):
-                        sc = ld_global_f32(s_src)
-                    else:
-                        sc = ld_global_f32(
-                            s_src
-                            + Int64((local_row >> Int32(7)) * Int32(16) + k_blk)
-                            * Int64(4)
-                        )
-
-                    w_base = w_src + Int64(local_row) * Int64(w_row_stride) + k_byte_w
-                    w00, w01, w02, w03 = ld_global_v4_nc(w_base)
-                    w10, w11, w12, w13 = ld_global_v4_nc(w_base + Int64(w_row_stride))
-                    w20, w21, w22, w23 = ld_global_v4_nc(
-                        w_base + Int64(2 * w_row_stride)
+                    acc1 = dot16_bf16_fp8(
+                        xa0,
+                        xa1,
+                        xa2,
+                        xa3,
+                        xb0,
+                        xb1,
+                        xb2,
+                        xb3,
+                        wb0,
+                        wb1,
+                        wb2,
+                        wb3,
+                        acc1,
                     )
-                    w30, w31, w32, w33 = ld_global_v4_nc(
-                        w_base + Int64(3 * w_row_stride)
+                acc0 = acc0 * sc
+                acc1 = acc1 * sc
+            else:
+                # row is always even -> row and row+1 are in the same 128-row N-block
+                n_blk = local_row >> Int32(7)
+                for kc in cutlass.range_constexpr(4):
+                    kw = Int64(kc * 512)
+                    kx = Int64(kc * 1024) + k_lane_x
+                    k_blk = Int32(kc * 4) + k_blk_lane
+                    sc = ld_global_f32(
+                        s_src + Int64(n_blk * Int32(16) + k_blk) * Int64(4)
                     )
-
-                    d0 = warp_reduce_sum_f32(
-                        dot16_bf16_fp8(
+                    xa0, xa1, xa2, xa3 = ld_global_v4(x_addr + kx)
+                    xb0, xb1, xb2, xb3 = ld_global_v4(x_addr + kx + Int64(16))
+                    wa0, wa1, wa2, wa3 = ld_global_v4_nc(w0_row + kw)
+                    wb0, wb1, wb2, wb3 = ld_global_v4_nc(w1_row + kw)
+                    acc0 = (
+                        acc0
+                        + dot16_bf16_fp8(
                             xa0,
                             xa1,
                             xa2,
@@ -209,16 +186,17 @@ def stage_gdn_in_proj(
                             xb1,
                             xb2,
                             xb3,
-                            w00,
-                            w01,
-                            w02,
-                            w03,
+                            wa0,
+                            wa1,
+                            wa2,
+                            wa3,
                             Float32(0.0),
                         )
                         * sc
                     )
-                    d1 = warp_reduce_sum_f32(
-                        dot16_bf16_fp8(
+                    acc1 = (
+                        acc1
+                        + dot16_bf16_fp8(
                             xa0,
                             xa1,
                             xa2,
@@ -227,80 +205,35 @@ def stage_gdn_in_proj(
                             xb1,
                             xb2,
                             xb3,
-                            w10,
-                            w11,
-                            w12,
-                            w13,
+                            wb0,
+                            wb1,
+                            wb2,
+                            wb3,
                             Float32(0.0),
                         )
                         * sc
                     )
-                    d2 = warp_reduce_sum_f32(
-                        dot16_bf16_fp8(
-                            xa0,
-                            xa1,
-                            xa2,
-                            xa3,
-                            xb0,
-                            xb1,
-                            xb2,
-                            xb3,
-                            w20,
-                            w21,
-                            w22,
-                            w23,
-                            Float32(0.0),
-                        )
-                        * sc
+            tot0 = warp_reduce_sum_f32(acc0)
+            tot1 = warp_reduce_sum_f32(acc1)
+            if lane_id == Int32(0):
+                if row < Int32(gdn_qkvz):
+                    st_global_u16(
+                        qkvz_addr + Int64(row) * Int64(2), f32_to_bf16_u32(tot0)
                     )
-                    d3 = warp_reduce_sum_f32(
-                        dot16_bf16_fp8(
-                            xa0,
-                            xa1,
-                            xa2,
-                            xa3,
-                            xb0,
-                            xb1,
-                            xb2,
-                            xb3,
-                            w30,
-                            w31,
-                            w32,
-                            w33,
-                            Float32(0.0),
-                        )
-                        * sc
+                    st_global_u16(
+                        qkvz_addr + Int64(row + Int32(1)) * Int64(2),
+                        f32_to_bf16_u32(tot1),
                     )
-                    if lane_id == Int32(0):
-                        sbase = grp * Int32(16) + gwarp
-                        smem_f32[sbase] = d0
-                        smem_f32[sbase + Int32(4)] = d1
-                        smem_f32[sbase + Int32(8)] = d2
-                        smem_f32[sbase + Int32(12)] = d3
-                cute.arch.sync_threads()
-
-                if tidx < Int32(16):
-                    out_row = task * Int32(16) + tidx
-                    if out_row < Int32(gdn_in_total):
-                        sbase = tidx * Int32(4)
-                        tot = (
-                            smem_f32[sbase]
-                            + smem_f32[sbase + Int32(1)]
-                            + smem_f32[sbase + Int32(2)]
-                            + smem_f32[sbase + Int32(3)]
-                        )
-                        if out_row < Int32(gdn_qkvz):
-                            st_global_u16(
-                                qkvz_addr + Int64(out_row) * Int64(2),
-                                f32_to_bf16_u32(tot),
-                            )
-                        else:
-                            st_global_u16(
-                                ba_addr + Int64(out_row - Int32(gdn_qkvz)) * Int64(2),
-                                f32_to_bf16_u32(tot),
-                            )
-                cute.arch.sync_threads()
-                task = task + Int32(num_blocks)
+                else:
+                    ba_r = row - Int32(gdn_qkvz)
+                    st_global_u16(
+                        ba_addr + Int64(ba_r) * Int64(2), f32_to_bf16_u32(tot0)
+                    )
+                    st_global_u16(
+                        ba_addr + Int64(ba_r + Int32(1)) * Int64(2),
+                        f32_to_bf16_u32(tot1),
+                    )
+            row = row + Int32(num_blocks * 32)
     else:
         warp_id = tidx >> Int32(5)  # 0..15 (Split-K = 16 -> K=128/warp)
         lane_id = tidx & Int32(31)

@@ -38,6 +38,10 @@ class LaunchKey:
     lead_unit_inj: bool = False
     trail_qsa_qkv: bool = False
     qsa_qkv_dim: int = 0
+    has_gdn: bool = True
+
+
+_COMPILE_CACHE: dict[tuple[int, int, LaunchKey], object] = {}
 
 
 class SM90MonoRunner:
@@ -67,13 +71,13 @@ class SM90MonoRunner:
         self.sync_state[3] = deadline_ns
         # Dummy zero buffer for unused optional pointers
         self._dummy = torch.zeros(16, dtype=torch.int32, device=self.device)
-        self._compiled: dict[LaunchKey, object] = {}
 
     def _cur_stream(self) -> CUstream:
         return CUstream(torch.cuda.current_stream(self.device).cuda_stream)
 
     def get_compiled(self, key: LaunchKey):
-        fn = self._compiled.get(key)
+        cache_key = (self.num_blocks, self.ctas_per_sm, key)
+        fn = _COMPILE_CACHE.get(cache_key)
         if fn is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
@@ -101,6 +105,7 @@ class SM90MonoRunner:
                 lead_unit_inj=key.lead_unit_inj,
                 trail_qsa_qkv=key.trail_qsa_qkv,
                 qsa_qkv_dim=key.qsa_qkv_dim,
+                has_gdn=key.has_gdn,
             )
             z = Int64(self._dummy.data_ptr())
             fn = cute.compile(
@@ -121,7 +126,7 @@ class SM90MonoRunner:
                 Int32(0),
                 self._cur_stream(),
             )
-            self._compiled[key] = fn
+            _COMPILE_CACHE[cache_key] = fn
         return fn
 
     def launch(

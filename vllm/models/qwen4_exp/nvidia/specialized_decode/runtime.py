@@ -788,25 +788,27 @@ class SM90MonoDecode:
 
     def _launch_key(self, spec: _LaunchSpec, nreq: int) -> LaunchKey:
         assert self._conv_strides is not None and self.sidx is not None
+        has_gdn = bool(spec.gdn_layers)
         return LaunchKey(
-            nreq=nreq,
-            ntok=self.L,
+            nreq=nreq if has_gdn else nreq * self.L,
+            ntok=self.L if has_gdn else 1,
             lead_moe=spec.lead_qsa is not None,
             lead_combine=False,
             trail_mix=spec.trail_qsa is not None,
             final_mix=spec.final_mix,
-            conv_slot_stride=self._conv_strides[0],
-            conv_ch_stride=self._conv_strides[1],
-            conv_win_stride=self._conv_strides[2],
-            ssm_slot_stride=self._ssm_stride,
-            sidx_row_stride=self.sidx.stride(1),
-            ssm_bf16=self._ssm_bf16,
-            gate_sigmoid=self.gate_sigmoid,
+            conv_slot_stride=self._conv_strides[0] if has_gdn else 1,
+            conv_ch_stride=self._conv_strides[1] if has_gdn else 1,
+            conv_win_stride=self._conv_strides[2] if has_gdn else 1,
+            ssm_slot_stride=self._ssm_stride if has_gdn else 1,
+            sidx_row_stride=self.sidx.stride(1) if has_gdn else 1,
+            ssm_bf16=self._ssm_bf16 if has_gdn else True,
+            gate_sigmoid=self.gate_sigmoid if has_gdn else False,
             tp_size=self.tp_size,
             fp8_mode=self.fp8_mode,
             lead_qsa_o=self.fuse_qsa_proj and (spec.lead_qsa is not None),
             trail_qsa_qkv=self.fuse_qsa_proj and (spec.trail_qsa is not None),
             qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
+            has_gdn=has_gdn,
         )
 
     def try_forward(
@@ -1166,6 +1168,7 @@ class SM90MonoMTP:
             gate_sigmoid=False,
             tp_size=self.tp_size,
             fp8_mode=self.fp8_mode,
+            has_gdn=False,
         )
         k1 = LaunchKey(
             **base,
