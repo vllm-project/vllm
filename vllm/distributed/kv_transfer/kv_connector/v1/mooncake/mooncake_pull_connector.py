@@ -350,11 +350,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             return
         if self._leases.reported(send_meta.transfer_id) < send_meta.need_send:
             return
-        if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
-            return
-        if self._drop_transfer(send_meta.transfer_id) is None:
-            return
-        self.finished_sending_reqs.add(send_meta.p_req_id)
+        self._finish_send(send_meta)
 
     def _mark_reader_done(
         self, send_meta: SendBlockMeta, readers_key: ReaderKey
@@ -486,15 +482,12 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         # The prefiller freed these blocks already; waiting for
                         # them would only end at the ready timeout.
                         logger.warning(
-                            "Request %s was pulled after its KV expired on P side.",
+                            "Request %s was pulled after P released its KV.",
                             d_req_id,
                         )
                         err_reqs.append(d_req_id)
                         if err_msg is None:
-                            err_msg = (
-                                "The prefiller released this request before handing "
-                                "out its blocks."
-                            )
+                            err_msg = "KV released on P side before the pull."
                         continue
                     # This reader may pair with the prefiller rank before its
                     # scheduler registered the request; hold it until the blocks
