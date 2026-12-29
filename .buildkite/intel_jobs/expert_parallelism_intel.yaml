@@ -22,6 +22,7 @@ steps:
   - tests/distributed/test_eplb_utils.py
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_extension_hooks.py
+  - tests/distributed/test_eplb_spec_decode.py
   - vllm/v1/worker/sentinel/eplb_redistribute.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
@@ -31,7 +32,8 @@ steps:
       'pytest -v -s tests/distributed/test_eplb_algo.py &&
       pytest -v -s tests/distributed/test_eplb_utils.py &&
       pytest -v -s tests/distributed/test_eplb_migration_scheduler.py &&
-      pytest -v -s tests/distributed/test_eplb_extension_hooks.py'
+      pytest -v -s tests/distributed/test_eplb_extension_hooks.py &&
+      pytest -v -s tests/distributed/test_eplb_spec_decode.py'
   retry:
     automatic:
       - exit_status: 1

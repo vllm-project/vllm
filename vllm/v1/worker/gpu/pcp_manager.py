@@ -780,6 +780,14 @@ class PCPManager:
         )
         return gathered_kv_slot_mappings
 
+    def restore_buffer(self, buf: torch.Tensor) -> None:
+        """Restore global batch rows in `buf` from each PCP rank's padded rows."""
+        if self._padded_gather_idx is None:
+            return
+        num_local = self._padded_gather_idx.shape[0] // self.pcp_world_size
+        rows = self.restore_hidden_states(buf[:num_local])
+        buf[: len(rows)] = rows
+
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._hidden_restore_idx is None:
             return hidden_states
