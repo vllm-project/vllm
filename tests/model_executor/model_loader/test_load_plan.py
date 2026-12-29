@@ -110,6 +110,7 @@ def _metadata(shapes: dict) -> list[ParamMeta]:
 
 def _cold_start(make, weights):
     model = make()
+    track_loaded_params(model)
     model.load_weights(weights.items())
     process_weights_after_loading(model, _MODEL_CONFIG, _CPU)
     return model

@@ -39,7 +39,7 @@ from vllm.model_executor.model_loader.checkpoint_weight_patch import (
 )
 from vllm.model_executor.utils import storage_view
 
-from .bake import Copy, Targets, Traced, trace_loads
+from .bake import Copy, Target, Targets, Traced, trace_loads
 from .direct import (
     check_checkpoint_layout_kept,
     direct_reload_active,
@@ -510,15 +510,18 @@ def _write(
             f"casts {src.dtype} (a view of the {dtype} checkpoint tensor) "
             f"to {copy.dtype} at copy_"
         )
-    target = targets.by_storage.get(copy.storage)
-    if target is None:
+    if 0 in copy.shape:
+        return None
+    candidates = targets.by_storage.get(copy.storage)
+    if not candidates:
         raise Fallback("copies into a tensor that is not a checkpoint tensor")
+    target = _target_for_copy(copy, candidates)
+    if target is None:
+        raise Fallback("copy spans multiple checkpoint tensors")
     size = (cast or dtype).itemsize
     rel = copy.byte_offset - target.byte_offset
     if rel % size or target.byte_offset % size:
         raise Fallback("copies into a destination viewed with another element size")
-    if 0 in copy.shape:
-        return None
     geom = src._geom
     if tuple(geom.shape) != copy.shape:
         if geom.numel() != prod(copy.shape):
@@ -536,6 +539,45 @@ def _write(
         Region(rel // size, dst_shape, dst_stride),
         cast,
     )
+
+
+def _target_for_copy(copy: Copy, candidates: list[Target]) -> Target | None:
+    """Find the parameter whose storage addresses contain a destination copy.
+
+    Distinct parameters may occupy disjoint slices of one storage. A copy
+    belongs to the unique target containing all of its byte runs. If several
+    targets contain it, the writes overlap and the overlap pass will send
+    them through ``load_weights`` in arrival order.
+    """
+    copy_runs = sorted(
+        byte_runs(copy.byte_offset, copy.shape, copy.stride, copy.dtype.itemsize)
+    )
+    owners = []
+    for target in candidates:
+        target_runs = sorted(
+            byte_runs(
+                target.byte_offset,
+                tuple(target.real.shape),
+                target.real.stride(),
+                target.real.element_size(),
+            )
+        )
+        if _runs_contained(copy_runs, target_runs):
+            owners.append(target)
+    return owners[0] if len(owners) == 1 else None
+
+
+def _runs_contained(
+    inner: list[tuple[int, int]], outer: list[tuple[int, int]]
+) -> bool:
+    """Whether every half-open byte run in ``inner`` is in ``outer``."""
+    j = 0
+    for start, stop in inner:
+        while j < len(outer) and outer[j][1] <= start:
+            j += 1
+        if j == len(outer) or outer[j][0] > start or outer[j][1] < stop:
+            return False
+    return True
 
 
 def _same_bits(a: torch.dtype, b: torch.dtype) -> bool:

@@ -57,14 +57,15 @@ class Targets:
     tests; `by_name` looks it up."""
 
     def __init__(self, model: torch.nn.Module):
-        self.by_storage: dict[int, Target] = {}
+        self.by_storage: dict[int, list[Target]] = {}
         self.by_name: dict[tuple[str, str], Target] = {}
         for name, t in loadable_tensors(model):
             if hasattr(t, "_ckpt"):
                 module, _, key = name.rpartition(".")
                 target = Target(module, key, t, t.storage_offset() * t.dtype.itemsize)
-                # writes into a storage are labelled with its first target
-                self.by_storage.setdefault(t.untyped_storage()._cdata, target)
+                self.by_storage.setdefault(
+                    t.untyped_storage()._cdata, []
+                ).append(target)
                 self.by_name[(module, key)] = target
 
 
