@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     KVLoadRange,
     SupportsHMA,
+    resolve_max_recompute_tokens,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -654,6 +655,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             child = self._connectors[self._requests_to_connector[request.request_id]]
             return child.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
         return self._resolve_plan_for_prefix(request, end_token).loaded_group_ids
+
+    def get_max_recompute_tokens(self, request: "Request") -> int | None:
+        min_limit: int | None = None
+        for child in self._connectors:
+            limit = resolve_max_recompute_tokens(child, request)
+            if limit is not None and (min_limit is None or limit < min_limit):
+                min_limit = limit
+        return min_limit
 
     def _resolve_plan_for_prefix(
         self, request: "Request", end_token: int
