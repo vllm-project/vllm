@@ -27,6 +27,11 @@ Two things the caller supplies rather than this file deciding:
   kernel may then land from a definition here is a tolerance question; error
   bounds live in `bounds.py`.
 
+A cache layout is a third kind of thing. The `records` section says what bytes
+a KV writer puts where and what slots a key table names, and both are checked
+by equality, never by a bound: a store has no arithmetic in it beyond the one
+rounding the format already defines, and an index has none at all.
+
 Formats, reduction orders and error metrics are the primitive tier (T1) of
 #68016. The layer math is the yardstick the `DecodeNumerics` contract (T2)
 measures against -- shared, so that it measures every model the same way."""
@@ -298,6 +303,321 @@ def mx_quantize(
     grouped = x.double().unflatten(-1, (-1, group))
     scale = e8m0(mx_code_vllm(grouped.abs().amax(-1, keepdim=True), fmax))
     return (to_e4m3_rne(grouped / scale, fnuz) * scale).flatten(-2)
+
+
+# ---------------------------------------------------------------- records
+# The DeepSeek-V4 `fp8_ds_mla` KV record, as
+# `vllm/v1/attention/backends/mla/flashmla_sparse.py` documents it: 584 bytes
+# a token, of which 576 are data (448 E4M3 latent dims, then the 64
+# already-rotated RoPE dims as bf16, unquantized) and 8 are scale (7 UE8M0
+# codes, one per 64 E4M3 dims, then one pad byte). DeepSeek-V4.1's own record
+# is a different 528-byte layout; the V4 one here is shared with DSv4-Pro.
+DS_MLA_DIMS = 512
+DS_MLA_NOPE = 448
+# One UE8M0 code per this many E4M3 dims.
+DS_MLA_BLOCK = 64
+DS_MLA_CODES = DS_MLA_NOPE // DS_MLA_BLOCK
+DS_MLA_DATA = DS_MLA_NOPE + 2 * (DS_MLA_DIMS - DS_MLA_NOPE)
+DS_MLA_SCALES = 8
+DS_MLA_RECORD = DS_MLA_DATA + DS_MLA_SCALES
+# The decode kernel's TMA stride, which a page is rounded up to.
+DS_MLA_TMA = 576
+# The amax floor every V4 writer applies before taking the scale code
+# (`attention/front.py`, `common/ops/cache_utils.py`, and the CUDA
+# `fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu`, all `1e-4`).
+DS_MLA_AMAX_FLOOR = 1e-4
+
+
+def ds_mla_code(amax: torch.Tensor, fnuz: bool) -> torch.Tensor:
+    """The UE8M0 code a V4 writer gives a 64-dim block from its `amax`:
+    `mx_code_vllm` of the amax floored at 1e-4, aimed at the E4M3 maximum
+    (448 OCP, 224 FNUZ).
+
+    The floor is all this adds over `mx_code_vllm`, and it is why the rule
+    lives here rather than in an adapter: an all-tiny block gets code 105
+    (OCP) and not what its own amax asks for, so a writer that drops the floor
+    disagrees visibly rather than by a rounding step.
+
+    `front.py` takes exactly this path. The Triton and CUDA writers reach the
+    code through a float32 `log2f`, which can differ by one at a binade
+    boundary, so a block whose floored amax divides to an exact power of two
+    tests the transcendental rather than this rule.
+    """
+    e4m3_max = 224.0 if fnuz else 448.0
+    return mx_code_vllm(amax.double().clamp(min=DS_MLA_AMAX_FLOOR), e4m3_max)
+
+
+def ds_mla_record(
+    values: torch.Tensor, codes: torch.Tensor, fnuz: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One token's latent `values` [..., 512] and its 7 UE8M0 `codes` [..., 7]
+    as the bytes a V4 writer stores: `(data uint8 [..., 576], scales uint8
+    [..., 8])`.
+
+    Two returns, not one 584-byte row: the regions are not adjacent. A page
+    holds every token's data row first and every token's scale row after, so
+    584 is only ever a page-arithmetic number (`ds_mla_page_bytes`).
+
+    `codes` is an input rather than something this derives, which keeps the
+    result a pure function of a layout and the assertion over it an equality;
+    `ds_mla_code` is the rule a writer picks them by. The store's only
+    rounding is the E4M3 one that `to_e4m3_rne` defines, and the cast after it
+    is exact because the value is already on the grid. That clamp is also what
+    keeps FNUZ right: torch saturates OCP past 448 but sends an FNUZ value
+    past 224 to NaN.
+
+    The RoPE dims are stored, not rounded, so a value that is not already
+    bf16-exact is a caller error here and not a silent second rounding
+    (`front.py` rounds them first, `cache_utils.py` asserts it).
+
+    Byte 7 of the scale row is padding, written zero. No reader looks at it,
+    but a writer that leaves it stale is writing bytes it did not mean to.
+    """
+    values = values.double()
+    assert values.shape[-1] == DS_MLA_DIMS, (
+        f"a record holds all {DS_MLA_DIMS} latent dims, got {values.shape[-1]}"
+    )
+    assert codes.shape[-1] == DS_MLA_CODES, (
+        f"a record carries seven codes, one per {DS_MLA_BLOCK} E4M3 dims, "
+        f"got {codes.shape[-1]}"
+    )
+    assert not codes.is_floating_point(), f"`codes` holds E8M0 codes, got {codes.dtype}"
+    assert codes.numel() == 0 or (int(codes.min()) >= 0 and int(codes.max()) <= 0xFF), (
+        f"an E8M0 code is one byte, got [{int(codes.min())}, {int(codes.max())}]"
+    )
+    rope = values[..., DS_MLA_NOPE:]
+    assert torch.equal(rope, bf16_rne(rope)), (
+        "the RoPE dims are stored as bfloat16 and not rounded here, so they "
+        "arrive bfloat16-exact"
+    )
+    scale = e8m0(codes).repeat_interleave(DS_MLA_BLOCK, -1)
+    quantized = to_e4m3_rne(values[..., :DS_MLA_NOPE] / scale, fnuz)
+    fp8 = quantized.to(torch.float8_e4m3fnuz if fnuz else torch.float8_e4m3fn)
+    data = torch.cat(
+        [fp8.view(torch.uint8), rope.to(torch.bfloat16).view(torch.uint8)], -1
+    )
+    scales = torch.zeros(
+        codes.shape[:-1] + (DS_MLA_SCALES,), dtype=torch.uint8, device=codes.device
+    )
+    scales[..., :DS_MLA_CODES] = codes.to(torch.uint8)
+    return data, scales
+
+
+def ds_mla_values(data: torch.Tensor, scales: torch.Tensor, fnuz: bool) -> torch.Tensor:
+    """A record's `data` [..., 576] and `scales` [..., 8] back as float64
+    [..., 512]: the E4M3 dims times their block's decoded scale, then the
+    RoPE dims read as bf16.
+
+    The codes decode through `e8m0`, the file's E8M0 decoder, not the
+    `(byte << 23)` bit shortcut a kernel uses. The two disagree at both ends:
+    byte 0 is 2^-127 here and 0.0 to the shortcut, byte 0xFF is NaN here and
+    infinite there. Neither end is reachable from a cache a V4 writer filled
+    (the 1e-4 floor puts an OCP code near 105), and a second disagreeing
+    decoder here would contradict `dequant_fp8` and `mx_quantize`.
+    """
+    # Before the shape check, because the `.view` below reinterprets: a 576
+    # element bf16 row would pass the shape check and decode to 800 dims.
+    assert data.element_size() == 1 and scales.element_size() == 1, (
+        f"a record arrives as bytes, got {data.dtype} and {scales.dtype}"
+    )
+    assert data.shape[-1] == DS_MLA_DATA, (
+        f"a data row is {DS_MLA_DATA} bytes, got {data.shape[-1]}"
+    )
+    assert scales.shape[-1] == DS_MLA_SCALES, (
+        f"a scale row is {DS_MLA_SCALES} bytes, got {scales.shape[-1]}"
+    )
+    bytes_ = data.view(torch.uint8)
+    codes = scales.view(torch.uint8)[..., :DS_MLA_CODES]
+    nope = dequant_fp8(
+        bytes_[..., :DS_MLA_NOPE].contiguous().unsqueeze(-2),
+        codes.unsqueeze(-2),
+        (1, DS_MLA_BLOCK),
+        fnuz,
+    ).squeeze(-2)
+    rope = bytes_[..., DS_MLA_NOPE:].contiguous().view(torch.bfloat16).double()
+    return torch.cat([nope, rope], -1)
+
+
+def ds_mla_page_bytes(block_size: int) -> int:
+    """The bytes a V4 page takes for `block_size` tokens: `block_size * 584`
+    rounded up to the decode kernel's 576-byte TMA stride, which is what
+    `MLAAttentionSpec(alignment=576)` applies. Not rounded to 584: the record
+    width is not what the kernel strides by.
+    """
+    assert block_size > 0, f"a page holds at least one token, got {block_size}"
+    real = block_size * DS_MLA_RECORD
+    return ((real + DS_MLA_TMA - 1) // DS_MLA_TMA) * DS_MLA_TMA
+
+
+def ds_mla_offsets(
+    slots: torch.Tensor, block_size: int, page_bytes: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Byte offsets, from the base of the cache, of each physical slot's data
+    row and scale row: `(data int64, scales int64)`, both the shape of
+    `slots`.
+
+    A slot sits in page `slot // block_size` at row `slot % block_size`.
+    Within a page the data rows come first at a stride of 576, and the scale
+    rows start at `block_size * 576` at a stride of 8. Not
+    `block_size * 584`: the 584 bytes of a record are never contiguous.
+
+    `page_bytes` overrides the default rule, which production allows. It still
+    has to hold the records, since a page short of that aliases one slot's row
+    onto the next page's.
+    """
+    assert block_size > 0, f"a page holds at least one token, got {block_size}"
+    if page_bytes is None:
+        page = ds_mla_page_bytes(block_size)
+    else:
+        assert page_bytes >= block_size * DS_MLA_RECORD, (
+            f"a page of {page_bytes} bytes does not hold {block_size} records "
+            f"of {DS_MLA_RECORD}, so two slots would share an address"
+        )
+        page = page_bytes
+    slots = slots.long()
+    assert slots.numel() == 0 or int(slots.min()) >= 0, (
+        "`ds_mla_offsets` takes resolved physical slots, so an absent one is "
+        "the caller's to drop before it asks for an address"
+    )
+    page_base = (slots // block_size) * page
+    row = slots % block_size
+    data = page_base + row * DS_MLA_DATA
+    scales = page_base + block_size * DS_MLA_DATA + row * DS_MLA_SCALES
+    return data, scales
+
+
+# A key table entry naming no key. The kernels test `val != -1`.
+KEY_ABSENT = -1
+# Bit 31, which tags an entry as naming a compressed row rather than a window
+# row. The kernels test `val < 0` on the int32, which is the same bit.
+KEY_COMPRESSED = 1 << 31
+
+
+def paged_slots(
+    local: torch.Tensor, block_table: torch.Tensor, rows: int
+) -> torch.Tensor:
+    """Request-local compressed indices `local` [T, N] resolved to physical
+    slots through `block_table` [T, B] of `rows` rows a block:
+    `block_table[t, i // rows] * rows + i % rows`. An absent pick (< 0) stays
+    absent. -> int64 [T, N].
+
+    `block_table` is already one row a token, so a caller holding a
+    per-request table indexes it by its token-to-request map first.
+
+    The kernel clamps the index to zero before the lookup and throws the
+    result away (`attention/front.py::_kt_round`). That is address generation,
+    not meaning: a pick of -1 names no key, it does not name row 0 of the
+    request's first block, and resolving it would assert the clamp instead of
+    the table.
+
+    In `global_keys` mode a kernel is handed the slots themselves and there is
+    no block table, so the caller skips this.
+    """
+    assert rows > 0, f"a block holds at least one row, got {rows}"
+    local = local.long()
+    block_table = block_table.long()
+    index = local.clamp(min=0)
+    blocks = index // rows
+    assert blocks.numel() == 0 or int(blocks.max()) < block_table.shape[-1], (
+        f"`block_table` has {block_table.shape[-1]} blocks a row, which does "
+        f"not cover index {int(local.max())} at {rows} rows a block"
+    )
+    slot = block_table.gather(-1, blocks) * rows + index % rows
+    return torch.where(local < 0, torch.full_like(slot, KEY_ABSENT), slot)
+
+
+def key_table(
+    slots: torch.Tensor,
+    positions: torch.Tensor,
+    swa_lens: torch.Tensor,
+    swa_slots: torch.Tensor,
+    row: int,
+    topk_slots: torch.Tensor | None = None,
+    ratio: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The key table a DeepSeek-V4 decode writes for `T` tokens:
+    `(table int32 [T, row], kv_len int64 [T])`.
+
+    A row is a concatenation: the token's `ntopk` compressed keys, each a
+    physical slot with bit 31 set; then its `nswa` window keys, each a plain
+    physical slot; then `KEY_ABSENT` to the end. `ntopk` is
+    `min((position + 1) // ratio, topk_slots.shape[-1])` and `nswa` is
+    `swa_lens[t]`, both zero on a pad row (`slots[t] < 0`), which therefore
+    has no keys whatever its position or window length.
+
+    `slots` is the token's own KV slot, read only for that liveness test.
+    `swa_slots` [T, W] and `topk_slots` [T, N] are physical, so a caller
+    holding request-local compressed indices runs them through `paged_slots`
+    first. A layer with no compressed keys passes neither `ratio` nor
+    `topk_slots`; one without the other is rejected, since it would quietly
+    produce a window-only table. `row` is required rather than defaulted,
+    because the width a kernel allocates (`d.keys = topk_width + WINDOW`) is a
+    planner decision and not part of what a row means.
+
+    The two groups are not deduplicated against each other, by design: the tag
+    sends an entry to a different cache with a different block size and page
+    stride (`attention/back.py::key_rec`), so the same physical number in both
+    groups is two different keys and appears twice. An entry is absent three
+    ways: past `kv_len`, inside the compressed group where the indexer named
+    nothing, and everywhere on a pad row.
+
+    Two things this does not claim. The order within the compressed group is
+    the indexer's emission order, radix-bin rather than descending logit, and
+    this takes `topk_slots` as given, so it says nothing about whether the
+    indexer named the right keys; that is the indexer's own test. And in
+    `global_keys` mode a kernel writes only `kv_len` entries and leaves the
+    rest of the row as it found it, so a comparison stops at `kv_len`.
+    """
+    assert row > 0, f"`row` is the width of the table, got {row}"
+    tokens = slots.shape[0]
+    live = slots.long() >= 0
+    nswa = torch.where(live, swa_lens.long(), 0)
+    assert (topk_slots is not None) == (ratio > 0), (
+        "a compress `ratio` and the `topk_slots` it draws on go together, so "
+        "one without the other silently loses a layer's compressed keys"
+    )
+    if topk_slots is None:
+        ntopk = torch.zeros(tokens, dtype=torch.int64, device=slots.device)
+    else:
+        width = topk_slots.shape[-1]
+        ntopk = torch.where(live, ((positions.long() + 1) // ratio).clamp(max=width), 0)
+    kv_len = ntopk + nswa
+    widest = int(nswa.max()) if tokens else 0
+    assert widest <= swa_slots.shape[-1], (
+        f"`swa_lens` asks for up to {widest} window slots and `swa_slots` is "
+        f"{swa_slots.shape[-1]} wide"
+    )
+    longest = int(kv_len.max()) if tokens else 0
+    assert longest <= row, f"a row of {row} does not hold {longest} keys"
+    table = torch.full(
+        (tokens, row), KEY_ABSENT, dtype=torch.int64, device=slots.device
+    )
+    for t in range(tokens):
+        taken = int(ntopk[t]), int(nswa[t])
+        groups = []
+        if taken[0]:
+            compressed = topk_slots[t, : taken[0]].long()
+            assert int(compressed.max()) < KEY_COMPRESSED - 1, (
+                f"slot {int(compressed.max())} tags to 0xFFFFFFFF, which the "
+                f"kernels read as absent"
+            )
+            groups.append(
+                torch.where(
+                    compressed < 0,
+                    torch.full_like(compressed, KEY_ABSENT),
+                    compressed | KEY_COMPRESSED,
+                )
+            )
+        if taken[1]:
+            window = swa_slots[t, : taken[1]].long()
+            assert int(window.min()) >= 0, (
+                f"a window key inside `swa_lens` is a real slot, got the "
+                f"negative {int(window.min())}"
+            )
+            groups.append(window)
+        if groups:
+            table[t, : sum(taken)] = torch.cat(groups)
+    return table.to(torch.int32), kv_len
 
 
 # ---------------------------------------------------------------- layers
@@ -596,6 +916,7 @@ def mla_decode(
     sink: torch.Tensor | None = None,
     chunks: Sequence[int] | None = None,
     order: Sequence[int] | None = None,
+    p_round_to: Callable[[torch.Tensor], torch.Tensor] | None = None,
     round_partial: Callable[[torch.Tensor], torch.Tensor] | None = None,
     round_to: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
@@ -616,25 +937,46 @@ def mla_decode(
     exponentiated against its own maximum, then rescaled to the final one as
     it is combined, in `order`, after the sink term.
 
-    The two roundings are separate because a kernel's are. `round_partial`
-    rounds each chunk's PV partial where a kernel writes it out, before the
-    rescale that merges it; `round_to` rounds the running numerator and
-    denominator after the sink seed and after every chunk, which is
-    `ordered_sum`'s convention, and is what a kernel holding its accumulators
-    narrow does. DSv4.1's combine
-    (`deepseek_v41/amd/mono/attention/back.py::stage_combine`) is the first:
-    `store_partial` writes the PV partial as bf16 and the `(max, sum)` pair as
-    fp32, and `tot` and `lsum` then accumulate in fp32 with nothing narrowing
-    them in between. So it asks for `round_partial=bf16_rne` and no
-    `round_to`. One function over both sums could not say that, since the two
-    partials are not stored at the same width.
+    The three roundings are separate because a kernel's are. `p_round_to`
+    rounds a chunk's softmax weights where they become the PV product's
+    operand, and only there: the denominator keeps the exact weights.
+    `round_partial` rounds each chunk's PV partial where a kernel writes it
+    out, before the rescale that merges it. `round_to` rounds the running
+    numerator and denominator after the sink seed and after every chunk, which
+    is `ordered_sum`'s convention.
+
+    DSv4.1's combine (`deepseek_v41/.../back.py::stage_combine`) is the second
+    alone: the PV partial is stored bf16, the `(max, sum)` pair fp32, and
+    nothing narrows the accumulators in between. DSv4-Pro's `split_chunk`
+    (`deepseek_v4/.../back.py`) asks for the first two, both bf16: it sums its
+    denominator from the unrounded fp32 `p`, then converts that same `p` to
+    bf16 for the PV MFMA's B operand alone. That asymmetry is why `p_round_to`
+    stops short of the denominator. One hook over both would claim a rounding
+    the kernel does not do, and no tolerance recovers it, because the two are
+    divided by each other.
+
+    `p_round_to` is elementwise: no shared exponent, no 2^k factor, no block
+    scale. Its weights lie in (0, 1] with the chunk's own argmax at exactly
+    1.0, so a rounding never saturates at the top. It can still underflow at
+    the bottom, since a key far enough below its chunk's maximum gives a
+    weight a narrow format flushes to zero, and a caller gets that because the
+    kernel's own fp32 `p` does the same.
 
     Only `round_to` makes `order` matter. The float64 combine is associative,
-    so every order agrees to round-off -- that is what makes flash decoding
-    sound, and the split-invariance test asserts it. Rounding each partial
-    once, before any of them are added, does not change that: the terms are
-    the same whatever order they are summed in. It takes a rounding *between*
-    the adds to make the order part of the answer.
+    so every order agrees to round-off, which is what makes flash decoding
+    sound. Rounding each partial once, before any of them are added, leaves
+    that alone: the terms are the same whatever order they are summed in. It
+    takes a rounding *between* the adds to make the order part of the answer.
+
+    `chunks` is the other way round, since both `p_round_to` and
+    `round_partial` make it matter. For `round_partial` a different split is a
+    regroup: two chunks merged is one rounding where there were two. For
+    `p_round_to` it is sharper, since a weight is `exp2(logit - that chunk's
+    own max)`, so re-chunking multiplies every weight by
+    `exp2(old max - new max)`, a power of two only when the two maxima differ
+    by an integer, and a binade-relative rounding does not commute with the
+    general case. A caller that asks for either passes the split its kernel
+    runs.
     """
     q, keys = q.double(), keys.double()
     sizes = [keys.shape[0]] if chunks is None else list(chunks)
@@ -664,7 +1006,10 @@ def mla_decode(
     for c in order:
         weights = torch.exp2(parts[c] - maxes[c].unsqueeze(-1))
         rescale = torch.exp2(maxes[c] - top)
-        partial = weights @ values[c]
+        # `weights` stays exact for the denominator; `operand` is what the PV
+        # product multiplies.
+        operand = weights if p_round_to is None else p_round_to(weights)
+        partial = operand @ values[c]
         if round_partial is not None:
             partial = round_partial(partial)
         denominator = denominator + weights.sum(-1) * rescale

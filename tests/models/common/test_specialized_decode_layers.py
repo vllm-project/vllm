@@ -664,6 +664,115 @@ def test_mla_rejects_a_combine_order_that_drops_a_chunk():
         R.mla_decode(q, keys, 1.0, chunks=[4, 4], order=[0])
 
 
+def _one_chunk(logits: list[float], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """A query reading its base-two logits straight out of column 0 of the
+    keys, so a test can name the softmax weights it wants and still have the
+    values be arbitrary. `scale=1.0` and the definition's own log2(e) put
+    `keys[k, 0] = L / log2(e)` at base-two logit `L`."""
+    d = 6
+    q = torch.zeros(1, d, dtype=F64)
+    q[0, 0] = 1.0
+    keys = _rand(len(logits), d, seed=seed)
+    keys[:, 0] = torch.tensor(logits, dtype=F64) / R.LOG2E
+    return q, keys
+
+
+def test_mla_p_round_to_rounds_the_pv_operand_and_leaves_the_denominator_exact():
+    """`p_round_to` is where DSv4-Pro's `split_chunk` narrows: it sums `lw`
+    from the unrounded fp32 `p` and converts that same `p` to bf16 for the PV
+    MFMA's B operand alone (`deepseek_v4/amd/mono/attention/back.py`). So the
+    numerator sees the rounded weights and the denominator does not.
+
+    Logits that are not whole numbers put every weight but the largest off
+    the bf16 grid, so there is something for the hook to bite on, and the two
+    candidate denominators then differ. Both halves are asserted: the answer
+    is the one built with the exact denominator, and it is not the one built
+    with the rounded denominator, which is what a single hook over both would
+    give."""
+    q, keys = _one_chunk([0.0, -0.3, -0.7, -1.4], seed=106)
+    got = R.mla_decode(q, keys, 1.0, p_round_to=R.bf16_rne)
+    weights = torch.exp2(torch.tensor([0.0, -0.3, -0.7, -1.4], dtype=F64))
+    operand = R.bf16_rne(weights)
+    _close(got, (operand.unsqueeze(0) @ keys) / weights.sum(), scale=16.0)
+    assert not torch.equal(got, (operand.unsqueeze(0) @ keys) / operand.sum())
+    # Not vacuous: the hook does reach the answer.
+    assert not torch.equal(got, R.mla_decode(q, keys, 1.0))
+    # And it is not the same as rounding the product instead of the operand.
+    assert not torch.equal(got, R.mla_decode(q, keys, 1.0, round_partial=R.bf16_rne))
+
+
+@pytest.mark.parametrize("sink", [None, "head"])
+def test_mla_p_round_to_is_inert_on_single_key_chunks_because_every_weight_is_one(
+    sink: str | None,
+):
+    """A chunk of one key is exponentiated against its own only logit, so its
+    weight is exactly 1.0 and any rounding of it is a no-op. That pins the
+    hook to the weights and nowhere else: the sink seeds the denominator with
+    `exp2(sink - top)`, which is not 1.0 and not a bf16 number, so a hook that
+    reached the seed would move the answer here and does not."""
+    q, keys = _rand(4, 8, seed=107), _rand(6, 8, seed=108)
+    seeded = _rand(4, seed=109, scale=2.0) if sink is not None else None
+    chunks = [1] * 6
+    assert torch.equal(
+        R.mla_decode(q, keys, 0.5, sink=seeded, chunks=chunks, p_round_to=R.bf16_rne),
+        R.mla_decode(q, keys, 0.5, sink=seeded, chunks=chunks),
+    )
+
+
+@pytest.mark.parametrize("hook", ["p_round_to", "round_partial"])
+def test_mla_rounding_before_the_adds_makes_the_split_part_of_the_answer(hook: str):
+    """Neither hook makes `order` matter, but both make `chunks` matter.
+    `round_partial` because merging two chunks is one rounding where there
+    were two; `p_round_to` because a weight is taken against its own chunk's
+    maximum, so re-chunking multiplies every weight by a factor that is not a
+    power of two and a binade-relative rounding does not survive that."""
+    q, keys = _rand(2, 8, seed=110), _rand(8, 8, seed=111)
+    whole = R.mla_decode(q, keys, 0.5, chunks=[8], **{hook: R.bf16_rne})
+    halved = R.mla_decode(q, keys, 0.5, chunks=[4, 4], **{hook: R.bf16_rne})
+    assert not torch.equal(whole, halved)
+    # Without the hook the same two splits agree, which is what makes this a
+    # statement about the rounding and not about the split.
+    _close(
+        R.mla_decode(q, keys, 0.5, chunks=[8]),
+        R.mla_decode(q, keys, 0.5, chunks=[4, 4]),
+        scale=16.0,
+    )
+
+
+def test_mla_p_round_to_leaves_the_combine_order_alone():
+    """Same shape as the `round_partial` test above. Rounding each chunk's
+    weights before any partial is added leaves the terms of the combine fixed,
+    so float64 adds them to round-off in either order."""
+    # Two keys a chunk, since a chunk of one has weight exactly 1.0 and
+    # nothing to round. The second logit in each pair is the one that bites.
+    logits = [0.0, -0.4, -9.3, -9.7, -9.1, -9.5, -9.2, -9.6]
+    q, keys = _one_chunk(logits, seed=112)
+    rounded = dict(chunks=[2, 2, 2, 2], p_round_to=R.bf16_rne)
+    assert not torch.equal(
+        R.mla_decode(q, keys, 1.0, **rounded),
+        R.mla_decode(q, keys, 1.0, chunks=[2, 2, 2, 2]),
+    )
+    _close(
+        R.mla_decode(q, keys, 1.0, **rounded),
+        R.mla_decode(q, keys, 1.0, order=[1, 2, 3, 0], **rounded),
+        scale=16.0,
+    )
+
+
+def test_mla_p_round_to_and_round_partial_are_different_hooks_at_the_same_width():
+    """Both at bf16 and both before the combine, and still three different
+    answers: one rounds a [H, K] operand, the other a [H, D] product, and a
+    kernel that does both does not get either. If one hook stood in for the
+    other the first two would agree."""
+    q, keys = _one_chunk([0.0, -0.3, -0.7, -1.4], seed=113)
+    weights = R.mla_decode(q, keys, 1.0, p_round_to=R.bf16_rne)
+    product = R.mla_decode(q, keys, 1.0, round_partial=R.bf16_rne)
+    both = R.mla_decode(q, keys, 1.0, p_round_to=R.bf16_rne, round_partial=R.bf16_rne)
+    assert not torch.equal(weights, product)
+    assert not torch.equal(weights, both)
+    assert not torch.equal(product, both)
+
+
 # ---------------------------------------------------------------- MoE route
 def test_route_weights_sum_to_the_scaling_factor():
     ids, weights = R.moe_route(_rand(6, 64, seed=60, scale=2.0), topk=6, scale=1.5)
@@ -913,3 +1022,554 @@ def test_mx_quantize_shares_one_scale_across_a_group():
 def test_mx_quantize_rejects_a_partial_group():
     with pytest.raises(AssertionError, match="groups"):
         R.mx_quantize(_rand(1, 48, seed=78), 448.0, group=32)
+
+
+# ---------------------------------------------------------------- KV records
+def _latents(seed: int, scale: float = 1.0) -> torch.Tensor:
+    """A token's 512 latent dims with the RoPE half already bf16-exact, which
+    is the state a V4 writer is handed them in."""
+    values = _rand(R.DS_MLA_DIMS, seed=seed, scale=scale)
+    values[R.DS_MLA_NOPE :] = R.bf16_rne(values[R.DS_MLA_NOPE :])
+    return values
+
+
+def _codes_for(values: torch.Tensor, fnuz: bool) -> torch.Tensor:
+    amax = (
+        values[..., : R.DS_MLA_NOPE].abs().unflatten(-1, (R.DS_MLA_CODES, -1)).amax(-1)
+    )
+    return R.ds_mla_code(amax, fnuz)
+
+
+def test_a_record_puts_the_quantized_dims_first_and_the_rope_dims_after():
+    """448 bytes of E4M3 then 128 of bf16, in that order. Zeroing one half of
+    the latents empties exactly its own byte range and leaves the other
+    untouched, which is a placement claim and not a value claim."""
+    values = _latents(114)
+    codes = _codes_for(values, fnuz=False)
+    nope_only = values.clone()
+    nope_only[R.DS_MLA_NOPE :] = 0.0
+    rope_only = values.clone()
+    rope_only[: R.DS_MLA_NOPE] = 0.0
+    first, _ = R.ds_mla_record(nope_only, codes, fnuz=False)
+    second, _ = R.ds_mla_record(rope_only, codes, fnuz=False)
+    assert torch.equal(first[R.DS_MLA_NOPE :], torch.zeros_like(first[R.DS_MLA_NOPE :]))
+    assert torch.any(first[: R.DS_MLA_NOPE] != 0)
+    assert torch.equal(
+        second[: R.DS_MLA_NOPE], torch.zeros_like(second[: R.DS_MLA_NOPE])
+    )
+    assert torch.any(second[R.DS_MLA_NOPE :] != 0)
+    assert first.shape == (R.DS_MLA_DATA,)
+
+
+def _fixed_data(seed: int) -> torch.Tensor:
+    """A data row of finite, non-NaN E4M3 bytes and a zero RoPE half, so that
+    a test can vary the scales alone."""
+    data = torch.zeros(R.DS_MLA_DATA, dtype=torch.uint8)
+    data[: R.DS_MLA_NOPE] = torch.randint(
+        1, 127, (R.DS_MLA_NOPE,), generator=_gen(seed), dtype=torch.uint8
+    )
+    return data
+
+
+def test_each_scale_code_covers_its_own_sixty_four_dims():
+    """Seven codes over 448 dims, one per 64. Bumping code 3 by one doubles
+    dims 192 through 255 and moves nothing else."""
+    data = _fixed_data(115)
+    before = torch.tensor([120] * R.DS_MLA_CODES + [0], dtype=torch.uint8)
+    after = before.clone()
+    after[3] += 1
+    low, high = 3 * R.DS_MLA_BLOCK, 4 * R.DS_MLA_BLOCK
+    was = R.ds_mla_values(data, before, fnuz=False)
+    now = R.ds_mla_values(data, after, fnuz=False)
+    assert torch.equal(now[low:high], was[low:high] * 2.0)
+    assert torch.equal(
+        torch.cat([now[:low], now[high:]]), torch.cat([was[:low], was[high:]])
+    )
+
+
+def test_the_code_boundary_falls_between_dim_sixty_three_and_dim_sixty_four():
+    """The off-by-one that a 32-dim block or a 1-based code index would make:
+    code 0 reaches dim 63 and stops."""
+    data = _fixed_data(116)
+    before = torch.tensor([120] * R.DS_MLA_CODES + [0], dtype=torch.uint8)
+    after = before.clone()
+    after[0] += 1
+    was = R.ds_mla_values(data, before, fnuz=False)
+    now = R.ds_mla_values(data, after, fnuz=False)
+    assert now[R.DS_MLA_BLOCK - 1] != was[R.DS_MLA_BLOCK - 1]
+    assert now[R.DS_MLA_BLOCK] == was[R.DS_MLA_BLOCK]
+
+
+def test_the_eighth_scale_byte_is_padding_written_zero():
+    """Seven codes in an eight-byte row. The writers store a zero there and no
+    reader looks at it, so it is in the equality to catch a writer leaving it
+    stale, and changing it must not move a decoded value."""
+    values = _latents(117)
+    codes = _codes_for(values, fnuz=False)
+    data, scales = R.ds_mla_record(values, codes, fnuz=False)
+    assert scales.shape == (R.DS_MLA_SCALES,)
+    assert int(scales[R.DS_MLA_CODES]) == 0
+    assert torch.equal(scales[: R.DS_MLA_CODES], codes.to(torch.uint8))
+    stale = scales.clone()
+    stale[R.DS_MLA_CODES] = 0xFF
+    assert torch.equal(
+        R.ds_mla_values(data, stale, fnuz=False),
+        R.ds_mla_values(data, scales, fnuz=False),
+    )
+
+
+@pytest.mark.parametrize("fnuz", [False, True])
+def test_a_record_round_trips_through_its_own_codec(fnuz: bool):
+    """Encode, decode, encode again: the second pass has nothing left to
+    round, because the decoded values are by construction on the grid the
+    first pass put them on."""
+    values = _latents(118, scale=3.0)
+    codes = _codes_for(values, fnuz)
+    data, scales = R.ds_mla_record(values, codes, fnuz)
+    back = R.ds_mla_values(data, scales, fnuz)
+    again, scales_again = R.ds_mla_record(back, codes, fnuz)
+    assert torch.equal(again, data)
+    assert torch.equal(scales_again, scales)
+    # The RoPE half is stored, so it survives exactly.
+    assert torch.equal(back[R.DS_MLA_NOPE :], values[R.DS_MLA_NOPE :])
+
+
+@pytest.mark.parametrize(
+    "fnuz,table",
+    [
+        (False, {1.0: 0x38, 2.0: 0x40, 448.0: 0x7E, -1.0: 0xB8, 0.0: 0x00}),
+        (True, {1.0: 0x40, 2.0: 0x48, 224.0: 0x7E, -1.0: 0xC0, 0.0: 0x00}),
+    ],
+)
+def test_the_fp8_bytes_of_a_record_are_the_e4m3_encoding_and_not_torchs_say_so(
+    fnuz: bool, table: dict[float, int]
+):
+    """Both this file and the production writers reach their bytes through
+    torch's float8 conversion, so a bug in that conversion would cancel
+    between them and every round-trip test would still pass. The encoding is
+    written out here instead: sign, then a four-bit exponent biased by 7 (OCP)
+    or 8 (FNUZ), then three mantissa bits."""
+    values = torch.zeros(R.DS_MLA_DIMS, dtype=F64)
+    wanted = list(table)
+    values[: len(wanted)] = torch.tensor(wanted, dtype=F64)
+    unit = torch.full((R.DS_MLA_CODES,), 127, dtype=torch.int64)
+    data, _ = R.ds_mla_record(values, unit, fnuz)
+    assert data[: len(wanted)].tolist() == [table[v] for v in wanted]
+
+
+@pytest.mark.parametrize("fnuz", [False, True])
+def test_a_record_saturates_at_the_format_maximum(fnuz: bool):
+    """A value past the E4M3 maximum clamps to it. This is the one torch does
+    not do for you: a raw cast saturates OCP at 448 but sends an FNUZ value
+    past 224 to 0x80, which is FNUZ's NaN, so a reference that casts without
+    clamping first writes a NaN into the cache on gfx942."""
+    e4m3_max = 224.0 if fnuz else 448.0
+    values = torch.zeros(R.DS_MLA_DIMS, dtype=F64)
+    values[0], values[1] = 1e5, -1e5
+    unit = torch.full((R.DS_MLA_CODES,), 127, dtype=torch.int64)
+    data, scales = R.ds_mla_record(values, unit, fnuz)
+    assert data[:2].tolist() == [0x7E, 0xFE]
+    back = R.ds_mla_values(data, scales, fnuz)
+    assert back[0].item() == e4m3_max and back[1].item() == -e4m3_max
+    assert not torch.isnan(back).any()
+
+
+def test_ds_mla_code_floors_the_amax():
+    """Every V4 writer takes `max(amax, 1e-4)` before the code. A block of
+    all-tiny latents therefore gets the floor's code and not its own, which is
+    the only thing this rule adds over `mx_code_vllm`."""
+    tiny = torch.full((R.DS_MLA_CODES,), 1e-9, dtype=F64)
+    floored = torch.full((R.DS_MLA_CODES,), R.DS_MLA_AMAX_FLOOR, dtype=F64)
+    assert torch.equal(R.ds_mla_code(tiny, fnuz=False), R.ds_mla_code(floored, False))
+    assert not torch.equal(R.ds_mla_code(tiny, fnuz=False), R.mx_code_vllm(tiny, 448.0))
+
+
+@pytest.mark.parametrize("fnuz", [False, True])
+def test_ds_mla_code_is_mx_code_vllm_above_the_floor(fnuz: bool):
+    """Above 1e-4 the floor is inert and the rule is the shared one, aimed at
+    the E4M3 maximum of whichever encoding the cache holds."""
+    amax = _rand(4, R.DS_MLA_CODES, seed=119, scale=5.0).abs() + 1e-3
+    assert torch.equal(
+        R.ds_mla_code(amax, fnuz), R.mx_code_vllm(amax, 224.0 if fnuz else 448.0)
+    )
+
+
+def test_a_page_holds_every_data_row_before_any_scale_row():
+    """The 584 bytes of a record are never contiguous: a page is all 64 data
+    rows and then all 64 scale rows, so the scale region starts at
+    `block_size * 576` and not at `block_size * 584`."""
+    block = 64
+    data, scales = R.ds_mla_offsets(torch.arange(block), block)
+    assert int(data.min()) == 0
+    assert int(data.max()) + R.DS_MLA_DATA == block * R.DS_MLA_DATA
+    assert int(scales.min()) == block * R.DS_MLA_DATA
+    assert int(scales.max()) + R.DS_MLA_SCALES == block * R.DS_MLA_RECORD
+
+
+def test_a_page_is_rounded_up_to_the_tma_stride():
+    """`MLAAttentionSpec(alignment=576)`: 64 * 584 is 37376, which is not a
+    multiple of the decode kernel's 576-byte TMA stride, so the page is 37440
+    and the last 64 bytes are padding."""
+    assert R.ds_mla_page_bytes(64) == 37440
+    for block in (1, 8, 64, 72, 128):
+        page = R.ds_mla_page_bytes(block)
+        assert page % R.DS_MLA_TMA == 0
+        assert block * R.DS_MLA_RECORD <= page < block * R.DS_MLA_RECORD + R.DS_MLA_TMA
+
+
+def test_no_two_rows_of_a_page_overlap():
+    """Both strides at once: 576 between data rows, 8 between scale rows, and
+    the two regions clear of each other inside one page."""
+    block = 64
+    data, scales = R.ds_mla_offsets(torch.arange(block), block)
+    spans = [(int(o), R.DS_MLA_DATA) for o in data]
+    spans += [(int(o), R.DS_MLA_SCALES) for o in scales]
+    spans.sort()
+    for (start, width), (following, _) in zip(spans, spans[1:]):
+        assert start + width <= following
+    assert spans[-1][0] + spans[-1][1] <= R.ds_mla_page_bytes(block)
+
+
+def test_offsets_step_a_whole_page_between_blocks():
+    """Slot `block_size` is row 0 of page 1, so its data row is one whole
+    padded page on from slot 0's and not one record on."""
+    block = 64
+    page = R.ds_mla_page_bytes(block)
+    data, scales = R.ds_mla_offsets(torch.tensor([0, block, 2 * block + 5]), block)
+    assert data.tolist() == [0, page, 2 * page + 5 * R.DS_MLA_DATA]
+    assert scales.tolist() == [
+        block * R.DS_MLA_DATA,
+        page + block * R.DS_MLA_DATA,
+        2 * page + block * R.DS_MLA_DATA + 5 * R.DS_MLA_SCALES,
+    ]
+
+
+def test_ds_mla_offsets_rejects_a_page_override_too_small_for_its_records():
+    """`test_no_two_rows_of_a_page_overlap` only sees the default rule. An
+    override short of the records walks one page's last rows into the next
+    page, which resolves two distinct slots to the same address."""
+    with pytest.raises(AssertionError, match="share an address"):
+        R.ds_mla_offsets(torch.arange(64), 64, page_bytes=1024)
+
+
+def test_ds_mla_values_rejects_a_row_that_is_not_bytes():
+    """A caller holding the cache as its bf16 view has 576 elements, which
+    passes the width check, and the reinterpretation would hand back 800 dims
+    rather than 512."""
+    with pytest.raises(AssertionError, match="as bytes"):
+        R.ds_mla_values(
+            torch.zeros(R.DS_MLA_DATA, dtype=torch.bfloat16),
+            torch.zeros(R.DS_MLA_SCALES, dtype=torch.uint8),
+            fnuz=False,
+        )
+
+
+def test_ds_mla_record_rejects_the_wrong_number_of_dims():
+    codes = torch.full((R.DS_MLA_CODES,), 120, dtype=torch.int64)
+    with pytest.raises(AssertionError, match="512"):
+        R.ds_mla_record(_rand(R.DS_MLA_NOPE, seed=120), codes, fnuz=False)
+
+
+def test_ds_mla_record_rejects_the_wrong_number_of_codes():
+    with pytest.raises(AssertionError, match="seven"):
+        R.ds_mla_record(
+            _latents(121), torch.full((8,), 120, dtype=torch.int64), fnuz=False
+        )
+
+
+def test_ds_mla_record_rejects_codes_that_are_not_codes():
+    """A caller holding decoded scales rather than their E8M0 bytes."""
+    with pytest.raises(AssertionError, match="E8M0"):
+        R.ds_mla_record(
+            _latents(122), torch.full((R.DS_MLA_CODES,), 0.125, dtype=F64), fnuz=False
+        )
+
+
+def test_ds_mla_record_rejects_rope_dims_that_are_not_already_bfloat16():
+    """The RoPE half is stored, not rounded. A caller handing it an fp32 value
+    would otherwise get a silent second rounding that no kernel performs."""
+    values = _latents(123)
+    values[R.DS_MLA_NOPE] = 1.0 + 2.0**-12
+    codes = _codes_for(values, fnuz=False)
+    with pytest.raises(AssertionError, match="bfloat16"):
+        R.ds_mla_record(values, codes, fnuz=False)
+
+
+def test_ds_mla_record_rejects_a_code_that_does_not_fit_in_its_byte():
+    """The scale row stores a code as one byte and `e8m0` decodes any integer,
+    so an out-of-range code would scale the dims by one power of two and store
+    the wrapped byte naming another."""
+    values = _latents(124)
+    codes = _codes_for(values, fnuz=False)
+    codes[0] = 300
+    with pytest.raises(AssertionError, match="one byte"):
+        R.ds_mla_record(values, codes, fnuz=False)
+
+
+# ---------------------------------------------------------------- key table
+TAG = R.KEY_COMPRESSED
+
+
+def _tagged(slots: list[int], window: list[int], row: int) -> torch.Tensor:
+    """The row a test expects, written as the concatenation it is."""
+    entries = [s | TAG if s >= 0 else R.KEY_ABSENT for s in slots] + window
+    entries += [R.KEY_ABSENT] * (row - len(entries))
+    return torch.tensor(entries, dtype=torch.int64).to(torch.int32)
+
+
+def test_a_row_is_compressed_then_window_then_nothing():
+    """Position 11 at a compress ratio of 4 is three compressed keys, the
+    window adds two, and the rest of the row is the sentinel."""
+    table, kv_len = R.key_table(
+        slots=torch.tensor([6]),
+        positions=torch.tensor([11]),
+        swa_lens=torch.tensor([2]),
+        swa_slots=torch.tensor([[20, 21, 22]]),
+        row=8,
+        topk_slots=torch.tensor([[10, 11, 12, 13]]),
+        ratio=4,
+    )
+    assert torch.equal(table[0], _tagged([10, 11, 12], [20, 21], 8))
+    assert kv_len.tolist() == [5]
+
+
+def test_the_compressed_tag_is_bit_thirty_one_and_nothing_else():
+    """The kernels untag with `val & 0x7FFFFFFF` and test `val < 0`, which is
+    the same bit. A tag anywhere else would pass one of those and fail the
+    other."""
+    table, _ = R.key_table(
+        slots=torch.tensor([0]),
+        positions=torch.tensor([7]),
+        swa_lens=torch.tensor([1]),
+        swa_slots=torch.tensor([[99]]),
+        row=4,
+        topk_slots=torch.tensor([[5, 6, 7, 8]]),
+        ratio=4,
+    )
+    compressed, window = table[0, :2], table[0, 2]
+    assert torch.all(compressed < 0)
+    assert torch.equal(compressed & 0x7FFFFFFF, torch.tensor([5, 6], dtype=torch.int32))
+    assert window.item() == 99
+    assert (window & 0x7FFFFFFF).item() == 99
+
+
+def test_the_same_slot_in_both_groups_appears_twice_with_different_tags():
+    """No deduplication between the groups, by design: the tag sends an entry
+    to a different cache with a different block size and page stride, so the
+    same physical number is two different keys."""
+    table, kv_len = R.key_table(
+        slots=torch.tensor([0]),
+        positions=torch.tensor([3]),
+        swa_lens=torch.tensor([1]),
+        swa_slots=torch.tensor([[7]]),
+        row=4,
+        topk_slots=torch.tensor([[7, 8]]),
+        ratio=4,
+    )
+    assert torch.equal(table[0], _tagged([7], [7], 4))
+    assert kv_len.tolist() == [2]
+
+
+def test_a_pad_row_has_no_keys():
+    """A padded token has `slot_mapping < 0`, and then neither its position
+    nor its window length is read: the whole row is the sentinel."""
+    table, kv_len = R.key_table(
+        slots=torch.tensor([-1, 4]),
+        positions=torch.tensor([100, 100]),
+        swa_lens=torch.tensor([3, 3]),
+        swa_slots=torch.tensor([[20, 21, 22], [30, 31, 32]]),
+        row=8,
+        topk_slots=torch.tensor([[1, 2], [1, 2]]),
+        ratio=4,
+    )
+    assert torch.equal(table[0], torch.full((8,), R.KEY_ABSENT, dtype=torch.int32))
+    assert kv_len.tolist() == [0, 5]
+
+
+def test_an_absent_indexer_pick_is_absent_and_not_the_first_block():
+    """A pick of -1 names no key. Resolving it through `max(local, 0)`, which
+    is what the kernel's address generation does before throwing the result
+    away, would name row 0 of the request's first block instead: a real key,
+    silently attended to."""
+    block_table = torch.tensor([[9, 3]])
+    resolved = R.paged_slots(torch.tensor([[-1, 5]]), block_table, rows=4)
+    assert resolved.tolist() == [[-1, 3 * 4 + 1]]
+    table, kv_len = R.key_table(
+        slots=torch.tensor([0]),
+        positions=torch.tensor([7]),
+        swa_lens=torch.tensor([0]),
+        swa_slots=torch.zeros(1, 1, dtype=torch.int64),
+        row=4,
+        topk_slots=resolved,
+        ratio=4,
+    )
+    assert torch.equal(table[0], _tagged([-1, 13], [], 4))
+    # Not the first block, and not a tagged zero either.
+    assert table[0, 0].item() == R.KEY_ABSENT
+    assert kv_len.tolist() == [2]
+
+
+@pytest.mark.parametrize("position,want", [(0, 0), (3, 1), (7, 2), (100, 4)])
+def test_the_compressed_count_is_one_key_per_ratio_tokens_capped_at_the_width(
+    position: int, want: int
+):
+    """`min((position + 1) // ratio, width)`: the count grows a key every
+    `ratio` tokens and then stops at the width of the table it is drawn
+    from."""
+    table, kv_len = R.key_table(
+        slots=torch.tensor([0]),
+        positions=torch.tensor([position]),
+        swa_lens=torch.tensor([1]),
+        swa_slots=torch.tensor([[77]]),
+        row=8,
+        topk_slots=torch.tensor([[10, 11, 12, 13]]),
+        ratio=4,
+    )
+    assert int((table[0] < 0).sum()) - int((table[0] == R.KEY_ABSENT).sum()) == want
+    assert kv_len.tolist() == [want + 1]
+    assert table[0, want].item() == 77
+
+
+def test_the_window_group_starts_where_the_compressed_group_ends():
+    """Two tokens with different compressed counts and the same window: the
+    window group moves with the boundary rather than sitting at a fixed
+    offset."""
+    table, _ = R.key_table(
+        slots=torch.tensor([0, 1]),
+        positions=torch.tensor([3, 11]),
+        swa_lens=torch.tensor([2, 2]),
+        swa_slots=torch.tensor([[50, 51], [50, 51]]),
+        row=8,
+        topk_slots=torch.tensor([[10, 11, 12, 13], [10, 11, 12, 13]]),
+        ratio=4,
+    )
+    assert torch.equal(table[0], _tagged([10], [50, 51], 8))
+    assert torch.equal(table[1], _tagged([10, 11, 12], [50, 51], 8))
+
+
+def test_the_tail_is_absent_to_the_end_of_the_row():
+    """The row is as wide as the planner made it, not as wide as the token
+    needs, so everything past `kv_len` is the sentinel and not stale."""
+    row = 16
+    table, kv_len = R.key_table(
+        slots=torch.tensor([0]),
+        positions=torch.tensor([7]),
+        swa_lens=torch.tensor([3]),
+        swa_slots=torch.tensor([[40, 41, 42]]),
+        row=row,
+        topk_slots=torch.tensor([[10, 11, 12, 13]]),
+        ratio=4,
+    )
+    used = int(kv_len[0])
+    assert used == 5
+    assert torch.equal(
+        table[0, used:], torch.full((row - used,), R.KEY_ABSENT, dtype=torch.int32)
+    )
+
+
+def test_paged_slots_resolves_through_block_and_offset():
+    """`block_table[i // rows] * rows + i % rows`, which is the only place a
+    request-local index becomes a physical one."""
+    block_table = torch.tensor([[7, 2, 5], [9, 1, 0]])
+    local = torch.tensor([[0, 3, 4, 11], [1, 5, 8, -1]])
+    assert R.paged_slots(local, block_table, rows=4).tolist() == [
+        [7 * 4, 7 * 4 + 3, 2 * 4, 5 * 4 + 3],
+        [9 * 4 + 1, 1 * 4 + 1, 0 * 4, -1],
+    ]
+
+
+def test_global_keys_agrees_with_paged_slots_through_an_identity_block_table():
+    """In `global_keys` mode the kernel is handed slots directly and there is
+    no block table. An identity table of one row a block is the same map, so
+    the two modes produce the same table, which is what lets `key_table` take
+    physical slots in both."""
+    slots = torch.tensor([[12, 3, 40, -1]])
+    identity = torch.arange(64).unsqueeze(0)
+    assert torch.equal(R.paged_slots(slots, identity, rows=1), slots)
+    args = dict(
+        slots=torch.tensor([0]),
+        positions=torch.tensor([15]),
+        swa_lens=torch.tensor([1]),
+        swa_slots=torch.tensor([[60]]),
+        row=8,
+        ratio=4,
+    )
+    direct, _ = R.key_table(topk_slots=slots, **args)
+    through, _ = R.key_table(topk_slots=R.paged_slots(slots, identity, 1), **args)
+    assert torch.equal(direct, through)
+
+
+def test_key_table_rejects_a_window_longer_than_the_slots_it_was_given():
+    with pytest.raises(AssertionError, match="window slots"):
+        R.key_table(
+            slots=torch.tensor([0]),
+            positions=torch.tensor([0]),
+            swa_lens=torch.tensor([4]),
+            swa_slots=torch.tensor([[20, 21]]),
+            row=8,
+        )
+
+
+def test_key_table_rejects_a_negative_window_slot_inside_the_window():
+    """Past `nswa` the window slots are whatever the buffer held, and the
+    kernel never reads them. Inside it they are real slots, so a negative one
+    is a caller that mixed up the two."""
+    with pytest.raises(AssertionError, match="negative"):
+        R.key_table(
+            slots=torch.tensor([0]),
+            positions=torch.tensor([0]),
+            swa_lens=torch.tensor([2]),
+            swa_slots=torch.tensor([[20, -1, 22]]),
+            row=8,
+        )
+
+
+def test_key_table_rejects_a_row_too_narrow_for_the_keys():
+    with pytest.raises(AssertionError, match="row of 2"):
+        R.key_table(
+            slots=torch.tensor([0]),
+            positions=torch.tensor([11]),
+            swa_lens=torch.tensor([2]),
+            swa_slots=torch.tensor([[20, 21]]),
+            row=2,
+            topk_slots=torch.tensor([[1, 2, 3, 4]]),
+            ratio=4,
+        )
+
+
+@pytest.mark.parametrize(
+    "topk_slots,ratio",
+    [(None, 4), (torch.tensor([[1, 2]]), 0)],
+)
+def test_key_table_rejects_a_ratio_without_slots_or_slots_without_a_ratio(
+    topk_slots: torch.Tensor | None, ratio: int
+):
+    """Either half alone produces a table with no compressed keys in it, which
+    is a correct-looking answer to the wrong question."""
+    with pytest.raises(AssertionError, match="go together"):
+        R.key_table(
+            slots=torch.tensor([0]),
+            positions=torch.tensor([7]),
+            swa_lens=torch.tensor([1]),
+            swa_slots=torch.tensor([[20]]),
+            row=8,
+            topk_slots=topk_slots,
+            ratio=ratio,
+        )
+
+
+def test_key_table_rejects_the_one_slot_that_tags_to_the_sentinel():
+    """Slot 2^31 - 1 with bit 31 set is 0xFFFFFFFF, which every reader of this
+    table reads as -1, absent. The tag is not injective over the whole int32
+    range and the one value it loses is rejected rather than silently
+    encoded."""
+    with pytest.raises(AssertionError, match="absent"):
+        R.key_table(
+            slots=torch.tensor([0]),
+            positions=torch.tensor([3]),
+            swa_lens=torch.tensor([0]),
+            swa_slots=torch.zeros(1, 1, dtype=torch.int64),
+            row=4,
+            topk_slots=torch.tensor([[2**31 - 1, 0]]),
+            ratio=4,
+        )
