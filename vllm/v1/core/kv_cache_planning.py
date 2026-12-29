@@ -1408,7 +1408,7 @@ def plan_kv_cache(
     kv_tp_replicas = kv_cache_groups_tp_replicas(
         global_kv_cache_groups,
         parallel_config.tensor_parallel_size,
-        parallel_config.decode_context_parallel_size,
+        parallel_config.max_dcp_size,
     )
     global_groups = tuple(global_kv_cache_groups)
     pipeline_stages = tuple(

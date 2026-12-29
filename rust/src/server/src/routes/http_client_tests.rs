@@ -5,6 +5,7 @@
 //! real TCP connection using the `async-openai` client library, backed by a
 //! mock engine.
 
+use std::assert_matches;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -411,10 +412,10 @@ async fn streaming_responses_via_http_client() {
         events.push(event.expect("stream event"));
     }
 
-    assert!(matches!(
+    assert_matches!(
         events.first(),
         Some(ResponseStreamEvent::ResponseCreated(_))
-    ));
+    );
     let text = events
         .iter()
         .filter_map(|event| match event {

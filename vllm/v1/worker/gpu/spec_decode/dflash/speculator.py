@@ -499,6 +499,46 @@ class DFlashSpeculator(DraftModelSpeculator):
             hidden_states = last_hidden_states[start:num_tokens]
         self.hidden_states[start:num_tokens].copy_(hidden_states)
 
+    def _kept_context_rows(self, dummy_run: bool) -> torch.Tensor | None:
+        """Rows whose context K/V a no-draft step stores
+        (`ModelState.draft_context_rows`), or None for every row.
+
+        Only a P/D prefill instance (`prefill_context_kv_only`) stores just
+        those rows, the case validated so far. A co-located instance that skips
+        drafts on a step (`skip_drafts`) still stores every row."""
+        if dummy_run or not self.context_kv_only:
+            return None
+        return self.model_state.draft_context_rows()
+
+    def _store_context_rows(
+        self,
+        rows: torch.Tensor,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        """`_store_hidden_states` + `_precompute_context_kv` on `rows` only
+        (`ModelState.draft_context_rows`): the other rows' K/V is not read."""
+        n = rows.numel()
+        if n == 0:
+            return
+        if aux_hidden_states:
+            aux = _concat_columns([h.index_select(0, rows) for h in aux_hidden_states])
+            hidden_states = self.model.combine_hidden_states(aux.to(self.dtype))
+        else:
+            hidden_states = last_hidden_states.index_select(0, rows)
+        self.hidden_states[:n].copy_(hidden_states)
+        positions = self.context_positions.index_select(0, rows)
+        if self._layer_group_idx is not None:
+            context_slots: torch.Tensor | list[torch.Tensor | None] = [
+                self._context_slot_mappings[gidx].index_select(0, rows)
+                for gidx in self._layer_group_idx
+            ]
+        else:
+            context_slots = self._context_slot_mappings[0].index_select(0, rows)
+        self.model.precompute_and_store_context_kv(
+            self.hidden_states[:n], positions, context_slots
+        )
+
     def prepare_context_anchor(
         self,
         num_reqs: int,
@@ -671,6 +711,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
+            rows = self._kept_context_rows(dummy_run)
+            if rows is not None:
+                self._store_context_rows(rows, last_hidden_states, aux_hidden_states)
+                return self.draft_tokens[:num_reqs]
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
