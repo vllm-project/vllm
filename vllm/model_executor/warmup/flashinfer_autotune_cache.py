@@ -252,15 +252,16 @@ def _models_run_flashinfer_autotune(*models: "torch.nn.Module | None") -> bool:
         FlashInferTrtllmNvFp4LinearKernel,
     )
     for model in models:
-        for module in model.modules() if model is not None else ():
-            for holder_name in ("quant_method", "scheme"):
-                holder = getattr(module, holder_name, None)
-                if isinstance(getattr(holder, "kernel", None), flashinfer_gemms):
-                    return True
+        if model is None:
+            continue
+        for _, kernel in linear_kernels(model):
+            if isinstance(kernel, flashinfer_gemms):
+                return True
+        for module in model.modules():
             if isinstance(module, MoERunner):
                 kernel = getattr(module._quant_method, "moe_kernel", None)
                 if kernel is not None and isinstance(
-                    kernel.impl.fused_experts, flashinfer_experts
+                    kernel.fused_experts, flashinfer_experts
                 ):
                     return True
     return False
@@ -272,15 +273,14 @@ def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
 
 
 def _sync_flashinfer_autotune_across_pp(runs: bool) -> bool:
-    """Below SM90 only PP stages with FlashInfer MoE experts or NVFP4 GEMMs
-    need the autotune, but every rank joins it once one does: it ends in a
-    world barrier."""
+    """For PP>1 every rank joins the world collective in the same order, so
+    every rank participates once any stage runs autotune (it ends in a world
+    barrier), including heterogeneous SM8x/SM90+ stages."""
     import torch
 
     from vllm.distributed.parallel_state import get_pp_group, get_world_group
-    from vllm.platforms import current_platform
 
-    if current_platform.has_device_capability(90) or get_pp_group().world_size == 1:
+    if get_pp_group().world_size == 1:
         return runs
     world = get_world_group()
     gathered: list[bool | None] = [None] * world.world_size
@@ -333,7 +333,6 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
 def is_flashinfer_autotune_enabled(
     vllm_config: VllmConfig,
     *models: "torch.nn.Module | None",
-    sync_pp: bool = False,
 ) -> bool:
     from vllm.platforms import current_platform
     from vllm.utils.flashinfer import has_flashinfer
@@ -342,8 +341,7 @@ def is_flashinfer_autotune_enabled(
         return False
     if not models:
         return current_platform.has_device_capability(90)
-    runs = _models_run_flashinfer_autotune(*models)
-    return _sync_flashinfer_autotune_across_pp(runs) if sync_pp else runs
+    return _models_run_flashinfer_autotune(*models)
 
 
 def is_flashinfer_autotune_v2_enabled(vllm_config: VllmConfig) -> bool:

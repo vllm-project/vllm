@@ -70,6 +70,8 @@ class FlashInferWarmupCache(WarmupCache):
         return (
             not self._is_draft
             and self._vllm_config is not None
+            # Target-only check: draft-only FlashInfer kernels skip cache pull
+            # here (cache miss only) while kernel_warmup still autotunes them.
             and is_flashinfer_autotune_enabled(self._vllm_config, model)
             # TODO(Isotr0py, liusy58): Support FlashInfer managed autotune v2
             # cache seeding.
