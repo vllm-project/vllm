@@ -14,8 +14,6 @@ mod command;
 mod frontend;
 mod process;
 
-use std::env;
-use std::ffi::OsStr;
 use std::process::ExitCode;
 
 use thiserror_ext::AsReport as _;
@@ -27,20 +25,15 @@ pub use crate::process::{build_runtime, raise_nofile_limit, shutdown_signal};
 
 /// Run the `vllm-rs` command line of this process.
 pub fn run() -> ExitCode {
-    let process_label =
-        match env::args_os().nth(1).as_deref().and_then(OsStr::to_str).unwrap_or_default() {
-            "bench" => "Bench",
-            "serve" | "frontend" => "RustFrontend",
-            _ => "Rust",
-        };
-    // Parsing warns about no-op arguments before the logging arguments are known.
+    // Parsing warns about no-op arguments before the command and its logging
+    // arguments are known.
     let cli = {
-        let _guard = vllm_tracing::set_default_tracing(process_label);
+        let _guard = vllm_tracing::set_default_tracing("Rust");
         Cli::parse()
     };
 
     let result = match cli.command {
-        Command::Frontend(command) => command.run(process_label),
+        Command::Frontend(command) => command.run(),
         Command::Bench { logging, command } => command.run(logging),
     };
     match result {

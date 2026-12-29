@@ -25,6 +25,8 @@ use self::cli::{
 pub use self::cli::{FrontendCommand, ListenerArgs, ServerArgs, StructuredOutputsConfig};
 use crate::process::{execute, raise_nofile_limit, shutdown_signal};
 
+const PROCESS_LABEL: &str = "RustFrontend";
+
 /// Reason that caused a managed `serve` session to stop.
 #[derive(Debug)]
 enum ShutdownReason {
@@ -44,8 +46,8 @@ pub(crate) fn model_registry() -> ModelRegistry {
 impl FrontendCommand {
     /// Run this process's command: set up its logging and open-file limit, then
     /// run it on a new runtime.
-    pub fn run(self, process_label: &str) -> Result<()> {
-        vllm_tracing::init_tracing(process_label, self.log_config());
+    pub fn run(self) -> Result<()> {
+        vllm_tracing::init_tracing(PROCESS_LABEL, self.log_config());
         raise_nofile_limit();
         match self {
             Self::Frontend(args) => execute(run_frontend(args)),
