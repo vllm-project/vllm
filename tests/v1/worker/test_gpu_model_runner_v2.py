@@ -98,6 +98,8 @@ def _build_dummy_batch(
         pcp_manager=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
+        _dummy_is_padding=None,
+        _probe_state_plan=None,
         input_buffers=InputBuffers(
             max_num_reqs=max_num_reqs,
             max_num_tokens=batch_desc.num_tokens,
@@ -562,6 +564,7 @@ def _make_capture_runner(
     monkeypatch.setattr(runner, "maybe_setup_dummy_loras", _no_dummy_loras)
     runner.speculator = None
     runner.adaptive_verification = None
+    runner.extensible_kv_cache = None
     runner.model = None
     runner.input_buffers = object()
     runner.pcp_manager = None
@@ -652,13 +655,19 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     from the KV cache. The memory-profiling pass skips them entirely: it runs
     on a throwaway KV cache and the real capture recalibrates."""
     runner = _make_capture_runner(monkeypatch, captured=True)
+    runner.kv_cache_config = SimpleNamespace(num_blocks=16, kv_cache_groups=())
+    runner.max_model_len = 2048
+    runner.max_num_reqs = 8
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.speculative_config = None
     monkeypatch.setattr(
         runner.cudagraph_manager, "captured_token_counts", lambda: [1, 2], raising=False
     )
     runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
-        batches_to_profile=lambda sizes: [{"num_tokens": n} for n in sizes],
+        batches_to_profile=lambda sizes, **kwargs: [{"num_tokens": n} for n in sizes],
         set_initial_cost_curves=curves.append,
     )
     total, cached = 16 << 30, [0]
@@ -1143,3 +1152,49 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             )
             assert cached_positions.tolist() == positions.tolist()
             assert torch.equal(cached, hidden)
+
+
+def test_kv_block_zeroer_scope_target_only_serving_vs_draft_probe_cleanup(monkeypatch):
+    """Serving-step zeroer stays target-only; AV probe cleanup also zeroes draft KV."""
+    captured: list[tuple[list[object], list[int]]] = []
+
+    class _FakeZeroer:
+        def __init__(self, device, *, attn_groups_iter, **kwargs):
+            self.groups = list(attn_groups_iter)
+            self.zeroed: list[int] = []
+            captured.append((self.groups, self.zeroed))
+
+        def zero_block_ids(self, block_ids):
+            self.zeroed.extend(block_ids)
+
+    monkeypatch.setattr(model_runner_module, "KVBlockZeroer", _FakeZeroer)
+
+    target_group = object()
+    draft_group = object()
+    runner = object.__new__(GPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.attn_groups = [[target_group]]
+    runner.kernel_block_sizes = [16]
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.kv_cache_config = SimpleNamespace(num_blocks=8)
+    runner.kv_block_zeroer = None
+    spec = Mock(spec=model_runner_module.DraftModelSpeculator)
+    spec.attn_groups = [[draft_group]]
+    runner.speculator = spec
+
+    runner._init_kv_zero_meta()
+    assert len(captured) == 1
+    assert captured[0][0] == [target_group]
+    serving_zeroer = runner.kv_block_zeroer
+
+    runner._finish_av_probe_cleanup(
+        state_plan=None,
+        has_mamba=False,
+        mamba_tensors=[],
+        touched_ranges={1: 3},
+        local_blocks=8,
+    )
+    assert len(captured) == 2
+    assert captured[1][0] == [target_group, draft_group]
+    assert captured[1][1] == [0, 1, 2]
+    assert runner.kv_block_zeroer is serving_zeroer

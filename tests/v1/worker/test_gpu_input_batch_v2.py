@@ -286,3 +286,29 @@ def test_single_token_sampled_counts_ignore_stale_buffer():
     seq_lens.copy_(torch.tensor([6, 5, 8, 9]))
     sampled, _ = get_num_sampled_and_rejected(buf[:4], *args)
     assert sampled.tolist() == [1, 1, 1, 1]
+
+
+def test_make_dummy_active_subset_marks_only_pad_tail_as_padding():
+    """AV probes inside a padded FULL graph must keep active tokens non-padding
+    for MoE routing while leaving the graph-pad tail marked as padding."""
+    buffers = InputBuffers(
+        max_num_reqs=8, max_num_tokens=32, device=torch.device("cpu")
+    )
+    batch = InputBatch.make_dummy(
+        8,
+        32,
+        buffers,
+        max_query_len=4,
+        is_padding=False,
+        num_reqs_after_padding=8,
+        num_active_reqs=3,
+        num_active_tokens=10,
+    )
+    assert batch.is_dummy is True
+    assert (batch.num_reqs, batch.num_reqs_after_padding) == (3, 8)
+    assert (batch.num_tokens, batch.num_tokens_after_padding) == (10, 32)
+    assert batch.num_scheduled_tokens.tolist() == [3, 3, 4]
+    assert batch.seq_lens.tolist() == [3, 3, 4, 0, 0, 0, 0, 0]
+    assert batch.query_start_loc.tolist() == [0, 3, 6, 10, 10, 10, 10, 10, 10]
+    assert batch.is_padding[:10].tolist() == [False] * 10
+    assert batch.is_padding[10:32].tolist() == [True] * 22

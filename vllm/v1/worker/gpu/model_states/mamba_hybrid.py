@@ -291,10 +291,14 @@ class MambaHybridModelState(DefaultModelState):
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             else:
                 num_accepted_tokens = accepted_batch[:num_reqs]
-                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping
-            ]
+                if input_batch.is_dummy:
+                    num_accepted_tokens.fill_(1)
+                else:
+                    num_accepted_tokens[input_batch.num_reqs :].fill_(1)
+            if not input_batch.is_dummy:
+                num_accepted_tokens[: input_batch.num_reqs] = (
+                    self.num_accepted_tokens_gpu[input_batch.idx_mapping]
+                )
 
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
             # need the -1 sentinel. Decode rows without drafts stay spec rows:
@@ -384,7 +388,9 @@ class MambaHybridModelState(DefaultModelState):
                 )
         if self.recoverssm is not None:
             self.recoverssm.record_step(
-                attn_metadata, attn_groups, for_capture=for_capture
+                attn_metadata,
+                attn_groups,
+                for_capture=for_capture or input_batch.is_dummy,
             )
         return attn_metadata
 
