@@ -264,14 +264,22 @@ def is_shared_expert_quant_fse_compatible(
                     "do not apply"
                 )
             if moe_backend != "aiter_mega_moe":
-                # OnlineSharedExpertLoader loads all shared projections in one
-                # stored format; AITER MegaMoE loads them itself.
+                # OnlineSharedExpertLoader loads every shard of the shared
+                # projections in one stored format; AITER MegaMoE loads them
+                # itself.
                 from vllm.config.quantization import quant_key_name
 
+                shard_prefixes = [
+                    f"{shared_expert_prefix}.{shard_name}"
+                    for projection_name in projection_names
+                    for shard_name in quant_config.packed_modules_mapping.get(
+                        projection_name, [projection_name]
+                    )
+                ]
                 try:
                     stored_weight_keys = {
                         get_checkpoint_quant_keys(quant_config, prefix, LinearBase)[0]
-                        for prefix in shared_prefixes
+                        for prefix in shard_prefixes
                     }
                 except NotImplementedError as e:
                     return False, str(e)

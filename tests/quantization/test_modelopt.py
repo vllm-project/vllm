@@ -639,17 +639,20 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
 
 
 @pytest.mark.parametrize("packed", [True, False])
-def test_modelopt_mixed_precision_rejects_partly_listed_fused_layer(packed):
-    """A fused layer with only some shards in quantized_layers mixes quantized
-    and unquantized weights, which one linear can not hold."""
+def test_modelopt_mixed_precision_resolves_qkv_proj_without_v_proj(packed):
+    """Gemma 4 `attention_k_eq_v` layers store no v_proj and load k_proj into
+    both K and V (mallow-kids/gemma-4-31B-it-NVFP4-attn-fp8), so qkv_proj takes
+    the format of its listed shards."""
     config = _mixed_precision_config(
-        {"model.layers.0.mlp.up_proj": {"quant_algo": "MXFP8"}}
+        {
+            "model.layers.5.self_attn.q_proj": {"quant_algo": "FP8"},
+            "model.layers.5.self_attn.k_proj": {"quant_algo": "FP8"},
+        }
     )
     if packed:
-        config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
-    with pytest.raises(ValueError, match="Mixed quant_algo within fused layer"):
-        config._resolve_quant_algo("model.layers.0.mlp.gate_up_proj")
+    assert config._resolve_quant_algo("model.layers.5.self_attn.qkv_proj") == "FP8"
 
 
 @pytest.mark.parametrize("text_root", ["model.language_model", "language_model.model"])

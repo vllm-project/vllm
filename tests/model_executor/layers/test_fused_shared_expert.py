@@ -2085,22 +2085,26 @@ def _mixed_fse_config(
             },
         }
     )
+    # Set by the model before its layers are built.
+    quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     quant_config.online_quantization_config = OnlineQuantizationConfig(
         QuantizationConfigArgs(targets=targets)
     )
     return quant_config
 
 
-@pytest.mark.parametrize("gate_up_stored_as_mxfp8", [True, False])
+@pytest.mark.parametrize(
+    "bf16_projections", [(), ("gate_proj", "up_proj"), ("gate_proj",), ("up_proj",)]
+)
 def test_online_shared_expert_fse_requires_one_stored_format(
-    gate_up_stored_as_mxfp8: bool,
+    bf16_projections: tuple[str, ...],
 ) -> None:
     """OnlineSharedExpertLoader loads all shared projections in one stored
-    format, so FSE is refused when they are stored differently, even if all of
-    them run with the routed experts' keys."""
-    projections = ["down_proj"]
-    if gate_up_stored_as_mxfp8:
-        projections += ["gate_proj", "up_proj"]
+    format, so FSE is refused when they, or the shards of gate_up_proj, are
+    stored differently, even if all of them run with the routed experts' keys."""
+    projections = [
+        p for p in ("gate_proj", "up_proj", "down_proj") if p not in bf16_projections
+    ]
     quant_config = _mixed_fse_config(
         "MXFP8", projections, {"*.shared_experts.*": "mxfp8"}
     )
@@ -2109,28 +2113,12 @@ def test_online_shared_expert_fse_requires_one_stored_format(
         quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
     )
 
-    assert compatible is gate_up_stored_as_mxfp8
+    assert compatible is (not bf16_projections)
     assert (reason is None) is compatible
     if reason is not None:
         assert reason.startswith(
             f"shared expert projections at {_FSE_SHARED_EXPERT} are stored in "
             "different formats"
-        )
-
-
-@pytest.mark.parametrize("mxfp8_shard", ["gate_proj", "up_proj"])
-def test_online_shared_expert_fse_rejects_partly_quantized_gate_up_proj(
-    mxfp8_shard: str,
-) -> None:
-    """A gate_up_proj with one MXFP8 and one BF16 shard loads neither fused nor
-    as one linear."""
-    quant_config = _mixed_fse_config(
-        "MXFP8", ["down_proj", mxfp8_shard], {"*.shared_experts.*": "mxfp8"}
-    )
-
-    with pytest.raises(ValueError, match="Mixed quant_algo within fused layer"):
-        is_shared_expert_quant_fse_compatible(
-            quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
         )
 
 

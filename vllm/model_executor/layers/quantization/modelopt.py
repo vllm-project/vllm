@@ -2353,14 +2353,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             v = info.get(field)
             return v.upper() if isinstance(v, str) else v
 
-        def fused_values(shard_prefixes: list[str]) -> set[Any]:
-            # A shard absent from quantized_layers is unquantized.
-            listed = [p for p in shard_prefixes if p in self.quantized_layers]
-            values = {value(self.quantized_layers[p]) for p in listed}
-            if 0 < len(listed) < len(shard_prefixes):
-                values.add(None)
-            return values
-
         # 1. Direct lookup
         for candidate in self._quantized_layer_prefix_candidates(prefix):
             if candidate in self.quantized_layers:
@@ -2372,12 +2364,10 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             values: set[Any] = set()
             base = prefix.rsplit(".", 1)[0]
             for base_candidate in self._quantized_layer_prefix_candidates(base):
-                values |= fused_values(
-                    [
-                        f"{base_candidate}.{shard_name}"
-                        for shard_name in self.packed_modules_mapping[proj_name]
-                    ]
-                )
+                for shard_name in self.packed_modules_mapping[proj_name]:
+                    shard_prefix = f"{base_candidate}.{shard_name}"
+                    if shard_prefix in self.quantized_layers:
+                        values.add(value(self.quantized_layers[shard_prefix]))
             if len(values) == 1:
                 return values.pop()
             if len(values) > 1:
@@ -2411,9 +2401,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         if shard_names is not None:
             for candidate in self._quantized_layer_prefix_candidates(prefix):
                 parent_dot = candidate.rsplit(".", 1)[0] + "."
-                shard_values = fused_values(
-                    [f"{parent_dot}{shard_name}" for shard_name in shard_names]
-                )
+                shard_values: set[Any] = set()
+                for shard_name in shard_names:
+                    shard_prefix = f"{parent_dot}{shard_name}"
+                    if shard_prefix in self.quantized_layers:
+                        shard_values.add(value(self.quantized_layers[shard_prefix]))
                 if len(shard_values) == 1:
                     return shard_values.pop()
                 if len(shard_values) > 1:
