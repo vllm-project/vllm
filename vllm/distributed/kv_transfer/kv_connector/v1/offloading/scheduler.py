@@ -565,95 +565,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
-    def _anchored_window_lookup(
-        self,
-        keys: Sequence[OffloadKey],
-        first_needed_idx: int,
-        end_idx: int,
-        req_context: ReqContext,
-        *,
-        probe: _LookupProbe,
-        results: dict[OffloadKey, LookupResult],
-    ) -> int | None:
-        """End index of the hit run in `keys[first_needed_idx:end_idx]`; a load
-        does not read the chunks below it. None if not converged."""
-        if first_needed_idx >= end_idx:
-            return end_idx
-        scan_keys = keys[first_needed_idx:end_idx]
-        _ensure_results(
-            self.manager,
-            results,
-            scan_keys,
-            req_context,
-            record_sync=probe.scheduling,
-        )
-        defer_lookup = False
-        boundary = end_idx
-        for offset, key in enumerate(scan_keys):
-            match results[key]:
-                case LookupResult.HIT:
-                    probe.readable_keys.add(key)
-                case LookupResult.HIT_PENDING:
-                    # Present, just not readable yet; it counts as a hit.
-                    probe.readable_keys.discard(key)
-                case LookupResult.RETRY:
-                    # Keep scanning to let the manager kick off async lookups.
-                    defer_lookup = True
-                case LookupResult.MISS:
-                    boundary = first_needed_idx + offset
-                    break
-        return None if defer_lookup else boundary
-
-    def _chunked_local_lookup(
-        self,
-        req_status: RequestOffloadState,
-        scan: _GroupScan,
-        group_config: GroupOffloadConfig,
-        req_context: ReqContext,
-        *,
-        fetch_gap: Callable[[int], None],
-        probe: _LookupProbe,
-        results: dict[OffloadKey, LookupResult],
-    ) -> int | None:
-        """End index (in `scan.keys`) of the longest hit that loads something.
-
-        A hit reads the attention chunk it ends in from its start, and nothing
-        before it. So the attention chunks are checked one by one, the last one
-        first. Returns 0 on a miss, None if a lookup has not converged.
-        """
-        end_idx = len(scan.keys)
-        while end_idx:
-            end_tokens = min(
-                scan.max_hit_size_tokens,
-                group_config.tokens_per_chunk * (scan.start_chunk_idx + end_idx),
-            )
-            window = group_config.load_window_size_in_chunks(end_tokens)
-            assert window is not None
-            if not window:
-                # The hit ends on an attention chunk boundary and reads no chunk
-                # of this group. It is one only if another group loads something.
-                if self._loads_any_chunk(req_status, end_tokens):
-                    return end_idx
-                end_idx -= 1
-                continue
-            first_idx = max(end_idx - window, 0)
-            if any(scan.keys[i] not in results for i in range(first_idx, end_idx)):
-                fetch_gap(end_tokens)
-            hit_end_idx = self._anchored_window_lookup(
-                scan.keys,
-                first_idx,
-                end_idx,
-                req_context,
-                probe=probe,
-                results=results,
-            )
-            if hit_end_idx is None or hit_end_idx > first_idx:
-                return hit_end_idx
-            # Nothing of this attention chunk is stored. An offload chunk can
-            # straddle two of them, so the next one may start inside the window.
-            end_idx = first_idx
-        return 0
-
     def _initial_max_hit_size_tokens(
         self, req_status: RequestOffloadState, max_num_new_tokens: int | None
     ) -> int:
@@ -712,25 +623,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _sliding_window_keys(
         self, req_status: RequestOffloadState, max_hit_size_tokens: int
     ) -> list[OffloadKey]:
-        """The keys every sliding group's scan reads first under this cap: an
-        anchored group's suffix, else the tail window."""
+        """The keys every sliding group's scan reads first under this cap."""
         keys: list[OffloadKey] = []
         for group_idx in self._sliding_window_groups:
             group_config = self.config.kv_group_configs[group_idx]
             scan = self._group_scan_slice(req_status, group_idx, max_hit_size_tokens)
-            anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
-            if anchor_chunk is not None:
-                first = max(scan.start_chunk_idx, anchor_chunk) - scan.start_chunk_idx
-                keys.extend(scan.keys[first:])
-                continue
             candidate_end = min(
                 max_hit_size_tokens,
                 scan.end_chunk_idx * group_config.tokens_per_chunk,
             )
-            window = group_config.load_window_size_in_chunks(candidate_end)
-            assert window is not None
-            # A chunked-local window can be 0.
-            keys.extend(scan.keys[len(scan.keys) - window :])
+            start_chunk_idx = group_config.load_start_chunk(
+                candidate_end, req_status.req.num_tokens
+            )
+            keys.extend(scan.keys[max(start_chunk_idx - scan.start_chunk_idx, 0) :])
         return keys
 
     def _prefetch_lookup(
@@ -935,56 +840,72 @@ class OffloadingConnectorScheduler(OffloadingParent):
         probe.num_readable_prefix_chunks = num_readable_prefix
         return hit_count if not defer_lookup else None
 
-    def _sliding_window_lookup(
+    def _suffix_lookup(
         self,
-        keys: Sequence[OffloadKey],
-        sliding_window_size: int,
-        initial_window_size: int | None = None,
+        req_status: RequestOffloadState,
+        scan: _GroupScan,
+        group_config: GroupOffloadConfig,
         *,
         fetch_gap: Callable[[int], None],
         probe: _LookupProbe,
         results: dict[OffloadKey, LookupResult],
     ) -> int | None:
-        """Return the end index (in `keys`) of the last run of
-        `sliding_window_size` consecutive hits, scanning from the end.
-        The first run may need a larger window for a partial rightmost chunk.
+        """Return the end index (in `scan.keys`) of the longest hit, scanning
+        from the end. A hit needs its chunks from `load_start_chunk` on.
         Returns 0 on miss, None if a lookup has not converged.
 
-        `fetch_gap` fetches what a run ending at an index (in `keys`,
-        exclusive) needs.
+        `fetch_gap` fetches what a hit of that many tokens needs.
         """
-        defer_lookup = False
-        consecutive_hits = 0
-        required_window = initial_window_size or sliding_window_size
-        for idx in range(len(keys) - 1, -1, -1):
+        keys = scan.keys
+        tokens_per_chunk = group_config.tokens_per_chunk
+
+        def longest_load(end_idx: int) -> tuple[int, int, int]:
+            """Start, end and tokens of the longest hit up to `end_idx`."""
+            while end_idx:
+                num_tokens = min(
+                    scan.max_hit_size_tokens,
+                    tokens_per_chunk * (scan.start_chunk_idx + end_idx),
+                )
+                start_chunk_idx = group_config.load_start_chunk(
+                    num_tokens, req_status.req.num_tokens
+                )
+                start_idx = max(start_chunk_idx - scan.start_chunk_idx, 0)
+                # A hit that reads no chunk of this group needs another group
+                # that loads something.
+                if start_idx < end_idx or self._loads_any_chunk(req_status, num_tokens):
+                    return start_idx, end_idx, num_tokens
+                end_idx -= 1
+            return 0, 0, 0
+
+        # Start of a longer hit that waits for a lookup, None without one.
+        retry_start_idx: int | None = None
+        start_idx, end_idx, num_tokens = longest_load(len(keys))
+        idx = end_idx
+        while idx > start_idx:
+            idx -= 1
             key = keys[idx]
             while (result := results.get(key)) is None:
-                # The run being built would end here.
-                fetch_gap(idx + 1 + consecutive_hits)
+                fetch_gap(num_tokens)
             match result:
                 case LookupResult.HIT:
                     probe.readable_keys.add(key)
-                    consecutive_hits += 1
+                    continue
                 case LookupResult.HIT_PENDING:
                     # Present, just not readable yet; it counts as a hit.
                     probe.readable_keys.discard(key)
-                    # Don't break: keep scanning to let the manager kick off
-                    # async lookups.
-                    consecutive_hits += 1
+                    continue
                 case LookupResult.RETRY:
-                    # Lookup has not converged — does not count as hit.
-                    # Don't break: keep scanning to let manager kick off
+                    # Not converged. Keep scanning to let the manager kick off
                     # async lookups.
-                    defer_lookup = True
-                    consecutive_hits = 0
-                    required_window = sliding_window_size
+                    if retry_start_idx is None:
+                        retry_start_idx = start_idx
                 case LookupResult.MISS:
-                    consecutive_hits = 0
-                    # This gap rules out the incomplete window to its right.
-                    required_window = sliding_window_size
-            if consecutive_hits == required_window:
-                return None if defer_lookup else idx + required_window
-        return None if defer_lookup else consecutive_hits
+                    if retry_start_idx is not None and idx >= retry_start_idx:
+                        # The longer hit needs this chunk too.
+                        retry_start_idx = None
+            start_idx, end_idx, num_tokens = longest_load(idx)
+            idx = end_idx
+        return None if retry_start_idx is not None else end_idx
 
     def _lookup_complete_chunks(
         self,
@@ -1122,54 +1043,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         if previous is not None:
                             readable_tokens = min(previous, readable_tokens)
                         probe.readable_full_attention_boundary = readable_tokens
-                elif (
-                    anchor_chunk := group_config.cache_hit_first_chunk(
-                        req_status.req.num_tokens
-                    )
-                ) is not None:
-                    num_hit_chunks = self._anchored_window_lookup(
-                        scan.keys,
-                        max(scan.start_chunk_idx, anchor_chunk) - scan.start_chunk_idx,
-                        len(scan.keys),
-                        req_context,
-                        probe=probe,
-                        results=results,
-                    )
-                elif group_config.is_chunked_local:
-                    num_hit_chunks = self._chunked_local_lookup(
+                else:
+                    num_hit_chunks = self._suffix_lookup(
                         req_status,
                         scan,
                         group_config,
-                        req_context,
                         fetch_gap=fetch_sliding_gap,
-                        probe=probe,
-                        results=results,
-                    )
-                else:
-                    required_window = sliding_window_size_in_chunks
-                    candidate_end = min(
-                        max_hit_size_tokens,
-                        scan.end_chunk_idx * tokens_per_chunk,
-                    )
-                    initial_window = group_config.load_window_size_in_chunks(
-                        candidate_end
-                    )
-                    assert initial_window is not None
-
-                    def fetch_gap(
-                        end_idx: int,
-                        scan: _GroupScan = scan,
-                        tokens_per_chunk: int = tokens_per_chunk,
-                    ) -> None:
-                        fetch_sliding_gap(
-                            tokens_per_chunk * (scan.start_chunk_idx + end_idx)
-                        )
-
-                    num_hit_chunks = self._sliding_window_lookup(
-                        scan.keys,
-                        required_window,
-                        initial_window,
-                        fetch_gap=fetch_gap,
                         probe=probe,
                         results=results,
                     )
@@ -1212,24 +1091,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Possibly delay the request if any hit chunk is already being loaded.
         if self._chunks_being_loaded:
-            for group_config, group_state in zip(
-                self.config.kv_group_configs, req_status.group_states
+            num_cached_tokens = num_computed_tokens + num_hit_tokens
+            for group_config, group_state, start_chunk_idx in self._load_ranges(
+                req_status, num_cached_tokens
             ):
-                tokens_per_chunk = group_config.tokens_per_chunk
-                sliding_window_size_in_chunks = group_config.load_window_size_in_chunks(
-                    num_computed_tokens + num_hit_tokens
-                )
-                offload_keys = group_state.offload_keys
-                num_chunks = cdiv(
-                    num_computed_tokens + num_hit_tokens, tokens_per_chunk
-                )
-                start_chunk_idx = num_computed_tokens // tokens_per_chunk
-                if sliding_window_size_in_chunks is not None:
-                    # A chunked-local window can be 0.
-                    start_chunk_idx = max(
-                        start_chunk_idx, num_chunks - sliding_window_size_in_chunks
-                    )
-                offload_keys = offload_keys[start_chunk_idx:num_chunks]
+                num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
+                offload_keys = group_state.offload_keys[start_chunk_idx:num_chunks]
                 if any(key in self._chunks_being_loaded for key in offload_keys):
                     # Hit chunks are being loaded, so delay the request.
                     logger.debug(
@@ -1963,20 +1830,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
-            start_chunk_idx = local_tokens // group_config.tokens_per_chunk
-            anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
-            if anchor_chunk is not None:
-                # The generic window would include chunks that were never stored.
-                start_chunk_idx = max(start_chunk_idx, anchor_chunk)
-                yield group_config, group_state, start_chunk_idx
-                continue
             # Device blocks are not allocated yet: sparse groups load only
             # their window.
-            window = group_config.load_window_size_in_chunks(num_cached_tokens)
-            if window is not None:
-                num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
-                start_chunk_idx = max(start_chunk_idx, num_chunks - window)
-            yield group_config, group_state, start_chunk_idx
+            yield (
+                group_config,
+                group_state,
+                max(
+                    local_tokens // group_config.tokens_per_chunk,
+                    group_config.load_start_chunk(
+                        num_cached_tokens, req_status.req.num_tokens
+                    ),
+                ),
+            )
 
     def _loads_any_chunk(
         self, req_status: RequestOffloadState, num_cached_tokens: int

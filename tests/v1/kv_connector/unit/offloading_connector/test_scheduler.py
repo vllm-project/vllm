@@ -583,15 +583,22 @@ def test_chunked_local_commit_names_only_the_chunks_the_load_reads(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("blocks_per_chunk", [1, 3])
-def test_chunked_local_load_window_starts_at_the_attention_chunk(blocks_per_chunk):
+def test_chunked_local_load_starts_at_the_attention_chunk(blocks_per_chunk):
     _, new_scheduler = _chunked_local_tier(blocks_per_chunk)
-    window = new_scheduler().config.kv_group_configs[1].load_window_size_in_chunks
+    config = new_scheduler().config.kv_group_configs[1]
+
+    def chunks(num_tokens):
+        """The chunks that a hit of `num_tokens` reads."""
+        end = cdiv(num_tokens, 16 * blocks_per_chunk)
+        return list(range(config.load_start_chunk(num_tokens, 1000), end))
+
     if blocks_per_chunk == 1:
         # 64-token attention chunks over 16-token offload chunks
-        assert [window(n) for n in (64, 65, 80, 96, 127, 128)] == [0, 1, 1, 2, 4, 0]
+        assert [chunks(n) for n in (64, 65, 80, 96)] == [[], [4], [4], [4, 5]]
+        assert [chunks(n) for n in (127, 128)] == [[4, 5, 6, 7], []]
     else:
         # 48-token offload chunks: 64 and 128 fall inside a chunk
-        assert [window(n) for n in (64, 96, 128, 129, 144)] == [0, 1, 0, 1, 1]
+        assert [chunks(n) for n in (64, 96, 128, 129, 144)] == [[], [1], [], [2], [2]]
 
 
 @pytest.mark.cpu_test
@@ -7012,7 +7019,7 @@ def test_two_groups_different_block_sizes(request_runner, async_scheduling: bool
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for _maximal_prefix_lookup / _sliding_window_lookup
+# Unit tests for _maximal_prefix_lookup / _suffix_lookup
 # ---------------------------------------------------------------------------
 
 
@@ -7057,10 +7064,17 @@ def _sliding_lookup(
     """Scan `keys` with the whole-slice gap fetch a naive walk would use."""
     probe = scheduler_module._LookupProbe() if probe is None else probe
     results = {} if results is None else results
-    return sched._sliding_window_lookup(
-        keys,
-        window,
-        initial_window_size,
+
+    def load_start_chunk(num_tokens: int, _num_request_tokens: int) -> int:
+        size = window
+        if num_tokens == len(keys):
+            size = initial_window_size or window
+        return max(num_tokens - size, 0)
+
+    return sched._suffix_lookup(
+        MagicMock(),
+        scheduler_module._GroupScan(keys, 0, len(keys), len(keys)),
+        MagicMock(tokens_per_chunk=1, load_start_chunk=load_start_chunk),
         fetch_gap=lambda _: scheduler_module._ensure_results(
             sched.manager, results, keys, _EMPTY_REQ_CTX
         ),
@@ -7385,6 +7399,21 @@ class TestSlidingWindowLookup:
         )
         assert _sliding_lookup(sched, to_keys([1, 2, 3, 4]), 2) is None
 
+    @pytest.mark.parametrize(
+        ("retry", "expected"),
+        [
+            # The window [3, 4] needs the missing key 3 whatever becomes of 4.
+            (4, 2),
+            # The window [4, 5] can still be complete.
+            (5, None),
+        ],
+    )
+    def test_retry_behind_gap_defers_only_for_a_longer_hit(self, retry, expected):
+        results = dict.fromkeys([1, 2, 4, 5], LookupResult.HIT)
+        results[retry] = LookupResult.RETRY
+        sched = _make_scheduler_with_lookup(results)
+        assert _sliding_lookup(sched, to_keys(range(1, retry + 1)), 2) == expected
+
     def test_hit_pending_counts_as_hit(self):
         """HIT_PENDING counts toward the consecutive-hit streak."""
         sched = _make_scheduler_with_lookup(
@@ -7507,7 +7536,7 @@ def test_sliding_window_demand_is_store_reachable(
 ):
     """Every chunk the load path looks up must be one the store path keeps.
 
-    `is_store_reachable_swa_chunk` prunes chunks `_sliding_window_lookup` can
+    `is_store_reachable_swa_chunk` prunes chunks `_suffix_lookup` can
     never query, but the two mirror each other by hand: this pins the relation,
     where `test_is_store_reachable_swa_chunk` pins only the predicate's values.
     A looked-up key is a demanded key, since a secondary-tier hit queues a
