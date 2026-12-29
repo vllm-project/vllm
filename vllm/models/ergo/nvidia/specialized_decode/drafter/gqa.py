@@ -217,11 +217,18 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._vllm_config = vllm_config
+        self._sharded_markov = None
         # Before the KV cache groups pick their metadata builders.
         self._split_attention_layers = attention.install(self.model, vllm_config)
 
+    def prepare_sequential_sampling(self, speculator) -> None:
+        markov.prepare(speculator, self)
+
     def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
         return markov.sample_sequential(speculator, self, num_reqs, head_hidden)
+
+    # All paths honor DraftLogitsCache.row_mapping.
+    sample_sequential.supports_batch_sharded_draft_logits = True  # ty: ignore[missing-attribute]
 
     def process_weights_after_loading(self) -> None:
         """K3's `_after_loading` with this package's collectives."""

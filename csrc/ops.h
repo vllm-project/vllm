@@ -536,6 +536,17 @@ void ergo_allreduce_norm(
     int64_t local_ptr, int64_t world, int64_t rank, bool one_shot);
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_DRAFT_SAMPLER
+void ergo_draft_sampler(
+    torch::stable::Tensor const& input_ids, torch::stable::Tensor const& w1,
+    torch::stable::Tensor const& w2, torch::stable::Tensor const& base,
+    const std::vector<int64_t>& cache, torch::stable::Tensor const& request,
+    torch::stable::Tensor const& pos, torch::stable::Tensor const& temperature,
+    torch::stable::Tensor const& seeds, torch::stable::Tensor& calls,
+    torch::stable::Tensor& box, int64_t multicast,
+    torch::stable::Tensor& tokens, int64_t gpu, int64_t query_per_req);
+#endif
+
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
 void inkling2_allreduce_conv_mix(
     std::optional<torch::stable::Tensor> x,

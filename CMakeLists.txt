@@ -752,6 +752,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES VLLM_ENABLE_ERGO_KERNELS=1
   )
 
+  # Mixed-precision BF16 multiply-add.
+  optional_cuda_sources(ergo_draft_sampler
+    ARCHS 13.0: 10.0f
+    SRCS "csrc/ergo/draft_sampler.cu"
+    DEFINES VLLM_ENABLE_ERGO_DRAFT_SAMPLER=1
+  )
+
   # Inkling2's fused all-reduce uses NVLink multicast and thread-block
   # clusters. The mixes and norms of its kernels must not contract into FMAs.
   optional_cuda_sources(inkling2

@@ -350,6 +350,79 @@ def test_markov_select(tp):
     _run(_markov_select, tp)
 
 
+def _draft_sampler(rank, dev):
+    from types import SimpleNamespace
+
+    from vllm.models.ergo.nvidia.specialized_decode.drafter.markov import (
+        MarkovSampler,
+    )
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    k, vs = MarkovSampler.STEPS, MarkovSampler.VOCAB_SHARD
+    stride = k + 1
+    g = torch.Generator(device=dev).manual_seed(0)
+
+    def ints(low, high, *shape):  # sums of small integers are exact
+        return torch.randint(low, high, shape, generator=g, device=dev)
+
+    w1, w2 = (ints(-2, 3, 8 * vs, MarkovSampler.MARKOV_RANK).bfloat16() for _ in "12")
+    cache = SimpleNamespace(values=torch.zeros(6, k, 8 * vs, device=dev))
+    comm = SimpleNamespace(rank=rank, tp=8, group=dist.group.WORLD)
+    sharded = SimpleNamespace(comm=comm, device=dev, vs=vs)
+    sampler = MarkovSampler(sharded, cache, k)
+    # Reuse slots after shorter batches, including both kernel variants.
+    steps = torch.arange(k, device=dev)
+    for reqs in (2, 8, 1, 19, 5, 19, 3, 48):
+        base = ints(0, 100, reqs, k, 8 * vs).float()
+        spec = SimpleNamespace(
+            input_buffers=SimpleNamespace(
+                input_ids=ints(0, 8 * vs, reqs * stride).int()
+            ),
+            sample_idx_mapping=torch.arange(reqs, device=dev).repeat_interleave(k),
+            sample_pos=torch.arange(1, reqs * k + 1, device=dev),
+            temperature=torch.zeros(reqs, device=dev),
+            seeds=ints(1, 2**31, reqs),
+            draft_tokens=torch.zeros(reqs, k, dtype=torch.int64, device=dev),
+            num_query_per_req=stride,
+        )
+        # Exact binary scaling keeps logits comparable and makes noise count.
+        if reqs in (3, 48):
+            spec.temperature.fill_(0.5)
+            base.div_(32)
+            embed = w1 / 32
+        else:
+            embed = w1
+        shard = base[..., rank * vs :][..., :vs].contiguous()
+        sampler.run(spec, shard, embed, w2)
+        prev = spec.input_buffers.input_ids[::stride]
+        logits = torch.empty_like(base)
+        for step in range(k):
+            scores = base[:, step] + embed[prev].float() @ w2.float().T
+            prev = gumbel_sample(
+                scores,
+                spec.sample_idx_mapping[step::k],
+                spec.temperature,
+                spec.seeds,
+                spec.sample_pos[step::k] - 1,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=logits,
+                logits_cache_col=steps[step],
+            )
+            assert torch.equal(spec.draft_tokens[:, step], prev)
+        torch.accelerator.synchronize(dev)
+        dist.barrier()  # the peers have stored their logits
+        own = logits[rank::8]
+        assert torch.equal(cache.values[: len(own)], own)
+        dist.barrier()  # the next call overwrites them
+
+
+def test_draft_sampler():
+    """The fused sampler's greedy and sampled tokens, and the logits on the rank that
+    verifies each request, over calls with different request counts."""
+    _run(_draft_sampler, 8)
+
+
 def _drafter_comm(rank, dev):
     from types import SimpleNamespace
 

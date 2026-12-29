@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Ergo DSpark drafter's fused Markov sampling: K3's (`kimi_k3...drafter.
-markov`, whose kernels and replicated `FusedMarkov` it reuses) with the
-vocabulary-sharded steps over this package's `comm.DrafterComm` (BF16 or FP32
-logits) and each step's token selected by `comm.MarkovSelect`."""
+"""DSpark Markov sampling for Ergo.
+
+Use one CUDA launch for eligible TP8 batches. Otherwise use the sharded
+Triton steps with MarkovSelect or K3's replicated sampler.
+"""
 
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.linears import DraftGemm
+from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.linears import (
+    WARP_ROWS,
+    DraftGemm,
+)
 from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.markov import (
     _DRAFT_NOISE_SALT,
     NOISE_BLOCK,
@@ -24,11 +28,53 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.markov import (
     _markov_shard_step_kernel,
     why_not,
 )
+from vllm.models.kimi_k3.nvidia.specialized_decode.symm import peer_rendezvous
 from vllm.triton_utils import triton
 
 from .comm import PAIR_SENT, ROWS_CAP, LamportRows, compile_markov_select
 
 logger = init_logger(__name__)
+
+
+def prepare(spec, model):
+    """Prepare the shared head and sampler before profiling or graph capture."""
+    k = spec.num_speculative_steps
+    # Each request needs a full query block, including the anchor.
+    limit = min(spec.max_num_reqs, spec.max_num_tokens // spec.num_query_per_req)
+    head, lp = model.lm_head, model.logits_processor
+    gemm = None
+    if (
+        type(head.quant_method).__name__ == "UnquantizedEmbeddingMethod"
+        and head.weight.dtype == torch.bfloat16
+        and head.weight.dim() == 2
+        and lp.head_dtype in (None, torch.bfloat16)
+        and not lp.logits_as_input
+    ):
+        gemm = DraftGemm(head.weight)
+        for m in range(k, min(WARP_ROWS, limit * k) + 1, k):
+            gemm.prepare(m)
+    model._draft_lm_head_gemm = (head.weight, gemm)
+    # Top-k also needs the LM head, but bypasses the dense Markov kernels.
+    if spec._draft_topk is not None or why_not(spec, model, 1) is not None:
+        return
+    sharded = _build_sharded(spec, model)
+    model._sharded_markov = sharded
+
+    # The single-launch sampler is ahead-of-time CUDA. For the Triton
+    # fallbacks, exercise each specialization with inert request indices.
+    start = 1
+    if sharded is not None and sharded.sampler is not None:
+        start = MarkovSampler.MAX_REQUESTS + 1
+    seen = set()
+    for n in range(start, limit + 1):
+        shard = sharded is not None and sharded.serves(spec, n, k)
+        # Triton specializes integer arguments on equality to 1 and alignment.
+        key = (shard, n * k <= NOISE_ROWS, n == 1, n % 16 == 0)
+        if key not in seen:
+            seen.add(key)
+            sample_sequential(spec, model, n, spec.hidden_states)
+    if seen:
+        spec.draft_tokens.zero_()
 
 
 def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) -> bool:
@@ -42,11 +88,14 @@ def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) -> 
     num_sample = num_reqs * n_spec
     head = model.model.markov_head
     w1, w2 = head.markov_w1.weight, head.markov_w2.weight
-    sharded = _sharded(spec, model, w2, head_hidden.device)
+    sharded = model._sharded_markov
     if sharded is not None and sharded.serves(spec, num_reqs, n_spec):
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
         local = sharded.local_logits(model, sample_hidden)
         if local.shape[-1] == sharded.vs:
+            if sharded.sampler is not None:
+                sharded.sampler.run(spec, local, w1, w2)
+                return True
             noise = sharded.fork_noise(spec, num_reqs, n_spec)
             if noise is not None:
                 sharded.join()
@@ -82,24 +131,30 @@ def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) -> 
 
 class ShardedMarkov:
     """The vocabulary-sharded fused Markov steps of one speculator over the
-    drafter's TP mailboxes (`comm.DrafterComm`). Built eagerly (collective: two
-    small Lamport mailboxes) at the first draft outside a graph capture."""
+    drafter's TP mailboxes (`comm.DrafterComm`)."""
 
-    def __init__(self, comm, vocab, max_rows, device):
+    def __init__(self, comm, vocab, spec, w1):
+        device = w1.device
         self.comm, self.tp, self.rank = comm, comm.tp, comm.rank
         self.vocab, self.vs = vocab, vocab // comm.tp
         self.voff = self.rank * self.vs
+        self.device = device
+        self.off = False
+        self.sampler = MarkovSampler.build(self, spec, w1)
+        if self.sampler is not None:
+            # Beyond its limit, the steps also exceed the logits mailbox.
+            assert self.sampler.MAX_REQUESTS * spec.num_speculative_steps >= ROWS_CAP
+            return
         # More, smaller programs over the 1 / TP range (64 entries each: the launch
         # sweep's fastest; the per-entry math and the first-max order do not change).
         self.vb = SHARD_VB
         self.nb = triton.cdiv(self.vs, self.vb)
         # Requests per call (the per-request scratch) and sampled rows (R * k: the
         # logits gather's mailbox rows).
-        self.max_rows = min(max_rows, ROWS_CAP)
-        self.rows_cap = ROWS_CAP
-        self.calls = 0
-        self.off = False
-        self.device = device
+        self.max_rows = min(spec.max_num_reqs, ROWS_CAP)
+        self.select = compile_markov_select(
+            self.tp, self.nb, self.max_rows, spec.num_speculative_steps, device
+        )
         rows = self.max_rows
         self.out_max = torch.empty(rows, self.nb, dtype=torch.float32, device=device)
         self.out_arg = torch.empty(rows, self.nb, dtype=torch.int64, device=device)
@@ -116,11 +171,13 @@ class ShardedMarkov:
     def serves(self, spec, num_reqs, n_spec):
         if self.off:
             return False
+        if self.sampler is not None:
+            return 1 <= num_reqs <= self.sampler.MAX_REQUESTS
         rows = num_reqs * n_spec
         cache = spec.draft_logits.values
         return (
             1 <= num_reqs <= self.max_rows
-            and rows <= self.rows_cap
+            and rows <= ROWS_CAP
             and cache.dtype == self.comm.logits_dtype
             and cache.shape[-1] >= self.vocab
         )
@@ -169,8 +226,9 @@ class ShardedMarkov:
     def local_logits(self, model, hidden):
         """The lm_head shard's base logits [M, V / TP] (`draft_logits` without its
         vocabulary gather)."""
-        cached = getattr(model, "_draft_lm_head_gemm", None)
-        gemm = cached[1] if cached is not None else None
+        weight, gemm = model._draft_lm_head_gemm
+        if weight is not model.lm_head.weight:
+            gemm = None
         x = hidden.contiguous()
         if gemm is not None:
             out = torch.empty(x.shape[0], gemm.n, dtype=x.dtype, device=x.device)
@@ -185,7 +243,6 @@ class ShardedMarkov:
     def run(self, spec, num_reqs, local, w1, w2, noise):
         n_spec = local.shape[0] // num_reqs
         vs = self.vs
-        self.calls += 1
         base = local.view(num_reqs, n_spec, vs)
         final = torch.empty_like(local)
         out = final.view(num_reqs, n_spec, vs)
@@ -198,9 +255,6 @@ class ShardedMarkov:
         sample_pos = spec.sample_pos[: num_reqs * n_spec].view(num_reqs, n_spec)
         tokens = spec.draft_tokens
         grid = (triton.cdiv(num_reqs, RB), self.nb)
-        select = compile_markov_select(
-            self.tp, self.nb, self.max_rows, n_spec, self.device
-        )
         for step in range(n_spec):
             _markov_shard_step_kernel[grid](
                 self.prev,
@@ -238,7 +292,7 @@ class ShardedMarkov:
                 num_stages=2,
             )
             box, mc = self.boxes[step % 2].view()
-            select(
+            self.select(
                 self.out_max,
                 self.out_arg,
                 box,
@@ -268,32 +322,99 @@ class ShardedMarkov:
         )
 
 
-_SHARDED: dict = {}
+class MarkovSampler:
+    """All draft steps and requests in one launch (csrc/ergo/draft_sampler.cu).
+    Each rank stores its logits straight into the draft logits cache of the rank
+    that verifies the request (`DraftLogitsCache`)."""
+
+    # The kernel's sizes.
+    TP, STEPS, VOCAB_SHARD, MARKOV_RANK = 8, 8, 32768, 256
+    CLUSTERS = 32
+    # Crossover with batch-sharded sampling at TP8 on GB300 and B300, by the time of
+    # the slowest GPU.
+    MAX_REQUESTS = 48
+
+    @classmethod
+    def build(cls, sharded, spec, w1):
+        """Collective. None for shapes the kernel doesn't serve."""
+        comm, cache = sharded.comm, spec.draft_logits
+        n_spec = spec.num_speculative_steps
+        if (
+            (comm.tp, n_spec) != (cls.TP, cls.STEPS)
+            or (sharded.vs, w1.shape[1]) != (cls.VOCAB_SHARD, cls.MARKOV_RANK)
+            or comm.logits_dtype != torch.float32
+            or cache.values.dtype != torch.float32
+            or cache.values.shape[1:] != (n_spec, sharded.vocab)
+            or cache.row_mapping is None  # else every rank verifies
+            or not hasattr(torch.ops._C, "ergo_draft_sampler")
+        ):
+            return None
+        logger.info_once(
+            "DSpark Markov sampling: one launch for up to %d requests",
+            cls.MAX_REQUESTS,
+        )
+        return cls(sharded, cache, n_spec)
+
+    def __init__(self, sharded, cache, n_spec):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        comm, device = sharded.comm, sharded.device
+        self.rank, self.vs = comm.rank, sharded.vs
+        # Peers store into the cache.
+        values = symm_mem.empty(cache.values.shape, dtype=torch.float32, device=device)
+        cache.values = values.copy_(cache.values)
+        self.cache_handle = peer_rendezvous(values, comm.group)
+        # Per request slot, and on the GPU so that graph replays count too.
+        self.calls = torch.zeros(self.MAX_REQUESTS, dtype=torch.int64, device=device)
+        # One 64-bit word (two int32) per request, step, rank and cluster.
+        shape = (self.MAX_REQUESTS, n_spec, comm.tp, 2 * self.CLUSTERS)
+        self.box = LamportRows(comm.group, device, shape, 0)
+        torch.accelerator.synchronize(device)
+        torch.distributed.barrier(group=comm.group)
+
+    def run(self, spec, base, w1, w2):
+        box, multicast = self.box.view()
+        torch.ops._C.ergo_draft_sampler(
+            spec.input_buffers.input_ids,
+            w1,
+            w2[self.rank * self.vs :][: self.vs],
+            base,
+            self.cache_handle.buffer_ptrs,
+            spec.sample_idx_mapping,
+            spec.sample_pos,
+            spec.temperature,
+            spec.seeds,
+            self.calls,
+            box.view(torch.int64),
+            multicast,
+            spec.draft_tokens,
+            self.rank,
+            spec.num_query_per_req,
+        )
 
 
-def _sharded(spec, model, w2, device):
+def _build_sharded(spec, model):
     """The speculator's ShardedMarkov, or None when the sampling stays replicated:
     no drafter mailboxes (TP 1, no multicast), a head other than a plain BF16
-    vocab-parallel one (BF16 or FP32 logits), a padded or uneven vocabulary, FP64
-    Gumbel keys, or a first use under a graph capture (the mailboxes are built
-    eagerly)."""
+    vocab-parallel one (BF16 or FP32 logits), a padded or uneven vocabulary, or
+    FP64 Gumbel keys."""
     comm = getattr(model, "_drafter_comm", None)
     if comm is None:
         logger.info_once(
             "DSpark Markov sampling stays replicated: no drafter mailboxes"
         )
         return None
-    vocab = w2.shape[0]
+    markov = model.model.markov_head
+    vocab = markov.markov_w2.weight.shape[0]
     lp, head = model.logits_processor, model.lm_head
     checks = (
-        ("no drafter mailboxes", comm is None),
-        ("no logits mailbox", comm is not None and comm.logits is None),
-        ("TP 1", comm is not None and comm.tp <= 1),
+        ("no logits mailbox", comm.logits is None),
+        ("TP 1", comm.tp <= 1),
         ("FP64 Gumbel keys", bool(spec.use_fp64_gumbel)),
-        ("uneven vocabulary", comm is not None and vocab % comm.tp != 0),
-        ("vocab shard", comm is not None and vocab // comm.tp != comm.vocab_shard),
+        ("uneven vocabulary", vocab % comm.tp != 0),
+        ("vocab shard", vocab // comm.tp != comm.vocab_shard),
         ("padded vocabulary", lp.org_vocab_size != vocab),
-        ("lm_head TP", comm is not None and getattr(head, "tp_size", 1) != comm.tp),
+        ("lm_head TP", getattr(head, "tp_size", 1) != comm.tp),
         ("logits as input", bool(lp.logits_as_input)),
         (
             "head dtype",
@@ -305,32 +426,10 @@ def _sharded(spec, model, w2, device):
         if failed:
             logger.info_once("DSpark Markov sampling stays replicated: %s", reason)
             return None
-    cached = getattr(model, "_draft_lm_head_gemm", None)
-    if cached is None or cached[0] is not head.weight:
-        # draft_logits' choice: DraftGemm for a plain BF16 head with BF16 logits,
-        # else the head's GEMM.
-        plain = (
-            type(head.quant_method).__name__ == "UnquantizedEmbeddingMethod"
-            and head.weight.dim() == 2
-            and comm.logits_dtype == torch.bfloat16
-        )
-        model._draft_lm_head_gemm = (
-            head.weight,
-            DraftGemm(head.weight) if plain else None,
-        )
-    key = (device, vocab, comm.tp, comm.rank)
-    sharded = _SHARDED.get(key)
-    if sharded is None:
-        if torch.cuda.is_current_stream_capturing():
-            logger.info_once(
-                "DSpark Markov sampling stays replicated: first use in a capture"
-            )
-            return None
-        sharded = ShardedMarkov(comm, vocab, spec.max_num_reqs, device)
-        _SHARDED[key] = sharded
-        logger.info_once(
-            "DSpark Markov sampling sharded over %d ranks (%d tokens each)",
-            comm.tp,
-            sharded.vs,
-        )
+    sharded = ShardedMarkov(comm, vocab, spec, markov.markov_w1.weight)
+    logger.info_once(
+        "DSpark Markov sampling sharded over %d ranks (%d tokens each)",
+        comm.tp,
+        sharded.vs,
+    )
     return sharded

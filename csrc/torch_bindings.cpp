@@ -639,6 +639,17 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "bool one_shot) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_DRAFT_SAMPLER
+  // The DSpark drafter's sequential Markov samples.
+  // `cache` (one per GPU) and `multicast` are addresses.
+  ops.def(
+      "ergo_draft_sampler("
+      "Tensor input_ids, Tensor w1, Tensor w2, Tensor base, int[] cache, "
+      "Tensor request, Tensor pos, Tensor temperature, Tensor seeds, "
+      "Tensor! calls, Tensor! box, int multicast, Tensor! tokens, "
+      "int gpu, int query_per_req) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
   // Inkling2's MNNVL all-reduce fused with its short conv and AttnRes mix.
   ops.def(
@@ -987,6 +998,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 #endif
 #ifdef VLLM_ENABLE_ERGO_KERNELS
   ops.impl("ergo_allreduce_norm", TORCH_BOX(&ergo_allreduce_norm));
+#endif
+#ifdef VLLM_ENABLE_ERGO_DRAFT_SAMPLER
+  ops.impl("ergo_draft_sampler", TORCH_BOX(&ergo_draft_sampler));
 #endif
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
   ops.impl("inkling2_allreduce_conv_mix",

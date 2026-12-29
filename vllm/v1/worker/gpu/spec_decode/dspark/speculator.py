@@ -106,6 +106,11 @@ class DSparkSpeculator(DFlashSpeculator):
             and not hasattr(self.model, "apply_output_logit_transform")
         )
 
+        # The shared LM head and draft logits cache are both final here.
+        prepare = getattr(self.model, "prepare_sequential_sampling", None)
+        if prepare is not None and not self.context_kv_only:
+            prepare(self)
+
     def _try_enable_sharded_sequential_sampling(self) -> None:
         tp_group = get_tp_group()
         tp_size = tp_group.world_size
