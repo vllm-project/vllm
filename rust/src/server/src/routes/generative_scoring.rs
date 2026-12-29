@@ -120,6 +120,7 @@ pub async fn generative_scoring(
                 add_special_tokens: false,
                 data_parallel_rank: ctx.data_parallel_rank,
                 session_id: ctx.session_id.clone(),
+                trace_headers: ctx.trace_headers.clone(),
                 kv_hints: None,
                 reasoning_parser_kwargs: Default::default(),
                 reasoning_ended: None,

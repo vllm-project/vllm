@@ -5471,6 +5471,8 @@ dependencies = [
  "enum-as-inner",
  "expect-test",
  "futures",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "parking_lot",
  "rmp-serde",
  "serde",

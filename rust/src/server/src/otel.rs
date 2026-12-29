@@ -3,17 +3,18 @@
 
 //! OpenTelemetry trace-exporter bootstrap: a gRPC OTLP exporter (insecure by
 //! default) feeding a batch span processor on a `TracerProvider` tagged with the
-//! `vllm.*` resource attributes. No span is emitted here; this module only stands
-//! up the provider and flushes it on shutdown.
+//! `vllm.*` resource attributes. This module stands up the provider, exposes its
+//! tracer, and flushes it on shutdown.
 
 use std::borrow::Cow;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use opentelemetry::KeyValue;
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -90,6 +91,11 @@ pub(crate) fn init_tracer_provider(obs: &ObservabilityConfig) -> Result<Option<S
     opentelemetry::global::set_tracer_provider(provider.clone());
     info!(endpoint = %endpoint_url, "OpenTelemetry trace exporter initialized (gRPC)");
     Ok(Some(provider))
+}
+
+/// Return the frontend tracer backed by `provider`.
+pub(crate) fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
+    provider.tracer(INSTRUMENTING_MODULE_NAME)
 }
 
 /// Flush and shut down the provider before `deadline` (floored by `MIN_FLUSH`), so

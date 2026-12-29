@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
@@ -78,6 +78,8 @@ pub struct ResolvedRequestContext {
     pub data_parallel_rank: Option<u32>,
     pub priority: Option<i32>,
     pub session_id: Option<String>,
+    /// W3C trace context headers, when the client sent any.
+    pub trace_headers: Option<BTreeMap<String, String>>,
 }
 
 /// Return the current Unix timestamp in seconds for OpenAI response objects.
@@ -270,18 +272,30 @@ pub fn convert_logit_bias(
 }
 
 /// Extract common request metadata from HTTP headers: the external request ID
-/// (see [`resolve_request_id`]), session ID, priority, and the optional
-/// data-parallel rank used for engine routing.
+/// (see [`resolve_request_id`]), session ID, priority, W3C trace context, and
+/// the optional data-parallel rank used for engine routing.
 pub fn resolve_request_context(
     headers: &HeaderMap,
     prefix: &str,
     request_id: Option<&str>,
 ) -> Result<ResolvedRequestContext, ApiError> {
+    // Python's `TRACE_HEADERS`; a header that is not valid UTF-8 is skipped.
+    let trace_headers: BTreeMap<_, _> = ["traceparent", "tracestate"]
+        .into_iter()
+        .filter_map(|name| {
+            Some((
+                name.to_owned(),
+                headers.get(name)?.to_str().ok()?.to_owned(),
+            ))
+        })
+        .collect();
+
     Ok(ResolvedRequestContext {
         request_id: resolve_request_id(headers, prefix, request_id)?,
         data_parallel_rank: header_value(headers, "X-data-parallel-rank")?,
         priority: header_value(headers, "X-Vllm-Priority")?,
         session_id: header_value(headers, "X-Session-ID")?,
+        trace_headers: (!trace_headers.is_empty()).then_some(trace_headers),
     })
 }
 
@@ -460,6 +474,48 @@ mod tests {
         headers.insert("X-Request-Id", HeaderValue::from_static("client-req-1"));
         let id = resolve_request_id(&headers, "tokenize-", Some("body-id")).unwrap();
         assert_eq!(id, "tokenize-client-req-1");
+    }
+
+    /// W3C trace headers are copied as a lowercase-keyed map; non-UTF-8
+    /// values are skipped and an empty result stays `None`.
+    #[test]
+    fn resolve_request_context_extracts_w3c_trace_headers() {
+        let mut headers = HeaderMap::new();
+        let context = resolve_request_context(&headers, "", Some("body-id")).unwrap();
+        assert_eq!(context.trace_headers, None);
+
+        headers.insert(
+            "traceparent",
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        headers.insert("tracestate", HeaderValue::from_static("vendor=value"));
+        headers.insert("X-Other", HeaderValue::from_static("ignored"));
+        let context = resolve_request_context(&headers, "", Some("body-id")).unwrap();
+        assert_eq!(
+            context.trace_headers,
+            Some(BTreeMap::from([
+                (
+                    "traceparent".to_string(),
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+                ),
+                ("tracestate".to_string(), "vendor=value".to_string()),
+            ]))
+        );
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert("traceparent", HeaderValue::from_bytes(b"00-\xff").unwrap());
+        let context = resolve_request_context(&invalid, "", Some("body-id")).unwrap();
+        assert_eq!(context.trace_headers, None);
+
+        invalid.insert("tracestate", HeaderValue::from_static("vendor=value"));
+        let context = resolve_request_context(&invalid, "", Some("body-id")).unwrap();
+        assert_eq!(
+            context.trace_headers,
+            Some(BTreeMap::from([(
+                "tracestate".to_string(),
+                "vendor=value".to_string(),
+            )]))
+        );
     }
 
     /// A request header is absent (`None`) when missing or empty, parsed when

@@ -78,6 +78,7 @@ clap.workspace = true
 criterion.workspace = true
 expect-test.workspace = true
 opentelemetry-proto.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 prost.workspace = true
 serial_test.workspace = true
 tempfile.workspace = true

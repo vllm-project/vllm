@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use indexmap::IndexMap;
 use llm_multimodal::ImageDetail;
@@ -892,6 +892,9 @@ pub struct ChatRequest {
     /// Stable session identity shared by related requests.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// W3C trace context headers from the client.
+    #[serde(default)]
+    pub trace_headers: Option<BTreeMap<String, String>>,
     /// LoRA adapter selected for this request.
     #[serde(default)]
     pub lora_request: Option<LoraRequest>,
@@ -931,6 +934,7 @@ impl ChatRequest {
             add_special_tokens: false,
             data_parallel_rank: None,
             session_id: None,
+            trace_headers: None,
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,

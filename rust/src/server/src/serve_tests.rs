@@ -443,6 +443,7 @@ async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
         Some(&cache),
         false,
         model_name.to_string(),
+        None,
     )
     .await
     .expect("connect to the mock engine");
