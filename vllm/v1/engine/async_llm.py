@@ -330,7 +330,6 @@ class AsyncLLM(EngineClient):
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown, cleaning up the background proc and IPC."""
-        self.start_draining()
         shutdown_prometheus()
 
         if engine_core := getattr(self, "engine_core", None):

@@ -48,7 +48,8 @@ class StreamingInput:
 class EngineClient(ABC):
     """Protocol class for Clients to Engine."""
 
-    _draining: bool = False
+    draining: bool = False
+    """Whether shutdown has started, so new requests are rejected."""
 
     vllm_config: VllmConfig
     model_config: ModelConfig
@@ -78,14 +79,6 @@ class EngineClient(ABC):
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         """KV-event publisher config of each engine, keyed by DP rank."""
         return {}
-
-    @property
-    def draining(self) -> bool:
-        """Whether shutdown has started. It cannot be undone."""
-        return self._draining
-
-    def start_draining(self) -> None:
-        self._draining = True
 
     def check_admission(  # noqa: B027
         self, n: int = 1, request_id: str | None = None
