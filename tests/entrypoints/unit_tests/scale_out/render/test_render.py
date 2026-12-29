@@ -354,7 +354,8 @@ async def test_render_completion_hoists_transfer_params_for_every_prompt(
     request = CompletionRequest(
         model=MODEL_NAME,
         prompt=["a", "b"],
-        kv_transfer_params={"do_remote_prefill": True},
+        # Not a P/D leg: those are limited to a single prompt.
+        kv_transfer_params={"max_offload_tokens": 256},
         ec_transfer_params={"remote": True},
     )
 
@@ -363,7 +364,7 @@ async def test_render_completion_hoists_transfer_params_for_every_prompt(
     assert not isinstance(responses, ErrorResponse)
     assert len(responses) == 2
     for response in responses:
-        assert response.kv_transfer_params == {"do_remote_prefill": True}
+        assert response.kv_transfer_params == {"max_offload_tokens": 256}
         assert response.ec_transfer_params == {"remote": True}
         assert response.sampling_params.extra_args is None
 
