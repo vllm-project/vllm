@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
     from vllm import LLM
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
     from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
@@ -138,9 +139,14 @@ class HTTPVLLMWeightSyncClient:
         self,
         weight_version: str | None = None,
         baseline: dict[str, str] | None = None,
+        model: "WeightCheckerModel" = "target",
     ) -> None:
         """Finish the update; raise if the weights differ from `baseline`."""
-        fields = {"weight_version": weight_version, "baseline": baseline}
+        fields: dict[str, Any] = {
+            "weight_version": weight_version,
+            "baseline": baseline,
+            "model": model if model != "target" else None,
+        }
         json = {key: value for key, value in fields.items() if value is not None}
         result = self._post("finish_weight_update", json or None)
         if baseline is not None and not result["match"]:
