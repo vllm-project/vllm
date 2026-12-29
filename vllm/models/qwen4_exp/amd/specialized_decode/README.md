@@ -258,6 +258,14 @@ activations, as a routed expert does; steps of other widths and prefills keep it
 other differences from the stock path are the wide kernels' (the SwiGLU intermediate and the
 transcendentals, above).
 
+Tests, in `tests/models/qwen4_exp/amd_specialized_decode/`:
+
+- `test_one.py`: both layer kinds, a step of three layers, a prefix-cache block boundary and a
+  late workgroup, against float64 references;
+- `test_one_dispatch.py`: which deployments, models, KV caches and steps take the launches;
+- `test_layers.py`, `test_qwen4_35b_wide_steps`: three layers on vLLM's modules against a
+  float64 reference and the stock forward, and padded graphs.
+
 ### Layout
 
 ```text

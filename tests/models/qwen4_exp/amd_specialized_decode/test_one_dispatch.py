@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Which deployments, models, KV caches and steps of Qwen4-35B-A3B run on the wide
+decode's single launch (`runtime.one`), and what a step launches. The launches are
+recorded, not run: `test_one.py` runs them."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytest.importorskip("flydsl")
+pytest.importorskip("aiter")
+
+import vllm.forward_context as fc
+from vllm.config import CompilationConfig, CUDAGraphMode, VllmConfig
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.models.qwen4_exp.amd.model import (
+    Qwen4ExpForCausalLM,
+    Qwen4ExpModel,
+    Qwen4ExpSparseMoeBlock,
+)
+from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+from vllm.models.qwen4_exp.amd.specialized_decode import runtime
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode as D
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import one as R
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import MonoDecode
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import KernelAbi
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
+
+from .test_stages import _on_gfx950
+
+pytestmark = pytest.mark.skipif(
+    not _on_gfx950() or L.BLOCKS != 256, reason="the launch needs gfx950 with 256 CUs"
+)
+
+BF = torch.bfloat16
+SH = L.shard(1, L.QWEN4_35B)
+SIZES = [1, 2, 4, 8, 16, 17, 32, 64, 128, 192]
+WIDTHS = (17, 32, 64, 128)
+
+
+# --------------------------------------------------------------------------
+# a deployment, and a loaded model of three layers
+# --------------------------------------------------------------------------
+
+
+def _config(sizes=SIZES, mode=CUDAGraphMode.FULL_AND_PIECEWISE):
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            decode_cudagraph_capture_request_sizes=sizes, cudagraph_mode=mode
+        )
+    )
+    config.kernel_config.monokernel = True
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.model_config = SimpleNamespace(
+        enable_sleep_mode=False,
+        dtype=BF,
+        hf_text_config=SimpleNamespace(
+            num_hidden_layers=40,
+            **dict(zip(L.SHAPE_NAMES, L.MODELS[L.QWEN4_35B].SHAPES)),
+        ),
+    )
+    config.compilation_config.decode_cudagraph_capture_request_sizes = sizes
+    config.compilation_config.cudagraph_mode = mode
+    return config
+
+
+def _instance(cls, **attributes):
+    """A module of `cls` that has only `attributes`."""
+    module = object.__new__(cls)
+    module.__dict__.update(attributes)
+    return module
+
+
+def _w(*shape, dtype=BF):
+    return SimpleNamespace(weight=torch.empty(shape, dtype=dtype))
+
+
+def _hc():
+    return SimpleNamespace(
+        config=SimpleNamespace(rms_norm_eps=1e-6),
+        use_combine=True,
+        pad_size=SH.DOWN_ROWS - SH.LOWRANK - L.HC,
+        hc_norm=_w(SH.HC_HIDDEN),
+        input_mix_weight_down_block_inject=_w(SH.DOWN_ROWS, SH.HC_HIDDEN),
+        input_mix_weight_up=_w(SH.HC_HIDDEN, SH.LOWRANK),
+    )
+
+
+def _mlp():
+    ri, hidden = SH.RI, SH.HIDDEN
+    experts = SimpleNamespace(
+        quant_method=SimpleNamespace(mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4)
+    )
+    for name, *shape in (
+        ("w13_weight", 2 * ri, hidden // 2),
+        ("w13_weight_scale", 2 * ri, hidden // 32),
+        ("w2_weight", hidden, ri // 2),
+        ("w2_weight_scale", hidden, ri // 32),
+    ):
+        setattr(experts, name, torch.empty(SH.EXPERTS, *shape, dtype=torch.uint8))
+    experts.w13_weight.is_shuffled = True
+    return _instance(
+        Qwen4ExpSparseMoeBlock,
+        gate=_w(SH.EXPERTS, hidden),
+        shared_expert_gate=_w(1, hidden),
+        shared_expert=SimpleNamespace(
+            gate_up_proj=_w(2 * ri, hidden), down_proj=_w(hidden, ri)
+        ),
+        experts=SimpleNamespace(routed_experts=experts),
+    )
+
+
+def _gdn(i: int):
+    conv = _w(SH.CONV_DIM, 1, L.CONV_TAPS)
+    conv.bias = None
+    norm = _w(L.GDN_DV)
+    norm.eps, norm.activation = 1e-6, "sigmoid"
+    norm.group_size, norm.norm_before_gate = None, True
+    return SimpleNamespace(
+        prefix=f"layers.{i}.linear_attn",
+        disable_tp_for_ba_proj=False,
+        qkvz_layout="flat",
+        activation="silu",
+        beta_scale=1.0,
+        in_proj_qkvz=_w(SH.QKVZ, SH.HIDDEN),
+        in_proj_ba=_w(SH.BA, SH.HIDDEN),
+        out_proj=_w(SH.HIDDEN, SH.VALUE_DIM),
+        conv1d=conv,
+        norm=norm,
+        A_log=torch.empty(SH.NV),
+        dt_bias=torch.empty(SH.NV, dtype=BF),
+        kv_cache=[],
+    )
+
+
+def _attention(calls: list):
+    def run_qsa(x, positions, q, k, v, out, *, qkv, gate, index_qk):
+        calls.append(("qsa", x, qkv, index_qk, out, gate))
+
+    return _instance(
+        Qwen4ExpQSAAttention,
+        num_heads=SH.QSA_CORE // L.QSA_DIM,
+        head_dim=L.QSA_DIM,
+        attn_output_gate=True,
+        use_fused_qsa_prepare=True,
+        qkv_proj=_w(SH.QKV, SH.HIDDEN),
+        o_proj=_w(SH.HIDDEN, SH.QSA_CORE),
+        indexer=SimpleNamespace(index_qk_proj=_w(qsa.IX, SH.HIDDEN)),
+        _run_qsa=run_qsa,
+    )
+
+
+class _Model(SimpleNamespace):
+    """`Qwen4ExpModel` of a GDN layer, a GDN layer behind a PLE block and a QSA
+    layer; its own forward gives "stock"."""
+
+    mono_forward = Qwen4ExpModel.mono_forward
+
+    def __init__(self):
+        self.calls: list = []  # the launches of a step and vLLM's parts, in order
+        layers = []
+        for i, kind in enumerate(("linear_attention",) * 2 + ("indexed_attention",)):
+            layer = SimpleNamespace(
+                layer_type=kind,
+                layer_idx=i,
+                ple=None,
+                mlp=_mlp(),
+                attn_hyper_connection=_hc(),
+                mlp_hyper_connection=_hc(),
+            )
+            if kind == "linear_attention":
+                layer.linear_attn = _gdn(i)
+            else:
+                layer.self_attn = _attention(self.calls)
+            layers.append(layer)
+        layers[1].ple = lambda state, *args, full_rows: self._call("ple", state + 1)
+        super().__init__(
+            layers=layers,
+            start_layer=0,
+            end_layer=3,
+            embed_tokens=_w(8, SH.HIDDEN),
+            embed_input_ids=lambda ids: torch.ones(len(ids), SH.HIDDEN, dtype=BF),
+            hyper_connection_mixer=SimpleNamespace(
+                use_combine=False, mix=lambda state: (state, "one", None)
+            ),
+        )
+        # 16 requests at most, as `MonoDecode.build` sets it without MTP
+        self.mono = _instance(
+            MonoDecode,
+            model=self,
+            L=1,
+            max_reqs=16,
+            full=False,
+            runner=object(),
+            groups=[[0, 1]],
+            forward=lambda *args: "mono",
+        )
+
+    def _call(self, name, out):
+        self.calls.append((name,))
+        return out
+
+    def __call__(self, *args, **kwargs):
+        return "stock"
+
+    def bind(self, slots=5, ssm_dtype=torch.float32):
+        """What vLLM does at a KV cache."""
+        for layer in self.layers[:2]:
+            layer.linear_attn.kv_cache = [
+                torch.zeros(slots, L.CONV_TAPS - 1, SH.CONV_DIM, dtype=BF),
+                torch.zeros(slots, SH.NV, L.GDN_DV, L.GDN_DK, dtype=ssm_dtype),
+            ]
+
+
+def one_rank(monkeypatch):
+    group = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
+    monkeypatch.setattr(D, "get_tp_group", lambda: group)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """The model, with every launch and its arguments in `model.calls`."""
+    model = _Model()
+
+    def run(abi, launch, values):
+        kind = "one" if abi is one.ABI else "squares"
+        model.calls.append((kind, launch, values))
+
+    monkeypatch.setattr(KernelAbi, "run", run)
+    monkeypatch.setattr(KernelAbi, "compile_only", lambda abi, launch: None)
+    monkeypatch.setattr(one, "build", lambda key: key)
+    monkeypatch.setattr(squares, "build", lambda key: key)
+    monkeypatch.setattr(
+        R, "shared_expert_mxfp4", lambda e: [torch.empty(1) for _ in range(4)]
+    )
+    one_rank(monkeypatch)
+    return model
+
+
+CONFIG = runtime.DecodeConfig(WIDTHS, L.QWEN4_35B)
+
+
+@pytest.fixture
+def lm(model):
+    """`Qwen4ExpForCausalLM` over the model, with a KV cache bound."""
+    lm = _instance(Qwen4ExpForCausalLM, model=model)
+    lm.__dict__.update(specialized_decode_config=CONFIG, specialized_decode=None)
+    model.bind()
+    lm.build_specialized_decode()
+    lm.specialized_decode.bind_caches()
+    return lm
+
+
+STATES = torch.arange(1, 193, dtype=torch.int32)
+
+
+@pytest.fixture
+def step(monkeypatch, lm):
+    """Runs a step's forward: `step(rows, **metadata fields)`."""
+
+    def run(rows, mode=CUDAGraphMode.FULL, is_padding=None, **fields):
+        md = dict(
+            num_prefills=0,
+            num_decodes=rows,
+            num_spec_decodes=0,
+            spec_sequence_masks=None,
+            non_spec_state_indices_tensor=STATES[:rows],
+        )
+        md = SimpleNamespace(**(md | fields))
+        ctx = SimpleNamespace(
+            attn_metadata={f"layers.{i}.linear_attn": md for i in range(2)},
+            cudagraph_runtime_mode=mode,
+            is_padding=is_padding,
+        )
+        monkeypatch.setattr(fc, "_forward_context", ctx)
+        lm.model.calls.clear()
+        ids = torch.zeros(rows, dtype=torch.int64)
+        out = lm.forward(ids, ids.expand(3, -1))
+        return out if isinstance(out, str) else "one"
+
+    return run
+
+
+# --------------------------------------------------------------------------
+# deployments, models and KV caches
+# --------------------------------------------------------------------------
+
+
+def _log(monkeypatch, level):
+    lines: list[str] = []
+    for module in (runtime, R):
+        monkeypatch.setattr(
+            module.logger, level, lambda text, *args: lines.append(text % args)
+        )
+    return lines
+
+
+def test_config_takes_the_wide_decode_graphs(monkeypatch):
+    """The widths are the FULL decode graphs of more rows than `runtime.mono`
+    takes; a 192-row one stays vLLM's. Another model is `runtime.mono`'s to
+    refuse, so nothing is logged."""
+    lines = _log(monkeypatch, "info")
+    config = _config()
+    assert runtime.specialized_decode_config(config) == CONFIG
+    config.model_config.hf_text_config.num_experts = 128
+    assert runtime.specialized_decode_config(config) is None
+    assert not lines
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("mtp", "speculative decoding"),
+        ("bf16 state", "GDN cache dtypes"),
+        ("sleep", "sleep mode"),
+        ("narrow", "no FULL decode graph of 17-128 requests"),
+        ("piecewise", "PIECEWISE-only CUDA graphs"),
+        ("no warm-up", "without a warm-up"),
+    ],
+)
+def test_config_falls_back(monkeypatch, change, reason):
+    """A deployment that `runtime.mono` may serve but the wide steps do not is
+    logged, not refused."""
+    config = _config(SIZES[:5] if change == "narrow" else SIZES)
+    if change == "mtp":
+        config.speculative_config = SimpleNamespace(method="mtp")
+    elif change == "bf16 state":
+        config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    elif change == "sleep":
+        config.model_config.enable_sleep_mode = True
+    elif change == "piecewise":
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+    elif change == "no warm-up":
+        monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
+    lines = _log(monkeypatch, "info")
+    assert runtime.specialized_decode_config(config) is None
+    (line,) = lines
+    assert reason in line and "more than 16 rows run vLLM's decode" in line
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("bf16 experts", "routed experts on None"),
+        ("fused", "the shared expert fused (layers 1)"),
+        ("fp4 projection", "in_proj_qkvz"),
+        ("odd", "3 launches a step"),
+    ],
+)
+def test_model_falls_back(monkeypatch, model, change, reason):
+    """A loaded model the launches cannot read leaves every step as it was."""
+    layer = model.layers[1]
+    if change == "bf16 experts":
+        layer.mlp.experts.routed_experts.quant_method.mxfp4_backend = None
+    elif change == "fused":
+        layer.mlp.shared_expert = None
+    elif change == "fp4 projection":
+        layer.linear_attn.in_proj_qkvz = _w(SH.QKVZ, SH.HIDDEN // 2, dtype=torch.uint8)
+    else:
+        del model.layers[0]
+        model.end_layer = 2
+    lines = _log(monkeypatch, "warning")
+    assert R.build(model, CONFIG) is None
+    assert reason in lines[0]
+
+
+def test_cache_falls_back(monkeypatch, lm, step):
+    """A GDN state the launches cannot update does too, and the next cache is
+    looked at again."""
+    lines = _log(monkeypatch, "warning")
+    lm.model.bind(ssm_dtype=BF)
+    lm.specialized_decode.bind_caches()
+    assert "recurrent state torch.bfloat16" in lines[0]
+    assert step(32) == "stock"
+    lm.model.bind()
+    lm.specialized_decode.bind_caches()
+    assert step(32) == "one"
+
+
+# --------------------------------------------------------------------------
+# steps
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rows, fields, taker",
+    [
+        (1, {}, "mono"),
+        (16, {}, "mono"),
+        (17, {}, "one"),
+        (128, {}, "one"),
+        (128, dict(num_decodes=100), "one"),  # a graph's padding rows
+        (24, {}, "stock"),  # no graph of this width
+        (129, {}, "stock"),
+        (192, {}, "stock"),
+        (32, dict(num_prefills=1, num_decodes=31), "stock"),
+        (32, dict(mode=CUDAGraphMode.PIECEWISE), "stock"),
+        (32, dict(num_decodes=0, num_spec_decodes=8), "stock"),
+        (32, dict(non_spec_state_indices_tensor=STATES[:64:2]), "stock"),
+    ],
+)
+def test_which_steps(step, rows, fields, taker):
+    assert step(rows, **fields) == taker
+
+
+def _entries(table) -> dict:
+    return dict(zip(one.TABLE, table.tolist()))
+
+
+def test_launches_of_a_step(lm, step):
+    """The launches around vLLM's parts, their layers and barrier slots, and the
+    layers' pointers."""
+    step(32)
+    la, layers, calls = lm.specialized_decode.launch, lm.model.layers, lm.model.calls
+    names = ["squares", "one", "ple", "squares", "one", "one", "qsa", "one"]
+    assert [c[0] for c in calls] == names
+    assert [c[2]["starts"] for c in calls if c[0] == "squares"] == [True, False]
+    launches = [c for c in calls if c[0] == "one"]
+    assert {c[1] for c in launches} == {one.Build(L.QWEN4_35B, 32, SH.RI)}
+    args = [c[2] for c in launches]
+    assert [(a["layer"], a["which"]) for a in args] == [
+        (0, one.GDN),
+        (1, one.GDN),
+        (2, one.FRONT),
+        (2, one.BACK),
+    ]
+    assert [a["sync"] for a in args] == [*la.slots] * 2
+    assert all({a["sync"], a["sync_next"]} == {*la.slots} for a in args)
+    _, x, qkv, index_qk, out, gate = calls[6]
+    for i, a in enumerate(args):
+        layer, at = layers[a["layer"]], _entries(a["table"])
+        ex = layer.mlp.experts.routed_experts
+        want = {
+            "state": la.state,
+            "x": x,
+            "a_norm": layer.attn_hyper_connection.hc_norm.weight,
+            "m_up": layer.mlp_hyper_connection.input_mix_weight_up.weight,
+            "w13": ex.w13_weight,
+            "w2s": ex.w2_weight_scale,
+        }
+        if i < 2:
+            gdn = layer.linear_attn
+            conv, ssm = gdn.kv_cache
+            want |= {
+                "w_qkvz": gdn.in_proj_qkvz.weight,
+                "w_out": gdn.out_proj.weight,
+                "st_idx": STATES,
+                "conv_state": conv,
+                "ssm": ssm,
+            }
+            strides = conv.stride(0), ssm.stride(0)
+            assert (at["conv_stride"], at["ssm_stride"]) == strides
+        else:
+            want |= {
+                "w_ix": layer.self_attn.indexer.index_qk_proj.weight,
+                "w_out": layer.self_attn.o_proj.weight,
+                "qkv_out": qkv,
+                "ix_out": index_qk,
+                "attn": out,
+                "gate": gate,
+            }
+        assert {n: at[n] for n in want} == {n: v.data_ptr() for n, v in want.items()}
+        assert at["alarm"] == 0
+
+
+def test_a_graph_s_warmup_runs_both(lm, step):
+    """The PIECEWISE graph of the size captures vLLM's forward, which has to have
+    run in the warm-up as well."""
+    padding = torch.ones(32, dtype=torch.bool)
+    assert step(32, mode=CUDAGraphMode.NONE, is_padding=padding) == "stock"
+    assert any(c[0] == "one" for c in lm.model.calls)
+    padding[0] = False
+    assert step(32, mode=CUDAGraphMode.NONE, is_padding=padding) == "one"
+
+
+def test_a_capture_needs_its_warmup(monkeypatch, lm, step):
+    """The tables of pointers are written in the warm-up, for every width."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="captured without its warm-up"):
+        step(32)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    step(64)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert step(32) == "one"
+
+
+def test_a_grown_cache_keeps_its_tables(lm, step):
+    """An extensible KV cache re-binds its views at the same addresses with the
+    final block count; the graphs captured before that go on. Another cache gets
+    tables of its own."""
+
+    def tables():
+        step(32)
+        return [c[2]["table"] for c in lm.model.calls if c[0] == "one"]
+
+    old = tables()
+    for layer in lm.model.layers[:2]:
+        gdn = layer.linear_attn
+        gdn.kv_cache = [state[:3] for state in gdn.kv_cache]
+    assert all(a is b for a, b in zip(tables(), old))
+    lm.model.bind()
+    lm.specialized_decode.bind_caches()
+    new = tables()
+    ssm = lm.model.layers[1].linear_attn.kv_cache[1]
+    assert _entries(new[1])["ssm"] == ssm.data_ptr() != _entries(old[1])["ssm"]
+
+
+def test_weights_are_not_reloaded(lm):
+    with pytest.raises(RuntimeError, match="Qwen4-35B-A3B.*does not support reloading"):
+        lm.load_weights([])

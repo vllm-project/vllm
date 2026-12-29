@@ -2075,12 +2075,13 @@ def test_give_up_records_decode():
         RECORD_WORDS,
         SITE_FOLD,
         SITE_GRID,
+        UNKNOWN_LAYER,
         decode_records,
         describe_records,
         launch_id,
     )
 
-    words = [0] * (4 * RECORD_WORDS)
+    words = [0] * (5 * RECORD_WORDS)
     words[0] = 1
     words[2 * RECORD_WORDS : 3 * RECORD_WORDS] = [
         *(1, SITE_GRID, 8, 12, 1, 900, 7, launch_id("gdn", 16)),
@@ -2090,14 +2091,19 @@ def test_give_up_records_decode():
         *(1, SITE_FOLD, 3, 5, 2, 800, 7, launch_id("qsa_back", 1)),
         *(0, 0, 0, 0),
     ]
+    words[4 * RECORD_WORDS :] = [
+        *(1, SITE_FOLD, 1, 2, 3, 950, UNKNOWN_LAYER, launch_id("one", 64)),
+        *(0, 0, 0, 0),
+    ]
     records = decode_records(words)
-    assert [r["cta"] for r in records] == [2, 1]
+    assert [r["cta"] for r in records] == [2, 1, 3]
     assert (records[0]["site"], records[0]["launch"]) == ("fold", "qsa_back s1")
     assert records[1]["stripes_behind"] == [3, 40]
     text = describe_records(records)
     assert "CTA 2 at fold, layer 7 (qsa_back s1): seen 3, waited for 5" in text
     assert "CTA 1 at grid barrier, layer 7 (gdn s16)" in text
     assert "stripes behind [3, 40]" in text
+    assert "CTA 3 at fold, layer unknown (one s64): seen 1, waited for 2" in text
 
 
 def test_grid_barrier_give_up_records_the_wait():
@@ -2185,6 +2191,60 @@ def test_grid_barrier_give_up_records_the_wait():
         assert (r["site"], r["layer"], r["launch"]) == ("grid barrier", 7, "gdn s4")
         assert r["target"] == PER_STRIPE
         assert r["stripes_behind"] == [stripe]
+
+
+COUNTERS = "fold counters"
+
+
+@pytest.mark.parametrize(
+    "first, second, barrier, shared",
+    [
+        ((COUNTERS, 0, 4), (COUNTERS, 3, 4), False, f"words 3 to 3 of {COUNTERS}"),
+        ((COUNTERS, 0, 4), (COUNTERS, 4, 4), False, None),
+        ((COUNTERS, 0, 4), (COUNTERS, 3, 4), True, None),
+        (("a", 0, 64), ("a", 0, 32), False, "words 0 to 31 of their partials"),
+        (("a", 0, 64), ("b", 0, 64), False, None),
+    ],
+)
+def test_folds_of_a_phase_share_no_words(monkeypatch, first, second, barrier, shared):
+    """Two folds with no grid barrier between them that share a counter or a word of
+    their partials (at `a` or `b`) fail the build."""
+    from contextlib import nullcontext
+
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr.typing import Int64
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
+        Grid,
+        grid_sync,
+    )
+
+    default_stream = fx.Stream(None)
+
+    @fx.struct
+    class Smem:
+        word: fx.Array[fx.Int32, 4, 16]
+
+    @flyc.kernel(name="t_claims", known_block_size=[64, 1, 1])
+    def kern(sync: Int64, a: Int64, b: Int64):
+        sm = fx.SharedAllocator().allocate(Smem).peek()
+        at = (fx.thread_idx.x, fx.block_idx.x, *[sync] * 4, fx.Int64(0))
+        g = Grid(*at, sm.word.ptr)
+        partials = dict(a=a, b=b)
+        g.claim(partials.get(first[0], COUNTERS), *first[1:])
+        if fx.const_expr(barrier):
+            grid_sync(g)
+        g.claim(partials.get(second[0], COUNTERS), *second[1:])
+
+    @flyc.jit
+    def launch(sync: Int64, a: Int64, b: Int64, stream: fx.Stream = default_stream):
+        kern(sync, a, b).launch(grid=(1,), block=(64,), stream=stream)
+
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    refused = pytest.raises(ValueError, match=shared) if shared else nullcontext()
+    with refused:
+        launch(0, 0, 0, torch.cuda.current_stream())
 
 
 @pytest.mark.parametrize(
