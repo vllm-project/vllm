@@ -104,6 +104,7 @@ logger = init_logger(__name__)
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    num_kv_holding_streaming_input: int = 0
 
     def __init__(
         self,
@@ -286,8 +287,12 @@ class Scheduler(SchedulerInterface):
         self._num_preempted_reqs = 0
 
         # Counter for requests waiting for streaming input. Used to calculate
-        # number of unfinished requests
+        # number of unfinished requests. `num_kv_holding_streaming_input`
+        # tracks only those still holding KV blocks and a model-runner slot
+        # (in `kv_holding_waiting`), excluding sessions preempted before a
+        # stale async stop delivered their turn end.
         self.num_waiting_for_streaming_input: int = 0
+        self.num_kv_holding_streaming_input: int = 0
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
 
@@ -1215,9 +1220,10 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
-                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-                # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) that
+                # still hold KV blocks are not in `running` but still hold a
+                # model-runner request slot.
+                num_running = len(self.running) + self.num_kv_holding_streaming_input
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -2240,6 +2246,8 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+            if self._holds_kv_blocks(session):
+                self.num_kv_holding_streaming_input -= 1
         session.status = RequestStatus.WAITING
         self._refresh_queued_workload(session)
 
@@ -3255,9 +3263,10 @@ class Scheduler(SchedulerInterface):
     @staticmethod
     def _holds_kv_blocks(request: Request) -> bool:
         # Whether a request currently has kv blocks allocated.
-        # While always the case when status is WAITING_FOR_REMOTE_KVS
-        # or WAITING_FOR_STREAMING_REQ, there are such cases where it's
-        # WAITING or PREEMPTED.
+        # True for WAITING_FOR_REMOTE_KVS, for non-preempted
+        # WAITING_FOR_STREAMING_REQ sessions, and for WAITING/PREEMPTED
+        # requests with computed tokens. A resumable session preempted before
+        # an in-flight async stop has num_computed_tokens == 0 and holds no KV.
         return (
             request.num_computed_tokens > 0
             # num_computed_tokens is reset to 0 if kv transfer fails for requests in
@@ -3376,6 +3385,8 @@ class Scheduler(SchedulerInterface):
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
+        if self._holds_kv_blocks(request):
+            self.num_kv_holding_streaming_input += 1
         return False
 
     def _update_request_with_output(
@@ -3655,6 +3666,8 @@ class Scheduler(SchedulerInterface):
             else:
                 if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
                     self.num_waiting_for_streaming_input -= 1
+                    if self._holds_kv_blocks(request):
+                        self.num_kv_holding_streaming_input -= 1
                 waiting_requests_to_remove.append(request)
 
         # Remove all requests from queues at once for better efficiency
@@ -3811,8 +3824,11 @@ class Scheduler(SchedulerInterface):
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
-            num_waiting = len(self.kv_holding_waiting)
-        num_waiting -= self.num_waiting_for_streaming_input
+            num_waiting = (
+                len(self.kv_holding_waiting) - self.num_kv_holding_streaming_input
+            )
+        else:
+            num_waiting -= self.num_waiting_for_streaming_input
         return num_waiting + num_running
 
     def has_finished_requests(self) -> bool:
