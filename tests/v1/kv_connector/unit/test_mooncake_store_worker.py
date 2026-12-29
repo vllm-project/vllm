@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import ctypes
 import itertools
 import json
 import logging
@@ -13,12 +14,13 @@ import types
 from collections import Counter
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from transformers import OPTConfig
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
@@ -35,6 +37,7 @@ from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
     create_model_runner_output,
+    create_vllm_config,
     gdn_spec,
 )
 from vllm.distributed import mooncake_store
@@ -82,7 +85,6 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    KVCacheBlock,
     maybe_convert_block_hash,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -479,6 +481,7 @@ def _make_vllm_config(
             rank=rank,
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
+            max_dcp_size=decode_context_parallel_size,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
         ),
@@ -2216,7 +2219,7 @@ def test_wait_for_save_retires_preempted_attempt_before_queueing():
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), {"req-a"})
     meta.add_request(live)
 
-    with patch.object(torch.cuda, "Event"):
+    with patch.object(torch, "Event"):
         w.wait_for_save(meta)
     w.get_finished(set(), meta)
 
@@ -3715,6 +3718,41 @@ def _layout_keys(layout) -> list[str]:
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_rank_local_component_transfer(pp_stage_worker, ratio):
+    """Restoring an indexer must leave the other layer and page gaps intact."""
+    w = pp_stage_worker(1, 0, {"store_pp_size": 2})
+    w.store.register_buffer.return_value = 0
+    raw = torch.arange(10 * ratio * 16, dtype=torch.uint8).view(-1, 16)
+    caches = {
+        "model.layers.0.self_attn.attn": (raw[:, :8],),
+        "model.layers.1.self_attn.attn": [
+            raw[:, 8:12],
+            raw[:, 12:14].view(torch.float16),
+        ],
+    }
+    _register_with_mocked_threads(w, caches)
+    w.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
+
+    layout = w.token_dbs[0].store_layout
+    addrs, sizes, _ = layout.prepare_values([(0, 16), (16, 32)], [3, 1], [1, 1])
+    assert sum(sizes[0]) == sum(sizes[1]) == 6 * ratio
+    expected = raw.clone().view(10, ratio, 16)
+    expected[1, :, 8:14] = expected[3, :, 8:14]
+    for src, dst, size in zip(*addrs, sizes[0], strict=True):
+        ctypes.memmove(dst, src, size)
+    assert torch.equal(raw, expected.view_as(raw))
+
+
+@pytest.mark.cpu_test
+def test_sharded_store_rejects_components(pp_stage_worker):
+    w = pp_stage_worker(1, 0, {"store_tp_size": 2}, num_layers=1)
+    with pytest.raises(ValueError, match="rank-local"):
+        w.register_kv_caches({"model.layers.0.self_attn.attn": (torch.zeros(10, 4),)})
+    w.store.register_buffer.assert_not_called()
+
+
+@pytest.mark.cpu_test
 def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
     """Keys name the layers each object holds. Without store_pp_size, a stage
     stores its own layers as one object, as with store_pp_size set to the
@@ -4837,7 +4875,7 @@ def _auto_set_ready_event(*args, **kwargs):
 
 def _register_with_mocked_threads(
     worker: mooncake_store_worker.MooncakeStoreWorker,
-    kv_caches: dict[str, torch.Tensor],
+    kv_caches: "mooncake_store_worker.KVCacheMapping",
 ) -> None:
     """Call register_kv_caches with the I/O transfer threads mocked out."""
     prefix = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker."
@@ -5014,7 +5052,9 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             prefix_match_unit=prefix_match_unit,
         ),
         parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp_world_size, world_size=dcp_world_size
+            decode_context_parallel_size=dcp_world_size,
+            max_dcp_size=dcp_world_size,
+            world_size=dcp_world_size,
         ),
     )
     with patch(
@@ -5085,7 +5125,9 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         cache_config=SimpleNamespace(
             block_size=32, enable_prefix_caching=True, prefix_match_unit=8
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, max_dcp_size=1, world_size=1
+        ),
     )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
@@ -5866,7 +5908,7 @@ def test_putting_consumer_queues_decode_save():
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
     meta.add_request(req)
 
-    with patch.object(torch.cuda, "Event") as event_cls:
+    with patch.object(torch, "Event") as event_cls:
         event = event_cls.return_value
         w.wait_for_save(meta)
 
@@ -6311,6 +6353,115 @@ def _make_config(**overrides):
     return worker.MooncakeStoreConfig(**base)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("via_env", [False, True])
+def test_config_load_preserves_subclass(tmp_path, monkeypatch, via_env):
+    @dataclass
+    class CustomConfig(mooncake_store.MooncakeStoreConfig):
+        extension: str = "plugin"
+
+    path = _write_mooncake_config(tmp_path, _p2p_store_config())
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", path)
+    config = (
+        CustomConfig.load_from_config() if via_env else CustomConfig.from_file(path)
+    )
+    assert isinstance(config, CustomConfig)
+    assert config.extension == "plugin"
+    assert config.global_segment_size == 4 * 1024**3
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "mode,segment,expected_size",
+    [
+        ("embedded", None, 4 * 1024**3),
+        ("embedded", "512MB", 512 * 1024**2),
+        ("standalone-store", "0", 0),
+    ],
+)
+def test_config_environment_overrides(
+    tmp_path, monkeypatch, mode, segment, expected_size
+):
+    monkeypatch.delenv("MOONCAKE_MASTER", raising=False)
+    monkeypatch.delenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", raising=False)
+    path = _write_mooncake_config(tmp_path, _p2p_store_config(mode=mode))
+    if segment is not None:
+        monkeypatch.setenv("MOONCAKE_MASTER", "store.example:50051")
+        monkeypatch.setenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", segment)
+    config = mooncake_store.MooncakeStoreConfig.from_file(path)
+    assert config.master_server_address == (
+        "store.example:50051" if segment is not None else "10.0.0.7:50051"
+    )
+    assert config.global_segment_size == expected_size
+    assert config.local_buffer_size == 64 * 1024**2
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "segment,error", [("0", "embedded mode requires"), ("invalid", "Invalid format")]
+)
+def test_config_environment_override_validation(tmp_path, monkeypatch, segment, error):
+    path = _write_mooncake_config(tmp_path, _p2p_store_config())
+    monkeypatch.setenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", segment)
+    with pytest.raises(ValueError, match=error):
+        mooncake_store.MooncakeStoreConfig.from_file(path)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reuse_engine", [False, True])
+def test_worker_setup_hook_preserves_transport(tmp_path, monkeypatch, reuse_engine):
+    class CustomWorker(worker.MooncakeStoreWorker):
+        def _setup_store(self, config):
+            self.store = MagicMock(wraps=self.store)
+            super()._setup_store(replace(config, local_buffer_size=128 * 1024**2))
+
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch)
+    monkeypatch.delenv("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", raising=False)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(tmp_path, _p2p_store_config(protocol="tcp")),
+    )
+    engine = MagicMock()
+    inner_engine = engine.get_engine.return_value
+    if reuse_engine:
+        transfer_engine_registry.register_shared_transfer_engine(
+            engine=engine, hostname="10.9.8.7", rpc_port=16000, protocol="rdma"
+        )
+    OPTConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        ffn_dim=128,
+        word_embed_proj_dim=64,
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model=str(tmp_path),
+        kv_connector="MooncakeStoreConnector",
+        kv_connector_extra_config={
+            "cache_prefix": "",
+            "reuse_pd_transfer_engine": reuse_engine,
+        },
+    )
+    store_worker = CustomWorker(config, _make_kv_cache_config(num_kv_heads=4))
+    assert store_worker.store is not store
+    assert store_worker.store_service.store is store_worker.store
+    assert store.setup.call_args.args == (
+        "10.9.8.7:16000" if reuse_engine else "10.0.0.7",
+        "" if reuse_engine else "P2PHANDSHAKE",
+        4 * 1024**3,
+        128 * 1024**2,
+        "rdma" if reuse_engine else "tcp",
+        "" if reuse_engine else "mlx5_0",
+        "10.0.0.7:50051",
+    )
+    assert store.setup.call_args.kwargs == (
+        {"engine": inner_engine} if reuse_engine else {}
+    )
+
+
 def test_config_defaults_to_embedded():
     """A JSON without explicit mode parses as embedded with 4 GiB segment."""
     cfg = _make_config()
@@ -6524,7 +6675,7 @@ def test_topology_embedded_cpu_only(tmp_path, monkeypatch):
 
 def _create_store_client_for_tenant_test(consumer):
     if consumer == "ec":
-        from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
+        from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (  # noqa: E501
             create_mooncake_embedding_store_client,
         )
 
@@ -6745,16 +6896,14 @@ def _blocked_sdk(
             future.result(timeout=5)
 
 
-def _parked_load() -> tuple[
-    Scheduler, Request, int, list[KVCacheBlock], SchedulerOutput
-]:
+def _parked_load() -> tuple[Scheduler, Request, int, list[int], SchedulerOutput]:
     scheduler = create_scheduler(num_blocks=16, use_kv_connector=mock_kv(32, True))
     scheduler.recompute_kv_load_failures = True
     (request,) = create_requests(1, num_tokens=64, req_ids=["load"])
     scheduler.add_request(request)
-    free_before = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    free_before = scheduler.kv_cache_manager.get_num_free_blocks()
     output = scheduler.schedule()
-    blocks = list(scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0])
+    blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[0]
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     return scheduler, request, free_before, blocks, output
 
@@ -6768,7 +6917,6 @@ def test_failed_get_frees_hbm_and_request_recomputes(
 ):
     monkeypatch.setattr(current_platform, "device_type", "cpu")
     scheduler, request, free_before, old_blocks, output = _parked_load()
-    pool = scheduler.kv_cache_manager.block_pool
     store = MagicMock()
     if failure == "exception":
         store.batch_get_into_multi_buffers.side_effect = RuntimeError("unavailable")
@@ -6776,7 +6924,7 @@ def test_failed_get_frees_hbm_and_request_recomputes(
         store.batch_get_into_multi_buffers.return_value = [-900, -900]
     receiver = _make_store_recving_thread(store, is_hma_required=request_level_errors)
     load = _make_load_req(request.request_id, [b"h0", b"h1"], token_len=32)
-    load.block_ids = ([block.block_id for block in old_blocks],)
+    load.block_ids = (old_blocks,)
     if failure == "planning_error":
         monkeypatch.setattr(
             receiver.coord,
@@ -6793,7 +6941,10 @@ def test_failed_get_frees_hbm_and_request_recomputes(
     )
     combined = aggregator.aggregate([first_rank, create_model_runner_output([])])
     scheduler.update_from_output(output, combined)
-    assert all(block.ref_cnt > 0 for block in old_blocks)
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(block) > 0
+        for block in old_blocks
+    )
     waiting_output = scheduler.schedule()
     combined = aggregator.aggregate(
         [
@@ -6806,8 +6957,11 @@ def test_failed_get_frees_hbm_and_request_recomputes(
     assert scheduler.connector is not None
     assert scheduler._handle_blocked_waiting_request(request)
     assert request.status == RequestStatus.WAITING
-    assert all(block.ref_cnt == 0 for block in old_blocks)
-    assert pool.get_num_free_blocks() == free_before
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(block) == 0
+        for block in old_blocks
+    )
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before
     retried = scheduler.schedule()
     assert request.status == RequestStatus.RUNNING
     assert retried.num_scheduled_tokens[request.request_id] == 64
@@ -6823,7 +6977,7 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
     store = MagicMock()
     receiver = _make_store_recving_thread(store)
     load = _make_load_req(request.request_id, [b"h0", b"h1"], token_len=32)
-    load.block_ids = ([block.block_id for block in blocks],)
+    load.block_ids = (blocks,)
     with _blocked_sdk(
         store,
         "batch_get_into_multi_buffers",
@@ -6831,7 +6985,10 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
         lambda: receiver._handle_request(load),
     ):
         scheduler.finish_requests([request.request_id], RequestStatus.FINISHED_ABORTED)
-        assert all(block.ref_cnt > 0 for block in blocks)
+        assert all(
+            scheduler.kv_cache_manager.get_block_ref_count(block) > 0
+            for block in blocks
+        )
         assert receiver.get_and_clear_finished_requests() == set()
     scheduler.update_from_output(
         output,
@@ -6842,8 +6999,10 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
             invalid_block_ids=receiver.get_and_clear_block_ids_with_load_errors(),
         ),
     )
-    assert all(block.ref_cnt == 0 for block in blocks)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(block) == 0 for block in blocks
+    )
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before
 
 
 @pytest.fixture
@@ -6929,17 +7088,23 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         window_sharded=False,
         mixed_full=False,
         mla=True,
+        model_dcp=None,
     ):
+        model_dcp = model_dcp or dcp
         world_size = tp * pcp
         monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
         monkeypatch.setattr(
             torch.distributed, "get_world_size", lambda *args: world_size
         )
         dcp_order = [p * tp + t for t in range(tp) for p in range(pcp)]
+
+        def dcp_ranks(size):
+            return [sorted(dcp_order[i : i + size]) for i in range(0, world_size, size)]
+
         rank_sets = {
             "tp": [list(range(p * tp, (p + 1) * tp)) for p in range(pcp)],
             "pcp": [[p * tp + t for p in range(pcp)] for t in range(tp)],
-            "dcp": [sorted(dcp_order[i : i + dcp]) for i in range(0, world_size, dcp)],
+            "dcp": dcp_ranks(dcp),
             "pp": [[i] for i in range(world_size)],
             "world": [list(range(world_size))],
         }
@@ -6986,7 +7151,8 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
             parallel_config=ParallelConfig(
                 tensor_parallel_size=tp,
                 prefill_context_parallel_size=pcp,
-                decode_context_parallel_size=dcp,
+                decode_context_parallel_size=model_dcp,
+                decode_context_parallel_group_sizes={"indexer": dcp},
                 cp_kv_cache_interleave_size=interleave,
                 rank=rank,
                 distributed_executor_backend="mp",
@@ -7173,6 +7339,19 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
                 key.rsplit("@", 1)[0]
                 for key in rank.store.batch_is_exist.call_args.args[0]
             } == expected
+
+
+def test_indexer_only_dcp_keys_follow_cache_sharding(mla_store_worker_factory):
+    """Keys follow each cache's own sharding, not the model-wide DCP size."""
+
+    def layout(rank, model_dcp):
+        w = mla_store_worker_factory(4, 1, 4, rank, model_dcp=model_dcp)
+        keys = [db.store_layout.key_for(0, BlockHash(b"h" * 32)) for db in w.token_dbs]
+        return keys, [db.chunk_size for db in w.token_dbs]
+
+    ranks = [layout(rank, model_dcp=1) for rank in range(4)]
+    assert ranks == [layout(rank, model_dcp=4) for rank in range(4)]
+    assert [len(set(keys)) for keys in zip(*(keys for keys, _ in ranks))] == [4, 1]
 
 
 @pytest.mark.parametrize(
