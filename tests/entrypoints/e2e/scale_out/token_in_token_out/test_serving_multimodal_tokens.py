@@ -508,6 +508,22 @@ async def _render_image_prompt(client, *data_urls: str) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_generate_rejects_empty_mm_hash(client, test_image):
+    valid = await _render_image_prompt(client, encode_image_url(test_image))
+    valid["sampling_params"] = {"max_tokens": 1, "temperature": 0}
+    features = {**valid["features"], "mm_hashes": {"image": [""]}}
+    for stream in (False, True):
+        rejected = await client.post(
+            GEN_ENDPOINT, json={**valid, "features": features, "stream": stream}
+        )
+        assert rejected.status_code == 400, rejected.text
+
+    response = await client.post(GEN_ENDPOINT, json=valid)
+    response.raise_for_status()
+    assert response.json()["choices"][0]["token_ids"]
+
+
+@pytest.mark.asyncio
 async def test_content_parts_generates_tokens(client, test_image):
     """Unexpanded prompt + content_parts must expand exactly like /render."""
     data_url = encode_image_url(test_image, format="PNG")
