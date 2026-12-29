@@ -53,7 +53,7 @@ Create a file named `nginx_conf/nginx.conf`. Note that you can add as many serve
 
 ```bash
 cd $vllm_root
-docker build -f docker/Dockerfile . --tag vllm
+docker build -f docker/Dockerfile . --target vllm-openai --tag vllm
 ```
 
 If you are behind proxy, you can pass the proxy settings to the docker build command as shown below:
@@ -62,6 +62,7 @@ If you are behind proxy, you can pass the proxy settings to the docker build com
 cd $vllm_root
 docker build \
     -f docker/Dockerfile . \
+    --target vllm-openai \
     --tag vllm \
     --build-arg http_proxy=$http_proxy \
     --build-arg https_proxy=$https_proxy

@@ -239,6 +239,8 @@ def get_nixl_compatibility_factors(
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
     }
+    if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
+        factors["cache_dtype_per_layer"] = per_layer
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
@@ -353,6 +355,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # Push mode (P side): prompt blocks (and their transfer_id) whose last
+        # prefill chunk runs this step, pushed once that step's forward
+        # completes.
+        self.push_armed_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
 
     def _add_new_req(
         self,

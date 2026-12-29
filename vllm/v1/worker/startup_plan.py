@@ -41,9 +41,12 @@ PLAN_SCHEMA_VERSION = 2
 
 def _pp_transport_in_use(worker: "Worker") -> str:
     from vllm.distributed.pp_transport.copy_engine import CopyEngineTransport
+    from vllm.distributed.pp_transport.mori_io import MoriIOTransport
 
     if isinstance(worker._pp_transport, CopyEngineTransport):
         return "copy_engine"
+    if isinstance(worker._pp_transport, MoriIOTransport):
+        return "mori_io"
     return "nccl"
 
 

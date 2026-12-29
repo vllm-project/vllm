@@ -102,10 +102,15 @@ impl MultimodalModelInfo {
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
-        // keeps the spec's per-grid synthetic stamps, and a spec without
-        // a media-aware hook ignores this entirely.
+        // gets synthetic stamps, from its effective rate where the spec
+        // reads it, and a spec without a media-aware hook ignores this
+        // entirely.
         let media = [MediaItemInfo {
             video_sampling: clip.sampling.clone(),
+            video_sample_fps: Some(clip.sample_fps),
+            video_frame_count: Some(
+                clip.rgb_video().map_or(clip.frames.len(), |rgb| rgb.frames.len()),
+            ),
         }];
         let mut clip_replacements = support.spec.prompt_replacements_with_media(
             &self.context,
@@ -206,7 +211,8 @@ fn build_video_item(
 
     let mut data = MmKwargsItem::new();
     for (key, tensor) in tensors {
-        let keep_on_cpu = support.spec.keep_on_cpu_keys.contains(&key);
+        let model_key = support.spec.renamed_metadata.get(&key).cloned();
+        let keep_on_cpu = model_key.is_some() || support.spec.keep_on_cpu_keys.contains(&key);
         let (value, field) = match support.spec.field_layout_for(&key) {
             Some(FieldLayout::Batched) => (
                 tensor.batched_wire_value_at(0)?,
@@ -239,7 +245,7 @@ fn build_video_item(
         };
 
         data.insert(
-            key,
+            model_key.unwrap_or(key),
             MmFieldElem {
                 data: Some(value),
                 field,
@@ -252,6 +258,7 @@ fn build_video_item(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -260,7 +267,7 @@ mod tests {
     use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
 
     use super::super::tests::{
-        QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, qwen3_vl_info, qwen3_vl_tokenizer,
+        QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, qwen3_vl_info, qwen3_vl_tokenizer, test_info,
     };
     use super::super::{MultimodalConfigFiles, MultimodalModelInfo};
     use super::*;
@@ -341,11 +348,11 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("malformed video preprocessor config should fail"),
         };
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::Multimodal(message)
                 if message.contains(&format!("failed to parse {}", video_config_path.display()))
-        ));
+        );
     }
 
     #[test]
@@ -377,24 +384,64 @@ mod tests {
         .unwrap();
 
         let primary = &item.data[VIDEO_PRIMARY_KEY];
-        assert!(matches!(
+        assert_matches!(
             &primary.field,
             MmField::Flat(MmFlatField { slices, dim: 0, .. })
                 if matches!(
                     slices.as_slice(),
                     [MmSlice::Slice(SliceSpec { start: Some(0), stop: Some(6), step: None })]
                 )
-        ));
+        );
 
         // Batched metadata drops its singleton batch axis per item.
         let grid = &item.data["video_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(_)));
+        assert_matches!(&grid.field, MmField::Batched(_));
         let MmKwargValue::Tensor(grid_tensor) = grid.data.as_ref().unwrap() else {
             panic!("expected tensor value for video_grid_thw");
         };
         assert_eq!(grid_tensor.shape, vec![3]);
 
         assert_eq!(item.mm_hash, "<hash>");
+    }
+
+    /// Qwen2.5-VL reads the seconds per temporal grid as `second_per_grid_ts`.
+    /// Qwen2-VL shares its processor but must not get them: its model would
+    /// scale the temporal positions, which Python leaves alone.
+    #[test]
+    fn seconds_per_grid_reach_qwen2_5_vl_but_not_qwen2_vl() {
+        for (model_type, sent) in [("qwen2_5_vl", true), ("qwen2_vl", false)] {
+            let config = serde_json::json!({
+                "model_type": model_type,
+                "image_token_id": QWEN3_IMAGE_PAD_ID,
+                "video_token_id": QWEN3_VIDEO_PAD_ID,
+            });
+            let info = test_info(model_type, config, qwen3_vl_tokenizer());
+            let support = info.video.as_ref().unwrap();
+            let frames = vec![image::DynamicImage::new_rgb8(56, 56); 4];
+            let clip = VideoClipOptions {
+                sample_fps: 1.6,
+                max_long_side_pixel: None,
+            };
+            let preprocessed = support.processor.preprocess_video(&frames, &clip).unwrap();
+            let item =
+                build_video_item(support, preprocessed, "<hash>".into(), ModelDtype::Float32)
+                    .unwrap();
+
+            let seconds = item.data.get("second_per_grid_ts");
+            assert_eq!(seconds.is_some(), sent, "{model_type}");
+            assert_eq!(item.data.contains_key("video_second_per_grid"), !sent);
+            if let Some(seconds) = seconds {
+                assert_matches!(&seconds.field, MmField::Batched(field) if field.keep_on_cpu);
+                let Some(MmKwargValue::Tensor(tensor)) = &seconds.data else {
+                    panic!("second_per_grid_ts should be a tensor");
+                };
+                assert!(tensor.shape.is_empty());
+                assert_eq!(
+                    tensor.data.as_raw_view().unwrap()[..],
+                    1.25_f32.to_ne_bytes()
+                );
+            }
+        }
     }
 
     /// GLM-5.3-Flash stamps each temporal group with the whole second of its
@@ -495,17 +542,17 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = VideoClip::new_rgb_with_sample_fps(
+        let mut clip = VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "<hash>".to_string(),
-            1.0,
         )
         .with_sampling(Some(VideoSamplingInfo {
             source_fps: 30.0,
             frame_indices: vec![0, 30, 60, 90],
         }));
+        clip.sample_fps = 1.0;
         // The same clip as decoded image frames, the decoder's last fallback.
         let image_clip = VideoClip::new_with_sample_fps(
             clip.materialized_frames().unwrap().into_owned(),
@@ -549,8 +596,11 @@ mod tests {
             .data
             .as_raw_view()
             .unwrap()
-            .chunks_exact(8)
-            .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
+            .as_chunks()
+            .0
+            .iter()
+            .copied()
+            .map(i64::from_ne_bytes)
             .collect::<Vec<_>>();
         assert_eq!(indices, [0, 30, 60, 90]);
 

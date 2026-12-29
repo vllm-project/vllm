@@ -2243,7 +2243,7 @@ def _packed_ipc_engine(monkeypatch, bufs: list[torch.Tensor]):
 
     monkeypatch.setattr(packed_mod, "rebuild_cuda_tensor", lambda *a: bufs[a[0]])
     monkeypatch.setattr(reload_mod, "start_reload", lambda model: None)
-    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args: None)
+    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args, **kwargs: None)
     model = MagicMock(spec=torch.nn.Module)
     model.load_weights = MagicMock()
     engine = IPCWeightTransferEngine(
@@ -2477,6 +2477,11 @@ class TestTrainerClients:
         with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
             client.finish_weight_update(baseline=baseline)
         assert captured["json"] == {"baseline": baseline}
+
+        draft_baseline = {"draft:dp0:pp0:pcp0:tp0:w": "0" * 64}
+        with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
+            client.finish_weight_update(baseline=draft_baseline, model="draft")
+        assert captured["json"] == {"baseline": draft_baseline, "model": "draft"}
 
 
 class TestTrainerManagedPause:
@@ -3679,7 +3684,7 @@ def mx_worker(mx_client, monkeypatch):
     worker.weight_transfer_engine = _make_modelexpress_engine()
     worker.vllm_config = worker.weight_transfer_engine.vllm_config
     worker._weight_update_active = False
-    worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
