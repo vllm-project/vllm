@@ -1242,6 +1242,7 @@ class GroupCoordinator:
         self._reap_completed_isends()
         handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
 
+        device_ops: list[torch.distributed.P2POp] = []
         sent_tensors: list[torch.Tensor] = []
         for key, tensor in zip(tensor_keys, tensor_list):
             if tensor.numel() == 0:
@@ -1252,14 +1253,24 @@ class GroupCoordinator:
             ):
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            handle = torch.distributed.isend(
-                tensor, dst=self.ranks[dst], group=comm_group
-            )
+            if tensor.is_cpu:
+                handles.append(
+                    torch.distributed.isend(
+                        tensor, dst=self.ranks[dst], group=metadata_group
+                    )
+                )
+            else:
+                device_ops.append(
+                    torch.distributed.P2POp(
+                        torch.distributed.isend, tensor, self.ranks[dst], group
+                    )
+                )
             if tensor.is_cuda:
                 tensor.record_stream(torch.cuda.current_stream(tensor.device))
-            handles.append(handle)
             sent_tensors.append(tensor)
+
+        if device_ops:
+            handles.extend(torch.distributed.batch_isend_irecv(device_ops))
 
         # Self-retain for fire-and-forget callers: keep the handles and
         # the source tensors alive until the sends complete (reaped
@@ -1349,6 +1360,7 @@ class GroupCoordinator:
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
         postprocess: list[Callable[[], None]] = []
+        device_ops: list[torch.distributed.P2POp] = []
 
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -1366,11 +1378,6 @@ class GroupCoordinator:
                     slice_tensor = full_tensor.reshape(all_gather_size, -1)[
                         all_gather_rank
                     ]
-                    comm_group = metadata_group if slice_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        slice_tensor, src=self.ranks[src], group=comm_group
-                    )
-                    handles.append(handle)
 
                     def _postprocess(
                         key: str = key,
@@ -1386,14 +1393,25 @@ class GroupCoordinator:
                     postprocess.append(_postprocess)
                     tensor_dict[key] = slice_tensor
                 else:
-                    comm_group = metadata_group if full_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        full_tensor, src=self.ranks[src], group=comm_group
-                    )
-                    handles.append(handle)
                     tensor_dict[key] = full_tensor
+                tensor = tensor_dict[key]
+                if tensor.is_cpu:
+                    handles.append(
+                        torch.distributed.irecv(
+                            tensor, src=self.ranks[src], group=metadata_group
+                        )
+                    )
+                else:
+                    device_ops.append(
+                        torch.distributed.P2POp(
+                            torch.distributed.irecv, tensor, self.ranks[src], group
+                        )
+                    )
             else:
                 tensor_dict[key] = value
+
+        if device_ops:
+            handles.extend(torch.distributed.batch_isend_irecv(device_ops))
 
         return tensor_dict, handles, postprocess
 
@@ -2461,6 +2479,12 @@ def initialize_model_parallel(
     _PP = init_model_parallel_group(
         group_ranks, get_world_group().local_rank, backend, group_name="pp"
     )
+    if _PP.world_size > 1 and _PP.device.type != "cpu":
+        # Batched P2P uses the full-group communicator, even when only two
+        # adjacent stages participate. Initialize it collectively first.
+        torch.distributed.all_reduce(
+            torch.zeros(1, device=_PP.device), group=_PP.device_group
+        )
 
     # Build one PP group per rank for `single_pp_stage()`.
     global _PP_SINGLE_STAGE, _PP_BROADCAST

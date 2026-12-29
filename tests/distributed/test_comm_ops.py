@@ -17,6 +17,7 @@ import torch
 from vllm.distributed import (
     broadcast_tensor_dict,
     get_pp_group,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
@@ -240,23 +241,46 @@ def send_recv_tensor_dict_test_worker(
         "e": {"a": 1, "b": 2},
         # empty tensor
         "f": torch.tensor([], dtype=torch.float32, device=device),
+        "residual": torch.arange(8, device=device) + rank % tp_size,
+        **{
+            f"small_{i}": torch.full((2,), i, dtype=torch.bfloat16, device=device)
+            for i in range(16)
+        },
     }
 
-    if not get_pp_group().is_first_rank:
-        recv_dict = get_pp_group().recv_tensor_dict()
-
-    if not get_pp_group().is_last_rank:
-        get_pp_group().send_tensor_dict(test_dict)
-
-    if not get_pp_group().is_first_rank:
-        assert recv_dict is not None
-        assert len(recv_dict) == len(test_dict)
-        torch.testing.assert_close(recv_dict["a"], test_dict["a"])
-        torch.testing.assert_close(recv_dict["b"], test_dict["b"])
-        assert recv_dict["c"] == test_dict["c"]
-        assert recv_dict["d"] == test_dict["d"]
-        assert recv_dict["e"] == test_dict["e"]
-        torch.testing.assert_close(recv_dict["f"], test_dict["f"])
+    pp = get_pp_group()
+    for all_gather_group in (None, get_tp_group()):
+        kwargs: dict[str, Any] = {
+            "all_gather_group": all_gather_group,
+            "all_gather_tensors": {"residual": False, "b": False},
+        }
+        for async_op in (False, True):
+            for payload in (test_dict, {"empty": test_dict["f"]}, {"meta": 1}):
+                if not pp.is_first_rank:
+                    if async_op:
+                        received, handles, postprocess = pp.irecv_tensor_dict(**kwargs)
+                        for handle in handles:
+                            handle.wait()
+                        for fn in postprocess:
+                            fn()
+                    else:
+                        received = pp.recv_tensor_dict(**kwargs)
+                    assert received is not None
+                    assert received.keys() == payload.keys()
+                    for key, value in payload.items():
+                        if isinstance(value, torch.Tensor):
+                            torch.testing.assert_close(
+                                received[key], value, rtol=0, atol=0
+                            )
+                        else:
+                            assert received[key] == value
+                if not pp.is_last_rank:
+                    if async_op:
+                        handles = pp.isend_tensor_dict(payload, **kwargs)
+                        for handle in handles:
+                            handle.wait()
+                    else:
+                        pp.send_tensor_dict(payload, **kwargs)
 
 
 @ray.remote(num_gpus=1, max_calls=1)
