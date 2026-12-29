@@ -60,11 +60,10 @@ class DecoderReplayLayers:
     first replay layer's SWA metadata, built with the batch's window starts.
     `has_early_aux` tells whether layers before the replay layers capture aux
     hidden states, which the forward holds across the replay layers.
-    `finalize`, if given, takes a replay batch's per-row `(hidden_states,
-    pre_mix)` outputs and returns the model's final hidden states for those
-    rows, or None to leave them to the model: the final collapse and norm then
-    run on the replay rows only, and the call returns `(final hidden states,
-    None, *rest)` (eager replay batches only).
+    `finalize` takes the replay rows' hidden states and pre-mix plus the
+    original token count. It may return None to leave finalization to the
+    model. Otherwise the call returns `(final hidden states, None, *rest)`.
+    A graph break must make the same choice at capture and replay.
     """
 
     def __init__(
@@ -75,7 +74,7 @@ class DecoderReplayLayers:
         metadata_prefixes: set[str],
         first_swa_prefix: str,
         has_early_aux: Callable[[], bool] = lambda: False,
-        finalize: Callable[[torch.Tensor, torch.Tensor], torch.Tensor | None]
+        finalize: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor | None]
         | None = None,
     ) -> None:
         self.window = window
@@ -90,7 +89,7 @@ class DecoderReplayLayers:
         # Set by the model state with replay graphs: PIECEWISE model graphs of
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
-        self._break_outputs: list[torch.Tensor] | None = None
+        self._break_outputs: list[torch.Tensor | None] | None = None
 
     def __call__(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
@@ -122,13 +121,25 @@ class DecoderReplayLayers:
     ) -> tuple[torch.Tensor, ...]:
         """A graph break: the outputs land in fixed buffers the next segment reads."""
         outputs = self._run(hidden_states, *states)
+        if self.replay_batch is None and self.finalize is not None:
+            # Capture runs the full batch. Match the layout of compact replay.
+            final = self.finalize(outputs[0], outputs[1], outputs[0].shape[0])
+            if final is not None:
+                outputs = (final, None, *outputs[2:])
         if self._break_outputs is None:
             # Sized by the first call: the largest model graph is captured first.
-            self._break_outputs = [torch.empty_like(out) for out in outputs]
-        return tuple(
-            buf[: out.shape[0]].copy_(out)
-            for buf, out in zip(self._break_outputs, outputs)
-        )
+            self._break_outputs = [
+                None if out is None else torch.empty_like(out) for out in outputs
+            ]
+        result = []
+        for buf, out in zip(self._break_outputs, outputs, strict=True):
+            if out is None:
+                assert buf is None
+                result.append(None)
+            else:
+                assert buf is not None
+                result.append(buf[: out.shape[0]].copy_(out))
+        return tuple(result)
 
     def _run(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
@@ -160,15 +171,17 @@ class DecoderReplayLayers:
                 else:
                     row_outputs = self.run_layers(*row_inputs)
         num_rows = rows.numel()
-        if self.finalize is not None and not in_piecewise_cudagraph():
-            final = self.finalize(row_outputs[0][:num_rows], row_outputs[1][:num_rows])
+        num_tokens = hidden_states.shape[0]
+        if self.finalize is not None:
+            final = self.finalize(
+                row_outputs[0][:num_rows], row_outputs[1][:num_rows], num_tokens
+            )
             if final is not None:
                 row_outputs = (final, None, *row_outputs[2:])
         # The trimmed rows' outputs stay zero; nothing reads them: the sampler
         # reads each request's last row, which a replay batch keeps, and a
         # sliding-window drafter's context K/V of the other rows lies outside its
         # window (`ModelState.draft_context_rows`).
-        num_tokens = hidden_states.shape[0]
         return tuple(
             None
             if out is None

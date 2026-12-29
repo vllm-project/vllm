@@ -3,6 +3,7 @@
 """DecoderReplayLayers runs the replay layers on the forward's replay batch."""
 
 from contextlib import contextmanager
+from functools import partial
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,6 +18,8 @@ from vllm.forward_context import (
     get_forward_context,
     override_forward_context,
 )
+from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -24,6 +27,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.deepseek_v41.nvidia.model import finalize_replay_rows
 from vllm.v1.worker.gpu import cudagraph_utils
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -47,7 +51,7 @@ def _context(metadata):
 
 def _set_replay_batch(layers, rows, metadata):
     layers.replay_batch = ReplayBatch(
-        torch.tensor(rows, device=DEVICE),
+        torch.tensor(rows, dtype=torch.long, device=DEVICE),
         ForwardContext(no_compile_layers={}, attn_metadata=metadata, slot_mapping={}),
     )
 
@@ -101,6 +105,33 @@ def test_run_gathers_states():
     assert outputs[0][1:173].abs().sum() == 0
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("keep", [0, 128, 300])
+def test_finalize_replay_before_scatter(default_vllm_config, keep):
+    """Collapse only the replay rows, keeping aux states and zero-filled gaps."""
+    width = 5120
+    rng = torch.Generator(device=DEVICE).manual_seed(0)
+    streams = torch.randn(
+        NUM_TOKENS, 4, width, generator=rng, device=DEVICE, dtype=torch.bfloat16
+    )
+    mix = torch.randn(NUM_TOKENS, 4, generator=rng, device=DEVICE)
+    norm = RMSNorm(width, dtype=streams.dtype, enforce_enable=True).to(DEVICE)
+
+    def run_layers(x, pre):
+        return x, pre, x.mean(dim=1)
+
+    layers = DecoderReplayLayers(WINDOW, run_layers, lambda *_: None, set(), "swa")
+    _set_replay_batch(layers, range(NUM_TOKENS - keep, NUM_TOKENS), {})
+    layers.replay_batch.num_padded = 320
+    full, pre, expected_aux = layers(streams, mix)
+    expected = norm(hc_collapse_triton(full, pre))
+    layers.finalize = partial(finalize_replay_rows, norm)
+    actual, pre, aux = layers(streams, mix)
+    assert pre is None
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(aux, expected_aux, rtol=0, atol=0)
+
+
 def test_parts_run_in_order_under_their_contexts():
     """A replay batch with parts: each part's rows run under its own forward
     context, in order, and the outputs land on the batch's rows."""
@@ -131,7 +162,8 @@ def test_parts_run_in_order_under_their_contexts():
 
 
 @pytest.mark.parametrize("declines", [False, True])
-def test_finalize_runs_on_the_replay_rows(declines):
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_finalize_runs_on_the_replay_rows(declines, piecewise):
     """`finalize` turns the replay rows' (hidden states, pre_mix) into the final
     hidden states before the scatter; a declined finalize keeps the outputs."""
     seen = []
@@ -139,7 +171,8 @@ def test_finalize_runs_on_the_replay_rows(declines):
     def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
         return residual, pre_mix, hidden_states
 
-    def finalize(hidden_states, pre_mix):
+    def finalize(hidden_states, pre_mix, num_tokens):
+        assert num_tokens == NUM_TOKENS
         seen.append(hidden_states.shape[0])
         return None if declines else hidden_states.sum(1) * pre_mix.sum(1, True)
 
@@ -147,9 +180,19 @@ def test_finalize_runs_on_the_replay_rows(declines):
         WINDOW, run_layers, MagicMock(), set(), "swa", finalize=finalize
     )
     states = _states(NUM_TOKENS)
-    _set_replay_batch(layers, REPLAY_ROWS, object())
-    with override_forward_context(_context(object())):
+    context = _graph_context(NUM_TOKENS) if piecewise else _context(object())
+    with override_forward_context(context):
+        if piecewise:
+            # Capture without a replay batch, then replay into the same buffers.
+            layers.trim_threshold = WINDOW + 1
+            captured = layers(*states)
+            assert (captured[1] is None) == (not declines)
+            assert seen.pop() == NUM_TOKENS
+        _set_replay_batch(layers, REPLAY_ROWS, object())
         outputs = layers(*states)
+        if piecewise:
+            assert outputs[0].data_ptr() == captured[0].data_ptr()
+            assert outputs[2].data_ptr() == captured[2].data_ptr()
 
     rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
     residual, pre_mix, aux = states[-1], states[3], states[0]
