@@ -5,11 +5,15 @@
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
+from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.compiler.kernel_function import CompilationContext
+
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 
 from .decode import launch_dot
 from .encode import launch_batch, launch_encode, launch_metadata, launch_reduce
@@ -18,7 +22,7 @@ from .panel import launch_panel
 from .routing import launch_routing
 from .selector import MAX_TOKENS, Direct, Panel, SplitK, select
 from .split_k import launch_split_k
-from .workspace import views
+from .workspace import Geometry, views, workspace_size
 
 # Calling a FlyDSL JIT launcher directly retraces it even on an artifact
 # cache hit. Keep compiled functions alive for the lifetime of captured graphs.
@@ -34,12 +38,16 @@ def _run(launcher, *args):
         else arg
         for arg in args[:-1]
     )
-    key = (launcher, args[0].device, signature)
+    device = args[0].device
+    if args[0].is_meta:
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+    key = (launcher, device, signature)
     compiled = _executables.get(key)
     if compiled is None:
         compiled = flyc.compile(launcher, *args, compile_only=True)
         _executables[key] = compiled
-    compiled(*args)
+    if not args[0].is_meta:
+        compiled(*args)
 
 
 def _chunk(
@@ -266,3 +274,59 @@ def moe_nvfp4(
                 activation,
                 stream,
             )
+
+
+class _WarmupKey(NamedTuple):
+    geometry: Geometry
+    activation: tuple[str, float, float]
+    device_id: int
+    tokens: int
+
+
+class _Rdna4Nvfp4Warmup(VllmJitKernel[_WarmupKey]):
+    """Trace each specialization once with meta tensors, without launching."""
+
+    def get_warmup_keys(
+        self,
+        geometry: Geometry,
+        activation: tuple[str, float, float],
+        device_id: int,
+        max_tokens: int,
+    ) -> list[_WarmupKey]:
+        # Selection changes at the log midpoint of each bucket, while the
+        # routing scan capacity changes immediately after each power of two.
+        # One representative on either side covers both kinds of change.
+        limit = min(max_tokens, MAX_TOKENS)
+        if limit <= 0:
+            return []
+        sizes = {limit}
+        for power in range(limit.bit_length()):
+            size = 1 << power
+            sizes.add(size)
+            if size < limit:
+                sizes.add(size + 1)
+        return [_WarmupKey(geometry, activation, device_id, m) for m in sorted(sizes)]
+
+    def compile(self, compile_key: _WarmupKey) -> None:
+        geometry, act, device_id, m = compile_key
+        h, i, e, top_k = geometry
+        empty = partial(torch.empty, device="meta")
+        with torch.accelerator.device_index(device_id):
+            _chunk(
+                empty(m, h, dtype=torch.bfloat16),
+                empty(e, 2 * i, h // 2, dtype=torch.uint8),
+                empty(e, h, i // 2, dtype=torch.uint8),
+                empty(e, 2 * i, h // 16, dtype=torch.uint8),
+                empty(e, h, i // 16, dtype=torch.uint8),
+                empty(e, dtype=torch.float32),
+                empty(e, dtype=torch.float32),
+                empty(m, top_k, dtype=torch.float32),
+                empty(m, top_k, dtype=torch.int32),
+                empty(m, h, dtype=torch.bfloat16),
+                empty(workspace_size(m, geometry), dtype=torch.bfloat16),
+                act,
+                fx.Stream(None),
+            )
+
+
+warmup = _Rdna4Nvfp4Warmup()

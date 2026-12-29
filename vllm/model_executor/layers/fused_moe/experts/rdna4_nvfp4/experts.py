@@ -165,6 +165,23 @@ class Rdna4FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
                     f"Invalid packed NVFP4 {name} weights or scales for FlyDSL"
                 )
 
+        if layer.w13_weight.is_cuda:
+            from .launch import warmup
+
+            warmup.register_warmup(
+                geometry=(h, i, e, self.moe_config.experts_per_token),
+                activation=self._activation_key(self.moe_config.activation),
+                device_id=layer.w13_weight.device.index,
+                max_tokens=self.moe_config.max_num_tokens,
+            )
+
+    def _activation_key(self, activation: MoEActivation) -> tuple[str, float, float]:
+        return (
+            activation.value,
+            float(self.activation_config.activation_situ_beta or 0),
+            float(self.activation_config.activation_situ_linear_beta or 0),
+        )
+
     def apply(
         self,
         output: torch.Tensor,
@@ -202,9 +219,5 @@ class Rdna4FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
             topk_ids.int().contiguous(),
             output,
             workspace2,
-            (
-                activation.value,
-                float(self.activation_config.activation_situ_beta or 0),
-                float(self.activation_config.activation_situ_linear_beta or 0),
-            ),
+            self._activation_key(activation),
         )

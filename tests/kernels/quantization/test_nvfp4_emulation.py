@@ -967,6 +967,46 @@ def test_rdna4_nvfp4_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
             ModelOptNvFp4FusedMoE(modelopt, moe)
 
 
+@pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
+@torch.inference_mode()
+def test_rdna4_nvfp4_warmed_silu() -> None:
+    """Exercise a warmed dot and grouped panel at a BF16 rounding boundary."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.launch import (
+        moe_nvfp4,
+        warmup,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.workspace import (
+        workspace_size,
+    )
+
+    geometry = (2048, 768, 128, 8)
+    h, i, e, top = geometry
+    act = ("silu", 0.0, 0.0)
+    # Nine tokens use the eight-token panel with a larger routing capacity.
+    warmup.warmup(geometry, act, torch.accelerator.current_device_index(), 9)
+    x = torch.zeros(9, h, dtype=torch.bfloat16, device="cuda")
+    x[:, 0] = x[:, 16] = 1
+    w1 = x.new_zeros((e, 2 * i, h // 2), dtype=torch.uint8)
+    w2 = x.new_zeros((e, h, i // 2), dtype=torch.uint8)
+    s1 = x.new_ones((e, 2 * i, h // 16), dtype=torch.float8_e4m3fn)
+    s2 = x.new_ones((e, h, i // 16), dtype=torch.float8_e4m3fn)
+    g = x.new_ones((e,), dtype=torch.float32)
+    # E2M1 low nibbles +1, -1 with different K16 scales give 6 - 1/16.
+    w1[0, 0, 0], w1[0, 0, 8] = 0x02, 0x0A
+    s1[0, 0, 0], s1[0, 0, 1] = 6, 1 / 16
+    w1[0, i, 0] = w2[0, 0, 0] = 0x02
+    weights = x.new_ones((9, top), dtype=torch.float32)
+    ids = x.new_full((9, top), -1, dtype=torch.int32)
+    ids[:, 0] = 0
+    scratch = x.new_empty(workspace_size(9, geometry))
+    expected = torch.zeros_like(x)
+    expected[:, 0] = 5.9375 / (1 + math.exp(-5.9375))
+    for m in (1, 9):
+        out = torch.empty_like(x[:m])
+        moe_nvfp4(x[:m], w1, w2, s1, s2, g, g, weights[:m], ids[:m], out, scratch, act)
+        torch.testing.assert_close(out, expected[:m], atol=0, rtol=0)
+
+
 def _rdna4_reference(x, weights, ids, w1, w2, s1, s2, g1, g2, activation):
     """Dequantize active experts and round both GEMM inputs to FP8 per row."""
 

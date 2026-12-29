@@ -88,7 +88,7 @@ def views(
 ) -> dict[str, torch.Tensor]:
     size, layout = _layout(tokens, geometry)
     data = workspace.view(torch.uint8).view(-1)
-    if data.numel() < size or data.data_ptr() % 16:
+    if data.numel() < size or (not data.is_meta and data.data_ptr() % 16):
         raise ValueError("FlyDSL MoE requires enough 16-byte aligned scratch")
     return {
         name: data.narrow(0, offset, prod(shape) * dtype.itemsize)
