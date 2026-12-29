@@ -18,8 +18,8 @@ import shlex
 import shutil
 import tempfile
 import time
+import traceback
 from contextlib import contextmanager, nullcontext
-from multiprocessing.connection import Connection
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, NamedTuple
@@ -179,7 +179,7 @@ def _print_startup_timing(
     return stats
 
 
-def run_startup_in_subprocess(engine_args: EngineArgs, sender: Connection) -> None:
+def run_startup_in_subprocess(engine_args: EngineArgs, result_path: Path) -> None:
     """Measure LLM construction in an isolated subprocess."""
     try:
         # Import inside the subprocess to avoid issues with forking
@@ -211,28 +211,32 @@ def run_startup_in_subprocess(engine_args: EngineArgs, sender: Connection) -> No
             "compilation_time": compilation_time,
             "encoder_compilation_time": encoder_compilation_time,
         }
-    except Exception as exc:
-        result = str(exc)
+    except Exception:
+        result = traceback.format_exc()
 
-    with sender:
-        sender.send(result)
+    result_path.write_text(json.dumps(result), encoding="utf-8")
 
 
 def _run_engine_startup_iteration(engine_args: EngineArgs) -> dict[str, Any]:
     ctx = multiprocessing.get_context("spawn")
-    reader, writer = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=run_startup_in_subprocess, args=(engine_args, writer))
     row: dict[str, Any] = {}
-    with reader, writer, _record_startup_timing(row, None):
+    with (
+        tempfile.TemporaryDirectory(prefix="vllm_startup_result_") as result_dir,
+        _record_startup_timing(row, None),
+    ):
+        # A file cannot fill an IPC pipe or wait for forked workers to close it.
+        result_path = Path(result_dir) / "result.json"
+        process = ctx.Process(
+            target=run_startup_in_subprocess, args=(engine_args, result_path)
+        )
         process.start()
-        writer.close()
+        process.join()
         try:
-            # Receive before joining: a long error may fill the IPC pipe.
-            result = reader.recv()
-        except EOFError as exc:
-            raise RuntimeError("Subprocess did not return a result") from exc
-        finally:
-            process.join()
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Subprocess did not return a result (exit code {process.exitcode})"
+            ) from exc
 
     if isinstance(result, str):
         raise RuntimeError(f"Subprocess failed: {result}")
