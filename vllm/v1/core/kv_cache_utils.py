@@ -688,22 +688,6 @@ PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES = 32 << 10
 MAX_PROMPT_EMBEDS_HASH_THREADS = 8
 
 
-def _parallel_prehash_pays_off(
-    block_ranges: list[tuple[int, int]], row_nbytes: int
-) -> bool:
-    """Whether hashing these blocks on the thread pool beats hashing them one at
-    a time. Below the thresholds, dispatch and GIL handoffs cost more than the
-    threads save."""
-    if len(block_ranges) < 2:
-        return False
-    start, end = block_ranges[0]
-    block_nbytes = (end - start) * row_nbytes
-    return (
-        block_nbytes >= PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
-        and len(block_ranges) * block_nbytes >= PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
-    )
-
-
 def num_prompt_embeds_hash_threads(vllm_config: VllmConfig) -> int:
     """Threads to hash prompt embeds with: `prompt_embeds_hash_threads` if set,
     else up to MAX_PROMPT_EMBEDS_HASH_THREADS, sharing this node's usable CPUs
@@ -727,47 +711,70 @@ def _prompt_embeds_hash_pool(num_threads: int) -> ThreadPoolExecutor:
     return ThreadPoolExecutor(num_threads, thread_name_prefix="prompt_embeds_hash")
 
 
-class _PromptEmbedsBlockPrehasher:
-    """Hashes the prompt embeds of many blocks in parallel into the request's
-    per-block cache that `_gen_prompt_embeds_extra_hash_keys` reads.
+def _prehash_prompt_embeds_blocks(
+    request: Request,
+    start_token_idx: int,
+    num_tokens: int,
+    hash_block_size: int,
+    embeds_hash_span: int,
+    num_threads: int,
+) -> None:
+    """Hash the prompt embeds of the full blocks from `start_token_idx` on, in
+    parallel, into the request's per-block cache that
+    `_gen_prompt_embeds_extra_hash_keys` reads. Blocks too few or too small to
+    pay for thread dispatch and GIL handoffs are left to that per-block path.
 
     `hashlib` releases the GIL while hashing large buffers, so the threads
     scale. Each task hashes a contiguous run of blocks to amortize dispatch.
     """
+    prompt_embeds = request.prompt_embeds
+    if prompt_embeds is None:
+        return
+    embeds_end = min(num_tokens, len(prompt_embeds))
+    num_blocks = (embeds_end - start_token_idx) // hash_block_size
+    if num_blocks < 2:
+        # Nothing to parallelize, e.g. on decode steps, which start past the
+        # prompt.
+        return
+    if not (prompt_embeds.is_cpu and prompt_embeds.is_contiguous()):
+        # tensor_data would copy the whole tensor, the per-block path
+        # copies one block at a time.
+        return
 
-    def __init__(self, num_threads: int):
-        self.num_threads = num_threads
+    cached = request._prompt_embeds_per_block_hashes
+    block_starts = range(
+        start_token_idx, start_token_idx + num_blocks * hash_block_size, hash_block_size
+    )
+    todo = [
+        block
+        for start in block_starts
+        if (block := (start, start + embeds_hash_span)) not in cached
+    ]
+    row_nbytes = prompt_embeds.nbytes // len(prompt_embeds)
+    block_nbytes = embeds_hash_span * row_nbytes
+    if (
+        len(todo) < 2
+        or block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
+        or len(todo) * block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
+    ):
+        return
 
-    def prehash(self, request: Request, block_ranges: list[tuple[int, int]]) -> None:
-        prompt_embeds = request.prompt_embeds
-        assert prompt_embeds is not None
-        if not (prompt_embeds.is_cpu and prompt_embeds.is_contiguous()):
-            # tensor_data would copy the whole tensor, the per-block path
-            # copies one block at a time.
-            return
+    # The bytes `_gen_prompt_embeds_extra_hash_keys` hashes, sliced without
+    # torch ops because they re-acquire the GIL, which serializes the threads.
+    data = tensor_data(prompt_embeds)
 
-        cached = request._prompt_embeds_per_block_hashes
-        todo = [r for r in block_ranges if r not in cached]
-        if not _parallel_prehash_pays_off(todo, prompt_embeds[:1].nbytes):
-            return
+    def hash_blocks(ranges: list[tuple[int, int]]) -> list[bytes]:
+        return [
+            hashlib.sha256(data[start * row_nbytes : end * row_nbytes]).digest()
+            for start, end in ranges
+        ]
 
-        # The bytes `_gen_prompt_embeds_extra_hash_keys` hashes, sliced without
-        # torch ops because they re-acquire the GIL, which serializes the threads.
-        data = tensor_data(prompt_embeds)
-        row_nbytes = data.nbytes // len(prompt_embeds)
-
-        def hash_blocks(ranges: list[tuple[int, int]]) -> list[bytes]:
-            return [
-                hashlib.sha256(data[start * row_nbytes : end * row_nbytes]).digest()
-                for start, end in ranges
-            ]
-
-        # A few runs per thread even out threads that land on busier cores.
-        chunk_size = cdiv(len(todo), 4 * self.num_threads)
-        chunks = [todo[i : i + chunk_size] for i in range(0, len(todo), chunk_size)]
-        pool = _prompt_embeds_hash_pool(self.num_threads)
-        for ranges, digests in zip(chunks, pool.map(hash_blocks, chunks)):
-            cached.update(zip(ranges, digests))
+    # A few runs per thread even out threads that land on busier cores.
+    chunk_size = cdiv(len(todo), 4 * num_threads)
+    chunks = [todo[i : i + chunk_size] for i in range(0, len(todo), chunk_size)]
+    pool = _prompt_embeds_hash_pool(num_threads)
+    for ranges, digests in zip(chunks, pool.map(hash_blocks, chunks)):
+        cached.update(zip(ranges, digests))
 
 
 def generate_block_hash_extra_keys(
@@ -1130,11 +1137,6 @@ def get_request_block_hasher(
     batches of new blocks are hashed on a lazily created pool of that many
     threads. The digests, and so the block hashes, are the same.
     """
-    embeds_prehasher = (
-        _PromptEmbedsBlockPrehasher(num_prompt_embeds_hash_threads)
-        if num_prompt_embeds_hash_threads > 1
-        else None
-    )
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
         start_token_idx = len(request.block_hashes) * hash_block_size
@@ -1155,19 +1157,14 @@ def get_request_block_hasher(
                     start_token_idx + hash_block_size,
                 )
 
-        if embeds_prehasher is not None and request.prompt_embeds is not None:
-            embeds_end = min(num_tokens, len(request.prompt_embeds))
-            embeds_hash_span = hash_block_size + num_hash_lookahead_tokens
-            embeds_prehasher.prehash(
+        if num_prompt_embeds_hash_threads > 1:
+            _prehash_prompt_embeds_blocks(
                 request,
-                [
-                    (start, start + embeds_hash_span)
-                    for start in range(
-                        start_token_idx,
-                        embeds_end - hash_block_size + 1,
-                        hash_block_size,
-                    )
-                ],
+                start_token_idx,
+                num_tokens,
+                hash_block_size,
+                hash_block_size + num_hash_lookahead_tokens,
+                num_prompt_embeds_hash_threads,
             )
 
         prev_block_hash_value = (
