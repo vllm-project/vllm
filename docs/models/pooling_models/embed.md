@@ -392,7 +392,6 @@ For inputs rendered through a chat template, the top-level `add_generation_promp
 and `continue_final_message` flags override the corresponding values in
 `chat_template_kwargs` when set to `true` or `false`. See
 [argument precedence](../../serving/online_serving/README.md#argument-precedence).
-These options have no effect on texts encoded directly.
 
 #### Text embedding
 
