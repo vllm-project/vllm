@@ -14,6 +14,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CompilationConfig,
+    LoggingConfig,
     ModelConfig,
     config,
 )
@@ -494,6 +495,14 @@ def test_mode_parser(args, expected):
     assert parsed_args.compilation_config.mode == expected
 
 
+def test_logging_config_dict():
+    """`EngineArgs(logging_config={...})` builds a `LoggingConfig`, like the
+    other config dicts, instead of failing later when logging is configured."""
+    args = EngineArgs(model="test", logging_config={"log_level": "DEBUG"})
+    assert args.logging_config == LoggingConfig(log_level="DEBUG")
+    assert args.create_logging_config().log_level == "DEBUG"
+
+
 def test_compilation_config():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
 
@@ -744,6 +753,17 @@ def test_multi_node_world_size_includes_pcp():
     )
     vllm_config = engine_args.create_engine_config()
     assert vllm_config.parallel_config.world_size == 2
+
+
+def test_parallel_group_sizes_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        ["-tp", "4", "-tp.q_proj", "2", "-dcp.indexer", "2", "-dcp", "2"]
+    )
+    assert args.tensor_parallel_size == 4
+    assert args.tensor_parallel_group_sizes == {"q_proj": 2}
+    assert args.decode_context_parallel_size == 2
+    assert args.decode_context_parallel_group_sizes == {"indexer": 2}
 
 
 def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
