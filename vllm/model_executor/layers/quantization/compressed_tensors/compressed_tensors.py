@@ -381,6 +381,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # checkpoint, they will be used properly.
         if "config_groups" in config:
             grps_without_attn_quant = {}
+            kv_cache_scheme = config.get("kv_cache_scheme")
             for k, v in config["config_groups"].items():
                 # e.g. LlamaAttention, Qwen3Attention, etc.
                 if len(v["targets"]) == 1 and v["targets"][0].endswith("Attention"):
@@ -388,6 +389,20 @@ class CompressedTensorsConfig(QuantizationConfig):
                         "Skipping CompressedTensors config group for %s. Attention "
                         "quant is coupled with KV-cache quantization in vLLM.",
                         v["targets"][0],
+                    )
+                    continue
+                # compressed-tensors >= 0.21 exports attention targets as module
+                # paths, but copies their input_activations into kv_cache_scheme.
+                if (
+                    v["targets"]
+                    and v.get("weights") is None
+                    and kv_cache_scheme is not None
+                    and v.get("input_activations") == kv_cache_scheme
+                ):
+                    logger.warning(
+                        "Skipping CompressedTensors config group for %s. Attention "
+                        "quant is coupled with KV-cache quantization in vLLM.",
+                        v["targets"][0] if len(v["targets"]) == 1 else v["targets"],
                     )
                     continue
                 grps_without_attn_quant[k] = v

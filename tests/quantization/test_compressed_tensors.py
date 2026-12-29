@@ -129,6 +129,56 @@ def test_compressed_tensors_accepts_preordered_weights(actorder):
     )
 
 
+_FP8 = {"num_bits": 8, "type": "float", "strategy": "tensor"}
+
+
+def _attention_config(target, weights=None, input_activations=_FP8):
+    return {
+        "kv_cache_scheme": _FP8,
+        "config_groups": {
+            "group_0": {
+                "weights": weights,
+                "input_activations": input_activations,
+                "targets": [target],
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("target", "weights"),
+    [
+        ("LlamaAttention", _FP8),
+        (r"re:^model\.layers\.(?:0|1)\.self_attn\Z", None),
+        (r"re:^model\.layers\.(?:1|3)\.mixer\Z", None),
+    ],
+)
+def test_compressed_tensors_skips_attention_group(target, weights):
+    config = CompressedTensorsConfig.from_config(_attention_config(target, weights))
+    assert config.target_scheme_map == {}
+    assert config.kv_cache_scheme is not None
+
+
+def test_compressed_tensors_rejects_weightless_group_with_different_activations():
+    cfg = _attention_config(
+        r"re:^model\.layers\.(?:0|1)\.self_attn\Z",
+        input_activations={**_FP8, "strategy": "attn_head"},
+    )
+    with pytest.raises(ValueError, match="QuantizationArgs"):
+        CompressedTensorsConfig.from_config(cfg)
+
+
+def test_compressed_tensors_mixed_attention_and_linear_groups():
+    cfg = _attention_config(r"re:^model\.layers\.(?:0|1)\.self_attn\Z")
+    cfg["config_groups"]["group_1"] = {
+        "weights": _FP8,
+        "targets": ["Linear"],
+    }
+    parsed = CompressedTensorsConfig.from_config(cfg)
+    assert list(parsed.target_scheme_map) == ["Linear"]
+    assert parsed.target_scheme_map["Linear"]["weights"] is not None
+
+
 @pytest.mark.parametrize(
     "model_args",
     [
