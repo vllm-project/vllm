@@ -154,6 +154,8 @@ pub struct MultimodalModelInfo {
     /// Modalities the engine accepts for this checkpoint but no lane above
     /// serves, so requests carrying them name the Rust frontend.
     unserved_modalities: Vec<MmModality>,
+    /// Whether the text around each image is tokenized as a prompt of its own.
+    splits_prompt_at_images: bool,
     media_connector: Arc<MediaConnector>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
@@ -809,6 +811,7 @@ impl MultimodalModelInfo {
             .collect();
 
         Ok(Some(Self {
+            splits_prompt_at_images: registry.splits_prompt_at_images(&context.metadata()),
             context,
             placeholder_token_ids,
             image,
@@ -997,6 +1000,35 @@ impl MultimodalModelInfo {
         prompt
     }
 
+    /// Tokenize a rendered prompt, leaving the marker tokens of its media for
+    /// placeholder expansion.
+    fn encode_prompt(
+        &self,
+        prompt: String,
+        media_parts: &[MediaContentPart],
+        add_special_tokens: bool,
+    ) -> Result<Vec<u32>> {
+        let prompt = self.rewrite_rendered_markers(prompt, media_parts);
+        let encode = |text: &str, add_special_tokens| {
+            (self.context.tokenizer().encode(text, add_special_tokens))
+                .map_err(|error| multimodal!("{error}"))
+        };
+        let Some(image) = self.image.as_ref().filter(|_| self.splits_prompt_at_images) else {
+            return encode(&prompt, add_special_tokens);
+        };
+
+        // Expansion replaces the first marker of each item, so a later one is text.
+        let pieces = prompt.splitn(media_parts.len() + 1, &image.placeholder.token);
+        let mut token_ids = Vec::new();
+        for (index, text) in pieces.enumerate() {
+            if index > 0 {
+                token_ids.extend(&image.placeholder.marker_token_ids);
+            }
+            token_ids.extend(encode(text, true)?);
+        }
+        Ok(token_ids)
+    }
+
     fn rewrite_tokenized_markers(
         &self,
         token_ids: &mut Vec<u32>,
@@ -1061,14 +1093,9 @@ pub(crate) async fn finalize_rendered_prompt(
     }
     let info = info.ok_or(Error::UnsupportedMultimodalRenderer)?;
     let mut prompt_token_ids = match rendered.prompt {
-        Prompt::Text(prompt) => info
-            .context
-            .tokenizer()
-            .encode(
-                &info.rewrite_rendered_markers(prompt, &media_parts),
-                request.add_special_tokens,
-            )
-            .map_err(|error| multimodal!("{error}"))?,
+        Prompt::Text(prompt) => {
+            info.encode_prompt(prompt, &media_parts, request.add_special_tokens)?
+        }
         Prompt::TokenIds(token_ids) => token_ids,
     };
     let span = mm_request_span(&request.request_id);
@@ -1750,6 +1777,7 @@ impl TokenResolver for TokenizerResolver {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::fs;
     use std::sync::Arc;
 
@@ -2392,18 +2420,18 @@ mod tests {
         let data = feature.data.as_ref().unwrap();
         // The 1x1 image is upscaled to the 1024-patch minimum grid of 16px
         // patches; the 2x2 pixel shuffle turns them into 256 feature tokens.
-        assert!(matches!(
+        assert_matches!(
             data["pixel_values_flat"].data.as_ref(),
             Some(MmKwargValue::Tensor(tensor)) if tensor.shape == [1024, 3 * 16 * 16]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             data["imgs_sizes"].data.as_ref(),
             Some(MmKwargValue::List(size)) if size.len() == 2
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             data["num_tokens_per_image"].data.as_ref(),
             Some(MmKwargValue::Int(256))
-        ));
+        );
     }
 
     /// Llama 4 keeps no image field on the CPU, so the CPU subset of its
@@ -2765,6 +2793,46 @@ mod tests {
             info.rewrite_rendered_markers(prompt.clone(), &[png_640x480()]),
             prompt
         );
+    }
+
+    /// Every piece of text around a Phi-3-V image starts with a BOS token, whether
+    /// or not the request asks for one.
+    #[test]
+    fn splits_a_phi3_prompt_at_its_images() {
+        const BOS: u32 = 1001;
+        const IMAGE: u32 = 1002;
+        let info = test_info(
+            "phi3_v",
+            serde_json::json!({"model_type": "phi3_v"}),
+            TestTokenizer::new()
+                .with_bos_token("<s>", BOS)
+                .with_special_token("<|image|>", IMAGE),
+        );
+        let [a, b, c] = *b"abc";
+        for add_special_tokens in [false, true] {
+            let tokens = info
+                .encode_prompt(
+                    // Two images: the third marker is part of the user's text.
+                    "a<|image|>b<|image|>c<|image|>".to_string(),
+                    &[png_640x480(), png_640x480()],
+                    add_special_tokens,
+                )
+                .unwrap();
+            assert_eq!(
+                tokens,
+                [
+                    BOS,
+                    a.into(),
+                    IMAGE,
+                    BOS,
+                    b.into(),
+                    IMAGE,
+                    BOS,
+                    c.into(),
+                    IMAGE
+                ]
+            );
+        }
     }
 
     /// Prepare a full-size 640x480 image after 100 text tokens, then append
@@ -3350,10 +3418,10 @@ mod tests {
         let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
 
         assert_eq!(spec.primary_key(), "patches");
-        assert!(matches!(
+        assert_matches!(
             spec.field_layout_for("patches"),
             Some(FieldLayout::Flat { sizes_key }) if sizes_key == "patches_per_image"
-        ));
+        );
     }
 
     fn deepseek_v41_info() -> MultimodalModelInfo {
@@ -3551,7 +3619,7 @@ mod tests {
                 text: "world".to_string(),
             },
         ];
-        assert!(info.validate_mm_limits(&parts).is_ok());
+        info.validate_mm_limits(&parts).unwrap();
     }
 
     #[test]
@@ -3559,7 +3627,7 @@ mod tests {
         let info = qwen3_vl_info();
 
         let at_limit: Vec<_> = std::iter::repeat_with(image_url_part).take(999).collect();
-        assert!(info.validate_mm_limits(&at_limit).is_ok());
+        info.validate_mm_limits(&at_limit).unwrap();
 
         let over_limit: Vec<_> = std::iter::repeat_with(image_url_part).take(1_000).collect();
         let error = info.validate_mm_limits(&over_limit).unwrap_err();
@@ -3576,7 +3644,7 @@ mod tests {
             MmLimitSpec::Count(2000),
         )]));
         let parts: Vec<_> = std::iter::repeat_with(image_url_part).take(2000).collect();
-        assert!(info.validate_mm_limits(&parts).is_ok());
+        info.validate_mm_limits(&parts).unwrap();
 
         let over: Vec<_> = std::iter::repeat_with(image_url_part).take(2001).collect();
         let error = info.validate_mm_limits(&over).unwrap_err();
@@ -3590,7 +3658,7 @@ mod tests {
     fn validate_mm_limits_enforces_configured_limit_at_the_boundary() {
         let info =
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Image, MmLimitSpec::Count(1))]));
-        assert!(info.validate_mm_limits(&[image_url_part()]).is_ok());
+        info.validate_mm_limits(&[image_url_part()]).unwrap();
 
         let error = info.validate_mm_limits(&[image_url_part(), image_url_part()]).unwrap_err();
         assert_eq!(
@@ -3630,7 +3698,7 @@ mod tests {
             },
         )]));
 
-        assert!(info.validate_mm_limits(&[image_url_part(), image_url_part()]).is_ok());
+        info.validate_mm_limits(&[image_url_part(), image_url_part()]).unwrap();
 
         let over_default: Vec<_> = std::iter::repeat_with(image_url_part).take(1_000).collect();
         let error = info.validate_mm_limits(&over_default).unwrap_err();
@@ -3664,7 +3732,7 @@ mod tests {
             qwen3_vl_info(),
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Video, count_less_options)])),
         ] {
-            assert!(info.validate_mm_limits(&videos(32)).is_ok());
+            info.validate_mm_limits(&videos(32)).unwrap();
             let error = info.validate_mm_limits(&videos(33)).unwrap_err();
             assert_eq!(
                 error.to_report_string(),
@@ -3674,7 +3742,7 @@ mod tests {
 
         let configured =
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Video, MmLimitSpec::Count(64))]));
-        assert!(configured.validate_mm_limits(&videos(64)).is_ok());
+        configured.validate_mm_limits(&videos(64)).unwrap();
 
         // The default follows the checkpoint's architecture, not a path that
         // happens to select the `qwen3_vl` spec.
@@ -3699,7 +3767,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(path_matched.validate_mm_limits(&videos(999)).is_ok());
+        path_matched.validate_mm_limits(&videos(999)).unwrap();
     }
 
     fn parse_limits(json: &str) -> MmLimitPerPrompt {
@@ -3717,7 +3785,7 @@ mod tests {
 
     #[test]
     fn limit_map_rejects_keys_python_does_not_accept() {
-        assert!(serde_json::from_str::<MmLimitPerPrompt>(r#"{"image_embeds": 1}"#).is_err());
+        serde_json::from_str::<MmLimitPerPrompt>(r#"{"image_embeds": 1}"#).unwrap_err();
     }
 
     /// Managed mode forwards this map back to Python as JSON, where
@@ -3856,7 +3924,7 @@ mod tests {
         // because the engine runs with `mm_device_do_normalize=False` (an
         // IdentityInputNorm pass-through).
         let pixels = &data["pixel_values"];
-        assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
+        assert_matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
             panic!("pixel_values should be a tensor");
         };
@@ -3874,11 +3942,13 @@ mod tests {
                 .as_raw_view()
                 .unwrap()
                 .as_ref()
-                .chunks_exact(4)
-                .all(|bytes| (min..=max).contains(&f32::from_ne_bytes(bytes.try_into().unwrap())))
+                .as_chunks()
+                .0
+                .iter()
+                .all(|&bytes| (min..=max).contains(&f32::from_ne_bytes(bytes)))
         );
         let grid = &data["image_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
+        assert_matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
             panic!("image_grid_thw should be a tensor");
         };
@@ -3890,7 +3960,7 @@ mod tests {
         // The flat primary's per-item slicing sizes ride along as a
         // keep-on-CPU companion tensor the engine ignores.
         let counts = &data["image_patch_counts"];
-        assert!(matches!(&counts.field, MmField::Batched(field) if field.keep_on_cpu));
+        assert_matches!(&counts.field, MmField::Batched(field) if field.keep_on_cpu);
     }
 
     /// Render a HY4-VL replacement compactly: stamp-text bytes (ids in the
@@ -4009,7 +4079,7 @@ mod tests {
         assert_eq!(prepared.items.len(), 1);
         let item = &prepared.items[0];
         let pixels = &item.data["pixel_values_videos"];
-        assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
+        assert_matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
             panic!("pixel_values_videos should be a tensor");
         };
@@ -4017,7 +4087,7 @@ mod tests {
         assert_eq!(pixel_values.shape, [2 * 32 * 32, 3 * 16 * 16]);
 
         let grid = &item.data["video_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
+        assert_matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
             panic!("video_grid_thw should be a tensor");
         };
@@ -4030,7 +4100,7 @@ mod tests {
         // One f32 timestamp per merged frame, shipped flat and kept on CPU
         // like the reference's `flat_from_sizes` field config.
         let timestamps = &item.data["video_timestamps"];
-        assert!(matches!(&timestamps.field, MmField::Flat(field) if field.keep_on_cpu));
+        assert_matches!(&timestamps.field, MmField::Flat(field) if field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(timestamp_tensor)) = timestamps.data.as_ref() else {
             panic!("video_timestamps should be a tensor");
         };
@@ -4041,8 +4111,9 @@ mod tests {
         );
 
         for key in ["video_patch_counts", "video_timestamp_counts"] {
-            assert!(
-                matches!(&item.data[key].field, MmField::Batched(field) if field.keep_on_cpu),
+            assert_matches!(
+                &item.data[key].field,
+                MmField::Batched(field) if field.keep_on_cpu,
                 "{key}"
             );
         }

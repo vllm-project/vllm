@@ -89,6 +89,10 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     ] {
         registry.expand_images_by_size(spec_name);
     }
+
+    // Phi-3-V's HF processor tokenizes each piece of text around the images on
+    // its own, so each starts with a BOS token.
+    registry.split_prompt_at_images("phi3_v");
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.

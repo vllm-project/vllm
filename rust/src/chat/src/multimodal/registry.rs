@@ -66,6 +66,9 @@ pub struct MultimodalRegistry {
     separate_images: HashSet<String>,
     /// Names of the specs whose image placeholders expand by image size alone.
     pub(super) image_expansion_by_size: HashSet<&'static str>,
+    /// Checkpoint `model_type`s whose prompts are split at the images before
+    /// they are tokenized.
+    split_prompts: HashSet<String>,
 }
 
 impl MultimodalRegistry {
@@ -140,6 +143,14 @@ impl MultimodalRegistry {
     /// images of only these specs.
     pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
         self.image_expansion_by_size.insert(spec_name);
+        self
+    }
+
+    /// Tokenize the text before, between and after the images as separate
+    /// prompts, each with its own special tokens, for a checkpoint whose config
+    /// `model_type` is `model_type`.
+    pub fn split_prompt_at_images(&mut self, model_type: &str) -> &mut Self {
+        self.split_prompts.insert(model_type.to_string());
         self
     }
 
@@ -219,6 +230,14 @@ impl MultimodalRegistry {
         metadata
             .config_model_type()
             .is_some_and(|model_type| self.separate_images.contains(model_type))
+    }
+
+    /// Whether a loaded model's prompts are split at the images before they are
+    /// tokenized.
+    pub(crate) fn splits_prompt_at_images(&self, metadata: &ModelMetadata<'_>) -> bool {
+        metadata
+            .config_model_type()
+            .is_some_and(|model_type| self.split_prompts.contains(model_type))
     }
 }
 
