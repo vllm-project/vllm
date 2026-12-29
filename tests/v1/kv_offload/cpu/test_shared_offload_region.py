@@ -739,6 +739,33 @@ def test_sweep_keeps_regions_it_does_not_fully_own(shm_dir, monkeypatch, reason)
     assert (shm_dir / "target").exists()
 
 
+def test_sweep_keeps_a_region_whose_segments_cannot_be_listed(shm_dir, monkeypatch):
+    name = "vllm_offload_emfile.mmap"
+    _write_region_files(shm_dir, name)
+    before = _inodes(shm_dir, name)
+
+    real_open, real_scandir = os.open, os.scandir
+    fds_left = [True]
+
+    def open_last_fd(path, flags, *args):
+        fd = real_open(path, flags, *args)
+        if path == str(shm_dir / name):
+            fds_left[0] = False  # the region's first file took the last fd
+        return fd
+
+    def scandir(path):
+        if not fds_left[0]:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(region_module.os, "open", open_last_fd)
+    monkeypatch.setattr(region_module.os, "scandir", scandir)
+    region_module._reclaim_orphaned_regions(str(shm_dir))
+    monkeypatch.undo()
+    # Removing only the first file would strand the numbered segments.
+    assert _inodes(shm_dir, name) == before
+
+
 def test_sweep_leaves_unrelated_files(shm_dir):
     names = [
         "vllm_offload_x.mmap.tmp.1",

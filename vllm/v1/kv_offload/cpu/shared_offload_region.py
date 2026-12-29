@@ -9,7 +9,6 @@ import functools
 import glob
 import mmap
 import os
-import re
 import shutil
 import time
 from collections.abc import Callable, Iterator
@@ -18,6 +17,7 @@ from stat import S_ISREG
 from typing import Protocol
 
 import numpy as np
+import regex as re
 import torch
 
 from vllm.distributed.device_communicators.shm_broadcast import (
@@ -185,12 +185,16 @@ def _is_own_regular_file(st: os.stat_result) -> bool:
 
 
 def _segment_paths(first: str) -> list[str]:
+    # Unlike glob, scandir raises if the directory cannot be listed (EMFILE,
+    # for one), so a failed listing is not mistaken for a region without
+    # segments.
     head = os.path.basename(first)
     paths = []
-    for path in glob.glob(glob.escape(first) + ".*"):
-        match = _SEGMENT_NAME.fullmatch(os.path.basename(path))
-        if match is not None and match.group(1) == head:
-            paths.append(path)
+    with os.scandir(os.path.dirname(first)) as entries:
+        for entry in entries:
+            match = _SEGMENT_NAME.fullmatch(entry.name)
+            if match is not None and match.group(1) == head:
+                paths.append(entry.path)
     return sorted(paths, key=lambda p: int(p.rsplit(".", 1)[1]))
 
 
@@ -231,8 +235,8 @@ def _reclaim_orphaned_regions(shm_dir: str) -> None:
                 continue  # a live process holds this region
             if not _names_fd(path, fd):
                 continue
-            segments = _segment_paths(path)
             try:
+                segments = _segment_paths(path)
                 # Check every segment before removing any, so a region with a
                 # file that is not ours is left whole.
                 if all(_is_own_regular_file(os.lstat(p)) for p in segments) and all(
