@@ -24,6 +24,7 @@ class HintInvalidations(NamedTuple):
     lease_keys: Sequence[OffloadKey] = ()
     # Whether the keys the request stores are dropped when it finishes.
     invalidate_request: bool = False
+    invalidate_promotions: bool = False
 
 
 _NO_INVALIDATIONS = HintInvalidations()
@@ -36,6 +37,7 @@ class HintKeyOutcomes(NamedTuple):
     not_cached: int = 0
     lease_limit: int = 0
     retained: int = 0
+    shared: int = 0
 
 
 @dataclass(slots=True)
@@ -189,7 +191,9 @@ class RetentionLeases:
                 hints.message_id,
                 actions.retains,
             )
-        return HintInvalidations(invalidated, actions.invalidate_request)
+        return HintInvalidations(
+            invalidated, actions.invalidate_request, actions.invalidate_promotions
+        )
 
     def on_request_finished(
         self, req_context: ReqContext, keys: Collection[OffloadKey]

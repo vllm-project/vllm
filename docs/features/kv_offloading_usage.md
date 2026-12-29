@@ -270,7 +270,7 @@ kv_hints = KvHintsEnvelope(
 | --- | --- | --- |
 | `cpu.retain` | `lease_id`, optional `ttl_s` | When the request finishes, the CPU chunks it stored or reused join the lease, which expires `ttl_s` seconds later. A retain on a live lease adds the request's chunks and can extend the expiry, never shorten it. |
 | `cpu.release` | `lease_id` | Ends the lease when the request arrives, and cancels the retains of that lease that other unfinished requests carry. |
-| `cpu.invalidate` | `lease_id`, or `scope: "request"` | With `lease_id`, ends the lease like `cpu.release` and drops its chunks from the CPU tier. With `scope: "request"`, drops the chunks the request stores when it finishes. Either way a chunk that another live lease retains stays, and a chunk in use is dropped once its transfers finish. |
+| `cpu.invalidate` | `lease_id`, `scope: "request"`, or `scope: "promotions"` | With `lease_id`, ends the lease like `cpu.release` and drops its chunks from the CPU tier. With `scope: "request"`, drops chunks stored from the GPU at request finish. With `scope: "promotions"`, drops only new CPU copies fetched from secondary tiers at request finish, skipping copies pinned by other requests. Live leases protect chunks in all three cases. Outstanding transfers finish before their slots are freed. |
 
 - `lease_id` is a string of 1 to 256 characters. Without one, `cpu.retain` and `cpu.release` use the request's `session_id`, and are skipped when the request has none; `cpu.invalidate` needs it or `scope`.
 - `ttl_s` is a positive number of seconds, capped at 3600. When it is omitted or `null`, the lease gets `default_retention_ttl_s` from `kv_connector_extra_config` (300 by default).
@@ -306,7 +306,7 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 
 ## KV hint key metrics
 
-`vllm:kv_offload_hint_keys` counts the keys of applied `cpu.retain` and `cpu.invalidate` actions, labeled by `action_type` and `outcome`. Each retain lease counts every key the request accessed in the CPU cache once; a lease invalidate counts the keys the lease held, and a request-scoped invalidate counts the keys the request stored.
+`vllm:kv_offload_hint_keys` counts the keys of applied `cpu.retain` and `cpu.invalidate` actions, labeled by `action_type` and `outcome`. Each retain lease counts every key the request accessed in the CPU cache once; a lease invalidate counts the keys the lease held, and a scoped invalidate counts the keys the request stored or promoted, depending on its scope.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -314,6 +314,7 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | `not_cached` | The chunk is absent or already invalidated. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
+| `shared` | Another request still has the promoted copy pinned. |
 
 ## Transfer and lookup metrics
 
@@ -748,11 +749,11 @@ kv_transfer_params = {
 }
 ```
 
-Set `kv_transfer_params["evict_after_load"] = True` to drop newly fetched P2P
-blocks from the consumer's CPU cache after a successful GPU load. Existing local
-blocks and blocks with active retention leases stay cached. In-flight readers
-keep their slots until they finish. The default is `False`, so subsequent requests
-can reuse the local copy without another peer transfer.
+To free CPU capacity on the consumer after a request, include
+`KvHintAction("dedup", "cpu.invalidate", "1.0", {"scope": "promotions"})`
+in its [KV hints](#cpu-hint-retention) envelope. Local hits stay cached. A later request
+may fetch the prefix again or store it from the GPU. Without the hint, the
+consumer keeps the promoted copies.
 
 Runtime handshake for a P2P (or P/D) pull, once the orchestrator has set the keys above:
 
