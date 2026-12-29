@@ -12,7 +12,11 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -28,6 +32,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import PerTensorScaleParameter
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
 from .utils import maybe_prefix
@@ -40,6 +45,24 @@ def justnorm(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     xf = x.float()
     y = xf * torch.rsqrt(xf.pow(2).sum(dim=dim, keepdim=True) + EPS)
     return y.to(x.dtype)
+
+
+def tp_justnorm(x: torch.Tensor) -> torch.Tensor:
+    """NGPT normalization across a last dimension sharded over TP ranks."""
+    xf = x.float()
+    sum_sq = xf.pow(2).sum(dim=-1, keepdim=True)
+    if get_tensor_model_parallel_world_size() > 1:
+        sum_sq = tensor_model_parallel_all_reduce(sum_sq)
+    return (xf * torch.rsqrt(sum_sq + EPS)).to(x.dtype)
+
+
+def _tp_1d_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+    """Load a 1D parameter sharded along dim 0 across TP ranks."""
+    tp_rank = get_tensor_model_parallel_rank()
+    shard_size = param.shape[0]
+    loaded_shard = loaded_weight.narrow(0, tp_rank * shard_size, shard_size)
+    assert param.shape == loaded_shard.shape
+    param.data.copy_(loaded_shard)
 
 
 def slerp_norm(a: torch.Tensor, b: torch.Tensor, lr: torch.Tensor) -> torch.Tensor:
@@ -58,32 +81,52 @@ class DoryAttention(nn.Module):
         self, config, layer_idx, cache_config, quant_config, prefix, num_loops=1
     ):
         super().__init__()
+        tp_size = get_tensor_model_parallel_world_size()
         self.hidden_size = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.num_kv_heads = config.num_key_value_heads
+        self.total_num_heads = config.num_attention_heads
+        self.total_num_kv_heads = config.num_key_value_heads
+        if self.total_num_heads % tp_size != 0:
+            raise ValueError(
+                f"Dory num_attention_heads ({self.total_num_heads}) must be "
+                f"divisible by tensor_parallel_size ({tp_size})"
+            )
+        if self.total_num_kv_heads >= tp_size:
+            if self.total_num_kv_heads % tp_size != 0:
+                raise ValueError(
+                    f"Dory num_key_value_heads ({self.total_num_kv_heads}) must be "
+                    f"divisible by tensor_parallel_size ({tp_size})"
+                )
+        elif tp_size % self.total_num_kv_heads != 0:
+            raise ValueError(
+                f"tensor_parallel_size ({tp_size}) must be divisible by "
+                f"Dory num_key_value_heads ({self.total_num_kv_heads})"
+            )
+        self.num_heads = self.total_num_heads // tp_size
+        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
         self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
+        total_q_size = self.total_num_heads * self.head_dim
         std = config.initializer_range
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
             self.head_dim,
-            self.num_heads,
-            self.num_kv_heads,
+            self.total_num_heads,
+            self.total_num_kv_heads,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
         self.g_proj = ColumnParallelLinear(
             self.hidden_size,
-            self.q_size,
+            total_q_size,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.g_proj",
         )
         self.o_proj = RowParallelLinear(
-            self.q_size,
+            total_q_size,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
@@ -92,6 +135,12 @@ class DoryAttention(nn.Module):
 
         self.sqk = nn.Parameter(torch.empty(self.q_size))
         self.s_gate = nn.Parameter(torch.empty(self.q_size))
+        set_weight_attrs(
+            self.sqk, {"output_dim": 0, "weight_loader": _tp_1d_weight_loader}
+        )
+        set_weight_attrs(
+            self.s_gate, {"output_dim": 0, "weight_loader": _tp_1d_weight_loader}
+        )
         self._sqk_factor = self.head_dim**0.5 / std
         g0 = config.attention_output_gate_logit_scale_init
         if g0 is None:
@@ -157,7 +206,7 @@ class DoryAttention(nn.Module):
         # output gate (sigmoid, pre-o_proj), then fngpt justnorm over np*hn
         sg = (self.s_gate.float() * self._s_gate_factor).square()
         out = (out.float() * torch.sigmoid(gate.float() * sg)).to(out.dtype)
-        out = justnorm(out)
+        out = tp_justnorm(out)
         out, _ = self.o_proj(out)
         return out
 
@@ -167,16 +216,22 @@ class DoryMLP(nn.Module):
 
     def __init__(self, config, quant_config, prefix):
         super().__init__()
-        self.ffn = config.intermediate_size
+        tp_size = get_tensor_model_parallel_world_size()
+        if config.intermediate_size % tp_size != 0:
+            raise ValueError(
+                f"Dory intermediate_size ({config.intermediate_size}) must be "
+                f"divisible by tensor_parallel_size ({tp_size})"
+            )
+        self.ffn = config.intermediate_size // tp_size
         self.gate_up_proj = MergedColumnParallelLinear(
             config.hidden_size,
-            [self.ffn] * 2,
+            [config.intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
         )
         self.down_proj = RowParallelLinear(
-            self.ffn,
+            config.intermediate_size,
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
@@ -184,6 +239,12 @@ class DoryMLP(nn.Module):
         )
         self.suv_gate = nn.Parameter(torch.empty(self.ffn))
         self.suv_up = nn.Parameter(torch.empty(self.ffn))
+        set_weight_attrs(
+            self.suv_gate, {"output_dim": 0, "weight_loader": _tp_1d_weight_loader}
+        )
+        set_weight_attrs(
+            self.suv_up, {"output_dim": 0, "weight_loader": _tp_1d_weight_loader}
+        )
         self._suv_factor = config.hidden_size**0.5
 
     def forward(self, hidden_states):
@@ -192,7 +253,7 @@ class DoryMLP(nn.Module):
         g = (g.float() * (self.suv_gate.float() * self._suv_factor)).to(g.dtype)
         u = (u.float() * (self.suv_up.float() * self._suv_factor)).to(u.dtype)
         m = (F.silu(g.float()) * u.float()).to(m.dtype)
-        m = justnorm(m)
+        m = tp_justnorm(m)
         out, _ = self.down_proj(m)
         return out
 
@@ -292,8 +353,6 @@ class DoryForCausalLM(nn.Module):
         self.config = config
         # hf_overrides can change architecture fields after config initialization.
         config.validate()
-        if get_tensor_model_parallel_world_size() != 1:
-            raise ValueError("Dory currently supports tensor_parallel_size=1 only")
         self.backbone = DoryBackbone(
             config,
             vllm_config.cache_config,
@@ -338,6 +397,7 @@ class DoryForCausalLM(nn.Module):
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
+        tp_size = get_tensor_model_parallel_world_size()
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, w in weights:
@@ -370,13 +430,18 @@ class DoryForCausalLM(nn.Module):
                 continue
 
             param = params[name]
-            shape = (
-                (self.config.vocab_size, self.config.hidden_size)
-                if name in ("backbone.embeddings.weight", "lm_head.weight")
-                else tuple(param.shape)
-            )
-            if isinstance(param, PerTensorScaleParameter) and w.ndim == 0:
-                shape = ()
+            if isinstance(param, PerTensorScaleParameter):
+                shape = () if w.ndim == 0 else (1,)
+            elif name in ("backbone.embeddings.weight", "lm_head.weight"):
+                shape = (self.config.vocab_size, self.config.hidden_size)
+            elif ".g_proj." in name or name.endswith(
+                (".sqk", ".s_gate", ".suv_gate", ".suv_up")
+            ):
+                shape = (param.shape[0] * tp_size, *param.shape[1:])
+            elif ".o_proj." in name or ".down_proj." in name:
+                shape = (param.shape[0], param.shape[1] * tp_size, *param.shape[2:])
+            else:
+                shape = tuple(param.shape)
             self._check_weight_shape(name, w, shape)
             getattr(param, "weight_loader", default_weight_loader)(param, w)
             loaded.add(name)
