@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import random
 from copy import deepcopy
 
 import pytest
@@ -414,6 +415,99 @@ TWO_CALLS = [
 def _split_at(text: str, cuts: list[int]) -> list[str]:
     bounds = [0, *cuts, len(text)]
     return [text[a:b] for a, b in zip(bounds, bounds[1:])]
+
+
+@pytest.mark.parametrize("count", [1, 128])
+@pytest.mark.parametrize("chunk", [1, 4, "random", "all"])
+def test_streaming_exact_deltas(count: int, chunk: int | str) -> None:
+    """Compare each delta with the known argument ranges in the serialized input."""
+    calls = [
+        {"name": f'call"{i}\\', "parameters": {} if i % 2 else {"x": 'a"}\\☃'}}
+        for i in range(count)
+    ]
+    text = json.dumps(calls)
+    ranges = []
+    end = 0
+    for call in calls:
+        args = json.dumps(call["parameters"])
+        start = text.index(args, end)
+        end = start + len(args)
+        ranges.append((start, end))
+
+    if isinstance(chunk, int):
+        deltas = _fixed_len_deltas(text, chunk)
+    elif chunk == "random":
+        cuts = random.Random(0).sample(range(1, len(text)), len(text) // 16)
+        deltas = _split_at(text, sorted(cuts))
+    else:
+        deltas = [text]
+
+    scanner = RequiredToolCallScanner()
+    sent = started = 0
+    for delta in ["", *deltas, "", "\n"]:
+        msg, returned = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=5 + started,
+            tool_call_id_type="kimi_k2",
+        )
+        end = sent + len(delta)
+        expected = []
+        for i, (left, right) in enumerate(ranges):
+            if left >= end:
+                break
+            args = text[max(sent, left) : min(end, right)]
+            if not args:
+                continue
+            name = calls[i]["name"] if sent <= left else None
+            tc = {"index": i, "function": {"name": name, "arguments": args}}
+            if name is not None:
+                tc.update(id=f"functions.{name}:{5 + i}", type="function")
+                started += 1
+            expected.append(tc)
+        actual = msg.model_dump(exclude_unset=True) if msg else None
+        assert actual == ({"tool_calls": expected} if expected else None)
+        assert returned == (end > ranges[0][0])
+        sent = end
+    assert scanner.text == text + "\n"
+    assert len(scanner.spans) == count
+
+
+@pytest.mark.parametrize(
+    "first", ['{"name":"missing"}', r'{"name":"bad\x","parameters":{}}']
+)
+def test_streaming_unready_call_blocks_emission_but_not_readiness(first: str) -> None:
+    scanner = RequiredToolCallScanner()
+    for delta, ready in [
+        (f"[{first},", False),
+        ('{"name":"ok","parameters":{}}]', True),
+        ("", True),
+    ]:
+        assert extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=None,
+            tool_call_id_type="kimi_k2",
+        ) == (None, ready)
+
+
+def test_streaming_repeated_name_after_arguments() -> None:
+    """A repeated key can still change the open element after its arguments close."""
+    scanner = RequiredToolCallScanner()
+    for delta, name in [
+        ('[{"name":"one","parameters":{}', "one"),
+        (',"name":"two"}]', "two"),
+    ]:
+        msg, ready = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=0,
+            tool_call_id_type="kimi_k2",
+        )
+        assert ready and msg is not None
+        (tc,) = msg.tool_calls
+        assert tc.index == 0 and tc.id == f"functions.{name}:0"
+        assert tc.function is not None and tc.function.arguments == "{}"
 
 
 def test_streaming_multiple_calls_completed_in_one_delta():
