@@ -2471,7 +2471,7 @@ def initialize_model_parallel(
     _PP = init_model_parallel_group(
         group_ranks, get_world_group().local_rank, backend, group_name="pp"
     )
-    if _PP.world_size > 1 and _PP.device.type != "cpu":
+    if _PP.world_size > 1 and torch.device(_PP.device).type != "cpu":
         # Initialize the full PP communicator before adjacent-stage batched P2P.
         torch.distributed.all_reduce(
             torch.zeros(1, device=_PP.device), group=_PP.device_group
