@@ -531,6 +531,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             + self.model_state.num_new_sampled_tokens_per_step
         )
 
+        self.dp_dummy_query_len = self.decode_query_len
+
         draft_logits = (
             self.speculator.draft_logits
             if isinstance(self.speculator, DraftModelSpeculator)
@@ -1014,6 +1016,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
+            if allow_skip_drafts:
+                # Only runtime DP dummy batches follow the previous proposal.
+                num_tokens = num_reqs * self.dp_dummy_query_len
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
@@ -2394,6 +2399,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_width = dp_sync_state.get_num_spec_tokens(
                 draft_width, self.dp_draft_schedule
             )
+            if self.dp_draft_schedule is not None and (
+                not dummy_run or scheduler_output.skip_drafts
+            ):
+                # All ranks, including idle ones, verify this width next step.
+                self.dp_dummy_query_len = 1 + draft_width
         elif scheduler_output.skip_drafts:
             draft_width = 0
         self.execute_model_state = ExecuteModelState(
