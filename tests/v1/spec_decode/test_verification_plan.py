@@ -5156,3 +5156,412 @@ def test_v13b_policy_cold_target_ring_drop_ema_and_linear_cap():
         num_draft_tokens=4,
     )
     assert runner._count_decode_temperature_banks(batch, 4) == (1, 0)
+
+
+def test_pr5_paired_counterfactual_anti_pingpong_and_temp_bank_isolation():
+    """Verify paired counterfactual survival transfer prevents both:
+    1. B=1 hard-prompt TREE -> CHAIN ping-pong against a 3-step-old frozen CHAIN probe.
+    2. C=64 T=0.8 CHAIN -> TREE bounce against a stale T=0 TREE snapshot.
+    3. Greedy (T=0) vs stochastic (T>0) bank EMA and paired calibration isolation.
+    """
+    from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
+        estimate_counterfactual_survival,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
+
+    # 1. Exact round-trip monotonicity of estimate_counterfactual_survival.
+    chain_in = np.array([[0.80, 0.55, 0.35, 0.20, 0.10, 0.05, 0.02]], dtype=np.float32)
+    beta = np.array([0.0, 1.2, 1.0, 0.8, 0.6, 0.4, 0.2, 0.1], dtype=np.float64)
+    tree_cf = estimate_counterfactual_survival(
+        chain_in, 8, to_tree=True, d0=0.0, beta=beta
+    )
+    assert tree_cf.shape == (1, 8)
+    assert np.all(np.diff(tree_cf[0]) <= 1e-6)
+    assert float(tree_cf[0].sum()) > float(chain_in[0].sum())
+    chain_rt = estimate_counterfactual_survival(
+        tree_cf, 7, to_tree=False, d0=0.0, beta=beta
+    )
+    assert np.allclose(chain_rt, chain_in, atol=1e-4)
+
+    req_grid = np.array([1.0, 64.0], dtype=np.float64)
+    tok_grid = np.array([1.0, 8.0, 16.0, 512.0, 1024.0], dtype=np.float64)
+    v_tree = np.array(
+        [[6.5, 6.6, 6.8, 25.0, 42.0], [7.2, 7.5, 8.0, 26.5, 44.0]], dtype=np.float64
+    )
+    v_chain = np.array(
+        [[6.5, 6.6, 6.6, 13.5, 25.0], [7.2, 7.4, 7.5, 13.8, 26.0]], dtype=np.float64
+    )
+    surf = CostSurface2D(
+        req_grid=req_grid,
+        token_grid=tok_grid,
+        base_grid_ms=v_tree,
+        chain_verify=ChainVerifySurface(
+            base_grid=(req_grid, tok_grid, v_chain, 0.0),
+            eager_grid=(req_grid, tok_grid, v_chain, 0.0),
+            ref_context_len=64.0,
+            ctx_slope_per_req_tok_ms=0.0,
+        ),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.full(65, 1.85, dtype=np.float64),
+        draft_chain_ms=np.full(65, 1.71, dtype=np.float64),
+        draft_skip_ms=np.full(65, 0.50, dtype=np.float64),
+        cudagraph_limit=512,
+    )
+    temp_np = np.zeros(8, dtype=np.float32)
+    temp_np[4:] = 0.8
+    with _make_cpu_av_manager(
+        max_num_reqs=8,
+        max_num_batched_tokens=512,
+        num_speculative_steps=15,
+        chain_num_drafts=7,
+    ) as mgr:
+        assert mgr._chain_ring is not None
+        mgr._temperature_np = temp_np
+        mgr._cost_surface = surf
+        mgr.cost_tables = (surf.draft_active_ms, np.full(513, 6.8, dtype=np.float64))
+
+        # Populate disjoint adjacent (TREE rnd=10, CHAIN rnd=11) pair on slot 0 (T=0).
+        easy_tree = np.array(
+            [
+                0.85,
+                0.70,
+                0.55,
+                0.42,
+                0.32,
+                0.24,
+                0.18,
+                0.14,
+                0.10,
+                0.08,
+                0.06,
+                0.04,
+                0.03,
+                0.02,
+                0.01,
+            ],
+            dtype=np.float32,
+        )
+        easy_chain = np.array(
+            [0.85, 0.62, 0.42, 0.28, 0.18, 0.10, 0.05], dtype=np.float32
+        )
+        mgr._stale_confidences[0].np[0] = easy_tree
+        mgr._stale_observed[0][0] = True
+        mgr._stale_obs_round[0][0] = 10
+        mgr._stale_write_seq[0] = 1
+        mgr._stale_seq_counter = 1
+        mgr._chain_ring.stale_confidences[0].np[0] = easy_chain
+        mgr._chain_ring.stale_observed[0][0] = True
+        mgr._chain_ring.stale_obs_round[0][0] = 11
+        mgr._chain_ring.stale_write_seq[0] = 1
+        mgr._chain_ring.stale_seq_counter = 1
+        mgr._draft_step_seq = 11
+        mgr._last_tree_draft_round = 10
+        mgr._last_chain_draft_round = 11
+        mgr._mode_policy_state.incumbent = ProposalMode.TREE
+        mgr._chain_graded = True
+        mgr._tree_graded = True
+
+        # Trigger pairing at round 11 -> populates greedy bank-0 counterfactual stats.
+        mgr.prepare_mode_forecast(
+            num_reqs=1,
+            slots=np.array([0], dtype=np.intp),
+            num_non_draft_tokens=np.array([1], dtype=np.int32),
+            ctx_lens_np=np.array([64], dtype=np.int32),
+            prefill_lens_np=np.array([16], dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert mgr._paired_d0_cnt[0] > 0.0
+        assert mgr._paired_d0_cnt[1] == 0.0
+
+        # 2. Three steps later (round 14, age=3 <= _MAX_MODE_OBS_AGE!), slot 0 hits
+        #    a HARD prompt in TREE while CHAIN ring still holds easy round-11 snapshot.
+        #    Counterfactual projection from live TREE must keep TREE ahead of CHAIN
+        #    (eliminating the 3-step out-of-phase B=1 ping-pong).
+        hard_tree = easy_tree * 0.45
+        mgr._stale_confidences[0].np[0] = hard_tree
+        mgr._stale_obs_round[0][0] = 14
+        mgr._stale_write_seq[0] = 2
+        mgr._stale_seq_counter = 2
+        mgr._draft_step_seq = 14
+        mgr._last_tree_draft_round = 14
+        fc_hard = mgr.prepare_mode_forecast(
+            num_reqs=1,
+            slots=np.array([0], dtype=np.intp),
+            num_non_draft_tokens=np.array([1], dtype=np.int32),
+            ctx_lens_np=np.array([64], dtype=np.int32),
+            prefill_lens_np=np.array([16], dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        r_tree = fc_hard.y_for(ProposalMode.TREE) / fc_hard.w_for(ProposalMode.TREE)
+        r_chain = fc_hard.y_for(ProposalMode.CHAIN) / fc_hard.w_for(ProposalMode.CHAIN)
+        assert r_tree > r_chain
+
+        # 3. Stochastic bank (slots 4..7, T=0.8) folds into *_stoch EMAs without
+        #    corrupting greedy bank-0 EMAs, and strict bank isolation ensures
+        #    greedy calibration never leaks into an uncalibrated stochastic bank.
+        greedy_ema_before = (
+            mgr._chain_mean_survival_ema.copy()
+            if mgr._chain_mean_survival_ema is not None
+            else None
+        )
+        stoch_chain = easy_chain * 0.5
+        for s in range(4, 8):
+            mgr._chain_ring.stale_confidences[0].np[s] = stoch_chain
+            mgr._chain_ring.stale_observed[0][s] = True
+            mgr._chain_ring.stale_obs_round[0][s] = 15
+        mgr._chain_ring.stale_write_seq[0] = 3
+        mgr._chain_ring.stale_seq_counter = 3
+        mgr._draft_step_seq = 15
+        mgr._last_chain_draft_round = 15
+        mgr._mode_policy_state.incumbent = ProposalMode.CHAIN
+        fc_stoch_before = mgr.prepare_mode_forecast(
+            num_reqs=4,
+            slots=np.arange(4, 8, dtype=np.intp),
+            num_non_draft_tokens=np.ones(4, dtype=np.int32),
+            ctx_lens_np=np.full(4, 64, dtype=np.int32),
+            prefill_lens_np=np.full(4, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert mgr._chain_mean_survival_ema_stoch is not None
+        assert float(mgr._chain_mean_survival_ema_stoch[0]) == pytest.approx(
+            float(stoch_chain[0]), abs=1e-4
+        )
+        if greedy_ema_before is not None:
+            assert mgr._chain_mean_survival_ema is not None
+            assert np.allclose(mgr._chain_mean_survival_ema, greedy_ema_before)
+        # Mutating greedy bank-0 calibration must NOT alter uncalibrated bank-1.
+        saved_b0_num = (
+            mgr._paired_beta_num[0].copy()
+            if mgr._paired_beta_num[0] is not None
+            else None
+        )
+        mgr._paired_beta_num[0] = np.full(15, 50.0, dtype=np.float64)
+        fc_stoch_after = mgr.prepare_mode_forecast(
+            num_reqs=4,
+            slots=np.arange(4, 8, dtype=np.intp),
+            num_non_draft_tokens=np.ones(4, dtype=np.int32),
+            ctx_lens_np=np.full(4, 64, dtype=np.int32),
+            prefill_lens_np=np.full(4, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert fc_stoch_after.y_for(ProposalMode.TREE) == pytest.approx(
+            fc_stoch_before.y_for(ProposalMode.TREE), rel=1e-6
+        )
+        mgr._paired_beta_num[0] = saved_b0_num
+
+        # 3b. Real 64-req stochastic C=64 T=0.8 batch with bank-1 paired stats
+        #     keeps CHAIN strictly ahead of stale T=0 TREE (`r_chain > r_tree`).
+        with _make_cpu_av_manager(
+            max_num_reqs=64,
+            max_num_batched_tokens=2048,
+            num_speculative_steps=15,
+            chain_num_drafts=7,
+        ) as mgr64:
+            assert mgr64._chain_ring is not None
+            mgr64._temperature_np = np.full(64, 0.8, dtype=np.float32)
+            mgr64._cost_surface = surf
+            mgr64.cost_tables = (
+                surf.draft_active_ms,
+                np.full(2049, 26.5, dtype=np.float64),
+            )
+            mgr64._paired_d0_sum[1] = 0.0
+            mgr64._paired_d0_cnt[1] = 64.0
+            mgr64._paired_beta_num[1] = np.full(15, 1.0, dtype=np.float64)
+            mgr64._paired_beta_den[1] = np.full(15, 4.0, dtype=np.float64)
+            mgr64._paired_beta_cnt[1] = np.full(15, 64.0, dtype=np.float64)
+            mgr64._mean_survival_ema = np.full(15, 0.95, dtype=np.float32)
+            mgr64._chain_ring.stale_confidences[0].np[:64] = stoch_chain
+            mgr64._chain_ring.stale_observed[0][:64] = True
+            mgr64._chain_ring.stale_obs_round[0][:64] = 20
+            mgr64._chain_ring.stale_write_seq[0] = 1
+            mgr64._chain_ring.stale_seq_counter = 1
+            mgr64._draft_step_seq = 20
+            mgr64._last_chain_draft_round = 20
+            mgr64._mode_policy_state.incumbent = ProposalMode.CHAIN
+            mgr64._chain_graded = True
+            mgr64._tree_graded = True
+            fc_c64 = mgr64.prepare_mode_forecast(
+                num_reqs=64,
+                slots=np.arange(64, dtype=np.intp),
+                num_non_draft_tokens=np.ones(64, dtype=np.int32),
+                ctx_lens_np=np.full(64, 64, dtype=np.int32),
+                prefill_lens_np=np.full(64, 16, dtype=np.int32),
+                scheduler_skip_drafts=False,
+                num_spec_tokens_to_schedule=15,
+            )
+            r_chain_64 = fc_c64.y_for(ProposalMode.CHAIN) / fc_c64.w_for(
+                ProposalMode.CHAIN
+            )
+            r_tree_64 = fc_c64.y_for(ProposalMode.TREE) / fc_c64.w_for(
+                ProposalMode.TREE
+            )
+            assert r_chain_64 > r_tree_64
+
+        # 4. Mixed-bank isolation:
+        #    (a) In _load_and_update_survival_matrix, 1 greedy + 3 stochastic
+        #        rows use batch-wide num_draft_reqs=4 (no B=1 EMA shrinkage on
+        #        the single greedy row) and stale obs_round rows are excluded.
+        mgr._chain_mean_survival_ema = np.full(7, 0.20, dtype=np.float32)
+        mgr._chain_mean_survival_ema_count = np.full(7, 64.0, dtype=np.float64)
+        mgr._chain_mean_survival_ema_seq = 3
+        mgr._chain_ring.stale_confidences[0].np[0] = np.full(7, 0.90, dtype=np.float32)
+        mgr._chain_ring.stale_observed[0][0] = True
+        mgr._chain_ring.stale_obs_round[0][0] = 15
+        mgr._chain_ring.stale_confidences[0].np[1] = np.full(7, 0.10, dtype=np.float32)
+        mgr._chain_ring.stale_observed[0][1] = True
+        mgr._chain_ring.stale_obs_round[0][1] = 1  # stale (age=14 > 4)
+        mgr._chain_ring.stale_write_seq[0] = 4
+        mgr._chain_ring.stale_seq_counter = 4
+        mixed_slots = np.array([0, 4, 5, 6], dtype=np.intp)
+        surv_mix, _, _ = mgr._load_and_update_survival_matrix(
+            mixed_slots, np.full(4, 7, dtype=np.int32), is_chain_step=True
+        )
+        assert float(surv_mix[0, 0]) == pytest.approx(0.90, abs=1e-4)
+        # Verify stale slot 1 (0.10, round=1) is ignored when loading slot 0 + slot 1.
+        mgr._chain_mean_survival_ema = None
+        mgr._chain_mean_survival_ema_count = None
+        mgr._chain_mean_survival_ema_seq = 0
+        mgr._chain_ring.stale_write_seq[0] = 5
+        mgr._chain_ring.stale_seq_counter = 5
+        mgr._load_and_update_survival_matrix(
+            np.array([0, 1], dtype=np.intp),
+            np.full(2, 7, dtype=np.int32),
+            is_chain_step=True,
+        )
+        assert mgr._chain_mean_survival_ema is not None
+        assert float(mgr._chain_mean_survival_ema[0]) == pytest.approx(0.90, abs=1e-4)
+
+        #    (b) Mixed-bank forecast must not overwrite a live fresh stochastic
+        #        CHAIN row (0.085) with greedy TREE EMA (0.95) when slot 4 is
+        #        unobserved in TREE.
+        mgr._mean_survival_ema = np.full(15, 0.95, dtype=np.float32)
+        mgr._mean_survival_ema_stoch = None
+        for s in (0, 1):
+            mgr._stale_confidences[0].np[s] = np.full(15, 0.95, dtype=np.float32)
+            mgr._stale_observed[0][s] = True
+            mgr._stale_obs_round[0][s] = 15
+        mgr._stale_observed[0][4] = False
+        mgr._stale_obs_round[0][4] = -1
+        mgr._chain_ring.stale_confidences[0].np[4] = np.full(7, 0.085, dtype=np.float32)
+        mgr._chain_ring.stale_observed[0][4] = True
+        mgr._chain_ring.stale_obs_round[0][4] = 15
+        mgr._mode_policy_state.incumbent = ProposalMode.TREE
+        fc_mixed = mgr.prepare_mode_forecast(
+            num_reqs=3,
+            slots=np.array([0, 1, 4], dtype=np.intp),
+            num_non_draft_tokens=np.ones(3, dtype=np.int32),
+            ctx_lens_np=np.full(3, 64, dtype=np.int32),
+            prefill_lens_np=np.full(3, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        # Slot 4 kept its low 0.085*7 chain expectation instead of greedy ~0.95*7.
+        assert fc_mixed.y_for(ProposalMode.CHAIN) < 3.0 + 2.0 * 7.0 + 1.5
+
+        # 5. Active SKIP stays legal after freshness window expires (`ever_obs`),
+        #    and a SKIP step barriers pre-SKIP TREE from pairing with post-SKIP CHAIN.
+        mgr._draft_step_seq = 30
+        mgr._mode_policy_state.incumbent = ProposalMode.SKIP
+        fc_skip_stale = mgr.prepare_mode_forecast(
+            num_reqs=1,
+            slots=np.array([0], dtype=np.intp),
+            num_non_draft_tokens=np.array([1], dtype=np.int32),
+            ctx_lens_np=np.array([64], dtype=np.int32),
+            prefill_lens_np=np.array([16], dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert fc_skip_stale.legal_mode_mask & MODE_BIT_SKIP
+
+        # Simulate TREE at draft_step_seq=30, then real SKIP / idle DP fences,
+        # then CHAIN at draft_step_seq=31 (must NOT collapse into adjacent pair).
+        d0_cnt_before = mgr._paired_d0_cnt[0]
+        mgr.on_dp_idle_round_completed(ProposalMode.SKIP, serving_round=40)
+        mgr.build_step_verification_plan(
+            agreed_mode=ProposalMode.SKIP,
+            probe_mode=None,
+            serving_round=41,
+            local_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        mgr._stale_obs_round[0][0] = 30
+        mgr._stale_write_seq[0] = 10
+        mgr._stale_seq_counter = 10
+        mgr._draft_step_seq = 31
+        mgr._last_chain_draft_round = 31
+        mgr._chain_ring.stale_obs_round[0][0] = 31
+        mgr._chain_ring.stale_write_seq[0] = 10
+        mgr._chain_ring.stale_seq_counter = 10
+        mgr._update_paired_counterfactual_stats(
+            np.array([0], dtype=np.intp),
+            mgr._stale_confidences[0].np[:1],
+            np.array([True]),
+            np.array([30], dtype=np.int64),
+            10,
+            mgr._chain_ring.stale_confidences[0].np[:1],
+            np.array([True]),
+            np.array([31], dtype=np.int64),
+            10,
+        )
+        assert mgr._paired_d0_cnt[0] == d0_cnt_before
+        # Verify _merge_cf also rejects adjacency across the SKIP fence (round
+        # 30 -> SKIP -> round 31) so pre-gap CHAIN 0.85 is projected instead of
+        # kept verbatim when TREE drops to hard_tree after the SKIP gap.
+        mgr._stale_confidences[0].np[0] = hard_tree
+        mgr._stale_obs_round[0][0] = 31
+        mgr._stale_write_seq[0] = 11
+        mgr._stale_seq_counter = 11
+        mgr._chain_ring.stale_confidences[0].np[0] = easy_chain
+        mgr._chain_ring.stale_obs_round[0][0] = 30
+        mgr._chain_ring.stale_write_seq[0] = 11
+        mgr._chain_ring.stale_seq_counter = 11
+        mgr._last_tree_draft_round = 31
+        mgr._last_chain_draft_round = 30
+        mgr._mode_policy_state.incumbent = ProposalMode.TREE
+        fc_post_skip = mgr.prepare_mode_forecast(
+            num_reqs=1,
+            slots=np.array([0], dtype=np.intp),
+            num_non_draft_tokens=np.array([1], dtype=np.int32),
+            ctx_lens_np=np.array([64], dtype=np.int32),
+            prefill_lens_np=np.array([16], dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert fc_post_skip.y_for(ProposalMode.TREE) / fc_post_skip.w_for(
+            ProposalMode.TREE
+        ) > fc_post_skip.y_for(ProposalMode.CHAIN) / fc_post_skip.w_for(
+            ProposalMode.CHAIN
+        )
+        # Verify per-bank masked dispersion preserves exact mass on replaceable
+        # rows without shifting mass when a live stochastic row is protected.
+        src_d = np.array([[0.9, 0.8], [0.5, 0.4], [0.9, 0.8]], dtype=np.float32)
+        cur_d = np.array([[0.7, 0.5], [0.7, 0.5], [0.085, 0.085]], dtype=np.float32)
+        rep_d = np.array([True, True, False], dtype=np.bool_)
+        disp_d = mgr._transfer_dispersion_per_bank(
+            src_d, cur_d, rep_d, np.array([0, 1, 4], dtype=np.intp)
+        )
+        assert float(disp_d[:2].sum()) == pytest.approx(
+            float(cur_d[:2].sum()), rel=1e-5
+        )
+        assert np.allclose(disp_d[2], cur_d[2])
+
+        # 6. Single-mode should_skip_next_drafts B=1 uses stochastic EMA bank.
+        mgr._mean_survival_ema = np.full(15, 0.98, dtype=np.float32)
+        mgr._mean_survival_ema_stoch = np.full(15, 0.01, dtype=np.float32)
+        mgr._stale_confidences[0].np[4] = np.full(15, 0.02, dtype=np.float32)
+        mgr._stale_observed[0][4] = True
+        mgr._stale_obs_round[0][4] = -1
+        skip_b1, _, act_b1, _, _, _ = mgr._decide_skip_next_drafts_rank0(
+            num_reqs=1,
+            slots=np.array([4], dtype=np.intp),
+            num_sampling_requests=1,
+            eff_steps=15,
+            skipping=True,
+            context_lens=np.array([64], dtype=np.int32),
+        )
+        assert act_b1 == 0 and skip_b1 is True

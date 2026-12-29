@@ -928,6 +928,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.chain_num_drafts if self.speculator is not None else 0
             ),
             supports_mixed_prefill_tree_verify=self.supports_mixed_prefill_tree_verify,
+            temperature_np=(
+                self.sampler.sampling_states.temperature.np
+                if self.sampler is not None and hasattr(self.sampler, "sampling_states")
+                else None
+            ),
         )
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
