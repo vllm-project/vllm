@@ -499,6 +499,17 @@ class DFlashSpeculator(DraftModelSpeculator):
             hidden_states = last_hidden_states[start:num_tokens]
         self.hidden_states[start:num_tokens].copy_(hidden_states)
 
+    def _kept_context_rows(self, dummy_run: bool) -> torch.Tensor | None:
+        """Rows whose context K/V a no-draft step stores
+        (`ModelState.draft_context_rows`), or None for every row.
+
+        Only a P/D prefill instance (`prefill_context_kv_only`) stores just
+        those rows, the case validated so far. A co-located instance that skips
+        drafts on a step (`skip_drafts`) still stores every row."""
+        if dummy_run or not self.context_kv_only:
+            return None
+        return self.model_state.draft_context_rows()
+
     def _store_context_rows(
         self,
         rows: torch.Tensor,
@@ -700,7 +711,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            rows = None if dummy_run else self.model_state.draft_context_rows()
+            rows = self._kept_context_rows(dummy_run)
             if rows is not None:
                 self._store_context_rows(rows, last_hidden_states, aux_hidden_states)
                 return self.draft_tokens[:num_reqs]
