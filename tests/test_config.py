@@ -36,6 +36,7 @@ from vllm.config import (
     EPLBConfig,
     HiSparseConfig,
     KernelConfig,
+    KVEventsConfig,
     KVTransferConfig,
     LoRAConfig,
     ModelConfig,
@@ -7233,3 +7234,10 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+@pytest.mark.parametrize("field_name", ["buffer_steps", "hwm", "max_queue_size"])
+def test_kv_events_config_rejects_negative_limits(field_name):
+    assert getattr(KVEventsConfig(**{field_name: 0}), field_name) == 0
+    with pytest.raises(ValidationError, match=field_name):
+        KVEventsConfig(**{field_name: -1})
