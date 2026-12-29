@@ -577,12 +577,7 @@ ASYM_LAYOUTS = ["unified", "grouped"]
 
 
 def test_reshape_and_cache_flash_asymmetric_tiny_head() -> None:
-    """A single small head still fills the cache correctly.
-
-    num_heads * max(head_size, v_head_size) is below one warp here, so a launch
-    that sized the block from the element count would schedule zero warps and
-    the per-head loop would never advance.
-    """
+    """A single small head still fills the cache correctly."""
     set_random_seed(0)
     device = "cuda:0"
     torch.set_default_device(device)
@@ -783,6 +778,78 @@ def test_reshape_and_cache_flash_unaligned_rows(
         kv_scale_type="tensor",
         implementation=implementation,
     )
+
+
+@pytest.mark.parametrize("num_heads,head_size", [(1, 8), (3, 7), (3, 16), (20, 8)])
+@pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
+@pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
+@pytest.mark.parametrize("kv_scale_type", KV_SCALE_TYPES)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_small_heads(
+    kv_cache_factory_flashinfer,
+    num_heads: int,
+    head_size: int,
+    kv_cache_dtype: str,
+    kv_cache_layout: str,
+    kv_scale_type: str,
+) -> None:
+    """Rows smaller than a warp, or not a whole number of warps, are written
+    completely, also with a block size that is not a power of two."""
+    test_reshape_and_cache_flash(
+        kv_cache_factory_flashinfer,
+        num_tokens=42,
+        num_heads=num_heads,
+        head_size=head_size,
+        block_size=12,
+        num_blocks=16,
+        dtype=torch.bfloat16,
+        seed=0,
+        device=CUDA_DEVICES[0],
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_layout=kv_cache_layout,
+        kv_scale_type=kv_scale_type,
+        implementation="cuda",
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("head_size", [128, 46])
+@torch.inference_mode()
+def test_reshape_and_cache_flash_fp8_codes(dtype: torch.dtype, head_size: int) -> None:
+    """Per-head scaled fp8 codes match x / scale to one code, padded (-1) and
+    unlisted slots stay untouched, and an empty batch is a no-op."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    num_heads, block_size, num_blocks = 4, 16, 2
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
+    slots = torch.tensor([0, 5, -1, 16, 31], device=device)
+    shape = (len(slots), num_heads, head_size)
+    key, value = (torch.randn(shape, dtype=dtype, device=device) for _ in range(2))
+    key[0] = value[0] = 0
+    k_scale = torch.tensor([0.0, 0.013, 0.7, 3.0], device=device)
+    v_scale = k_scale.flip(0)
+    key[:, 0] = value[:, 3] = 0  # a zero scale only comes with all-zero data
+    caches = torch.full(
+        (2, num_blocks, block_size, num_heads, head_size),
+        0x5A,
+        dtype=torch.uint8,
+        device=device,
+    )
+    expected = caches.clone()
+
+    ops.reshape_and_cache_flash(
+        key[:0], value[:0], *caches, slots[:0], "fp8", k_scale, v_scale
+    )
+    assert torch.equal(caches, expected)
+
+    ops.reshape_and_cache_flash(key, value, *caches, slots, "fp8", k_scale, v_scale)
+    written = slots[slots >= 0]
+    for out, x, scale in zip(expected, (key, value), (k_scale, v_scale)):
+        ref = (x.float() / scale[:, None]).nan_to_num(0).clamp(-fp8_max, fp8_max)
+        out.flatten(0, 1)[written] = ref[slots >= 0].to(fp8_dtype).view(torch.uint8)
+    # Codes of equal sign are ordered by magnitude, so neighbors differ by 1.
+    assert (caches.short() - expected.short()).abs().max() <= 1
 
 
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)

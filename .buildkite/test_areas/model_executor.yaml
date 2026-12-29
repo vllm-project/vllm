@@ -72,6 +72,7 @@ steps:
   - vllm/models/nemotron_h/
   - vllm/models/ergo/amd/
   - tests/model_executor
+  - tests/config_utils.py
   - tests/single_rank_group.py
   - tests/model_executor/test_jit_warmup.py
   - tests/model_executor/test_jit_warmup_cutedsl_launcher.py
@@ -111,6 +112,7 @@ steps:
   - vllm/model_executor/parameter.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/weight_checker.py
   - tests/conftest.py
   - tests/utils.py
   - tests/model_executor/model_loader/test_direct_reload.py
@@ -165,6 +167,7 @@ steps:
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/weight_checker.py
   - tests/model_executor/model_loader/test_reload_refit.py
   working_dir: "/vllm-workspace/"
   commands:
