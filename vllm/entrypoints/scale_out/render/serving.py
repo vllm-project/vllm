@@ -37,7 +37,6 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.multimodal.parse import MultiModalDataParser
 from vllm.parser.utils import count_history_tool_calls
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -101,9 +100,6 @@ class ServingRender(BaseServing):
         self._merge_inline_system = (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
         )
-
-        self._placeholder_metadata_parser: MultiModalDataParser | None = None
-        self._placeholder_metadata_parser_failed = False
 
         self.default_sampling_params = (
             online_renderer.model_config.get_diff_sampling_param()
@@ -181,18 +177,15 @@ class ServingRender(BaseServing):
 
         # Resolve here what OpenAIServingChat passes to the engine:
         # `_grammar_from_parser` (set by `adjust_request`) is not serialized.
-        chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
-            request
+        chat_params = self.online_renderer.effective_chat_params(request)
+        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
+        reasoning_parser_kwargs = self._reasoning_parser_kwargs(
+            request, chat_template_kwargs
         )
-        reasoning_parser_kwargs = self._reasoning_parser_kwargs(chat_template_kwargs)
         parser = None
         if reasoning_parser_kwargs is not None:
-            assert self.online_renderer.parser is not None
-            parser = self.online_renderer.parser(
-                self.online_renderer.renderer.get_tokenizer(),
-                request.tools,
-                chat_template_kwargs=reasoning_parser_kwargs.chat_template_kwargs,
-                model_config=self.model_config,
+            parser = self.online_renderer.make_parser(
+                request, reasoning_parser_kwargs.chat_template_kwargs
             )
         reasoning_ended = request.resolve_reasoning_ended(parser, token_ids)
 
@@ -393,9 +386,7 @@ class ServingRender(BaseServing):
             ),
             sampling_params=params,
             model=request.model,
-            reasoning_parser_kwargs=self._reasoning_parser_kwargs(
-                self.online_renderer.effective_chat_template_kwargs(request)
-            ),
+            reasoning_parser_kwargs=self._reasoning_parser_kwargs(request),
             stream=bool(request.stream),
             cache_salt=request.cache_salt,
             priority=request.priority,
@@ -405,36 +396,24 @@ class ServingRender(BaseServing):
         )
 
     def _reasoning_parser_kwargs(
-        self, chat_template_kwargs: dict[str, Any]
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> ReasoningParserKwargs | None:
         parser_cls = self.online_renderer.parser
         if parser_cls is None or parser_cls.reasoning_parser_cls is None:
             return None
+        if chat_template_kwargs is None:
+            chat_params = self.online_renderer.effective_chat_params(request)
+            chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
         return ReasoningParserKwargs(chat_template_kwargs=chat_template_kwargs)
 
     def _placeholder_metadata_fields(self, modality: str) -> set[str]:
         """Fields the EC consumer still requires after embeddings transfer."""
-        if self._placeholder_metadata_parser_failed:
+        mm_processor = self.online_renderer.renderer.mm_processor
+        if mm_processor is None:
             return set()
-        if self._placeholder_metadata_parser is None:
-            try:
-                from vllm.multimodal import MULTIMODAL_REGISTRY
-
-                self._placeholder_metadata_parser = (
-                    MULTIMODAL_REGISTRY.create_processor(
-                        self.model_config
-                    ).info.data_parser
-                )
-            except Exception:
-                logger.debug(
-                    "Could not load placeholder metadata fields; "
-                    "mm_metadata will use keep_on_cpu fields only."
-                )
-                self._placeholder_metadata_parser_failed = True
-                return set()
-        return set(
-            self._placeholder_metadata_parser.placeholder_metadata_fields(modality)
-        )
+        return set(mm_processor.info.data_parser.placeholder_metadata_fields(modality))
 
     def _extract_mm_features(
         self,

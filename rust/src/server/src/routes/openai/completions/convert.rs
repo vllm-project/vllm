@@ -162,7 +162,7 @@ pub(super) fn prepare_completion_request(
         request_id: request_id.clone(),
         // Set per prompt below.
         prompt: Prompt::default(),
-        mm_features: None,
+        mm_inputs: None,
         sampling_params: SamplingParams {
             temperature: request.temperature,
             watermarking: request.watermarking,
@@ -351,6 +351,7 @@ mod tests {
         ChatBackend, ChatRenderer, ChatRequest, ChatRequestProcessor, DynChatOutputProcessor,
         DynChatRenderer, NewChatOutputProcessorOptions, RenderedPrompt,
     };
+    use vllm_llm::MmInputFormat;
     use vllm_text::tokenizer::DynTokenizer;
     use vllm_text::{
         Prompt, PromptTruncation, PromptTruncationLimit, TextBackend, TextRequest,
@@ -436,7 +437,11 @@ mod tests {
             served_model_names: ServedModelNames::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()]),
             max_model_len: Some(64),
             text: TextRequestProcessor::new(Arc::new(TestTextBackend), 64),
-            chat: ChatRequestProcessor::new(Arc::new(TestTextBackend), None, None),
+            chat: ChatRequestProcessor::new(
+                Arc::new(TestTextBackend),
+                MmInputFormat::for_test(),
+                None,
+            ),
             lora_modules: Vec::new(),
         }
     }

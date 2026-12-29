@@ -20,10 +20,11 @@ vllm serve <model> --enable-scale-out
 ## API Reference
 
 - [Completions Render API](renderer.md) (`/v1/completions/render`)
-    - Returns one generation request per prompt. For a batch, the renderer
-      appends the prompt index to `kv_transfer_params.transfer_id` so prefill
-      and decode can pair each prompt. For example, `xfer` becomes `xfer-0`
-      and `xfer-1` for two prompts. A single prompt keeps `xfer`.
+    - Returns one generation request per prompt. For two prompts with
+      `kv_transfer_params.transfer_id` set to `xfer`, the renderer returns
+      `xfer-0` and `xfer-1`, matching `/v1/completions`. A single prompt keeps
+      `xfer`. Requests with `do_remote_prefill` or `do_remote_decode` enabled
+      still require a single prompt.
 - [Chat Completions Render API](renderer.md) (`/v1/chat/completions/render`)
     - Render chat completions
 - [Messages Render API](renderer.md) (`/v1/messages/render`)
