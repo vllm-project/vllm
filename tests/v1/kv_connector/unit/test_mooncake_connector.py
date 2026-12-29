@@ -48,6 +48,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
     resolve_worker_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config_report import (
+    validate_settings,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     BlockCopy,
     KVConnectorRole,
@@ -79,6 +82,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     DEFAULT_TRANSFER_TIMEOUT_S,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent_config import (
+    build_tent_config,
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
@@ -3865,6 +3871,62 @@ def test_sleep_mode_checks_switch_presence(monkeypatch, switch, expected):
         kv_connector_extra_config={"kv_lease_duration": -1, "transfer_engine": "tent"},
     )
     assert MooncakeConnector.supports_sleep_mode(kv) is expected
+
+
+def test_tent_config_rejects_conflicting_protocol_and_devices():
+    with pytest.raises(RuntimeError, match="mooncake_protocol.*device_name"):
+        build_tent_config(
+            hostname="127.0.0.1",
+            protocol="rdma",
+            protocol_explicit=True,
+            device_name="mlx5_0",
+            overrides={
+                "transports": {"rdma": {"enable": False}},
+                "topology/rdma_whitelist": ["mlx5_1"],
+            },
+        )
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_config_report_forced_tcp_only_fails_explicit_rdma(explicit):
+    extra = {"transfer_engine": "tent"}
+    if explicit:
+        extra["mooncake_protocol"] = "rdma"
+    cfg, _ = _resolve_settings(extra)
+    # MC_FORCE_TCP already disabled RDMA during resolution.
+    settings = {
+        "mooncake.tent.transports.rdma.enable": {"resolved": False, "effective": False},
+        "mooncake.tent.transports.force_tcp": {"effective": True},
+    }
+    result = validate_settings(cfg, settings, caller_sources={}, rdma_whitelist=[])
+    (conflict,) = result["errors" if explicit else "warnings"]
+    assert not result["warnings" if explicit else "errors"]
+    assert conflict["key"] == "vllm.mooncake_protocol"
+    assert {item["key"] for item in conflict["evidence"]} == set(settings)
+
+
+def test_config_report_warns_once_for_overridden_and_clipped_queue_depth():
+    cfg, _ = _resolve_settings(
+        {
+            "transfer_engine": "tent",
+            "tent_config": {"transports/rdma/endpoint/max_qp_wr": 4096},
+        }
+    )
+    key = "mooncake.tent.transports.rdma.endpoint.max_qp_wr"
+    settings = {
+        key: {
+            "source": "MC_MAX_WR",
+            "history": [{"source": "caller_config", "value": 4096}],
+            "resolved": 65536,
+            "effective": 32768,
+            "reason": "device_limit",
+        }
+    }
+    result = validate_settings(cfg, settings, caller_sources={}, rdma_whitelist=[])
+    assert not result["errors"]
+    (warning,) = result["warnings"]
+    assert warning["key"] == key
+    assert warning["changes"] == ["input_override", "effective_change"]
 
 
 def test_config_sources_and_scope():
