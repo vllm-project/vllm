@@ -4543,6 +4543,32 @@ def test_evict_blocks_removes_invalid_duplicates_from_index():
     assert not index._dup_ids
 
 
+def test_block_pool_reset_prefix_cache_multi_pool_deferred_blocks():
+    """BlockPool.reset_prefix_cache counts only deferred blocks belonging to
+    that pool and rejects blocks that still have an active reference outside
+    deferred_blocks.
+    """
+    pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    pool_b = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    (blk_a,) = pool_a.get_new_blocks(1)
+    (blk_b,) = pool_b.get_new_blocks(1)
+
+    # Extra active ref on blk_a not covered by deferred_blocks must fail pool_a.
+    pool_a.touch([blk_a])
+    assert pool_a.reset_prefix_cache([blk_a, blk_b]) is False
+    assert pool_b.reset_prefix_cache([blk_a, blk_b]) is True
+    assert blk_b.ref_cnt == 1
+
+    # Passing both refs for blk_a accounts for all refs on pool_a.
+    assert pool_a.reset_prefix_cache([blk_a, blk_a, blk_b]) is True
+    assert blk_a.ref_cnt == 2
+
+    pool_a.free_blocks([blk_a, blk_a])
+    pool_b.free_blocks([blk_b])
+    assert pool_a.get_num_free_blocks() == 3
+    assert pool_b.get_num_free_blocks() == 3
+
+
 def test_maybe_evict_cached_block():
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     block_hash0 = make_block_hash_with_group_id(BlockHash(b"10"), 1000)
