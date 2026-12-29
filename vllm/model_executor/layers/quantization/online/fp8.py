@@ -278,10 +278,12 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            expose_input_quant_key(layer, self.fp8_linear)
             layer._already_called_process_weights_after_loading = True
             return
 
         if getattr(layer, "_already_called_process_weights_after_loading", False):
+            expose_input_quant_key(layer, self.fp8_linear)
             return
 
         layer.input_scale = None
@@ -298,6 +300,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_scale", weight_scale.data)
 
         self.fp8_linear.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.fp8_linear)
         self.release_requantization_source_weights(layer)
 
         # Prevent duplicate processing (e.g., during weight reload)
