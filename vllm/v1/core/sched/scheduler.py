@@ -350,6 +350,9 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds
             )
+            self.ec_connector.bind_encoder_cache_reservation(
+                self.encoder_cache_manager.reserve_loads
+            )
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
@@ -2397,6 +2400,7 @@ class Scheduler(SchedulerInterface):
         publication_inputs: list[int] | None = None,
         new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+        blocked_inputs: list[int] = []
         with self.encoder_cache_manager.plan_evictions() as evictions:
             inputs = self._try_schedule_encoder_inputs(
                 request,
@@ -2407,7 +2411,15 @@ class Scheduler(SchedulerInterface):
                 pending_evictions=evictions,
                 publication_inputs=publication_inputs,
                 new_cache_hits=new_cache_hits,
+                blocked_inputs=blocked_inputs,
             )
+        if (
+            self.ec_connector is not None
+            and not self.ec_connector.prepare_encoder_inputs(
+                request, inputs[0], blocked_inputs[0] if blocked_inputs else None
+            )
+        ):
+            return [], 0, encoder_compute_budget, [], [], []
         return (*inputs, evictions)
 
     def _try_schedule_encoder_inputs(
@@ -2421,6 +2433,7 @@ class Scheduler(SchedulerInterface):
         pending_evictions: list[tuple[str, int]] | None = None,
         publication_inputs: list[int] | None = None,
         new_cache_hits: list[int] | None = None,
+        blocked_inputs: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2548,7 +2561,9 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 cached_num_encoder_embeds = (
-                    self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
+                    self.encoder_cache_manager.get_cached_num_encoder_embeds(
+                        request, i, include_pending=True
+                    )
                 )
                 if cached_num_encoder_embeds is not None and (
                     self._reject_on_encoder_cache_embed_mismatch(
@@ -2621,6 +2636,8 @@ class Scheduler(SchedulerInterface):
                 pending_evictions=pending_evictions,
             ):
                 # The input is pending or there is insufficient cache or compute.
+                if blocked_inputs is not None:
+                    blocked_inputs.append(i)
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.

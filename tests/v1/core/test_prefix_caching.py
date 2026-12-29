@@ -7120,8 +7120,9 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event(make_m
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("under_pressure", [False, True])
 def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(
-    make_manager, async_scheduling
+    make_manager, async_scheduling, under_pressure
 ):
     """A resumed prefill over [0, 95) runs in one pass with prompt=50. Under
     retention_interval=0, neither the skipped block-0 end (64) nor the
@@ -7172,6 +7173,22 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(
     else:
         finish(resumed_prefill)
         schedule(1)
+
+    probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
+    if under_pressure:
+        _, retained = manager.take_mamba_prefill_checkpoints()
+        manager.free_blocks(retained)
+        assert manager.get_computed_blocks(probe)[1] == 48
+        for token in range(1, 65):
+            finish(1)
+            schedule(1)
+            other = make_request(str(token), [token] * 32, hash_block_size, sha256)
+            assert manager.allocate_slots(other, 32)
+            manager.free(other)
+        if manager.get_computed_blocks(probe)[1]:
+            pytest.fail("Mamba retains the prompt. Revisit GDPStateManager (#61281).")
+        pytest.xfail("#61281: the prompt was evicted during decode")
+
     manager.free(req)
 
     # The state at 64 was never computed and the one at 80 is transient, so
@@ -7179,7 +7196,6 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(
     # exported into a detached block.
     assert not manager.has_cached_block(req.block_hashes[3], 1)
     assert not manager.has_cached_block(req.block_hashes[4], 1)
-    probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
     _, num_hit_tokens, _ = manager.get_computed_blocks(probe)
     assert num_hit_tokens == 48
 

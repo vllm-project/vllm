@@ -414,7 +414,7 @@ existing completion paths release them.
 
 #### Protocol
 
-- **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `1`) — a version mismatch is NACKed.
+- **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `4`) — a version mismatch is NACKed.
 - **Compatibility check**: every `XferReq` carries a SHA-256 hash over `(vllm_version, model, dtype, block_size_bytes)`; the producer NACKs (`NACK_INCOMPAT`) any peer whose hash differs.
 - **Ack statuses**: `OK`, `NACK_MISSING` (the producer no longer holds the encoding), `NACK_NOT_READY` (held, but its save has not landed), `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`. Only `NACK_NOT_READY` is retryable — `RETRYABLE_NACKS` in `cpu/protocol.py` is what both ends consult, so the classification lives with the wire vocabulary rather than at each call site.
 - **Data plane**: NIXL (`UCX` backend) or MoRI-IO (RDMA backend), chosen by `ec_transport`; consumer-initiated `READ` either way — the consumer pulls bytes directly out of the producer's registered mmap region; the producer never pushes. MoRI-IO has no per-transfer notification equivalent to NIXL's, so the MoRI-IO transport tells the producer a READ finished over a ZMQ `PUSH`→`PULL` pair; the producer's `PULL` endpoint travels in its agent metadata.
@@ -453,7 +453,7 @@ EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_c
 | `ec_enable_p2p` | `bool` | No (default `false`) | Enables P2P transfer in addition to local CPU offload, whichever `ec_transport` is used. `ec_enable_nixl` is accepted as its former name and used when `ec_enable_p2p` is absent. Omitted or `false` imports no NIXL/MoRI-IO/ZMQ. Extra config is not type coerced, so a string value is parsed: `"true"`, `"1"`, `"yes"` enable it, anything else does not. |
 | `ec_transport` | `"nixl" \| "moriio"` | No (default `"nixl"`) | P2P data plane, used only when `ec_enable_p2p` is true. `"nixl"` needs the `nixl` package; `"moriio"` needs the `mori` package (AMD MoRI-IO) and RDMA devices in the container, and does not use NIXL. Any other value raises `ValueError`. Use the same value on producer and consumer. |
 | `consumer_ack_timeout_s` | `float` | No (default `30.0`, the producer's pin lease) | How long a consumer waits for an `XferAck` before giving up on a read. The producer answers `XferReq`s from its own scheduler step, so its reply latency scales with the encoder's `--max-num-batched-tokens`: a loaded encoder whose steps run longer than this makes consumers abandon reads the producer is about to grant. Raise it for large encoder batches. |
-| `ec_cpu_bytes` | `int` | Yes | Total size, in bytes, of the shared CPU mmap region. `ECCPUConnector` raises `ValueError` if unset. Block count = `ec_cpu_bytes // block_size_bytes`, where each block holds one LLM input-embedding vector. Entries allocate enough blocks for their modality-specific output shape, including visual DeepStack features. |
+| `ec_cpu_bytes` | `int` | Yes | Total size, in bytes, of the shared CPU mmap region. `ECCPUConnector` raises `ValueError` if unset. `block_size_bytes = model_config.get_inputs_embeds_size() * element_size`, the bytes of one LLM input-embedding row, where `element_size` is the model dtype's element size. Block count = `ec_cpu_bytes // block_size_bytes`. Encoder output rows can be wider than the LLM width — DeepStack concatenates several layers on the last dimension — so entries allocate `ceil(num_positions * encoder_width * element_size / block_size_bytes)` blocks; more than one block per position is possible. |
 
 The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to select a specific network interface when automatic discovery is unsuitable.
 
@@ -675,6 +675,22 @@ prefill, use dynamic registration and set `ec_zmq_addrs` on the prefill
 consumer as described in
 `examples/disaggregated/disaggregated_encoder/README.md`.
 
+### Mooncake monitoring
+
+When stats collection is enabled (the default; disabled with `--disable-log-stats`), `ECMooncakeConnector` exports per-engine Prometheus metrics on `/metrics` and emits periodic `EC Transfer metrics:` summaries:
+
+| Metric | Type | Side | Description |
+| --------- | ------- | ------- | ------------- |
+| `vllm:ec_mooncake_push_bytes_total` | Counter | Producer | Total bytes written by completed push batches across destination shards. |
+| `vllm:ec_mooncake_push_time_seconds_total` | Counter | Producer | Total Mooncake data-plane write time for completed push batches, in seconds. |
+| `vllm:ec_mooncake_push_duration_seconds` | Histogram | Producer | Per-batch Mooncake data-plane write duration for completed push batches, in seconds. |
+| `vllm:ec_mooncake_push_size_bytes` | Histogram | Producer | Per-batch total bytes written for completed push batches. |
+| `vllm:ec_mooncake_push_failures_total` | Counter | Producer | Failed producer push items (conflicting, reservation, write, or completion failures). |
+| `vllm:ec_mooncake_load_bytes_total` | Counter | Consumer | Total bytes loaded into encoder cache by consumer workers (including local resident reuses). |
+| `vllm:ec_mooncake_load_failures_total` | Counter | Consumer | Failed consumer cache loads across receiving ranks. |
+| `vllm:ec_mooncake_expired_transfers_total` | Counter | Scheduler | Transfers timed out by scheduler expiration (both unconsumed `AVAILABLE -> EXPIRED` and timed-out `LOADING -> UNAVAILABLE` transitions). |
+| `vllm:ec_mooncake_unavailable_requests_total` | Counter | Scheduler | Requests marked unavailable due to transfer failures or timeouts. |
+
 ### Troubleshoot Mooncake transfers
 
 | Symptom | Likely cause |
@@ -688,7 +704,7 @@ consumer as described in
 
 ## Cross-Encoder Output Reuse
 
-If another request for image A reaches a different encoder, that worker can
+If another request for image A reaches a different encoder, its scheduler can
 check a shared Mooncake Store on a local cache miss. Encoders publish newly
 computed image embeddings asynchronously. A hit skips vision model execution.
 
@@ -704,8 +720,8 @@ to E.
   for the base E/PD configuration.
 - Encoder TP=1 and no dynamic LoRA.
 - `--mm-processor-cache-gb` greater than zero to preserve content identifiers.
-- Mooncake 0.3.12 or later with a running RAM Store. Disk offloading
-  (`enable_offload: true`) is not supported.
+- Mooncake 0.3.12 or later with a running Store. RAM-only and SSD offloading
+  (`enable_offload: true` in `MOONCAKE_CONFIG_PATH`) are supported.
 
 Shared reuse supports images with contiguous 2D FP16, BF16 or FP32 encoder outputs.
 Other modalities use normal encoding; non-contiguous outputs are not published.
@@ -750,7 +766,10 @@ before starting vLLM:
 export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 ```
 
-This connects to an existing Store; it does not start the storage services.
+This connects to an existing Store. To use SSD offloading, set
+`"enable_offload": true` in the Mooncake configuration file. For standalone
+mode, also enable offloading on the Store service and provide a writable
+storage directory.
 For Store setup and tenant configuration, see the
 [Mooncake Store guide](mooncake_store_connector_usage.md#prerequisites).
 
@@ -763,9 +782,11 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `cross_encoder_cache` | `false` | Enable shared output reuse. |
 | `embedding_cache_prefix` | `""` | Namespace prefix for shared embeddings. |
 | `embedding_model_identity` | Configured model path | Override the model field in Store keys. Matching multimodal identifiers are still required. |
-| `store_max_pending_items` | `32` | Maximum pending publications per Encoder. Must be positive. |
+| `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_read_buffer_bytes` | `134217728` (128 MiB) | Maximum reusable CPU staging buffer per Encoder; pinned for CUDA outputs. Must be positive. |
+| `store_max_put_pool_bytes` | unset (`None`) | Optional positive byte limit on shared P2P send-pool regions retained by Store PUT per Encoder. Objects exceeding the limit use the original-tensor PUT path. |
+| `preferred_segment` | unset (`None`) | Preferred Mooncake Store segment for embedding publication. |
 
 Encoders sharing outputs must use the same immutable weights, compatible
 preprocessing and matching multimodal identifiers. Use the same configured model
@@ -776,11 +797,11 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
 
 ### Store limitations
 
-- Store reads are synchronous. Reuse skips Encoder computation, but not
+- Store reads run in background threads. Reuse skips Encoder computation, but not
   preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
-- Hits are read in batches through one lazily allocated, registered CPU staging
-  buffer. Each chunk is copied to independent output tensors before the buffer
-  is reused. Reads are split by `store_read_buffer_bytes`; an individual object
+- Hits are read through one lazily allocated, registered CPU staging buffer.
+  Each image is copied to an independent output tensor before its staging range
+  is reused. Concurrent reads share `store_read_buffer_bytes`; an individual object
   larger than this capacity (including its 24-byte header) falls back to encoding.
   Staging memory is additional to the Store's `local_buffer_size` and is released
   on healthy shutdown. The first load includes allocation and registration costs.
