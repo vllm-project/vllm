@@ -219,6 +219,7 @@ def test_kv_connectors_reject_mixed_dcp_sizes(kv_connector):
         # UCX state from an agent created before capture breaks the restore.
         ("NixlConnector", None, False, False),
         ("MooncakeConnector", None, True, False),
+        ("OffloadingConnector", {"spec_name": "FSOffloadingSpec"}, True, False),
         (
             "MultiConnector",
             {"connectors": [{"kv_connector": "NixlConnector", "kv_role": "kv_both"}]},

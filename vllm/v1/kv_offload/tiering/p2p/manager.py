@@ -247,6 +247,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     """
 
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
+    supports_checkpoint: ClassVar[bool] = True
     tolerates_off_thread_polling: ClassVar[bool] = True
 
     def __init__(

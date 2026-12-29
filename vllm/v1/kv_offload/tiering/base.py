@@ -321,6 +321,9 @@ class SecondaryTierManager(ABC):
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False
 
+    # The tier can be rebuilt from scratch after a process checkpoint.
+    supports_checkpoint: ClassVar[bool] = False
+
     def start_background_init(self) -> None:
         """Start deferred registration after all CPU workers finish pinning."""
         return
