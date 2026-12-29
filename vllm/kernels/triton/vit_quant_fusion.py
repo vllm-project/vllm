@@ -39,6 +39,10 @@ def _fused_add_layer_norm_fp8_token_quant_kernel(
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
+    # Keep the 8-element-per-thread coalesced layout so the mean/var reduction
+    # order matches the unfused LayerNorm kernel; an fp8 store alone would pick
+    # 16 elements/thread and shift the variance sum by ~1 ULP.
+    cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
     mask = cols < N
     offs = row * N + cols
 
@@ -137,7 +141,7 @@ def _gelu_tanh_fp8_token_quant_kernel(
     act = tl.load(table_ptr + idx, mask=mask, other=0.0).to(tl.float32)
     amax = tl.max(tl.where(mask, tl.abs(act), 0.0), axis=0)
     token_scale = tl.maximum(tl.math.div_rn(amax, FP8_MAX), FP8_MIN_SCALE)
-    q = tl.clamp(act * tl.math.div_rn(1.0, token_scale), -FP8_MAX, FP8_MAX)
+    q = tl.clamp(tl.math.div_rn(act, token_scale), -FP8_MAX, FP8_MAX)
     tl.store(q_ptr + offs, q.to(q_ptr.dtype.element_ty), mask=mask)
     tl.store(scale_ptr + row, token_scale)
 
