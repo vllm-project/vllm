@@ -891,7 +891,7 @@ def stage_gdn_out_proj(
         if cutlass.const_expr(fp8_mode == 0):
             k_pairs: cutlass.Constexpr[int] = gdn_val_dim // 512  # 8, 4, 2, 1
             k_lane = Int64(lane_id) * Int64(16)
-            row = bidx * Int32(16) + warp_id
+            row = warp_id * Int32(num_blocks) + bidx
             while row < Int32(HIDDEN):
                 w_row = w_out_addr + Int64(row) * Int64(row_stride) + k_lane
                 acc = Float32(0.0)
@@ -916,7 +916,7 @@ def stage_gdn_out_proj(
             k_lane_w = Int64(lane_id) * Int64(16)
             k_lane_x = Int64(lane_id) * Int64(32)
             k_blk_lane = lane_id >> Int32(3)  # 0..3
-            row = bidx * Int32(16) + warp_id
+            row = warp_id * Int32(num_blocks) + bidx
             while row < Int32(HIDDEN):
                 w_row = w_out_addr + Int64(row) * Int64(w_row_stride) + k_lane_w
                 acc = Float32(0.0)

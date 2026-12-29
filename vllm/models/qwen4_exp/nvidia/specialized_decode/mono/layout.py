@@ -85,7 +85,9 @@ def compute_scratch_layout(max_tokens: int = MAX_T) -> ScratchLayout:
 
     h_off = alloc(max_tokens * HC_DIM * 2)
     xn_off = alloc(max_tokens * HC_DIM * 2)
-    low_off = alloc(max_tokens * HC_LOWRANK * 2)
+    # HC low-rank activation: BF16 [T, 256] for M < 4, or FP32 Split-K accum [T, 260]
+    # (low_256 + inj_4) for M >= 4 Tensor Core `stage_hc_down_silu`
+    low_off = alloc(max_tokens * (HC_LOWRANK + HC) * 4)
     inj_off = alloc(max_tokens * HC * 2)
     blk_in_off = alloc(max_tokens * HIDDEN * 2)
     blk_out_off = alloc(max_tokens * HIDDEN * 2)

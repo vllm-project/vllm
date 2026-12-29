@@ -33,6 +33,7 @@ from ..sync import (
     ld_global_i64,
     ld_global_u32,
     ld_global_v4,
+    ld_global_v4_f32,
     ld_global_v4_nc,
     mma_m16n8k16_bf16,
     red_add_global_f32,
@@ -182,71 +183,98 @@ def stage_moe_topk_and_zero_acc(
     if bidx == Int32(0):
         warp_id = tidx >> Int32(5)
         lane_id = tidx & Int32(31)
+        neg_inf = Float32(-3.0e38)
 
         if cutlass.const_expr(num_tokens == 1):
-            # M == 1 fast path: 8 routed + 1 shared expert, ZERO sync_threads()!
+            # M == 1 fast path: 8 routed + 1 shared expert, ZERO SMEM, ZERO sync,
+            # ZERO 256-way exp() (renorm(softmax_256)[top8] == softmax_8(raw[top8])).
             if warp_id == Int32(0):
-                vals = cute.make_rmem_tensor((8,), Float32)
-                base_addr = router_logits_addr + Int64(lane_id) * Int64(8) * Int64(4)
-                local_max = Float32(-1e30)
-                for i in cutlass.range_constexpr(8):
-                    v = ld_global_f32(base_addr + Int64(i * 4))
-                    vals[i] = v
-                    if v > local_max:
-                        local_max = v
-                row_max = _warp_reduce_max_f32(local_max)
+                base_addr = router_logits_addr + Int64(lane_id) * Int64(32)
+                v0, v1, v2, v3 = ld_global_v4_f32(base_addr)
+                v4, v5, v6, v7 = ld_global_v4_f32(base_addr + Int64(16))
 
-                local_sum = Float32(0.0)
-                for i in cutlass.range_constexpr(8):
-                    e = cute.math.exp(vals[i] - row_max)
-                    vals[i] = e
-                    local_sum = local_sum + e
-                inv_sum = cute.math.rcp(warp_reduce_sum_f32(local_sum), approx=False)
-                for i in cutlass.range_constexpr(8):
-                    vals[i] = vals[i] * inv_sum
+                my_eid = Int32(0)
+                my_logit = Float32(0.0)
+                base_idx = lane_id * Int32(8)
 
-                w_sum = Float32(0.0)
                 for k in cutlass.range_constexpr(TOPK):
-                    b_val = Float32(-1.0)
+                    b_val = neg_inf
                     b_idx = Int32(N_EXPERTS)
-                    for i in cutlass.range_constexpr(8):
-                        cand_idx = lane_id * Int32(8) + Int32(i)
-                        v = vals[i]
-                        if v > b_val:
-                            b_val = v
-                            b_idx = cand_idx
+                    if v0 > b_val:
+                        b_val = v0
+                        b_idx = base_idx
+                    if v1 > b_val:
+                        b_val = v1
+                        b_idx = base_idx + Int32(1)
+                    if v2 > b_val:
+                        b_val = v2
+                        b_idx = base_idx + Int32(2)
+                    if v3 > b_val:
+                        b_val = v3
+                        b_idx = base_idx + Int32(3)
+                    if v4 > b_val:
+                        b_val = v4
+                        b_idx = base_idx + Int32(4)
+                    if v5 > b_val:
+                        b_val = v5
+                        b_idx = base_idx + Int32(5)
+                    if v6 > b_val:
+                        b_val = v6
+                        b_idx = base_idx + Int32(6)
+                    if v7 > b_val:
+                        b_val = v7
+                        b_idx = base_idx + Int32(7)
+
                     win_val, win_idx = _warp_argmax_f32(b_val, b_idx)
                     if (win_idx < Int32(0)) or (win_idx >= Int32(N_EXPERTS)):
                         win_idx = Int32(k)
-                        win_val = Float32(1.0 / TOPK)
+                        win_val = Float32(0.0)
                     if (win_idx >> Int32(3)) == lane_id:
-                        local_pos = win_idx & Int32(7)
-                        for i in cutlass.range_constexpr(8):
-                            if Int32(i) == local_pos:
-                                vals[i] = Float32(-1.0)
-                    if lane_id == Int32(0):
-                        smem_i32[Int32(k)] = win_idx
-                        smem_f32[Int32(k)] = win_val
-                        w_sum = w_sum + win_val
+                        lp = win_idx & Int32(7)
+                        if lp == Int32(0):
+                            v0 = neg_inf
+                        elif lp == Int32(1):
+                            v1 = neg_inf
+                        elif lp == Int32(2):
+                            v2 = neg_inf
+                        elif lp == Int32(3):
+                            v3 = neg_inf
+                        elif lp == Int32(4):
+                            v4 = neg_inf
+                        elif lp == Int32(5):
+                            v5 = neg_inf
+                        elif lp == Int32(6):
+                            v6 = neg_inf
+                        else:
+                            v7 = neg_inf
+                    if lane_id == Int32(k):
+                        my_eid = win_idx
+                        my_logit = win_val
 
+                max_logit = cute.arch.shuffle_sync(my_logit, offset=0)
+                e_val = (
+                    cute.math.exp(my_logit - max_logit)
+                    if lane_id < Int32(TOPK)
+                    else Float32(0.0)
+                )
+                w_sum = e_val + cute.arch.shuffle_sync_bfly(e_val, offset=4)
+                w_sum = w_sum + cute.arch.shuffle_sync_bfly(w_sum, offset=2)
+                w_sum = w_sum + cute.arch.shuffle_sync_bfly(w_sum, offset=1)
                 inv_w = (
                     cute.math.rcp(w_sum, approx=False)
                     if w_sum > Float32(0.0)
                     else Float32(0.0)
                 )
-                inv_w = cute.arch.shuffle_sync(inv_w, offset=0)
-                cute.arch.sync_warp()
+
                 if lane_id < Int32(TOPK):
                     st_global_i32(
-                        unique_experts_addr + Int64(lane_id) * Int64(4),
-                        smem_i32[lane_id],
+                        unique_experts_addr + Int64(lane_id) * Int64(4), my_eid
                     )
                     st_global_u32(
                         slot_row_mask_addr + Int64(lane_id) * Int64(4), Uint32(1)
                     )
                     st_global_f32(
-                        slot_row_weight_addr + Int64(lane_id) * Int64(4),
-                        smem_f32[lane_id] * inv_w,
+                        slot_row_weight_addr + Int64(lane_id) * Int64(4), e_val * inv_w
                     )
                 elif lane_id == Int32(TOPK):
                     st_global_i32(
@@ -259,121 +287,218 @@ def stage_moe_topk_and_zero_acc(
                     )
                     st_global_i32(num_unique_addr, Int32(TOPK + 1))
         else:
+            # smem_i32 layout (512 ints):
+            #   [0..127]   : topk_eid[t * 8 + k]
+            #   [128..383] : eid_to_slot[0..255] (-1 init)
+            #   [384..511] : slot_mask[0..127] (SMEM-resident, zero global RMW!)
             if tidx < Int32(N_EXPERTS):
-                smem_i32[Int32(256) + tidx] = Int32(-1)
+                smem_i32[Int32(128) + tidx] = Int32(-1)
 
             if warp_id < Int32(num_tokens):
                 t = warp_id
-                vals = cute.make_rmem_tensor((8,), Float32)
                 base_addr = router_logits_addr + (
                     Int64(t) * Int64(N_EXPERTS) + Int64(lane_id) * Int64(8)
                 ) * Int64(4)
-                local_max = Float32(-1e30)
-                for i in cutlass.range_constexpr(8):
-                    v = ld_global_f32(base_addr + Int64(i * 4))
-                    vals[i] = v
-                    if v > local_max:
-                        local_max = v
-                row_max = _warp_reduce_max_f32(local_max)
+                v0, v1, v2, v3 = ld_global_v4_f32(base_addr)
+                v4, v5, v6, v7 = ld_global_v4_f32(base_addr + Int64(16))
 
-                local_sum = Float32(0.0)
-                for i in cutlass.range_constexpr(8):
-                    e = cute.math.exp(vals[i] - row_max)
-                    vals[i] = e
-                    local_sum = local_sum + e
-                inv_sum = cute.math.rcp(warp_reduce_sum_f32(local_sum), approx=False)
-                for i in cutlass.range_constexpr(8):
-                    vals[i] = vals[i] * inv_sum
+                my_eid = Int32(0)
+                my_logit = Float32(0.0)
+                base_idx = lane_id * Int32(8)
 
-                w_sum = Float32(0.0)
                 for k in cutlass.range_constexpr(TOPK):
-                    b_val = Float32(-1.0)
+                    b_val = neg_inf
                     b_idx = Int32(N_EXPERTS)
-                    for i in cutlass.range_constexpr(8):
-                        cand_idx = lane_id * Int32(8) + Int32(i)
-                        v = vals[i]
-                        if v > b_val:
-                            b_val = v
-                            b_idx = cand_idx
+                    if v0 > b_val:
+                        b_val = v0
+                        b_idx = base_idx
+                    if v1 > b_val:
+                        b_val = v1
+                        b_idx = base_idx + Int32(1)
+                    if v2 > b_val:
+                        b_val = v2
+                        b_idx = base_idx + Int32(2)
+                    if v3 > b_val:
+                        b_val = v3
+                        b_idx = base_idx + Int32(3)
+                    if v4 > b_val:
+                        b_val = v4
+                        b_idx = base_idx + Int32(4)
+                    if v5 > b_val:
+                        b_val = v5
+                        b_idx = base_idx + Int32(5)
+                    if v6 > b_val:
+                        b_val = v6
+                        b_idx = base_idx + Int32(6)
+                    if v7 > b_val:
+                        b_val = v7
+                        b_idx = base_idx + Int32(7)
+
                     win_val, win_idx = _warp_argmax_f32(b_val, b_idx)
-                    # Guard against NaN/Inf logits (e.g. uninitialized dummy warmup):
-                    # never emit out-of-bounds expert index >= N_EXPERTS.
                     if (win_idx < Int32(0)) or (win_idx >= Int32(N_EXPERTS)):
                         win_idx = Int32(k)
-                        win_val = Float32(1.0 / TOPK)
+                        win_val = Float32(0.0)
                     if (win_idx >> Int32(3)) == lane_id:
-                        local_pos = win_idx & Int32(7)
-                        for i in cutlass.range_constexpr(8):
-                            if Int32(i) == local_pos:
-                                vals[i] = Float32(-1.0)
-                    if lane_id == Int32(0):
-                        smem_i32[t * Int32(TOPK) + Int32(k)] = win_idx
-                        smem_f32[t * Int32(TOPK) + Int32(k)] = win_val
-                        w_sum = w_sum + win_val
+                        lp = win_idx & Int32(7)
+                        if lp == Int32(0):
+                            v0 = neg_inf
+                        elif lp == Int32(1):
+                            v1 = neg_inf
+                        elif lp == Int32(2):
+                            v2 = neg_inf
+                        elif lp == Int32(3):
+                            v3 = neg_inf
+                        elif lp == Int32(4):
+                            v4 = neg_inf
+                        elif lp == Int32(5):
+                            v5 = neg_inf
+                        elif lp == Int32(6):
+                            v6 = neg_inf
+                        else:
+                            v7 = neg_inf
+                    if lane_id == Int32(k):
+                        my_eid = win_idx
+                        my_logit = win_val
 
-                if lane_id == Int32(0):
-                    inv_w = (
-                        cute.math.rcp(w_sum, approx=False)
-                        if w_sum > Float32(0.0)
-                        else Float32(0.0)
-                    )
-                    for k in cutlass.range_constexpr(TOPK):
-                        smem_f32[t * Int32(TOPK) + Int32(k)] = (
-                            smem_f32[t * Int32(TOPK) + Int32(k)] * inv_w
-                        )
+                max_logit = cute.arch.shuffle_sync(my_logit, offset=0)
+                e_val = (
+                    cute.math.exp(my_logit - max_logit)
+                    if lane_id < Int32(TOPK)
+                    else Float32(0.0)
+                )
+                w_sum = e_val + cute.arch.shuffle_sync_bfly(e_val, offset=4)
+                w_sum = w_sum + cute.arch.shuffle_sync_bfly(w_sum, offset=2)
+                w_sum = w_sum + cute.arch.shuffle_sync_bfly(w_sum, offset=1)
+                inv_w = (
+                    cute.math.rcp(w_sum, approx=False)
+                    if w_sum > Float32(0.0)
+                    else Float32(0.0)
+                )
+                if lane_id < Int32(TOPK):
+                    smem_i32[t * Int32(TOPK) + lane_id] = my_eid
+                    smem_f32[t * Int32(TOPK) + lane_id] = e_val * inv_w
 
             cute.arch.sync_threads()
 
             if tidx == Int32(0):
                 num_u = Int32(0)
-                for t in cutlass.range_constexpr(num_tokens):
-                    for k in cutlass.range_constexpr(TOPK):
-                        eid = smem_i32[Int32(t * TOPK + k)]
-                        w = smem_f32[Int32(t * TOPK + k)]
-                        slot = smem_i32[Int32(256) + eid]
-                        if slot < Int32(0):
-                            slot = num_u
-                            num_u = num_u + Int32(1)
-                            smem_i32[Int32(256) + eid] = slot
-                            st_global_i32(
-                                unique_experts_addr + Int64(slot) * Int64(4), eid
+                if cutlass.const_expr(num_tokens <= 8):
+                    # 100% SMEM-resident dedup (ZERO global stores in thread-0 loop!):
+                    #   smem_i32[0..63]    : topk_eid
+                    #   smem_i32[64..127]  : unique_eids[0..63]
+                    #   smem_i32[128..383] : eid_to_slot[0..255]
+                    #   smem_i32[384..447] : slot_mask[0..63]
+                    #   smem_f32[128..639] : slot_w[slot * M + t]
+                    for t in cutlass.range_constexpr(num_tokens):
+                        for k in cutlass.range_constexpr(TOPK):
+                            eid = smem_i32[Int32(t * TOPK + k)]
+                            w = smem_f32[Int32(t * TOPK + k)]
+                            slot = smem_i32[Int32(128) + eid]
+                            if slot < Int32(0):
+                                slot = num_u
+                                num_u = num_u + Int32(1)
+                                smem_i32[Int32(128) + eid] = slot
+                                smem_i32[Int32(64) + slot] = eid
+                                smem_i32[Int32(384) + slot] = Int32(1 << t)
+                            else:
+                                smem_i32[Int32(384) + slot] = smem_i32[
+                                    Int32(384) + slot
+                                ] | Int32(1 << t)
+                            smem_f32[
+                                Int32(128) + slot * Int32(num_tokens) + Int32(t)
+                            ] = w
+                    smem_i32[Int32(0)] = num_u
+                else:
+                    for t in cutlass.range_constexpr(num_tokens):
+                        for k in cutlass.range_constexpr(TOPK):
+                            eid = smem_i32[Int32(t * TOPK + k)]
+                            w = smem_f32[Int32(t * TOPK + k)]
+                            slot = smem_i32[Int32(128) + eid]
+                            if slot < Int32(0):
+                                slot = num_u
+                                num_u = num_u + Int32(1)
+                                smem_i32[Int32(128) + eid] = slot
+                                smem_i32[Int32(384) + slot] = Int32(1 << t)
+                                st_global_i32(
+                                    unique_experts_addr + Int64(slot) * Int64(4), eid
+                                )
+                            else:
+                                smem_i32[Int32(384) + slot] = smem_i32[
+                                    Int32(384) + slot
+                                ] | Int32(1 << t)
+                            st_global_f32(
+                                slot_row_weight_addr
+                                + (Int64(slot) * Int64(num_tokens) + Int64(t))
+                                * Int64(4),
+                                w,
                             )
-                            st_global_u32(
-                                slot_row_mask_addr + Int64(slot) * Int64(4),
-                                Uint32(1 << t),
-                            )
-                        else:
-                            prev_m = ld_global_u32(
-                                slot_row_mask_addr + Int64(slot) * Int64(4)
-                            )
-                            st_global_u32(
-                                slot_row_mask_addr + Int64(slot) * Int64(4),
-                                prev_m | Uint32(1 << t),
-                            )
-                        st_global_f32(
-                            slot_row_weight_addr
-                            + (Int64(slot) * Int64(num_tokens) + Int64(t)) * Int64(4),
-                            w,
-                        )
+                    smem_i32[Int32(0)] = num_u
+                st_global_i32(num_unique_addr, num_u + Int32(1))
+            cute.arch.sync_threads()
 
-                sh_slot = num_u
-                num_u = num_u + Int32(1)
-                st_global_i32(
-                    unique_experts_addr + Int64(sh_slot) * Int64(4), Int32(SHARED_EID)
-                )
-                all_mask: cutlass.Constexpr[int] = (1 << num_tokens) - 1
-                st_global_u32(
-                    slot_row_mask_addr + Int64(sh_slot) * Int64(4), Uint32(all_mask)
-                )
-                for t in cutlass.range_constexpr(num_tokens):
-                    sh_w = ld_global_f32(shared_gate_addr + Int64(t) * Int64(4))
+            num_routed_u = smem_i32[Int32(0)]
+            if cutlass.const_expr(num_tokens <= 8):
+                # Parallel coalesced flush of unique_experts, slot_row_mask,
+                # shared expert, and all slot_row_weight entries across 512 threads!
+                if tidx < num_routed_u:
+                    st_global_i32(
+                        unique_experts_addr + Int64(tidx) * Int64(4),
+                        smem_i32[Int32(64) + tidx],
+                    )
+                    st_global_u32(
+                        slot_row_mask_addr + Int64(tidx) * Int64(4),
+                        Uint32(smem_i32[Int32(384) + tidx]),
+                    )
+                elif tidx == num_routed_u:
+                    st_global_i32(
+                        unique_experts_addr + Int64(num_routed_u) * Int64(4),
+                        Int32(SHARED_EID),
+                    )
+                    all_mask: cutlass.Constexpr[int] = (1 << num_tokens) - 1
+                    st_global_u32(
+                        slot_row_mask_addr + Int64(num_routed_u) * Int64(4),
+                        Uint32(all_mask),
+                    )
+                # Flush routed weights (up to 64 * 8 = 512 floats -> 1 parallel step!)
+                total_rw = num_routed_u * Int32(num_tokens)
+                if tidx < total_rw:
+                    s_idx = tidx // Int32(num_tokens)
+                    t_idx = tidx % Int32(num_tokens)
+                    if ((smem_i32[Int32(384) + s_idx] >> t_idx) & Int32(1)) != Int32(0):
+                        st_global_f32(
+                            slot_row_weight_addr + Int64(tidx) * Int64(4),
+                            smem_f32[Int32(128) + tidx],
+                        )
+                if tidx < Int32(num_tokens):
                     st_global_f32(
                         slot_row_weight_addr
-                        + (Int64(sh_slot) * Int64(num_tokens) + Int64(t)) * Int64(4),
-                        sh_w,
+                        + (Int64(num_routed_u) * Int64(num_tokens) + Int64(tidx))
+                        * Int64(4),
+                        ld_global_f32(shared_gate_addr + Int64(tidx) * Int64(4)),
                     )
-                st_global_i32(num_unique_addr, num_u)
-            cute.arch.sync_threads()
+            else:
+                if tidx < num_routed_u:
+                    st_global_u32(
+                        slot_row_mask_addr + Int64(tidx) * Int64(4),
+                        Uint32(smem_i32[Int32(384) + tidx]),
+                    )
+                elif tidx == num_routed_u:
+                    st_global_i32(
+                        unique_experts_addr + Int64(num_routed_u) * Int64(4),
+                        Int32(SHARED_EID),
+                    )
+                    all_mask16: cutlass.Constexpr[int] = (1 << num_tokens) - 1
+                    st_global_u32(
+                        slot_row_mask_addr + Int64(num_routed_u) * Int64(4),
+                        Uint32(all_mask16),
+                    )
+                if tidx < Int32(num_tokens):
+                    st_global_f32(
+                        slot_row_weight_addr
+                        + (Int64(num_routed_u) * Int64(num_tokens) + Int64(tidx))
+                        * Int64(4),
+                        ld_global_f32(shared_gate_addr + Int64(tidx) * Int64(4)),
+                    )
     else:
         # CTAs 1..num_blocks-1 zero `moe_acc[M, 2048]` FP32 in 16-byte chunks
         # Total 16B chunks = M * 2048 / 4 = M * 512 (1 CTA = 512 threads = 1 token!)

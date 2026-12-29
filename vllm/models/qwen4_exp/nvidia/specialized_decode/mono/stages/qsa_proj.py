@@ -64,7 +64,7 @@ def stage_qsa_qkv_proj(
         k_lane_x = Int64(lane_id) * Int64(32)
         k_blk_lane = lane_id >> Int32(3)
 
-        row = (bidx * Int32(16) + warp_id) * Int32(2)
+        row = (warp_id * Int32(num_blocks) + bidx) * Int32(2)
         while row < Int32(qkv_out_dim):
             w0_row = w_qkv_addr + Int64(row) * Int64(w_row_stride) + k_lane_w
             w1_row = w0_row + Int64(w_row_stride)

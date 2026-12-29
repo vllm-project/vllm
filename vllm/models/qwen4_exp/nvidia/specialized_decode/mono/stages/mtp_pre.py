@@ -263,7 +263,7 @@ def _project_rows_2048(
     if cutlass.const_expr(n_vecs == 1):
         # 2 rows/warp, ZERO SMEM, ZERO sync_threads()!
         num_pairs: cutlass.Constexpr[int] = n_out // 2
-        pair = bidx * Int32(16) + warp_id
+        pair = warp_id * Int32(num_blocks) + bidx
         if cutlass.const_expr(fp8_mode == 0):
             k_lane = Int64(lane_id) * Int64(16)
             while pair < Int32(num_pairs):
