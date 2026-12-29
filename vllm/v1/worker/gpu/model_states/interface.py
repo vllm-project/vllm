@@ -293,6 +293,16 @@ class ModelState(ABC):
         the speculator."""
         return False
 
+    def draft_context_rows(self) -> torch.Tensor | None:
+        """Rows of the last target forward that a draft model's context K/V
+        needs, as row indices of the batch, or None for every row.
+
+        A model that runs its last layers on a subset of the rows (DeepSeek-V4.1's
+        decoder SWA bounded replay) leaves the other rows' hidden states
+        uncomputed, and a sliding-window drafter whose window fits that subset
+        reads no context K/V of the other rows."""
+        return None
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.
 
