@@ -19,7 +19,7 @@ def _save_tiny_deepseek_v4_config(tmp_path) -> None:
     # 3 layers with compress_ratios=[0, 4, 0] and num_hash_layers=1 exercise:
     # - SWA-only layers (fused AgGemm on fused_wqa_wkv + GemmRs on wo_b)
     # - compressor+indexer layer (single sp_all_gather + GemmRs on wo_b)
-    # - hash MoE (input_ids sharding in DP+EP vs full input_ids in TP-only SP)
+    # - hash MoE (full input_ids in TP-only SP)
     cfg = {
         "architectures": ["DeepseekV4ForCausalLM"],
         "attention_bias": False,
@@ -97,6 +97,10 @@ def _extract_logprob_outputs(request_outputs):
     return results
 
 
+def _hc_sp_enabled(model) -> bool:
+    return model.model.use_hc_sequence_parallel
+
+
 @multi_gpu_test(num_gpus=2)
 def test_xpu_hc_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch):
     """TP=2 + HC-SP matches plain TP across SP-active chunks (even and odd
@@ -105,6 +109,7 @@ def test_xpu_hc_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch):
 
     _save_tiny_deepseek_v4_config(tmp_path)
     monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "64")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     prompts = [
         {"prompt_token_ids": [2 + (i % 200) for i in range(n)]} for n in (195, 17)
@@ -137,6 +142,7 @@ def test_xpu_hc_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch):
             kv_cache_memory_bytes=128 * 1024**2,
             seed=0,
         ) as runner:
+            assert runner.apply_model(_hc_sp_enabled) == [enable_hc_sp] * 2
             outputs_by_mode[enable_hc_sp] = _extract_logprob_outputs(
                 runner.llm.generate(prompts, params)
             )
