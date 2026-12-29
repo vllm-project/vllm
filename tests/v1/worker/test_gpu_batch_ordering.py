@@ -61,6 +61,7 @@ def _make_runner(
     num_computed = np.array([s[0] for s in req_states.values()], dtype=np.int32)
     runner: Any = GPUModelRunner.__new__(GPUModelRunner)
     runner.decode_query_len = decode_query_len
+    runner.num_speculative_steps = decode_query_len - 1
     runner.adaptive_verification = None
     runner.pcp_manager = None
     runner.use_pp = False
@@ -196,20 +197,23 @@ def test_padded_prompt_tail_with_prior_context_is_uniform_decode():
 
 
 @pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("dcp_size", [1, 2])
 @pytest.mark.parametrize(
-    "requests, drafts, expected_lens",
+    "requests, drafts, decode_ids",
     [
-        ({"tail": (4096, 4097)}, 0, [1]),
-        ({"tail": (4096, 4097)}, 3, [4]),
-        ({"tail": (4096, 4097)}, 5, [6]),
+        ({"tail": (4096, 4097)}, 0, ["tail"]),
+        ({"tail": (4096, 4097)}, 3, ["tail"]),
+        ({"tail": (4096, 4097)}, 5, ["tail"]),
+        ({"decode": (16, 16), "tail": (4096, 4097)}, 0, ["decode", "tail"]),
+        ({"decode": (16, 16), "tail": (4096, 4097)}, 3, ["decode", "tail"]),
         # A true prompt chunk has the same width as the padded tail.
-        ({"prompt": (0, 4), "tail": (4096, 4097)}, 3, [4, 1, 1]),
+        ({"prompt": (0, 4), "tail": (4096, 4097)}, 3, ["tail"]),
         # A fresh one-token prompt can be padded alongside a running decode.
-        ({"decode": (16, 16), "tail": (0, 1)}, 3, [4, 1, 1]),
+        ({"decode": (16, 16), "tail": (0, 1)}, 3, ["decode"]),
     ],
 )
-def test_pcp_dcp_prompt_tail_partition(rank, requests, drafts, expected_lens):
-    """All ranks must agree on which rows need a prefill KV gather."""
+def test_pcp_dcp_prompt_tail_partition(rank, dcp_size, requests, drafts, decode_ids):
+    """PCP assigns whole decode rows to one owner, or to every rank with DCP."""
     width = 1 + drafts
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens = dict.fromkeys(requests, width)
@@ -225,16 +229,17 @@ def test_pcp_dcp_prompt_tail_partition(rank, requests, drafts, expected_lens):
         pcp_world_size=2,
         pcp_rank=rank,
         device=device,
-        shard_decode_requests=False,
+        shard_decode_requests=dcp_size == 1,
         max_num_reqs=2,
         max_num_tokens=8,
-        dcp_world_size=2,
-        dcp_rank=rank,
+        dcp_world_size=dcp_size,
+        dcp_rank=rank % dcp_size,
     )
     runner.pcp_manager = manager
     state, uniform = runner.gather_batch_req_state(output, False)
     assert state.has_prefill and state.is_prefilling_np[state.req_ids.index("tail")]
-    assert uniform is None and not state.decode_graph_eligible
+    assert state.decode_graph_eligible == (drafts == 0)
+    assert uniform == (None if drafts else 1)
 
     batch = InputBatch.make_dummy(
         len(requests),
@@ -249,28 +254,62 @@ def test_pcp_dcp_prompt_tail_partition(rank, requests, drafts, expected_lens):
     batch.num_computed_prefill_tokens_np = state.num_computed_prefill_tokens_np
     batch.is_prefilling_np = state.is_prefilling_np
     batch.prefill_runs_as_decode_np = state.prefill_runs_as_decode_np
+    batch.decode_graph_eligible = state.decode_graph_eligible
     context = torch.from_numpy(batch.num_computed_tokens_np)
     batch.positions += context.repeat_interleave(width)
     batch.seq_lens_cpu_upper_bound += context
-    local = manager.partition_batch(
-        batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, state.num_tokens, None)
-    )
-    assert local.num_scheduled_tokens.tolist() == expected_lens
-    assert not local.is_prefilling_np[0]
-    assert local.is_prefilling_np[1:].all()
+    # In the two mixed cases each rank owns two single-token prefill fragments.
+    prefill_lens = [1, 1] if len(requests) > len(decode_ids) else []
+    owned = decode_ids if dcp_size == 2 else decode_ids[rank::2]
+    expected_lens = [width] * len(owned) + prefill_lens
+    max_decodes = len(decode_ids) if dcp_size == 2 else 1
+    if uniform:
+        # Try a padded graph for a single request and exact capacity for a pair.
+        capacity = 2 if len(requests) == 1 else max_decodes
+        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, capacity, capacity, 1)
+    else:
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, state.num_tokens, None)
+    local = manager.partition_batch(batch, desc)
+    assert local.req_ids[: len(owned)] == owned
+    assert local.num_scheduled_tokens.tolist() == (expected_lens or [0])
+    assert not local.is_prefilling_np[: len(owned)].any()
+    assert local.is_prefilling_np.sum() == len(prefill_lens)
+    if uniform:
+        assert local.num_reqs_after_padding == desc.num_reqs
+        assert local.max_query_len == 1
     assert manager.global_batch is batch
     assert batch.is_prefilling_np[batch.req_ids.index("tail")]
-    dispatch_tokens = manager.get_num_tokens_for_dispatch(
-        state.num_scheduled_tokens, pcp.get_prefill_mask(state)
+    dispatch_reqs, dispatch_tokens = manager.get_dispatch_size(
+        state, single_token_decode=uniform == 1
     )
-    assert dispatch_tokens == local.num_tokens
+    assert dispatch_tokens == max_decodes * width + sum(prefill_lens)
+    assert dispatch_reqs == (max_decodes if uniform else len(requests))
 
     metadata = _make_common_attn_metadata(local.num_scheduled_tokens.tolist())
-    metadata.is_prefilling = torch.from_numpy(local.is_prefilling_np)
+    metadata.is_prefilling = torch.from_numpy(local.is_prefilling_np[: local.num_reqs])
     _, _, decode_tokens, _ = split_decodes_and_prefills(
         metadata, decode_threshold=width, treat_short_extends_as_decodes=False
     )
-    assert decode_tokens == width
+    assert decode_tokens == width * len(owned)
+
+
+def test_pcp_prompt_tail_with_draft_verification_disabled():
+    # A P/D prefill worker can still run a drafter with a one-token target query.
+    runner = _make_runner({"tail": (32, 33)}, decode_query_len=1)
+    runner.num_speculative_steps = 3
+    runner.pcp_manager = pcp.PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+    )
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"tail": 1}
+    output.total_num_scheduled_tokens = 1
+    state, uniform = runner.gather_batch_req_state(output, False)
+    assert state.prefill_runs_as_decode_np is not None
+    assert state.prefill_runs_as_decode_np.tolist() == [True]
+    assert not state.decode_graph_eligible and uniform is None
 
 
 def test_dummy_batches_stay_uniform_decode():

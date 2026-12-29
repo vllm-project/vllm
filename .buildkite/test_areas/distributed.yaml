@@ -821,7 +821,7 @@ steps:
       -k test_glm53_sparse_pcp_dcp
     - >-
       pytest -v -s
-      'tests/distributed/test_context_parallel.py::test_pcp_routed_expert_replay_with_mtp[2]'
+      tests/distributed/test_context_parallel.py::test_pcp_routed_expert_replay_with_mtp
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300

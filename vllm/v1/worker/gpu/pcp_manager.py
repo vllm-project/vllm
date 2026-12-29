@@ -341,6 +341,18 @@ class PCPManager:
             sum(segment.length for segment in segments) for segments in segments_by_rank
         )
 
+    def get_dispatch_size(
+        self, batch: "BatchReqState", *, single_token_decode: bool
+    ) -> tuple[int, int]:
+        """Return the request and token capacities for PCP graph selection."""
+        num_tokens = self.get_num_tokens_for_dispatch(
+            batch.num_scheduled_tokens, get_prefill_mask(batch)
+        )
+        # A sharded one-token decode graph needs one row per local token.
+        # Draft steps still use the global request count in the DP agreement.
+        num_reqs = num_tokens if single_token_decode else len(batch.req_ids)
+        return num_reqs, num_tokens
+
     @staticmethod
     def _resolve_num_reqs_after_padding(
         input_batch: InputBatch,
@@ -349,7 +361,7 @@ class PCPManager:
     ) -> int:
         if padded_num_reqs is None:
             return num_local_reqs
-        if input_batch.has_prefill:
+        if not input_batch.decode_graph_eligible:
             raise RuntimeError("PCP FULL graphs require a decode-only batch.")
         assert padded_num_reqs >= num_local_reqs, (
             "PCP graph request capacity must cover the rank-local batch: "
@@ -520,18 +532,13 @@ class PCPManager:
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
-        if self.dcp_world_size > 1:
-            # A segment can start inside the placeholder drafts. Inferring its
-            # phase from that offset would make ranks disagree on KV gathers.
-            real_local_is_prefilling_np = is_prefilling[
+        # A segment can start inside the placeholder drafts. Use the request's
+        # attention phase and leave the placeholder on an idle rank unmarked.
+        local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
+        if num_local_tokens:
+            local_is_prefilling_np[:num_local_reqs] = is_prefilling[
                 local_to_global_batch_req_idx_np
             ]
-        else:
-            real_local_is_prefilling_np = (
-                local_num_computed_prefill_tokens_np < local_prefill_len_np
-            )
-        local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
-        local_is_prefilling_np[:num_local_reqs] = real_local_is_prefilling_np
         local_has_prefill = bool(local_is_prefilling_np.any())
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_after_padding, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
@@ -588,6 +595,7 @@ class PCPManager:
             prefill_len_np=local_prefill_len_np,
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
             is_prefilling_np=local_is_prefilling_np,
+            max_query_len=batch_desc.uniform_token_count or global_batch.max_query_len,
             max_seq_len_np=None,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
