@@ -25,10 +25,7 @@ def test_deepseek_v41_image_pcp(
         {
             "role": "user",
             "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": encode_image_url(image_assets[0].pil_image)},
-                },
+                {"image_url": encode_image_url(image_assets[0].pil_image)},
                 {
                     "type": "text",
                     "text": "Read the prominent English text in the image and "
