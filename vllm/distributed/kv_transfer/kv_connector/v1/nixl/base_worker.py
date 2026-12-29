@@ -317,7 +317,6 @@ class NixlBaseConnectorWorker:
             name: deserialize_layer_meta_tensors(views)
             for name, views in nixl_agent_meta.layer_meta_tensors.items()
         }
-        handshaked = topo.handshake_target_ranks(remote_tp_size, remote_dcp_size)
         all_ranges = []
         for local, group in regions:
             # A region's layers view the same blocks: any one stands for all.
@@ -392,7 +391,12 @@ class NixlBaseConnectorWorker:
                 if rank // remote_group_size in pairs_by_group
                 and topo.shares_blocks(rank, remote_dcp)
             }
-            if missing := set(pairs_by_rank) - set(handshaked):
+            # The handshake is planned on the DCP-sharded layout: a cache
+            # paired otherwise may need a rank outside it.
+            if (dcp_size, remote_dcp) != (topo.dcp_size, remote_dcp_size) and (
+                missing := set(pairs_by_rank)
+                - set(topo.handshake_target_ranks(remote_tp_size, remote_dcp_size))
+            ):
                 raise NotImplementedError(
                     f"{name!r} moves with remote ranks {sorted(missing)}, which "
                     "this rank does not handshake with: use the same TP size on "
