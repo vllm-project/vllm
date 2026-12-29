@@ -12,7 +12,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -540,12 +540,14 @@ def _run_flashinfer_autotune_dummy_runs(
     *,
     skip_attn: bool = False,
     shard_group: "GroupCoordinator | None" = None,
+    tuner: Any | None = None,
 ) -> None:
     import vllm.utils.flashinfer as fi_utils
     from vllm.models.deepseek_v41.attention import autotune_indexer_wq_b
 
     dummy_run_kwargs = {"skip_attn": True} if skip_attn else {}
-    for num_tokens in _flashinfer_autotune_token_counts(runner):
+    token_counts = _flashinfer_autotune_token_counts(runner)
+    for idx, num_tokens in enumerate(token_counts):
         # The drafter may use more tokens than this pass in the same dummy run.
         # Include its max M when building the autotune buckets.
         max_tuning_tokens = num_tokens
@@ -599,6 +601,15 @@ def _run_flashinfer_autotune_dummy_runs(
                 **dummy_run_kwargs,
             )
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
+        if (
+            shard_group is not None
+            and tuner is not None
+            and idx + 1 < len(token_counts)
+        ):
+            # Merge intermediate pass configs so subsequent passes (e.g.,
+            # deferred MoE finalize) hit already-tuned ops even when buckets
+            # are reassigned to a different rank.
+            merge_sharded_flashinfer_autotune_configs(tuner, shard_group)
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
@@ -745,7 +756,10 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                     set_autotune_process_group(None)
                     try:
                         _run_flashinfer_autotune_dummy_runs(
-                            runner, skip_attn=skip_attn, shard_group=tune_group
+                            runner,
+                            skip_attn=skip_attn,
+                            shard_group=tune_group,
+                            tuner=tuner,
                         )
                     finally:
                         set_autotune_process_group(group)
