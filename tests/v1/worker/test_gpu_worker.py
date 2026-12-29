@@ -1405,3 +1405,359 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         "init_runtime",
         "exit:runtime",
     ]
+
+
+class _CaptureHookRecorder:
+    events: list[str]
+
+    def before_cuda_graph_capture(self) -> None:
+        self.events.append("before_capture")
+
+    def after_cuda_graph_capture(self) -> None:
+        self.events.append("after_capture")
+
+
+@pytest.mark.parametrize(
+    "extensible,enforce_eager,raise_in_profile,expect_hooks",
+    [
+        (False, False, False, True),
+        (False, False, True, True),
+        (True, False, False, False),
+        (False, True, False, False),
+    ],
+)
+def test_determine_available_memory_wraps_cudagraph_profiling_with_hooks(
+    monkeypatch, extensible, enforce_eager, raise_in_profile, expect_hooks
+):
+    events: list[str] = []
+
+    def profile_cudagraph_memory():
+        events.append("profile_cudagraph_memory")
+        if raise_in_profile:
+            raise RuntimeError("profile capture failed")
+        return 0
+
+    worker = SimpleNamespace(
+        events=events,
+        _worker_extension_cls=_CaptureHookRecorder,
+        vllm_config=SimpleNamespace(),
+        randomize_dummy_inputs=False,
+        cache_config=SimpleNamespace(
+            kv_cache_memory_bytes=None,
+            gpu_memory_utilization=0.9,
+            resolved_gpu_memory_utilization=0.9,
+            enable_extensible_kv_cache=extensible,
+        ),
+        model_config=SimpleNamespace(
+            multimodal_config=None, enforce_eager=enforce_eager
+        ),
+        parallel_config=SimpleNamespace(),
+        model_runner=SimpleNamespace(
+            profile_run=lambda **kwargs: None,
+            model_memory_usage=0,
+            profile_cudagraph_memory=profile_cudagraph_memory,
+        ),
+        init_snapshot=SimpleNamespace(
+            free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
+        ),
+        requested_memory=72 * GiB_bytes,
+        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: None,
+    )
+    profile_result = SimpleNamespace(
+        after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
+        total_consumed=20 * GiB_bytes,
+        non_kv_cache_memory=20 * GiB_bytes,
+        transient_peak_headroom=0,
+    )
+    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
+    monkeypatch.setattr(
+        gpu_worker,
+        "memory_profiling",
+        lambda *args, **kwargs: nullcontext(profile_result),
+    )
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        gpu_worker.current_platform, "kv_cache_transient_reserve_bytes", lambda _: 0
+    )
+    monkeypatch.setenv("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "1")
+
+    if raise_in_profile:
+        with pytest.raises(RuntimeError, match="profile capture failed"):
+            gpu_worker.Worker.determine_available_memory(worker)
+    else:
+        gpu_worker.Worker.determine_available_memory(worker)
+
+    expected = (
+        ["before_capture", "profile_cudagraph_memory", "after_capture"]
+        if expect_hooks
+        else ["profile_cudagraph_memory"]
+    )
+    assert events == expected
+
+
+@pytest.mark.parametrize("raise_in_capture", [False, True])
+def test_compile_or_warm_up_model_capture_hooks_and_staging_wait(
+    monkeypatch, raise_in_capture
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    events: list[str] = []
+    staging_started = threading.Event()
+    release_staging = threading.Event()
+
+    def slow_stage() -> None:
+        staging_started.set()
+        assert release_staging.wait(timeout=5.0)
+        events.append("staging_done")
+        raise RuntimeError("staging error preserved")
+
+    def capture_model() -> int:
+        events.append("capture_model")
+        if raise_in_capture:
+            raise RuntimeError("capture failed")
+        return 0
+
+    monkeypatch.setattr(gpu_worker, "kernel_warmup", lambda worker: None)
+    monkeypatch.setattr(gpu_worker, "freeze_gc_heap", lambda: None)
+    monkeypatch.setattr(gpu_worker, "set_random_seed", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "enable_gpu_sync_check", lambda: None)
+    monkeypatch.setattr(gpu_worker, "wait_for_async_model_load", lambda model: None)
+    monkeypatch.setattr(gpu_worker, "maybe_attach_gc_debug_callback", lambda: None)
+    monkeypatch.setattr(gpu_worker.startup_timing, "dump", lambda: None)
+
+    compilation_config = SimpleNamespace(
+        mode=gpu_worker.CompilationMode.NONE,
+        compilation_time=0.0,
+        encoder_compilation_time=0.0,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        staging_future = pool.submit(slow_stage)
+        assert staging_started.wait(timeout=5.0)
+
+        worker = SimpleNamespace(
+            events=events,
+            _worker_extension_cls=_CaptureHookRecorder,
+            _staging_future=staging_future,
+            vllm_config=SimpleNamespace(
+                compilation_config=compilation_config,
+                kernel_config=SimpleNamespace(enable_jit_warmup=False),
+            ),
+            cache_config=SimpleNamespace(
+                enable_extensible_kv_cache=False, kv_cache_memory_bytes=None
+            ),
+            model_config=SimpleNamespace(enforce_eager=False, seed=0),
+            parallel_config=SimpleNamespace(data_parallel_index=0),
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
+            compilation_config=compilation_config,
+            model_runner=SimpleNamespace(
+                model=None,
+                is_pooling_model=True,
+                maybe_remove_all_loras=lambda lora_config: None,
+                lora_config=None,
+                capture_model=capture_model,
+            ),
+            model_share_engine=None,
+            _get_cudagraph_capture_context=lambda: nullcontext(),
+            _maybe_activate_jit_monitor=lambda: None,
+        )
+
+        real_wait = gpu_worker.wait
+
+        def wait_and_release(fs):
+            events.append("wait_called")
+            release_staging.set()
+            return real_wait(fs)
+
+        monkeypatch.setattr(gpu_worker, "wait", wait_and_release)
+
+        if raise_in_capture:
+            with pytest.raises(RuntimeError, match="capture failed"):
+                gpu_worker.Worker._compile_or_warm_up_model(worker)
+        else:
+            gpu_worker.Worker._compile_or_warm_up_model(worker)
+
+        # Staging finished before capture hooks ran, and its error stays
+        # inspectable via staging_status() rather than being dropped.
+        assert events == [
+            "wait_called",
+            "staging_done",
+            "before_capture",
+            "capture_model",
+            "after_capture",
+        ]
+        done, error = gpu_worker.Worker.staging_status(worker)
+        assert done
+        assert error is not None and "staging error preserved" in error
+
+
+def test_elastic_ep_warm_and_capture_waits_for_staging(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm.distributed.elastic_ep import elastic_execute
+
+    events: list[str] = []
+    staging_started = threading.Event()
+    release_staging = threading.Event()
+
+    def slow_stage() -> None:
+        staging_started.set()
+        assert release_staging.wait(timeout=5.0)
+        events.append("staging_done")
+        raise RuntimeError("stage failed")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        staging_future = pool.submit(slow_stage)
+        assert staging_started.wait(timeout=5.0)
+
+        worker = object.__new__(gpu_worker.Worker)
+        worker._staging_future = staging_future
+        worker.parallel_config = ParallelConfig()
+        worker.model_runner = SimpleNamespace(
+            max_num_tokens=16,
+            _dummy_run=lambda *args, **kwargs: events.append("dummy_run"),
+        )
+        worker.compile_or_warm_up_model = lambda: events.append("compile_or_warm_up")  # type: ignore[method-assign]
+
+        executor = elastic_execute.ElasticEPScalingExecutor(worker)
+        monkeypatch.setattr(
+            executor, "_release_cuda_graphs", lambda: events.append("release_graphs")
+        )
+        monkeypatch.setattr(executor, "_can_reuse_fused_moe_kernel", lambda: False)
+        monkeypatch.setattr(executor, "_suppress_eplb", lambda: nullcontext())
+        monkeypatch.setattr(elastic_execute, "unlock_workspace", lambda: None)
+        monkeypatch.setattr(elastic_execute, "lock_workspace", lambda: None)
+        monkeypatch.setattr(elastic_execute, "get_ep_all2all_manager", lambda: None)
+        monkeypatch.setattr(
+            "vllm.v1.worker.gpu.warmup.preserve_serving_state",
+            lambda _runner: nullcontext(),
+        )
+
+        real_wait = gpu_worker.wait
+
+        def wait_and_release(fs):
+            events.append("wait_called")
+            release_staging.set()
+            return real_wait(fs)
+
+        monkeypatch.setattr(gpu_worker, "wait", wait_and_release)
+
+        try:
+            executor.warm_and_capture()
+        finally:
+            executor.shutdown()
+
+        assert events == [
+            "wait_called",
+            "staging_done",
+            "release_graphs",
+            "dummy_run",
+            "compile_or_warm_up",
+        ]
+        done, error = worker.staging_status()
+        assert done
+        assert error is not None and "stage failed" in error
+
+
+class _BackgroundCudaWorkerExtension:
+    """Worker extension that runs unsafe-during-capture CUDA ops on a
+    background thread and pauses/resumes them via capture lifecycle hooks."""
+
+    def init_worker_extension(self) -> None:
+        import threading
+
+        self._bg_cuda_lock = threading.Lock()
+        self._bg_allow_cuda = threading.Event()
+        self._bg_allow_cuda.set()
+        self._bg_stop = threading.Event()
+        self._bg_ran_after_capture = threading.Event()
+        self._bg_before_count = 0
+        self._bg_after_count = 0
+        self._bg_iterations = 0
+        self._bg_errors: list[str] = []
+
+        def loop() -> None:
+            torch.accelerator.set_device_index(self.device)
+            while not self._bg_stop.is_set():
+                if not self._bg_allow_cuda.wait(timeout=0.05):
+                    continue
+                with self._bg_cuda_lock:
+                    if self._bg_stop.is_set() or not self._bg_allow_cuda.is_set():
+                        continue
+                    try:
+                        # Allocation + device sync reliably trigger
+                        # cudaErrorStreamCaptureUnsupported if not paused.
+                        t = torch.empty(1024, device=self.device)
+                        t.fill_(1.0)
+                        torch.accelerator.synchronize()
+                        self._bg_iterations += 1
+                        if self._bg_after_count > 0:
+                            self._bg_ran_after_capture.set()
+                    except Exception as exc:
+                        self._bg_errors.append(repr(exc))
+                        break
+
+        self._bg_thread = threading.Thread(target=loop, daemon=True)
+        self._bg_thread.start()
+
+    def before_cuda_graph_capture(self) -> None:
+        self._bg_before_count += 1
+        self._bg_allow_cuda.clear()
+        self._bg_cuda_lock.acquire()
+
+    def after_cuda_graph_capture(self) -> None:
+        self._bg_after_count += 1
+        self._bg_cuda_lock.release()
+        self._bg_allow_cuda.set()
+
+    def get_capture_hook_state(self) -> dict[str, object]:
+        # Wait briefly for at least one post-capture iteration so the test
+        # confirms the background thread resumed cleanly without sleeping.
+        self._bg_ran_after_capture.wait(timeout=5.0)
+        return {
+            "before_count": self._bg_before_count,
+            "after_count": self._bg_after_count,
+            "iterations": self._bg_iterations,
+            "ran_after_capture": self._bg_ran_after_capture.is_set(),
+            "errors": list(self._bg_errors),
+        }
+
+    def destroy_worker_extension(self) -> None:
+        self._bg_stop.set()
+        self._bg_allow_cuda.set()
+        self._bg_thread.join(timeout=5.0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@create_new_process_for_each_test("spawn")
+def test_worker_extension_cuda_graph_capture_hooks_e2e():
+    """A background CUDA thread paused by before/after_cuda_graph_capture
+    must not invalidate CUDA graph capture and must resume cleanly afterward."""
+    from vllm import SamplingParams
+
+    llm = LLM(
+        "facebook/opt-125m",
+        enforce_eager=False,
+        max_model_len=64,
+        gpu_memory_utilization=0.3,
+        compilation_config={
+            "prefill_cudagraph_capture_token_sizes": [1, 2],
+            "decode_cudagraph_capture_request_sizes": [1, 2],
+        },
+        worker_extension_cls=f"{__name__}._BackgroundCudaWorkerExtension",
+    )
+    (state,) = llm.collective_rpc("get_capture_hook_state")
+    assert state["errors"] == []
+    assert state["before_count"] >= 1
+    assert state["before_count"] == state["after_count"]
+    assert state["iterations"] > 0
+    assert state["ran_after_capture"] is True
+
+    outputs = llm.generate(
+        ["Hello, my name is"],
+        SamplingParams(temperature=0.0, max_tokens=8),
+    )
+    assert len(outputs) == 1
+    assert len(outputs[0].outputs[0].text) > 0
