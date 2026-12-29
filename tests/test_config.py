@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
-from tests.config_utils import create_test_vllm_config
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -5028,6 +5028,142 @@ def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_l
     )
 
     assert actual_max_len == expected_max_len
+
+
+def test_get_and_verify_max_len_allow_long_max_model_len(
+    caplog_vllm, disable_log_dedup
+):
+    """`_get_and_verify_max_len` rejects lengths past the model limit unless
+    `allow_long_max_model_len=True`."""
+    from transformers import PreTrainedConfig
+
+    from vllm.config.model import _get_and_verify_max_len
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    hf_config = PreTrainedConfig(max_position_embeddings=2048)
+    model_arch_config = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    with pytest.raises(ValueError, match="--allow-long-max-model-len"):
+        _get_and_verify_max_len(
+            hf_config=hf_config,
+            model_arch_config=model_arch_config,
+            tokenizer_config=None,
+            max_model_len=4096,
+            disable_sliding_window=False,
+            sliding_window=None,
+        )
+
+    actual_max_len = _get_and_verify_max_len(
+        hf_config=hf_config,
+        model_arch_config=model_arch_config,
+        tokenizer_config=None,
+        max_model_len=4096,
+        disable_sliding_window=False,
+        sliding_window=None,
+        allow_long_max_model_len=True,
+    )
+    assert actual_max_len == 4096
+    assert any("--allow-long-max-model-len" in msg for msg in caplog_vllm.messages)
+
+
+def test_model_config_allow_long_max_model_len(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm, disable_log_dedup
+):
+    """`ModelConfig.allow_long_max_model_len` overrides derived max_model_len,
+    keeps `VLLM_ALLOW_LONG_MAX_MODEL_LEN` as a deprecated fallback, and lets
+    the explicit flag win over `VLLM_ALLOW_LONG_MAX_MODEL_LEN=0`."""
+    monkeypatch.delenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+
+    with pytest.raises(ValueError, match="--allow-long-max-model-len"):
+        create_test_model_config(max_model_len=4096)
+
+    # Explicit config field succeeds without emitting an env deprecation warning.
+    caplog_vllm.clear()
+    config = create_test_model_config(max_model_len=4096, allow_long_max_model_len=True)
+    assert config.max_model_len == 4096
+    assert config.allow_long_max_model_len is True
+    assert not any(
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN" in msg for msg in caplog_vllm.messages
+    )
+
+    # Deprecated env var fallback still works and emits a deprecation warning.
+    caplog_vllm.clear()
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    env_config = create_test_model_config(max_model_len=4096)
+    assert env_config.max_model_len == 4096
+    assert env_config.allow_long_max_model_len is True
+    assert any(
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN" in msg
+        and "v0.38.0" in msg
+        and "--allow-long-max-model-len" in msg
+        for msg in caplog_vllm.messages
+    )
+
+    # Explicit flag wins over deprecated env var set to 0.
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "0")
+    override_config = create_test_model_config(
+        max_model_len=4096, allow_long_max_model_len=True
+    )
+    assert override_config.max_model_len == 4096
+    assert override_config.allow_long_max_model_len is True
+
+
+def test_engine_args_allow_long_max_model_len_cli(monkeypatch: pytest.MonkeyPatch):
+    """`--allow-long-max-model-len` parses via EngineArgs and reaches ModelConfig."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    monkeypatch.delenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+
+    assert parser.parse_args([]).allow_long_max_model_len is False
+    assert (
+        parser.parse_args(["--allow-long-max-model-len"]).allow_long_max_model_len
+        is True
+    )
+    assert (
+        parser.parse_args(["--no-allow-long-max-model-len"]).allow_long_max_model_len
+        is False
+    )
+
+    base_model = create_test_model_config().model
+    args = parser.parse_args(
+        [
+            "--model",
+            base_model,
+            "--max-model-len",
+            "4096",
+            "--allow-long-max-model-len",
+            "--skip-tokenizer-init",
+        ]
+    )
+    model_config = EngineArgs.from_cli_args(args).create_model_config()
+    assert model_config.allow_long_max_model_len is True
+    assert model_config.max_model_len == 4096
+
+
+def test_speculative_draft_inherits_allow_long_max_model_len(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Speculative draft ModelConfig inherits `allow_long_max_model_len` from
+    the target ModelConfig so extended draft lengths work without the env var."""
+    monkeypatch.delenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+
+    target_config = create_test_model_config(
+        max_model_len=4096, allow_long_max_model_len=True
+    )
+    spec_config = SpeculativeConfig(
+        target_model_config=target_config,
+        target_parallel_config=ParallelConfig(),
+        model=target_config.model,
+        method="draft_model",
+        num_speculative_tokens=3,
+        max_model_len=4096,
+    )
+    assert spec_config.draft_model_config.allow_long_max_model_len is True
+    assert spec_config.draft_model_config.max_model_len == 4096
 
 
 class MockConfig:
