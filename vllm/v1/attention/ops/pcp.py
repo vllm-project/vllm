@@ -54,9 +54,18 @@ def zigzag_partition(
 
     Returns segments indexed by `[rank][segment]`, in batch order.
     """
-    segments_by_rank: list[list[QuerySegment]] = [[] for _ in range(world)]
     if not query_lens.any():
-        return segments_by_rank
+        return [[] for _ in range(world)]
+    starts, ends = _zigzag_ranges(query_lens, world, distribute_evenly, replicated_mask)
+    return _query_segments(starts, ends)
+
+
+def _zigzag_ranges(
+    query_lens: np.ndarray,
+    world: int,
+    distribute_evenly: bool,
+    replicated_mask: np.ndarray | bool,
+) -> tuple[np.ndarray, np.ndarray]:
     query_lens = query_lens[:, None]
     num_chunks = np.where(replicated_mask, 1, 2 * world)[..., None]
     padded_lens = query_lens
@@ -69,13 +78,62 @@ def zigzag_partition(
     chunks = np.where(num_chunks == 1, [0, 1], rank_chunks)
     starts = np.minimum(chunks * padded_lens // num_chunks, query_lens)
     ends = np.minimum((chunks + 1) * padded_lens // num_chunks, query_lens)
+    return starts, ends
 
+
+def _query_segments(starts: np.ndarray, ends: np.ndarray) -> list[list[QuerySegment]]:
+    segments_by_rank: list[list[QuerySegment]] = [[] for _ in range(len(starts))]
     rank, request, chunk = np.nonzero(starts < ends)
     offsets = starts[rank, request, chunk]
     lengths = ends[rank, request, chunk] - offsets
     for owner, *segment in np.stack((rank, request, offsets, lengths), 1).tolist():
         segments_by_rank[owner].append(QuerySegment(*segment))
     return segments_by_rank
+
+
+def sparse_zigzag_partition(
+    query_lens: np.ndarray,
+    context_lens: np.ndarray,
+    replicated_mask: np.ndarray,
+    decode_tokens: np.ndarray,
+    topk: int,
+) -> list[list[QuerySegment]]:
+    """Reassign whole zigzag pairs to balance visible keys across PCP ranks."""
+    world = len(decode_tokens)
+    starts, ends = _zigzag_ranges(query_lens, world, False, replicated_mask)
+
+    # Prefix sum of min(position + 1, topk) at each segment boundary.
+    def work_before(offsets: np.ndarray) -> np.ndarray:
+        pos = offsets + context_lens[:, None]
+        n = np.minimum(pos, topk)
+        return n * (n + 1) // 2 + (pos - n) * topk
+
+    work = (work_before(ends) - work_before(starts)).sum(axis=2)
+    tokens = (ends - starts).sum(axis=2)
+    skew = np.ptp(work, axis=0)
+    spread = np.ptp(tokens, axis=0)
+    movable = ((skew > 0) | (spread > 0)) & (query_lens > 2 * world) & ~replicated_mask
+    ramp = topk - context_lens
+    crossing = (ramp > 0) & (ramp < query_lens) & movable
+    rank_work = work[:, ~movable].sum(axis=1) + decode_tokens * topk
+    rank_tokens = tokens[:, ~movable].sum(axis=1) + decode_tokens
+    order = np.lexsort((-spread, -skew, ~crossing))
+    order = order[movable[order]]
+    # With an odd number of similarly skewed queries, matching the first two
+    # exactly leaves the third unopposed. Stagger the second by half a world.
+    count = np.count_nonzero(crossing)
+    stagger = count >= 3 and count % 2 == 1 and 2 * skew[order[2]] > skew[order[1]]
+    for j, i in enumerate(order):
+        pairs = np.lexsort((tokens[:, i], work[:, i]))
+        if stagger and j == 1:
+            ranks = np.roll(np.lexsort((rank_tokens, rank_work)), -(world // 2))
+        else:
+            ranks = np.lexsort((-rank_tokens, -rank_work))
+        starts[ranks, i] = starts[pairs, i]
+        ends[ranks, i] = ends[pairs, i]
+        rank_work[ranks] += work[pairs, i]
+        rank_tokens[ranks] += tokens[pairs, i]
+    return _query_segments(starts, ends)
 
 
 def _gather_prefill_cache_inputs(
