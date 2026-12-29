@@ -1172,9 +1172,7 @@ impl KVCacheCoordinator {
     pub fn get_num_skipped_blocks(&self, num_computed_tokens: usize) -> Vec<usize> {
         self.managers
             .iter()
-            .map(|mgr| {
-                mgr.num_skipped_tokens(num_computed_tokens).max(0) as usize / mgr.block_size()
-            })
+            .map(|mgr| mgr.num_skipped_tokens(num_computed_tokens) / mgr.block_size())
             .collect()
     }
 

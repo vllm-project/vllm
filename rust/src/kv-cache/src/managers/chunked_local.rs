@@ -51,10 +51,6 @@ impl ChunkedLocalManager {
             partial_hits: FxHashMap::default(),
         })
     }
-
-    fn skipped_tokens(&self, processed_tokens: usize) -> usize {
-        processed_tokens / self.chunk_size * self.chunk_size
-    }
 }
 
 impl SingleTypeManager for ChunkedLocalManager {
@@ -66,8 +62,8 @@ impl SingleTypeManager for ChunkedLocalManager {
         self.max_admission_blocks
     }
 
-    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
-        self.skipped_tokens(num_computed_tokens) as i64
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> usize {
+        num_computed_tokens / self.chunk_size * self.chunk_size
     }
 
     fn get_num_blocks_to_allocate(
@@ -79,7 +75,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
-        let num_skipped = self.skipped_tokens(p.total_computed_tokens) / self.block_size;
+        let num_skipped = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
         standard_blocks_to_allocate(
             pool,
             self.block_size,
@@ -104,7 +100,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         num_external_computed_tokens: usize,
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
-        let num_skipped = self.skipped_tokens(total) / self.block_size;
+        let num_skipped = self.num_skipped_tokens(total) / self.block_size;
         let state = self.requests.entry(req_id).or_default();
         let (cached_blocks, partial_hit) = adopt_local_blocks(
             pool,
@@ -135,7 +131,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         skip_zeroing: bool,
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
-        let skipped = self.skipped_tokens(total);
+        let skipped = self.num_skipped_tokens(total);
         let state = self.requests.entry(req_id).or_default();
         allocate_external_blocks_in_table(
             pool,
@@ -231,7 +227,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         processed_tokens: usize,
         _num_prompt_tokens: Option<usize>,
     ) -> Result<()> {
-        let skipped = self.skipped_tokens(processed_tokens);
+        let skipped = self.num_skipped_tokens(processed_tokens);
         if skipped == 0 {
             return Ok(());
         }
@@ -280,7 +276,7 @@ impl PrefixCacheManager for ChunkedLocalManager {
         let max_num_blocks = max_length / block_size;
         let loop_end = max_num_blocks.min(num_hashes * coord.hash_block_size / block_size);
         let local_start_block =
-            (max_length / self.chunk_size * self.chunk_size / block_size).min(max_num_blocks);
+            (self.num_skipped_tokens(max_length) / block_size).min(max_num_blocks);
 
         let matched = scan_groups_forward(
             pool,

@@ -97,7 +97,7 @@ impl SlidingWindowManager {
     }
 
     fn sliding_window_reach(&self) -> usize {
-        self.window_size.saturating_sub(1) + self.extra_retained_tokens
+        (self.window_size - 1).saturating_add(self.extra_retained_tokens)
     }
 
     fn is_block_reachable(
@@ -135,12 +135,6 @@ impl SlidingWindowManager {
                 }
             }
         }
-    }
-
-    fn skipped_tokens(&self, processed_tokens: usize) -> usize {
-        processed_tokens
-            .saturating_sub(self.window_size.saturating_sub(1))
-            .saturating_sub(self.extra_retained_tokens)
     }
 
     fn allocate_new_blocks_with_unbacked(
@@ -198,8 +192,8 @@ impl SingleTypeManager for SlidingWindowManager {
         self.max_admission_blocks
     }
 
-    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
-        self.skipped_tokens(num_computed_tokens) as i64
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> usize {
+        num_computed_tokens.saturating_sub(self.sliding_window_reach())
     }
 
     fn defers_hit(&self, computed: &BlockTable) -> bool {
@@ -238,7 +232,7 @@ impl SingleTypeManager for SlidingWindowManager {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
-        let num_skipped = self.skipped_tokens(p.total_computed_tokens) / self.block_size;
+        let num_skipped = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
         standard_blocks_to_allocate(
             pool,
             self.block_size,
@@ -263,7 +257,7 @@ impl SingleTypeManager for SlidingWindowManager {
         num_external_computed_tokens: usize,
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
-        let num_skipped = self.skipped_tokens(total) / self.block_size;
+        let num_skipped = self.num_skipped_tokens(total) / self.block_size;
         let state = self.requests.entry(req_id).or_default();
         let (cached_blocks, partial_hit) = adopt_local_blocks(
             pool,
@@ -294,7 +288,7 @@ impl SingleTypeManager for SlidingWindowManager {
         skip_zeroing: bool,
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
-        let skipped = self.skipped_tokens(total);
+        let skipped = self.num_skipped_tokens(total);
         let state = self.requests.entry(req_id).or_default();
         allocate_external_blocks_in_table(
             pool,
@@ -360,7 +354,7 @@ impl SingleTypeManager for SlidingWindowManager {
         processed_tokens: usize,
         _num_prompt_tokens: Option<usize>,
     ) -> Result<()> {
-        let skipped = self.skipped_tokens(processed_tokens);
+        let skipped = self.num_skipped_tokens(processed_tokens);
         if skipped == 0 {
             return Ok(());
         }
@@ -599,7 +593,7 @@ impl TailBackedSlidingWindow {
         req_id: ReqId,
         processed_tokens: usize,
     ) -> Result<()> {
-        let skipped = self.inner.skipped_tokens(processed_tokens);
+        let skipped = self.inner.num_skipped_tokens(processed_tokens);
         if skipped == 0 {
             return Ok(());
         }
@@ -668,8 +662,8 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         self.tb.inner.max_admission_blocks
     }
 
-    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
-        self.tb.inner.skipped_tokens(num_computed_tokens) as i64
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> usize {
+        self.tb.inner.num_skipped_tokens(num_computed_tokens)
     }
 
     fn defers_hit(&self, computed: &BlockTable) -> bool {
@@ -701,7 +695,7 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
         let unbacked = self.unbacked_leading_blocks(p.num_tokens_main_model);
         let num_skipped =
-            self.tb.inner.skipped_tokens(p.total_computed_tokens) / self.tb.inner.block_size;
+            self.num_skipped_tokens(p.total_computed_tokens) / self.tb.inner.block_size;
         standard_blocks_to_allocate(
             pool,
             self.tb.inner.block_size,
@@ -748,7 +742,7 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
         let unbacked = self.unbacked_leading_blocks(num_tokens_main_model);
-        let skipped = self.tb.inner.skipped_tokens(total);
+        let skipped = self.num_skipped_tokens(total);
         let state = self.tb.inner.requests.entry(req_id).or_default();
         allocate_external_blocks_in_table(
             pool,
@@ -851,9 +845,7 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
         let req_len = num_request_tokens.unwrap_or(max_length);
         let max_num_blocks = max_length / block_size;
         let loop_end = max_num_blocks.min(num_hashes * coord.hash_block_size / block_size);
-        let num_retained =
-            self.tb.inner.window_size.saturating_sub(1) + self.tb.inner.extra_retained_tokens;
-        let start = (req_len.saturating_sub(num_retained) / block_size).min(max_num_blocks);
+        let start = (self.num_skipped_tokens(req_len) / block_size).min(max_num_blocks);
 
         let matched = scan_groups_forward(
             pool,
@@ -916,8 +908,7 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
         }
         let group_id = self.tb.inner.group_id;
         let block_size = self.tb.inner.block_size;
-        let num_retained =
-            self.tb.inner.window_size.saturating_sub(1) + self.tb.inner.extra_retained_tokens;
+        let num_retained = self.tb.inner.sliding_window_reach();
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let retention_interval = coord.retention_interval;
         let boundaries = ctx.reachable_boundaries;
@@ -1016,8 +1007,8 @@ impl SingleTypeManager for SparseSlidingWindowManager {
         self.tb.inner.max_admission_blocks
     }
 
-    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
-        self.tb.inner.skipped_tokens(num_computed_tokens) as i64
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> usize {
+        self.tb.inner.num_skipped_tokens(num_computed_tokens)
     }
 
     fn defers_hit(&self, computed: &BlockTable) -> bool {

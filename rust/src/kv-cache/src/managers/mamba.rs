@@ -112,10 +112,6 @@ impl MambaManager {
         })
     }
 
-    fn skipped_tokens(processed_tokens: usize) -> usize {
-        processed_tokens.saturating_sub(1)
-    }
-
     fn keep_decode_resume_state(&self, coord: &CoordConfig) -> bool {
         coord.enable_caching && self.enable_prefix_caching && coord.retention_interval == Some(0)
     }
@@ -322,8 +318,8 @@ impl SingleTypeManager for MambaManager {
         self.max_admission_blocks
     }
 
-    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
-        num_computed_tokens as i64 - 1
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> usize {
+        num_computed_tokens.saturating_sub(1)
     }
 
     fn get_num_blocks_to_allocate(
@@ -339,7 +335,7 @@ impl SingleTypeManager for MambaManager {
         if !self.enable_prefix_caching {
             let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
             let eff_tokens = p.num_tokens + self.block_size * self.num_speculative_blocks;
-            let num_skipped = Self::skipped_tokens(p.total_computed_tokens) / self.block_size;
+            let num_skipped = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
             return standard_blocks_to_allocate(
                 pool,
                 self.block_size,
@@ -365,7 +361,7 @@ impl SingleTypeManager for MambaManager {
         let mut num_hit_blocks = p.computed_blocks.total_len() + table_len;
         let mut num_external_blocks = 0usize;
         if p.total_computed_tokens > p.num_local_computed_tokens && table_len == 0 {
-            skip_in_group = Self::skipped_tokens(p.total_computed_tokens) / self.block_size;
+            skip_in_group = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
             let num_local_blocks = skip_in_group.max(p.computed_blocks.total_len());
             num_hit_blocks =
                 num_local_blocks.max(p.total_computed_tokens.div_ceil(self.block_size));
@@ -400,7 +396,7 @@ impl SingleTypeManager for MambaManager {
         num_external_computed_tokens: usize,
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
-        let num_skipped = Self::skipped_tokens(total) / self.block_size;
+        let num_skipped = self.num_skipped_tokens(total) / self.block_size;
         let state = self.requests.entry(req_id).or_default();
         let (cached_blocks, partial_hit) = adopt_local_blocks(
             pool,
@@ -442,6 +438,7 @@ impl SingleTypeManager for MambaManager {
         _skip_zeroing: bool,
     ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
+        let skipped = self.num_skipped_tokens(total);
         let state = self.requests.entry(req_id).or_default();
         allocate_external_blocks_in_table(
             pool,
@@ -449,7 +446,7 @@ impl SingleTypeManager for MambaManager {
             self.group_id,
             &mut state.table,
             self.block_size,
-            Self::skipped_tokens(total),
+            skipped,
             0,
             num_local_computed_tokens,
             num_external_computed_tokens,
@@ -737,18 +734,13 @@ impl SingleTypeManager for MambaManager {
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
     ) -> Result<()> {
+        let skipped_blocks = self.num_skipped_tokens(processed_tokens) / self.block_size;
         if !self.enable_prefix_caching {
-            let skipped = Self::skipped_tokens(processed_tokens);
-            if skipped == 0 {
+            if skipped_blocks == 0 {
                 return Ok(());
             }
             if let Some(state) = self.requests.get_mut(&req_id) {
-                remove_blocks_in_range_early_stop(
-                    pool,
-                    &mut state.table,
-                    0,
-                    skipped / self.block_size,
-                )?;
+                remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped_blocks)?;
             }
             return Ok(());
         }
@@ -770,30 +762,24 @@ impl SingleTypeManager for MambaManager {
             state.decode_resume_block_idx = Some(resume_idx);
         }
 
-        let skipped_tokens = Self::skipped_tokens(processed_tokens);
-        if skipped_tokens > 0 {
-            let skipped_blocks = skipped_tokens / block_size;
-            let resume_idx = state.decode_resume_block_idx;
-            let start = state.num_retired_blocks;
-            let end = skipped_blocks.min(state.table.total_len());
-            if start < end {
-                let mut released = Vec::new();
-                state.table.clear_range_rev(start, end, false, resume_idx, &mut released);
-                state.num_retired_blocks = match resume_idx {
-                    Some(idx) if start <= idx && idx < end => idx,
-                    _ => end,
-                };
-                if !released.is_empty() {
-                    pool.release(released.into_iter())?;
-                }
+        let resume_idx = state.decode_resume_block_idx;
+        let start = state.num_retired_blocks;
+        let end = skipped_blocks.min(state.table.total_len());
+        if start < end {
+            let mut released = Vec::new();
+            state.table.clear_range_rev(start, end, false, resume_idx, &mut released);
+            state.num_retired_blocks = match resume_idx {
+                Some(idx) if start <= idx && idx < end => idx,
+                _ => end,
+            };
+            if !released.is_empty() {
+                pool.release(released.into_iter())?;
             }
         }
 
-        let first_required_block = processed_tokens.div_ceil(block_size).saturating_sub(1);
         if let Some(block_idx) = state.last_state_block_idx
-            && Some(block_idx) != state.decode_resume_block_idx
-            && block_idx < first_required_block
-            && block_idx < state.table.total_len()
+            && Some(block_idx) != resume_idx
+            && block_idx < end
         {
             let bid = state.table.set_zero(block_idx);
             if bid != 0 {
