@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -246,9 +246,25 @@ async fn remote_completion(
             &format!("http://127.0.0.1:{}", grpc.port),
             "--max-model-len",
             "5",
+            "--server-dev-mode=1",
+            // The worker drives the engine, so these have no effect here.
+            "--allow-runtime-lora-updating=1",
+            "--stream-interval=2",
+            "--structured-outputs-config.disable_any_whitespace=true",
         ],
     )?;
     let client = wait_for_server(&mut frontend, &frontend_socket).await?;
+    // Dev mode enables the scale-out routes, which reject the empty request, but
+    // not the routes that need engine-core.
+    for (path, expected) in [
+        ("/inference/v1/generate", StatusCode::BAD_REQUEST),
+        ("/reset_prefix_cache", StatusCode::NOT_FOUND),
+        ("/v1/load_lora_adapter", StatusCode::NOT_FOUND),
+    ] {
+        let url = format!("http://localhost{path}");
+        let response = client.post(url).json(&json!({})).send().await?;
+        assert_eq!(response.status(), expected, "{path}");
+    }
     let mut body = json!({
         "model": "chat",
         "prompt": [21, 43],
