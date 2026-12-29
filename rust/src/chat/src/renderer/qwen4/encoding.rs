@@ -5,14 +5,12 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
 use serde_json::{Value, json};
-use serde_json_fmt::JsonFormat;
 use vllm_tokenizer::Tokenizer;
 
 use super::super::hf::to_template_tools;
 use super::super::tool_reference::run_schema_lines;
-use super::super::{MediaPartSource, tool_call_arguments_or_empty};
+use super::super::{MediaPartSource, python_json, tool_call_arguments_or_empty};
 use crate::error::{Result, invalid_chat_template_kwargs, invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
@@ -398,7 +396,7 @@ fn render_tool_call(out: &mut Qwen4TokenWriter<'_>, call: &AssistantToolCall) ->
     for (key, value) in tool_call_arguments_or_empty(&call.arguments) {
         let text = match value {
             Value::String(value) => value,
-            value => json_dumps(&value),
+            value => python_json::dumps(&value),
         };
         body.push_str(&format!("<parameter={key}>\n{text}\n</parameter>\n"));
     }
@@ -414,7 +412,7 @@ fn render_tools(out: &mut Qwen4TokenWriter<'_>, tools: &[crate::ChatTool]) -> Re
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     )?;
     for tool in to_template_tools(tools) {
-        out.ordinary(&json_dumps(&tool))?;
+        out.ordinary(&python_json::dumps(&tool))?;
         out.control("\n")?;
     }
     out.control("</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
@@ -471,17 +469,4 @@ fn render_content(
             Ok(())
         }
     }
-}
-
-/// `json.dumps(value, ensure_ascii=False)`, as the reference encoder writes
-/// tool schemas and non-string argument values.
-fn json_dumps<T: Serialize>(value: &T) -> String {
-    JsonFormat::new()
-        .comma(", ")
-        .expect("literal comma separator is valid JSON")
-        .colon(": ")
-        .expect("literal colon separator is valid JSON")
-        .ascii(false)
-        .format_to_string(value)
-        .expect("JSON serialization cannot fail")
 }
