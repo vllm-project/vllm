@@ -15,8 +15,9 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
+from functools import partial
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -2544,9 +2545,12 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits(plan, positions_for(plan), _CTX) is None
 
-    def _lose_promotion_room(self, keys: list[OffloadKey]) -> list[OffloadKey]:
+    def _lose_promotion_room(
+        self, keys: list[OffloadKey], polled_tiers: Sequence[SecondaryTierManager] = ()
+    ) -> list[OffloadKey]:
         """Commit `keys`, then fill the primary with a store before their
-        promotions claim slots. Returns the stored chunks, evictable by then."""
+        promotions claim slots, those from `polled_tiers` before the step ends.
+        Returns the stored chunks, evictable by then."""
         self._commit_promotion(keys)
         ctx = ReqContext(req_id=f"writer-{self.manager._next_job_id()}")
         self._start_request(ctx)
@@ -2554,6 +2558,7 @@ class TestTieringOffloadingManager:
         positions, trigger = positions_for(stored), StoreTrigger.ON_COMPUTE
         output = self.manager.prepare_store(stored, positions, ctx, trigger=trigger)
         assert output is not None and output.keys_to_store == stored
+        self.manager._flush_pending_promotions([_CTX.req_id], tiers=polled_tiers)
         self._simulate_on_schedule_end()
         self.manager.complete_store(stored, positions, ctx, trigger=trigger)
         self._simulate_on_schedule_end()
@@ -2570,25 +2575,30 @@ class TestTieringOffloadingManager:
         return True
 
     @pytest.mark.parametrize("num_tiers", [1, 2])
+    @pytest.mark.parametrize("num_polled", [0, 1])
     def test_request_promotes_once_more_after_losing_its_room(
-        self, manager_setup, num_tiers
+        self, manager_setup, num_tiers, num_polled
     ):
         """A store after the commit can take the room its promotions counted on.
         The next commit promotes again, also when the first one lost a job per
-        tier. After a second loss the request promotes no more."""
+        tier, submitted together or not. After a second loss the request promotes
+        no more."""
         keys = to_keys(range(4))
         tiers = [self.secondary_tier1, self.secondary_tier2][:num_tiers]
         for i, key in enumerate(keys):
             tiers[i % num_tiers].chunks[key] = True
         self._start_request()
-        self._lose_promotion_room(keys)
-        self._lose_promotion_room(keys)
+        self._lose_promotion_room(keys, tiers[:num_polled])
+        self._lose_promotion_room(keys, tiers[:num_polled])
         assert not self._promotes(keys)
 
-    @pytest.mark.parametrize("between", ["landed", "preempted", "reset", "primary_hit"])
+    @pytest.mark.parametrize(
+        "between", ["landed", "stored_by_others", "preempted", "reset", "primary_hit"]
+    )
     def test_what_restores_the_extra_promotion(self, manager_setup, between):
-        """A promotion that lands, a preemption or a cache reset makes the next
-        loss a first one again. A commit of primary chunks does not."""
+        """A promotion that does not lose its room, a preemption or a cache reset
+        makes the next loss a first one again. A commit of primary chunks does
+        not."""
         keys, landed = to_keys(range(3)), to_keys(range(3, 5))
         for key in keys + landed:
             self.secondary_tier1.chunks[key] = True
@@ -2596,6 +2606,13 @@ class TestTieringOffloadingManager:
         stored = self._lose_promotion_room(keys)
         if between == "landed":
             assert self._promotes(landed)
+        elif between == "stored_by_others":
+            # The promotion claims no slot, since another store wrote its keys.
+            self._commit_promotion(landed)
+            other = ReqContext(req_id="other")
+            self._start_request(other)
+            self._store_ready(landed, other)
+            self._simulate_on_schedule_end()
         elif between == "primary_hit":
             committed = self.manager.commit_hits(stored[:1], [1], _CTX)
             assert committed is not None and committed.readable
@@ -2623,7 +2640,7 @@ class TestTieringOffloadingManager:
         stored = []
         if between == "primary_hit":
             stored = self._lose_promotion_room(keys)
-        loads: list[TransferJob] = []
+        loads: list[TieringTransferJob] = []
         submit_load = self.secondary_tier1.submit_load
         with monkeypatch.context() as m:
             m.setattr(self.secondary_tier1, "submit_load", loads.append)
@@ -2634,21 +2651,68 @@ class TestTieringOffloadingManager:
             committed = self.manager.commit_hits(stored[:1], [1], _CTX)
             assert committed is not None and committed.readable
 
-        writer = ReqContext(req_id="writer")
-        self._start_request(writer)
-        num_free = self.primary_tier.get_num_available_chunks()
-        assert self.primary_tier.prepare_write(
-            to_keys(range(90, 90 + num_free)), {}, writer
-        )
+        release = self._fill_primary(self.primary_tier.get_num_available_chunks())
         for job in reversed(loads):
             submit_load(job)
             self._simulate_on_schedule_end()
             assert not job.is_materialized()
-        self.primary_tier.complete_write(
-            to_keys(range(90, 90 + num_free)), {}, writer, False
-        )
+        release()
         self.manager.commit_hits((), (), _CTX)
         assert not self._promotes(keys)
+
+    def _fill_primary(self, num_chunks: int) -> Callable[[], None]:
+        """Write `num_chunks` primary chunks. Returns what gives them back."""
+        keys, writer = to_keys(range(90, 90 + num_chunks)), ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(keys, {}, writer)
+        return partial(self.primary_tier.complete_write, keys, {}, writer, False)
+
+    @pytest.mark.parametrize("claims_late", [False, True])
+    def test_retry_that_loses_one_of_two_tiers_goes_on(
+        self, manager_setup, monkeypatch, claims_late
+    ):
+        """The retry has a job per tier, and the one that ends first loses its
+        room. The other one gets its room, so the request promotes the rest."""
+        keys = to_keys(range(4))
+        for key in keys[:3]:
+            self.secondary_tier1.chunks[key] = True
+        self.secondary_tier2.chunks[keys[3]] = True
+        self._start_request()
+        self._lose_promotion_room(keys)
+
+        loads: list[TransferJob] = []
+        submit_load = self.secondary_tier2.submit_load
+        with monkeypatch.context() as m:
+            if claims_late:
+                m.setattr(self.secondary_tier2, "submit_load", loads.append)
+            self._commit_promotion(keys)
+            release = self._fill_primary(3)
+            self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        for job in loads:
+            submit_load(job)
+        release()
+        assert self._promotes(keys)
+
+    def test_late_loss_leaves_the_queued_retry(self, manager_setup, monkeypatch):
+        """The second job of an attempt loses its room when the retry is already
+        queued. That is still the first loss."""
+        keys = to_keys(range(2))
+        for tier, key in zip([self.secondary_tier1, self.secondary_tier2], keys):
+            tier.chunks[key] = True
+        self._start_request()
+        loads: list[TransferJob] = []
+        submit_load = self.secondary_tier2.submit_load
+        with monkeypatch.context() as m:
+            m.setattr(self.secondary_tier2, "submit_load", loads.append)
+            self._lose_promotion_room(keys)
+
+        self._commit_promotion(keys)
+        release = self._fill_primary(5)
+        submit_load(loads[0])
+        self.manager._process_finished_jobs()
+        release()
+        assert self._promotes(keys)
 
     def test_refused_commit_leaves_the_extra_promotion(self, manager_setup):
         """A commit that is refused for room promotes nothing, so the request may
@@ -2658,9 +2722,7 @@ class TestTieringOffloadingManager:
             self.secondary_tier1.chunks[key] = True
         self._start_request()
         self._lose_promotion_room(keys)
-        writer = ReqContext(req_id="writer")
-        self._start_request(writer)
-        assert self.primary_tier.prepare_write(to_keys(range(90, 93)), {}, writer)
+        self._fill_primary(3)
         assert not self._promotes(keys)
         assert self._promotes(keys[:2])
 
