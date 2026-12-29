@@ -4168,6 +4168,7 @@ def test_scheduler_stats_waiting_queues():
     for request in all_requests[3:]:
         request.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
         scheduler.add_request(request)
+    assert scheduler.deferred_waiting == set(all_requests[3:])
 
     # Schedule - this will schedule 2 requests, leaving 1 in waiting
     output = scheduler.schedule()
@@ -4195,6 +4196,46 @@ def test_scheduler_stats_waiting_queues():
     assert stats.num_running_reqs == 2  # 2 were scheduled
     assert stats.num_waiting_reqs == 1  # 1 waiting on capacity
     assert stats.num_skipped_waiting_reqs == 2  # 2 blocked by constraints
+
+    # A deferred label records an earlier skip, even if a full batch prevents
+    # the next scan from checking whether that constraint has cleared.
+    for num_defers in (0, 1):
+        scheduler = create_scheduler(
+            max_num_seqs=1,
+            use_kv_connector=mock_kv(0, False, num_defers),
+        )
+        requests = create_requests(num_requests=3, num_tokens=16)
+        for request in requests:
+            scheduler.add_request(request)
+        for _ in range(num_defers + 1):
+            scheduler.schedule()
+
+        stats = scheduler.make_stats()
+        assert stats is not None
+        assert len(scheduler.running) == 1
+        assert len(scheduler.waiting) == 2
+        assert stats.num_waiting_reqs == 2 * (1 - num_defers)
+        assert stats.num_skipped_waiting_reqs == 2 * num_defers
+        assert stats.num_waiting_reqs + stats.num_skipped_waiting_reqs == 2
+
+        scheduler.finish_requests(
+            requests[2].request_id, RequestStatus.FINISHED_ABORTED
+        )
+        stats = scheduler.make_stats()
+        assert stats is not None
+        assert requests[2] not in scheduler.deferred_waiting
+        assert stats.num_waiting_reqs + stats.num_skipped_waiting_reqs == 1
+
+        scheduler.finish_requests(
+            requests[0].request_id, RequestStatus.FINISHED_STOPPED
+        )
+        scheduler.schedule()
+        stats = scheduler.make_stats()
+        assert stats is not None
+        assert requests[1].status == RequestStatus.RUNNING
+        assert requests[1] not in scheduler.deferred_waiting
+        assert stats.num_waiting_reqs == 0
+        assert stats.num_skipped_waiting_reqs == 0
 
 
 def _assert_right_scheduler_output(
