@@ -310,6 +310,7 @@ _RUST_FRONTEND_ENV_ARGS = {
     "media_cache": "VLLM_MEDIA_CACHE",
     "media_fetch_max_retries": "VLLM_MEDIA_FETCH_MAX_RETRIES",
     "media_url_allow_redirects": "VLLM_MEDIA_URL_ALLOW_REDIRECTS",
+    "media_user_agent": "VLLM_MEDIA_USER_AGENT",
     "max_image_pixels": "VLLM_MAX_IMAGE_PIXELS",
     "max_audio_decode_duration_s": "VLLM_MAX_AUDIO_DECODE_DURATION_S",
     "max_audio_decode_bytes": "VLLM_MAX_AUDIO_DECODE_BYTES",

@@ -76,6 +76,12 @@ pub struct MediaArgs {
     #[serde(default)]
     pub media_url_allow_redirects: Option<Fixed<true>>,
 
+    /// `User-Agent` header sent when fetching media URLs. Unset or empty
+    /// sends `vLLM/<version>`.
+    #[arg(long, hide = true, env = "VLLM_MEDIA_USER_AGENT")]
+    #[serde(default)]
+    pub media_user_agent: Option<String>,
+
     /// Per-prompt budget, in bytes, for the tensors a multimodal processor
     /// produces and its scratch space; zero or less disables it. The Rust
     /// frontend has no such budget, so only zero or less is accepted.
@@ -118,12 +124,13 @@ pub struct MediaArgs {
 }
 
 impl MediaArgs {
-    /// Access and retry policy for media requests.
+    /// Access and fetch settings for media requests.
     pub fn media_access(&self) -> MediaAccess {
         MediaAccess {
             allowed_domains: self.allowed_media_domains.clone(),
             allowed_local_media_path: self.allowed_local_media_path.clone(),
             fetch_max_retries: self.media_fetch_max_retries.map_or(0, |retries| retries.0),
+            user_agent: self.media_user_agent.clone().filter(|agent| !agent.is_empty()),
         }
     }
 

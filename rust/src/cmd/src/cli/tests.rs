@@ -259,6 +259,8 @@ fn serve_render_and_args_json_read_media_access_flags() {
             "/srv/media",
             "--media-fetch-max-retries",
             "3",
+            "--media-user-agent",
+            "custom-agent/1.0",
         ];
         let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
         Cli::try_parse_from(args.chain(flags)).unwrap().command
@@ -283,6 +285,9 @@ fn serve_render_and_args_json_read_media_access_flags() {
                 "/srv/media",
             ),
             fetch_max_retries: 2,
+            user_agent: Some(
+                "custom-agent/1.0",
+            ),
         }
     "#]]
     .assert_debug_eq(&media_access);
@@ -290,10 +295,20 @@ fn serve_render_and_args_json_read_media_access_flags() {
     let args = parse_runtime_args_json(
         r#"{"model_tag": "Qwen/Qwen3-0.6B",
             "allowed_media_domains": ["media.example", "cdn.example"],
-            "allowed_local_media_path": "/srv/media", "media_fetch_max_retries": 3}"#,
+            "allowed_local_media_path": "/srv/media", "media_fetch_max_retries": 3,
+            "media_user_agent": "custom-agent/1.0"}"#,
     )
     .unwrap();
     assert_eq!(args.media.media_access(), media_access);
+}
+
+/// An empty `VLLM_MEDIA_USER_AGENT` keeps the default header, as in Python.
+#[test]
+fn empty_media_user_agent_is_unset() {
+    let args =
+        parse_runtime_args_json(r#"{"model_tag": "Qwen/Qwen3-0.6B", "media_user_agent": ""}"#)
+            .unwrap();
+    assert_eq!(args.media.media_access().user_agent, None);
 }
 
 /// `serve`, `render` and the `--args-json` Python passes read
@@ -475,6 +490,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
+                            media_user_agent: None,
                             max_media_preprocessing_bytes: None,
                             max_image_pixels: None,
                             max_audio_decode_duration_s: None,
@@ -4536,6 +4552,7 @@ fn serve_args_accept_handshake_aliases() {
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
+                            media_user_agent: None,
                             max_media_preprocessing_bytes: None,
                             max_image_pixels: None,
                             max_audio_decode_duration_s: None,
@@ -4930,6 +4947,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                     fetch_max_retries: 0,
+                    user_agent: None,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5098,6 +5116,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                     fetch_max_retries: 0,
+                    user_agent: None,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5372,6 +5391,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     allowed_domains: None,
                     allowed_local_media_path: None,
                     fetch_max_retries: 0,
+                    user_agent: None,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
