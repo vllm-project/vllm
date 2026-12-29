@@ -19,13 +19,11 @@ from vllm.config.kernel import (
 )
 from vllm.distributed import get_ep_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.self_dispatching import (
     max_num_tokens_across_dp,
     warmup_inputs,
-)
-from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
-    dequant_mxfp4_experts,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -178,6 +176,10 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append(f"activation dtype {moe.in_dtype}")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
+    if moe.activation == MoEActivation.SITU and (
+        spec.kernel != "cutedsl" or capability == _SM90_CAPABILITY
+    ):
+        unsupported.append("SiTU outside the Blackwell CuTeDSL kernels")
     if (
         spec.kernel == "deep_gemm"
         and moe.routing_method is not RoutingMethodType.DeepseekV4
@@ -222,26 +224,6 @@ def apply_topk_in_fc1(
     return (
         apply_router_weight_on_input
         or moe.routing_method is RoutingMethodType.DeepseekV4
-    )
-
-
-def mxfp4_moe_ep_weights(
-    moe_backend: str,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-) -> FlashInferMoeEpWeights:
-    spec = flashinfer_moe_ep_backend_spec(moe_backend)
-    if (
-        spec.kernel == "deep_gemm"
-        or is_sm107_device()
-        or _current_capability() == _SM90_CAPABILITY
-    ):
-        return FlashInferMoeEpWeights(w13, w2, w13_scale, w2_scale)
-    return FlashInferMoeEpWeights(
-        w13=dequant_mxfp4_experts(w13, w13_scale),
-        w2=dequant_mxfp4_experts(w2, w2_scale),
     )
 
 
@@ -312,6 +294,7 @@ class _FlashInferMoeEpApi:
                 PrequantizedMoEWeights,
                 Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig,
                 Sm90PullFp8MegaMoeConfig,
+                Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
                 Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
                 Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
             )
@@ -332,6 +315,7 @@ class _FlashInferMoeEpApi:
         self.PrequantizedMoEWeights = PrequantizedMoEWeights
         self.Sm90PullFp8MegaMoeConfig = Sm90PullFp8MegaMoeConfig
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
+        self.Sm100Mxfp4MegaMoeConfig = Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
 
@@ -395,7 +379,12 @@ class FlashInferMoeEp:
                 else None
             )
         )
-        sm107_mxfp4 = sm107 and weight_format == "mxfp4"
+        # Blackwell CuTeDSL runs MXFP4 weights as stored, MXFP8 activations.
+        cutedsl_mxfp4 = (
+            spec.kernel == "cutedsl"
+            and sm90_format is None
+            and weight_format == "mxfp4"
+        )
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
@@ -415,9 +404,13 @@ class FlashInferMoeEp:
             )
         elif spec.kernel == "cutedsl":
             scale_kwargs: dict[str, Any] = {}
-            if sm107_mxfp4:
-                # MXFP4 weights with MXFP8 activations, which have no global scales.
-                config_cls = api.Sm107Mxfp4MegaMoeConfig
+            if cutedsl_mxfp4:
+                # MXFP4 weights have no global scales.
+                config_cls = (
+                    api.Sm107Mxfp4MegaMoeConfig
+                    if sm107
+                    else api.Sm100Mxfp4MegaMoeConfig
+                )
             else:
                 config_cls = (
                     api.Sm107Nvfp4MegaMoeConfig
@@ -429,6 +422,12 @@ class FlashInferMoeEp:
                     "fc1_alpha": None,
                     "fc2_alpha": None,
                     "fc1_norm_const": None,
+                }
+            if moe.activation == MoEActivation.SITU:
+                scale_kwargs |= {
+                    "activation": "situ",
+                    "situ_beta": moe.activation_situ_beta,
+                    "situ_linear_beta": moe.activation_situ_linear_beta,
                 }
             # In-kernel fc2 reduce keeps its default (off).
             megakernel = config_cls(
@@ -465,7 +464,7 @@ class FlashInferMoeEp:
             )
         else:
             w13_scale, w2_scale = weights.w13_scale, weights.w2_scale
-            if sm107_mxfp4:
+            if cutedsl_mxfp4:
                 # FlashInfer takes the MXFP4 block scales typed as E8M0.
                 assert w13_scale is not None and w2_scale is not None
                 w13_scale = w13_scale.view(torch.float8_e8m0fnu)
