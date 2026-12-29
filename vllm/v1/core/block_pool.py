@@ -230,6 +230,8 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Moves whenever a cached block hash lookup answer can change.
+        self.change_counter = 0
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
@@ -536,6 +538,8 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+        if removed_hashes:
+            self.change_counter += 1
         block.reset_hash()
         return removed_hashes
 
@@ -574,7 +578,10 @@ class BlockPool:
             self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
             )
+        cached_key_count = len(self.cached_block_hash_to_block)
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if len(self.cached_block_hash_to_block) > cached_key_count:
+            self.change_counter += 1
 
     def move_block_hashes(
         self,
@@ -813,6 +820,7 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self.change_counter += 1
         self._unmaterialized_block_ids.clear()
         if self._reuse_watchers:
             self._notify_reuse(
