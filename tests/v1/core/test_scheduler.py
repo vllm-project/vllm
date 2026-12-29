@@ -1144,8 +1144,8 @@ def test_streaming_lookahead_hashes_follow_recomputed_kv(recovery):
     step(5)
     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
     manager = scheduler.kv_cache_manager
-    old_block = manager.get_blocks(session.request_id).blocks[0][0]
-    old_key = old_block.block_hash
+    old_block = manager.get_block_ids(session.request_id)[0][0]
+    old_key = manager.get_block_hash_info(old_block).block_hash
     old_hash = session.block_hashes[0]
     assert old_key is not None
     old_probe = request("old", [1, 2, 3, 4, 5, 100])
@@ -1155,7 +1155,7 @@ def test_streaming_lookahead_hashes_follow_recomputed_kv(recovery):
     assert list(session.all_token_ids) == [1, 2, 3, 4, 42, 43, 44]
     step(99)
     assert session.block_hashes[0] == old_hash
-    assert old_block.block_hash == old_key
+    assert manager.get_block_hash_info(old_block).block_hash == old_key
     current = request("current", session.all_token_ids)
     assert current.block_hashes[0] != old_hash
     assert manager.get_computed_blocks(current)[1] == 0
@@ -1178,9 +1178,9 @@ def test_streaming_lookahead_hashes_follow_recomputed_kv(recovery):
         assert old_hit_tokens == 0
     else:
         assert old_hit_tokens == block_size
-        assert old_blocks.blocks[0][0] is old_block
-        assert new_blocks.blocks[0][0] is not old_block
-        assert old_block.block_hash == old_key
+        assert old_blocks.get_block_ids()[0][0] == old_block
+        assert new_blocks.get_block_ids()[0][0] != old_block
+        assert manager.get_block_hash_info(old_block).block_hash == old_key
 
 
 def test_schedule_multimodal_requests():
@@ -4214,7 +4214,9 @@ def _assert_right_kv_cache_manager(
     expected_blocks = num_tokens // block_size
     for req in requests:
         blocks = manager.get_blocks(req.request_id)
-        assert len(blocks.blocks[0]) == len(req.block_hashes) == expected_blocks
+        assert (
+            len(blocks.get_block_ids()[0]) == len(req.block_hashes) == expected_blocks
+        )
         assert blocks.get_num_hashed_blocks_per_group() == (expected_blocks,)
 
     assert (
@@ -9734,11 +9736,11 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
                 and req_id not in s.finished_recving_kv_req_ids
             ):
                 x = rng.random()
-                blocks = s.kv_cache_manager.get_blocks(req_id).blocks[0]
+                blocks = s.kv_cache_manager.get_block_ids(req_id)[0]
                 if x < 0.4:
                     (failed if x < 0.15 else finished).add(req_id)
-                elif x < 0.5 and blocks and not blocks[0].is_null:
-                    invalid.add(blocks[0].block_id)
+                elif x < 0.5 and blocks and blocks[0] != 0:
+                    invalid.add(blocks[0])
         events |= {"received"} if finished else set()
         events |= {"failed"} if failed else set()
         events |= {"invalid_blocks"} if invalid else set()

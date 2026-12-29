@@ -504,8 +504,7 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     the copy still pending in the in-flight step.
     """
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    manager = scheduler.kv_cache_manager
 
     request = create_requests(
         num_requests=1,
@@ -518,17 +517,23 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     # Simulate a partial-hit CoW performed while scheduling step 1, whose
     # hitting request was freed within the same step: the copy rides out0
     # and each endpoint stays alive only through its copy retention.
-    src_block, dst_block = pool.get_new_blocks(2)
-    block_copy = KVCacheBlockCopy(
-        src_block_id=src_block.block_id, dst_block_id=dst_block.block_id
-    )
-    manager._pending_cow_copies.append((src_block, dst_block))
-    out0 = scheduler.schedule()
+    copy_request = create_requests(
+        num_requests=1, num_tokens=2 * scheduler.block_size, req_ids=["copy"]
+    )[0]
+    blocks = manager.allocate_slots(copy_request, 2 * scheduler.block_size)
+    assert blocks is not None
+    src, dst = blocks.get_block_ids()[0]
+    block_copy = KVCacheBlockCopy(src_block_id=src, dst_block_id=dst)
+    retained = manager.pop_blocks_for_free(copy_request)
+    with patch.object(
+        manager, "take_kv_cache_block_copies", return_value=([block_copy], retained)
+    ):
+        out0 = scheduler.schedule()
     assert out0.kv_cache_block_copies == [block_copy]
 
     # Exhaust the rest of the pool so the copy endpoints are the only blocks
     # a new request could receive, then add one that fits exactly in them.
-    pool.get_new_blocks(pool.get_num_free_blocks())
+    occupy_free_blocks(manager)
     late_request = create_requests(
         num_requests=1,
         num_tokens=2 * scheduler.block_size,
@@ -542,16 +547,16 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     # endpoints must not reach the free pool -- the late request must not be
     # scheduled onto them.
     out1 = scheduler.schedule()
-    assert src_block.ref_cnt == 1
-    assert dst_block.ref_cnt == 1
+    assert manager.get_block_ref_count(src) == 1
+    assert manager.get_block_ref_count(dst) == 1
     assert scheduler.deferred_frees
     assert not out1.scheduled_new_reqs
 
     # Step 1's output is processed: the copy has run, endpoints return to
     # the pool and the late request can be scheduled onto them safely.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
-    assert src_block.ref_cnt == 0
-    assert dst_block.ref_cnt == 0
+    assert manager.get_block_ref_count(src) == 0
+    assert manager.get_block_ref_count(dst) == 0
     assert not scheduler.deferred_frees
     out2 = scheduler.schedule()
     assert [r.req_id for r in out2.scheduled_new_reqs] == ["late"]

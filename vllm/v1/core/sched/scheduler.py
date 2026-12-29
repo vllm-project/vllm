@@ -400,6 +400,12 @@ class Scheduler(SchedulerInterface):
             from vllm.v1.core.rust_kv_cache_manager import create_kv_cache_manager
 
             kv_cache_manager_factory = create_kv_cache_manager
+            if self.connector is not None and self.connector.requires_gpu_block_pool:
+                if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is True:
+                    raise ValueError(
+                        "The configured KV connector requires a Python BlockPool"
+                    )
+                kv_cache_manager_factory = KVCacheManager
         self.kv_cache_manager = kv_cache_manager_factory(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,

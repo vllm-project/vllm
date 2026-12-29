@@ -663,6 +663,10 @@ impl BlockPool {
             .collect()
     }
 
+    pub fn unhashed_block_mask(&self, blocks: &[u32]) -> Vec<bool> {
+        blocks.iter().map(|&bid| bid != 0 && self.cache_key(bid).is_none()).collect()
+    }
+
     pub fn count_hashed_blocks(&self, blocks: &[u32]) -> usize {
         blocks.iter().filter(|&&bid| bid != 0 && self.cache_key(bid).is_some()).count()
     }

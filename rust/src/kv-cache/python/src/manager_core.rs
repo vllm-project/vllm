@@ -23,7 +23,6 @@ use vllm_kv_cache::managers::{ManagerConfig, PendingCheckpointGroup, StepOutputs
 use crate::error::Result;
 
 type CacheKeyPy = (usize, Py<PyBytes>);
-type BlockMetadata = (u32, Option<CacheKeyPy>, usize);
 type BlockHashInfoPy = (Option<CacheKeyPy>, Vec<CacheKeyPy>, usize);
 type FreeBlockHashInfoPy = (u32, Option<CacheKeyPy>, Vec<CacheKeyPy>, usize);
 
@@ -454,7 +453,7 @@ impl PyManagerConfig {
     }
 }
 
-#[pyclass(module = "vllm._rust_kv_cache")]
+#[pyclass(module = "vllm._rust_kv_cache", weakref)]
 pub(crate) struct KVCacheManagerCore {
     coordinator: KVCacheCoordinator,
     outputs: StepOutputs,
@@ -596,12 +595,13 @@ impl KVCacheManagerCore {
 
     fn truncate_view(
         &self,
-        view: &NativeBlockView,
+        view: ComputedBlocks<'_>,
         num_computed_tokens: usize,
     ) -> Result<NativeBlockView> {
-        Ok(NativeBlockView::new(
-            self.coordinator.truncate_groups(&view.groups, num_computed_tokens)?,
-        ))
+        Ok(NativeBlockView::new(self.coordinator.truncate_groups(
+            view.resolve().as_groups(),
+            num_computed_tokens,
+        )?))
     }
 
     /// Returns `None` when the request does not fit and an empty tuple when it
@@ -803,8 +803,9 @@ impl KVCacheManagerCore {
         self.coordinator.pool.is_block_unmaterialized(block_id)
     }
 
-    fn filter_unhashed_view(&self, view: &NativeBlockView, include_nulls: bool) -> Vec<Vec<u32>> {
-        view.groups
+    fn filter_unhashed_view(&self, view: ComputedBlocks<'_>, include_nulls: bool) -> Vec<Vec<u32>> {
+        view.resolve()
+            .as_groups()
             .iter()
             .map(|tbl| {
                 let slice = if include_nulls {
@@ -817,10 +818,19 @@ impl KVCacheManagerCore {
             .collect()
     }
 
-    fn count_hashed_view(&self, view: &NativeBlockView) -> Vec<usize> {
-        view.groups
+    fn count_hashed_view(&self, view: ComputedBlocks<'_>) -> Vec<usize> {
+        view.resolve()
+            .as_groups()
             .iter()
             .map(|tbl| self.coordinator.pool.count_hashed_blocks(tbl.live_slice()))
+            .collect()
+    }
+
+    fn unhashed_block_mask(&self, view: ComputedBlocks<'_>) -> Vec<Vec<bool>> {
+        view.resolve()
+            .as_groups()
+            .iter()
+            .map(|tbl| self.coordinator.pool.unhashed_block_mask(tbl.as_slice()))
             .collect()
     }
 
@@ -853,15 +863,8 @@ impl KVCacheManagerCore {
         self.coordinator.num_cached_entries(group_id)
     }
 
-    fn get_block_metadata(&self, py: Python<'_>, block_id: u32) -> BlockMetadata {
-        let ref_cnt = self.coordinator.pool.ref_count(block_id);
-        let cache_key = self
-            .coordinator
-            .pool
-            .cache_key(block_id)
-            .map(|k| (k.group_id, PyBytes::new(py, &k.block_hash).unbind()));
-        let num_tokens = self.coordinator.pool.hash_num_tokens(block_id);
-        (ref_cnt, cache_key, num_tokens)
+    fn get_block_ref_count(&self, block_id: u32) -> u32 {
+        self.coordinator.pool.ref_count(block_id)
     }
 
     fn get_block_hash_info(&self, py: Python<'_>, block_id: u32) -> Result<BlockHashInfoPy> {

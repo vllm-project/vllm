@@ -262,9 +262,9 @@ def _run_chunked_prefill(
             is not None
         )
         request.num_computed_tokens = computed + num_new
-        blocks = manager.get_blocks(request.request_id).blocks[MAMBA_GROUP_ID]
+        blocks = manager.get_block_ids(request.request_id)[MAMBA_GROUP_ID]
         running = cdiv(request.num_computed_tokens, MAMBA_BLOCK_SIZE) - 1
-        state_at[blocks[running].block_id] = request.num_computed_tokens
+        state_at[blocks[running]] = request.num_computed_tokens
     return state_at
 
 
@@ -279,15 +279,16 @@ def _count_cached_boundary_states(
     Returns the number of cached slots checked.
     """
     checked = 0
-    for pos, block in enumerate(
-        manager.get_blocks(request.request_id).blocks[MAMBA_GROUP_ID]
+    for pos, bid in enumerate(
+        manager.get_block_ids(request.request_id)[MAMBA_GROUP_ID]
     ):
-        if block.is_null or block.block_hash is None:
+        info = manager.get_block_hash_info(bid)
+        if not bid or info.block_hash is None:
             continue
-        claimed = block.block_hash_num_tokens
-        assert state_at.get(block.block_id) == claimed, (
+        claimed = info.num_tokens
+        assert state_at.get(bid) == claimed, (
             f"mamba slot {pos} is hashed as state@{claimed} but holds "
-            f"state@{state_at.get(block.block_id)}"
+            f"state@{state_at.get(bid)}"
         )
         checked += 1
     return checked
@@ -997,14 +998,10 @@ def test_mamba_prefill_split_declarative_matrix(
     assert mamba_cached == list(spec.expected_mamba_cached)
 
     # Verify the core req_to_blocks[i] positional invariant on the live table.
-    mamba_blocks = manager.get_blocks(target.request_id).blocks[MAMBA_GROUP_ID]
-    for slot, blk in enumerate(mamba_blocks):
-        if not blk.is_null and blk.block_hash_num_tokens is not None:
-            assert (
-                slot * spec.block_size
-                < blk.block_hash_num_tokens
-                <= (slot + 1) * spec.block_size
-            )
+    mamba_blocks = manager.get_block_ids(target.request_id)[MAMBA_GROUP_ID]
+    for slot, bid in enumerate(mamba_blocks):
+        if bid and (end := manager.get_block_hash_info(bid).num_tokens) is not None:
+            assert slot * spec.block_size < end <= (slot + 1) * spec.block_size
 
 
 def _aligned_scheduler(block_size=64, prefix_caching=False, **kwargs):

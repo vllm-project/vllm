@@ -357,6 +357,7 @@ def _assert_kv_blocks_equal(py_b: Any, rs_b: Any) -> None:
     if py_b is None:
         return
     assert rs_b.get_block_ids() == py_b.get_block_ids()
+    assert rs_b.get_unhashed_block_mask() == py_b.get_unhashed_block_mask()
     assert rs_b.get_block_ids(allow_none=True) == py_b.get_block_ids(allow_none=True)
     rs_packed = rs_b.get_block_ids(packed=True)
     py_packed = py_b.get_block_ids(packed=True)
@@ -478,10 +479,7 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
             for rid in active:
                 assert rs.get_block_ids(rid) == py.get_block_ids(rid)
             for bid in range(profile.kv_cache_config.num_blocks):
-                assert (
-                    rs.block_pool.blocks[bid].ref_cnt
-                    == py.block_pool.blocks[bid].ref_cnt
-                )
+                assert rs.get_block_ref_count(bid) == py.get_block_ref_count(bid)
                 assert normalized_hash_info(rs.get_block_hash_info(bid)) == (
                     normalized_hash_info(py.get_block_hash_info(bid))
                 )
@@ -492,7 +490,7 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
             py_copies, py_cow_ret = py.take_kv_cache_block_copies()
             rs_copies, rs_cow_ret = rs.take_kv_cache_block_copies()
             assert rs_copies == py_copies
-            assert [b.block_id for b in rs_cow_ret] == [b.block_id for b in py_cow_ret]
+            assert rs_cow_ret == [b.block_id for b in py_cow_ret]
             if py_cow_ret:
                 deferred.append((py_cow_ret, rs_cow_ret, step_num + rng.randint(1, 2)))
 
@@ -500,9 +498,7 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
             rs_ckpts, rs_ckpt_ret = rs.take_mamba_prefill_checkpoints()
             # Workers look up checkpoints by key. Retained blocks are freed in order.
             assert rs_ckpts == py_ckpts
-            assert [b.block_id for b in rs_ckpt_ret] == [
-                b.block_id for b in py_ckpt_ret
-            ]
+            assert rs_ckpt_ret == [b.block_id for b in py_ckpt_ret]
             if py_ckpt_ret:
                 deferred.append(
                     (py_ckpt_ret, rs_ckpt_ret, step_num + rng.randint(1, 2))
@@ -579,7 +575,7 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
                     rs.free_blocks(rs_blks)
                     if rng.random() < 0.3:
                         py.deprioritize_block_ids(b.block_id for b in py_blks)
-                        rs.deprioritize_block_ids(b.block_id for b in rs_blks)
+                        rs.deprioritize_block_ids(rs_blks)
                     check_state()
                 else:
                     still_def.append((py_blks, rs_blks, due))
@@ -848,9 +844,7 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
                     if rng.random() < 0.35:
                         py_pop = py.pop_blocks_for_free(r_py)
                         rs_pop = rs.pop_blocks_for_free(r_rs)
-                        assert [b.block_id for b in rs_pop] == [
-                            b.block_id for b in py_pop
-                        ]
+                        assert rs_pop == [b.block_id for b in py_pop]
                         deferred.append(
                             (
                                 py_pop,
@@ -885,7 +879,7 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
                 if rng.random() < 0.35:
                     py_pop = py.pop_blocks_for_free(r_py)
                     rs_pop = rs.pop_blocks_for_free(r_rs)
-                    assert [b.block_id for b in rs_pop] == [b.block_id for b in py_pop]
+                    assert rs_pop == [b.block_id for b in py_pop]
                     deferred.append(
                         (
                             py_pop,
@@ -915,10 +909,11 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
                     check_req(r_py, r_rs)
                 elif sub == "pin":
                     hashed_ids = [
-                        b.block_id
-                        for grp in py.get_blocks(rid).blocks
-                        for b in grp
-                        if b.block_id != 0 and b.block_hash is not None
+                        bid
+                        for grp in py.get_block_ids(rid)
+                        for bid in grp
+                        if bid != 0
+                        and py.get_block_hash_info(bid).block_hash is not None
                     ]
                     if hashed_ids:
                         sample = rng.sample(

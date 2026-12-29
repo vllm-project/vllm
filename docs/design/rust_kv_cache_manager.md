@@ -3,8 +3,8 @@
 `RustKVCacheManager` is an opt-in native KV cache metadata engine behind vLLM's
 [`KVCacheManager`][vllm.v1.core.kv_cache_manager.KVCacheManager] interface.
 It moves block-pool management, multi-group coordination, and prefix-cache
-lookup/eviction into a pure-Rust core while keeping `Scheduler`, workers, and
-KV connectors completely backend-agnostic.
+lookup and eviction into a pure-Rust core. The scheduler selects a backend
+once, then uses the same scheduling path for both.
 
 !!! note
     **Status: opt-in (`VLLM_USE_RUST_KV_CACHE_MANAGER`).** Defaults to `0`
@@ -23,18 +23,27 @@ models with multiple attention/state groups, Python metadata overhead (per-block
 `KVCacheBlock` objects, free-queue pointer churn, hash-table prefix scans, and
 intermediate block-list allocations) becomes a noticeable share of step latency.
 
-The design is guided by four architectural goals:
+## Design philosophy
 
-1. **Drop-in behavioral parity**: preserve the semantics of allocation,
-   eviction policy, prefix lookup, refcounts, CoW copies, Mamba
-   state lifecycle, KV events, and metrics.
-2. **Strict `KVCacheManager` boundary**: callers only invoke top-level
-   `KVCacheManager` methods. The scheduler selects the manager factory.
-3. **Pure-Rust core**: all policy and metadata logic lives in a Python-free
-   crate so a future Rust scheduler or engine core can embed it directly.
-4. **Fail-closed rollout**: unsupported layouts fall back cleanly in `auto`
-   mode, and errors are returned cleanly across the boundary rather than
-   panicking.
+Keep policy changes easy to review across both implementations. The same
+component should make the same decision in each backend. For example, the
+coordinator protects local prefix hits across **all** groups before any
+group allocates external blocks. Otherwise, an allocation in one group
+could recycle a hit that another group is about to use. That ordering
+belongs in both coordinators. Each pool can choose its own representation
+for the free queue.
+
+Start with what a caller needs to do. A worker needs physical addresses,
+a transfer needs to distinguish cached positions from writable ones, and
+an in-flight copy needs a guarantee that its endpoints stay allocated.
+Each operation has a different lifetime. A Python block object bundles all
+three and exposes mutable pool state in the process.
+
+Keep those operations explicit in the manager and its allocation result.
+Exercise them with the same request sequences on both backends, including
+allocation failure, eviction, copy-on-write and checkpoint release. The
+Rust core can then change how it stores blocks without adding Python
+objects or per-block calls to the scheduling loop.
 
 ## Layered Architecture
 
@@ -48,7 +57,6 @@ flowchart TB
     subgraph PyLayer["Python Adapter Layer (vllm/v1/core/)"]
         Factory["create_kv_cache_manager() · KVCacheManagerProtocol"]
         Adapter["rust_kv_cache_manager.py<br/>Config compilation · KVCacheBlocks views · Post-hooks"]
-        Proxy["rust_kv_cache_proxy.py (temporary legacy compat)<br/>Live block views and legacy block pool access"]
     end
 
     subgraph Binding["Thin PyO3 Binding — vllm-kv-cache-py (vllm._rust_kv_cache)"]
@@ -62,11 +70,10 @@ flowchart TB
     end
 
     Sched --> Factory
-    Conn --> Factory
+    Sched --> Conn
+    Conn --> Adapter
     Factory --> Adapter
-    Adapter -. "legacy reach-throughs only" .-> Proxy
     Adapter --> PyO3
-    Proxy --> PyO3
     PyO3 --> Coord
     Coord --> Mgrs
     Coord --> Pool
@@ -76,26 +83,54 @@ flowchart TB
 | Layer | Location | Responsibility |
 | --- | --- | --- |
 | Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, exposes `KVCacheBlocks` wrappers, and flushes Python-side hooks (events and metrics). |
-| Legacy proxy | [`rust_kv_cache_proxy.py`](../../vllm/v1/core/rust_kv_cache_proxy.py) | Provides live block views and a block pool adapter for legacy connectors. |
 | PyO3 binding | [`rust/src/kv-cache/python/`](../../rust/src/kv-cache/python/src/lib.rs), [`vllm/_rust_kv_cache.pyi`](../../vllm/_rust_kv_cache.pyi) | Thin `cdylib` (`abi3-py310` on GIL builds) exposing only `KVCacheManagerCore`, `ManagerConfig`, and frozen `NativeBlockView`. Contains no policy logic. |
 | Pure-Rust core | [`rust/src/kv-cache/src/`](../../rust/src/kv-cache/src/lib.rs) | Self-contained metadata engine (`BlockPool`, `BlockTable`, `KVCacheCoordinator`, `allocation`, and per-policy `managers/`). Builds and tests with plain `cargo test`, without `libpython`. |
 
 ## Key Design Principles
 
-### 1. Strict `KVCacheManager` Boundary
+### 1. What crosses the manager boundary
 
-Both backends sit behind the same top-level `KVCacheManager` contract
-(statically verified via `KVCacheManagerProtocol`):
+A request owns a logical sequence of token positions. Each cache group maps
+those positions to physical slots using its own block size and retention
+policy. The manager owns that mapping, the prefix index and the lifetimes of
+the slots. Only the manager knows when a slot can safely be reused.
 
-- Callers interact only with `KVCacheManager` methods and standard
-  `KVCacheBlocks` results, never with internal `BlockPool`,
-  `KVCacheCoordinator`, `SingleTypeManager`, or Rust handles.
-- When the scheduler or a connector needs a new capability, it is added as a
-  top-level `KVCacheManager` method rather than a reach-through proxy.
-- `ForwardAnchoredSends` gets per-group skip counts from
-  `get_num_skipped_blocks()`. Rust exposes no Python coordinator.
-- The Python pool and Rust manager each own their event queue. Both call
-  `build_block_stored_event()` for full, partial and reused blocks.
+The scheduler and connectors use the same queries on both backends. Choose
+the smallest result that answers the caller's question.
+
+| Caller | Question | Interface |
+| --- | --- | --- |
+| Worker handoff | Where does this request read and write KV? | `get_block_ids(packed=True)` on the allocation result |
+| Remote load | Which local slots need KV and how many blocks already hit? | `get_unhashed_block_ids_all_groups()` and `get_num_hashed_blocks_per_group()` |
+| Offloading and MoRI | Which positions can receive data, including gaps in a sparse group? | `get_unhashed_block_mask()` alongside the group's IDs |
+| Forward-anchored sends | How much leading padding does the receiver expect? | `get_num_skipped_blocks()` |
+| Residency metrics | Which physical slot changed state? | The block ID in an allocation, access or eviction event |
+
+For example, a group with a cached slot, a null slot and a fresh slot might
+have IDs `[7, 0, 12]`. The compact list of unhashed IDs is `[12]`. The
+aligned mask is `[False, False, True]`, so the connector can match slot 12 to
+the third logical position. For synchronous loads that already have hashes,
+the offloading connector uses the token range and skips null slots.
+
+**Reading a block table.** Use `get_block_ids(request_id)` when only the
+addresses matter. `get_blocks(request_id)` captures the positions at the
+time of the call. Each ID export is independently mutable. Read the
+table again after allocation or window movement. Hash queries inspect the
+current pool state. Keeping an ID or a query result does not pin the slot,
+and a released ID can later refer to different KV.
+
+**Holding a block.** An asynchronous copy can outlive its request. For
+deferred frees, copy endpoints and Mamba checkpoints, the scheduler keeps
+the returned references in order until the worker fence completes, then
+passes them to the same manager's `free_blocks()`. Treat those references as
+opaque. Python can retain objects from different pools, where the same ID
+can name different slots. Rust can retain IDs directly in its single pool.
+
+When a caller needs more information, add a query to the shared contract and
+test the observable result on both backends. Keep Python block objects,
+free-list links and native handles inside the implementation. Each backend
+owns its event queue and uses `build_block_stored_event()` to format full,
+partial and reused blocks.
 
 ### 2. Pure Core + Thin Binding, One-Way Calls
 
@@ -118,8 +153,6 @@ The boundary between Python and Rust follows three rules:
     - Worker handoff exports packed integer buffers (`array("i")`), while every
       public `get_block_ids()` call returns fresh independent containers so
       caller mutations cannot corrupt internal state.
-    - `get_blocks()` snapshots the block IDs of each group. Block metadata
-      stays live. Fetch a new snapshot after changing the request's allocation.
     - Core errors map centrally to standard Python exceptions without panicking,
       and caller-side Python exceptions propagate unchanged.
 
@@ -146,14 +179,20 @@ under memory pressure.
 | Mode | Behavior |
 | --- | --- |
 | `0` (default) | Always use Python `KVCacheManager` (does not import the Rust adapter). |
-| `1` | Force `RustKVCacheManager`; fail immediately if the extension or layout is unsupported. |
-| `auto` | Use `RustKVCacheManager` when `is_supported()` passes; log once and fall back to Python otherwise. |
+| `1` | Require Rust and report an incompatible extension, layout or connector during initialization. |
+| `auto` | Use Rust when the extension, layout and connector support it. Otherwise use Python. |
 
 `is_supported()` checks every KV cache group against an explicit allowlist of
 natively implemented manager policies (all standard attention, sliding-window,
 chunked-local, circular-buffer, cross-attention, and Mamba policies) and
 rejects unsupported configurations (such as host-resident / HiSparse groups)
 rather than guessing a default.
+
+A connector that implements the legacy `bind_gpu_block_pool()` hook needs
+the Python pool. LMCache MP lazy offload has the same requirement.
+`MultiConnector` checks each child. In `auto` mode the scheduler chooses
+Python for these configurations. Forcing Rust reports the incompatibility
+before binding the connector.
 
 ## Scheduling Step Flow
 
@@ -170,7 +209,7 @@ sequenceDiagram
 
     S->>A: allocate_slots(request, new_tokens, computed_blocks)
     A->>C: Lazy request read -> admit -> adopt -> allocate -> cache
-    C-->>A: NativeBlockView (or None) + buffered events/metrics/reuse IDs
+    C-->>A: Block IDs, native view or allocation failure + buffered events and metrics
     A->>A: Flush Python-side post-hooks
     A-->>S: KVCacheBlocks wrapper
 

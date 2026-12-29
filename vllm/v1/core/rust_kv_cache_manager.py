@@ -6,8 +6,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, overload
 
 from vllm import envs
 from vllm.distributed.kv_events import (
@@ -27,15 +26,10 @@ from vllm.v1.core.kv_cache_manager import BlockHashInfo, KVCacheBlocks, KVCacheM
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    KVCacheBlock,
     KVCacheBlockCopy,
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
     partial_hash_hits_enabled,
-)
-from vllm.v1.core.rust_kv_cache_proxy import (
-    _BlockPoolFacade,
-    _LazyBlockList,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -160,24 +154,23 @@ class KVCacheBlockIds(KVCacheBlocks):
     """
 
     def __init__(
-        self, block_ids: tuple[list[int], ...], block_lookup: _LazyBlockList
+        self,
+        view: _NativeBlockView | tuple[list[int], ...],
+        core: _NativeKVCacheManagerCore,
     ) -> None:
-        self._groups = block_ids
-        self._block_lookup = block_lookup
-
-    @cached_property
-    def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
-        return tuple(
-            [self._block_lookup[bid] for bid in group]
-            for group in self._export_ids(packed=True)
-        )
+        self._view = view
+        self._core = core
 
     def _export_ids(
         self, packed: bool
     ) -> tuple[list[int], ...] | tuple[array[int], ...]:
+        if isinstance(self._view, tuple):
+            if packed:
+                return tuple(array("i", group) for group in self._view)
+            return tuple(group.copy() for group in self._view)
         if packed:
-            return tuple(array("i", group) for group in self._groups)
-        return tuple(group.copy() for group in self._groups)
+            return _unpack_to_arrays(*self._view.to_packed_bytes())
+        return tuple(self._view.to_lists())
 
     @overload
     def get_block_ids(
@@ -230,34 +223,42 @@ class KVCacheBlockIds(KVCacheBlocks):
                 groups = tuple(group[:] for group in groups)
         return None if allow_none and not any(groups) else groups
 
+    def __add__(self, other: KVCacheBlocks) -> KVCacheBlockIds:
+        groups = zip(self.get_block_ids(), other.get_block_ids(), strict=True)
+        return KVCacheBlockIds(tuple(a + b for a, b in groups), self._core)
 
-class _NativeKVCacheBlocks(KVCacheBlockIds):
-    """Lazy view over a Rust NativeBlockView avoiding eager list/array copies."""
+    def new_empty(self) -> KVCacheBlockIds:
+        return KVCacheBlockIds(tuple([] for _ in self.get_block_ids()), self._core)
 
-    def __init__(self, view: _NativeBlockView, block_lookup: _LazyBlockList) -> None:
-        self._view = view
-        self._block_lookup = block_lookup
-        self._core = block_lookup._core
+    def __repr__(self) -> str:
+        return f"KVCacheBlockIds({self.get_block_ids()!r})"
 
-    def _export_ids(
-        self, packed: bool
-    ) -> tuple[list[int], ...] | tuple[array[int], ...]:
-        if packed:
-            return _unpack_to_arrays(*self._view.to_packed_bytes())
-        return tuple(self._view.to_lists())
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, KVCacheBlockIds)
+            and self.get_block_ids() == other.get_block_ids()
+        )
 
     def get_unhashed_block_ids(self) -> list[int]:
-        assert self._view.num_groups() == 1, "Only one group is supported"
-        return self._core.filter_unhashed_view(self._view, True)[0]
+        groups = self._core.filter_unhashed_view(self._view, True)
+        assert len(groups) == 1, "Only one group is supported"
+        return groups[0]
 
     def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
         return self._core.filter_unhashed_view(self._view, False)
+
+    def get_unhashed_block_mask(self) -> list[list[bool]]:
+        return self._core.unhashed_block_mask(self._view)
 
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
         return tuple(self._core.count_hashed_view(self._view))
 
 
-class KVCacheManagerProtocol(Protocol):
+# Deferred frees return these references unchanged to the owning manager.
+_RetainedBlock = TypeVar("_RetainedBlock")
+
+
+class KVCacheManagerProtocol(Protocol[_RetainedBlock]):
     """Top-level `KVCacheManager` contract shared by Python and Rust backends."""
 
     @property
@@ -278,6 +279,7 @@ class KVCacheManagerProtocol(Protocol):
     ) -> int | None: ...
     def is_block_unmaterialized(self, block_id: int) -> bool: ...
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool: ...
+    def get_block_ref_count(self, block_id: int) -> int: ...
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo: ...
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]: ...
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None: ...
@@ -320,8 +322,8 @@ class KVCacheManagerProtocol(Protocol):
         num_prompt_tokens: int | None = None,
     ) -> None: ...
     def free(self, request: Request) -> None: ...
-    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]: ...
-    def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None: ...
+    def pop_blocks_for_free(self, request: Request) -> list[_RetainedBlock]: ...
+    def free_blocks(self, blocks: Iterable[_RetainedBlock]) -> None: ...
     def touch_block_ids(self, block_ids: Iterable[int]) -> None: ...
     def free_block_ids(self, block_ids: Iterable[int]) -> None: ...
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None: ...
@@ -350,11 +352,11 @@ class KVCacheManagerProtocol(Protocol):
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None: ...
     def take_kv_cache_block_copies(
         self,
-    ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]: ...
+    ) -> tuple[list[KVCacheBlockCopy], list[_RetainedBlock]]: ...
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int: ...
     def take_mamba_prefill_checkpoints(
         self,
-    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]: ...
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[_RetainedBlock]]: ...
     def take_boundary_state_offloads(self) -> dict[str, list[tuple[int, int, int]]]: ...
     def finalize_partial_tail_offloads(
         self, request: Request
@@ -482,7 +484,6 @@ class RustKVCacheManager:
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
         self._has_post_hooks = metrics_collector is not None or enable_kv_cache_events
 
-        self.empty_kv_cache_blocks = KVCacheBlocks(((),) * self._num_groups)
         self._core = _NativeKVCacheManagerCore(
             kv_cache_config.num_blocks,
             max_model_len,
@@ -498,7 +499,9 @@ class RustKVCacheManager:
             group_configs,
             lookup_group_ids,
         )
-        self.block_pool = _BlockPoolFacade(self)
+        self.empty_kv_cache_blocks = KVCacheBlockIds(
+            tuple([] for _ in range(self._num_groups)), self._core
+        )
         logger.info_once("Using Rust KV cache manager.")
 
     @classmethod
@@ -688,15 +691,13 @@ class RustKVCacheManager:
         collector = self.metrics_collector
         if collector is None:
             return
-        blocks = self.block_pool.blocks
         for op_kind, block_id in self._core.take_metrics_ops():
-            blk = blocks[block_id]
             if op_kind == _METRIC_ALLOCATED:
-                collector.on_block_allocated(blk)
+                collector.on_block_allocated(block_id)
             elif op_kind == _METRIC_ACCESSED:
-                collector.on_block_accessed(blk)
+                collector.on_block_accessed(block_id)
             elif op_kind == _METRIC_EVICTED:
-                collector.on_block_evicted(blk)
+                collector.on_block_evicted(block_id)
 
     def _flush_events(self, request: Request | None = None) -> None:
         for ev in self._core.take_raw_events():
@@ -810,7 +811,7 @@ class RustKVCacheManager:
             return 0
         computed: _NativeBlockView | Sequence[Sequence[int]] = (
             new_computed_blocks._view
-            if isinstance(new_computed_blocks, _NativeKVCacheBlocks)
+            if isinstance(new_computed_blocks, KVCacheBlockIds)
             else new_computed_blocks.get_block_ids()
         )
         return self._core.num_recyclable_hit_blocks(computed)
@@ -823,6 +824,9 @@ class RustKVCacheManager:
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         return self.get_cached_block_id(block_hash, group_id) is not None
+
+    def get_block_ref_count(self, block_id: int) -> int:
+        return self._core.get_block_ref_count(block_id)
 
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
         primary, secondaries, num_tokens = self._core.get_block_hash_info(block_id)
@@ -875,7 +879,7 @@ class RustKVCacheManager:
         return (
             self.empty_kv_cache_blocks
             if view.is_empty()
-            else _NativeKVCacheBlocks(view, self.block_pool.blocks)
+            else KVCacheBlockIds(view, self._core)
         )
 
     def get_computed_blocks(
@@ -969,7 +973,7 @@ class RustKVCacheManager:
             or new_computed_blocks is self.empty_kv_cache_blocks
         ):
             computed = None
-        elif isinstance(new_computed_blocks, _NativeKVCacheBlocks):
+        elif isinstance(new_computed_blocks, KVCacheBlockIds):
             computed = new_computed_blocks._view
         else:
             computed = new_computed_blocks.get_block_ids()
@@ -1003,9 +1007,7 @@ class RustKVCacheManager:
             return None
         if not result:
             return self.empty_kv_cache_blocks
-        if isinstance(result, tuple):
-            return KVCacheBlockIds(result, self.block_pool.blocks)
-        return _NativeKVCacheBlocks(result, self.block_pool.blocks)
+        return KVCacheBlockIds(result, self._core)
 
     def cache_retained_blocks(self, request: Request) -> None:
         if not self.enable_caching:
@@ -1025,17 +1027,14 @@ class RustKVCacheManager:
         if self._has_post_hooks:
             self._flush_post_hooks(request)
 
-    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(self, request: Request) -> list[int]:
         block_ids = self._core.pop_blocks_for_free(*self._free_args(request))
         if self._has_post_hooks:
             self._flush_post_hooks(request)
-        blocks = self.block_pool.blocks
-        return [blocks[bid] for bid in block_ids]
+        return block_ids
 
-    def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        block_ids = [block.block_id for block in blocks if not block.is_null]
-        if block_ids:
-            self._core.free_block_ids(block_ids)
+    def free_blocks(self, blocks: Iterable[int]) -> None:
+        self.free_block_ids(blocks)
 
     def touch_block_ids(self, block_ids: Iterable[int]) -> None:
         ids = [bid for bid in block_ids if bid != 0]
@@ -1165,37 +1164,12 @@ class RustKVCacheManager:
     def truncate_computed_blocks(
         self, blocks: KVCacheBlocks, num_computed_tokens: int
     ) -> KVCacheBlocks:
-        if isinstance(blocks, _NativeKVCacheBlocks):
-            return self._wrap_view(
-                self._core.truncate_view(blocks._view, num_computed_tokens)
-            )
-
-        groups = blocks.get_block_ids()
-        result: list[list[int]] = []
-        for group, block_size, kv_group in zip(
-            groups,
-            self.group_block_sizes,
-            self.kv_cache_config.kv_cache_groups,
-            strict=True,
-        ):
-            if not kv_group.prefix_cacheable:
-                if group:
-                    raise AssertionError(
-                        "non-cacheable group must have no computed blocks"
-                    )
-                result.append([])
-                continue
-            if num_computed_tokens % block_size:
-                raise ValueError("num_computed_tokens must be block aligned")
-            num_blocks = num_computed_tokens // block_size
-            if issubclass(kv_group.manager_cls, MambaManager):
-                num_blocks = min(num_blocks, len(group))
-            else:
-                assert num_blocks <= len(group)
-            result.append(group[:num_blocks])
-        if not any(result):
-            return self.empty_kv_cache_blocks
-        return KVCacheBlockIds(tuple(result), self.block_pool.blocks)
+        view = (
+            blocks._view
+            if isinstance(blocks, KVCacheBlockIds)
+            else blocks.get_block_ids()
+        )
+        return self._wrap_view(self._core.truncate_view(view, num_computed_tokens))
 
     def take_events(self) -> list[KVCacheEvent]:
         events = self._kv_event_queue
@@ -1222,34 +1196,30 @@ class RustKVCacheManager:
 
     def take_kv_cache_block_copies(
         self,
-    ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
+    ) -> tuple[list[KVCacheBlockCopy], list[int]]:
         pending = self._core.take_pending_cow_copies()
         if not pending:
             return [], []
-        blocks = self.block_pool.blocks
         copies = [
             KVCacheBlockCopy(src_block_id=src_id, dst_block_id=dst_id)
             for src_id, dst_id in pending
         ]
-        retained = [
-            blocks[bid] for src_id, dst_id in pending for bid in (src_id, dst_id)
-        ]
+        retained = [bid for pair in pending for bid in pair]
         return copies, retained
 
     def take_mamba_prefill_checkpoints(
         self,
-    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[int]]:
         pending = self._core.take_pending_prefill_checkpoints()
         if not pending:
             return {}, []
-        blocks = self.block_pool.blocks
         checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
-        retained: list[KVCacheBlock] = []
+        retained: list[int] = []
         for group_id, entries in pending:
             checkpoints[group_id] = {
                 req_id: (offset, bid) for req_id, offset, bid in entries
             }
-            retained.extend(blocks[bid] for _, _, bid in entries)
+            retained.extend(bid for _, _, bid in entries)
         return checkpoints, retained
 
     def take_boundary_state_offloads(self) -> dict[str, list[tuple[int, int, int]]]:
@@ -1292,7 +1262,7 @@ class RustKVCacheManager:
             return False
         computed: _NativeBlockView | Sequence[Sequence[int]] = (
             new_computed_blocks._view
-            if isinstance(new_computed_blocks, _NativeKVCacheBlocks)
+            if isinstance(new_computed_blocks, KVCacheBlockIds)
             else new_computed_blocks.get_block_ids()
         )
         return self._core.defers_hit(computed)
@@ -1318,7 +1288,7 @@ def create_kv_cache_manager(**kwargs: Any) -> KVCacheManager:
     """Select the Python or Rust KV cache manager from
     `VLLM_USE_RUST_KV_CACHE_MANAGER`."""
     mode = envs.VLLM_USE_RUST_KV_CACHE_MANAGER
-    manager: KVCacheManagerProtocol
+    manager: KVCacheManagerProtocol[Any]
     if mode is False:
         manager = KVCacheManager(**kwargs)
     elif mode is True:
