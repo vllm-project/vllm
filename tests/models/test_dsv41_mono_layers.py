@@ -60,6 +60,7 @@ TRUNCATED = {
     "dspark_target_layer_ids": [2, 3, 4],
 }
 WHOLE, FFN = (0, 1, 2, 3, 4), ()
+REPLAYED = (3, 4)  # the layers from the last KV source on: the replay layers
 STEPS = 5  # decode steps after the prefill's token
 MERGE_AB = "DSV41_MONO_MERGE_AB"
 MAX_ROUTINGS = 64  # the most routings of a tie band that a row replays
@@ -185,6 +186,56 @@ def _count_large() -> None:
     mono_decode.MonoDecodeLayer.build_runner = build_and_count  # type: ignore[method-assign]
 
 
+# The parts that prefills' replay batches ran as, in this worker (gfx942 under
+# --monokernel), the mono launches made in them, and whether the replay layers
+# are on a replay batch right now.
+_PARTS = [0]
+_PART_LAUNCHES = [0]
+_REPLAYING = [False]
+
+
+def _mark_replay_batches() -> None:
+    """Wrap the replay layers as the model loads. A replay batch's rows are
+    prompt rows, which the probe keeps apart from the decode tokens, and a part
+    of one is a step of the mono path beside the decode steps."""
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+
+    run, run_parts = DecoderReplayLayers._run, DecoderReplayLayers.run_parts
+    if run.__name__ == "marked":
+        return
+
+    def marked(self, *args):
+        _REPLAYING[0] = self.replay_batch is not None
+        try:
+            return run(self, *args)
+        finally:
+            _REPLAYING[0] = False
+
+    def counted(self, parts, row_inputs):
+        from vllm.models.deepseek_v41.amd import mono_decode
+
+        def tally():
+            for part in parts:
+                _PARTS[0] += 1
+                yield part
+
+        def epoch() -> int:
+            runner = mono_decode._runner
+            if runner is None:
+                return 0
+            with gpu_sync_allowed():
+                return int(runner.epoch[0])
+
+        before = epoch()
+        try:
+            return run_parts(self, tally(), row_inputs)
+        finally:
+            _PART_LAUNCHES[0] += epoch() - before
+
+    DecoderReplayLayers._run = marked  # type: ignore[method-assign]
+    DecoderReplayLayers.run_parts = counted  # type: ignore[method-assign]
+
+
 @register_model_loader(LOAD_FORMAT)
 class RandomWeightLoader(DummyModelLoader):
     """Dummy loading with weights in the checkpoint's ranges, before post-load
@@ -207,6 +258,7 @@ class RandomWeightLoader(DummyModelLoader):
         from vllm.distributed import get_tensor_model_parallel_world_size
 
         _count_large()
+        _mark_replay_batches()
         # The shared experts are also `experts._shared_experts._layer`: the
         # loop below fills them under both names, and the last one stays.
         # An online layer is filled under that last name too.
@@ -255,7 +307,8 @@ class MonoProbe:
         can differ between engines (requests reach the engine core while it
         runs), its prompt length and position cannot. `lens`: the prompt
         lengths, all distinct; a row's request is the longest prompt not past
-        its position.
+        its position. After `keep_replay_rows`, the rows of a prefill's
+        replay batch, which are prompt rows, are kept apart.
 
         With `pin` (vLLM's path) it also keeps each row's FFN output under
         every routing of its tie band (the experts whose biased score is within
@@ -266,19 +319,29 @@ class MonoProbe:
 
         self._captured: dict = {}
         self._pinned: dict = {}
+        self._replayed: dict = {}
+        self._replayed_pinned: dict = {}
+        self._keep_replayed = False
         self._pin, self._pinning = pin, False
         self._positions: torch.Tensor | None = None
         lens = sorted(lens)
 
         def hook(layer_id):
             def keep(module, args, kwargs, out):
+                pos = kwargs.get("positions", args[1] if len(args) > 1 else None)
+                if _REPLAYING[0] and self._keep_replayed:
+                    # A prefill's replay batch, whole or by parts (which are
+                    # decode-only steps to their metadata): prompt rows.
+                    for row, p in enumerate(pos.tolist()):
+                        kept = [t[row].float().cpu() for t in out[:2]]
+                        self._replayed[(layer_id, p)] = kept
+                    return
                 md = get_forward_context().attn_metadata
                 if not isinstance(md, dict):
                     return
                 swa = md.get(module.attn.swa_cache_layer.prefix)
                 if swa is None or swa.num_prefills != 0:  # type: ignore[attr-defined]
                     return
-                pos = kwargs.get("positions", args[1] if len(args) > 1 else None)
                 for row, p in enumerate(pos.tolist()):
                     n = max(n for n in lens if n <= p)
                     kept = [t[row].float().cpu() for t in out[:2]]
@@ -295,8 +358,12 @@ class MonoProbe:
                 if not self._pin or self._pinning or not isinstance(md, dict):
                     return
                 swa = md.get(layer.attn.swa_cache_layer.prefix)
+                replayed = False
                 if swa is None or swa.num_prefills != 0:  # type: ignore[attr-defined]
-                    return
+                    # but for the rows of a replay batch, once they are kept
+                    replayed = _REPLAYING[0] and self._keep_replayed
+                    if not replayed:
+                        return
                 h = args[0] if args else kwargs["hidden_states"]
                 ids = args[1] if len(args) > 1 else kwargs.get("input_ids")
                 bias, k = ffn.gate.e_score_correction_bias, ffn.n_activated_experts
@@ -322,6 +389,9 @@ class MonoProbe:
                             bias.data[band] -= 100
                             bias.data[list(chosen)] += 200
                             alts.append(ffn(h.clone(), ids)[row].float().cpu())
+                        if replayed:
+                            self._replayed_pinned[(layer_id, p)] = alts
+                            continue
                         n = max(n for n in lens if n <= p)
                         self._pinned.setdefault((layer_id, n, p), alts)
                 finally:
@@ -347,9 +417,22 @@ class MonoProbe:
         self._captured = {}
         self._pinned = {}
 
-    def save_capture(self, path: str) -> None:
+    def save_capture(self, path: str, replay_rows: bool = False) -> None:
+        """Save the decode tokens' capture, or with `replay_rows` the replay
+        batches' rows kept so far, which it then drops."""
         rank = self.rank  # type: ignore[attr-defined]
-        torch.save((self._captured, self._pinned), f"{path}.rank{rank}")
+        kept = (self._captured, self._pinned)
+        if replay_rows:
+            kept = (self._replayed, self._replayed_pinned)
+            self._replayed, self._replayed_pinned = {}, {}
+        torch.save(kept, f"{path}.rank{rank}")
+
+    def keep_replay_rows(self) -> None:
+        """From now on also keep the replay layers' outputs (x, residual) for
+        the rows of each prefill's replay batch, keyed by (layer, position),
+        and with `pin` vLLM's MoE outputs under the routings of their tie
+        bands."""
+        self._keep_replayed = True
 
     def mono_layers(self) -> dict:
         from vllm.models.deepseek_v41.amd import mono_decode
@@ -388,6 +471,9 @@ class MonoProbe:
                 for t in m.modules()
                 if hasattr(t, "quant_method")
             ),
+            "parts": _PARTS[0],
+            "part_launches": _PART_LAUNCHES[0],
+            "kernels": 0 if runner is None else len(runner._kernels),
             "large_steps": {i: _LARGE_CALLS.get(i) for i in self._decoder_layers()},
             "large_captured": {
                 i: _LARGE_CAPTURED.get(i) for i in self._decoder_layers()
@@ -581,6 +667,10 @@ def _decode(
     arch: str,
     kv: str = "auto",
     graph_sizes: list[int] | None = None,
+    max_num_seqs: int | None = None,
+    schedule=None,
+    prefix_caching: bool = False,
+    jit_warmup: bool = False,
 ):
     """`_decodes(tp, arch)` greedy decodes of `prompts` on one engine with the
     mono path on or off: (each decode's outputs, the workers' mono layers); each
@@ -589,7 +679,10 @@ def _decode(
     `path.d<decode>`. With `graph_sizes`, the run captures
     FULL_DECODE_ONLY CUDA graphs of those sizes instead of running eagerly, and
     keeps only the outputs and the block's call counts (a probe cannot read the
-    GPU inside a replay). Outputs carry the chosen token's log-probability."""
+    GPU inside a replay). Outputs carry the chosen token's log-probability.
+    `schedule(runner)` sends the prompts itself instead of one `generate`
+    call and returns their request outputs. `jit_warmup` turns on
+    the JIT kernel warmup, which the test engines start without."""
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -631,15 +724,17 @@ def _decode(
             )
         ),
         max_model_len=4096,
-        max_num_seqs=len(prompts),
+        max_num_seqs=max_num_seqs or len(prompts),
         # All prompts prefill in one step, so that no decode token shares a
         # step with a prefill and every decode step has all the rows.
         max_num_batched_tokens=max(16384, sum(len(p) for p in prompts)),
-        enable_prefix_caching=False,
+        enable_prefix_caching=prefix_caching,
         gpu_memory_utilization=0.5,
+        kernel_config={"enable_jit_warmup": jit_warmup},
     ) as runner:
         eager = graph_sizes is None
-        if eager:
+        at_start = runner.llm.collective_rpc("mono_layers")
+        if eager or schedule is not None:
             tie = 1e-2
             runner.llm.collective_rpc(
                 "capture_steps", args=([len(p) for p in prompts], not mono, tie)
@@ -649,13 +744,20 @@ def _decode(
         for d in range(_decodes(tp, arch)):
             if eager:
                 runner.llm.collective_rpc("reset_capture")
-            outs = runner.llm.generate(
-                [TokensPrompt(prompt_token_ids=p) for p in prompts], params
-            )
+            if schedule is not None:
+                outs = schedule(runner)
+            else:
+                outs = runner.llm.generate(
+                    [TokensPrompt(prompt_token_ids=p) for p in prompts], params
+                )
             if eager:
                 runner.llm.collective_rpc("save_capture", args=(f"{path}.d{d}",))
             decodes.append([o.outputs[0] for o in outs])
         probe = runner.llm.collective_rpc("mono_layers")
+    for rank, start in zip(probe, at_start):
+        rank["at_start"] = {name: start[name] for name in ("parts", "kernels")}
+        # a replay batch runs by parts only once the JIT warmup compiled them
+        assert jit_warmup or rank["parts"] == 0, rank
     return decodes, probe
 
 
@@ -1052,3 +1154,201 @@ def test_largestep_in_padded_cuda_graphs(
     )
     assert worst < LOGPROB_TOL, worst
     assert parted <= rows // 2, parted
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_mono_replay_batch_runs_by_parts(vllm_runner, monkeypatch, tmp_path, tp):
+    """gfx942: under --monokernel the replay batch of a step that ends a prompt
+    (the prompt's last 128 rows, in layers 3 and 4 here) runs as decode-only
+    steps of 32 rows on the mono path, with the real metadata builders:
+
+    - `a`, alone in its step: 4 parts;
+    - `b`, ending while `a` decodes: 5 parts, `a`'s row in the first one and
+      the last one over rows that the part before it ran;
+    - `c`, `a` and 60 more tokens, after a prefix hit: 4 parts over rows that
+      the hit replays and new ones.
+
+    The mono engine runs as a deployment does, with FULL_DECODE_ONLY graphs and
+    the JIT warmup: once its graphs are captured, the replay batch of a dummy
+    prefill has run by parts, and the prompts build no mono kernel. Engines
+    without the warmup, as in the other tests, run no part (`_decode`).
+
+    Each replay layer's outputs for those rows are compared with vLLM's path
+    as `test_mono_decode_matches_the_model` compares decode tokens: the
+    residual within 0.06; x within 0.08, or for a row that took another routing
+    at a tie within 0.08 of vLLM's MoE under one of the routings of its tie
+    band (at most a third of any 32 rows; their later layers are not
+    compared). A row whose residual differs by 0.03 or more, which a decode
+    token's may not, is not held to the x bound from that layer on (at most
+    one row in 32). The decodes agree within the spread of
+    `test_largestep_in_padded_cuda_graphs`."""
+    if _arch() != "gfx942":
+        pytest.skip("the replay batch runs by parts on gfx942 only")
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    import flydsl  # noqa: F401  # on gfx942 a missing FlyDSL fails, not skips
+
+    import vllm.envs as envs
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    # The engine core in this process: it steps when the test says so.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    g = torch.Generator().manual_seed(2)
+    a, b, more = (
+        torch.randint(1000, 60000, (n,), generator=g).tolist() for n in (700, 900, 60)
+    )
+    prompts = {"a": a, "b": b, "c": a + more}
+    window, part = 128, 32
+
+    def parts_of(length: int) -> list[list[int]]:
+        """A prompt's replay rows, 32 at a time."""
+        rows = range(length - window, length)
+        return [list(rows[k : k + part]) for k in range(0, window, part)]
+
+    # each phase's replay batches: a's and b's, then c's
+    replayed = {
+        "ab": parts_of(len(a)) + parts_of(len(b)),
+        "c": parts_of(len(a) + len(more)),
+    }
+
+    def schedule(path):
+        def run(runner):
+            engine, done = runner.llm.llm_engine, {}
+            params = SamplingParams(
+                temperature=0.0, max_tokens=STEPS + 1, logprobs=0, ignore_eos=True
+            )
+
+            def add(name):
+                prompt = TokensPrompt(prompt_token_ids=prompts[name])
+                engine.add_request(name, prompt, params)
+
+            def step_until(finished: int, steps: int = 4 * STEPS):
+                for _ in range(steps):
+                    for out in engine.step():
+                        if out.finished:
+                            done[out.request_id] = out
+                    if len(done) >= finished:
+                        return
+                raise AssertionError(f"{len(done)} of {finished} finished")
+
+            runner.llm.collective_rpc("keep_replay_rows")
+            add("a")
+            for _ in range(2):  # a's prompt, alone, then its first decode step
+                engine.step()
+            add("b")  # b's prompt ends in a step in which a decodes
+            step_until(2)
+            runner.llm.collective_rpc("save_capture", args=(f"{path}.ab", True))
+            add("c")
+            step_until(3)
+            runner.llm.collective_rpc("save_capture", args=(f"{path}.c", True))
+            # c hit a's first 10 blocks: its replay starts a window before them
+            cached = [done[name].num_cached_tokens for name in prompts]
+            assert cached == [0, 0, 640], cached
+            return [done[name] for name in prompts]
+
+        return run
+
+    # Enough decode rows configured for a 32-row part (one row a request here),
+    # and more than the mono path takes in a step: the warmup's decode step
+    # builds no kernel of a part's width.
+    kwargs = dict(max_num_seqs=64, prefix_caching=True)
+    try:
+        (on,), probe_on = _decode(
+            vllm_runner,
+            monkeypatch,
+            tp,
+            True,
+            list(prompts.values()),
+            f"{tmp_path}/on",
+            "gfx942",
+            graph_sizes=[1, 2],
+            jit_warmup=True,
+            schedule=schedule(f"{tmp_path}/on"),
+            **kwargs,
+        )
+        (off,), probe_off = _decode(
+            vllm_runner,
+            monkeypatch,
+            tp,
+            False,
+            list(prompts.values()),
+            f"{tmp_path}/off",
+            "gfx942",
+            schedule=schedule(f"{tmp_path}/off"),
+            **kwargs,
+        )
+    finally:
+        envs.disable_envs_cache()  # the in-process engine cores turn it on
+    # On every rank the dummy prefill's 4 parts ran each time the graphs were
+    # captured, the prompts' 4 + 5 + 4 parts took both replay layers on the mono
+    # path, and no kernel was built for them.
+    for rank in probe_on:
+        start = rank["at_start"]
+        assert start["parts"] in (4, 8), rank
+        assert rank["parts"] == start["parts"] + 13, rank
+        assert rank["part_launches"] == len(REPLAYED) * rank["parts"], rank
+        assert rank["kernels"] == start["kernels"], rank
+    assert all(rank["parts"] == 0 for rank in probe_off), probe_off
+
+    # A replay row's residual differs more than a decode token's (0.03 there):
+    # the largest is 0.036 at TP4 and 0.047 at TP8, the same every run. Past
+    # 0.03 a row can take another routing outside its tie band (the TP8 row's
+    # 6th and 7th scores are 0.024 apart), so its x is not compared.
+    res_bound, x_bound, far_bound = 0.06, 0.08, 0.03
+    for phase, groups in replayed.items():
+        for rank in range(tp):
+            got, _ = torch.load(f"{tmp_path}/on.{phase}.rank{rank}")
+            want, pinned = torch.load(f"{tmp_path}/off.{phase}.rank{rank}")
+            known = {pos for group in groups for pos in group}
+            # the decode rows that shared a step with a prompt's end: a's in b's
+            beside = sorted({pos for _, pos in want} - known)
+            assert len(beside) == (phase == "ab"), beside
+            assert {pos for _, pos in got} == known | set(beside)
+            flipped: dict[int, int] = {}
+            far: set[int] = set()
+            for i in REPLAYED:
+                errs, res_errs = [], []
+                for pos in [*beside, *sorted(known)]:
+                    if pos in flipped or pos in far:
+                        continue
+                    (x, res), (x_ref, res_ref) = got[(i, pos)], want[(i, pos)]
+                    res_errs.append(_rel(res, res_ref))
+                    where = (phase, rank, i, pos)
+                    assert res_errs[-1] < res_bound, f"{where} {res_errs[-1]:.4f}"
+                    if res_errs[-1] >= far_bound:
+                        far.add(pos)
+                        continue
+                    err = _rel(x, x_ref)
+                    if err < x_bound:
+                        errs.append(err)
+                        continue
+                    alts = [_rel(x, alt) for alt in pinned.get((i, pos), [])]
+                    assert min(alts, default=1.0) < x_bound, (
+                        f"{where} x {err:.4f}, against the tie band's routings "
+                        f"{[round(e, 4) for e in alts]}"
+                    )
+                    flipped[pos] = i
+                assert errs, (phase, rank, i)
+                print(
+                    f"{tp=} {phase} rank {rank} layer {i}: x error median / max, "
+                    f"residual median / max: {statistics.median(errs):.4f} / "
+                    f"{max(errs):.4f}, {statistics.median(res_errs):.4f} / "
+                    f"{max(res_errs):.4f}; {len(flipped)} of {len(known)} rows "
+                    f"flipped so far, past the decode residual bound: "
+                    f"{sorted(far)}, the rows beside: {beside}"
+                )
+            assert len(far) <= len(known) // part, (phase, rank, sorted(far))
+            for group in groups:
+                parted = [pos for pos in group if pos in flipped]
+                assert len(parted) <= len(group) // 3, (phase, rank, parted)
+
+    worst = 0.0
+    for mono, ref in zip(on, off, strict=True):
+        for t, (ta, tb) in enumerate(zip(mono.token_ids, ref.token_ids, strict=True)):
+            la, lb = mono.logprobs[t][ta].logprob, ref.logprobs[t][tb].logprob
+            worst = max(worst, abs(la - lb))
+            if ta != tb:
+                break
+    print(f"{tp=}: largest log-probability difference {worst:.3e}")
+    assert worst < LOGPROB_TOL, worst
