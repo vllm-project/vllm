@@ -46,10 +46,7 @@ import torch
 import torch.distributed as dist
 
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
-from vllm.models.deepseek_v41.amd.mono.common.waits import (
-    WAIT_ERR_LM_HEAD_POLL,
-    wait_error_name,
-)
+from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_LM_HEAD_POLL
 from vllm.models.deepseek_v41.amd.mono.draft_head import MAX_PEERS, push_to_peers
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -438,8 +435,7 @@ class MergedHead:
         """Report a timed-out mailbox poll asynchronously; no host wait."""
         torch._assert_async(
             self.error[0] == 0,
-            "DSv4.1 mono fused LM head: "
-            f"{wait_error_name(WAIT_ERR_LM_HEAD_POLL)} timed out "
+            "DSv4.1 mono fused LM head: poll timed out "
             f"(error code {WAIT_ERR_LM_HEAD_POLL})",
         )
 

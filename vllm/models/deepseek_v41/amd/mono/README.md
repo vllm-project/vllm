@@ -132,7 +132,7 @@ kernels do not depend on them.
 - Grid (`common/plan.py`, `BLOCKS`): 128 CTAs, one a CU. Stages with more tasks
   than CTAs give each CTA several (`attention/back.py`, `wob_per_cta`). One copy
   of the hand-off regions, not one an I/O die (`DUAL_IOD`).
-- Peer memory (`PEER_MEMORY`): without xGMI links the peer buffer is
+- Peer memory (`PEER_FINE`): without xGMI links the peer buffer is
   fine-grained. A peer store is plain and lands in the XCD's L2; `peer_flush`
   (`common/sync.py`), a system-scope release, writes that L2 back after a
   stage's last push and before the CTA waits on anything. `peer_flush_shared`

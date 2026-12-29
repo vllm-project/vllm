@@ -19,10 +19,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
-from vllm.models.deepseek_v41.amd.mono.common.waits import (
-    WAIT_ERR_DRAFT_HEAD_POLL,
-    wait_error_name,
-)
+from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_DRAFT_HEAD_POLL
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -384,8 +381,7 @@ class ShardedMarkovHead:
         )
         torch._assert_async(
             self.error[0] == 0,
-            "DSpark sharded Markov head: "
-            f"{wait_error_name(WAIT_ERR_DRAFT_HEAD_POLL)} timed out "
+            "DSpark sharded Markov head: poll timed out "
             f"(error code {WAIT_ERR_DRAFT_HEAD_POLL})",
         )
 

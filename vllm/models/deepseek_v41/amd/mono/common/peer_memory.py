@@ -46,7 +46,7 @@ class _DeviceBytes:
 
 
 class PeerBuffer:
-    """One buffer per rank (uncached, or fine-grained: `plan.PEER_MEMORY`),
+    """One buffer per rank (uncached, or fine-grained: `plan.PEER_FINE`),
     every rank holding every peer's address
     (`addresses`, int64, indexed by TP rank). What lives where, and why no rank
     overwrites a peer's unread data, is the model's layout's to say.

@@ -179,26 +179,9 @@ def source_digest(*paths: str) -> str:
     return h.hexdigest()[:16]
 
 
-def _peer_memory() -> str:
-    """The peer buffers' memory: "uncached" over xGMI, "finegrained" over PCIe,
-    where whole L2 lines (`sync.peer_flush`) beat small uncached stores. MI350P
-    skips the probe, which cannot read the links in some containers."""
-    if BLOCKS == 128:
-        return "finegrained"
-    try:
-        from aiter.ops.flydsl.comm_collectives_host_shared import (
-            probe_xgmi_peer_links,
-        )
-
-        if probe_xgmi_peer_links() is False:
-            return "finegrained"
-    except Exception:  # noqa: BLE001
-        pass
-    return "uncached"
-
-
-PEER_MEMORY = _peer_memory()
-PEER_FINE = PEER_MEMORY == "finegrained"
+# The peer buffers' memory: fine-grained on MI350P, whose peers are across PCIe,
+# where whole L2 lines (`sync.peer_flush`) beat small uncached stores.
+PEER_FINE = BLOCKS == 128
 # CTAs of an XCD that share one L2 writeback (`sync.peer_flush_shared`), a divisor
 # of the XCD_CTAS an XCD runs.
 XCD_CTAS = 32
@@ -210,8 +193,8 @@ DUAL_IOD = BLOCKS >= 256
 
 def key_tuple(key, sources: str) -> tuple:
     """`key`'s (field name, value) pairs, every value a scalar, then
-    ("sources", `sources`): the model's `source_digest`, and the grid and peer
-    memory, which the kernels' code depends on."""
+    ("sources", `sources`): the model's `source_digest`, and the grid, which the
+    kernels' code depends on."""
     out = []
     for f in fields(key):
         value = getattr(key, f.name)
@@ -222,5 +205,5 @@ def key_tuple(key, sources: str) -> tuple:
             )
         out.append((f.name, value))
     out.append(("sources", sources))
-    out += [("blocks", BLOCKS), ("peer", PEER_MEMORY)]
+    out.append(("blocks", BLOCKS))
     return tuple(out)

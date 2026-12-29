@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import importlib.metadata
 import os
 import platform
@@ -60,12 +59,6 @@ try:
     import vllm._C  # noqa: F401
 except ImportError as e:
     logger.warning("Failed to import from vllm._C with %r", e)
-
-# Images that ship _C and _moe_C as two stable libraries need the second
-# module imported as well; otherwise torch.ops._moe_C has no
-# topk_softplus_sqrt and DeepSeek V4.1 sqrtsoftplus routing fails at start.
-with contextlib.suppress(ImportError):
-    import vllm._moe_C_stable_libtorch  # noqa: F401
 
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
