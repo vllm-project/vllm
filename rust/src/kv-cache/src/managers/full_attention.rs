@@ -380,13 +380,6 @@ impl PrefixCacheManager for FullAttentionManager {
         Ok(())
     }
 
-    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
-        self.requests
-            .get(&req_id)
-            .filter(|r| r.has_cached_entry)
-            .map(|r| r.cached_blocks)
-    }
-
     fn num_cached_entries(&self) -> usize {
         self.requests.values().filter(|r| r.has_cached_entry).count()
     }
@@ -622,10 +615,6 @@ impl PrefixCacheManager for RswaManager {
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
         self.inner.cache_blocks(pool, outputs, coord, ctx)
-    }
-
-    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
-        self.inner.get_num_cached_blocks(req_id)
     }
 
     fn num_cached_entries(&self) -> usize {

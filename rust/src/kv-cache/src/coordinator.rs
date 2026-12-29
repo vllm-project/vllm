@@ -1151,11 +1151,6 @@ impl KVCacheCoordinator {
         self.managers.get(group_id).map(|mgr| mgr.request_block_slice(req_id).to_vec())
     }
 
-    pub fn get_num_cached_blocks(&self, request_id: &str, group_id: usize) -> Option<usize> {
-        let req_id = self.req_ids.get(request_id)?;
-        self.managers.get(group_id)?.as_prefix_cache()?.get_num_cached_blocks(req_id)
-    }
-
     pub fn num_cached_entries(&self, group_id: usize) -> usize {
         self.managers
             .get(group_id)
@@ -1250,18 +1245,13 @@ impl KVCacheCoordinator {
             .collect()
     }
 
-    pub fn get_num_skipped_tokens(
-        &self,
-        group_id: usize,
-        num_computed_tokens: usize,
-    ) -> Result<i64> {
-        let Some(mgr) = self.managers.get(group_id) else {
-            bail_invalid_argument!(
-                "group_id {group_id} out of range for {} groups",
-                self.managers.len()
-            );
-        };
-        Ok(mgr.num_skipped_tokens(num_computed_tokens))
+    pub fn get_num_skipped_blocks(&self, num_computed_tokens: usize) -> Vec<usize> {
+        self.managers
+            .iter()
+            .map(|mgr| {
+                mgr.num_skipped_tokens(num_computed_tokens).max(0) as usize / mgr.block_size()
+            })
+            .collect()
     }
 
     pub fn finalize_partial_tail_offloads(

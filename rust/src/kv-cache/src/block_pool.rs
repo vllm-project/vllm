@@ -756,7 +756,8 @@ impl BlockPool {
         }
     }
 
-    pub fn free_queue_block_ids(&self) -> Vec<u32> {
+    #[cfg(test)]
+    fn free_queue_block_ids(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.num_free_blocks);
         let mut cursor = self.free_head;
         while let Some(block_id) = cursor {

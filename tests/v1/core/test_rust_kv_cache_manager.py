@@ -1047,7 +1047,7 @@ def test_rust_universal_model_policies_match_python(model_family: str):
             )
         )
         est0 = mgr.estimate_cached_tokens(req0)
-        free_while_active = mgr.block_pool.get_num_free_blocks()
+        free_while_active = mgr.get_num_free_blocks()
         mgr.free(req0)
         mgr.new_step_starts()
 
@@ -1135,7 +1135,7 @@ def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
             enable_caching=True,
             enable_mamba_shared_prefix_checkpoint=True,
         )
-        assert mgr.coordinator.enable_partial_hash_hits is True
+        assert mgr.enable_partial_hash_hits is True
         assert mgr.mamba_shared_prefix_checkpoint is True
         assert mgr.state_checkpoint_alignment == hash_bs
 
@@ -1144,7 +1144,7 @@ def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
         assert mgr.allocate_slots(req_a, 100) is not None
         ckpts_a, ckpt_ret_a = mgr.take_mamba_prefill_checkpoints()
         offloads_a = mgr.take_boundary_state_offloads()
-        mgr.block_pool.free_blocks(ckpt_ret_a)
+        mgr.free_blocks(ckpt_ret_a)
         req_a.num_computed_tokens = 100
         req_a.status = RequestStatus.FINISHED_STOPPED
         finalized_a = mgr.finalize_partial_tail_offloads(req_a)
@@ -1165,12 +1165,12 @@ def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
         )
         copies_b, cow_ret_b = mgr.take_kv_cache_block_copies()
         _, ckpt_ret_b = mgr.take_mamba_prefill_checkpoints()
-        mgr.block_pool.free_blocks(cow_ret_b + ckpt_ret_b)
+        mgr.free_blocks(cow_ret_b + ckpt_ret_b)
         req_b.num_computed_tokens = len(prompt_b)
         req_b.append_output_token_ids(5555)
         assert mgr.allocate_slots(req_b, 1) is not None
         copies_b2, cow_ret_b2 = mgr.take_kv_cache_block_copies()
-        mgr.block_pool.free_blocks(cow_ret_b2)
+        mgr.free_blocks(cow_ret_b2)
         req_b.status = RequestStatus.FINISHED_STOPPED
         mgr.free(req_b)
         mgr.new_step_starts()
@@ -1189,7 +1189,7 @@ def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
         )
         _, ret_c1 = mgr.take_kv_cache_block_copies()
         _, ret_c2 = mgr.take_mamba_prefill_checkpoints()
-        mgr.block_pool.free_blocks(ret_c1 + ret_c2)
+        mgr.free_blocks(ret_c1 + ret_c2)
         req_c.num_computed_tokens = len(prompt_c)
         req_c.status = RequestStatus.FINISHED_STOPPED
         mgr.free(req_c)
@@ -1202,7 +1202,7 @@ def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
             len(copies_b),
             len(copies_b2),
             hit_c,
-            mgr.block_pool.get_num_free_blocks(),
+            mgr.get_num_free_blocks(),
             mgr.reset_prefix_cache(),
         )
 
@@ -1256,10 +1256,7 @@ def test_rust_dcp_parity_with_python(dcp_world_size: int):
             enable_caching=True,
             dcp_world_size=dcp_world_size,
         )
-        assert tuple(m.block_size for m in mgr.coordinator.single_type_managers) == (
-            eff_bs,
-            phys_bs,
-        )
+        assert mgr.group_block_sizes == (eff_bs, phys_bs)
         tokens = list(range(eff_bs * 3 + phys_bs))
         p = make_request("p", tokens, phys_bs, sha256)
         assert mgr.allocate_slots(p, len(tokens)) is not None
@@ -1279,7 +1276,7 @@ def test_rust_dcp_parity_with_python(dcp_world_size: int):
             is not None
         )
         copies, ret = mgr.take_kv_cache_block_copies()
-        mgr.block_pool.free_blocks(ret)
+        mgr.free_blocks(ret)
         c_ids = tuple(len(g) for g in mgr.get_block_ids("c"))
         mgr.free(c)
         return p_ids, hit, len(copies), c_ids, mgr.usage
@@ -1674,11 +1671,9 @@ def test_rust_kv_cache_block_ids_add_preserves_metadata_lookup():
     # Adding with empty_kv_cache_blocks / new_empty also preserves metadata.
     rs_from_empty = rs_mgr.empty_kv_cache_blocks + rs_mgr.get_blocks("r1")
     assert rs_from_empty.get_num_hashed_blocks_per_group() == (2,)
-    from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds
-
     rs_empty = rs_sum.new_empty()
-    assert isinstance(rs_empty, KVCacheBlockIds)
-    assert rs_empty._block_lookup is rs_mgr.block_pool.blocks
+    assert rs_empty.get_block_ids() == ([],)
+    assert (rs_empty + rs_sum).get_num_hashed_blocks_per_group() == (2,)
 
 
 def test_rust_manager_rejects_reclaim_callbacks():
@@ -1819,7 +1814,7 @@ def test_rust_allocate_slots_exercises_all_request_contract_fields():
         r_pad.num_computed_tokens = 48
 
         # r1 needs full_sequence_must_fit=True across 3 groups + watermark(6).
-        free_before_gate = mgr.block_pool.get_num_free_blocks()
+        free_before_gate = mgr.get_num_free_blocks()
         waiting_blocked = mgr.allocate_slots(
             r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=True
         )
@@ -1858,12 +1853,12 @@ def test_rust_allocate_slots_exercises_all_request_contract_fields():
             preempted_blocked is None,
             tuple(len(g) for g in mgr.get_block_ids("r1")),
             mgr.estimate_cached_tokens(r1),
-            mgr.block_pool.get_num_free_blocks(),
+            mgr.get_num_free_blocks(),
         )
         mgr.free(r1)
         mgr.free(r_pad)
         mgr.free(r0)
-        return result, mgr.block_pool.get_num_free_blocks()
+        return result, mgr.get_num_free_blocks()
 
     py_out, py_free_after = run(KVCacheManager)
     rs_out, rs_free_after = run(RustKVCacheManager)
@@ -1965,9 +1960,7 @@ def test_rust_core_allocate_slots_typed_computed_blocks_contract():
     assert len(rs_mgr.get_block_ids("c_plain")[0]) == len(
         py_mgr.get_block_ids("c_plain")[0]
     )
-    assert rs_mgr.block_pool.get_num_free_blocks() == (
-        py_mgr.block_pool.get_num_free_blocks()
-    )
+    assert rs_mgr.get_num_free_blocks() == py_mgr.get_num_free_blocks()
 
 
 @pytest.mark.parametrize("same_step_hits", [True, False])
@@ -2041,7 +2034,7 @@ def test_rust_sliding_window_same_step_hits_parity(same_step_hits: bool):
             next_step_alloc,
             warm_deferred,
             warm_alloc,
-            mgr.block_pool.get_num_free_blocks(),
+            mgr.get_num_free_blocks(),
         )
 
     py_out = run(KVCacheManager)
@@ -2114,11 +2107,9 @@ def test_rust_unmaterialized_partial_hit_and_mamba_parity():
             mgr.free_blocks(ckpt_ret)
             mgr.free(req0)
             mgr.new_step_starts()
-            b1 = mgr.block_pool.get_cached_block(
-                req0.block_hashes[1024 // 128 - 1], [0]
-            )
+            b1 = mgr.get_cached_block_id(req0.block_hashes[1024 // 128 - 1], 0)
             assert b1 is not None
-            return prefix_1024, b1[0].block_id
+            return prefix_1024, b1
 
         mgr1 = make_mgr(
             mgr_cls, dcp_world_size=8, hash_bs=128, full_bs=896, mamba_bs=896
@@ -2204,11 +2195,11 @@ def test_rust_unmaterialized_partial_hit_and_mamba_parity():
         r2 = make_request("r2", tokens, 16, sha256)
         cb2, nc2, _ = mgr.get_computed_blocks(r2)
         admitted = mgr.allocate_slots(r2, len(tokens) - nc2, nc2, cb2) is not None
-        return nc2, admitted, mgr.block_pool.get_num_free_blocks()
+        return nc2, admitted, mgr.get_num_free_blocks()
 
     assert run_mamba_dup(RustKVCacheManager) == run_mamba_dup(KVCacheManager)
 
-    # Scenario C: block_pool.is_block_unmaterialized and OffloadingConnector's
+    # Scenario C: is_block_unmaterialized and OffloadingConnector's
     # bind_kv_cache_manager cached_block_ids callback match Python parity.
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
         OffloadingConnector,
@@ -2238,36 +2229,30 @@ def test_rust_unmaterialized_partial_hit_and_mamba_parity():
         # Mamba caches the latest aligned prefill checkpoint (32 tokens -> index 1).
         block_hash = req.block_hashes[1]
 
-        cached_same_step = mgr.block_pool.get_cached_block(block_hash, [0, 1])
-        assert cached_same_step is not None
-        unmat_same_step = [
-            mgr.block_pool.is_block_unmaterialized(b) for b in cached_same_step
-        ]
-        null_unmat = mgr.block_pool.is_block_unmaterialized(mgr.block_pool.null_block)
+        cached_same_step = [mgr.get_cached_block_id(block_hash, gid) for gid in (0, 1)]
+        assert None not in cached_same_step
+        unmat_same_step = [mgr.is_block_unmaterialized(bid) for bid in cached_same_step]
+        null_unmat = mgr.is_block_unmaterialized(0)
         cb_same_step = recorder.cached_block_ids(block_hash, [0, 1])
 
         mgr.new_step_starts()
-        unmat_next_step = [
-            mgr.block_pool.is_block_unmaterialized(b) for b in cached_same_step
-        ]
+        unmat_next_step = [mgr.is_block_unmaterialized(bid) for bid in cached_same_step]
         cb_next_step = recorder.cached_block_ids(block_hash, [0, 1])
 
         # Verify reset_prefix_cache clears unmaterialized tracking as well.
         req2 = make_request("r_reset", list(range(100, 133)), 16, sha256)
         assert mgr.allocate_slots(req2, len(req2.all_token_ids)) is not None
-        cached_req2 = mgr.block_pool.get_cached_block(req2.block_hashes[1], [0, 1])
-        assert cached_req2 is not None
-        unmat_before_reset = [
-            mgr.block_pool.is_block_unmaterialized(b) for b in cached_req2
+        cached_req2 = [
+            mgr.get_cached_block_id(req2.block_hashes[1], gid) for gid in (0, 1)
         ]
+        assert None not in cached_req2
+        unmat_before_reset = [mgr.is_block_unmaterialized(bid) for bid in cached_req2]
         _, ckpt_ret = mgr.take_mamba_prefill_checkpoints()
         mgr.free_blocks(ckpt_ret)
         mgr.free(req)
         mgr.free(req2)
         assert mgr.reset_prefix_cache() is True
-        unmat_after_reset = [
-            mgr.block_pool.is_block_unmaterialized(b) for b in cached_req2
-        ]
+        unmat_after_reset = [mgr.is_block_unmaterialized(bid) for bid in cached_req2]
         return (
             unmat_same_step,
             null_unmat,
@@ -2689,19 +2674,9 @@ def test_native_extension_matches_stub():
             assert str(inspect.signature(member)) == f"({ast.unparse(args)})", key
 
 
-def test_rust_manager_descriptors_reject_unknown_policies():
+def test_rust_manager_rejects_unknown_policies():
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
-
-    mgr = RustKVCacheManager(
-        make_kv_cache_config(16, 16),
-        max_model_len=256,
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
-    assert not isinstance(
-        mgr.coordinator.single_type_managers[0], SingleTypeKVCacheManager
-    )
 
     class _DummyManager(SingleTypeKVCacheManager):
         pass
@@ -2802,12 +2777,12 @@ def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
 
         # External KV load backs the rows before its hit.
         ext = make_request("ext", list(range(164)), 4, sha256)
-        free_before_ext = mgr.block_pool.get_num_free_blocks()
+        free_before_ext = mgr.get_num_free_blocks()
         assert mgr.allocate_slots(ext, 100, num_external_computed_tokens=64) is not None
         backed_ext = [
             i for i, bid in enumerate(mgr.get_block_ids("ext")[1]) if bid != 0
         ]
-        ext_delta = free_before_ext - mgr.block_pool.get_num_free_blocks()
+        ext_delta = free_before_ext - mgr.get_num_free_blocks()
         mgr.free(ext)
 
         return (
@@ -2820,7 +2795,7 @@ def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
             hit_j2,
             backed_ext,
             ext_delta,
-            mgr.block_pool.get_num_free_blocks(),
+            mgr.get_num_free_blocks(),
         )
 
     py_out = run(KVCacheManager)
@@ -3482,9 +3457,9 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
     )
 
     # 1. Mutation isolation on KVCacheBlockIds, empty_kv_cache_blocks,
-    #    _from_nonempty_lists (small alloc), _NativeKVCacheBlocks (large alloc),
+    #    small allocations, _NativeKVCacheBlocks (large alloc),
     #    and _LiveRequestKVCacheBlocks (get_blocks).
-    raw_ids = KVCacheBlockIds(([7],))
+    raw_ids = KVCacheBlockIds(([7],), rs_mgr.block_pool.blocks)
     list_view = raw_ids.get_block_ids()
     list_view[0].append(99)
     assert raw_ids.get_block_ids() == ([7],)
@@ -3501,7 +3476,7 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
     assert py_mgr.get_blocks("unknown") is py_mgr.empty_kv_cache_blocks
     assert rs_mgr.get_blocks("unknown") is rs_mgr.empty_kv_cache_blocks
 
-    # Small allocation (_from_nonempty_lists) + live get_blocks() across growth.
+    # Small allocation + live get_blocks() across growth.
     r_py = make_request("r1", list(range(64)), 16, sha256)
     r_rs = make_request("r1", list(range(64)), 16, sha256)
     py_alloc1 = py_mgr.allocate_slots(r_py, 16)
@@ -3596,8 +3571,8 @@ def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
         # Seed free queue as [2, 3, 1, ...] so group 0 gets [2, 3] and
         # group 1 gets a smaller block_id [1].
         seed = mgr.block_pool.get_new_blocks(3)  # [1, 2, 3]
-        mgr.block_pool.free_blocks([seed[0]])  # queue head: 1
-        mgr.block_pool.free_blocks([seed[2], seed[1]])  # queue head: 2, 3, 1, ...
+        mgr.free_blocks([seed[0]])  # queue head: 1
+        mgr.free_blocks([seed[2], seed[1]])  # queue head: 2, 3, 1, ...
         req = make_request("r_ev", list(range(32)), 16, sha256)
         mgr.new_step_starts()
         assert mgr.allocate_slots(req, 32) is not None
@@ -3776,7 +3751,7 @@ def test_rust_mamba_tips_recomputed_prefix_eviction_parity():
         # 3. Extend B -> C; newly recomputed A must NOT be deprioritized.
         finish_req("c1", toks_c)
         return [
-            b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
+            b.block_id for b in mgr.iter_free_block_hashes(mgr.get_num_free_blocks())
         ]
 
     assert run(RustKVCacheManager) == run(KVCacheManager)
@@ -3784,7 +3759,7 @@ def test_rust_mamba_tips_recomputed_prefix_eviction_parity():
 
 @pytest.mark.cpu_test
 def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
-    """Verify iter_blocks_after(), cached_block_hashes_by_block, and O(G*B)
+    """Verify iter_blocks_after(), secondary hashes, and O(G*B)
     per-group caching on _LiveRequestKVCacheBlocks.blocks."""
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -3844,7 +3819,7 @@ def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
         assert mgr.allocate_slots(req, 16) is not None
         req.num_computed_tokens = 32
         sec_map = {
-            bid: frozenset(mgr.block_pool.cached_block_hashes_by_block.get(bid, ()))
+            bid: tuple(sorted(mgr.get_block_hash_info(bid).secondary_hashes))
             for grp in mgr.get_block_ids("r_sec")
             for bid in grp
             if bid != 0
@@ -4047,7 +4022,7 @@ def test_rust_cache_retained_blocks_parity():
         req.status = RequestStatus.FINISHED_STOPPED
         mgr.free(req)
         free_events = len(mgr.take_events())
-        fq = [b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()]
+        fq = [b.block_id for b in mgr.iter_free_block_hashes(mgr.get_num_free_blocks())]
         return before_hit, after_retained_hit, retained_events, free_events, fq
 
     py_res = run(KVCacheManager)
@@ -4347,9 +4322,9 @@ def test_rust_admission_cap_recyclable_and_decode_step_parity():
 
 
 @pytest.mark.cpu_test
-def test_rust_forward_anchored_sends_and_skipped_tokens_parity():
+def test_rust_forward_anchored_sends_and_skipped_blocks_parity():
     """Verify #69857 / #77720 ForwardAnchoredSends.arm() and per-group
-    get_num_skipped_tokens() match Python across Full, SWA, ChunkedLocal, and Mamba."""
+    get_num_skipped_blocks() match Python across Full, SWA, ChunkedLocal, and Mamba."""
     from types import SimpleNamespace
 
     from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
@@ -4416,8 +4391,7 @@ def test_rust_forward_anchored_sends_and_skipped_tokens_parity():
             enable_caching=True,
         )
         skipped_matrix = [
-            [stm.get_num_skipped_tokens(n) for n in (0, 1, 15, 16, 31, 32, 33, 64, 80)]
-            for stm in mgr.coordinator.single_type_managers
+            mgr.get_num_skipped_blocks(n) for n in (0, 1, 15, 16, 31, 32, 33, 64, 80)
         ]
         req = make_request("r_fas", list(range(80)), bs, sha256)
         req.max_tokens = 1

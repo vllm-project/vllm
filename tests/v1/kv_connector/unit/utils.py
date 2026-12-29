@@ -136,9 +136,16 @@ def assert_scheduler_empty(scheduler: Scheduler):
 
 def assert_kv_cache_empty(manager: KVCacheManager) -> None:
     """No request bookkeeping or pinned blocks may survive teardown."""
-    for group in manager.coordinator.single_type_managers:
-        assert not group.req_to_blocks
-        assert not group.num_cached_block
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    if isinstance(manager, RustKVCacheManager):
+        assert manager._core.num_requests() == 0
+        for group_id in range(manager.num_kv_cache_groups):
+            assert manager._core.num_cached_entries(group_id) == 0
+    else:
+        for group in manager.coordinator.single_type_managers:
+            assert not group.req_to_blocks
+            assert not group.num_cached_block
     assert manager.get_num_free_blocks() == manager.kv_cache_config.num_blocks - 1
     for block in manager.block_pool.blocks:
         assert block.ref_cnt == 0

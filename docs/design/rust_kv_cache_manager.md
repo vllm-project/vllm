@@ -29,8 +29,7 @@ The design is guided by four architectural goals:
    eviction policy, prefix lookup, refcounts, CoW copies, Mamba
    state lifecycle, KV events, and metrics.
 2. **Strict `KVCacheManager` boundary**: callers only invoke top-level
-   `KVCacheManager` methods; `kv_cache_manager.py` stays unmodified and
-   `scheduler.py` only selects the manager factory.
+   `KVCacheManager` methods. The scheduler selects the manager factory.
 3. **Pure-Rust core**: all policy and metadata logic lives in a Python-free
    crate so a future Rust scheduler or engine core can embed it directly.
 4. **Fail-closed rollout**: unsupported layouts fall back cleanly in `auto`
@@ -49,7 +48,7 @@ flowchart TB
     subgraph PyLayer["Python Adapter Layer (vllm/v1/core/)"]
         Factory["create_kv_cache_manager() · KVCacheManagerProtocol"]
         Adapter["rust_kv_cache_manager.py<br/>Config compilation · KVCacheBlocks views · Post-hooks"]
-        Proxy["rust_kv_cache_proxy.py (temporary legacy compat)<br/>BlockPool / Coordinator / Block read-only facades"]
+        Proxy["rust_kv_cache_proxy.py (temporary legacy compat)<br/>Live block views and legacy block pool access"]
     end
 
     subgraph Binding["Thin PyO3 Binding — vllm-kv-cache-py (vllm._rust_kv_cache)"]
@@ -77,7 +76,7 @@ flowchart TB
 | Layer | Location | Responsibility |
 | --- | --- | --- |
 | Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, exposes `KVCacheBlocks` wrappers, and flushes Python-side hooks (events, metrics, reuse watchers). |
-| Legacy proxy | [`rust_kv_cache_proxy.py`](../../vllm/v1/core/rust_kv_cache_proxy.py) | Isolates `.block_pool` / `.coordinator` / `KVCacheBlock` compatibility views for unmodified tests and external connectors that have not yet migrated to top-level `KVCacheManager` APIs. |
+| Legacy proxy | [`rust_kv_cache_proxy.py`](../../vllm/v1/core/rust_kv_cache_proxy.py) | Provides live block views and a block pool adapter for legacy connectors. |
 | PyO3 binding | [`rust/src/kv-cache/python/`](../../rust/src/kv-cache/python/src/lib.rs), [`vllm/_rust_kv_cache.pyi`](../../vllm/_rust_kv_cache.pyi) | Thin `cdylib` (`abi3-py310` on GIL builds) exposing only `KVCacheManagerCore`, `ManagerConfig`, and frozen `NativeBlockView`. Contains no policy logic. |
 | Pure-Rust core | [`rust/src/kv-cache/src/`](../../rust/src/kv-cache/src/lib.rs) | Self-contained metadata engine (`BlockPool`, `BlockTable`, `KVCacheCoordinator`, `allocation`, and per-policy `managers/`). Builds and tests with plain `cargo test`, without `libpython`. |
 
@@ -93,9 +92,10 @@ Both backends sit behind the same top-level `KVCacheManager` contract
   `KVCacheCoordinator`, `SingleTypeManager`, or Rust handles.
 - When the scheduler or a connector needs a new capability, it is added as a
   top-level `KVCacheManager` method rather than a reach-through proxy.
-- Legacy `.block_pool` / `.coordinator` facades live in a separate
-  `rust_kv_cache_proxy.py` module so they stay out of the main adapter and can
-  be deleted once remaining external connectors finish migrating.
+- `ForwardAnchoredSends` gets per-group skip counts from
+  `get_num_skipped_blocks()`. Rust exposes no Python coordinator.
+- The legacy `.block_pool` adapter in `rust_kv_cache_proxy.py` shares
+  `BlockPoolEvents` with the Python pool for full, partial and reused blocks.
 
 ### 2. Pure Core + Thin Binding, One-Way Calls
 

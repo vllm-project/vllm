@@ -61,20 +61,12 @@ impl ReqIdInterner {
         Some(id)
     }
 
-    pub fn contains(&self, request_id: &str) -> bool {
-        self.str_to_id.contains_key(request_id)
-    }
-
     pub fn len(&self) -> usize {
         self.str_to_id.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.str_to_id.is_empty()
-    }
-
-    pub fn request_ids(&self) -> Vec<String> {
-        self.str_to_id.keys().cloned().collect()
     }
 }
 

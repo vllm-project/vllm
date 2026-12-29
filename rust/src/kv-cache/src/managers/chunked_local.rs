@@ -341,13 +341,6 @@ impl PrefixCacheManager for ChunkedLocalManager {
         Ok(())
     }
 
-    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
-        self.requests
-            .get(&req_id)
-            .filter(|r| r.has_cached_entry)
-            .map(|r| r.cached_blocks)
-    }
-
     fn num_cached_entries(&self) -> usize {
         self.requests.values().filter(|r| r.has_cached_entry).count()
     }

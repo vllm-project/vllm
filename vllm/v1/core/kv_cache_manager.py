@@ -1006,6 +1006,14 @@ class KVCacheManager:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
 
+    def get_num_skipped_blocks(self, num_computed_tokens: int) -> tuple[int, ...]:
+        """Return the number of leading whole blocks skipped by each group."""
+        return tuple(
+            max(0, manager.get_num_skipped_tokens(num_computed_tokens))
+            // manager.block_size
+            for manager in self.coordinator.single_type_managers
+        )
+
     def get_block_ids_for_computed_tokens(
         self,
         request_id: str,
