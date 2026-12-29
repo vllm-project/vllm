@@ -81,6 +81,15 @@ the low nibble. If specified, `engram_embed_block_size` must be `32`,
 match `engram_layer_ids`. Mixed per-layer table formats are not supported.
 These fields are read from checkpoint metadata.
 
+DeepSeek V4.1 splits each table's hash heads over the ranks that shard it (the
+TP ranks, times the Engram DP ranks when the table is also DP-sharded). Each
+rank holds heads / ranks of them, rounded down or up, and when the ranks span
+nodes, every node holds the same number of heads wherever the count allows.
+DeepSeek-V4.1-Flash's 24 heads over 16 ranks on two nodes, for example, give
+each node 12 (two on four of its ranks and one on the other four), and over 32
+ranks on four nodes they give each node 6, with two ranks per node holding no
+rows.
+
 ## CPU offload
 
 Engram tables dwarf typical embedding weights: [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
