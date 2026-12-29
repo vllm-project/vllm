@@ -40,6 +40,7 @@ from .lfm3_audio import (
     Lfm3AudioForConditionalGeneration,
     Lfm3AudioProcessingInfo,
     Lfm3AudioProjector,
+    encode_audio_features,
     split_audio_features,
     suppress_speech_mode,
 )
@@ -421,11 +422,11 @@ class Lfm3OmniForConditionalGeneration(Lfm3VlForConditionalGeneration):
             return super().embed_multimodal(**kwargs)
         if audio_input["type"] == "audio_embeds":
             return list(audio_input["audio_embeds"])
-        dtype = self.audio_encoder.downsample.conv_in.weight.dtype
-        return [
-            self.audio_projector(self.audio_encoder(features[None].to(dtype))[0])
-            for features in audio_input["input_features"]
-        ]
+        return encode_audio_features(
+            self.audio_encoder,
+            self.audio_projector,
+            audio_input["input_features"],
+        )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return suppress_speech_mode(self.config, super().compute_logits(hidden_states))
