@@ -408,13 +408,16 @@ steps:
   - vllm/models/common/ops/sequence_parallel.py
   - vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
   - tests/models/ergo/test_mega_moe.py
+  - tests/models/ergo/nvidia/specialized_decode/test_collectives.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/ergo/test_mega_moe.py
+    # Specialized decode's exchanges at 4 ranks; the 8-rank cases need a full node and skip here.
+    - pytest -v -s tests/models/ergo/nvidia/specialized_decode/test_collectives.py
 
 - label: ":nvidia: (B200) Ergo NVFP4 Checkpoint"
   key: ergo-nvfp4-test-b200
-  timeout_in_minutes: 25
+  timeout_in_minutes: 30
   device: b200-k8s
   num_devices: 1
   source_file_dependencies:
@@ -424,9 +427,11 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - tests/models/ergo/test_compressed_tensors_nvfp4.py
+  - tests/models/ergo/nvidia/specialized_decode/test_kernels.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/ergo/test_compressed_tensors_nvfp4.py
+    - pytest -v -s tests/models/ergo/nvidia/specialized_decode/test_kernels.py
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
@@ -842,16 +847,20 @@ steps:
   - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
+  - tests/model_executor/test_qwen_triton_warmup.py
   - tests/models/bailing_v3/
   - vllm/models/bailing_v3/common/kda.py
   - vllm/models/bailing_v3/common/ops/
   - vllm/models/bailing_v3/nvidia/ops/
+  - vllm/model_executor/layers/layernorm.py
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
+  - vllm/model_executor/warmup/qwen_triton_warmup.py
   - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
   - vllm/third_party/flash_linear_attention/ops/kda.py
+  - vllm/third_party/flash_linear_attention/ops/layernorm_guard.py
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
@@ -861,6 +870,7 @@ steps:
       pytest -v -s
       tests/kernels/mamba
       tests/models/bailing_v3
+      tests/model_executor/test_qwen_triton_warmup.py::test_gated_rms_norm_warmup_covers_strided_gate
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"
