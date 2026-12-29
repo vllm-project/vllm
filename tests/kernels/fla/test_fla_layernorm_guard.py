@@ -562,6 +562,101 @@ def test_rmsnorm_gated_3d_matches_flattened_2d(
     assert cuda_3d.shape == (num_tokens, num_heads, head_dim)
 
 
+@pytest.mark.parametrize(
+    "num_tokens,norm_before_gate,activation",
+    [
+        (37, True, "silu"),
+        (37, False, "silu"),
+        (1, True, "sigmoid"),
+        (17, True, "sigmoid"),
+    ],
+)
+@torch.inference_mode()
+def test_fla_rms_norm_gated_strided_3d_matches_per_head_rows(
+    monkeypatch, num_tokens: int, norm_before_gate: bool, activation: str
+) -> None:
+    """`torch.ops.vllm.fla_rms_norm_gated` reads a strided 3D gate in place on
+    CUDA (including non-multiple-of-ROWS_PER_BLOCK token counts) and matches
+    flattened `[T * H, V]` rows bitwise on every backend."""
+    import vllm.model_executor.layers.layernorm  # noqa: F401
+    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
+
+    set_random_seed(0)
+    device = torch.device(DEVICE)
+    # 24 heads (Flash-Next TP=2) makes T=17 and T=37 hit ROWS_PER_BLOCK=2 and 4
+    # on H100/H200/B200/GB300 so tail row masking is exercised.
+    num_heads, head_dim, extra_cols = 24, 128, 256
+    qkvz = torch.randn(
+        num_tokens,
+        extra_cols + num_heads * head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    gate = qkvz[:, extra_cols:].view(num_tokens, num_heads, head_dim)
+    x = torch.randn(
+        num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=device
+    )
+    weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device) + 1.0
+    eps = 1e-6
+
+    ref = layernorm_guard.rmsnorm_fn(
+        x.view(-1, head_dim),
+        weight,
+        None,
+        z=gate.reshape(-1, head_dim).contiguous(),
+        eps=eps,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+    ).view_as(x)
+
+    seen_z = []
+    orig_fwd = layernorm_guard.layer_norm_fwd
+
+    def record_norm(*args, z=None, **kwargs):
+        seen_z.append(z)
+        return orig_fwd(*args, z=z, **kwargs)
+
+    monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
+    out = torch.ops.vllm.fla_rms_norm_gated(
+        x, gate, weight, eps, None, norm_before_gate, activation
+    )
+    assert len(seen_z) == 1
+    if current_platform.is_cuda():
+        assert seen_z[0].shape == (num_tokens, num_heads * head_dim)
+        assert seen_z[0].data_ptr() == gate.data_ptr()
+        if num_tokens > 1:
+            assert seen_z[0].stride(0) > num_heads * head_dim
+    else:
+        assert seen_z[0].shape == (num_tokens * num_heads, head_dim)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grid[1] limit")
+@torch.inference_mode()
+def test_fla_rms_norm_gated_falls_back_above_cuda_grid_y_limit() -> None:
+    """Heads exceeding CUDA's grid[1] cap (65535) must fall back cleanly."""
+    import vllm.model_executor.layers.layernorm  # noqa: F401
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import rmsnorm_fn
+
+    set_random_seed(0)
+    device = torch.device(DEVICE)
+    heads, dim, eps = 65536, 16, 1e-6
+    x = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
+    z = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(dim, dtype=torch.bfloat16, device=device) + 1.0
+    out = torch.ops.vllm.fla_rms_norm_gated(x, z, weight, eps, None, True, "silu")
+    ref = rmsnorm_fn(
+        x.view(-1, dim),
+        weight,
+        None,
+        z=z.view(-1, dim),
+        eps=eps,
+        norm_before_gate=True,
+        activation="silu",
+    ).view_as(x)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
 @torch.inference_mode()
 def test_rmsnorm_gated_int64_row_offset() -> None:
     """Rows past 2^31 // row stride need int64 offsets.
