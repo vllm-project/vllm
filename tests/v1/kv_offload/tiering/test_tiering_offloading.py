@@ -24,12 +24,12 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import make_offloading_config, positions_for
-from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-    _ConnectorMetricName,
+from tests.v1.kv_offload.conftest import (
+    flatten_stats,
+    make_offloading_config,
+    positions_for,
 )
+from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
 )
@@ -66,6 +66,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -440,7 +441,7 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.stats: OffloadingConnectorStats | None = None
+        self.stats: OffloadingStats | None = None
         self.lookup_result = LookupResult.MISS
         self.finished_jobs: list[JobResult] = []
         self.submitted_loads: list[TransferJob] = []
@@ -472,7 +473,7 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         return SecondaryTierRequestContext()
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.stats
         self.stats = None
         return stats
@@ -559,7 +560,7 @@ def test_tiering_manager_aggregates_secondary_stats(manager_lock):
             parent_ctx=parent_ctx,
             tier_type="test_metrics",
         )
-        tier.stats = OffloadingConnectorStats()
+        tier.stats = OffloadingStats()
         tier.stats.increase_counter(tier.MY_TIER_METRIC, value, ("read",))
         tier.stats.set_gauge("active_jobs", value)
         secondary_tiers.append(tier)
@@ -942,8 +943,8 @@ class TestTieringOffloadingManager:
         self, manager_setup, monkeypatch
     ):
         event = OffloadingEvent(to_keys([1]), Medium.CPU, removed=False)
-        stats = OffloadingConnectorStats()
-        stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
+        stats = OffloadingStats()
+        stats.increase_counter(CPUOffloadingMetrics.STORES_SKIPPED)
         monkeypatch.setattr(self.primary_tier, "take_events", lambda: [event])
         monkeypatch.setattr(self.primary_tier, "get_stats", lambda: stats)
 
@@ -951,7 +952,7 @@ class TestTieringOffloadingManager:
 
         assert result.events == [event]
         assert result.stats is not None
-        assert result.stats.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+        assert flatten_stats(result.stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     def test_on_step_end_completes_loads_and_failed_stores(self, manager_setup):
         loaded, failed = to_keys([0]), to_keys([1])
@@ -982,7 +983,7 @@ class TestTieringOffloadingManager:
 
         stats = self.primary_tier.get_stats()
         assert stats is not None
-        assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0
+        assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0
         assert count_hits(self.primary_tier, failed) == 0
 
     def test_take_events_aggregates_tier_owned_events(self, manager_setup, monkeypatch):
@@ -1616,7 +1617,7 @@ class TestTieringOffloadingManager:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -1784,7 +1785,7 @@ class TestTieringOffloadingManager:
     def _reduced_stats(self) -> dict[str, int | float]:
         stats = self.manager.get_stats()
         assert stats is not None
-        return stats.reduce()
+        return flatten_stats(stats)
 
     def _release(self, events: list[threading.Event]) -> None:
         for event in events:
@@ -1948,7 +1949,7 @@ class TestTieringOffloadingManager:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -1992,7 +1993,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end(new_req_ids=[_CTX.req_id])
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -2022,7 +2023,7 @@ class TestTieringOffloadingManager:
         stats = self.manager.get_stats()
         if stats is not None:
             assert not has_histogram_count(
-                stats.reduce(), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
+                flatten_stats(stats), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
             )
 
     def test_lookup_reports_async_delay_when_deferred_lookup_resolves(
@@ -2044,14 +2045,14 @@ class TestTieringOffloadingManager:
         stats = self.manager.get_stats()
         if stats is not None:
             assert not has_histogram_count(
-                stats.reduce(), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
+                flatten_stats(stats), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
             )
 
         assert self.manager.lookup([chunk], ctx)[0] is LookupResult.HIT_PENDING
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -3242,6 +3243,30 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         ready = self.manager.commit_hits([key], [16], _CTX)
         assert ready is not None and ready.readable
+
+    def test_recommit_after_failed_promotion_reports_requeued_key(self, manager_setup):
+        key = to_keys([0])[0]
+        residents = to_keys(range(1, 6))
+        reader = ReqContext(req_id="reader")
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(reader)
+        self._start_request(other)
+        self._write_primary(residents, reader)
+        self.secondary_tier1.chunks[key] = True
+
+        self._commit_promotion([key])
+        waiting = self.manager.commit_hits([key], [16], _CTX)
+        assert waiting is not None and not waiting.readable
+        positions = positions_for(residents)
+        assert self.manager.commit_hits(residents, positions, reader) is not None
+        self.manager.prepare_load(residents, positions, reader)
+        self._simulate_on_schedule_end()
+        self.manager.complete_load(residents, reader)
+
+        self._commit_promotion([key], other)
+        pending = self.manager.commit_hits([key], [16], _CTX)
+        assert pending is not None and list(pending.sources) == [key]
 
     def test_commit_promotes_all_or_nothing(self, manager_setup):
         """When the primary tier cannot fit every promotion a commit needs,
@@ -5115,6 +5140,66 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
 
     mgr.complete_store([k1], [16], req, trigger=trigger)
     assert sec.submitted_stores == []
+
+
+def _commit_waiting_plan(primary):
+    mgr = TieringOffloadingManager(lock=threading.Lock(), primary_tier=primary)
+    head = _invalidate_request_ctx("head")
+    tail = ReqContext("tail")
+    for ctx in (head, tail, _CTX):
+        mgr.on_new_request(ctx)
+    trigger = StoreTrigger.ON_COMPUTE
+    keys = to_keys([1, 2, 3])
+    positions = [16, 32, 48]
+    assert mgr.prepare_store(keys[:1], positions[:1], head, trigger=trigger)
+    mgr.complete_store(keys[:1], positions[:1], head, trigger=trigger)
+    assert mgr.prepare_store(keys[1:], positions[1:], tail, trigger=trigger)
+    plan = mgr.commit_hits(keys, positions, _CTX)
+    assert plan is not None and not plan.readable
+    return mgr, head, tail, keys, positions, plan
+
+
+def test_recommit_checks_only_pending_writes():
+    class RecordingPrimary(CPUPrimaryTierOffloadingManager):
+        def lookup(self, keys, req_context, *, record_sync=True):
+            checked.append(list(keys))
+            return super().lookup(keys, req_context, record_sync=record_sync)
+
+    checked = []
+    primary = RecordingPrimary(num_chunks=3, mmap_region=None)
+    mgr, _, _, keys, positions, plan = _commit_waiting_plan(primary)
+
+    checked.clear()
+    assert mgr.commit_hits(list(keys), positions, _CTX) == plan
+    assert checked == [keys[1:]]
+    with pytest.raises(ValueError):
+        mgr.commit_hits(keys, positions[:-1], _CTX)
+
+
+@pytest.mark.parametrize("outcome", ["ready", "failed", "invalidated"])
+def test_recommit_follows_pending_write_outcome(outcome):
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=3, mmap_region=None)
+    mgr, head, tail, keys, positions, plan = _commit_waiting_plan(primary)
+    trigger = StoreTrigger.ON_COMPUTE
+
+    mgr.complete_store(keys[1:2], positions[1:2], tail, trigger=trigger)
+    assert mgr.commit_hits(keys, positions, _CTX) == plan
+    ready = mgr.commit_hits(keys[:2], positions[:2], _CTX)
+    assert ready is not None and ready.readable and len(ready.sources) == 2
+    assert mgr.commit_hits(keys, positions, _CTX) == plan
+    if outcome == "invalidated":
+        mgr.on_request_finished(head)
+    else:
+        mgr.complete_store(
+            keys[2:], positions[2:], tail, trigger=trigger, success=outcome == "ready"
+        )
+    result = mgr.commit_hits(keys, positions, _CTX)
+    if outcome == "ready":
+        assert result is not None and result.readable
+        assert mgr.commit_hits(keys, positions, _CTX) == result
+    else:
+        assert result is None
+        assert primary.is_evictable(keys[1])
 
 
 def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
