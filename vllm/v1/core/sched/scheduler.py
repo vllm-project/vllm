@@ -3793,22 +3793,21 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_decode_awaiting_cadence(self) -> bool:
-        """Whether a running request awaits the cadence for another decode, or
-        for earlier PP stages to apply the sampled output of its last one.
-
-        With speculative decoding, applying it saves the Mamba state at a block
-        boundary to its cached block. A stage drops the output if the request
-        is freed before that step.
-        """
+        """Whether a running request awaits the cadence for another decode, or for
+        earlier PP stages to save its last Mamba state (speculative decoding)."""
         saves_mamba_state = (
             self.need_mamba_block_aligned_split and self.num_spec_tokens > 0
         )
         return any(
-            self.current_step < r.next_decode_eligible_step
-            and (
-                not self._needs_no_more_steps(r)
-                # A request with one output token has no decode steps.
-                or (saves_mamba_state and r.max_tokens > 1)
+            (
+                self.current_step < r.next_decode_eligible_step
+                and not self._needs_no_more_steps(r)
+            )
+            # Stages save the state before freeing requests, so the eligible step
+            # may free this one. With one output token there are no decode steps.
+            or (
+                (saves_mamba_state and r.max_tokens > 1)
+                and self.current_step + 1 < r.next_decode_eligible_step
             )
             for r in self.running
         )

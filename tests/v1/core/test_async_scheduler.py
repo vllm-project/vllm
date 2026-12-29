@@ -894,7 +894,8 @@ def test_should_schedule_skips_idle_steps(max_tokens: int):
 def test_mamba_state_saved_before_request_is_freed(num_spec: int, pp_size: int):
     """PP: earlier stages apply step T's sampled output at step T + pp_size. With
     speculative decoding, that saves the Mamba state at a block boundary to its
-    cached block, so the request must not be freed before then."""
+    cached block, so the request must not be freed before then. A batch slot must
+    stay free meanwhile, to admit a new request."""
     scheduler = _create_async_pp_scheduler(
         num_spec=num_spec,
         pp_size=pp_size,
@@ -912,7 +913,7 @@ def test_mamba_state_saved_before_request_is_freed(num_spec: int, pp_size: int):
     # Step like EngineCore.step_with_batch_queue: process the oldest output when
     # the queue is full or no step is worth scheduling.
     queue: deque[SchedulerOutput] = deque()
-    step = last_decode = 0
+    step = last_decode = num_in_flight = 0
     while True:
         if len(queue) <= pp_size and scheduler.should_schedule():
             output = scheduler.schedule()
@@ -923,10 +924,14 @@ def test_mamba_state_saved_before_request_is_freed(num_spec: int, pp_size: int):
             if output.num_scheduled_tokens:
                 last_decode = step
         else:
+            if queue[0].num_scheduled_tokens:
+                num_in_flight = len(queue)
             output = queue.popleft()
             scheduler.update_from_output(output, _make_model_runner_output(output))
 
     assert request.num_output_tokens == 2
+    # While waiting for the last decode's output.
+    assert num_in_flight <= pp_size
     if num_spec:
         assert step >= last_decode + pp_size
     else:
