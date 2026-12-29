@@ -880,8 +880,10 @@ def current_stream() -> torch.cuda.Stream:
         # for more details. Therefore, we create a dedicated stream per process.
         if current_platform.is_rocm() or current_platform.is_cuda():
             # Ensure new stream is ordered w.r.t. replaced stream's work.
-            new_stream = torch.cuda.Stream()
-            new_stream.wait_stream(torch.cuda.current_stream())
+            new_stream = cached_unpooled_stream("current")
+            curr = torch.cuda.current_stream()
+            if new_stream != curr:
+                new_stream.wait_stream(curr)
             # torch.cuda.set_stream here is the alias of _pathed_set_stream
             torch.cuda.set_stream(new_stream)
         elif current_platform.is_cpu():
@@ -934,6 +936,41 @@ def new_unpooled_stream(
     with torch.accelerator.device_index(index):
         handle = _cuda_rt_library().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
     return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+
+
+@functools.cache
+def _cached_unpooled_cuda_stream(role: str, device_index: int) -> torch.cuda.Stream:
+    stream = new_unpooled_stream(torch.device("cuda", device_index))
+    assert isinstance(stream, torch.cuda.Stream)
+    return stream
+
+
+def cached_unpooled_stream(
+    role: str, device: torch.device | str | int | None = None
+) -> torch.cuda.Stream:
+    """Return a process-cached unpooled CUDA stream for `(role, device)`
+    (falling back to a regular `torch.cuda.Stream` on non-CUDA platforms or
+    non-CUDA devices)."""
+    from vllm.platforms import current_platform
+
+    if current_platform.is_cuda():
+        if device is None:
+            return _cached_unpooled_cuda_stream(
+                role, torch.accelerator.current_device_index()
+            )
+        resolved = (
+            torch.device("cuda", device)
+            if isinstance(device, int)
+            else torch.device(device)
+        )
+        if resolved.type == "cuda":
+            index = (
+                torch.accelerator.current_device_index()
+                if resolved.index is None
+                else resolved.index
+            )
+            return _cached_unpooled_cuda_stream(role, index)
+    return torch.cuda.Stream(device=device)
 
 
 # Global auxiliary stream for running operations in background streams.

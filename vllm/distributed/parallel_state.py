@@ -60,6 +60,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.network_utils import get_distributed_init_method
 from vllm.utils.system_utils import suppress_stdout
 from vllm.utils.torch_utils import (
+    cached_unpooled_stream,
     direct_register_custom_op,
 )
 
@@ -691,7 +692,7 @@ class GroupCoordinator:
     @contextmanager
     def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
         if graph_capture_context is None:
-            stream = torch.cuda.Stream()
+            stream = cached_unpooled_stream("graph_capture")
             graph_capture_context = GraphCaptureContext(stream)
         else:
             stream = graph_capture_context.stream
@@ -1869,7 +1870,9 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
     from vllm.platforms import current_platform
 
     tp, pp, dp = get_tp_group(), get_pp_group(), get_dp_group()
-    context = GraphCaptureContext(stream or torch.cuda.Stream(device=device))
+    context = GraphCaptureContext(
+        stream or cached_unpooled_stream("graph_capture", device)
+    )
     # Let AITER all-reduce register captured buffers instead of copying them.
     # Not with DP AITER collectives: they reduce workspaces allocated earlier.
     non_expandable = (

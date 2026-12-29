@@ -12,9 +12,11 @@ from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
     _cgroup_cpu_limit,
+    _current_stream_tls,
     async_tensor_h2d,
     aux_stream,
     available_cpu_count,
+    cached_unpooled_stream,
     common_broadcastable_dtype,
     current_stream,
     get_kv_cache_torch_dtype,
@@ -335,14 +337,85 @@ def test_new_unpooled_stream_is_not_a_pooled_stream() -> None:
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 def test_aux_stream_is_not_a_pooled_stream(monkeypatch) -> None:
-    """The graph_capture() stream comes from torch's pool: if it were the aux
-    stream, work forked to aux_stream() would run on the capture stream."""
+    """aux_stream() must live outside torch's stream pool so work forked onto it
+    cannot collide with pooled streams."""
     monkeypatch.setattr("vllm.utils.torch_utils._aux_stream", None)
     stream = aux_stream()
     assert stream is not None
     assert aux_stream() is stream
     pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
     assert stream.native_handle not in pooled
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_current_stream_is_not_a_pooled_stream() -> None:
+    prev_tls = getattr(_current_stream_tls, "value", None)
+    prev_cuda = torch.cuda.current_stream()
+    _current_stream_tls.value = None
+    try:
+        stream = current_stream()
+        assert current_stream() is stream
+        pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+        assert stream.native_handle not in pooled
+        _current_stream_tls.value = None
+        assert current_stream() is stream
+    finally:
+        torch.cuda.set_stream(prev_cuda)
+        _current_stream_tls.value = prev_tls
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_graph_capture_stream_is_not_a_pooled_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.distributed.parallel_state as ps
+
+    group = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
+    group.device_communicator = None
+    for attr in ("_TP", "_PP", "_DP"):
+        monkeypatch.setattr(ps, attr, group)
+
+    prev_tls = getattr(_current_stream_tls, "value", None)
+    prev_cuda = torch.cuda.current_stream()
+    try:
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        pooled = {torch.cuda.Stream(device=device).native_handle for _ in range(64)}
+        streams = []
+        for i in range(40):
+            target = torch.device("cuda") if i % 2 == 0 else device
+            with ps.graph_capture(device=target) as ctx:
+                streams.append(ctx.stream)
+        assert all(s is streams[0] for s in streams)
+        with group.graph_capture() as fallback_ctx:
+            assert fallback_ctx.stream is streams[0]
+        assert streams[0].native_handle not in pooled
+        assert streams[0].native_handle != current_stream().native_handle
+        shared_aux = aux_stream()
+        assert shared_aux is not None
+        assert streams[0].native_handle != shared_aux.native_handle
+    finally:
+        torch.cuda.set_stream(prev_cuda)
+        _current_stream_tls.value = prev_tls
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_mxfp4_cutedsl_aux_stream_is_cached_and_unpooled() -> None:
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    stream = cached_unpooled_stream("flashinfer_cutedsl_mxfp4_moe", device)
+    assert stream is cached_unpooled_stream(
+        "flashinfer_cutedsl_mxfp4_moe", torch.device("cuda")
+    )
+    pooled = {torch.cuda.Stream(device=device).native_handle for _ in range(64)}
+    others = (
+        aux_stream(),
+        cached_unpooled_stream("current", device),
+        cached_unpooled_stream("graph_capture", device),
+    )
+    assert stream.native_handle not in pooled
+    assert all(
+        other is not None and stream.native_handle != other.native_handle
+        for other in others
+    )
 
 
 def test_set_random_seed_differs_per_data_parallel_index():

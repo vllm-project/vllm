@@ -35,6 +35,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_cutedsl_moe_nvfp4
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.torch_utils import cached_unpooled_stream
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -141,7 +142,9 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             "flashinfer.fused_moe.cute_dsl_fused_moe"
         )
         self._enable_pdl = swap_ab_pdl_is_safe(_flashinfer_version())
-        self._aux_stream = torch.cuda.Stream(device=weight.device)
+        self._aux_stream = cached_unpooled_stream(
+            "flashinfer_cutedsl_mxfp4_moe", weight.device
+        )
         # Deterministic finalize above 1024 tokens avoids atomic contention
         # (tuned on SM103 with Mistral 5).
         self._use_unfused_finalize = (
