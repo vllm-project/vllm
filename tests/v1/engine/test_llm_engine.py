@@ -284,7 +284,7 @@ def test_parallel_sampling_num_cached_tokens(vllm_runner) -> None:
 
 def test_engine_metrics(vllm_runner, example_prompts):
     max_tokens = 100
-    # Use spec decoding to test num_accepted_tokens_per_pos
+    # Use spec decoding to test the per-position counters
     speculative_config = {
         "method": "ngram",
         "prompt_lookup_max": 5,
@@ -337,12 +337,12 @@ def test_engine_metrics(vllm_runner, example_prompts):
         assert request_generation_tokens[0].count == n_prompts
         assert request_generation_tokens[0].sum == total_tokens
 
-        num_accepted_tokens_per_pos = find_metric(
-            "vllm:spec_decode_num_accepted_tokens_per_pos"
-        )
-        assert len(num_accepted_tokens_per_pos) == 1
-        assert isinstance(num_accepted_tokens_per_pos[0], Vector)
-        assert len(num_accepted_tokens_per_pos[0].values) == 5
+        for kind in ("draft", "verified", "accepted"):
+            name = f"vllm:spec_decode_num_{kind}_tokens_per_pos"
+            found = find_metric(name)
+            assert len(found) == 1, name
+            assert isinstance(found[0], Vector), name
+            assert len(found[0].values) == 5, name
 
 
 @pytest.mark.parametrize("model", ["meta-llama/Llama-3.2-1B-Instruct"])

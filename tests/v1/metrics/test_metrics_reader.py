@@ -107,6 +107,7 @@ def test_histogram_metric(test_registry, num_engines):
     [
         "vllm:spec_decode_num_accepted_tokens_per_pos",
         "vllm:spec_decode_num_draft_tokens_per_pos",
+        "vllm:spec_decode_num_verified_tokens_per_pos",
     ],
 )
 @pytest.mark.parametrize("num_engines", [1, 4])

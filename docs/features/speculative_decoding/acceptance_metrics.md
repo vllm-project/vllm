@@ -111,3 +111,6 @@ the per-position acceptance rate, accepted over drafted at each position. A
 draft shorter than `num_speculative_tokens` (for example under dynamic
 speculative decoding) does not count toward the positions it did not reach, so divide by the per-position draft counter rather than by
 `vllm:spec_decode_num_drafts_total`.
+`vllm:spec_decode_num_verified_tokens_per_pos_total` counts the verified draft
+tokens at each position. `LLM.get_metrics()` returns each of these three
+counters as one `Vector` (named without `_total`), with one value per position.
