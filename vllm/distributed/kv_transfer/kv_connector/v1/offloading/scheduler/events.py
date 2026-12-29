@@ -147,7 +147,7 @@ class _RequestEventContext:
     )
 
     def extra_keys_for(self, start: int, end: int, block_size: int) -> _BlockExtraKeys:
-        """Slice the snapshot, repeating its final entry past the prompt."""
+        """Slice the snapshot; repeat its final entry for later blocks."""
         keys = self.extra_keys_by_block_size[block_size]
         count = (end - start) // block_size
         prefix = keys[start // block_size : end // block_size]
@@ -169,6 +169,11 @@ def describes_group(group_config: "GroupOffloadConfig") -> bool:
 
 def _is_recurrent_group(group_config: "GroupOffloadConfig") -> bool:
     return issubclass(group_config.manager_cls, MambaManager)
+
+
+def _has_meta_prompt_embeds(request: Request) -> bool:
+    # Meta tensors have a shape but no data to hash for event extra keys.
+    return request.prompt_embeds is not None and request.prompt_embeds.is_meta
 
 
 def _is_p_side_truncated(kv_transfer_params: dict[str, Any] | None) -> bool:
@@ -306,8 +311,10 @@ class OffloadingEventsTracker:
         # Captured stores still need a context even when no group can be
         # described from the request alone.
         groups = {}
-        if not request.resumable and not _is_p_side_truncated(
-            request.kv_transfer_params
+        if (
+            not request.resumable
+            and not _is_p_side_truncated(request.kv_transfer_params)
+            and not _has_meta_prompt_embeds(request)
         ):
             groups = {g.group_idx: g for g in group_configs if describes_group(g)}
         sizes = {g.tokens_per_block for g in groups.values()}
@@ -411,7 +418,7 @@ class OffloadingEventsTracker:
         `live_suffix_start` on, the position after the chunk's last null page.
         No-op when self-describing event capture is disabled.
         """
-        if not self.self_describing_enabled:
+        if not self.self_describing_enabled or _has_meta_prompt_embeds(req):
             return
         meta = self._capture_event_metadata(req, group_config, chunk_idx)
         if describes_group(group_config):
@@ -446,6 +453,8 @@ class OffloadingEventsTracker:
             return
         meta = self._pending_event_metadata.get(offload_key)
         if meta is None:
+            if _has_meta_prompt_embeds(req):
+                return
             meta = self._capture_event_metadata(req, group_config, chunk_idx)
             self._pending_event_metadata[offload_key] = meta
         # Primary residency is registered here rather than by the manager's
@@ -497,7 +506,7 @@ class OffloadingEventsTracker:
         physical cache block is full. The event describes only the valid
         hashes and tokens, not the unused remainder of that physical block.
         """
-        if not self.self_describing_enabled:
+        if not self.self_describing_enabled or _has_meta_prompt_embeds(req):
             return
 
         tokens_per_hash = group_config.tokens_per_chunk // group_config.hashes_per_chunk

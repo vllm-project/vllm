@@ -520,14 +520,13 @@ def test_store_preserves_extra_keys_after_request_freed(
 
 @pytest.mark.parametrize("resumable", [True, False], ids=["resumable", "truncated"])
 @pytest.mark.cpu_test
-def test_placeholder_store_skips_prompt_embedding_snapshot(resumable):
-    # A meta tensor has a shape but no data, so reading it to hash would fail.
+def test_placeholder_store_omits_prompt_embedding_keys(resumable):
     request = Request(
         "placeholder",
         None,
         SamplingParams(max_tokens=1),
         None,
-        prompt_embeds=torch.empty(4, 2, device="meta"),
+        prompt_embeds=torch.zeros(4, 2),
         block_hashes=[_hash(0)],
         resumable=resumable,
     )
@@ -536,6 +535,50 @@ def test_placeholder_store_skips_prompt_embedding_snapshot(resumable):
     tracker = _tracker()
     tracker.on_new_request(request, (_group_config(),))
     key = make_offload_key(request.block_hashes[0], 0)
+    [stored] = tracker.take_events(
+        [_stored_event([key], req_id=request.request_id, positions=[4])]
+    )
+    assert stored.block_size == 0
+    assert stored.extra_keys is None
+
+
+@pytest.mark.cpu_test
+def test_short_meta_prompt_skips_event_snapshot():
+    # The request hasher has no full block to read. Registration must not
+    # try to hash the partial block ahead of decode.
+    request = Request(
+        "short-meta",
+        None,
+        SamplingParams(max_tokens=1),
+        None,
+        prompt_embeds=torch.empty(3, 2, device="meta"),
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    tracker = _tracker()
+    tracker.on_new_request(request, (_group_config(block_size=4),))
+    assert not request.block_hashes
+
+
+@pytest.mark.parametrize(
+    "record_method",
+    ["record_store", "record_lookup", "record_partial_store", "record_partial_lookup"],
+)
+@pytest.mark.cpu_test
+def test_meta_prompt_with_precomputed_hash_uses_placeholder(record_method):
+    request = Request(
+        "meta",
+        None,
+        SamplingParams(max_tokens=1),
+        None,
+        prompt_embeds=torch.empty(4, 2, device="meta"),
+        block_hashes=[_hash(0)],
+    )
+    partial = "partial" in record_method
+    group = _group_config(block_size=8 if partial else 4, tokens_per_hash=4)
+    tracker = _tracker()
+    tracker.on_new_request(request, (group,))
+    key = make_offload_key(request.block_hashes[0], 0)
+    getattr(tracker, record_method)(request, group, 4 if partial else 0, key)
     [stored] = tracker.take_events(
         [_stored_event([key], req_id=request.request_id, positions=[4])]
     )
