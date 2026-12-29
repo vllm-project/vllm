@@ -8,7 +8,7 @@ from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventGroupSpec,
     get_offloading_event_group_spec,
 )
@@ -523,6 +523,8 @@ class RequestOffloadState:
     # The last walk's full-attention hit boundary, so a refused commit can
     # still pin the junction for the recompute.
     junction_boundary: int | None = None
+    # An earlier connector may cover tokens between the GPU hit and this load.
+    load_start_token: int | None = None
     # Loaded attention keys cover their token positions. Recurrent state
     # supports the whole reused external prefix.
     load_key_ranges: list[tuple[int, int, OffloadKey]] = field(default_factory=list)
