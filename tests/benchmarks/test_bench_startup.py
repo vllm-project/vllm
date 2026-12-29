@@ -6,6 +6,8 @@ import subprocess
 
 import pytest
 
+from vllm.benchmarks import startup
+from vllm.engine.arg_utils import EngineArgs
 from vllm.utils.network_utils import get_open_port
 
 
@@ -59,9 +61,6 @@ def _report_large_startup_error(_engine_args, sender):
 
 
 def test_engine_startup_reports_large_child_error(monkeypatch):
-    from vllm.benchmarks import startup
-    from vllm.engine.arg_utils import EngineArgs
-
     monkeypatch.setattr(
         startup, "run_startup_in_subprocess", _report_large_startup_error
     )
