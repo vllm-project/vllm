@@ -46,14 +46,6 @@ impl ReqIdInterner {
         self.free_ids.push(id.0);
         Some(id)
     }
-
-    pub fn len(&self) -> usize {
-        self.str_to_id.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.str_to_id.is_empty()
-    }
 }
 
 pub(crate) fn reusable_prefix_length(

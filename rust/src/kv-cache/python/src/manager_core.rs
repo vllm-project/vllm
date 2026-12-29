@@ -849,14 +849,6 @@ impl KVCacheManagerCore {
         self.coordinator.get_block_ids_from_first_of(request_id, &block_ids)
     }
 
-    fn num_requests(&self) -> usize {
-        self.coordinator.req_ids().len()
-    }
-
-    fn num_cached_entries(&self, group_id: usize) -> usize {
-        self.coordinator.num_cached_entries(group_id)
-    }
-
     fn get_block_ref_count(&self, block_id: u32) -> u32 {
         self.coordinator.pool.ref_count(block_id)
     }

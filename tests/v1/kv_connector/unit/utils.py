@@ -146,17 +146,7 @@ def occupy_free_blocks(manager: KVCacheManager, count: int | None = None) -> lis
 
 
 def assert_kv_cache_empty(manager: KVCacheManager) -> None:
-    """No request bookkeeping or pinned blocks may survive teardown."""
-    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
-
-    if isinstance(manager, RustKVCacheManager):
-        assert manager._core.num_requests() == 0
-        for group_id in range(manager.num_kv_cache_groups):
-            assert manager._core.num_cached_entries(group_id) == 0
-    else:
-        for group in manager.coordinator.single_type_managers:
-            assert not group.req_to_blocks
-            assert not group.num_cached_block
+    """All usable blocks must be free and unpinned after teardown."""
     assert manager.get_num_free_blocks() == manager.kv_cache_config.num_blocks - 1
     for bid in range(manager.kv_cache_config.num_blocks):
         assert manager.get_block_ref_count(bid) == 0

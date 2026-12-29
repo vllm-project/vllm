@@ -341,10 +341,6 @@ impl PrefixCacheManager for ChunkedLocalManager {
         Ok(())
     }
 
-    fn num_cached_entries(&self) -> usize {
-        self.requests.values().filter(|r| r.has_cached_entry).count()
-    }
-
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         Some(
             self.requests

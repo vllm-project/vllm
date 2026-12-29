@@ -362,11 +362,12 @@ mod tests {
         }
     }
 
-    fn coordinator(num_blocks: usize) -> KVCacheCoordinator {
-        let full = ManagerConfig::FullAttention {
-            block_size: BLOCK_SIZE,
-            max_admission_blocks: 0,
-        };
+    const FULL: ManagerConfig = ManagerConfig::FullAttention {
+        block_size: BLOCK_SIZE,
+        max_admission_blocks: 0,
+    };
+
+    fn coordinator(num_blocks: usize, manager_configs: Vec<ManagerConfig>) -> KVCacheCoordinator {
         KVCacheCoordinator::new(
             num_blocks,
             128,
@@ -379,7 +380,7 @@ mod tests {
             false,
             false,
             None,
-            vec![full],
+            manager_configs,
             None,
         )
         .unwrap()
@@ -404,7 +405,7 @@ mod tests {
 
     #[test]
     fn decode_reads_request_state_only_when_needed() {
-        let mut coordinator = coordinator(8);
+        let mut coordinator = coordinator(8, vec![FULL]);
         let mut request = Request::new(32);
         let prefill = allocate(&mut coordinator, &request, new_tokens(32));
         (request.num_computed_tokens, request.num_tokens) = (32, 33);
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn delayed_caching_skips_hash_reads() {
-        let mut coordinator = coordinator(8);
+        let mut coordinator = coordinator(8, vec![FULL]);
         let request = Request::new(32);
         let args = AllocSlots {
             delay_cache_blocks: true,
@@ -491,10 +492,43 @@ mod tests {
     }
 
     #[test]
+    fn free_clears_request_bookkeeping() {
+        for deferred in [false, true] {
+            let window = ManagerConfig::SlidingWindow {
+                block_size: BLOCK_SIZE,
+                window_size: 2 * BLOCK_SIZE,
+                extra_retained_tokens: 0,
+                prefix_cacheable: true,
+                same_step_hits: true,
+                max_admission_blocks: 0,
+            };
+            let mut coord = coordinator(8, vec![FULL, window]);
+            let request = Request::new(32);
+            allocate(&mut coord, &request, new_tokens(32));
+            let id = coord.req_ids.get("r0").unwrap();
+            for manager in &coord.managers {
+                assert!(manager.as_prefix_cache().unwrap().has_cached_entry(id));
+            }
+
+            let mut outputs = StepOutputs::default();
+            if deferred {
+                coord.pop_blocks_for_free(&mut outputs, "r0", None, 32, None, 0, false).unwrap();
+            } else {
+                coord.free(&mut outputs, "r0", None, 32, None, 0, false).unwrap();
+            }
+            assert!(coord.req_ids.get("r0").is_none());
+            for manager in &coord.managers {
+                assert!(manager.request_block_slice(id).is_empty());
+                assert!(!manager.as_prefix_cache().unwrap().has_cached_entry(id));
+            }
+        }
+    }
+
+    #[test]
     fn free_block_margins_reject_before_allocating() {
         // Block 0 is the null block, so 3 of the 4 blocks are free; the
         // request needs 2.
-        let mut coordinator = coordinator(4);
+        let mut coordinator = coordinator(4, vec![FULL]);
         let request = Request::new(32);
         let args = new_tokens(32);
         let rejected = [
@@ -549,7 +583,7 @@ mod tests {
 
     #[test]
     fn rejects_an_empty_step_before_reading_the_request() {
-        let mut coordinator = coordinator(4);
+        let mut coordinator = coordinator(4, vec![FULL]);
         let request = Request::new(32);
         let err = coordinator
             .allocate_slots(&mut StepOutputs::default(), &request, AllocSlots::default())

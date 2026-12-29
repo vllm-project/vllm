@@ -822,8 +822,6 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
         ctx: &CacheContext<'_>,
     ) -> Result<()>;
 
-    fn num_cached_entries(&self) -> usize;
-
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize>;
 }
 

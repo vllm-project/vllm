@@ -1082,13 +1082,6 @@ impl KVCacheCoordinator {
         first_token.map(|token| self.get_block_ids_from_token(request_id, token))
     }
 
-    pub fn num_cached_entries(&self, group_id: usize) -> usize {
-        self.managers
-            .get(group_id)
-            .and_then(|m| m.as_prefix_cache())
-            .map_or(0, PrefixCacheManager::num_cached_entries)
-    }
-
     pub fn estimate_cached_tokens(&self, request_id: &str) -> usize {
         let Some(req_id) = self.req_ids.get(request_id) else {
             return 0;

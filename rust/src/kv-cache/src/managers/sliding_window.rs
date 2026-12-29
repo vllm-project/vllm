@@ -535,10 +535,6 @@ impl PrefixCacheManager for SlidingWindowManager {
         Ok(())
     }
 
-    fn num_cached_entries(&self) -> usize {
-        self.requests.values().filter(|r| r.has_cached_entry).count()
-    }
-
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         self.prefix_cacheable.then(|| {
             self.requests
@@ -957,10 +953,6 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
         Ok(())
     }
 
-    fn num_cached_entries(&self) -> usize {
-        self.tb.inner.num_cached_entries()
-    }
-
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         self.tb.inner.estimate_cached_tokens(pool, req_id)
     }
@@ -1258,10 +1250,6 @@ impl PrefixCacheManager for SparseSlidingWindowManager {
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
         self.tb.inner.cache_blocks(pool, outputs, coord, ctx)
-    }
-
-    fn num_cached_entries(&self) -> usize {
-        self.tb.inner.num_cached_entries()
     }
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
