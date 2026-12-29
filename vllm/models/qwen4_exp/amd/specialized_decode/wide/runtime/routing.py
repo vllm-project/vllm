@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which decode steps the kernels take, from the step's attention metadata
-alone (no kernel imports: the host tests run it without a GPU)."""
+alone."""
 
 from typing import Any
 

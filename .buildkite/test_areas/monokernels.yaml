@@ -451,10 +451,17 @@ steps:
   - vllm/models/qwen4_exp/amd/qsa.py
   - vllm/models/qwen4_exp/amd/qsa_indexer.py
   - vllm/models/qwen4_exp/common/
+  - vllm/model_executor/kernels/linear/mxfp4/aiter.py
   - vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/mamba/gdn/
+  - vllm/model_executor/layers/mamba/mamba_utils.py
+  - vllm/model_executor/layers/quantization/online/mxfp4.py
+  - vllm/platforms/rocm.py
   - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/attention/ops/flydsl_kernels/
   - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  - docker/Dockerfile.rocm_base
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
@@ -491,10 +498,17 @@ steps:
   - vllm/models/qwen4_exp/amd/qsa.py
   - vllm/models/qwen4_exp/amd/qsa_indexer.py
   - vllm/models/qwen4_exp/common/
+  - vllm/model_executor/kernels/linear/mxfp4/aiter.py
   - vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/mamba/gdn/
+  - vllm/model_executor/layers/mamba/mamba_utils.py
+  - vllm/model_executor/layers/quantization/online/mxfp4.py
+  - vllm/platforms/rocm.py
   - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/attention/ops/flydsl_kernels/
   - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  - docker/Dockerfile.rocm_base
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py

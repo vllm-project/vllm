@@ -36,7 +36,7 @@ pytest.importorskip("aiter")
 from tests.models.qwen4_exp.amd_specialized_decode import reference as ref  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
 
-CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
+CAPTURE_WIDTHS = [1, 5, 8, 16, 48, L.shard(1).MAX_TOKENS]
 # 3-layer worst-row rel L2 vs exact f64; measured at widths 1-48: <=5.6e-2 on
 # MI355X, <=5.7e-2 on MI350X
 T2_EXACT_RTOL = 7e-2
@@ -820,6 +820,10 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
         SpecializedDecode,
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
+        cache_reasons,
+        model_reasons,
+    )
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         reset_workspace_manager,
@@ -894,7 +898,7 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
                 )
 
         # (a) T2 two-sided accuracy & execution proof across widths
-        for width in (1, 5, 16, 48):
+        for width in (1, 5, 16, 48, sh.MAX_TOKENS):
             ids, pos, md = _make_step_inputs(model, width, seed=100 + width)
             snap = _snapshot_caches(model)
 
@@ -979,10 +983,20 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
             null_conv_before = [c[0].clone() for c, _ in gdn_caches]
             null_ssm_before = [s[0].clone() for _, s in gdn_caches]
 
-            # Eager reference on the exact padded batch
+            # vLLM's forward and the eager step on the exact padded batch
+            model.specialized_decode = None
+            with set_forward_context(md, cfg):
+                stock_out = model(ids, pos).clone()
+            model.specialized_decode = decode
+            _restore_caches(model, snap)
+            prev_calls = run_calls
             with set_forward_context(md, cfg):
                 eager_out = model(ids, pos).clone()
             torch.accelerator.synchronize()
+            stock_diff = _row_rel_l2(eager_out[:real_rows], stock_out[:real_rows])
+            assert stock_diff < 2 * T2_EXACT_RTOL, (
+                f"padded step ({real_rows}->{cap_width}): rel L2 {stock_diff:.4e}"
+            )
 
             # Capture CUDA graph at cap_width
             _restore_caches(model, snap)
@@ -997,9 +1011,13 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
                 graph_out = model(ids, pos)
             torch.accelerator.synchronize()
 
+            assert run_calls == prev_calls + 3  # eager, warm-up, capture
+
             _restore_caches(model, snap)
+            prev_epoch = decode.launch.epoch[0].item()
             graph.replay()
             torch.accelerator.synchronize()
+            assert decode.launch.epoch[0].item() == prev_epoch + 1
 
             graph_diff = _row_rel_l2(graph_out[:real_rows], eager_out[:real_rows])
             assert graph_diff < T2_GRAPH_RTOL, (
@@ -1009,6 +1027,39 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
                 assert torch.equal(c[0], null_conv_before[idx])
                 assert torch.equal(s[0], null_ssm_before[idx])
 
+        # (e) A capture's warm-up (all rows padding) runs vLLM's forward too
+        ids, pos, md = _make_step_inputs(model, 8, real_rows=0, seed=700)
+        prev_calls = run_calls
+        projections.clear()
+        padding = torch.ones(8, dtype=torch.bool, device="cuda")
+        with set_forward_context(md, cfg, is_padding=padding):
+            model(ids, pos)
+        assert run_calls == prev_calls + 1
+        assert projections, "vLLM's forward did not run"
+
+        # (f) A weight or a cache the kernels would misread is refused
+        w13 = model.model.layers[1].mlp.experts.routed_experts.w13_weight
+        assert not model_reasons(model.model, 1)
+        w13.is_shuffled = False
+        assert model_reasons(model.model, 1) == [
+            "routed experts not shuffled (layers 1)"
+        ]
+        w13.is_shuffled = True
+        attn = model.model.layers[0].linear_attn
+        conv, ssm = attn.kv_cache
+        assert not cache_reasons(model.model, 1)
+        attn.kv_cache = [conv.float(), ssm]
+        (why,) = cache_reasons(model.model, 1)
+        assert why.startswith("conv state torch.float32"), why
+        attn.kv_cache = [conv, ssm]
+
+        # (g) A wait that gave up stops the engine
+        decode.launch.health[0] = 1
+        with pytest.raises(RuntimeError, match="gave up an in-kernel wait"):
+            for _ in range(2 * decode.failstop.CHECK_EVERY):
+                decode.after_step()
+                torch.accelerator.synchronize()
+
     finally:
         reset_workspace_manager()
         cleanup_dist_env_and_memory()
@@ -1017,7 +1068,8 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
 def test_tp1_specialized_decode_layers():
     """Fails if a specialized step of a GDN, GDN, QSA model is less accurate than
     vLLM's, does not run on the kernels, or runs where vLLM's forward must; if a
-    padded graph replay differs from the eager step; or if weights reload."""
+    padded graph replay differs from the eager step; if weights reload; or if a
+    misread weight or cache, or a wait that gave up, goes unnoticed."""
     from vllm.utils.network_utils import get_open_port
 
     port = get_open_port()

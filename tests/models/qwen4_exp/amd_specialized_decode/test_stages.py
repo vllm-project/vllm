@@ -67,6 +67,11 @@ def rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return row_rel_l2(a, b).max().item()
 
 
+def _by_expert(ids: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+    """A row's routing weights in the order of their expert ids."""
+    return ws.gather(1, ids.argsort(1))
+
+
 class Harness:
     """A one-GPU launch environment: sync slots, health, a one-rank mailbox."""
 
@@ -1321,9 +1326,8 @@ def test_moe(harness, rows, routing):
     assert agree.float().mean().item() >= MOE_ROUTE_AGREE_MIN
     if non_tie.any():
         assert agree[non_tie].all()
-    ws_err = (torch.sort(ws, 1).values - torch.sort(ws_r.float(), 1).values).abs()[
-        agree
-    ]
+    ws_err = _by_expert(ids, ws) - _by_expert(ids_r, ws_r.float())
+    ws_err = ws_err[agree].abs()
     assert ws_err.max().item() < MOE_WS_ATOL
     # Replay identical fixed router expert IDs and weights for expert output check.
     y_fixed_r, _, _ = ref.moe(
@@ -1509,9 +1513,8 @@ def test_moe_small(harness, small_moe_weights, rows, routing):
             assert agree[non_tie].all()
     else:
         assert agree.all()
-    ws_err = (torch.sort(ws, 1).values - torch.sort(ws_r.float(), 1).values).abs()[
-        agree
-    ]
+    ws_err = _by_expert(ids, ws) - _by_expert(ids_r, ws_r.float())
+    ws_err = ws_err[agree].abs()
     assert ws_err.max().item() < MOE_WS_ATOL
     y_fixed_r, _, _ = ref.moe(
         x[:live],
@@ -1669,6 +1672,77 @@ def test_refusals(deployment, monkeypatch, change, why):
     change(deployment, monkeypatch)
     with pytest.raises(ValueError, match=why):
         specialized_decode_config(deployment)
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        ({}, None),
+        ({"num_prefills": 1, "num_decodes": 3}, "not pure decode"),
+        ({"num_spec_decodes": 1}, "spec-verify"),
+        ({"num_decodes": 0}, "no decode"),
+    ],
+)
+def test_step_routing(change, why):
+    """Fails if a prefill, mixed or spec-verify step whose token count is a built
+    width runs on the kernels, or a pure decode step does not."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.routing import (
+        step_reason,
+    )
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    counts = dict(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=4,
+        num_decode_tokens=4,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=4,
+    )
+    md = GDNAttentionMetadata(
+        **(counts | change),
+        non_spec_state_indices_tensor=torch.arange(4, dtype=torch.int32),
+    )
+    assert step_reason({"gdn": md}, "gdn", 4) == why
+    assert step_reason({"gdn": md}, "gdn", 5) is not None
+
+
+def test_model_state_drives_the_executor(monkeypatch):
+    """Fails if the runner's model state does not build the executor, bind every KV
+    cache to it or check it after a step: decode would then run vLLM's forward, or a
+    failed kernel go unnoticed."""
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.amd import model_state
+    from vllm.models.qwen4_exp.amd.specialized_decode.hooks import (
+        SpecializedDecodeMixin,
+    )
+
+    calls = []
+
+    class Model(SpecializedDecodeMixin, torch.nn.Module):
+        specialized_decode_config = object()
+
+        def build_specialized_decode(self):
+            calls.append("build")
+            self.specialized_decode = SimpleNamespace(
+                bind_caches=lambda: calls.append("bind"),
+                after_step=lambda: calls.append("after_step"),
+            )
+
+    def init(self, *_):
+        text = SimpleNamespace(ple_layer_ids=[])
+        self.model_config = SimpleNamespace(hf_text_config=text)
+
+    base = model_state.MambaHybridModelState
+    monkeypatch.setattr(base, "__init__", init)
+    for name in ("initialize_kv_cache", "postprocess_state"):
+        monkeypatch.setattr(base, name, lambda *_: None)
+    state = model_state.Qwen4ExpModelState(None, Model(), None, None)
+    state.initialize_kv_cache(None, None)
+    state.postprocess_state(None, None)
+    assert calls == ["build", "bind", "after_step"]
 
 
 def test_grid_barrier_give_up_records_the_wait():
