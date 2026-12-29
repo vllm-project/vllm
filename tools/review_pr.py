@@ -134,7 +134,11 @@ def sha256_bytes(value):
 
 
 def sha256_file(path):
-    return sha256_bytes(Path(path).read_bytes())
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def parse_nul_paths(value):
@@ -416,6 +420,7 @@ def run_pytest(
         "timed_out": result["timed_out"],
         "cleanup_incomplete": result["cleanup_incomplete"],
         "log": str(log),
+        "log_sha256": sha256_file(log),
     }
 
 
@@ -932,6 +937,7 @@ def run_reviewer(command, checkout, output, prompt, env, timeout):
             "timed_out": result["timed_out"],
             "cleanup_incomplete": result["cleanup_incomplete"],
             "stdout": str(stdout_path),
+            "stdout_sha256": sha256_file(stdout_path),
             "stderr": str(stderr_path),
         }
         try:
@@ -953,6 +959,327 @@ def run_reviewer(command, checkout, output, prompt, env, timeout):
     finally:
         result["stdout"].close()
         result["stderr"].close()
+
+
+def output_artifact(output, value, description):
+    candidate = Path(value)
+    if candidate.is_symlink():
+        raise ValueError(f"{description} must not be a symlink")
+    path = candidate.resolve()
+    if path.parent != output or not path.is_file():
+        raise ValueError(f"{description} must be a regular file in the review output")
+    return path
+
+
+def log_has_pytest_failure(path):
+    summary = False
+    tail = b""
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            data = tail + chunk
+            lines = data.split(b"\n")
+            tail = lines.pop()
+            for line in lines:
+                marker = line.strip(b"= \t\r")
+                if marker == b"short test summary info":
+                    summary = True
+                elif summary and marker.startswith(b"FAILED "):
+                    return True
+    return summary and tail.strip(b"= \t\r").startswith(b"FAILED ")
+
+
+def build_upskilling_guide(report, output):
+    output = Path(output).resolve()
+    if report.get("status") not in {"completed", "tests_failed"}:
+        raise ValueError("Guide requires a completed review or recorded test failure")
+    reviewer = report.get("reviewer", {})
+    if not isinstance(reviewer, dict):
+        raise ValueError("Guide reviewer metadata is malformed")
+    if reviewer.get("status") != "parsed" or reviewer.get("review") is None:
+        raise ValueError("Guide requires a parsed reviewer report")
+    tests = report.get("tests", [])
+    if not isinstance(tests, list) or any(not isinstance(test, dict) for test in tests):
+        raise ValueError("Guide test metadata is malformed")
+    if reviewer.get("cleanup_incomplete") or any(
+        test.get("cleanup_incomplete") for test in tests
+    ):
+        raise ValueError("Guide requires complete process cleanup")
+    source = report.get("source", {})
+    if any(
+        not isinstance(source.get(key), str) or not source[key].strip()
+        for key in ("base_commit", "diff_sha256", "checkout")
+    ):
+        raise ValueError("Guide source metadata is incomplete")
+    diff_path = output_artifact(output, output / "changes.patch", "Guide diff")
+    if sha256_file(diff_path) != source["diff_sha256"]:
+        raise ValueError("Guide diff does not match the recorded SHA-256")
+    native_evidence = report.get("native_evidence", {})
+    if native_evidence.get("required") and not native_evidence.get("build_command"):
+        raise ValueError("Guide requires exact-diff native rebuild evidence")
+
+    checked_tests = []
+    for test in tests:
+        if (
+            not isinstance(test, dict)
+            or not isinstance(test.get("command"), list)
+            or any(not isinstance(part, str) for part in test["command"])
+            or isinstance(test.get("exit_code"), bool)
+            or not isinstance(test.get("exit_code"), int)
+            or not isinstance(test.get("log_sha256"), str)
+        ):
+            raise ValueError("Guide test command metadata is malformed")
+        log = output_artifact(output, test.get("log", ""), "Guide test log")
+        if sha256_file(log) != test["log_sha256"]:
+            raise ValueError(f"Guide test log changed after execution: {log}")
+        with log.open("rb") as log_file:
+            command_header = log_file.readline().decode(errors="replace").rstrip("\n")
+            exit_header = log_file.readline().decode(errors="replace").rstrip("\n")
+        if command_header != f"command: {shlex.join(test['command'])}":
+            raise ValueError(f"Guide test log does not match its command: {log}")
+        if exit_header != f"exit_code: {test['exit_code']}":
+            raise ValueError(f"Guide test log does not match its exit code: {log}")
+        checked_tests.append((test, log))
+
+    review = reviewer["review"]
+    validate_review(review)
+    reviewer_stdout = output_artifact(
+        output, reviewer.get("stdout", ""), "Raw reviewer output"
+    )
+    if sha256_file(reviewer_stdout) != reviewer.get("stdout_sha256"):
+        raise ValueError("Raw reviewer output changed after review")
+    with reviewer_stdout.open("rb") as raw_file:
+        raw = raw_file.read(MAX_REVIEWER_OUTPUT_BYTES + 1)
+    if len(raw) > MAX_REVIEWER_OUTPUT_BYTES:
+        raise ValueError("Reviewer output exceeds the 1 MiB parse limit")
+    if parse_reviewer_output(raw.decode(errors="replace")) != review:
+        raise ValueError("Raw reviewer output does not match the recorded findings")
+
+    lines = [
+        "# Guided upskilling from an independent vLLM review",
+        "",
+        "This local guide explains saved review reasoning and supports manual",
+        (
+            "failure reproduction and fix validation. It is learning material, "
+            "not an approval."
+        ),
+        "",
+        "## 1. Establish the exact review identity",
+        "",
+        f"- Base commit: `{source['base_commit']}`",
+        f"- Exact binary diff: `{diff_path}`",
+        f"- Diff SHA-256: `{source['diff_sha256']}`",
+        f"- Recorded isolated checkout: `{source['checkout']}`",
+        f"- Review status: `{report['status']}`",
+        "",
+        "Work in a separate local checkout of this base with this exact diff. If the",
+        "recorded checkout was cleaned up, recreate it and verify the diff hash.",
+    ]
+    native_files = source.get("native_source_files", [])
+    runtime_artifacts = source.get("runtime_artifacts", [])
+    if native_files or runtime_artifacts or report.get("skipped_tests"):
+        lines.extend(["", "## 2. Restore native and generated prerequisites", ""])
+        lines.extend(f"- Native input: `{path}`" for path in native_files)
+        build_command = native_evidence.get("build_command")
+        if native_files and build_command:
+            lines.extend(
+                [
+                    "The operator attests that native artifacts were rebuilt from this",
+                    f"exact diff with: `{build_command}`.",
+                ]
+            )
+        elif native_files:
+            lines.append(
+                "No exact-diff native rebuild was attested. Do not reproduce "
+                "native tests."
+            )
+        if runtime_artifacts:
+            lines.extend(
+                [
+                    "Copy each artifact from the same relative path under the recorded",
+                    f"source checkout `{source['source_root']}`, or rebuild it",
+                    (
+                        "from the exact diff. Verify its SHA-256 and permission mode "
+                        "before testing:"
+                    ),
+                ]
+            )
+            lines.extend(
+                f"- `{artifact['path']}`: `{artifact['checkout_sha256']}`, "
+                f"mode `{artifact['mode']:04o}`"
+                for artifact in runtime_artifacts
+            )
+            lines.append(
+                "If an artifact is unavailable or differs, stop and restore or "
+                "rebuild it."
+            )
+        if report.get("skipped_tests"):
+            lines.append("Skipped for missing native provenance:")
+            lines.extend(f"- `{command}`" for command in report["skipped_tests"])
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 3. Inspect evidence and reproduce a failure",
+            "",
+            (
+                "Enter your exact-diff checkout and select it explicitly for Python "
+                "imports:"
+            ),
+            "",
+            "```bash",
+            "cd /path/to/your-exact-diff-checkout",
+            'export PYTHONPATH="$PWD"',
+            "export PYTHONNOUSERSITE=1",
+            "```",
+            "",
+            (
+                "Additional operator-supplied environment may be required. Obtain "
+                "its names"
+            ),
+            "and values from the review operator; they are not copied into this guide.",
+            "",
+        ]
+    )
+    if checked_tests:
+        for index, (test, log) in enumerate(checked_tests, 1):
+            if test.get("timed_out"):
+                outcome = "timed out"
+            elif test["exit_code"] == 0:
+                outcome = "passed"
+            elif log_has_pytest_failure(log):
+                outcome = "failed"
+            else:
+                outcome = "nonzero exit"
+            lines.extend(
+                [
+                    f"### Test {index}: {outcome}",
+                    "",
+                    f"Exit code: `{test['exit_code']}`",
+                    f"Raw log: `{log}`",
+                    f"Raw log SHA-256: `{test['log_sha256']}`",
+                    "",
+                    "Run this recorded argv after establishing the environment above:",
+                    "",
+                    "```bash",
+                    shlex.join(test["command"]),
+                    "```",
+                    "",
+                ]
+            )
+            if outcome == "failed":
+                lines.extend(
+                    [
+                        (
+                            "Compare the failure with the raw log before changing "
+                            "code. The"
+                        ),
+                        "same command after a fix is the direct pass-after check.",
+                        "",
+                    ]
+                )
+            elif outcome in {"timed out", "nonzero exit"}:
+                lines.extend(
+                    [
+                        (
+                            "Diagnose execution, collection, or timeout evidence "
+                            "first. This"
+                        ),
+                        (
+                            "is not an established fail-before/pass-after "
+                            "correctness case."
+                        ),
+                        "",
+                    ]
+                )
+    else:
+        lines.extend(
+            [
+                "No test execution evidence was recorded. Do not claim a reproduction.",
+                "Ask the operator for a specific approved correctness test.",
+                "",
+            ]
+        )
+    if not any(
+        test["exit_code"] and not test.get("timed_out") and log_has_pytest_failure(log)
+        for test, log in checked_tests
+    ):
+        lines.extend(
+            [
+                (
+                    "No reproducible failing test is recorded. The findings and raw "
+                    "evidence"
+                ),
+                "do not establish a fail-before/pass-after reproduction by themselves.",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "## 4. Review reasoning",
+            "",
+            f"Raw reviewer output: `{reviewer_stdout}`",
+            f"Raw reviewer SHA-256: `{reviewer['stdout_sha256']}`",
+            "",
+            review["summary"],
+            "",
+        ]
+    )
+    if not review["findings"]:
+        lines.append("No defect was established by this review.")
+    for finding in review["findings"]:
+        location = finding["path"] or "general"
+        if finding["line"]:
+            location += f":{finding['line']}"
+        lines.extend(
+            [
+                f"### {finding['severity']}: {finding['title']}",
+                "",
+                f"Location: `{location}`",
+                f"Reasoning from the supplied evidence: {finding['evidence']}",
+                f"Suggested fix direction: {finding['recommendation']}",
+                "",
+            ]
+        )
+    for key in ("remaining_questions", "tests_reviewed"):
+        if review[key]:
+            lines.append(key.replace("_", " ").title() + ":")
+            lines.extend(f"- {value}" for value in review[key])
+            lines.append("")
+    lines.extend(
+        [
+            "## 5. Validate a fix manually",
+            "",
+            (
+                "1. Make one focused change in your own exact-diff checkout and save "
+                "its diff."
+            ),
+            (
+                "2. Rebuild native artifacts from the updated diff and repeat the "
+                "hash/mode"
+            ),
+            "   checks. Do not run pass-after tests against stale binaries.",
+            "3. Rerun each established failure and compare the new raw logs with the",
+            "   saved evidence. A pass is meaningful only for the same test scope.",
+            "4. Rerun the previously passing commands as regression checks.",
+            "5. Preserve new logs and exact source/native-build provenance, then ask",
+            "   a fresh reviewer to inspect the updated diff and evidence.",
+            "",
+            (
+                "Guide generation writes only `UPSKILLING_GUIDE.md` in the review "
+                "output."
+            ),
+            (
+                "It executes no tests, changes no source, contacts no network, and "
+                "publishes"
+            ),
+            (
+                "nothing. Reproduction, editing, validation, and publication remain "
+                "human actions."
+            ),
+        ]
+    )
+    return "\n".join(lines) + "\n"
 
 
 def markdown_report(report):
@@ -1038,6 +1365,12 @@ def markdown_report(report):
             if values:
                 lines.extend(["", f"## {key.replace('_', ' ').title()}", ""])
                 lines.extend(f"- {value}" for value in values)
+    if report.get("guide"):
+        lines.extend(
+            ["", "## Guided upskilling", "", f"Local guide: `{report['guide']}`"]
+        )
+    if report.get("guide_error"):
+        lines.extend(["", "## Guide error", "", report["guide_error"]])
     return "\n".join(lines) + "\n"
 
 
@@ -1046,6 +1379,9 @@ def run(args):
         raise ValueError("--pytest arguments must not be empty")
     if not args.no_agent and not args.reviewer_cmd.strip():
         raise ValueError("--reviewer-cmd must not be empty")
+    guide_requested = getattr(args, "guide", False)
+    if guide_requested and args.no_agent:
+        raise ValueError("--guide requires a reviewer report")
     extra_env = parse_env_assignments(args.env)
     output = Path(args.output).resolve()
     source_info = prepare_checkout(
@@ -1136,12 +1472,23 @@ def run(args):
         }
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         (output / "review_report.md").write_text(markdown_report(report))
+        if guide_requested:
+            try:
+                guide_path = output / "UPSKILLING_GUIDE.md"
+                guide_path.write_text(build_upskilling_guide(report, output))
+                report["guide"] = str(guide_path)
+            except Exception as error:
+                report["guide_error"] = str(error)
+            (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            (output / "review_report.md").write_text(markdown_report(report))
         if any(result["exit_code"] != 0 for result in test_results):
             exit_code = 1
         else:
             exit_code = (
                 0 if status in {"completed", "tests_failed", "packet_ready"} else 1
             )
+        if report.get("guide_error"):
+            exit_code = 1
     finally:
         if args.cleanup:
             try:
@@ -1197,6 +1544,11 @@ def main():
     parser.add_argument("--reviewer-cmd", default="kimi", help="Reviewer CLI prefix")
     parser.add_argument(
         "--no-agent", action="store_true", help="Prepare evidence without an agent"
+    )
+    parser.add_argument(
+        "--guide",
+        action="store_true",
+        help="Write a deterministic local upskilling guide from the saved evidence",
     )
     parser.add_argument(
         "--cleanup", action="store_true", help="Remove the isolated checkout at the end"

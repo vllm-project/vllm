@@ -6,6 +6,7 @@ import ast
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -1279,6 +1280,7 @@ def run_args(repo, output, **overrides):
         reviewer_cmd="kimi",
         no_agent=True,
         cleanup=True,
+        guide=False,
     )
     for name, value in overrides.items():
         setattr(args, name, value)
@@ -1784,3 +1786,310 @@ def test_no_agent_run_emits_complete_packet(tmp_path):
         output / "changes.patch"
     )
     assert not (output / "checkout").exists()
+
+
+def source_snapshot(repo):
+    return {
+        str(path.relative_to(repo)): (path.read_bytes(), path.stat().st_mode)
+        for path in repo.rglob("*")
+        if path.is_file() and ".git" not in path.parts
+    }
+
+
+def make_failure_guide(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    (repo / "test_failure.py").write_text("def test_failure():\n    assert False\n")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(f"import json\nprint(json.dumps({REVIEW!r}))\n")
+    before = source_snapshot(repo)
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        include=["test_failure.py"],
+        pytest=["test_failure.py -q"],
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
+        guide=True,
+    )
+    assert review_pr.run(args) == 1
+    after = source_snapshot(repo)
+    return output, json.loads((output / "report.json").read_text()), before, after
+
+
+def test_guide_is_deterministic_linked_and_source_preserving(tmp_path, monkeypatch):
+    output, report, before, after = make_failure_guide(tmp_path, monkeypatch)
+    assert before == after
+    assert report["status"] == "tests_failed"
+    guide_path = output / "UPSKILLING_GUIDE.md"
+    guide = guide_path.read_text()
+    assert report["guide"] == str(guide_path)
+    assert str(output / "changes.patch") in guide
+    assert report["source"]["diff_sha256"] in guide
+    test = report["tests"][0]
+    assert shlex.join(test["command"]) in guide
+    assert test["log_sha256"] in guide
+    assert review_pr.sha256_file(test["log"]) == test["log_sha256"]
+    assert report["reviewer"]["stdout_sha256"] in guide
+    finding = report["reviewer"]["review"]["findings"][0]
+    assert finding["title"] in guide
+    assert finding["evidence"] in guide
+    assert finding["recommendation"] in guide
+    assert "Test 1: failed" in guide
+    assert 'export PYTHONPATH="$PWD"' in guide
+    assert "export PYTHONNOUSERSITE=1" in guide
+    assert "same command after a fix" in guide
+    assert "Validate a fix manually" in guide
+    assert guide == review_pr.build_upskilling_guide(report, output)
+    assert str(guide_path) in (output / "review_report.md").read_text()
+
+
+def test_guide_rejects_tampered_log(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    log = Path(report["tests"][0]["log"])
+    with log.open("ab") as stream:
+        stream.write(b"post-review mutation\n")
+    with pytest.raises(ValueError, match="changed after execution"):
+        review_pr.build_upskilling_guide(report, output)
+
+
+def test_guide_rejects_tampered_reviewer_output(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    Path(report["reviewer"]["stdout"]).write_text("substituted reviewer output\n")
+    with pytest.raises(ValueError, match="changed after review"):
+        review_pr.build_upskilling_guide(report, output)
+
+
+def test_guide_rejects_symlink_artifact(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    log = Path(report["tests"][0]["log"])
+    external = tmp_path / "external.log"
+    external.write_bytes(log.read_bytes())
+    log.unlink()
+    log.symlink_to(external)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        review_pr.build_upskilling_guide(report, output)
+
+
+def test_guide_rejects_untrusted_reviewer_and_workflow_states(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    bad = json.loads(json.dumps(report))
+    bad["reviewer"]["status"] = "agent_failed"
+    with pytest.raises(ValueError, match="parsed reviewer"):
+        review_pr.build_upskilling_guide(bad, output)
+    bad = json.loads(json.dumps(report))
+    bad["status"] = "source_drift"
+    with pytest.raises(ValueError, match="completed review"):
+        review_pr.build_upskilling_guide(bad, output)
+    bad = json.loads(json.dumps(report))
+    bad["tests"][0]["cleanup_incomplete"] = True
+    with pytest.raises(ValueError, match="complete process cleanup"):
+        review_pr.build_upskilling_guide(bad, output)
+
+
+def test_guide_error_preserves_invalid_reviewer_report(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text("print('not json')\n")
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
+        guide=True,
+    )
+    assert review_pr.run(args) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "agent_output_invalid"
+    assert "guide_error" in report
+    assert not (output / "UPSKILLING_GUIDE.md").exists()
+    assert (output / "reviewer.stdout.txt").is_file()
+    assert (output / "review_report.md").is_file()
+    assert not (output / "checkout").exists()
+
+
+def test_guide_error_preserves_source_drift_report(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('.git').unlink()\n"
+        f"print(json.dumps({REVIEW!r}))\n"
+    )
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
+        guide=True,
+        cleanup=False,
+    )
+    try:
+        assert review_pr.run(args) == 1
+        report = json.loads((output / "report.json").read_text())
+        assert report["status"] == "source_drift"
+        assert "guide_error" in report
+        assert (output / "review_report.md").is_file()
+        assert not (output / "UPSKILLING_GUIDE.md").exists()
+    finally:
+        shutil.rmtree(output / "checkout", ignore_errors=True)
+        git(repo, "worktree", "prune")
+
+
+def test_main_parser_generates_guide(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    (repo / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(f"import json\nprint(json.dumps({REVIEW!r}))\n")
+    output = tmp_path / "review"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "review_pr.py",
+            "--source",
+            str(repo),
+            "--base",
+            "HEAD",
+            "--output",
+            str(output),
+            "--python",
+            sys.executable,
+            "--no-scope",
+            "--include",
+            "test_ok.py",
+            "--pytest",
+            "test_ok.py -q",
+            "--reviewer-cmd",
+            f"{sys.executable} {reviewer}",
+            "--guide",
+            "--cleanup",
+        ],
+    )
+    assert review_pr.main() == 0
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "completed"
+    assert (output / "UPSKILLING_GUIDE.md").is_file()
+    assert not (output / "checkout").exists()
+
+
+def test_guide_requires_agent_before_creating_output(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    output = tmp_path / "review"
+    args = run_args(repo, output, guide=True)
+    with pytest.raises(ValueError, match="requires a reviewer"):
+        review_pr.run(args)
+    assert not output.exists()
+
+
+def test_guide_distinguishes_timeout_from_test_failure(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    (repo / "test_slow.py").write_text(
+        "import time\ndef test_slow():\n    time.sleep(5)\n"
+    )
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(f"import json\nprint(json.dumps({REVIEW!r}))\n")
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        include=["test_slow.py"],
+        pytest=["test_slow.py -q"],
+        test_timeout=1,
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
+        guide=True,
+    )
+    assert review_pr.run(args) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["tests"][0]["timed_out"] is True
+    guide = (output / "UPSKILLING_GUIDE.md").read_text()
+    assert "Test 1: timed out" in guide
+    assert "not an established fail-before/pass-after correctness case" in guide
+
+
+def test_sha256_file_does_not_materialize_file(tmp_path, monkeypatch):
+    path = tmp_path / "artifact.bin"
+    path.write_bytes(b"abc")
+
+    def fail_read_bytes(self):
+        raise AssertionError("whole-file read attempted")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read_bytes)
+    assert review_pr.sha256_file(path) == review_pr.sha256_bytes(b"abc")
+
+
+def test_guide_includes_native_and_runtime_prerequisites(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    report["source"]["native_source_files"] = ["csrc/kernel.cu"]
+    report["source"]["runtime_artifacts"] = [
+        {"path": "vllm/extension.so", "checkout_sha256": "a" * 64, "mode": 0o755}
+    ]
+    report["native_evidence"] = {
+        "required": True,
+        "build_command": "cmake --build build",
+    }
+    guide = review_pr.build_upskilling_guide(report, output)
+    assert "csrc/kernel.cu" in guide
+    assert "cmake --build build" in guide
+    assert "vllm/extension.so" in guide
+    assert "a" * 64 in guide
+    assert report["source"]["source_root"] in guide
+    assert "0755" in guide
+    assert "Do not run pass-after tests against stale binaries" in guide
+
+
+def test_guide_rejects_missing_native_attestation(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    report["native_evidence"] = {"required": True, "build_command": None}
+    with pytest.raises(ValueError, match="native rebuild evidence"):
+        review_pr.build_upskilling_guide(report, output)
+
+
+def test_guide_rejects_symlink_diff(tmp_path, monkeypatch):
+    output, report, _, _ = make_failure_guide(tmp_path, monkeypatch)
+    diff = output / "changes.patch"
+    external = tmp_path / "external.patch"
+    external.write_bytes(diff.read_bytes())
+    diff.unlink()
+    diff.symlink_to(external)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        review_pr.build_upskilling_guide(report, output)
+
+
+def test_pytest_failure_parser_uses_anchored_summary(tmp_path):
+    log = tmp_path / "test.log"
+    log.write_bytes(
+        b"command: pytest FAILED_example\n"
+        b"exit_code: 1\n\n"
+        b"FAILED printed by arbitrary test output\n"
+        b"=== short test summary info ===\n"
+        b"ERROR test_collection.py - collection error\n"
+    )
+    assert not review_pr.log_has_pytest_failure(log)
+    log.write_bytes(
+        b"command: pytest -q\n"
+        b"exit_code: 1\n\n"
+        b"=== short test summary info ===\n"
+        b"FAILED test_failure.py::test_failure - assert False\n"
+    )
+    assert review_pr.log_has_pytest_failure(log)
+
+
+def test_pytest_failure_parser_crosses_chunk_boundary(tmp_path):
+    log = tmp_path / "test.log"
+    log.write_bytes(
+        b"x" * (1024 * 1024 - 3)
+        + b"\n=== short test summary info ===\n"
+        + b"FAILED test_failure.py::test_failure - assert False\n"
+    )
+    assert review_pr.log_has_pytest_failure(log)
