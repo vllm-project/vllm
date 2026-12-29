@@ -4418,25 +4418,31 @@ class Scheduler(SchedulerInterface):
         preempted_early = set(failed) - affected
         async_affected: set[str] = set()
         blocks_to_evict = [set(ids) for ids in bad_block_ids]
-        for request in self.requests.values():
-            if request.status not in (
-                RequestStatus.RUNNING,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
-                continue
-            # Everything a request holds from its first bad block on was
-            # computed over incomplete KV, including blocks of later steps.
-            block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
-                request.request_id, bad_block_ids
-            )
-            if block_ids is None:
-                continue
-            for group_evict, ids in zip(blocks_to_evict, block_ids):
-                group_evict.update(ids)
-            if request.status == RequestStatus.RUNNING:
-                affected.add(request.request_id)
-            elif request.request_id not in failed:
-                async_affected.add(request.request_id)
+        # A reader may share only a later checkpoint, not the failed block.
+        # Revisit earlier readers whenever a dependent suffix adds blocks.
+        while True:
+            num_blocks_before = sum(map(len, blocks_to_evict))
+            for request in self.requests.values():
+                if request.status not in (
+                    RequestStatus.RUNNING,
+                    RequestStatus.WAITING_FOR_REMOTE_KVS,
+                ):
+                    continue
+                block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
+                    request.request_id, blocks_to_evict
+                )
+                if block_ids is None:
+                    continue
+                for group_evict, ids in zip(blocks_to_evict, block_ids):
+                    group_evict.update(ids)
+                if request.status == RequestStatus.RUNNING:
+                    affected.add(request.request_id)
+                elif request.request_id not in failed:
+                    async_affected.add(request.request_id)
+
+            # Stop when a full pass finds no new invalid blocks.
+            if sum(map(len, blocks_to_evict)) == num_blocks_before:
+                break
 
         self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
         failed_async = self._handle_failed_recving(async_affected)
