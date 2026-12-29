@@ -32,6 +32,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
@@ -1808,6 +1809,23 @@ class NemotronH_Nano_VL_V2(
                 with torch.no_grad():
                     weight_loader(param, w)
                 loaded_params.add(f"mlp1.{trimmed_name}")
+
+            # Nano 12B VL omits all RADIO LayerScale gains. A partial set
+            # still indicates a missing weight, and reloads can arrive in chunks.
+            legacy_radio = any(
+                name.startswith("radio_model.model.blocks.")
+                for name, _ in vision_weights
+            )
+            gains = (".layer_scale1.lambda1", ".layer_scale2.lambda1")
+            has_gains = any(
+                name.endswith((".ls1", ".ls2", *gains)) for name, _ in vision_weights
+            )
+            if legacy_radio and not has_gains and not weight_update_active():
+                vision_weights.extend(
+                    (name, torch.ones_like(param))
+                    for name, param in self.vision_model.named_parameters()
+                    if name.endswith(gains)
+                )
             for name in self.vision_model.load_weights(vision_weights):
                 loaded_params.add(f"vision_model.{name}")
             if self.sound_encoder is not None and len(sound_weights) > 0:

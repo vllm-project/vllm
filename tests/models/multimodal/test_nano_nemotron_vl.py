@@ -1403,6 +1403,35 @@ def test_nemotron_tracks_audio_projection_weights(tmp_path, dist_init, extra_con
 
 
 @pytest.mark.core_model
+def test_nemotron_legacy_radio_layerscale(tmp_path, dist_init):
+    tensors, _ = _make_nemotron_checkpoint(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path), dtype="bfloat16", max_model_len=256, enforce_eager=True
+    ).create_engine_config()
+    with set_current_vllm_config(config):
+        model = initialize_model(config)
+        loader = DefaultModelLoader(LoadConfig())
+        path = tmp_path / "model.safetensors"
+
+        del tensors[f"{_RADIO_BLOCK}.ls1"]
+        save_file(tensors, path)
+        with pytest.raises(
+            ValueError,
+            match=r"\{'vision_model\.encoder\.layer\.0\.layer_scale1\.lambda1'\}",
+        ):
+            loader.load_weights(model, config.model_config)
+
+        # Nano 12B VL omits LayerScale throughout the RADIO tower.
+        save_file(
+            {k: v for k, v in tensors.items() if not k.endswith((".ls1", ".ls2"))},
+            path,
+        )
+        loader.load_weights(model, config.model_config)
+        gain = model.get_parameter("vision_model.encoder.layer.0.layer_scale2.lambda1")
+        assert torch.equal(gain, torch.ones_like(gain))
+
+
+@pytest.mark.core_model
 def test_nemotron_rejects_missing_adapter_weight(tmp_path, vllm_runner, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     tensors, _ = _make_nemotron_checkpoint(tmp_path)
