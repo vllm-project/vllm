@@ -1261,7 +1261,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             and _shardq_v2_selected(vllm_config)
         )
         self.dcp_path_max_rows: int | None = None
-        if self.dcp_world_size > 1 and not self.use_prims_ts:
+        if self.dcp_world_size > 1:
             self.dcp_path_max_rows = dcp_path_max_rows(vllm_config, self.dcp_shardq_v2)
 
         # DCP ShardQ (trtllm-gen): the DCP path keeps a step's leading decode
