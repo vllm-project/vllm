@@ -205,6 +205,7 @@ def _mixer(
     trackers: GdpReplayTrackers | None = None,
     bind: bool = True,
     g_clamp: float | None = None,
+    ssm_dtype="auto",
 ) -> NemotronShortcutGDPMixer:
     """A GDP layer with its state pages. Layers sharing `trackers` bind after
     the last one is built (`bind=False`, then `_bind`), as the model binds its
@@ -223,7 +224,7 @@ def _mixer(
     )
     mixer = NemotronShortcutGDPMixer(
         config,
-        cache_config=CacheConfig(use_replayssm=True),
+        cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype),
         prefix=prefix,
         gdp_replay_trackers=ReferenceTrackers() if trackers is None else trackers,
     )
@@ -434,18 +435,33 @@ class _SeedRecordingOp(_FakeOp):
         return super().__call__(*args, **kwargs)
 
 
-def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeypatch):
+@pytest.mark.parametrize(
+    "enabled,rounds", [(False, 0), (True, 0), (True, 5), (False, 16)]
+)
+def test_one_plan_per_step_serves_every_group_and_layer(
+    forward_context, monkeypatch, enabled, rounds
+):
     """GDP layers in KV-cache groups as vLLM lays them out (layer i in group
     i % G): the step is planned once for every group, by the model ahead of
     the first in_proj,
     each layer gets its group's blocks and the request's cursors, and every
     layer rounds with its own seed, fresh each step."""
+    # Prefill options must never override shared-value replay rounding.
+    config = get_current_vllm_config().mamba_config
+    monkeypatch.setattr(config, "enable_stochastic_rounding", enabled)
+    monkeypatch.setattr(config, "stochastic_rounding_philox_rounds", rounds)
     op = _install(_SeedRecordingOp(), monkeypatch)
     num_groups, num_layers, num_spec = 4, 10, 3
     tokens = num_spec + 1
     trackers = ReferenceTrackers()
     mixers = [
-        _mixer(num_spec, f"model.layers.{i}.gdp_replay_stack", trackers, False)
+        _mixer(
+            num_spec,
+            f"model.layers.{i}.gdp_replay_stack",
+            trackers,
+            False,
+            ssm_dtype="float16",
+        )
         for i in range(num_layers)
     ]
     _bind(mixers)
