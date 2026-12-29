@@ -22,6 +22,7 @@ use vllm_engine_core_client::test_utils::{IpcNamespace, spawn_mock_engine_task};
 use vllm_engine_core_client::{EngineId, TransportMode};
 use vllm_llm::{
     BoxGenerateOutputStream, GenerateRequest, GenerationTask, Llm, LlmFingerprint, LlmInfo,
+    MmInputFormat,
 };
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
@@ -48,7 +49,7 @@ impl TestLlm {
         let llm = Self {
             info: LlmInfo {
                 max_model_len: 4096,
-                model_dtype: None,
+                mm_input_format: MmInputFormat::for_test(),
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,

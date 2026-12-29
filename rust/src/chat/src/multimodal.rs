@@ -34,7 +34,7 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmFeatureSpec, MmFeatures, MmKwargsItem, PlaceholderRange,
 };
-use vllm_llm::MmInputs;
+use vllm_llm::{MmInputFormat, MmInputs};
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
@@ -1076,14 +1076,13 @@ impl MultimodalModelInfo {
 ///
 /// Text-only requests pass through unchanged as `Prompt::Text`. Multimodal
 /// requests are tokenized in chat, their media placeholders are expanded, and
-/// preprocessed media features are attached for engine-core transport. Without
-/// a `model_dtype` to preprocess media in, the encoded images are attached
-/// instead, for a remote worker to preprocess.
+/// their media is attached in `mm_input_format`: preprocessed, or as encoded
+/// images for a remote worker to preprocess.
 pub(crate) async fn finalize_rendered_prompt(
     request: &ChatRequest,
     rendered: RenderedPrompt,
     info: Option<&MultimodalModelInfo>,
-    model_dtype: Option<ModelDtype>,
+    mm_input_format: MmInputFormat,
     max_model_len: Option<usize>,
     mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmInputs>)> {
@@ -1099,19 +1098,19 @@ pub(crate) async fn finalize_rendered_prompt(
         Prompt::TokenIds(token_ids) => token_ids,
     };
     let span = mm_request_span(&request.request_id);
-    let mm_inputs = match model_dtype {
-        Some(model_dtype) => MmInputs::Features(
+    let mm_inputs = match mm_input_format {
+        MmInputFormat::Features { dtype } => MmInputs::Features(
             info.prepare_multimodal(
                 media_parts,
                 &mut prompt_token_ids,
-                model_dtype,
+                dtype,
                 max_model_len,
                 mm_cache,
             )
             .instrument(span)
             .await?,
         ),
-        None => MmInputs::Images(
+        MmInputFormat::Images => MmInputs::Images(
             info.expand_encoded_images(media_parts, &mut prompt_token_ids)
                 .instrument(span)
                 .await?,
@@ -1976,7 +1975,9 @@ mod tests {
                 Arc::new(MmTestBackend {
                     info: qwen3_vl_info(),
                 }),
-                Some(ModelDtype::Float32),
+                MmInputFormat::Features {
+                    dtype: ModelDtype::Float32,
+                },
                 Some(4096),
             )
         };
@@ -2029,7 +2030,9 @@ mod tests {
             Arc::new(MmTestBackend {
                 info: qwen3_vl_info(),
             }),
-            Some(ModelDtype::Float32),
+            MmInputFormat::Features {
+                dtype: ModelDtype::Float32,
+            },
             Some(4096),
         )
         .with_media_concurrency(std::num::NonZeroUsize::MIN);
@@ -2073,7 +2076,9 @@ mod tests {
             .unwrap();
         let processor = ChatRequestProcessor::new(
             Arc::new(MmTestBackend { info }),
-            Some(ModelDtype::Float32),
+            MmInputFormat::Features {
+                dtype: ModelDtype::Float32,
+            },
             Some(4096),
         )
         .with_media_concurrency(std::num::NonZeroUsize::MIN);

@@ -11,7 +11,6 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tracing::Span;
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -40,7 +39,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::{EncodedImage, GenerateRequest, MmInputs, StopStrings};
+pub use request::{EncodedImage, GenerateRequest, MmInputFormat, MmInputs, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -64,9 +63,9 @@ pub type BoxGenerateOutputStream = BoxStream<'static, Result<GenerateOutput>>;
 pub struct LlmInfo {
     /// Effective context length, after the engine auto-fitted its KV cache.
     pub max_model_len: u32,
-    /// Effective model dtype, used to encode multimodal tensors. `None` for an
-    /// [`Llm`] that takes [`MmInputs::Images`], whose worker encodes them.
-    pub model_dtype: Option<ModelDtype>,
+    /// The form multimodal inputs are passed in, whether or not the model takes
+    /// any.
+    pub mm_input_format: MmInputFormat,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
@@ -201,7 +200,9 @@ impl EngineCoreLlm {
         // KV cache limit used at runtime.
         let info = LlmInfo {
             max_model_len: client.max_model_len(),
-            model_dtype: Some(client.model_dtype()),
+            mm_input_format: MmInputFormat::Features {
+                dtype: client.model_dtype(),
+            },
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,

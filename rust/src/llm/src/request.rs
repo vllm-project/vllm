@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use serde::Deserialize;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -71,6 +72,26 @@ pub struct GenerateRequest {
     /// server, which decodes with the same tokenizer, ends the request itself
     /// on the same token instead of having the request cancelled.
     pub stop_strings: Option<StopStrings>,
+}
+
+/// The form of [`MmInputs`] an [`crate::Llm`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmInputFormat {
+    /// [`MmInputs::Features`], whose tensors are encoded in the engine's
+    /// effective model dtype.
+    Features { dtype: ModelDtype },
+    /// [`MmInputs::Images`].
+    Images,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl MmInputFormat {
+    /// The format of a local engine, for tests that do not depend on its dtype.
+    pub fn for_test() -> Self {
+        Self::Features {
+            dtype: ModelDtype::Float32,
+        }
+    }
 }
 
 /// The multimodal inputs of a request, whose placeholders are already expanded
