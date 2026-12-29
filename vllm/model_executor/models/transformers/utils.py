@@ -25,10 +25,12 @@ from pathlib import Path
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     TypeAlias,
     TypeVar,
     Union,
+    cast,
     get_args,
     get_origin,
 )
@@ -165,7 +167,7 @@ def replace_linear_class(
         quant_config=quant_config,
         prefix=prefix,
         return_bias=False,
-        **vllm_linear_kwargs,
+        **cast(dict[str, Any], vllm_linear_kwargs),
     )
 
 

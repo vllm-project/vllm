@@ -44,6 +44,13 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # CPU votes, indexed by global DP rank (also includes idle peers).
+    o_proj_prefills: tuple[bool, ...] = ()
+
+    def o_proj_has_prefill(self, dp_rank: int, width: int) -> bool:
+        """Only peers sharing these weights must use the same projection mode."""
+        start = dp_rank // width * width
+        return any(self.o_proj_prefills[start : start + width])
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +67,16 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    o_proj_prefill: bool | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(
+        8 if o_proj_prefill is not None else 7, dp_size, dtype=torch.int32, device="cpu"
+    )
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,7 +84,9 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if should_skip_dp_coordination():
+    if o_proj_prefill is not None:
+        tensor[7][dp_rank] = int(o_proj_prefill)
+    if should_skip_dp_coordination() and o_proj_prefill is None:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         get_dp_group().cpu_all_reduce_(tensor)
@@ -82,6 +94,7 @@ def sync_cudagraph_and_dp_padding(
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
+    prefills = tuple(tensor[7].bool().tolist()) if o_proj_prefill is not None else ()
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -181,6 +194,7 @@ def sync_cudagraph_and_dp_padding(
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                o_proj_prefills=prefills,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -208,6 +222,7 @@ def sync_cudagraph_and_dp_padding(
                 eager=False,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                o_proj_prefills=prefills,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -225,6 +240,7 @@ def sync_cudagraph_and_dp_padding(
             eager=True,
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
+            o_proj_prefills=prefills,
         ),
     )
 
@@ -244,6 +260,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    o_proj_prefill: bool | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -279,6 +296,7 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts: Whether this rank allows skipping drafts, because
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
+        o_proj_prefill: Optional prefill vote for cross-DP output projections.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -366,4 +384,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        o_proj_prefill=o_proj_prefill,
     )

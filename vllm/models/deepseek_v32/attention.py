@@ -293,6 +293,7 @@ class DeepseekV32Attention(MLAAttention):
             reduce_results=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            parallel_group=ParallelGroup.O_PROJ,
         )
 
         self.rotary_emb = get_rope(
@@ -528,6 +529,8 @@ class DeepseekV32Attention(MLAAttention):
             quantize_mqa=self._fp8_query and prepare_mqa_query,
         )
 
+        if self.o_proj.o_projection is not None:
+            self.o_proj.o_projection.prefetch(self.o_proj)
         self._sparse_indexer_and_attn(
             positions,
             q_c,

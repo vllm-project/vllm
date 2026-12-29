@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
+    get_projection_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group_override,
@@ -1735,10 +1736,19 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        parallel_group: ParallelGroup | None = None,
     ):
-        # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.o_projection = None
+        projection = get_projection_group(parallel_group)
+        if projection is not None:
+            if disable_tp or not input_is_parallel:
+                raise ValueError("Extended O projection requires TP-local input.")
+            self.tp_rank, self.tp_size = projection.tp_rank, projection.tp_size
+        else:
+            self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+            self.tp_size = (
+                get_tensor_model_parallel_world_size() if not disable_tp else 1
+            )
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1753,7 +1763,14 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
+        if projection is not None:
+            from vllm.model_executor.layers.o_projection import OProjection
+
+            self.o_projection = OProjection(projection, prefix)
+            self.o_projection.bind(self)
 
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
@@ -1834,6 +1851,11 @@ class RowParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if self.o_projection is not None:
+            output = self.o_projection(self, input_)
+            if not self.return_bias:
+                return output
+            return output, self.bias if self.skip_bias_add else None
         if self.input_is_parallel:
             input_parallel = input_
         else:

@@ -231,6 +231,11 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 positions, q[..., self.qk_nope_head_dim :], k_pe
             )
 
+        if (
+            not skip_o_proj
+            and (projection := getattr(self.o_proj, "o_projection", None)) is not None
+        ):
+            projection.prefetch(self.o_proj)
         if self.indexer and self.is_sparse and not self.skip_topk:
             self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
         if self.is_sparse:
