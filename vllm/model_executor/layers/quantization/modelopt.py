@@ -413,7 +413,8 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             quant_method = config.get("quant_algo")
 
             # "kv_cache_scheme" is a dict for FP8. Other algorithms, NVFP4 among
-            # them, would come as a bare string under "kv_cache_scheme".
+            # them, would come as a bare string under "kv_cache_scheme". Some
+            # checkpoints name the algorithm in "kv_cache_quant_algo" instead.
             kv_cache_scheme = config.get("kv_cache_scheme")
             if isinstance(kv_cache_scheme, dict) and (
                 kv_cache_scheme.get("type") == "float"
@@ -423,7 +424,7 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             elif isinstance(kv_cache_scheme, str):
                 kv_cache_quant_method = kv_cache_scheme
             else:
-                kv_cache_quant_method = None
+                kv_cache_quant_method = config.get("kv_cache_quant_algo")
 
             # ModelOpt checkpoints use either key across export versions.
             exclude_modules = config.get("ignore", config.get("exclude_modules", []))
