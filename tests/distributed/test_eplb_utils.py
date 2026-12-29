@@ -3,6 +3,7 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -933,3 +934,59 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+def _resolve_eplb_device_index(
+    monkeypatch: pytest.MonkeyPatch,
+    device_type: str,
+    device_index: int | None,
+    accelerator_available: bool = False,
+    current_index: int = 3,
+) -> int | None:
+    monkeypatch.setattr(
+        torch.accelerator, "is_available", lambda: accelerator_available
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda: current_index
+    )
+    device = cast(
+        torch.device,
+        SimpleNamespace(type=device_type, index=device_index),
+    )
+    state = EplbState(parallel_config=ParallelConfig(), device=device)
+    return state.device_index
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "xpu", "npu", "musa", "hpu"])
+def test_eplb_state_resolves_explicit_accelerator_index(
+    monkeypatch: pytest.MonkeyPatch, device_type: str
+) -> None:
+    assert _resolve_eplb_device_index(monkeypatch, device_type, 2) == 2
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "musa"])
+def test_eplb_state_falls_back_to_current_accelerator_index(
+    monkeypatch: pytest.MonkeyPatch, device_type: str
+) -> None:
+    idx = _resolve_eplb_device_index(
+        monkeypatch,
+        device_type,
+        None,
+        accelerator_available=True,
+        current_index=5,
+    )
+    assert idx == 5
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "meta"])
+def test_eplb_state_ignores_non_accelerator_devices(
+    monkeypatch: pytest.MonkeyPatch, device_type: str
+) -> None:
+    idx = _resolve_eplb_device_index(
+        monkeypatch,
+        device_type,
+        0,
+        accelerator_available=True,
+        current_index=1,
+    )
+    assert idx is None
