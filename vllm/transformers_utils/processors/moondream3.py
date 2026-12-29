@@ -32,6 +32,8 @@ class Moondream3ProcessorKwargs(ProcessingKwargs, total=False):  # type: ignore[
             "crop_size": 378,
             "patch_size": 14,
             "convert_to_rgb": True,
+            "do_rescale": True,
+            "do_normalize": True,
             "return_tensors": "pt",
         },
     }
@@ -424,6 +426,8 @@ class Moondream3Processor(ProcessorMixin):
         crop_size: int = 378,
         patch_size: int = 14,
         convert_to_rgb: bool = True,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
         return_tensors: str = "pt",
     ) -> tuple[torch.Tensor, tuple[int, int]]:
         """Preprocess an image using overlap-and-resize cropping strategy.
@@ -435,6 +439,8 @@ class Moondream3Processor(ProcessorMixin):
             crop_size: Size of each crop.
             patch_size: Size of each patch.
             convert_to_rgb: Whether to convert to RGB.
+            do_rescale: Whether to rescale pixel values to [0, 1].
+            do_normalize: Whether to normalize pixel values.
             return_tensors: Return type ("pt" for PyTorch).
 
         Returns:
@@ -500,21 +506,26 @@ class Moondream3Processor(ProcessorMixin):
                 crops[crop_idx, h_slice, w_slice] = crop_region
 
         # Convert to tensor: (n_crops, H, W, C) -> (n_crops, C, H, W)
-        pixel_values = np.transpose(crops, (0, 3, 1, 2))
+        pixel_values = np.ascontiguousarray(np.transpose(crops, (0, 3, 1, 2)))
 
         if return_tensors == "pt":
-            # Match HF reference preprocessing exactly: convert uint8 crops to
-            # bfloat16 before in-place normalization.
-            pixel_values = (
-                torch.from_numpy(pixel_values)
-                .to(dtype=torch.bfloat16)
-                .div_(255.0)
-                .sub_(0.5)
-                .div_(0.5)
-            )
+            if not do_rescale and not do_normalize:
+                pixel_values = torch.from_numpy(pixel_values)
+            else:
+                # Match HF reference preprocessing: convert uint8 crops to
+                # bfloat16 before in-place rescaling / normalization.
+                pixel_values = torch.from_numpy(pixel_values).to(dtype=torch.bfloat16)
+                if do_rescale:
+                    pixel_values.div_(255.0)
+                if do_normalize:
+                    pixel_values.sub_(0.5).div_(0.5)
         else:
-            pixel_values = pixel_values.astype(np.float32) / 255.0
-            pixel_values = (pixel_values - 0.5) / 0.5
+            if do_rescale or do_normalize:
+                pixel_values = pixel_values.astype(np.float32)
+                if do_rescale:
+                    pixel_values = pixel_values / 255.0
+                if do_normalize:
+                    pixel_values = (pixel_values - 0.5) / 0.5
 
         return pixel_values, tiling
 

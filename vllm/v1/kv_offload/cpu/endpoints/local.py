@@ -52,6 +52,46 @@ def _canonical_block_sizes(
     return canonical_bytes_per_block
 
 
+def _canonical_tensor_layout(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
+    num_tensors: int,
+    *,
+    packed: bool = False,
+) -> list[tuple[int, int]]:
+    """Per-tensor `(row_offset, canonical_block_bytes)` within a chunk row.
+
+    Non-packed layouts (`packed=False`) place tensors consecutively from byte 0
+    in ascending `tensor_idx` order across all groups, keeping row offsets
+    contiguous even when groups are disjoint. Packed layouts (`packed=True`)
+    have disjoint per-layer tensors per group and reset each group to byte 0 so
+    mixed-page-size groups fit within `row_stride`.
+    """
+    sizes = _canonical_block_sizes(layer_refs_per_group, num_tensors)
+    if not packed:
+        offset = 0
+        result: list[tuple[int, int]] = []
+        for size in sizes:
+            result.append((offset, size))
+            offset += size
+        return result
+
+    offsets: list[int | None] = [None] * num_tensors
+    for layer_refs in layer_refs_per_group:
+        group_offset = 0
+        for ref in layer_refs:
+            assert offsets[ref.tensor_idx] is None, (
+                f"Duplicate canonical tensor {ref.tensor_idx}"
+            )
+            offsets[ref.tensor_idx] = group_offset
+            group_offset += sizes[ref.tensor_idx]
+
+    result = []
+    for off, size in zip(offsets, sizes):
+        assert off is not None
+        result.append((off, size))
+    return result
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -189,9 +229,11 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
             )
-            canonical_bytes_per_block = (
-                _canonical_block_sizes(
-                    kv_caches.group_data_refs, len(kv_caches.tensors)
+            canonical_layout_views = (
+                _canonical_tensor_layout(
+                    kv_caches.group_data_refs,
+                    len(kv_caches.tensors),
+                    packed=kv_caches.packed,
                 )
                 if canonical_layout
                 else None
@@ -201,10 +243,12 @@ class LocalCPUEndpoint(CPUEndpoint):
                 device_page_size_bytes = kv_cache_tensor.page_size_bytes
                 cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
 
-                if canonical_bytes_per_block is not None:
+                if canonical_layout_views is not None:
                     assert mmap_region is not None
-                    cpu_tensor = mmap_region.create_next_canonical_view(
-                        canonical_bytes_per_block[t_idx] * blocks_per_chunk
+                    row_offset, canonical_bytes = canonical_layout_views[t_idx]
+                    cpu_tensor = mmap_region.create_canonical_view(
+                        row_offset * blocks_per_chunk,
+                        canonical_bytes * blocks_per_chunk,
                     )
                 elif mmap_region is not None:
                     cpu_tensor = mmap_region.create_next_worker_view(
@@ -232,7 +276,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
             ]
         except Exception:
-            self.cleanup()
+            self.abort_startup_cleanup()
             raise
 
     @property
@@ -273,14 +317,24 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._setup_stop.set()
             self._setup_thread.join()
 
-    def cleanup(self) -> None:
+    def _release_rows(self) -> None:
         # Deferred setup must stop before the rows it touches are released.
         self.stop()
         # Views must be released before the region they map.
         self._cpu_rows.clear()
         self._cpu_tensors.clear()
+
+    def cleanup(self) -> None:
+        self._release_rows()
         if self._mmap_region is not None:
             self._mmap_region.cleanup()
+            self._mmap_region = None
+
+    def abort_startup_cleanup(self) -> None:
+        """Drop the rows and remove a region from failed startup."""
+        self._release_rows()
+        if self._mmap_region is not None:
+            self._mmap_region.abort_startup_cleanup()
             self._mmap_region = None
 
     def _host_setup(self) -> None:

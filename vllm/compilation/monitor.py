@@ -7,6 +7,7 @@ from collections.abc import Generator
 
 from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
+from vllm.tracing import startup_timing
 from vllm.utils.mem_utils import active_peak_tracker
 
 logger = init_logger(__name__)
@@ -57,7 +58,8 @@ def monitor_torch_compile(
         depyf_cm.__enter__()
 
     try:
-        yield
+        with startup_timing.phase(f"{log_prefix}torch.compile"):
+            yield
     except Exception:
         raise
     else:
