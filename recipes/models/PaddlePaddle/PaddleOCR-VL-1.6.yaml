@@ -4,7 +4,7 @@ meta:
   provider: "PaddlePaddle"
   description: "PaddleOCR-VL-1.6 (0.9B) — region-aware data optimization + progressive post-training; new SOTA 96.33% on OmniDocBench v1.6, drop-in replacement for 1.5"
   date_added: 2026-07-11
-  date_updated: 2026-07-08
+  date_updated: 2026-12-27
   tasks:
     - multimodal
   related_recipes:
@@ -13,7 +13,7 @@ meta:
 
 model:
   model_id: "PaddlePaddle/PaddleOCR-VL-1.6"
-  min_vllm_version: "0.11.1"
+  min_vllm_version: "0.20.0"
   architecture: dense
   parameter_count: "0.9B"
   active_parameters: "0.9B"
@@ -27,13 +27,18 @@ model:
   base_env: {}
 
 dependencies:
+  - note: "The vLLM server uses the native PaddleOCR-VL processor in Transformers 5."
+    command: 'uv pip install "transformers>=5.5.1"'
   - note: "PaddlePaddle runtime (install in a separate venv from vllm to avoid conflicts)"
     command: "uv pip install paddlepaddle-gpu==3.2.1 --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/"
+    optional: true
     brand: NVIDIA
-  - note: "PaddleOCR document-parsing helpers — 1.6 requires >= 3.6.0 (pipeline_version v1.6)"
+  - note: "Install the v1.6 document parser in the client environment."
     command: 'uv pip install -U "paddleocr[doc-parser]>=3.6.0"'
-  - note: "Safetensors loader used by the doc-parser path"
+    optional: true
+  - note: "Install safetensors in the client environment."
     command: "uv pip install safetensors"
+    optional: true
 
 features:
   text_only:
@@ -45,15 +50,26 @@ features:
     args:
       - "--mm-encoder-tp-mode"
       - "data"
+  paddleocr_pipeline:
+    label: "Trust PaddleOCR request parameters (vLLM 0.31.0+)"
+    description: >-
+      Allow trusted PaddleOCR clients to set image size limits per request.
+      Enable this for full-page parsing on vLLM 0.31.0 and later.
+      Omit this flag on earlier versions of vLLM.
+      Leave this off on public endpoints.
+    args:
+      - "--trust-request-mm-kwargs"
 
 opt_in_features:
   - text_only
   - encoder_parallel
+  - paddleocr_pipeline
 
 variants:
   default:
     precision: bf16
     vram_minimum_gb: 2
+    supported_frontends: [python]
     description: "BF16 weights — small footprint, runs on most GPUs"
 
 compatible_strategies:
@@ -91,23 +107,14 @@ guide: |
   ## Prerequisites
 
   - Hardware: 1x GPU (small VRAM footprint)
-  - vLLM >= 0.11.1
+  - vLLM >= 0.20.0 with Transformers >= 5.5.1 in the server environment
 
   ### Install vLLM
 
   ```bash
   uv venv
   source .venv/bin/activate
-  uv pip install -U vllm
-  ```
-
-  ## Launch command
-
-  ```bash
-  vllm serve PaddlePaddle/PaddleOCR-VL-1.6 \
-    --max-num-batched-tokens 16384 \
-    --no-enable-prefix-caching \
-    --mm-processor-cache-gb 0
+  uv pip install -U vllm "transformers>=5.5.1"
   ```
 
   Tip: OCR workloads don't benefit much from prefix caching or image reuse, so disable
@@ -145,15 +152,25 @@ guide: |
   print(response.choices[0].message.content)
   ```
 
-  ## Offline Inference with PP-DocLayoutV3
+  ## Full-page parsing with PP-DocLayoutV3
 
-  Use separate venvs for `vllm` and `paddlepaddle` to avoid conflicts. The 1.6 pipeline
-  requires `paddleocr[doc-parser] >= 3.6.0` and `pipeline_version="v1.6"`, which
-  automatically uses [PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3)
-  for layout detection (PP-DocLayoutV2 belongs to the v1 pipeline). Pass
-  `vl_rec_api_model_name="PaddlePaddle/PaddleOCR-VL-1.6"` so the client matches the
-  model name the vLLM server exposes — otherwise it defaults to
-  `PaddleOCR-VL-1.6-0.9B` and fails with "The model PaddleOCR-VL-1.6-0.9B does not exist."
+  PaddleOCR sends image size limits in `mm_processor_kwargs` with each
+  region request. On vLLM 0.31.0 and later, enable
+  **Trust PaddleOCR request parameters (vLLM 0.31.0+)** for trusted clients
+  to add `--trust-request-mm-kwargs` and avoid HTTP 400 errors.
+  The version requirement applies only to this flag. Omit it on earlier
+  versions of vLLM.
+
+  Leave this option off on public endpoints. For local use, bind the
+  server to loopback. Leave **Text Only** off so the vision encoder can
+  process images.
+
+  Set `pipeline_version="v1.6"` to use the matching pipeline with
+  [PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3).
+  Set `vl_rec_api_model_name` to the model ID returned by `/v1/models`.
+
+  Install the optional client dependencies in a separate environment.
+  The following commands assume an NVIDIA GPU for layout detection.
 
   ```bash
   uv pip install paddlepaddle-gpu==3.2.1 --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/
