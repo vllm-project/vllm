@@ -55,10 +55,10 @@ class InProcessMetadataService:
         self.state = GlobalMetadataState()
         self.num_pages: dict[int, int] = {}
 
-    def initialize(self, rank, num_pages=0, role="worker"):
+    def initialize(self, rank, num_pages=0, role="worker", layout_fingerprint=None):
         if role == "worker":
             self.num_pages[rank] = num_pages
-            self.state.initialize_rank(rank, num_pages)
+            self.state.initialize_rank(rank, num_pages, layout_fingerprint)
 
     def reset(self):
         """Forget every stored key, as if the storage were empty."""
@@ -187,7 +187,9 @@ def _read_pages(worker, metadata, hashes) -> list[torch.Tensor]:
         for page in pages:
             f.seek(page * worker._bytes_per_page)
             raw = bytearray(f.read(worker._bytes_per_page))
-            out.append(torch.frombuffer(raw, dtype=worker._dtype).float())
+            out.append(
+                torch.frombuffer(raw, dtype=worker._kv_cache_layouts[0].dtype).float()
+            )
     return out
 
 

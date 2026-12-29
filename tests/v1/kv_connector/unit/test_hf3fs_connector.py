@@ -15,6 +15,8 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
     HF3FSKVConnectorStats,
+    _build_kv_cache_layouts,
+    _compute_kv_cache_layout_fingerprint,
     _ptrs_to_int64,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.hf3fs_mock_client import (
@@ -84,6 +86,22 @@ class TestHf3fsMockClient:
         assert torch.equal(tensor_write, tensor_read), (
             "Read tensor should match written tensor"
         )
+        client.close()
+
+    def test_batch_write_and_read_raw_uint8_page(self, tmp_path):
+        """Raw byte pages should round-trip without dtype reinterpretation."""
+        page_bytes = 176
+        path = str(tmp_path / "raw_page")
+        client = MockHf3fsClient(
+            path=path, size=page_bytes * 2, bytes_per_page=page_bytes, entries=2
+        )
+        tensor_write = torch.arange(page_bytes, dtype=torch.uint8)
+        tensor_read = torch.zeros_like(tensor_write)
+        event = _make_event()
+
+        assert client.batch_write([0], [tensor_write], event) == [page_bytes]
+        assert client.batch_read([0], [tensor_read]) == [page_bytes]
+        assert torch.equal(tensor_write, tensor_read)
         client.close()
 
     def test_batch_read_empty_file_returns_error(self, tmp_path):
@@ -501,3 +519,187 @@ def test_batched_scatter_large_cache_offset():
         layer.stride(),
     )
     assert torch.equal(layer[-1], source[0])
+
+
+# ---------------------------------------------------------------------------
+# KV-cache page layout
+# ---------------------------------------------------------------------------
+
+
+def test_build_layouts_supports_multiple_cache_shapes():
+    """Different model cache shapes share one page through separate regions."""
+    mla_cache = torch.empty((4, 1, 4, 8), dtype=torch.float16)
+    mla_cache_2 = torch.empty_like(mla_cache)
+    indexer_cache = torch.empty((4, 2, 4, 4), dtype=torch.float32)
+
+    layouts, page_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.0.mla": mla_cache,
+            "model.layers.1.mla": mla_cache_2,
+            "model.layers.0.indexer": indexer_cache,
+        },
+        num_blocks=4,
+        block_size=4,
+    )
+
+    assert len(layouts) == 2
+    mla_layout = next(
+        layout for layout in layouts if "model.layers.0.mla" in layout.layer_names
+    )
+    indexer_layout = next(
+        layout for layout in layouts if "model.layers.0.indexer" in layout.layer_names
+    )
+    assert mla_layout.layer_names == (
+        "model.layers.0.mla",
+        "model.layers.1.mla",
+    )
+    assert mla_layout.shape_per_page == (2, 1, 4, 8)
+    assert mla_layout.byte_offset == 0
+    assert mla_layout.byte_size == 2 * 1 * 4 * 8 * 2
+    assert indexer_layout.layer_names == ("model.layers.0.indexer",)
+    assert indexer_layout.shape_per_page == (1, 2, 4, 4)
+    assert indexer_layout.byte_offset == mla_layout.byte_size
+    assert indexer_layout.byte_size == 1 * 2 * 4 * 4 * 4
+    assert page_bytes == indexer_layout.byte_offset + indexer_layout.byte_size
+
+
+def test_build_layouts_preserves_shared_cache_page_size():
+    """Shared cache views retain the legacy per-layer page size."""
+    shared_cache = torch.empty((2, 1, 4, 8), dtype=torch.float16)
+
+    layouts, page_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.0": shared_cache,
+            "model.layers.1": shared_cache,
+        },
+        num_blocks=2,
+        block_size=4,
+    )
+
+    assert len(layouts) == 1
+    assert layouts[0].layer_names == ("model.layers.0", "model.layers.1")
+    assert layouts[0].shape_per_page == (2, 1, 4, 8)
+    assert layouts[0].byte_size == 2 * 1 * 4 * 8 * 2
+    assert page_bytes == 128
+
+
+def test_build_layouts_rejects_non_4d_cache():
+    with pytest.raises(ValueError, match=r"\[B, H, N, C\]"):
+        _build_kv_cache_layouts(
+            {"bad": torch.empty((2, 4, 8))}, num_blocks=2, block_size=4
+        )
+
+
+def test_build_layouts_are_stable_for_mixed_registration_order():
+    """Mixed layouts must keep the same page schema after worker restart."""
+    mla_a = torch.empty((4, 1, 4, 8), dtype=torch.float16)
+    mla_b = torch.empty_like(mla_a)
+    indexer = torch.empty((4, 2, 4, 4), dtype=torch.float32)
+
+    first, first_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.1.mla": mla_b,
+            "model.layers.0.indexer": indexer,
+            "model.layers.0.mla": mla_a,
+        },
+        num_blocks=4,
+        block_size=4,
+    )
+    second, second_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.0.mla": mla_a,
+            "model.layers.0.indexer": indexer,
+            "model.layers.1.mla": mla_b,
+        },
+        num_blocks=4,
+        block_size=4,
+    )
+
+    assert first_bytes == second_bytes
+    assert [layout.layer_names for layout in first] == [
+        layout.layer_names for layout in second
+    ]
+    assert [layout.byte_offset for layout in first] == [
+        layout.byte_offset for layout in second
+    ]
+    assert _compute_kv_cache_layout_fingerprint(first, first_bytes) == (
+        _compute_kv_cache_layout_fingerprint(second, second_bytes)
+    )
+
+
+@pytest.mark.parametrize("rows, tokens", [(3, 64), (4, 32), (2, 64), (8, 64)])
+def test_build_layouts_rejects_inconsistent_kernel_rows(rows, tokens):
+    with pytest.raises(ValueError, match="cannot group"):
+        _build_kv_cache_layouts(
+            {"mla": torch.empty((rows, 1, tokens, 8))},
+            num_blocks=2,
+            block_size=128,
+        )
+
+
+@pytest.mark.parametrize("kernel_size", [128, 64, 32])
+def test_hf3fs_manager_block_round_trip(kernel_size, dist_init, tmp_path, monkeypatch):
+    """A page holds every kernel row of a manager block, not just its first row."""
+    import atexit
+    from unittest.mock import patch
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CacheConfig, KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs import hf3fs_connector as hf
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    monkeypatch.setattr(hf, "Hf3fsClient", MockHf3fsClient)
+    monkeypatch.setattr(hf, "Hf3fsMetadataClient", MagicMock())
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(block_size=128),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HF3FSKVConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "hf3fs_storage_path": str(tmp_path),
+                "hf3fs_file_size": 4 * 1024 * 1024,
+                "hf3fs_client_numjobs": 1,
+                "hf3fs_max_device_buffer_count": 8,
+            },
+        ),
+    )
+    with patch("signal.signal"):
+        connector = hf.HF3FSKVConnector(
+            config, KVConnectorRole.WORKER, KVCacheConfig(10, [], [])
+        )
+    atexit.unregister(connector.close)
+    ratio = 128 // kernel_size
+    caches = {
+        # Leave padding between kernel rows and exercise a strided second layout.
+        "mla": torch.arange(10 * ratio, device="cuda", dtype=torch.float16)
+        .view(-1, 1, 1, 1)
+        .expand(-1, 1, kernel_size, 584)
+        .contiguous()[..., :576],
+        "indexer": torch.arange(10, device="cuda", dtype=torch.uint8)
+        .view(-1, 1, 1, 1)
+        .expand(-1, 128, 2, 16)
+        .contiguous()
+        .transpose(1, 2),
+    }
+    try:
+        connector.register_kv_caches(caches)
+        assert connector._bytes_per_page == 128 * (576 * 2 + 2 * 16)
+        pages = [
+            torch.empty(connector._bytes_per_page, device="cuda", dtype=torch.uint8)
+            for _ in range(2)
+        ]
+        expected = {}
+        for name, cache in caches.items():
+            blocks = cache.unflatten(0, (10, -1)).clone()
+            blocks[[7, 9]] = blocks[[3, 4]]
+            expected[name] = blocks.flatten(0, 1)
+        connector._gather_or_scatter_kv_caches([3, 4], pages, "gather")
+        connector._gather_or_scatter_kv_caches([7, 9], pages, "scatter")
+        for name, cache in caches.items():
+            assert torch.equal(cache, expected[name])
+        connector.shutdown()
+        assert not connector._async_manager._save_thread.is_alive()
+        assert not connector._async_manager._load_thread.is_alive()
+    finally:
+        connector.close()

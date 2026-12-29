@@ -88,10 +88,8 @@ vllm/distributed/eplb/eplb_state.py:unused-method:EplbState.from_mapping
 vllm/distributed/kv_events.py:unused-method:EventPublisherFactory.register_publisher
 vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py:unused-attribute:ExampleHiddenStatesConnector.num_hidden_states
 vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_connector.py:unused-attribute:AsyncOperationManager._save_event
-vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_connector.py:unused-attribute:HF3FSKVConnector._metadata_server_url
 vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_connector.py:unused-attribute:HF3FSKVConnector._model_config
 vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_connector.py:unused-variable:HF3FS_AVAILABLE
-vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/utils/gather_scatter_helper.py:unused-attribute:CopyBufferAllocator._shape
 vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/utils/hf3fs_mock_client.py:unused-variable:HF3FS_AVAILABLE
 vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/multi_process_adapter.py:unused-method:LMCacheMPWorkerAdapter.submit_retrieve_request
 vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/multi_process_adapter.py:unused-method:LMCacheMPWorkerAdapter.submit_store_request
