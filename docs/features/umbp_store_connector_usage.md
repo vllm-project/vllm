@@ -128,11 +128,11 @@ Set these options in `kv_connector_extra_config`:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `load_async` | `true` | Load in the background while the request waits. Models with Mamba-style or sparse-attention indexer layers always load asynchronously, since those layers read restored state before a synchronous load could have landed. |
-| `lookup_async` | `false` | Look up the pool off the scheduler thread; the request waits until the lookup completes. |
+| `lookup_async` | `false` | Look up the pool off the scheduler thread; the request waits until the lookup completes. Whether the pool still holds a local prefix hit is looked up together with it. A hit whose answer is not back when the request is scheduled is stored whole. With `false`, the residency of every prefix hit admitted in a step is checked in one lookup on the scheduler thread. |
 | `lookup_prefetch_limit` | `0` | With `--scheduling-policy shortest_prefill_first`, look up waiting requests the scheduler is about to order before admission reaches them, so they are ordered by their pool hit. At most this many such lookups are in flight; admission reuses their results. `0` disables it. |
 | `lookup_prefetch_ttl_s` | `2.0` | Maximum age, from submission, of a prefetched lookup admission loads from; older ones are looked up again, since an object can be evicted between lookup and load. |
 | `kv_event_max_objects` | `65536` | Maximum objects tracked for KV events. When full, new stored-object notifications are suppressed until tracked objects leave the pool. Storage and lookup continue normally. |
-| `enable_lookup` | `true` | Restore from the pool. With `false` the connector only stores. |
+| `enable_lookup` | `true` | Restore from the pool, and store a prefix hit only where the pool no longer holds it. With `false` the connector never queries the pool: it only stores, and stores every block. |
 | `save_decode_cache` | `false` | Also store blocks produced by decoding. Does not apply with `lazy_offload`. |
 | `lazy_offload` | `false` | Store reusable blocks selected from the GPU free queue instead of storing them eagerly after each forward step. The scan runs when that queue changes, and blocks already known to be in the pool are not looked up again until a later recheck. Lazy stores follow the GPU prefix cache, so they include blocks produced by decoding. A lookup that cannot reach the pool, or a failed lazy store, backs off instead of storing the window again. |
 | `lazy_offload_max_blocks` | derived | Maximum number of free-queue blocks examined by each lazy scan. |

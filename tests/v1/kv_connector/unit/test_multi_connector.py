@@ -14,6 +14,7 @@ import torch
 from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -51,12 +52,27 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+    OffloadingWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
 from vllm.v1.request import RequestStatus
@@ -364,6 +380,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         super().__init__(config, role, kv_cache_config)
         self.options = config.kv_transfer_config.kv_connector_extra_config
         self.loads = []
+        self.last_blocks: KVCacheBlocks | None = None
         self.lookups = []
         self.completions = KVConnectorTransferResults()
 
@@ -400,12 +417,15 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         return ()
 
     def get_external_cache_hit_sources(self, request, num_external_tokens):
-        return {CacheHitSource.DISK: num_external_tokens} if num_external_tokens else {}
+        source = self.options.get("source", CacheHitSource.DISK)
+        return {source: num_external_tokens} if num_external_tokens else {}
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        self.last_blocks = blocks
         self.loads.append(num_external_tokens)
 
     def update_state_after_alloc_for_range(self, request, blocks, load_range):
+        self.last_blocks = blocks
         self.loads.append(load_range)
 
     def get_transfer_results(self, finished_req_ids):
@@ -680,6 +700,277 @@ def test_range_assignments(options, local, adopted, expected):
         assert connector.get_external_cache_hit_sources(request, adopted) == {
             CacheHitSource.DISK: adopted
         }
+
+
+def _cpu_range_config(peer, cpu_index=0, **cpu_options):
+    config = _range_config([peer])
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].insert(
+        cpu_index,
+        {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 22, **cpu_options},
+        },
+    )
+    return config
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "cpu_index,local,peer_end,adopted,cpu_range,peer_load",
+    [
+        (0, 0, 128, 128, (0, 96), KVLoadRange(96, 128)),
+        (0, 16, 128, 112, (16, 96), KVLoadRange(96, 128)),
+        (0, 0, 128, 48, (0, 48), 0),
+        (0, 0, 128, 0, None, 0),
+        (1, 0, 128, 128, None, 128),
+        (1, 0, 32, 32, None, KVLoadRange(0, 32)),
+        (1, 0, 32, 96, (32, 96), KVLoadRange(0, 32)),
+        (1, 0, 16, 79, (16, 79), KVLoadRange(0, 16)),
+    ],
+)
+def test_cpu_offload_loads_only_assigned_blocks(
+    cpu_index, local, peer_end, adopted, cpu_range, peer_load
+):
+    """A CPU hit can be shortened or share the GPU table with another source."""
+    config = _cpu_range_config({"endpoint": peer_end}, cpu_index, blocks_per_chunk=2)
+    multi = MultiConnector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(_range_cache())
+    )
+    try:
+        cpu = multi.sub_connectors[cpu_index]
+        peer = multi.sub_connectors[1 - cpu_index]
+        assert isinstance(cpu, OffloadingConnector)
+        assert isinstance(peer, RangeTransport)
+        manager = cpu.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        request = create_request(num_tokens=160)
+        keys = [make_offload_key(h, 0) for h in request.block_hashes[1:6:2]]
+        positions = [32, 64, 96]
+        writer = ReqContext("writer")
+        trigger = StoreTrigger.ON_COMPUTE
+        manager.on_new_request(writer)
+        assert manager.prepare_store(keys, positions, writer, trigger=trigger)
+        manager.complete_store(keys, positions, writer, trigger=trigger)
+        manager.on_request_finished(writer)
+
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, local) == (
+            max(peer_end, 96) - local,
+            True,
+        )
+        ids = [8, 2, 5, 1, 7, 4, 3, 6]
+        blocks = KVCacheBlocks(([KVCacheBlock(i) for i in ids],))
+        multi.update_state_after_alloc(request, blocks, adopted)
+        assert peer.loads == [peer_load]
+        if cpu_range is not None:
+            start, end = cpu_range
+            sources = {CacheHitSource.HOST: end - start}
+            if peer_load:
+                sources[CacheHitSource.DISK] = peer_load.num_tokens
+            assert multi.get_external_cache_hit_sources(request, adopted) == sources
+        if adopted:
+            # A subsequent no-load update must preserve the original transfer.
+            multi.update_state_after_alloc(request, blocks, 0)
+        if cpu_range is None:
+            # A declined plan must release its pins even before step cleanup.
+            assert all(manager.is_evictable(key) for key in keys)
+        meta = multi.build_connector_meta(SchedulerOutput.make_empty())
+        cpu_meta = meta.metadata[cpu_index]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        if cpu_range is None:
+            assert not cpu_meta.load_jobs
+            return
+
+        start, end = cpu_range
+        ((job_id, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.block_indices == [start // 16]
+        assert job.dst_spec.block_ids.tolist() == ids[start // 16 : (end + 15) // 16]
+        for key, pos in zip(keys, positions):
+            assert manager.is_evictable(key) == (pos <= start or pos - 32 >= end)
+        report = OffloadingWorkerMetadata()
+        report.mark_completed(job_id)
+        cpu.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=report))
+        assert all(manager.is_evictable(key) for key in keys)
+    finally:
+        multi.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_tiering_supports_range_loads():
+    config = _cpu_range_config(
+        {"endpoint": 32},
+        spec_name="TieringOffloadingSpec",
+        # No secondary tiers so the scheduler can run without a worker mmap.
+        secondary_tiers=[],
+    )
+    multi = MultiConnector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(_range_cache())
+    )
+    try:
+        assert multi.sub_connectors[0].supports_load_range
+    finally:
+        multi.shutdown()
+
+
+@pytest.fixture
+def range_scheduler(request):
+    def prepare(*, cpu_index=0, sync_load_budget_bytes=0):
+        peer_first = cpu_index == 1
+        config = _cpu_range_config(
+            {
+                "lookup_responses": [0, 0, 32] if peer_first else [0, 0, 63],
+                "source": CacheHitSource.P2P,
+            },
+            cpu_index=cpu_index,
+            sync_load_budget_bytes=sync_load_budget_bytes,
+        )
+        scheduler = create_scheduler(config, num_blocks=5)
+        request.addfinalizer(scheduler.shutdown)
+
+        def prefill(length, prefix, *, complete_store):
+            seed = create_request(
+                num_tokens=length, common_prefix_len=prefix, max_tokens=1
+            )
+            scheduler.add_request(seed)
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, MultiKVConnectorMetadata)
+            cpu = meta.metadata[cpu_index]
+            assert isinstance(cpu, OffloadingConnectorMetadata)
+            ((job_id, job),) = cpu.store_jobs.items()
+            worker_meta = None
+            if complete_store:
+                done = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
+                worker_meta = MultiKVConnectorWorkerMetadata(
+                    (None, done) if cpu_index else (done, None)
+                )
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    [seed], kv_connector_worker_meta=worker_meta
+                ),
+            )
+            return job_id, job
+
+        prefix = 64 if peer_first else 32
+        prefill(prefix, prefix, complete_store=True)
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+        # Hold the CPU destinations so the peer gets the store's blocks first.
+        pool = scheduler.kv_cache_manager.block_pool
+        reserved = pool.get_new_blocks(2) if peer_first else []
+        store_id, store = prefill(32, 0, complete_store=False)
+        pool.free_blocks(reserved)
+
+        length = 64 if peer_first else 63
+        req = create_request(num_tokens=length, common_prefix_len=length)
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        multi = scheduler.connector
+        assert isinstance(multi, MultiConnector)
+        peer = multi.sub_connectors[1 - cpu_index]
+        assert isinstance(peer, RangeTransport)
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        cpu = meta.metadata[cpu_index]
+        assert isinstance(cpu, OffloadingConnectorMetadata)
+        (blocks,) = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+        assert peer.last_blocks is not None
+        assert peer.last_blocks.get_block_ids() == (blocks,)
+        return scheduler, req, output, peer, cpu, blocks, store_id, store
+
+    return prepare
+
+
+def _finish_range_load(scheduler, req, output, report, *, failed=False):
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [],
+            finished_recving={req.request_id},
+            failed_recving={req.request_id} if failed else None,
+            kv_connector_worker_meta=MultiKVConnectorWorkerMetadata((report, None)),
+        ),
+    )
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_split_load_flushes_peer_suffix_and_resumes(range_scheduler):
+    scheduler, req, output, peer, cpu, blocks, store_id, store = range_scheduler()
+    assert isinstance(store.src_spec, GPULoadStoreSpec)
+    assert set(store.src_spec.block_ids.tolist()) == set(blocks[2:])
+    assert cpu.jobs_to_flush == {store_id}
+    ((load_id, load),) = cpu.load_jobs.items()
+    assert isinstance(load.dst_spec, GPULoadStoreSpec)
+    assert load.dst_spec.block_ids.tolist() == blocks[:2]
+    assert peer.loads[-1] == KVLoadRange(32, 63)
+    assert output.kv_connector_metadata.pending_async_loads == {req.request_id: (0, 1)}
+    assert scheduler.connector.get_external_cache_hit_sources(req, 63) == {
+        CacheHitSource.HOST: 32,
+        CacheHitSource.P2P: 31,
+    }
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    report.mark_completed(load_id)
+    _finish_range_load(scheduler, req, output, report)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_split_load_flushes_store_reused_only_by_peer_prefix(
+    range_scheduler,
+):
+    _, _, _, peer, cpu, blocks, store_id, store = range_scheduler(cpu_index=1)
+    assert peer.loads[-1] == KVLoadRange(0, 32)
+    ((_, load),) = cpu.load_jobs.items()
+    assert isinstance(load.dst_spec, GPULoadStoreSpec)
+    assert load.dst_spec.block_ids.tolist() == blocks[2:]
+    assert isinstance(store.src_spec, GPULoadStoreSpec)
+    assert set(store.src_spec.block_ids.tolist()) == set(blocks[:2])
+    assert cpu.jobs_to_flush == {store_id}
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_sync_load_falls_back_to_async_peer(range_scheduler):
+    scheduler, req, output, peer, cpu, _, store_id, _ = range_scheduler(
+        sync_load_budget_bytes=1 << 20
+    )
+    assert not cpu.load_jobs
+    assert peer.loads[-1] == 63
+    assert output.kv_connector_metadata.pending_async_loads == {req.request_id: (1,)}
+    assert scheduler.connector.get_external_cache_hit_sources(req, 63) == {
+        CacheHitSource.P2P: 63
+    }
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    _finish_range_load(scheduler, req, output, report)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_abort_during_split_load_releases_blocks(range_scheduler):
+    scheduler, req, output, _, cpu, _, store_id, _ = range_scheduler()
+    (load_id,) = cpu.load_jobs
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    report.mark_completed(load_id)
+    scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    _finish_range_load(scheduler, req, output, report)
+    assert req.status == RequestStatus.FINISHED_ABORTED
+    assert req.request_id not in scheduler.requests
+    assert scheduler.reset_prefix_cache(reset_connector=False)
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_failure_releases_split_load_blocks(range_scheduler):
+    scheduler, req, output, _, cpu, _, store_id, _ = range_scheduler()
+    (load_id,) = cpu.load_jobs
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    report.mark_completed(load_id, success=False)
+    _finish_range_load(scheduler, req, output, report, failed=True)
+    assert req.status == RequestStatus.FINISHED_ERROR
+    assert req.request_id not in scheduler.requests
+    assert scheduler.reset_prefix_cache(reset_connector=False)
 
 
 @pytest.mark.cpu_test

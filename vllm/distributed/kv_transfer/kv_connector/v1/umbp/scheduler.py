@@ -152,6 +152,28 @@ class _PendingLookup:
     prefetched_at: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _HitResidencyLookup:
+    """Residency of a request's local prefix-hit blocks, looked up off the
+    scheduler thread together with its pool lookup (`lookup_async`)."""
+
+    request: Request
+    hit_tokens: int
+    # (group ID, block index) of each object, in lookup order
+    blocks: tuple[tuple[int, int], ...]
+    future: Future[Sequence[bool | None]]
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedStore:
+    """A prefill's storable block indices, before residency is known."""
+
+    request: Any
+    request_id: str
+    block_groups: tuple[list[int], ...]
+    block_ranges: dict[int, tuple[int, ...]]
+
+
 @dataclass(slots=True)
 class _EventObject:
     serial: int
@@ -274,7 +296,14 @@ class UMBPStoreConnectorScheduler:
                 "load_async=false is ignored"
             )
             self.load_async = True
+        # `enable_lookup=false`: never restore from the pool, and never ask it
+        # anything; every computed or prefix-hit block is stored.
         self.enable_lookup = bool(extra.get("enable_lookup", True))
+        # `lookup_async=true`: the scheduler thread never waits on a lookup the
+        # connector starts for a request. Pool lookups, and the residency of a
+        # local prefix hit, run on `umbp-lookup` threads; a request waits for
+        # its pool lookup, and a hit whose residency is not back by the time
+        # it is scheduled is stored whole.
         self.lookup_async = bool(extra.get("lookup_async", False))
         # Lookups started ahead of admission (see
         # lookahead_num_new_matched_tokens): at most this many in flight, and
@@ -376,6 +405,7 @@ class UMBPStoreConnectorScheduler:
             == 1
         )
         self._pending_lookups: dict[str, _PendingLookup] = {}
+        self._hit_residency_lookups: dict[str, _HitResidencyLookup] = {}
         self._lookup_executor = ThreadPoolExecutor(
             max_workers=int(extra.get("lookup_workers", 2)),
             thread_name_prefix="umbp-lookup",
@@ -506,6 +536,7 @@ class UMBPStoreConnectorScheduler:
                         self._lookup_all_ranks, context.object_keys
                     ),
                 )
+                self._submit_hit_residency(request, num_computed_tokens)
                 return None, False
         else:
             # A lookahead lookup in sync-lookup mode: waiting for it replaces
@@ -990,47 +1021,69 @@ class UMBPStoreConnectorScheduler:
             pending = self._pending_lookups.pop(request_id, None)
             if pending is not None:
                 pending.future.cancel()
+            self._drop_hit_residency(request_id)
+        staged_stores: list[tuple[_StagedStore, int, dict[int, set[int]] | None]] = []
         for request in scheduler_output.scheduled_new_reqs:
             load_plans = self._pending_loads.pop(request.req_id, [])
             self._load_specs.pop(request.req_id, None)
             if load_plans:
                 meta.load_requests[request.req_id] = load_plans
-            else:
-                tracker = self._tracker_for_request(request.req_id)
-                total_tokens = (
-                    request.num_computed_tokens
-                    + scheduler_output.num_scheduled_tokens[request.req_id]
-                )
-                tracked_request = self._requests.get(request.req_id)
-                selected_block_ids = tuple(
-                    request.block_ids[group_id]
-                    for group_id in (self.kv_cache_config.prefix_cacheable_group_ids)
-                )
-                store_plans = (
-                    None
-                    if (
-                        not self.store_enabled
-                        or self.lazy_offload
-                        or tracked_request is None
-                    )
-                    else self._store_plans(
-                        tracked_request,
-                        tracker,
-                        total_tokens,
-                        block_ids_override=selected_block_ids,
-                        skip_keys=reserved_store_keys,
-                    )
-                )
+                continue
+            tracker = self._tracker_for_request(request.req_id)
+            total_tokens = (
+                request.num_computed_tokens
+                + scheduler_output.num_scheduled_tokens[request.req_id]
+            )
+            tracked_request = self._requests.get(request.req_id)
+            if not self.store_enabled or self.lazy_offload or tracked_request is None:
+                self._drop_hit_residency(request.req_id)
                 logger.debug(
-                    "UMBP store planning request=%s tokens=%d plans=%d keys=%s",
+                    "UMBP store planning request=%s tokens=%d plans=0 keys=()",
                     request.req_id,
                     total_tokens,
-                    len(store_plans) if store_plans is not None else 0,
-                    tuple(store_plans.keys) if store_plans is not None else (),
                 )
-                if store_plans:
-                    meta.store_requests[request.req_id] = store_plans
-                    reserved_store_keys.update(store_plans.keys)
+                continue
+            staged = self._stage_store(
+                tracked_request,
+                tracker,
+                total_tokens,
+                block_ids_override=tuple(
+                    request.block_ids[group_id]
+                    for group_id in (self.kv_cache_config.prefix_cacheable_group_ids)
+                ),
+            )
+            # Blocks of a restored hit are checked as before. A local prefix
+            # hit is checked only while lookups are on: in this batch, or with
+            # `lookup_async` by the lookup that ran with its pool lookup.
+            restored = tracker.load_spec.external_tokens if tracker.load_spec else 0
+            local = request.num_computed_tokens if self.enable_lookup else 0
+            background = self._take_hit_residency(tracked_request, local)
+            if self.lookup_async and not restored:
+                staged_stores.append((staged, 0, background or {}))
+            else:
+                staged_stores.append((staged, max(restored, local), None))
+        resident_by_request = self._batched_hit_residency(
+            [(staged, hit_tokens) for staged, hit_tokens, _ in staged_stores]
+        )
+        for staged, _, background in staged_stores:
+            store_plans = self._plan_staged_store(
+                staged,
+                (
+                    background
+                    if background is not None
+                    else resident_by_request.get(staged.request_id, {})
+                ),
+                skip_keys=reserved_store_keys,
+            )
+            logger.debug(
+                "UMBP store planning request=%s plans=%d keys=%s",
+                staged.request_id,
+                len(store_plans),
+                tuple(store_plans.keys),
+            )
+            if store_plans:
+                meta.store_requests[staged.request_id] = store_plans
+                reserved_store_keys.update(store_plans.keys)
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -1661,11 +1714,38 @@ class UMBPStoreConnectorScheduler:
         block_ids_override: tuple[list[int], ...] | None = None,
         skip_keys: set[str] | None = None,
     ) -> BlockStoreBatch:
-        """Describe full blocks produced by a scheduled prefill."""
+        """Describe full blocks produced by a scheduled prefill. Blocks of a
+        restored hit are stored only if the pool no longer holds them."""
+        staged = self._stage_store(request, tracker, token_count, block_ids_override)
+        resident = (
+            self._restored_store_blocks(
+                staged.request,
+                staged.block_ranges,
+                tracker.load_spec.external_tokens,
+                staged.block_groups,
+            )
+            if tracker.load_spec is not None and self.codec is not None
+            else {}
+        )
+        return self._plan_staged_store(staged, resident, skip_keys)
+
+    def _stage_store(
+        self,
+        request: Any,
+        tracker: RequestTracker,
+        token_count: int,
+        block_ids_override: tuple[list[int], ...] | None = None,
+    ) -> _StagedStore:
+        """Advance the save watermark and pick the blocks a prefill stores."""
         request_id = getattr(request, "request_id", None) or request.req_id
-        if self.codec is None:
-            return BlockStoreBatch([], [], [], [], [], [], [], request_id)
         group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        block_groups = (
+            block_ids_override
+            if block_ids_override is not None
+            else tuple(request.block_ids[group_id] for group_id in group_ids)
+        )
+        if self.codec is None:
+            return _StagedStore(request, request_id, block_groups, {})
         # Scheduled speculative tokens are not yet verified and have no block
         # hash; a block is storable only once its hash exists.
         token_count = min(token_count, len(request.block_hashes) * self.hash_block_size)
@@ -1673,18 +1753,6 @@ class UMBPStoreConnectorScheduler:
         # Hash-aligned rather than block-aligned: a group with smaller blocks
         # than the largest must not wait for that group's block to fill.
         save_to = tracker.mark_saved(token_count, self.hash_block_size)
-        keys: list[str] = []
-        source_block_ids: list[int] = []
-        plan_group_ids: list[int] = []
-        block_hashes: list[bytes] = []
-        parent_block_hashes: list[bytes | None] = []
-        token_ids_by_block: list[tuple[int, ...]] = []
-        block_sizes: list[int] = []
-        block_groups = (
-            block_ids_override
-            if block_ids_override is not None
-            else tuple(request.block_ids[group_id] for group_id in group_ids)
-        )
         candidate_ranges = {
             group_id: range(
                 previous_saved_tokens // self.group_block_sizes[group_id],
@@ -1702,19 +1770,31 @@ class UMBPStoreConnectorScheduler:
             for group_id, indices in candidate_ranges.items()
             for mask in (self._store_mask(request, group_id, indices),)
         }
-        resident_blocks = (
-            self._restored_store_blocks(
-                request, block_ranges, tracker.load_spec.external_tokens, block_groups
-            )
-            if tracker.load_spec is not None
-            else {}
-        )
-        for group_id, block_ids in zip(group_ids, block_groups):
-            if group_id not in block_ranges:
+        return _StagedStore(request, request_id, block_groups, block_ranges)
+
+    def _plan_staged_store(
+        self,
+        staged: _StagedStore,
+        resident_blocks: Mapping[int, set[int]],
+        skip_keys: set[str] | None = None,
+    ) -> BlockStoreBatch:
+        """Describe the staged blocks, except those the pool still holds."""
+        request = staged.request
+        keys: list[str] = []
+        source_block_ids: list[int] = []
+        plan_group_ids: list[int] = []
+        block_hashes: list[bytes] = []
+        parent_block_hashes: list[bytes | None] = []
+        token_ids_by_block: list[tuple[int, ...]] = []
+        block_sizes: list[int] = []
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        for group_id, block_ids in zip(group_ids, staged.block_groups):
+            if group_id not in staged.block_ranges:
                 continue
+            assert self.codec is not None
             group_block_size = self.group_block_sizes[group_id]
             resident = resident_blocks.get(group_id, ())
-            for index in block_ranges[group_id]:
+            for index in staged.block_ranges[group_id]:
                 if block_ids[index] == NULL_BLOCK_ID or index in resident:
                     continue
                 token_end = (index + 1) * group_block_size
@@ -1751,18 +1831,148 @@ class UMBPStoreConnectorScheduler:
             parent_block_hashes,
             token_ids_by_block,
             block_sizes,
-            request_id,
+            staged.request_id,
         )
+
+    def _submit_hit_residency(self, request: Request, hit_tokens: int) -> None:
+        """Look up, off the scheduler thread, whether the pool still holds the
+        blocks of a request's local prefix hit (`lookup_async`)."""
+        if not self.store_enabled or self.lazy_offload or hit_tokens <= 0:
+            return
+        current = self._hit_residency_lookups.get(request.request_id)
+        if (
+            current is not None
+            and current.request is request
+            and current.hit_tokens == hit_tokens
+        ):
+            return
+        self._drop_hit_residency(request.request_id)
+        assert self.codec is not None
+        blocks = tuple(
+            (group_id, index)
+            for group_id in self.kv_cache_config.prefix_cacheable_group_ids
+            if group_id not in self._boundary_handoff_groups
+            for index in range(hit_tokens // self.group_block_sizes[group_id])
+        )
+        objects = [
+            _rank_keys(
+                self.codec,
+                self.topology,
+                self._object_hash_at_token_end(
+                    request.block_hashes,
+                    (index + 1) * self.group_block_sizes[group_id],
+                ),
+                group_id,
+            )
+            for group_id, index in blocks
+        ]
+        if objects:
+            self._hit_residency_lookups[request.request_id] = _HitResidencyLookup(
+                request,
+                hit_tokens,
+                blocks,
+                self._lookup_executor.submit(self._lookup_all_ranks, objects),
+            )
+
+    def _drop_hit_residency(self, request_id: str) -> None:
+        lookup = self._hit_residency_lookups.pop(request_id, None)
+        if lookup is not None:
+            lookup.future.cancel()
+
+    def _take_hit_residency(
+        self, request: Request, hit_tokens: int
+    ) -> dict[int, set[int]] | None:
+        """Resident local prefix-hit blocks per group, from a background
+        lookup of this hit that has completed; None without one."""
+        lookup = self._hit_residency_lookups.pop(request.request_id, None)
+        if lookup is None:
+            return None
+        if (
+            lookup.request is not request
+            or lookup.hit_tokens != hit_tokens
+            or not lookup.future.done()
+        ):
+            lookup.future.cancel()
+            return None
+        try:
+            hits = lookup.future.result()
+        except Exception as exc:
+            logger.debug("UMBP hit residency lookup failed: %s", exc)
+            return None
+        assert self.codec is not None
+        resident: dict[int, set[int]] = {}
+        offset = 0
+        for group_id, index in lookup.blocks:
+            ranks = self.codec.keys_per_object(self.topology, group_id)
+            if all(hits[offset : offset + ranks]):
+                resident.setdefault(group_id, set()).add(index)
+            offset += ranks
+        return resident
+
+    def _batched_hit_residency(
+        self, staged: Sequence[tuple[_StagedStore, int]]
+    ) -> dict[str, dict[int, set[int]]]:
+        """Resident prefix-hit blocks of every staged store, by request, from
+        one lookup: blocks of the first `hit_tokens` of each."""
+        if self.runtime is None:
+            return {}
+        candidates = [
+            (
+                stage,
+                self._hit_candidates(
+                    stage.request, stage.block_ranges, hit_tokens, stage.block_groups
+                ),
+            )
+            for stage, hit_tokens in staged
+            if hit_tokens and stage.block_ranges
+        ]
+        objects = [
+            object_keys
+            for stage, by_group in candidates
+            for object_keys in self._hit_objects(stage.request, by_group)
+        ]
+        if not objects:
+            return {}
+        try:
+            hits = self._lookup_all_ranks(objects)
+        except Exception as exc:
+            logger.debug("UMBP store residency check failed: %s", exc)
+            return {}
+        resident: dict[str, dict[int, set[int]]] = {}
+        offset = 0
+        for stage, by_group in candidates:
+            resident[stage.request_id], offset = self._resident_from_hits(
+                by_group, hits, offset
+            )
+        return resident
 
     def _restored_store_blocks(
         self,
         request: Any,
         block_ranges: Mapping[int, Sequence[int]],
-        restored_tokens: int,
+        hit_tokens: int,
         block_groups: tuple[list[int], ...],
     ) -> dict[int, set[int]]:
-        """Query residency before constructing plans for restored blocks."""
-        assert self.runtime is not None and self.codec is not None
+        """Query residency before constructing plans for prefix-hit blocks."""
+        by_group = self._hit_candidates(request, block_ranges, hit_tokens, block_groups)
+        objects = self._hit_objects(request, by_group)
+        if not objects:
+            return {}
+        try:
+            hits = self._lookup_all_ranks(objects)
+        except Exception as exc:
+            logger.debug("UMBP store residency check failed: %s", exc)
+            return {}
+        return self._resident_from_hits(by_group, hits, 0)[0]
+
+    def _hit_candidates(
+        self,
+        request: Any,
+        block_ranges: Mapping[int, Sequence[int]],
+        hit_tokens: int,
+        block_groups: tuple[list[int], ...],
+    ) -> dict[int, list[int]]:
+        """Staged block indices within the first `hit_tokens`, per group."""
         # block_ranges covers only positionally stored groups; block_groups
         # follows prefix_cacheable_group_ids.
         blocks_of = dict(
@@ -1772,16 +1982,21 @@ class UMBPStoreConnectorScheduler:
                 strict=True,
             )
         )
-        candidates = {
+        return {
             group_id: [
                 index
                 for index in indices
-                if index < restored_tokens // self.group_block_sizes[group_id]
+                if index < hit_tokens // self.group_block_sizes[group_id]
                 if blocks_of[group_id][index] != NULL_BLOCK_ID
             ]
             for group_id, indices in block_ranges.items()
         }
-        objects = [
+
+    def _hit_objects(
+        self, request: Any, by_group: Mapping[int, Sequence[int]]
+    ) -> list[tuple[str, ...]]:
+        assert self.runtime is not None and self.codec is not None
+        return [
             _rank_keys(
                 self.codec,
                 self.topology,
@@ -1790,19 +2005,21 @@ class UMBPStoreConnectorScheduler:
                 ),
                 group_id,
             )
-            for group_id, indices in candidates.items()
+            for group_id, indices in by_group.items()
             for index in indices
         ]
-        if not objects:
-            return {}
-        try:
-            hits = self._lookup_all_ranks(objects)
-        except Exception as exc:
-            logger.debug("UMBP store residency check failed: %s", exc)
-            return {}
-        offset = 0
+
+    def _resident_from_hits(
+        self,
+        by_group: Mapping[int, Sequence[int]],
+        hits: Sequence[bool | None],
+        offset: int,
+    ) -> tuple[dict[int, set[int]], int]:
+        """Blocks of `by_group` whose every rank key hit, reading `hits` from
+        `offset`; also the offset after them."""
+        assert self.codec is not None
         resident = {}
-        for group_id, indices in candidates.items():
+        for group_id, indices in by_group.items():
             ranks = self.codec.keys_per_object(self.topology, group_id)
             resident[group_id] = {
                 index
@@ -1812,7 +2029,7 @@ class UMBPStoreConnectorScheduler:
                 )
             }
             offset += len(indices) * ranks
-        return resident
+        return resident, offset
 
     def _store_mask(
         self,
@@ -1860,6 +2077,7 @@ class UMBPStoreConnectorScheduler:
         pending = self._pending_lookups.pop(request.request_id, None)
         if pending is not None:
             pending.future.cancel()
+        self._drop_hit_residency(request.request_id)
         if self.lazy_offload:
             self._register_lazy_prefix_chains(request, block_ids)
             self._request_trackers.pop(request.request_id, None)
@@ -2268,6 +2486,9 @@ class UMBPStoreConnectorScheduler:
         for pending in self._pending_lookups.values():
             pending.future.cancel()
         self._pending_lookups.clear()
+        for residency in self._hit_residency_lookups.values():
+            residency.future.cancel()
+        self._hit_residency_lookups.clear()
         self._load_specs.clear()
         self._pending_loads.clear()
         self._lazy_scan_pending = False
@@ -2291,5 +2512,6 @@ class UMBPStoreConnectorScheduler:
     def close(self) -> None:
         self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         self._pending_lookups.clear()
+        self._hit_residency_lookups.clear()
         if self.runtime is not None:
             self.runtime.close()
