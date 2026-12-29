@@ -278,20 +278,19 @@ def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
     assert runtime.forward_max_tokens == 256
 
 
-def _finalize_on_cpu(monkeypatch, experts):
-    """Run finalize_weights() on CPU: stub the AITER weight shuffles and the
-    fixed-slot config it imports, so only the capacity/runtime bookkeeping
-    under test runs."""
+def _finalize_on_cpu(monkeypatch, experts, shuffle=lambda data, *a, **k: data):
+    """Run finalize_weights() on CPU: stub the AITER weight shuffles (with
+    `shuffle`) and the fixed-slot config it imports."""
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_weight_a16w4",
-        lambda data, *a, **k: data,
+        shuffle,
         raising=False,
     )
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_scale_a16w4",
-        lambda data, *a, **k: data,
+        shuffle,
         raising=False,
     )
     monkeypatch.setattr(
@@ -311,6 +310,64 @@ def _finalize_on_cpu(monkeypatch, experts):
         sys.modules, "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config", cfg
     )
     experts.finalize_weights()
+
+
+@pytest.mark.cpu_test
+def test_finalize_weights_shuffles_every_update_in_place(monkeypatch):
+    """A weight update writes checkpoint-layout bytes back into the parameters,
+    so each finalize_weights() must shuffle them, at the cold-start addresses
+    that captured CUDA graphs read."""
+    experts = _make_experts(monkeypatch)
+    params = dict(experts.named_parameters())
+    shapes = {name: p.shape for name, p in params.items()}
+    addresses = {name: p.data_ptr() for name, p in params.items()}
+    for _ in range(2):
+        expected = {}
+        for name, p in params.items():
+            p.data = p.data.view(shapes[name]).random_(256)
+            expected[name] = p.data.flip(-1).flatten()
+        _finalize_on_cpu(monkeypatch, experts, lambda data, *a, **k: data.flip(-1))
+        for name, p in experts.named_parameters():
+            assert torch.equal(p.data.flatten(), expected[name]), name
+            assert p.data_ptr() == addresses[name], name
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("direct_reload", [False, True])
+def test_finalize_mega_moe_weights_shared_expert_lifecycle(monkeypatch, direct_reload):
+    """Under direct reload, shared_experts must stay attached so subsequent
+    reloads can refresh the fused shared-expert slot."""
+    experts = _make_experts(monkeypatch)
+    experts.fuse_shared_expert = True
+    load_calls: list[object] = []
+    finalize_calls = 0
+    monkeypatch.setattr(experts, "load_shared_expert", lambda se: load_calls.append(se))
+
+    def _count_finalize():
+        nonlocal finalize_calls
+        finalize_calls += 1
+
+    monkeypatch.setattr(experts, "finalize_weights", _count_finalize)
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.direct.reloads_directly",
+        lambda _model: direct_reload,
+    )
+
+    shared = torch.nn.Linear(4, 4)
+    block = torch.nn.Module()
+    block.experts = experts
+    block.shared_experts = shared
+
+    mega_moe_module.finalize_mega_moe_weights(block)
+    mega_moe_module.finalize_mega_moe_weights(block)
+
+    assert finalize_calls == 2
+    if direct_reload:
+        assert block.shared_experts is shared
+        assert load_calls == [shared, shared]
+    else:
+        assert block.shared_experts is None
+        assert load_calls == [shared]
 
 
 @pytest.mark.cpu_test

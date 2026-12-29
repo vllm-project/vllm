@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
 )
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -322,21 +322,27 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             weight_scale.data[slot].copy_(scale.view(torch.uint8))
 
     def finalize_weights(self) -> None:
+        """Shuffle the checkpoint-layout weights for the kernels; reruns after
+        every weight update."""
+        n = self.num_local_experts
+        for name, is_w13, k_dim in (
+            ("w13_weight", True, self.hidden_size),
+            ("w2_weight", False, self.intermediate_size),
+        ):
+            weight = getattr(self, name).data
+            replace_parameter(
+                self, name, rocm_aiter_ops.shuffle_weight_a16w4(weight, 16, is_w13)
+            )
+            scale = getattr(self, f"{name}_scale").data
+            replace_parameter(
+                self,
+                f"{name}_scale",
+                rocm_aiter_ops.shuffle_scale_a16w4(
+                    scale.view(-1, k_dim // 32), n, is_w13
+                ),
+            )
         if self._capacities:
             return
-        n = self.num_local_experts
-        self.w13_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
-            self.w13_weight.data, 16, True
-        )
-        self.w13_weight_scale.data = rocm_aiter_ops.shuffle_scale_a16w4(
-            self.w13_weight_scale.data.view(-1, self.hidden_size // 32), n, True
-        )
-        self.w2_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
-            self.w2_weight.data, 16, False
-        )
-        self.w2_weight_scale.data = rocm_aiter_ops.shuffle_scale_a16w4(
-            self.w2_weight_scale.data.view(-1, self.intermediate_size // 32), n, False
-        )
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             FIXED_SLOT_MAX_MTPR,
         )
@@ -647,10 +653,17 @@ DeepseekV4AiterMegaMoEExperts.weight_loader.supports_moe_loading = True  # type:
 
 
 def finalize_mega_moe_weights(model: nn.Module) -> None:
+    from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+    keep_shared = reloads_directly(model)
     for module in list(model.modules()):
         experts = getattr(module, "experts", None)
         if isinstance(experts, DeepseekV4AiterMegaMoEExperts):
-            if experts.fuse_shared_expert:
+            if (
+                experts.fuse_shared_expert
+                and getattr(module, "shared_experts", None) is not None
+            ):
                 experts.load_shared_expert(module.shared_experts)
-                module.shared_experts = None
+                if not keep_shared:
+                    module.shared_experts = None
             experts.finalize_weights()
