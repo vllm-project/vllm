@@ -108,6 +108,7 @@ pub(crate) struct LoadedLora {
     pub lora_path: String,
     pub base_model_name: Option<String>,
     pub is_3d_lora_weight: bool,
+    pub lora_version: Option<String>,
 }
 
 impl LoadedLora {
@@ -120,6 +121,7 @@ impl LoadedLora {
             base_model_name: self.base_model_name.clone(),
             load_inplace: false,
             is_3d_lora_weight: self.is_3d_lora_weight,
+            lora_version: self.lora_version.clone(),
         }
     }
 }
@@ -358,6 +360,7 @@ impl LoraManager {
         base_model_names: &[String],
         mut module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         let allowed_prefixes = runtime_lora_allowed_path_prefixes();
         if let Some(canonical_path) =
@@ -365,7 +368,14 @@ impl LoraManager {
         {
             module.path = canonical_path;
         }
-        self.register(engine_core_client, base_model_names, module, load_inplace).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module,
+            load_inplace,
+            lora_version,
+        )
+        .await
     }
 
     /// Load an operator-configured adapter (`--lora-modules`). Unlike the
@@ -377,7 +387,14 @@ impl LoraManager {
         base_model_names: &[String],
         module: &LoraModulePath,
     ) -> Result<LoadedLora, LoadLoraError> {
-        self.register(engine_core_client, base_model_names, module.clone(), false).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module.clone(),
+            false,
+            None,
+        )
+        .await
     }
 
     async fn register(
@@ -386,6 +403,7 @@ impl LoraManager {
         base_model_names: &[String],
         module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         check_lora_module(base_model_names, &module)?;
         let LoraModulePath {
@@ -427,6 +445,7 @@ impl LoraManager {
             lora_path,
             base_model_name,
             is_3d_lora_weight,
+            lora_version,
         };
         drop(adapters);
 
@@ -503,6 +522,7 @@ impl LoraManager {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -536,6 +556,7 @@ mod tests {
                 lora_path: "org/adapter-a".to_string(),
                 base_model_name: None,
                 is_3d_lora_weight: false,
+                lora_version: None,
             },
         );
         let base = ServedModelNames::new(vec!["base".to_string()]).with_accept_any(true);
@@ -568,6 +589,7 @@ mod tests {
                     lora_path: format!("org/{lora_name}"),
                     base_model_name: None,
                     is_3d_lora_weight: false,
+                    lora_version: None,
                 },
             );
         }
@@ -611,10 +633,10 @@ mod tests {
 
     #[test]
     fn lora_path_rejects_local_paths_without_prefixes() {
-        assert!(validate_lora_path_access("/tmp/adapter-a", None).is_err());
-        assert!(validate_lora_path_access("./adapter-a", None).is_err());
-        assert!(validate_lora_path_access("~/adapter-a", None).is_err());
-        assert!(validate_lora_path_access("subdir/../../../etc/sensitive", None).is_err());
+        validate_lora_path_access("/tmp/adapter-a", None).unwrap_err();
+        validate_lora_path_access("./adapter-a", None).unwrap_err();
+        validate_lora_path_access("~/adapter-a", None).unwrap_err();
+        validate_lora_path_access("subdir/../../../etc/sensitive", None).unwrap_err();
     }
 
     #[test]
@@ -624,9 +646,7 @@ mod tests {
         let adapter = root.join("adapter-a");
         fs::create_dir_all(&adapter).expect("create relative adapter dir");
 
-        assert!(
-            validate_lora_path_access(adapter.to_str().expect("utf-8 temp path"), None).is_err()
-        );
+        validate_lora_path_access(adapter.to_str().expect("utf-8 temp path"), None).unwrap_err();
 
         fs::remove_dir_all(root).ok();
     }
@@ -667,8 +687,9 @@ mod tests {
         let error =
             validate_lora_path_access(missing.to_str().expect("utf-8 temp path"), Some(&prefixes))
                 .expect_err("missing adapter path should be rejected");
-        assert!(
-            matches!(&error, LoraPathAccessError::NotFound { lora_path } if *lora_path == missing.to_str().unwrap()),
+        assert_matches!(
+            &error,
+            LoraPathAccessError::NotFound { lora_path } if *lora_path == missing.to_str().unwrap(),
             "{error:?}"
         );
 
@@ -685,10 +706,8 @@ mod tests {
 
         let escaped = allowed.join("../private/adapter-a");
         let prefixes = [allowed];
-        assert!(
-            validate_lora_path_access(escaped.to_str().expect("utf-8 temp path"), Some(&prefixes))
-                .is_err()
-        );
+        validate_lora_path_access(escaped.to_str().expect("utf-8 temp path"), Some(&prefixes))
+            .unwrap_err();
 
         fs::remove_dir_all(root).ok();
     }
