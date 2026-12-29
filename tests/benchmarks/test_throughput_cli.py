@@ -22,6 +22,7 @@ from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
+from tokenizers.processors import TemplateProcessing
 from transformers import (
     AutoTokenizer,
     GPT2Config,
@@ -177,6 +178,7 @@ def test_hf_throughput_cli_tokenizer_without_pad_token(
     ]
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+    assert "Total num prompt tokens:  9\n" in result.stdout
     assert json.loads(results.read_text(encoding="utf-8"))["num_requests"] == 2
 
 
@@ -185,10 +187,18 @@ def test_bench_throughput_hf_counts_all_generated_sequences(
     tmp_path, eos_token_id, output_tokens
 ):
     vocab = {"[PAD]": 0, "[UNK]": 1, **{f"word{i}": i + 2 for i in range(62)}}
+    vocab["[BOS]"] = len(vocab)
     backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
     backend.pre_tokenizer = Whitespace()
+    # RandomDataset reserves one of the eight prompt tokens for the tokenizer.
+    backend.post_processor = TemplateProcessing(
+        single="[BOS] $A", special_tokens=[("[BOS]", vocab["[BOS]"])]
+    )
     TokenizersBackend(
-        tokenizer_object=backend, pad_token="[PAD]", unk_token="[UNK]"
+        tokenizer_object=backend,
+        pad_token="[PAD]",
+        unk_token="[UNK]",
+        bos_token="[BOS]",
     ).save_pretrained(tmp_path)
     config = GPT2Config(
         vocab_size=len(vocab),
@@ -197,7 +207,7 @@ def test_bench_throughput_hf_counts_all_generated_sequences(
         n_head=1,
         n_layer=1,
         pad_token_id=0,
-        bos_token_id=None,
+        bos_token_id=vocab["[BOS]"],
         eos_token_id=eos_token_id,
     )
     model = GPT2LMHeadModel(config)
@@ -250,6 +260,7 @@ def test_bench_throughput_hf_counts_all_generated_sequences(
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+    assert "Total num prompt tokens:  16\n" in result.stdout
     assert f"Total num output tokens:  {output_tokens}\n" in result.stdout
     assert json.loads(output_path.read_text())["total_num_tokens"] == 16 + output_tokens
 

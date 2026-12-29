@@ -417,7 +417,7 @@ def run_hf(
     dtype: torch.dtype | None = torch.float16,
     enable_torch_compile: bool = False,
     warmup_requests: list[SampleRequest] | None = None,
-) -> tuple[float, int]:
+) -> tuple[float, tuple[int, int]]:
     assert isinstance(tokenizer, PreTrainedTokenizerBase), (
         "the hf backend only supports HF tokenizers"
     )
@@ -465,9 +465,10 @@ def _run_hf_requests(
     n: int,
     max_batch_size: int,
     disable_detokenize: bool,
-) -> tuple[float, int]:
+) -> tuple[float, tuple[int, int]]:
     eos = llm.generation_config.eos_token_id
     eos_token_ids: set[int] = {eos} if isinstance(eos, int) else set(eos or ())
+    prompt_tokens = 0
     output_tokens = 0
     accounting_time = 0.0
     pbar = tqdm(total=len(requests))
@@ -523,6 +524,8 @@ def _run_hf_requests(
 
         # Keep reporting work outside the measured throughput.
         accounting_start = time.perf_counter()
+        # Count tokenizer-added special tokens but not batch padding.
+        prompt_tokens += int(inputs.attention_mask.sum().item())
         prompt_width = inputs.input_ids.shape[1]
         if not eos_token_ids:
             output_tokens += sequences.shape[0] * (sequences.shape[1] - prompt_width)
@@ -543,7 +546,7 @@ def _run_hf_requests(
         max_output_len = 0
     pbar.close()
     end = time.perf_counter()
-    return end - start - accounting_time, output_tokens
+    return end - start - accounting_time, (prompt_tokens, output_tokens)
 
 
 def save_to_pytorch_benchmark_format(
@@ -1090,7 +1093,7 @@ def main(args: argparse.Namespace):
     requests = get_requests(args, tokenizer)
     is_multi_modal = any(request.multi_modal_data is not None for request in requests)
     request_outputs: list[RequestOutput] | None = None
-    hf_output_tokens: int | None = None
+    hf_token_counts: tuple[int, int] | None = None
     if args.backend == "vllm":
         if args.async_engine:
             elapsed_time = uvloop.run(
@@ -1117,7 +1120,7 @@ def main(args: argparse.Namespace):
         assert args.tensor_parallel_size == 1
         if args.profile:
             raise NotImplementedError("Profiling not implemented yet for backend='hf'.")
-        elapsed_time, hf_output_tokens = run_hf(
+        elapsed_time, hf_token_counts = run_hf(
             requests,
             args.model,
             tokenizer,
@@ -1158,13 +1161,11 @@ def main(args: argparse.Namespace):
                 for o in ro.outputs
                 if o is not None and o.token_ids is not None
             )
+    elif hf_token_counts is not None:
+        total_prompt_tokens, total_output_tokens = hf_token_counts
     else:
         total_prompt_tokens = sum(r.prompt_len for r in requests)
-        total_output_tokens = (
-            hf_output_tokens
-            if hf_output_tokens is not None
-            else sum(r.expected_output_len for r in requests)
-        )
+        total_output_tokens = sum(r.expected_output_len for r in requests)
     total_num_tokens = total_prompt_tokens + total_output_tokens
 
     if is_multi_modal and args.backend != "vllm-chat":

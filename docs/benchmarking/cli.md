@@ -938,6 +938,9 @@ With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
 attention mask is passed to the model. If the tokenizer has no padding token,
 the benchmark uses its end-of-sequence token for padding.
 
+The HF benchmark counts each prompt once, even with `--n` greater than one.
+Prompt counts include special tokens added by the tokenizer and exclude batch padding.
+
 With `--backend hf`, output token counts include every sequence generated for
 each prompt with `--n`. The count includes the end-of-sequence token and excludes
 batch padding after it.
