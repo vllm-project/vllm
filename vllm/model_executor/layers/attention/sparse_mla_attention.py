@@ -762,7 +762,7 @@ def _scatter_topk_kernel(
     BLOCK_TOPK: tl.constexpr,
     BLOCK_WORDS: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     row_ptr = mask_ptr + row_idx * mask_row_stride
     word_offsets = tl.arange(0, BLOCK_WORDS)
     tl.store(
@@ -776,7 +776,7 @@ def _scatter_topk_kernel(
     q_start = tl.load(cu_q_lens_ptr + req_idx)
     q_len = tl.load(cu_q_lens_ptr + req_idx + 1) - q_start
     if q_local < q_len:
-        src_row = q_start + q_local
+        src_row = q_start.to(tl.int64) + q_local
         offsets = tl.arange(0, BLOCK_TOPK)
         in_range = offsets < num_topk
         indices = tl.load(
@@ -802,7 +802,7 @@ def _scatter_topk_single_req_kernel(
     BLOCK_TOPK: tl.constexpr,
     BLOCK_WORDS: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     row_ptr = mask_ptr + row_idx * mask_row_stride
     word_offsets = tl.arange(0, BLOCK_WORDS)
     tl.store(
