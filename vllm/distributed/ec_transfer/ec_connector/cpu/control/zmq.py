@@ -96,6 +96,7 @@ class ZmqClientTransport:
         self._ctx.setsockopt(zmq.HEARTBEAT_TIMEOUT, _HEARTBEAT_TIMEOUT_MS)
         self._ctx.setsockopt(zmq.HEARTBEAT_TTL, _HEARTBEAT_TTL_MS)
         self._connections: dict[PeerAddr, ZmqClientConnection] = {}
+        self._monitor_sequence = 0
 
     def connect(self, addr: PeerAddr) -> ZmqClientConnection:
         """Return the existing connection for addr, or create a new one."""
@@ -111,9 +112,13 @@ class ZmqClientTransport:
             bind=False,
         )
 
-        monitor_addr = f"inproc://ec-peer-mon-{host}-{port}"
+        # libzmq's reaper may still hold the old endpoint when we reconnect.
+        self._monitor_sequence += 1
+        monitor_addr = f"inproc://ec-peer-mon-{self._monitor_sequence}"
         dealer.monitor(monitor_addr, zmq.EVENT_DISCONNECTED)
         monitor = self._ctx.socket(zmq.PAIR)
+        # Only engine steps drain events, and the engine can be idle for hours.
+        monitor.setsockopt(zmq.RCVHWM, 0)
         monitor.connect(monitor_addr)
 
         conn = ZmqClientConnection(dealer=dealer, monitor=monitor)

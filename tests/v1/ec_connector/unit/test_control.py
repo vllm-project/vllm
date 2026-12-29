@@ -271,6 +271,23 @@ def test_zmq_client_transport_remove_returns_none_for_unknown_addr():
     assert transport.remove(("ghost", 0)) is None
 
 
+@pytest.mark.cpu_test
+def test_zmq_client_transport_reconnect_uses_new_monitor_endpoint(unused_tcp_port):
+    transport = ZmqClientTransport()
+    addr = ("127.0.0.1", unused_tcp_port)
+    try:
+        first = transport.connect(addr)
+        assert first.monitor is not None
+        first_endpoint = first.monitor.getsockopt(zmq.LAST_ENDPOINT)
+        transport.remove(addr)
+
+        second = transport.connect(addr)
+        assert second.monitor is not None
+        assert second.monitor.getsockopt(zmq.LAST_ENDPOINT) != first_endpoint
+    finally:
+        transport.close()
+
+
 @patch("vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq.make_zmq_socket")
 @patch("vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq.make_zmq_path")
 @patch("vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq.zmq.Context")
