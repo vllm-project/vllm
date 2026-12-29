@@ -77,6 +77,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        index_topk: int | None = None,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -86,7 +87,7 @@ class PCPManager:
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
-        self.index_topk: int | None = None
+        self.index_topk = index_topk
         self._sparse_plan: (
             tuple[tuple[bytes, bytes, bytes], list[list[QuerySegment]]] | None
         ) = None
@@ -855,7 +856,14 @@ def maybe_build_pcp_manager(
     dcp_size = parallel_config.max_dcp_size
     dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
-    manager = cls(
+    hf_config = vllm_config.model_config.hf_text_config
+    # Compressed layers count keys in a different unit than query positions.
+    index_topk = (
+        None
+        if get_compress_ratios(hf_config)
+        else getattr(hf_config, "index_topk", None)
+    )
+    return cls(
         pcp_world_size=pcp_size,
         pcp_rank=pcp_rank,
         device=device,
@@ -868,10 +876,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        index_topk=index_topk,
     )
-    hf_config = vllm_config.model_config.hf_text_config
-    # Compressed layers count keys in a different unit than query positions.
-    index_topk = getattr(hf_config, "index_topk", None)
-    if index_topk and not get_compress_ratios(hf_config):
-        manager.index_topk = index_topk
-    return manager

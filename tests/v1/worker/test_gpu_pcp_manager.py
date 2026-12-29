@@ -618,8 +618,8 @@ def test_sparse_pcp_balances_visible_keys(total, requests, prefix, dcp):
             max_num_reqs=requests,
             max_num_tokens=total,
             dcp_world_size=dcp,
+            index_topk=2048,
         )
-        manager.index_topk = 2048
         peak = manager.get_num_tokens_for_dispatch(
             batch.num_scheduled_tokens,
             batch.is_prefilling_np,
@@ -654,8 +654,8 @@ def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
         device=torch.device("cpu"),
         shard_decode_requests=True,
         max_num_reqs=8,
+        index_topk=2048,
     )
-    manager.index_topk = 2048
     # The long prefills need complementary pairs only on the first step.
     scheduled = np.array([1, 512, 4096, 4096], dtype=np.int32)
     prefilling = np.array([False, True, True, True])
