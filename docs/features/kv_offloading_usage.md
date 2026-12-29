@@ -23,6 +23,27 @@ flowchart LR
     CPU <--> SN["..."]
 ```
 
+## Loading a prefix from CPU and another connector
+
+`OffloadingConnector` can share a load with another range-capable connector
+when it covers all KV cache groups and each uses `FullAttentionManager`.
+This includes both `CPUOffloadingSpec` and `TieringOffloadingSpec`. Enable
+[piecewise prefix loading](disagg_prefill.md#piecewise-prefix-loading-with-multiconnector)
+by setting `"load_policy": "range_aware"` in the parent `MultiConnector`'s
+`kv_connector_extra_config`. List `OffloadingConnector` first to prefer the CPU
+cache.
+
+For example, suppose the GPU already holds blocks 0–1, the CPU cache covers
+blocks 0–7, and the next connector can supply blocks 0–9. The CPU restores
+blocks 2–7 and the next connector loads blocks 8–9. Both transfers use the
+same GPU block table. With asynchronous loads, decoding waits for both.
+
+Both connectors must support range loading and agree on synchronous or
+asynchronous loading. Leave `sync_load_budget_bytes` at its default of `0`
+when pairing CPU offload with an asynchronous source. If the two sources
+cannot share the load, `range_aware` selects the longest single-source hit.
+Without `load_policy`, the first connector with a hit serves the load.
+
 ## Per-request load control
 
 Individual requests can cap how many tokens are loaded from offloaded storage
@@ -204,7 +225,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. `FSOffloadingSpec` rejects a nonzero value at startup, because a failed file read in the same step would stop the engine. Other specs treat it as `0` for models with Mamba layers (e.g. Qwen3.5). |
 | `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. A sliding-window or chunked-local attention chunk lists the hashes of the blocks after its last null page (a block that was behind the window when the chunk was stored), with the per-block `block_size` and an empty `token_ids`. A promoted chunk stays self-describing while the metadata captured at its store is kept; a chunk with no captured store keeps the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
-| `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
+| `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP and DCP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
 
 ## Canonical Layout
 
@@ -214,7 +235,7 @@ With `"canonical_layout": true`, workers instead convert their local pages into 
 
 Having a single, well-defined representation enables several things:
 
-- **Sharing across tensor-parallel sizes.** Engines with different TP sizes, such as a TP=2 prefiller and a TP=4 decoder, read and write the same canonical pages, so secondary tiers (FS, object store, P2P) store them under one shared namespace.
+- **Sharing across tensor-parallel and decode-context-parallel sizes.** Engines with different TP or DCP sizes that use the same logical offloaded block size (`block_size * dcp_size`), such as a TP=2 prefiller (`block_size=32`) and a TP=4, DCP=2 decoder (`block_size=16`), read and write the same canonical pages, so secondary tiers (FS, object store, P2P) store them under one shared namespace.
 - **One copy of replicated KV.** For models where ranks hold identical KV bytes (for example MLA, or GQA with fewer KV heads than TP ranks), the ranks take turns storing each block, so the CPU tier holds one copy instead of one per rank.
 - **A well-defined storage format.** The byte layout of an offloaded block is fixed by a format version rather than by the writer's runtime configuration.
 
@@ -237,9 +258,10 @@ Enable it on **every** instance that shares a secondary tier. The canonical form
 
 Requirements and limitations:
 
-- Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
-- Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
-- Packed cross-layer KV cache layouts are supported when each layer occupies one contiguous byte span per block (such as `BLHNC` and `BLNHC`); layouts that split a layer across multiple spans (such as multi-head `BHLNC` or `LHBNC`) are rejected at startup. Non-MLA single-head `BHLNC` falls back to opaque storage, so it is rejected only for parallelism-agnostic namespaces (while non-certifiable sibling setups store it opaque, and single-head MLA passes). Packed layouts use their own canonical format identity (`v2-blhnc` / `v2-blnhc`), separate from `LBNHC` / `LBHNC`.
+- Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported; sparse-attention indexer caches (e.g., DeepSeek-V3.2 DSA) are portable across TP sizes at `DCP=1` only.
+- Tensor parallelism and decode context parallelism (DCP) only: pipeline parallelism and prefill context parallelism (PCP) are not supported, and the offload workers must be exactly the TP group. Under DCP, each offloaded block covers `block_size * dcp_size` tokens, `cp_kv_cache_interleave_size` must divide the per-worker GPU `block_size`, and `dcp_size` must divide the KV replication factor across TP (`max(1, tp_size // total_num_kv_heads) % dcp_size == 0` for GQA/MQA, i.e., `tp_size` must be a multiple of `total_num_kv_heads` when `dcp_size > 1`; `tp_size % dcp_size == 0` for MLA).
+- Format version upgrades: DCP portability bumped the canonical format from `v2` to `v3` (`v3-nhd` / `v3-hnd`). Because the format version is hashed into the storage namespace, existing `v2` canonical secondary-tier caches are isolated and start cold once after upgrading (direct-layout caches are unaffected).
+- Packed cross-layer KV cache layouts are supported when each layer occupies one contiguous byte span per block (such as `BLHNC` and `BLNHC`); layouts that split a layer across multiple spans (such as multi-head `BHLNC` or `LHBNC`) are rejected at startup. Non-MLA single-head `BHLNC` falls back to opaque storage, so it is rejected only for parallelism-agnostic namespaces (while non-certifiable sibling setups store it opaque, and single-head MLA passes). Packed layouts use their own canonical format identity (`v3-blhnc` / `v3-blnhc`), separate from `LBNHC` / `LBHNC`.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
 - If `FSOffloadingSpec` wrote blocks with `canonical_layout: true` before it was rejected, give the `fs` tier a fresh `root_dir`. Those files hold a single worker's KV under canonical names, and the `fs` tier skips storing blocks whose files already exist.
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
