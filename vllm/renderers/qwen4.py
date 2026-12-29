@@ -9,8 +9,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
@@ -74,6 +72,12 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # The native encoder emits IM_END even without a generation prompt.
+        return False
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
@@ -128,12 +132,10 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages = _reorder_tool_results(messages)
-        conversation, mm_data, mm_uuids = parse_chat_messages(
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
             messages,
-            self.model_config,
+            params,
             content_format="openai",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
             # The native encoder tokenizes each tool-result part separately;
             # Jinja-oriented joining changes its token IDs.
             normalize_for_jinja=False,
@@ -151,12 +153,10 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages = _reorder_tool_results(messages)
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
             messages,
-            self.model_config,
+            params,
             content_format="openai",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
             # The native encoder tokenizes each tool-result part separately;
             # Jinja-oriented joining changes its token IDs.
             normalize_for_jinja=False,
