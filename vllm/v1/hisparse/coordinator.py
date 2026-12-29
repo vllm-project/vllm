@@ -767,11 +767,9 @@ class HiSparseCoordinator:
         pages = pages[: max(spare, 0) // num_managers]
         if not pages:
             return []
-        blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
-        for slot, manager in enumerate(self.device_managers):
-            revived = manager.revive_device_pages(
-                request_id, pages, blocks[slot::num_managers]
-            )
+        for manager in self.device_managers:
+            blocks = self.gpu_pool.get_new_blocks(len(pages), manager.kv_cache_group_id)
+            revived = manager.revive_device_pages(request_id, pages, blocks)
             assert len(revived) == len(pages), f"Cannot promote pages of {request_id}"
         state.stale_pages.update(
             page_idx for page_idx in pages if page_idx < state.synced_pages
