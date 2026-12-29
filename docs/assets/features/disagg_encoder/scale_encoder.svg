@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1000" height="332" viewBox="0 0 1000 332" role="img" aria-labelledby="title desc">
+  <title id="title">Scaling encoding capacity as image traffic grows</title>
+  <desc id="desc">On the left, two colocated replicas grow to three. On the right,
+    only the encoder pool grows from two to three. Three prefill workers and one
+    decode worker stay in place. Blue marks the new capacity.</desc>
+  <defs>
+    <g id="replica">
+      <rect width="420" height="52" rx="10" stroke="inherit"/>
+      <path d="M120 26h36m-7-7 7 7-7 7m109-7h36m-7-7 7 7-7 7"
+            fill="none" stroke="currentColor" opacity=".65" stroke-width="2"/>
+      <g fill="currentColor" stroke="none">
+        <text x="70" y="33">Encode</text>
+        <text x="210" y="33">Prefill</text>
+        <text x="350" y="33">Decode</text>
+      </g>
+    </g>
+    <rect id="worker" width="130" height="52" rx="10"/>
+    <g id="row">
+      <use xlink:href="#worker"/>
+      <use xlink:href="#worker" x="145"/>
+      <text x="65" y="33" fill="#34445c" stroke="none">Encode</text>
+      <text x="210" y="33" fill="#34445c" stroke="none">Prefill</text>
+    </g>
+  </defs>
+  <rect width="1000" height="332" rx="16" fill="#fff"/>
+  <path d="M500 28v222" stroke="#d6dfea" stroke-width="1.5"/>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle">
+    <g font-size="25" font-weight="700" fill="#172942">
+      <text x="250" y="44">Colocated replicas</text>
+      <text x="750" y="44">Independent pools</text>
+    </g>
+    <g font-size="19" fill="#455872">
+      <text x="250" y="74">Add one complete replica</text>
+      <text x="750" y="74">Add one encoder</text>
+    </g>
+    <g font-size="20" font-weight="600">
+      <g fill="#eff4fa" stroke="#cbd7e6" color="#34445c">
+        <use xlink:href="#replica" x="40" y="96"/>
+        <use xlink:href="#replica" x="40" y="160"/>
+        <use xlink:href="#row" x="540" y="96"/>
+        <use xlink:href="#row" x="540" y="160"/>
+        <use xlink:href="#worker" x="830" y="96"/>
+        <use xlink:href="#worker" x="685" y="224"/>
+      </g>
+      <text x="895" y="129" fill="#34445c">Decode</text>
+      <text x="750" y="257" fill="#34445c">Prefill</text>
+      <g fill="#1762cc" color="#fff">
+        <use xlink:href="#replica" x="40" y="224"/>
+        <use xlink:href="#worker" x="540" y="224"/>
+      </g>
+      <text x="605" y="257" fill="#fff">Encode</text>
+    </g>
+    <g font-size="17" text-anchor="start" fill="#455872">
+      <rect x="384" y="298" width="16" height="16" rx="4" fill="#eff4fa" stroke="#cbd7e6"/>
+      <text x="410" y="312">Existing</text>
+      <rect x="519" y="298" width="16" height="16" rx="4" fill="#1762cc"/>
+      <text x="545" y="312">Added</text>
+    </g>
+  </g>
+</svg>
