@@ -79,6 +79,10 @@ class EmulationMxfp6LinearKernel(MxFp6LinearKernel):
 
         return True, None
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         pass
 

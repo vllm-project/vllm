@@ -15,28 +15,15 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 
-# TODO: extend similarly to oracle/base.py on MOE side, to remove code duplication in
-# the different linear oracles (#65978)
-class LinearKernelOracle:
-    """Shared behaviour of linear kernel selection (dispatch).
+@dataclass(frozen=True, slots=True)
+class LinearLayerSpec:
+    """What selecting a linear kernel needs to know besides the quant keys."""
 
-    Linear kernels have no oracle abstraction yet; this only hosts the logic
-    shared by the `init_*_linear_kernel` selectors, to be extended as they are
-    migrated.
-    """
-
-    @staticmethod
-    def maybe_skip_for_requantization_source() -> bool:
-        """Whether to return a placeholder instead of selecting a compute kernel.
-
-        A checkpoint method created as an online requantization source only
-        dequantizes its weights, so it needs no linear kernel.
-        """
-        from vllm.model_executor.layers.quantization.online.requantization import (
-            is_requantization_source,
-        )
-
-        return is_requantization_source()
+    # (N, K), i.e. (out, in) features of the rank's shard, before any packing.
+    weight_shape: tuple[int, int] | None = None
+    bmm_batch_size: int | None = None
+    # The layer loads an input scale from the checkpoint.
+    has_static_input_scale: bool = False
 
 
 @dataclass(slots=True)
@@ -179,12 +166,15 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         weight_key: QuantKey | None = None,
         activation_key: QuantKey | None = None,
         compute_capability: int | None = None,
+        batch_invariant: bool = False,
     ) -> tuple[bool, str | None]:
         """Whether kernel selection may use the kernel for a layer, and if not, why.
 
         The keys are the scheme the layer requests, None if unquantized or only
         described by `config`.
         """
+        # TODO(#76456): read VLLM_BATCH_INVARIANT here, as the MoE experts do, once
+        # every family is selected by an oracle. Until then only oracles ask for it.
         supported, reason = cls.is_supported(compute_capability)
         if not supported:
             return False, reason
@@ -195,6 +185,8 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         supported, reason = cls.can_implement(config)
         if not supported:
             return False, reason
+        if batch_invariant and not cls.supports_batch_invariance():
+            return False, "batch invariance not supported"
         # Last, as it warns about an allowed fallback.
         reason = check_activation_quant_fallback(
             cls.__name__, activation_key, cls.executed_activation_key(activation_key)
