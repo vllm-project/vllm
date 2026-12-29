@@ -11,11 +11,15 @@ import pytest
 import torch
 from PIL import Image
 
+import vllm.model_executor.layers.linear as linear_mod
+import vllm.model_executor.models.molmo2 as molmo2_mod
+import vllm.model_executor.parameter as param_mod
 from tests.utils import RemoteLaunchRenderServer
 from vllm import envs
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.molmo2 import (
+    ImagePoolingAttention,
     Molmo2DummyInputsBuilder,
     Molmo2ForConditionalGeneration,
     Molmo2VisionBackbone,
@@ -489,3 +493,189 @@ def test_embed_multimodal_adds_patch_features_to_token_embeddings(
         torch.testing.assert_close(out_i[~is_patch], embed(tokens_i[~is_patch]))
 
     torch.testing.assert_close(embed.weight, orig_weight)
+
+
+def _patch_tp_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    tp_rank: int,
+) -> None:
+    for mod in (linear_mod, molmo2_mod, param_mod):
+        monkeypatch.setattr(
+            mod, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(linear_mod, "tensor_model_parallel_all_reduce", lambda x: x)
+
+
+def _load_pooling_weights(
+    attn: ImagePoolingAttention,
+    weights: dict[str, torch.Tensor],
+) -> None:
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    loaded = AutoWeightsLoader(attn).load_weights(
+        weights.items(), mapper=Molmo2VisionBackbone.hf_to_vllm_mapper
+    )
+    assert loaded == set(dict(attn.named_parameters()))
+
+
+@pytest.mark.parametrize(
+    ("num_heads", "num_kv_heads", "tp_size", "head_dim", "use_bias"),
+    [
+        # Bug #78769: tp_size > num_kv_heads (full replication, num_kv_heads=1)
+        (2, 1, 2, 32, False),
+        (4, 1, 2, 16, True),
+        # Partial KV replication: 2 KV heads replicated across 4 TP ranks
+        (4, 2, 4, 16, True),
+        # Control cases: tp_size <= num_kv_heads
+        (4, 2, 2, 16, True),
+        (4, 4, 2, 16, True),
+    ],
+)
+def test_image_pooling_attention_tp_kv_replication(
+    monkeypatch: pytest.MonkeyPatch,
+    num_heads: int,
+    num_kv_heads: int,
+    tp_size: int,
+    head_dim: int,
+    use_bias: bool,
+) -> None:
+    """ImagePoolingAttention replicates KV heads when tp_size > num_kv_heads."""
+    gen = torch.Generator().manual_seed(0)
+    input_dim = 64
+    hidden_size = num_heads * head_dim
+    kv_total_dim = num_kv_heads * head_dim
+
+    full_weights: dict[str, torch.Tensor] = {
+        "q_proj.weight": torch.randn(hidden_size, input_dim, generator=gen),
+        "k_proj.weight": torch.randn(kv_total_dim, input_dim, generator=gen),
+        "v_proj.weight": torch.randn(kv_total_dim, input_dim, generator=gen),
+        "o_proj.weight": torch.randn(hidden_size, hidden_size, generator=gen),
+    }
+    if use_bias:
+        full_weights.update(
+            {
+                "q_proj.bias": torch.randn(hidden_size, generator=gen),
+                "k_proj.bias": torch.randn(kv_total_dim, generator=gen),
+                "v_proj.bias": torch.randn(kv_total_dim, generator=gen),
+                "o_proj.bias": torch.randn(hidden_size, generator=gen),
+            }
+        )
+
+    xq = torch.randn(2, 1, input_dim, generator=gen)
+    xkv = torch.randn(2, 4, input_dim, generator=gen)
+    attn_mask = torch.tensor(
+        [[[[True, True, True, False]]], [[[True, True, False, False]]]]
+    )
+
+    _patch_tp_env(monkeypatch, tp_size=1, tp_rank=0)
+    ref_attn = ImagePoolingAttention(
+        input_dim=input_dim,
+        hidden_size=hidden_size,
+        num_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        use_bias=use_bias,
+        use_pytorch_sdpa=True,
+    )
+    _load_pooling_weights(ref_attn, full_weights)
+    with torch.no_grad():
+        expected = ref_attn(xq, xkv, attn_mask=attn_mask)
+
+    partial_outputs = []
+    for rank in range(tp_size):
+        _patch_tp_env(monkeypatch, tp_size=tp_size, tp_rank=rank)
+        tp_attn = ImagePoolingAttention(
+            input_dim=input_dim,
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            head_dim=head_dim,
+            use_bias=use_bias,
+            use_pytorch_sdpa=True,
+        )
+        _load_pooling_weights(tp_attn, full_weights)
+        with torch.no_grad():
+            partial_outputs.append(tp_attn(xq, xkv, attn_mask=attn_mask))
+        assert tp_attn.num_kv_heads == max(1, num_kv_heads // tp_size)
+        assert tp_attn.kv_size == tp_attn.num_kv_heads * head_dim
+        assert tp_attn.merged_kv.weight.shape == (2 * tp_attn.kv_size, input_dim)
+
+    assembled = torch.stack(partial_outputs, dim=0).sum(dim=0)
+    torch.testing.assert_close(assembled, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("num_heads", "num_kv_heads", "tp_size"),
+    [
+        (6, 2, 3),
+        (6, 4, 3),
+    ],
+)
+def test_image_pooling_attention_rejects_indivisible_kv_heads(
+    monkeypatch: pytest.MonkeyPatch,
+    num_heads: int,
+    num_kv_heads: int,
+    tp_size: int,
+) -> None:
+    """Divisibility assertions between tp_size and num_kv_heads stay enforced."""
+    _patch_tp_env(monkeypatch, tp_size=tp_size, tp_rank=0)
+    head_dim = 16
+    with pytest.raises(AssertionError):
+        ImagePoolingAttention(
+            input_dim=32,
+            hidden_size=num_heads * head_dim,
+            num_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            head_dim=head_dim,
+            use_bias=False,
+            use_pytorch_sdpa=True,
+        )
+
+
+def test_image_pooling_attention_kv_weight_loader_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`weight_loader_v2` replicates KV heads via `param.tp_rank`/`param.tp_size`."""
+    from vllm.model_executor.parameter import ModelWeightParameter
+
+    gen = torch.Generator().manual_seed(42)
+    input_dim = 32
+    head_dim = 16
+    num_heads = 4
+    num_kv_heads = 2
+    tp_size = 4
+
+    k_weight = torch.randn(num_kv_heads * head_dim, input_dim, generator=gen)
+    v_weight = torch.randn(num_kv_heads * head_dim, input_dim, generator=gen)
+
+    for rank in range(tp_size):
+        _patch_tp_env(monkeypatch, tp_size=tp_size, tp_rank=rank)
+        attn = ImagePoolingAttention(
+            input_dim=input_dim,
+            hidden_size=num_heads * head_dim,
+            num_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            head_dim=head_dim,
+            use_bias=False,
+            use_pytorch_sdpa=True,
+        )
+        merged_kv = attn.merged_kv
+        param = ModelWeightParameter(
+            data=torch.empty(2 * head_dim, input_dim),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=merged_kv.weight_loader_v2,
+        )
+        merged_kv.register_parameter("weight", param)
+        merged_kv.update_param_tp_status()
+
+        merged_kv.weight_loader_v2(param, k_weight, 0)
+        merged_kv.weight_loader_v2(param, v_weight, 1)
+
+        kv_head_idx = rank // (tp_size // num_kv_heads)
+        start = kv_head_idx * head_dim
+        end = start + head_dim
+        torch.testing.assert_close(param.data[:head_dim], k_weight[start:end])
+        torch.testing.assert_close(param.data[head_dim:], v_weight[start:end])
