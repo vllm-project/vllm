@@ -923,6 +923,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-h100-temporary
+  gpu_memory_gib: 36
   automatic_shard: true
   device: h100
   optional: true
