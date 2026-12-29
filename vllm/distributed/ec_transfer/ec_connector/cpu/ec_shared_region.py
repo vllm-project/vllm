@@ -171,6 +171,19 @@ class ECSharedRegion:
                 )
                 self._is_pinned = True
 
+    def unlink(self) -> None:
+        """Remove the file name. Existing mappings stay valid, but nobody can
+        join the region afterwards."""
+        assert self._fd is not None
+        # Once our file has no name, the path may belong to a newer region.
+        if os.fstat(self._fd).st_nlink == 0:
+            return
+        try:
+            os.unlink(self._mmap_path)
+            logger.info("Removed EC mmap file %s", self._mmap_path)
+        except Exception:
+            logger.warning("Failed to unlink path %s", self._mmap_path, exc_info=True)
+
     def cleanup(self, keep_mapping: bool = False) -> None:
         """Tear down the region. Lifecycle method; no concurrent access.
 
@@ -180,13 +193,7 @@ class ECSharedRegion:
         """
         logger.info("Starting ECSharedRegion cleanup...")
         if self._is_creator:
-            try:
-                os.unlink(self._mmap_path)
-                logger.info("Removed EC mmap file %s", self._mmap_path)
-            except Exception:
-                logger.warning(
-                    "Failed to unlink path %s", self._mmap_path, exc_info=True
-                )
+            self.unlink()
             self._is_creator = False
         if keep_mapping:
             if self not in _KEPT_MAPPINGS:

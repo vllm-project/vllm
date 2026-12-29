@@ -3,19 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, Write};
 
-use serde::Serialize;
-use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 
 use crate::error::{
-    Error, Result, bail_chat_template_render, bail_invalid_continue_final_message,
-    chat_template_render,
+    Result, bail_chat_template_render, bail_invalid_continue_final_message, chat_template_render,
 };
 use crate::renderer::prompt_writer::{PromptWriter, control};
-use crate::renderer::{MediaPartSource, tool_call_arguments_or_empty};
+use crate::renderer::{MediaPartSource, python_json, tool_call_arguments_or_empty};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
 use crate::{AssistantContentBlock, AssistantMessageExt};
 
@@ -135,7 +131,7 @@ fn tool_definition(tool: &Value) -> Result<String> {
         if out.len() > 1 {
             out.push_str(", ");
         }
-        write!(out, "\"{key}\": {}", json(value)?).unwrap();
+        write!(out, "\"{key}\": {}", python_json::dumps(value)).unwrap();
     }
     out.push('}');
     Ok(out)
@@ -299,7 +295,7 @@ fn tool_call(out: &mut PromptWriter<'_>, call: &Value) -> Result<()> {
         if let Some(value) = value.as_str() {
             out.ordinary(value);
         } else {
-            out.ordinary(&json(value)?);
+            out.ordinary(&python_json::dumps(value));
         }
         out.control("</arg_value>");
     }
@@ -596,64 +592,4 @@ pub(super) fn tools(listed: &[ChatTool], loaded: &[ChatTool]) -> Vec<Value> {
         .map(|listed| tool(listed, listed.defer_loading))
         .chain(loaded.iter().map(|loaded| tool(loaded, Some(true))))
         .collect()
-}
-
-struct PythonFormatter;
-
-impl Formatter for PythonFormatter {
-    fn begin_array_value<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if !first {
-            writer.write_all(b", ")?;
-        }
-        Ok(())
-    }
-
-    fn begin_object_key<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if !first {
-            writer.write_all(b", ")?;
-        }
-        Ok(())
-    }
-
-    fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
-
-    fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        let magnitude = value.abs();
-        if magnitude != 0.0 && !(1e-4..1e16).contains(&magnitude) {
-            let scientific = format!("{value:e}");
-            let (mantissa, exponent) = scientific.split_once('e').unwrap();
-            let exponent: i32 = exponent.parse().unwrap();
-            write!(writer, "{mantissa}e{exponent:+03}")
-        } else {
-            let decimal = value.to_string();
-            writer.write_all(decimal.as_bytes())?;
-            if !decimal.contains('.') {
-                writer.write_all(b".0")?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn json(value: &Value) -> Result<String> {
-    let mut bytes = Vec::new();
-    value
-        .serialize(&mut Serializer::with_formatter(&mut bytes, PythonFormatter))
-        .map_err(|error| {
-            Error::ChatTemplate(format!(
-                "GLM JSON serialization failed: {}",
-                error.as_report()
-            ))
-        })?;
-    Ok(String::from_utf8(bytes).expect("JSON serializer must write UTF-8"))
 }
