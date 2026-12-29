@@ -1693,7 +1693,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys = self._keys_to_commit(
                 req_status, req_status.num_locally_computed_tokens + num_hit_tokens
             ).keys
-            if probe.readable_keys.issuperset(keys):
+            if keys and probe.readable_keys.issuperset(keys):
                 sources = req_status.load_sources
                 partial_tail_boundary = req_status.partial_tail_boundary
                 self._release_plan(req_status)
