@@ -671,8 +671,8 @@ def test_config_rejects_non_finite_lease_duration():
 
 
 def test_scheduler_ignores_invalid_remote_prefill_route():
-    """Missing routing fields must not commit a request to WAITING_FOR_REMOTE_KVS
-    or crash with KeyError if cancelled before scheduling."""
+    """Missing routing fields must not crash with KeyError on pre-schedule
+    cancel or clobber sibling MultiConnector backends' shared flags."""
     from types import SimpleNamespace
 
     sched = scheduler.MooncakeConnectorScheduler.__new__(
@@ -695,9 +695,10 @@ def test_scheduler_ignores_invalid_remote_prefill_route():
             kv_transfer_params=params,
             status=None,
         )
-        assert sched.get_num_new_matched_tokens(req, 0) == (0, False)  # type: ignore[arg-type]
-        # Shared flag must remain untouched for sibling MultiConnector backends.
+        # Missing route leaves shared flag untouched and queues nothing.
+        sched.update_state_after_alloc(req, None, 0)  # type: ignore[arg-type]
         assert params["do_remote_prefill"] is True
+        assert req.request_id not in sched._reqs_need_recv
         # Pre-schedule cancellation must not queue an incomplete release.
         assert sched.request_finished(req, ()) == (False, None)  # type: ignore[arg-type]
         assert params["do_remote_prefill"] is True

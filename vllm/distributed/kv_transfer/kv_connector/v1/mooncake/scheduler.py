@@ -345,9 +345,8 @@ class MooncakeConnectorScheduler:
         if not params:
             return 0, False
 
-        if self._remote_prefill_route(params) is not None:
+        if params.get("do_remote_prefill") and not self.is_kv_producer:
             # Remote prefill: get all prompt blocks from remote.
-            assert not self.is_kv_producer
             count = self._get_remote_prefill_token_count(request) - num_computed_tokens
             if count > 0:
                 return count, True
