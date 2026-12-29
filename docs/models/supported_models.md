@@ -694,6 +694,17 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
+!!! note "Qwen3.5 sequence parallelism on NVIDIA"
+
+    With tensor parallelism and `torch.compile` disabled, unquantized BF16
+    Qwen3.5 can overlap attention projections with TP communication on eager
+    batches outside the CUDA graph capture range. Each TP rank needs at least
+    1,024 tokens after padding and both symmetric-memory fusion operators.
+    Dense models shard the residual stream for these batches and also fuse the
+    MLP projections. MoE models fuse attention only when expert parallelism
+    already uses sequence parallelism. Setting `VLLM_RESIDUAL_SP_MIN_TOKENS=0`
+    disables these fusions while preserving the MoE token shards.
+
 !!! note "Inkling 2 on NVIDIA Rubin"
 
     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on

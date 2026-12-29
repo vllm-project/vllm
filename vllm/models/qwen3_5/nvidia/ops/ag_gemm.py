@@ -15,9 +15,8 @@ def ag_gemm(
     linear: ColumnParallelLinear,
     x: torch.Tensor,
     num_tokens: int,
-    fused: bool,
 ) -> torch.Tensor:
-    if fused and can_sp_all_gather_matmul(x, linear.weight):
+    if can_sp_all_gather_matmul(x, linear.weight):
         output = sp_all_gather_matmul(x, linear.weight)[:num_tokens]
         if linear.bias is not None and not linear.skip_bias_add:
             output = output + linear.bias

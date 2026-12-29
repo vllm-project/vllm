@@ -8,11 +8,10 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 
 
-def gemm_rs(linear: RowParallelLinear, x: torch.Tensor, fused: bool) -> torch.Tensor:
+def gemm_rs(linear: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
     weight = linear.weight
     if (
-        fused
-        and x.dtype == weight.dtype == torch.bfloat16
+        x.dtype == weight.dtype == torch.bfloat16
         and weight.ndim == 2
         and not torch.cuda.is_current_stream_capturing()
     ):
