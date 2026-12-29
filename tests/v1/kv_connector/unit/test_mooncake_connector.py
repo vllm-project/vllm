@@ -39,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector,
     mooncake_pull_connector,
     mooncake_utils,
+    scheduler,
     transfer_engine_registry,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
@@ -4366,7 +4367,7 @@ def _far_mc_sched(
     cfg = create_vllm_config(kv_connector=conn, kv_role="kv_producer")
     cfg.scheduler_config.async_scheduling = async_sched
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with patch.object(scheduler, "current_platform", cuda):
         return create_scheduler(cfg, num_blocks=num_blocks)
 
 
@@ -4709,7 +4710,7 @@ def test_far_hybrid_mamba_arms_and_settles(
         hash_block_size=bs,
     )
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
-    with patch.object(mooncake_connector, "current_platform", cuda):
+    with patch.object(scheduler, "current_platform", cuda):
         sched = create_scheduler(
             cfg,
             num_blocks=10000,
