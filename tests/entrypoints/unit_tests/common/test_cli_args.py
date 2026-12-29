@@ -179,6 +179,44 @@ def test_multiple_valid_inputs(serve_parser):
     assert args.lora_modules == expected
 
 
+def test_valid_json_list_format(serve_parser):
+    # The documented JSON list format: one argument holding an array of
+    # module objects.
+    args = serve_parser.parse_args(
+        [
+            "--lora-modules",
+            json.dumps(
+                [
+                    {"name": "module1", "path": "/path/to/module1"},
+                    LORA_MODULE,
+                ]
+            ),
+        ]
+    )
+    expected = [
+        LoRAModulePath(name="module1", path="/path/to/module1"),
+        LoRAModulePath(
+            name="module2", path="/path/to/module2", base_model_name="llama"
+        ),
+    ]
+    assert args.lora_modules == expected
+
+
+def test_key_value_path_with_comma(serve_parser):
+    # A comma in the path must not reroute name=path into JSON parsing.
+    args = serve_parser.parse_args(
+        ["--lora-modules", "module1=/path/with,comma/module1"]
+    )
+    assert args.lora_modules == [
+        LoRAModulePath(name="module1", path="/path/with,comma/module1")
+    ]
+
+
+def test_invalid_json_list_entry(serve_parser):
+    with pytest.raises(SystemExit):
+        serve_parser.parse_args(["--lora-modules", '["module1"]'])
+
+
 ### Tests for serve argument validation that run prior to loading
 @pytest.mark.parametrize(
     "port, extra_args",
