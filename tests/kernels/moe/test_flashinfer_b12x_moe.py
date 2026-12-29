@@ -29,15 +29,11 @@ if not has_flashinfer_b12x_moe():
 from flashinfer.fp4_quantization import fp4_quantize
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from tests.config_utils import create_test_model_config
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.kernels.utils import torch_moe
 from tests.utils import large_gpu_mark
-from vllm.config import (
-    ModelConfig,
-    ParallelConfig,
-    VllmConfig,
-    set_current_vllm_config,
-)
+from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -393,7 +389,7 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     )
 
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
-    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config = create_test_model_config()
     default_vllm_config.kernel_config.moe_backend = "flashinfer_b12x"
     quant_config = {
         "modelopt": lambda: ModelOptNvFp4Config(**NVFP4, exclude_modules=[]),
@@ -431,8 +427,7 @@ def test_flashinfer_b12x_serves_static_nvfp4_checkpoint(
     vllm_runner, monkeypatch
 ) -> None:
     """A static-quant NVFP4 checkpoint on b12x still completes a prompt after
-    its quant configs are built again. That rebuild overwrote the FC2 input
-    scale, and every completion was one repeated token (#67914)."""
+    its quant configs are built again (#67914)."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     with vllm_runner(
         "nvidia/Qwen3-30B-A3B-NVFP4",
