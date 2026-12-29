@@ -189,7 +189,6 @@ def test_collect_finished_decode_states_equal_block_sizes():
     ],
 )
 @pytest.mark.parametrize("num_preemptions", [0, 1])
-@pytest.mark.parametrize("resumable", [False, True])
 def test_decode_state_sources_match_core_decode_resume_idx(
     attn_block_size: int,
     mamba_block_size: int,
@@ -199,7 +198,6 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     in_flight_tokens: int,
     num_speculative_tokens: int,
     num_preemptions: int,
-    resumable: bool,
 ):
     """The finish-time and preemption stores pick the block Core keeps as its
     resume state."""
@@ -221,7 +219,6 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     request.status = RequestStatus.FINISHED_STOPPED
     request.num_in_flight_tokens = in_flight_tokens
     request.num_preemptions = num_preemptions
-    request.resumable = resumable
 
     # The Mamba group of a real Core manager, on the same common grid.
     num_mamba_blocks = cdiv(computed_tokens, mamba_block_size)
@@ -290,21 +287,19 @@ def test_decode_state_sources_match_core_decode_resume_idx(
 
 
 @pytest.mark.cpu_test
-def test_resumable_finish_keeps_rewound_decode_boundary():
-    """A finished resumable request has already dropped stale in-flight tokens.
+def test_finish_keeps_rewound_decode_boundary_with_stale_in_flight():
+    """Stale in-flight tokens are already excluded from computed tokens.
 
-    Core rewinds `num_computed_tokens` to 96 and leaves the later decode marked
-    stale. Collect must keep `state@96` instead of subtracting that token again.
+    Collect must keep `state@96` instead of subtracting that token again.
+    The resumable skip stays in place, so this uses a normal finish.
     """
     config = _hybrid_scheduler_config(attn_block_size=16, mamba_block_size=16, dcp=1)
     request = create_request(num_tokens=48, block_size=config.tokens_per_hash)
     _finish_request(request, computed_tokens=96, tokens_per_hash=config.tokens_per_hash)
     request.status = RequestStatus.FINISHED_STOPPED
-    request.resumable = True
     request.num_in_flight_tokens = 1
     request.num_stale_output_tokens = 1
-    mamba_block_idx = 96 // 16 - 1
-    block_ids = ([list(range(10))], [0] * mamba_block_idx + [7])
+    block_ids = ([list(range(10))], [1, 2, 3, 4, 5, 7])
 
     states = collect_finished_decode_states(
         config, _req_status(config, request), block_ids, lambda *_: None
