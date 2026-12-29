@@ -396,6 +396,18 @@ fn invalid_messages_are_request_errors() {
     }
 }
 
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let request = request(vec![ChatMessage::assistant_blocks(vec![tool_call(
+        "a",
+        "f",
+        r#"{"rate": 1e-05}"#,
+    )])]);
+    assert!(
+        render_text(&request).contains(r#"<ctrl3>{"name":"f","arguments":{"rate":1e-05}}<ctrl4>"#)
+    );
+}
+
 /// Replayed tool-call arguments that are empty, not an object, or not JSON
 /// render as an empty object instead of failing the conversation.
 #[test]

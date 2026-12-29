@@ -207,7 +207,7 @@ def test_prims_ts_shardq_reserves_the_rank_slice():
             "get_current_vllm_config",
             return_value=SimpleNamespace(scheduler_config=scheduler),
         ),
-        patch.object(fi, "get_tensor_model_parallel_world_size", return_value=8),
+        patch.object(fi, "get_pcp_group", return_value=SimpleNamespace(world_size=8)),
         patch.object(fi.torch, "empty", side_effect=lambda n, **_: reserved.append(n)),
     ):
         impl.reserve_workspace()
