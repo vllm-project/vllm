@@ -246,3 +246,69 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+@pytest.mark.parametrize("mode", ["blocking", "async", "prefetch"])
+def test_checkpoint_target_survives_lookup_without_becoming_a_cache_hit(
+    lookup_service, mode
+):
+    client, peer = lookup_service
+    errors = []
+
+    def serve():
+        try:
+            peer.recv_multipart()
+            peer.send(
+                encode_lookup_response(
+                    MooncakeLookupResult(0, checkpoint_targets=(64,)),
+                )
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        result = _resolve_lookup(client, "shared-without-state", mode)
+        assert result.hit_length == 0
+        assert result.checkpoint_targets == (64,)
+    finally:
+        server.join(10)
+    assert not server.is_alive()
+    assert not errors
+
+
+@pytest.mark.parametrize("hit", [0, 32])
+def test_checkpoint_target_protocol_preserves_recovery_and_tail_keys(hit):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import protocol
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        TailKeyBoundary,
+    )
+
+    result = MooncakeLookupResult(
+        hit,
+        (TailKeyBoundary(0, 32),),
+        checkpoint_targets=(48, 64),
+    )
+    assert (
+        protocol.decode_lookup_response(protocol.encode_lookup_response(result))
+        == result
+    )
+    legacy = MooncakeLookupResult(hit)
+    assert protocol.encode_lookup_response(legacy) == hit.to_bytes(4, "big")
+    assert protocol.decode_lookup_response(hit.to_bytes(4, "big")) == legacy
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"MCPT",
+        b"MCPT" + (1).to_bytes(4, "big"),
+        b"MCPT" + (2).to_bytes(4, "big") + (64).to_bytes(4, "big") + bytes(4),
+    ],
+)
+def test_checkpoint_target_protocol_rejects_truncated_messages(payload):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import protocol
+
+    with pytest.raises(ValueError):
+        protocol.decode_lookup_response(payload)
