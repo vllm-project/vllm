@@ -294,9 +294,6 @@ class PaliGemmaForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
-            logit_scale = getattr(config, "logit_scale", 1.0)
-            self.language_model.logits_processor.scale *= logit_scale
-
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
