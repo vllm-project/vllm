@@ -65,10 +65,9 @@ def check_sinks(
         return
     raise ValueError(
         f"{type(module).__name__} applies attention sinks, but they were not passed "
-        f"to {type(self_attn).__name__}, so the output would be wrong. Either the "
-        "Transformers modeling backend could not find the parameter holding them, or "
-        "vLLM does not support sinks for this kind of attention. Please open an issue "
-        "at https://github.com/vllm-project/vllm/issues/new"
+        f"to {type(self_attn).__name__}, so the output would be wrong. The "
+        "Transformers modeling backend could not find the parameter holding them. "
+        "Please open an issue at https://github.com/vllm-project/vllm/issues/new"
     )
 
 

@@ -5,7 +5,7 @@ delta entries of each row and maps -1 to slot 0, so the DFly draft's rows must
 be front-packed and counted before every layer reads them.
 
 The real AITER kernels must then match sink-softmax attention over each row's
-live keys, and the ROCm attention layer must bind a sink-capable backend.
+live keys, and HY4's attention layer must bind a sink-capable backend.
 """
 
 import dataclasses
@@ -26,7 +26,6 @@ if not current_platform.is_rocm():
     pytest.skip("HYV4 ROCm sparse MLA", allow_module_level=True)
 
 from vllm.models.hy_v4.amd import aiter_mla_sparse
-from vllm.models.hy_v4.amd.model import HYV4DecoderLayer
 from vllm.models.hy_v4.amd.model import HYV4ForCausalLM as AMDHYV4ForCausalLM
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -187,13 +186,10 @@ def test_packed_impl_rebuilds_indptr_from_live_counts(monkeypatch, hyv4_vllm_con
     torch.testing.assert_close(buffer[num_tokens:], original[num_tokens:])
 
 
-def test_registered_text_model_uses_amd_attention():
-    """The ROCm text model, also built by VL, shares the attention DFly reuses."""
+def test_registered_text_model_is_the_rocm_model():
     from vllm.models.hy_v4 import HYV4ForCausalLM
-    from vllm.models.hy_v4.amd.attention import HYV4MLAAttention
 
     assert HYV4ForCausalLM is AMDHYV4ForCausalLM
-    assert HYV4DecoderLayer.attention_cls is HYV4MLAAttention
 
 
 # Output is bf16; the reference accumulates in fp32. Errors stay below 6e-3.
@@ -446,7 +442,7 @@ def test_warns_unless_triton_sparse_mla_enabled(monkeypatch, triton_sparse_mla):
 
 def _amd_attention(vllm_config: VllmConfig, num_local_heads: int):
     """A sparse ROCm HY4 attention layer; TP1, so all heads are local."""
-    from vllm.models.hy_v4.amd.attention import HYV4MLAAttention
+    from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
     from vllm.platforms.rocm import on_mi3xx
 
     if not on_mi3xx():
@@ -474,8 +470,7 @@ def _amd_attention(vllm_config: VllmConfig, num_local_heads: int):
 def test_amd_sink_backend_is_rocm_sparse_mla(
     hyv4_vllm_config, kv_cache_dtype, num_local_heads
 ):
-    """HY4's 64 heads at TP1..TP8 bind the sink-capable ROCm sparse MLA
-    backend, never the CUDA-only FLASHMLA_SPARSE fallback."""
+    """HY4's 64 heads at TP1..TP8 bind the sink-capable ROCm sparse MLA backend."""
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
         ROCMAiterMLASparseBackend,
     )
@@ -486,40 +481,3 @@ def test_amd_sink_backend_is_rocm_sparse_mla(
 
     assert issubclass(backend, ROCMAiterMLASparseBackend)
     assert backend.supports_sink()
-
-
-@pytest.mark.parametrize("selection", ["no_sink", "raises"])
-def test_amd_sink_backend_disables_sink_without_fallback(
-    monkeypatch, hyv4_vllm_config, selection
-):
-    """A selected backend that cannot apply sinks, or a failed selection,
-    disables the sink bias instead of binding a CUDA-only backend."""
-    from vllm.models.hy_v4.amd import attention
-
-    layer = _amd_attention(hyv4_vllm_config, 16)
-
-    class NoSinkBackend:
-        @staticmethod
-        def get_name():
-            return "NO_SINK"
-
-        @staticmethod
-        def supports_sink():
-            return False
-
-    def select(**kwargs):
-        if selection == "raises":
-            raise ValueError("no backend")
-        return NoSinkBackend
-
-    monkeypatch.setattr(attention, "get_attn_backend", select)
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        attention.logger,
-        "warning_once",
-        lambda msg, *args, **kwargs: warnings.append(msg % args),
-    )
-
-    assert layer._resolve_sink_backend("auto") is None
-    (warning,) = warnings
-    assert "sink bias is disabled" in warning

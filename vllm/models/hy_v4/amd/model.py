@@ -77,13 +77,13 @@ from vllm.sequence import IntermediateTensors
 
 from ..common.mrope import set_token_rope
 from ..common.sequence_parallel import ihc_sequence_parallel_enabled
-from ..nvidia.moe import HYV4FeedForward, HYV4MoEFused
-from .aiter_mla_sparse import warn_if_aiter_triton_sparse_mla_disabled
-from .attention import (
+from ..nvidia.attention import (
     HYV4MLAAttention,
     is_skip_topk_indexer_weight,
     sparse_layer_ids,
 )
+from ..nvidia.moe import HYV4FeedForward, HYV4MoEFused
+from .aiter_mla_sparse import warn_if_aiter_triton_sparse_mla_disabled
 from .hc import HYV4HCHeadLayer, HYV4HCLayer
 from .triton_ihc import triton_ihc_post_pre_rms_norm, triton_ihc_supported
 

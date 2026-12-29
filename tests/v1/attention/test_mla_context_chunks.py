@@ -132,13 +132,17 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
         ),
         model_arch_config=SimpleNamespace(total_num_attention_heads=4),
     )
-    vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
-        prefill_backend=None,
+    layers = vllm_config.compilation_config.static_forward_context
+    layers["layer"] = SimpleNamespace(  # type: ignore[assignment]
+        prefill_backend=SimpleNamespace(
+            get_name=lambda: "FLASH_ATTN", clone=lambda: "dense prefill"
+        ),
         kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),
         get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
         use_shardq=False,
     )
+    layers["no_dense_prefill"] = SimpleNamespace(prefill_backend=None)  # type: ignore[assignment]
     kv_cache_spec = MLAAttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
@@ -149,11 +153,13 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
     builder: SparseMLACommonMetadataBuilder[SparseMLACommonMetadata] = (
         SparseMLACommonMetadataBuilder(
             kv_cache_spec,
-            ["layer"],
+            ["layer", "no_dense_prefill"],
             vllm_config,
             torch.device("cpu"),
         )
     )
+    # The layers of a group share each step's prefill route.
+    assert builder._prefill_backend is None
 
     expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
     assert builder._context_lens_cpu.shape == (expected_capacity,)

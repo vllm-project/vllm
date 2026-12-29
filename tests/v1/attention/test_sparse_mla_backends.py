@@ -1958,19 +1958,13 @@ def test_flashmla_bf16_preserves_unused_output_heads(
     num_tokens = {"single": 1, "one_wave": sm_count, "three_waves": 3 * sm_count}[
         query_batch
     ]
-    impl_cls = FlashMLASparseImpl
     local_heads = 8
     sinks = None
-    impl_kwargs = {}
     if with_sinks:
-        from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
-
-        impl_cls = HYV4FlashMLASparseImpl
         local_heads = actual_num_heads
         sinks = torch.linspace(-4, 12, actual_num_heads, device=device)
         sinks[0], sinks[-1] = -float("inf"), float("inf")
-        impl_kwargs["sinks"] = sinks
-    impl = impl_cls(
+    impl = FlashMLASparseImpl(
         num_heads=local_heads,
         head_size=head_size,
         scale=256**-0.5,
@@ -1988,7 +1982,7 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         qk_head_dim=head_size - 256,
         v_head_dim=256,
         kv_b_proj=ColumnParallelLinear(512, local_heads * 512, bias=False),
-        **impl_kwargs,
+        sinks=sinks,
     )
     gen = torch.Generator(device=device).manual_seed(0)
     padded_heads = max(64, actual_num_heads)
@@ -5997,15 +5991,14 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("hy_v4_sinks", [False, True])
+@pytest.mark.parametrize("with_sinks", [False, True])
 def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
-    workspace_init, monkeypatch, hy_v4_sinks
+    workspace_init, monkeypatch, with_sinks
 ):
     """A non-ShardQ HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
-    with 64- and 128-head workspaces, also through HY V4's sink-aware kernel
-    wrapper, and require identical results."""
-    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
+    with 64- and 128-head workspaces, with and without sinks, and require
+    identical results."""
     from vllm.v1.attention.ops import flashmla
 
     supported, reason = flashmla.is_flashmla_sparse_supported()
@@ -6019,15 +6012,10 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     q_head_size = 576
     device = torch.device("cuda")
 
-    impl: FlashMLASparseImpl
-    if hy_v4_sinks:
-        hy_v4_impl = object.__new__(HYV4FlashMLASparseImpl)
-        hy_v4_impl.sinks = torch.linspace(-1, 1, local_heads, device=device)
-        hy_v4_impl._sinks_full = None
-        hy_v4_impl._decode_rows = 0
-        impl = hy_v4_impl
-    else:
-        impl = object.__new__(FlashMLASparseImpl)
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.sinks = (
+        torch.linspace(-1, 1, local_heads, device=device) if with_sinks else None
+    )
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
     # This case covers the padded kernel; SM90 would otherwise pick native.
@@ -6071,6 +6059,28 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     torch.testing.assert_close(lse, reference_lse, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("arch,kernel_heads", [(90, 16), (100, 64)])
+def test_fp8_flash_mla_kernel_takes_padded_sinks(monkeypatch, arch, kernel_heads):
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda c: c == arch)
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.sinks = torch.arange(16.0)
+    impl.softmax_scale = 0.1
+    sinks = []
+
+    def kernel(q, attn_sink, **kwargs):
+        sinks.extend(attn_sink.tolist())
+        return q[..., :512], torch.zeros(1, q.shape[2], 2)
+
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.flashmla_sparse.flash_mla_with_kvcache", kernel
+    )
+    q, kv, topk = torch.zeros(1, 2, 16, 576), torch.zeros(4, 576), torch.zeros(1, 2, 4)
+    metadata = FlashMLASparseMetadata.FP8KernelMetadata(None, kv, kv)  # type: ignore[arg-type]
+    impl._fp8_flash_mla_kernel(q, kv, topk, metadata)
+
+    assert sinks == [*range(16)] + [-float("inf")] * (kernel_heads - 16)
+
+
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
     """The ShardQ-local call reads its output through padded_out[:, :heads].
     On the SM90 small-head kernel, the kernel must write that strided layout
@@ -6090,6 +6100,7 @@ def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_i
     device = torch.device("cuda")
 
     impl = object.__new__(FlashMLASparseImpl)
+    impl.sinks = None
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
     assert impl._should_use_bf16_small_head_kernel(heads)

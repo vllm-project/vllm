@@ -341,6 +341,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         layers = [context[name] for name in layer_names]
         attention_layer = layers[0]
         layer_prefill_backend = attention_layer.prefill_backend
+        # The layers of a group share each step's prefill route.
+        if any(layer.prefill_backend is None for layer in layers):
+            layer_prefill_backend = None
         kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
         self._align_chunked_context_indptr = False

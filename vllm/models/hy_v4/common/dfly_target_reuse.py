@@ -117,11 +117,6 @@ class HYV4DFlyTargetReuse:
                 raise ValueError(
                     f"DFly target KV layer {index} has incompatible cache spec"
                 )
-            if (
-                source.learnable_sink
-                and not source.mla_attn.get_attn_backend().supports_sink()
-            ):
-                raise ValueError("DFly target backend must apply its learnable sink")
             self.layer_pairs.append((source, dest))
             self.aliases[dest.mla_attn.layer_name] = source.mla_attn.layer_name
         if len(set(self.aliases.values())) != len(self.aliases):

@@ -77,7 +77,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.skip_topk = self.external_topk = False
         self.topk_snapshot = None
         self.gated_mla = config.gated_mla
-        self.learnable_sink = config.learnable_sink
         capability = current_platform.get_device_capability()
         if capability is None or capability.major not in (9, 10, 12):
             raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
@@ -176,7 +175,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.learnable_sink_param = make_attention_sink(
             self.num_local_heads, torch.float32
         )
-        self._force_sparse_mqa()
         self.mla_attn = HYV4FlashMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,
