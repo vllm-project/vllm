@@ -3163,7 +3163,8 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("num_tokens", [14, 18])
 @pytest.mark.parametrize(
-    "reply,expected", [(LookupResult.HIT, 12), (LookupResult.MISS, 8)]
+    "reply,expected",
+    [(LookupResult.HIT, 12), (LookupResult.MISS, 8), (LookupResult.RETRY, 8)],
 )
 def test_partial_lookup_retries_longer_tail_before_using_shorter_hit(
     num_tokens, reply, expected
@@ -3207,7 +3208,8 @@ def test_partial_lookup_queues_shorter_tail_while_longer_retries(reply, expected
         if end in (20, 12):
             queued.add(key)
             return ready.get(key, LookupResult.RETRY)
-        return LookupResult.MISS
+        # A resident fallback would end the search on the first pass.
+        return LookupResult.HIT if end == 8 else LookupResult.MISS
 
     _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
@@ -3216,6 +3218,24 @@ def test_partial_lookup_queues_shorter_tail_while_longer_retries(reply, expected
         end = _end_token(scheduler, request, key)
         ready[key] = reply if end == 20 else LookupResult.HIT
     assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local,retrying,expected", [(0, 20, 16), (8, 16, 4)])
+def test_partial_lookup_falls_back_on_repeated_retry(local, retrying, expected):
+    # With 8 local tokens, the tail at 20 also needs the chunk ending at 16.
+    # If that bridge keeps retrying, only the tail at 12 is usable.
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+
+    def lookup(key, req_context):
+        end = _end_token(scheduler, request, key)
+        return LookupResult.RETRY if end == retrying else LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    assert scheduler.get_num_new_matched_tokens(request, local) == (None, False)
+    assert scheduler.get_num_new_matched_tokens(request, local) == (expected, True)
 
 
 @pytest.mark.cpu_test

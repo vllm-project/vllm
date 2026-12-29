@@ -425,9 +425,6 @@ class RequestGroupState:
     # Number of offloaded chunks hit (including GPU prefix cache)
     # when the request first started
     num_hit_chunks: int = 0
-    # End (exclusive) of the chunks that the current complete-chunk lookup
-    # confirmed as ready hits.
-    lookup_hit_end_chunk_idx: int = 0
 
 
 def _parse_tier_filter(raw: Any) -> TierFilter:

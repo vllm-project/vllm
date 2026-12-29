@@ -4,7 +4,7 @@ import gc
 import weakref
 from dataclasses import replace
 from functools import partial
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import msgspec
@@ -31,10 +31,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
     _LookupProbe,
-    _TailCandidate,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
+    RequestOffloadState,
+    SchedulerOffloadConfig,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -55,6 +56,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingKVEventsConfig,
     OffloadKey,
     ReqContext,
+    RequestOffloadingContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -1123,6 +1125,39 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
     assert key not in tracker._pending_event_metadata
 
 
+def _lookup_tail(tracker, manager, req, ctx, *groups):
+    config = SchedulerOffloadConfig(
+        kv_group_configs=groups,
+        blocks_per_chunk=1,
+        tokens_per_hash=4,
+        num_workers=1,
+        offload_prompt_only=True,
+        supports_partial_tail=True,
+        scheduler_block_size=16,
+        alignment_tokens=16,
+    )
+    scheduler = SimpleNamespace(
+        config=config,
+        manager=manager,
+        num_hash_lookahead_tokens=0,
+        _chunks_being_loaded=None,
+        _events_tracker=tracker,
+    )
+    status = RequestOffloadState(
+        config, req, RequestOffloadingContext(), num_locally_computed_tokens=16
+    )
+    return OffloadingConnectorScheduler._lookup_partial_tail_hit(
+        scheduler,
+        status,
+        complete_hit=0,
+        full_attention_hit_boundary=16,
+        max_num_new_tokens=None,
+        probe=_LookupProbe(),
+        results={},
+        req_context=ctx,
+    )
+
+
 @pytest.mark.parametrize(
     "history", ["never_seen", "evicted", "retained", "secondary_only"]
 )
@@ -1135,7 +1170,7 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
     group = _group_config(block_size=16, blocks_per_chunk=1, mamba=recurrent)._replace(
         hashes_per_chunk=4
     )
-    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    req = _real_request("req", list(range(1, 33)), [_hash(i) for i in range(8)])
     boundary = 28
     key = make_offload_key(req.block_hashes[6], group.group_idx)
     if history != "never_seen":
@@ -1156,28 +1191,8 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
     ctx = ReqContext(req_id="partial-tail-promotion")
     primary.prepare_store([key], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
-    req_status = SimpleNamespace(
-        req=req,
-        make_req_context=lambda *_: ctx,
-        boundary_key=lambda group_idx, b: key,
-    )
-    scheduler = SimpleNamespace(
-        config=SimpleNamespace(kv_group_configs=[group]),
-        manager=primary,
-        _chunks_being_loaded=None,
-        _events_tracker=tracker,
-    )
     # A present chunk counts as a hit even before it is readable.
-    keys_for_boundary = [(group, key)]
-    assert OffloadingConnectorScheduler._apply_partial_tail_candidate(
-        scheduler,
-        req_status,
-        boundary,
-        keys_for_boundary,
-        primary.lookup([key], ctx),
-        bridge_pending=False,
-        probe=_LookupProbe(),
-    ) == _TailCandidate(hit=True, pending=False)
+    assert _lookup_tail(tracker, primary, req, ctx, group) == 12
     assert primary.lookup([key], ctx)[0] is LookupResult.HIT_PENDING
     assert list(tracker.take_events(primary.take_events())) == []
 
@@ -1234,32 +1249,12 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
     group = _group_config(block_size=16, blocks_per_chunk=1)._replace(
         hashes_per_chunk=4
     )
-    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    req = _real_request("req", list(range(1, 33)), [_hash(i) for i in range(8)])
     key = make_offload_key(req.block_hashes[6], group.group_idx)
     ctx = ReqContext(req_id="partial-tail-retry")
 
-    req_status = SimpleNamespace(
-        req=req,
-        make_req_context=lambda *_: ctx,
-        boundary_key=lambda group_idx, b: key,
-    )
-    scheduler = SimpleNamespace(
-        config=SimpleNamespace(kv_group_configs=[group]),
-        manager=SimpleNamespace(
-            lookup=lambda keys, ctx: [LookupResult.RETRY] * len(keys)
-        ),
-        _chunks_being_loaded=None,
-        _events_tracker=tracker,
-    )
-    assert OffloadingConnectorScheduler._apply_partial_tail_candidate(
-        scheduler,
-        req_status,
-        boundary=28,
-        keys_for_boundary=[(group, key)],
-        results=[LookupResult.RETRY],
-        bridge_pending=False,
-        probe=_LookupProbe(),
-    ) == _TailCandidate(hit=False, pending=True)
+    manager = SimpleNamespace(lookup=lambda keys, ctx: [LookupResult.RETRY] * len(keys))
+    assert _lookup_tail(tracker, manager, req, ctx, group) is None
     assert key not in tracker._pending_event_metadata
 
 
@@ -1279,7 +1274,6 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
 
     group_state = SimpleNamespace(
         offload_keys=[bridge_key],
-        lookup_hit_end_chunk_idx=0,
     )
     req_status = SimpleNamespace(
         req=req,
@@ -1287,6 +1281,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         num_locally_computed_tokens=0,
         max_load_tokens=None,
         partial_tail_boundary=None,
+        deferred_lookup_start_time=None,
         group_states=[group_state],
         boundary_key=lambda group_idx, b: tail_key,
         register_boundary_key=lambda group, b: tail_key,
@@ -1302,9 +1297,6 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         manager=primary,
         _chunks_being_loaded=None,
         _events_tracker=tracker,
-    )
-    scheduler._apply_partial_tail_candidate = MethodType(
-        OffloadingConnectorScheduler._apply_partial_tail_candidate, scheduler
     )
 
     # A pending bridge chunk counts as present, so the search does not wait;
@@ -1346,9 +1338,6 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         _chunks_being_loaded=None,
         _events_tracker=fail_tracker,
     )
-    fail_scheduler._apply_partial_tail_candidate = MethodType(
-        OffloadingConnectorScheduler._apply_partial_tail_candidate, fail_scheduler
-    )
     assert (
         OffloadingConnectorScheduler._lookup_partial_tail_hit(
             fail_scheduler,
@@ -1387,9 +1376,6 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         _chunks_being_loaded=None,
         _events_tracker=retry_tracker,
     )
-    retry_scheduler._apply_partial_tail_candidate = MethodType(
-        OffloadingConnectorScheduler._apply_partial_tail_candidate, retry_scheduler
-    )
     assert (
         OffloadingConnectorScheduler._lookup_partial_tail_hit(
             retry_scheduler,
@@ -1414,35 +1400,15 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
     group1 = _group_config(
         group_idx=1, block_size=16, blocks_per_chunk=1, mamba=True
     )._replace(hashes_per_chunk=4)
-    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    req = _real_request("req", list(range(1, 33)), [_hash(i) for i in range(8)])
     boundary = 28
     key0 = make_offload_key(req.block_hashes[6], group0.group_idx)
-    key1 = make_offload_key(req.block_hashes[6], group1.group_idx)
 
     primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
     ctx = ReqContext(req_id="multigroup-partial")
     primary.prepare_store([key0], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
-    req_status = SimpleNamespace(
-        req=req,
-        make_req_context=lambda *_: ctx,
-        boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
-    )
-    scheduler = SimpleNamespace(
-        config=SimpleNamespace(kv_group_configs=[group0, group1]),
-        manager=primary,
-        _chunks_being_loaded=None,
-        _events_tracker=tracker,
-    )
-    assert OffloadingConnectorScheduler._apply_partial_tail_candidate(
-        scheduler,
-        req_status,
-        boundary=boundary,
-        keys_for_boundary=[(group0, key0), (group1, key1)],
-        results=primary.lookup([key0, key1], ctx),
-        bridge_pending=False,
-        probe=_LookupProbe(),
-    ) == _TailCandidate(hit=False, pending=False)
+    assert _lookup_tail(tracker, primary, req, ctx, group0, group1) == 0
 
     primary.complete_store(
         [key0], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True

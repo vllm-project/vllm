@@ -119,15 +119,6 @@ class _LookupProbe:
     readable_full_attention_boundary: int | None = None
 
 
-class _TailCandidate(NamedTuple):
-    """Outcome of one probed partial-tail boundary."""
-
-    # Every key this boundary loads was reported present.
-    hit: bool
-    # The boundary fits, but a chunk it also loads is not settled yet.
-    pending: bool
-
-
 def _ensure_results(
     manager: OffloadingManager,
     results: dict[OffloadKey, LookupResult],
@@ -968,8 +959,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_hit_tokens: int = 0
         defer_lookup = False
         lookup_groups = self._lookup_groups
-        for state in req_status.group_states:
-            state.lookup_hit_end_chunk_idx = 0
 
         full_attention_hit_boundary: int | None = None
         shifted_windows_fetched = False
@@ -1058,9 +1047,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         results=results,
                     )
                     full_attention_deferred |= num_hit_chunks is None
-                    group_state.lookup_hit_end_chunk_idx = scan.start_chunk_idx + (
-                        num_hit_chunks or 0
-                    )
                     # Set by the first pass only: a re-scan after a deferral is
                     # capped by the sparse groups' hit and would pull it down.
                     # A pending chunk must not extend the shared-prefix junction.
@@ -1290,203 +1276,93 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if max_boundary <= complete_boundary:
             return complete_hit
 
-        # A boundary past the block of anchor_boundary also loads that
-        # block's complete chunk. Probe it with the highest candidate first;
-        # probe the rest on a miss or retry. Partial tails use one block per
-        # chunk, so a block index is a chunk index.
-        bridge_chunk_idx = anchor_boundary // block_size
-        bridge_boundary = (bridge_chunk_idx + 1) * block_size
-        # Bridge keys that the complete-chunk lookup did not confirm.
-        bridge_keys: list[OffloadKey] = []
-        unconfirmed_bridge_keys: list[tuple[GroupOffloadConfig, OffloadKey]] = []
-        pending = anchor_pending
+        # A local prefix may end inside a block. Crossing its end requires
+        # the complete attention chunk too. _ensure_results reuses any
+        # bridge replies from the complete-chunk walk.
+        groups = self.config.kv_group_configs
+        bridge_idx = anchor_boundary // block_size
+        bridge_boundary = (bridge_idx + 1) * block_size
+        bridge = {}
         if max_boundary >= bridge_boundary:
-            for group_config, group_state in zip(
-                self.config.kv_group_configs, req_status.group_states
-            ):
-                if group_config.requires_cow_source:
+            bridge = {
+                state.offload_keys[bridge_idx]: group
+                for group, state in zip(groups, req_status.group_states)
+                if not group.requires_cow_source
+            }
+
+        # Search in descending order, fetching lower siblings only if no
+        # extension wins. A retry must still queue the fallback this step.
+        pending = anchor_pending
+        retry = False
+        selected = None
+        for boundaries in (
+            range(max_boundary, anchor_boundary, -tokens_per_hash),
+            range(
+                min(max_boundary, round_down(anchor_boundary, tokens_per_hash)),
+                complete_boundary,
+                -tokens_per_hash,
+            ),
+        ):
+            candidates = {}
+            for boundary in boundaries:
+                if boundary <= anchor_boundary and boundary % block_size == 0:
                     continue
-                key = group_state.offload_keys[bridge_chunk_idx]
-                pending |= key in (self._chunks_being_loaded or ())
-                if group_state.lookup_hit_end_chunk_idx <= bridge_chunk_idx:
-                    unconfirmed_bridge_keys.append((group_config, key))
-            bridge_keys = [key for _, key in unconfirmed_bridge_keys]
-        # Tails above the anchor extend it and share its block, so all of them
-        # fit one probe.
-        boundaries = range(max_boundary, complete_boundary, -tokens_per_hash)
-        extending_boundaries = [
-            boundary for boundary in boundaries if boundary > anchor_boundary
-        ]
-        # A tail of this request may lie below a sibling's longer full-attention
-        # prefix. A block-aligned boundary there is a complete chunk, which the
-        # complete-chunk lookup already missed.
-        sibling_boundaries = [
-            boundary
-            for boundary in boundaries
-            if boundary <= anchor_boundary and boundary % block_size != 0
-        ]
-
-        def boundary_keys_for(
-            boundary: int,
-        ) -> list[tuple[GroupOffloadConfig, OffloadKey]]:
-            """The keys one boundary loads, built only when it is probed."""
-            return [
-                (
-                    group_config,
-                    req_status.boundary_key(group_config.group_idx, boundary),
-                )
-                for group_config in self.config.kv_group_configs
-            ]
-
-        def apply_boundary(
-            boundary: int,
-            keys_for_boundary: Sequence[tuple[GroupOffloadConfig, OffloadKey]],
-        ) -> _TailCandidate | None:
-            """Defer if an unresolved lookup could still win this boundary."""
-            statuses = [results[key] for _, key in keys_for_boundary]
-            outcome = self._apply_partial_tail_candidate(
-                req_status,
-                boundary,
-                keys_for_boundary,
-                statuses,
-                bridge_pending=boundary >= bridge_boundary and bridge_pending,
-                probe=probe,
-            )
-            # A tier may dispatch lookups only at step end. Committing a
-            # shorter tail now would discard the reply for this one.
-            if outcome.pending and (
-                LookupResult.RETRY in statuses
-                or (boundary >= bridge_boundary and bridge_retry)
-            ):
-                return None
-            if outcome.hit:
-                req_status.partial_tail_boundary = boundary
-            return outcome
-
-        # Probe the bridge and the extending boundaries first: a tail hit
-        # usually sits at the last boundary.
-        extending = [
-            (boundary, boundary_keys_for(boundary)) for boundary in extending_boundaries
-        ]
-        _ensure_results(
-            self.manager,
-            results,
-            [
-                *bridge_keys,
-                *(
-                    key
-                    for _, keys_for_boundary in extending
-                    for _, key in keys_for_boundary
-                ),
-            ],
-            req_context,
-            record_sync=probe.scheduling,
-        )
-
-        bridge_retry = False
-        for group_config, key in unconfirmed_bridge_keys:
-            result = results[key]
-            if result is LookupResult.MISS:
-                max_boundary = bridge_boundary - tokens_per_hash
-                break
-            if result in (LookupResult.HIT, LookupResult.HIT_PENDING) and (
-                probe.scheduling
-            ):
-                self._events_tracker.record_lookup(
-                    req_status.req, group_config, bridge_chunk_idx, key
-                )
-            if result is LookupResult.HIT:
-                probe.readable_keys.add(key)
-            else:
-                probe.readable_keys.discard(key)
-            bridge_retry |= result is LookupResult.RETRY
-        bridge_pending = pending or bridge_retry
-
-        # Try the highest boundary before walking back over the rest; the
-        # bridge may have tightened the bound below some of them.
-        retry_extending = False
-        for boundary, keys_for_boundary in extending:
-            if boundary > max_boundary:
-                continue
-            outcome = apply_boundary(boundary, keys_for_boundary)
-            if outcome is None:
-                retry_extending = True
-                break
-            if outcome.hit:
-                return boundary - local_tokens
-            pending |= outcome.pending
-
-        # Queue shorter tails in the same step even if a longer one may
-        # still win. Only consider their results after the retry resolves.
-        remaining = [
-            (boundary, boundary_keys_for(boundary))
-            for boundary in sibling_boundaries
-            if boundary <= max_boundary
-        ]
-        if remaining:
+                keys = bridge.copy() if boundary >= bridge_boundary else {}
+                for group in groups:
+                    keys[req_status.boundary_key(group.group_idx, boundary)] = group
+                candidates[boundary] = keys
             _ensure_results(
                 self.manager,
                 results,
-                [
-                    key
-                    for _, keys_for_boundary in remaining
-                    for _, key in keys_for_boundary
-                ],
+                (key for keys in candidates.values() for key in keys),
                 req_context,
                 record_sync=probe.scheduling,
             )
-        if retry_extending:
-            return None
-        for boundary, keys_for_boundary in remaining:
-            # A complete chunk this boundary also loads must be pending too.
-            outcome = apply_boundary(boundary, keys_for_boundary)
-            if outcome is None:
-                return None
-            if outcome.hit:
-                return boundary - local_tokens
-            pending |= outcome.pending
 
+            for boundary, keys in candidates.items():
+                busy = unresolved = False
+                for key, group in keys.items():
+                    result = results[key]
+                    if result is LookupResult.MISS:
+                        # A retry in another group cannot rescue a miss.
+                        break
+                    busy |= key in (self._chunks_being_loaded or ())
+                    if result is LookupResult.RETRY:
+                        unresolved = True
+                        continue
+                    if result is LookupResult.HIT:
+                        probe.readable_keys.add(key)
+                    if probe.scheduling:
+                        if key in bridge:
+                            self._events_tracker.record_lookup(
+                                req_status.req, group, bridge_idx, key
+                            )
+                        else:
+                            self._events_tracker.record_partial_lookup(
+                                req_status.req, group, boundary, key
+                            )
+                else:
+                    if busy or unresolved:
+                        pending = True
+                        retry |= unresolved
+                        continue
+                    selected = boundary
+                    break
+            if selected is not None:
+                break
+
+        # Give a step-end lookup one scheduling turn to beat a usable hit.
+        # A background refresh must not commit the fallback ahead of that turn.
+        if retry and (
+            not probe.scheduling or req_status.deferred_lookup_start_time is None
+        ):
+            return None
+        if selected is not None:
+            req_status.partial_tail_boundary = selected
+            return selected - local_tokens
         if pending and complete_hit == 0:
             return None
         return complete_hit
-
-    def _apply_partial_tail_candidate(
-        self,
-        req_status: RequestOffloadState,
-        boundary: int,
-        keys_for_boundary: Sequence[tuple[GroupOffloadConfig, OffloadKey]],
-        results: Sequence[LookupResult],
-        *,
-        bridge_pending: bool,
-        probe: _LookupProbe,
-    ) -> _TailCandidate:
-        """Record one probed partial-tail candidate.
-
-        `bridge_pending` is True if a complete chunk the hit also loads is
-        still pending. `hit` is False if any required key missed; `pending` is
-        True only when the candidate fits but something still holds it back.
-        """
-        pending = bridge_pending
-        req = req_status.req
-        for (group_config, key), result in zip(keys_for_boundary, results):
-            if result is LookupResult.MISS:
-                return _TailCandidate(hit=False, pending=False)
-            # The offload manager can report HIT as soon as the source chunk
-            # is ready, while its earlier GPU load is still in flight. Do not
-            # schedule the same transfer twice.
-            pending |= key in (self._chunks_being_loaded or ())
-            if result in (LookupResult.HIT, LookupResult.HIT_PENDING) and (
-                probe.scheduling
-            ):
-                self._events_tracker.record_partial_lookup(
-                    req, group_config, boundary, key
-                )
-            if result is LookupResult.HIT:
-                probe.readable_keys.add(key)
-            else:
-                probe.readable_keys.discard(key)
-            pending |= result is LookupResult.RETRY
-        return _TailCandidate(hit=not pending, pending=pending)
 
     def _maybe_register_shared_prefix_junction(
         self, req_status: RequestOffloadState, boundary: int, num_hit_tokens: int
