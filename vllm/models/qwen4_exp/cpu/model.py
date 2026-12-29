@@ -13,6 +13,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -176,6 +177,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             and not quant_method.moe.has_bias
         ):
             return [1, 32]
+        if getattr(quant_method, "fp8_backend", None) != Fp8MoeBackend.CPU:
+            return None
         block_shape = getattr(quant_method, "moe_block_shape", None)
         return None if block_shape is None else list(block_shape)
 
