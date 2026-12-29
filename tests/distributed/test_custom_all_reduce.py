@@ -11,6 +11,9 @@ import torch.distributed as dist
 
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
 from vllm.distributed.device_communicators import custom_all_reduce as car
+from vllm.distributed.device_communicators.all_reduce_utils import (
+    CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS,
+)
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
 
@@ -939,26 +942,45 @@ def eager_allreduce(
         torch.testing.assert_close(out, inp * (tp_size**num_communication))
 
 
-@ray.remote(num_gpus=1, max_calls=1)
-def chunked_allreduce(
+def _chunked_allreduce(
     monkeypatch: pytest.MonkeyPatch,
-    tp_size,
-    pp_size,
-    rank,
-    distributed_init_port,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: int,
+    batch_invariant: bool,
 ):
     """Inputs above max_size are reduced in chunks and match the fixed-order
-    reference bitwise, both eagerly and inside a CUDA graph."""
+    reference bitwise, both eagerly and inside a CUDA graph. Without batch
+    invariance the chunks are pinned to 1-stage. With it, the size rule picks
+    the kernel, with the launch config of CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS
+    where it has an entry and the stock one elsewhere."""
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         m.delenv("HIP_VISIBLE_DEVICES", raising=False)
-        m.setenv("VLLM_CUSTOM_ALLREDUCE_ALGO", "1stage")
+        if batch_invariant:
+            m.setenv("VLLM_BATCH_INVARIANT", "1")
+            m.delenv("VLLM_CUSTOM_ALLREDUCE_ALGO", raising=False)
+        else:
+            m.setenv("VLLM_CUSTOM_ALLREDUCE_ALGO", "1stage")
         device = torch.device(f"cuda:{rank}")
         torch.accelerator.set_device_index(device)
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         group = get_tp_group().device_group
         fa = _vllm_custom_allreduce(device)
+        capability = current_platform.get_device_capability(rank)
+        entry = CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS.get(
+            capability.as_version_str(), {}
+        ).get(tp_size)
+        if batch_invariant and current_platform.is_cuda() and entry is not None:
+            block_limit, max_size, one_stage_max_bytes = entry
+            num_sms = current_platform.num_compute_units(rank)
+            assert fa.block_limit == min(block_limit, num_sms)
+            assert fa.max_size == max_size
+            assert fa.one_stage_max_bytes == one_stage_max_bytes
+        else:
+            assert fa.block_limit == fa.one_stage_max_bytes == -1
 
         # Two full chunks plus a partial one.
         dtype = torch.bfloat16
@@ -986,11 +1008,40 @@ def chunked_allreduce(
         assert torch.equal(out, ref)
 
 
+@ray.remote(num_gpus=1, max_calls=1)
+def chunked_allreduce(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: int,
+):
+    _chunked_allreduce(
+        monkeypatch, tp_size, pp_size, rank, distributed_init_port, False
+    )
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def chunked_allreduce_batch_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: int,
+):
+    _chunked_allreduce(monkeypatch, tp_size, pp_size, rank, distributed_init_port, True)
+
+
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_custom_allreduce_chunked(monkeypatch: pytest.MonkeyPatch, tp_size):
+@pytest.mark.parametrize(
+    "test_target", [chunked_allreduce, chunked_allreduce_batch_invariant]
+)
+def test_custom_allreduce_chunked(
+    monkeypatch: pytest.MonkeyPatch, tp_size, test_target
+):
     if tp_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
-    multi_process_parallel(monkeypatch, tp_size, 1, chunked_allreduce)
+    multi_process_parallel(monkeypatch, tp_size, 1, test_target)
 
 
 @pytest.mark.parametrize("tp_size", [2])
@@ -1046,45 +1097,54 @@ def one_and_two_stage_allreduce(
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        m.setenv("VLLM_BATCH_INVARIANT", "1")
         device = torch.device(f"cuda:{rank}")
         torch.accelerator.set_device_index(device)
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
         fa = _vllm_custom_allreduce(device)
 
         # Sizes are counts of 16-byte packed elements. They straddle the
-        # 512 KiB 1-stage/2-stage threshold, and all but one leave a remainder
-        # when divided by the world size, giving the last rank a larger part.
-        for dtype, bits in [
-            (torch.float16, torch.int16),
-            (torch.bfloat16, torch.int16),
-            (torch.float32, torch.int32),
-        ]:
-            for packed in [1021, 32771, 65536, 262139]:
-                numel = packed * (16 // torch.empty((), dtype=dtype).element_size())
-                case = f"{dtype}, {packed * 16} bytes"
+        # 512 KiB stock and 1.5 MiB batch-invariant 1-stage/2-stage cutoffs,
+        # and most leave a remainder when divided by the world size, giving the
+        # last rank a larger part. The block limits are the kernel's default
+        # (-1) and the one the communicator picked under batch invariance.
+        cases = [
+            (dtype, bits, packed, block_limit)
+            for dtype, bits in [
+                (torch.float16, torch.int16),
+                (torch.bfloat16, torch.int16),
+                (torch.float32, torch.int32),
+            ]
+            for packed in [1021, 32771, 65536, 98303, 98304, 98305, 262139]
+            for block_limit in sorted({-1, fa.block_limit})
+        ]
+        for dtype, bits, packed, block_limit in cases:
+            fa.block_limit = block_limit
+            numel = packed * (16 // torch.empty((), dtype=dtype).element_size())
+            case = f"{dtype}, {packed * 16} bytes, block limit {block_limit}"
 
-                ints = torch.randint(
-                    -8, 9, (numel, tp_size), generator=torch.Generator().manual_seed(0)
-                ).to(dtype)
-                exact = ints.sum(dim=1).to(device)
-                inputs = _order_sensitive_inputs(numel, dtype, tp_size, seed=packed)
-                outs = {}
-                for algo in ["1stage", "2stage"]:
-                    m.setenv("VLLM_CUSTOM_ALLREDUCE_ALGO", algo)
-                    summed = fa.all_reduce(
-                        ints[:, rank].contiguous().to(device), registered=False
-                    )
-                    torch.testing.assert_close(summed, exact, rtol=0, atol=0)
-                    outs[algo] = fa.all_reduce(
-                        inputs[:, rank].contiguous().to(device), registered=False
-                    )
-                torch.accelerator.synchronize()
-
-                differ = outs["1stage"].view(bits) != outs["2stage"].view(bits)
-                assert not differ.any(), (
-                    f"{case}: 2-stage differs from 1-stage in "
-                    f"{int(differ.sum())}/{numel} elements"
+            ints = torch.randint(
+                -8, 9, (numel, tp_size), generator=torch.Generator().manual_seed(0)
+            ).to(dtype)
+            exact = ints.sum(dim=1).to(device)
+            inputs = _order_sensitive_inputs(numel, dtype, tp_size, seed=packed)
+            outs = {}
+            for algo in ["1stage", "2stage"]:
+                m.setenv("VLLM_CUSTOM_ALLREDUCE_ALGO", algo)
+                summed = fa.all_reduce(
+                    ints[:, rank].contiguous().to(device), registered=False
                 )
+                torch.testing.assert_close(summed, exact, rtol=0, atol=0)
+                outs[algo] = fa.all_reduce(
+                    inputs[:, rank].contiguous().to(device), registered=False
+                )
+            torch.accelerator.synchronize()
+
+            differ = outs["1stage"].view(bits) != outs["2stage"].view(bits)
+            assert not differ.any(), (
+                f"{case}: 2-stage differs from 1-stage in "
+                f"{int(differ.sum())}/{numel} elements"
+            )
 
 
 def test_one_and_two_stage_allreduce_bitwise_identical(

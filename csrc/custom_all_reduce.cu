@@ -66,11 +66,19 @@ bool _is_weak_contiguous(torch::stable::Tensor& t) {
  * If _reg_buffer is null, assumes inp.data_ptr() is already IPC-registered.
  * Otherwise, _reg_buffer is assumed to be IPC-registered and inp is first
  * copied into _reg_buffer.
+ *
+ * block_limit caps the number of blocks and inputs below one_stage_max_bytes
+ * take the 1-stage kernel (see CustomAllreduce::allreduce); a negative value
+ * keeps the kernel's default for either.
  */
 void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                 torch::stable::Tensor& out, fptr_t _reg_buffer,
-                int64_t reg_buffer_sz_bytes) {
+                int64_t reg_buffer_sz_bytes, int64_t block_limit,
+                int64_t one_stage_max_bytes) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  constexpr int threads = 512;
+  const int blocks =
+      block_limit < 0 ? vllm::defaultBlockLimit : static_cast<int>(block_limit);
   const torch::stable::accelerator::DeviceGuard device_guard(
       inp.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream(inp.get_device_index());
@@ -92,20 +100,21 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
     case torch::headeronly::ScalarType::Float: {
       fa->allreduce<float>(stream, reinterpret_cast<float*>(reg_buffer),
                            reinterpret_cast<float*>(out.mutable_data_ptr()),
-                           out.numel());
+                           out.numel(), threads, blocks, one_stage_max_bytes);
       break;
     }
     case torch::headeronly::ScalarType::Half: {
       fa->allreduce<half>(stream, reinterpret_cast<half*>(reg_buffer),
                           reinterpret_cast<half*>(out.mutable_data_ptr()),
-                          out.numel());
+                          out.numel(), threads, blocks, one_stage_max_bytes);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
       fa->allreduce<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
-          reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), out.numel());
+          reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), out.numel(),
+          threads, blocks, one_stage_max_bytes);
       break;
     }
 #endif

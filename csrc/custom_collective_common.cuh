@@ -31,8 +31,11 @@ constexpr int kMaxCustomCollectiveRanks = 16;
     }                                                               \
   } while (0)
 
-// Maximal number of blocks in allreduce kernel.
-constexpr int kMaxBlocks = 36;
+// Maximal number of blocks in allreduce kernel. Covers the block limits in
+// CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS
+// (vllm/distributed/device_communicators/all_reduce_utils.py). Sizes the
+// per-block flags in Signal: 160 blocks take ~21 KiB per rank.
+constexpr int kMaxBlocks = 160;
 
 // Default number of blocks in allreduce kernel.
 #ifndef USE_ROCM

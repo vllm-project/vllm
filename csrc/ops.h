@@ -667,7 +667,8 @@ fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,
                       bool fully_connected);
 void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                 torch::stable::Tensor& out, fptr_t reg_buffer,
-                int64_t reg_buffer_sz_bytes);
+                int64_t reg_buffer_sz_bytes, int64_t block_limit,
+                int64_t one_stage_max_bytes);
 void custom_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
                        torch::stable::Tensor& out, fptr_t reg_buffer,
                        int64_t reg_buffer_sz_bytes);

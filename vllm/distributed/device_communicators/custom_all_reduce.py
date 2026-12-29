@@ -11,6 +11,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.all_reduce_utils import (
+    CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS,
     CUSTOM_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
 )
@@ -120,6 +121,9 @@ from vllm.distributed.utils import is_weak_contiguous  # noqa: E402
 class CustomAllreduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8, 16]
     batch_invariant = False
+    # All-reduce kernel launch config; -1 keeps the kernel's default.
+    block_limit = -1
+    one_stage_max_bytes = -1
     _DEFAULT_ALL_GATHER_MAX_SIZE = 2 * 1024 * 1024
     _DEFAULT_MNNVL_ALL_GATHER_MAX_SIZES = {
         2: 8 * 1024 * 1024,
@@ -303,14 +307,21 @@ class CustomAllreduce:
                 "warning, specify disable_custom_all_reduce=True explicitly."
             )
             return
+        if same_node and current_platform.is_cuda():
+            max_size = self._init_launch_config(device.index, world_size, max_size)
 
         self.disabled = False
         # Buffers memory are owned by this Python class and passed to C++.
         # Metadata composes of two parts: metadata for synchronization and a
-        # temporary buffer for storing intermediate allreduce results.
+        # temporary buffer for storing intermediate allreduce results. The
+        # 2-stage kernel stores this rank's part of an input of at most
+        # max_size bytes there; the last rank's part has up to world_size - 1
+        # more 16-byte packs.
         if same_node:
             self.meta_ptrs = self.create_shared_buffer(
-                ops.meta_size() + max_size, group=group, uncached=True
+                ops.meta_size() + max_size // world_size + 16 * world_size,
+                group=group,
+                uncached=True,
             )
         else:
             meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
@@ -370,6 +381,48 @@ class CustomAllreduce:
             )
             self.close()
             self.disabled = True
+
+    def _init_launch_config(
+        self, device_index: int, world_size: int, max_size: int
+    ) -> int:
+        """Set the all-reduce kernel's block limit and 1-stage cutoff (-1 keeps
+        the kernel's default) and return max_size, the chunk and buffer size,
+        from CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS.
+
+        None of them changes the results: each element is still summed by one
+        thread, over the ranks in rank order, by either kernel. The kernel
+        hangs unless every rank launches the same kernel with the same number
+        of blocks on the same chunks, so the ranks take the smallest of their
+        values.
+        """
+        local = [-1, max_size, -1]
+        capability = current_platform.get_device_capability(device_index)
+        if self.batch_invariant and capability is not None:
+            entry = CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS.get(
+                capability.as_version_str(), {}
+            ).get(world_size)
+            if entry is not None:
+                block_limit, bi_max_size, one_stage_max_bytes = entry
+                num_sms = current_platform.num_compute_units(device_index)
+                local = [
+                    min(block_limit, num_sms),
+                    max(max_size, bi_max_size),
+                    one_stage_max_bytes,
+                ]
+
+        config = torch.tensor(local, dtype=torch.int64)
+        dist.all_reduce(config, op=dist.ReduceOp.MIN, group=self.group)
+        agreed = config.tolist()
+        if agreed != local:
+            logger.warning(
+                "Ranks disagree on the custom all-reduce block limit, max size "
+                "or 1-stage cutoff (this rank: %s); using %s, with -1 for the "
+                "default.",
+                local,
+                agreed,
+            )
+        self.block_limit, max_size, self.one_stage_max_bytes = agreed
+        return max_size
 
     def _init_mnnvl_buffer(self, stage_size: int) -> None:
         if torch_symm_mem is None or not current_platform.is_cuda():
@@ -557,11 +610,18 @@ class CustomAllreduce:
         self, inp: torch.Tensor, out: torch.Tensor, registered: bool
     ) -> None:
         if registered:
-            ops.all_reduce(self._ptr, inp, out, 0, 0)
+            reg_buffer, reg_buffer_size = 0, 0
         else:
-            ops.all_reduce(
-                self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
-            )
+            reg_buffer, reg_buffer_size = self.buffer_ptrs[self.rank], self.max_size
+        ops.all_reduce(
+            self._ptr,
+            inp,
+            out,
+            reg_buffer,
+            reg_buffer_size,
+            self.block_limit,
+            self.one_stage_max_bytes,
+        )
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor | None:
         """The main allreduce API that provides support for cuda graph."""
