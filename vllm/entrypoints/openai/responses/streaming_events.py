@@ -1284,11 +1284,7 @@ def split_delta(delta: DeltaMessage) -> list[DeltaMessage]:
     def _is_continuation(tc: DeltaToolCall) -> bool:
         # A nameless fragment with no id: an argument tail for a call
         # already opened by an earlier delta, not a new call.
-        return (
-            tc.id is None
-            and tc.function is not None
-            and tc.function.name is None
-        )
+        return tc.id is None and tc.function is not None and tc.function.name is None
 
     groups: dict[int | None, list[DeltaToolCall]] = {}
     for tc in delta.tool_calls:

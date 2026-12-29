@@ -189,11 +189,14 @@ class TestProcessorCompoundDeltas:
     def test_tool_close_and_content_in_one_delta(self):
         processor = SimpleStreamingEventProcessor()
         _run_through_processor(
-            processor, DeltaMessage(tool_calls=[_make_tool_call(0, name="f", arguments='{"a":1')])
+            processor,
+            DeltaMessage(tool_calls=[_make_tool_call(0, name="f", arguments='{"a":1')]),
         )
         events = _run_through_processor(
             processor,
-            DeltaMessage(content="Done", tool_calls=[_make_tool_call(0, arguments="}")]),
+            DeltaMessage(
+                content="Done", tool_calls=[_make_tool_call(0, arguments="}")]
+            ),
         )
         types = [e.type for e in events]
         assert "response.function_call_arguments.done" in types
@@ -213,9 +216,7 @@ class TestProcessorCompoundDeltas:
         processor = SimpleStreamingEventProcessor()
         _run_through_processor(
             processor,
-            DeltaMessage(
-                tool_calls=[_make_tool_call(0, name="f", arguments='{"a":1')]
-            ),
+            DeltaMessage(tool_calls=[_make_tool_call(0, name="f", arguments='{"a":1')]),
         )
         events = _run_through_processor(
             processor,

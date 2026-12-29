@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """Incremental streaming tests for the Muse ATEM tool parser.
 
 The stock parser surfaced a tool call only when its whole invoke block was
@@ -16,9 +19,11 @@ Run with:  pytest tests/entrypoints/unit_tests/tool_use/test_muse_streaming.py
 from __future__ import annotations
 
 import json
-import re
 import sys
 from types import SimpleNamespace
+
+import pytest
+import regex as re
 
 import vllm.tool_parsers.muse_tool_parser as M
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
@@ -83,7 +88,8 @@ TOOLS = [
 ]
 # Raw dict tools: schema-less path (everything buffered until complete).
 TOOLS_DICT = [
-    {"type": "function", "function": {"name": n, "parameters": p}} for n, p in TOOL_SPECS
+    {"type": "function", "function": {"name": n, "parameters": p}}
+    for n, p in TOOL_SPECS
 ]
 
 
@@ -91,7 +97,9 @@ def make_request(tools=None):
     return SimpleNamespace(tools=tools or TOOLS, tool_choice="auto")
 
 
-def invoke(tool: str, params: list[tuple[str, str]], omit_last_close: bool = False) -> str:
+def invoke(
+    tool: str, params: list[tuple[str, str]], omit_last_close: bool = False
+) -> str:
     s = f'<atem:invoke name="{tool}">'
     for i, (k, v) in enumerate(params):
         if i < len(params) - 1 or not omit_last_close:
@@ -120,7 +128,10 @@ def user_msg(body: str) -> str:
 
 TURN_SINGLE = (
     self_msg("The user wants the weather. I need city, and maybe days.")
-    + tool_msg("get_weather", invoke("get_weather", [("city", "Paris"), ("days", "3"), ("units", "c")]))
+    + tool_msg(
+        "get_weather",
+        invoke("get_weather", [("city", "Paris"), ("days", "3"), ("units", "c")]),
+    )
     + user_msg("The weather in Paris for the next 3 days is in your inbox.")
 )
 
@@ -142,9 +153,11 @@ TURN_TRICKY = (
                 ("path", "/tmp/doc.md"),
                 (
                     "content",
-                    'line1 with "quotes" and \\ backslash\nline2\n'
-                    'embedded <atem:invoke name="fake"> must stay value text\n'
-                    "unicode: café / 東京 / emoji 🚀",
+                    (
+                        'line1 with "quotes" and \\ backslash\nline2\n'
+                        'embedded <atem:invoke name="fake"> must stay value text\n'
+                        "unicode: café / 東京 / emoji 🚀"
+                    ),
                 ),
                 ("indent", "2"),
             ],
@@ -157,7 +170,9 @@ TURN_TRICKY = (
 # the one separating newline dropped (recovery rule).
 TURN_UNCLOSED_PARAM = (
     self_msg("One call.")
-    + tool_msg("get_weather", invoke("get_weather", [("city", "Oslo")], omit_last_close=True))
+    + tool_msg(
+        "get_weather", invoke("get_weather", [("city", "Oslo")], omit_last_close=True)
+    )
     + user_msg("Ok.")
 )
 
@@ -173,7 +188,9 @@ TURN_TRUNCATED_INVOKE = (
 # parsed value takes the last one, matching the buffered dict (last wins).
 TURN_DUP_KEY = (
     self_msg("Duplicate key.")
-    + tool_msg("get_weather", invoke("get_weather", [("city", "Lisbon"), ("city", "Madrid")]))
+    + tool_msg(
+        "get_weather", invoke("get_weather", [("city", "Lisbon"), ("city", "Madrid")])
+    )
     + user_msg("Ok.")
 )
 
@@ -191,7 +208,10 @@ TURN_TRAILING_NL = (
     self_msg("Trailing newline.")
     + tool_msg(
         "get_weather",
-        '<atem:invoke name="get_weather">\n<atem:parameter name="city">Vilnius\n</atem:invoke>',
+        (
+            '<atem:invoke name="get_weather">\n'
+            '<atem:parameter name="city">Vilnius\n</atem:invoke>'
+        ),
     )
     + user_msg("Ok.")
 )
@@ -207,7 +227,8 @@ TURN_ECHOED = (
 # (the reasoning prefix is consumed by the reasoning parser pre-handoff).
 HANDOFF_SINGLE = (
     " to=get_weather<|message|>\n"
-    f"<atem:function_calls>\n{invoke('get_weather', [('city', 'Paris'), ('days', '3')])}\n"
+    f"<atem:function_calls>\n"
+    f"{invoke('get_weather', [('city', 'Paris'), ('days', '3')])}\n"
     "</atem:function_calls><|eom|>" + user_msg("Ok.")
 )
 
@@ -251,7 +272,7 @@ def run_stream(parser, full: str, request, cuts: list[int]) -> Results:
     for cut in cuts:
         curr = full[:cut]
         msg = parser.extract_tool_calls_streaming(
-            prev, curr, curr[len(prev):], [], [], [], request
+            prev, curr, curr[len(prev) :], [], [], [], request
         )
         prev = curr
         if msg is None:
@@ -279,11 +300,15 @@ def run_stream(parser, full: str, request, cuts: list[int]) -> Results:
     return r
 
 
-def check_turn(label: str, parser_cls, turn: str, exhaustive: bool, tools=None) -> tuple[int, int]:
+def check_turn(
+    label: str, parser_cls, turn: str, exhaustive: bool, tools=None
+) -> tuple[int, int]:
     tools = tools or TOOLS
     request = make_request(tools)
     buffered = parser_cls(object(), tools).extract_tool_calls(turn, request)
-    buf_calls = [(tc.function.name, tc.function.arguments) for tc in buffered.tool_calls]
+    buf_calls = [
+        (tc.function.name, tc.function.arguments) for tc in buffered.tool_calls
+    ]
     buf_content = buffered.content or ""
 
     n = len(turn)
@@ -295,7 +320,9 @@ def check_turn(label: str, parser_cls, turn: str, exhaustive: bool, tools=None) 
     for cut_spec in cuts:
         r = run_stream(parser_cls(object(), tools), turn, request, cut_spec)
         if r.leaks:
-            raise AssertionError(f"[{label}] cut={cut_spec} framing leak: {r.leaks[:3]}")
+            raise AssertionError(
+                f"[{label}] cut={cut_spec} framing leak: {r.leaks[:3]}"
+            )
         streamed = [(name, r.args.get(idx, "")) for idx, name in r.names]
         ok = True
         if len(streamed) != len(buf_calls):
@@ -307,11 +334,13 @@ def check_turn(label: str, parser_cls, turn: str, exhaustive: bool, tools=None) 
                     break
         if not ok:
             raise AssertionError(
-                f"[{label}] cut={cut_spec}\n  streamed={streamed}\n  buffered={buf_calls}"
+                f"[{label}] cut={cut_spec}\n  streamed={streamed}\n"
+                f"  buffered={buf_calls}"
             )
         if r.content != buf_content:
             raise AssertionError(
-                f"[{label}] cut={cut_spec} content mismatch:\n  streamed={r.content!r}\n  buffered={buf_content!r}"
+                f"[{label}] cut={cut_spec} content mismatch:\n"
+                f"  streamed={r.content!r}\n  buffered={buf_content!r}"
             )
     return len(cuts), len(cuts)
 
@@ -320,8 +349,12 @@ def char_sweep(label: str, parser_cls, turn: str, tools=None) -> None:
     tools = tools or TOOLS
     request = make_request(tools)
     buffered = parser_cls(object(), tools).extract_tool_calls(turn, request)
-    buf_calls = [(tc.function.name, tc.function.arguments) for tc in buffered.tool_calls]
-    r = run_stream(parser_cls(object(), tools), turn, request, list(range(1, len(turn) + 1)))
+    buf_calls = [
+        (tc.function.name, tc.function.arguments) for tc in buffered.tool_calls
+    ]
+    r = run_stream(
+        parser_cls(object(), tools), turn, request, list(range(1, len(turn) + 1))
+    )
     if r.leaks:
         raise AssertionError(f"[{label}] char-sweep leak: {r.leaks[:3]}")
     streamed = [(name, r.args.get(idx, "")) for idx, name in r.names]
@@ -331,7 +364,8 @@ def char_sweep(label: str, parser_cls, turn: str, tools=None) -> None:
     )
     if not ok:
         raise AssertionError(
-            f"[{label}] char-sweep mismatch:\n  streamed={streamed}\n  buffered={buf_calls}"
+            f"[{label}] char-sweep mismatch:\n  streamed={streamed}\n"
+            f"  buffered={buf_calls}"
         )
 
 
@@ -343,7 +377,9 @@ def name_before_args(label: str, parser_cls, turn: str) -> None:
     saw_name_only = False
     for cut in range(1, len(turn) + 1):
         curr = turn[:cut]
-        msg = parser.extract_tool_calls_streaming(prev, curr, curr[len(prev):], [], [], [], request)
+        msg = parser.extract_tool_calls_streaming(
+            prev, curr, curr[len(prev) :], [], [], [], request
+        )
         prev = curr
         if msg is None:
             continue
@@ -375,18 +411,24 @@ def mid_close_tag_regression(label: str, parser_cls, turn: str) -> None:
                 parser_cls(object(), TOOLS), turn, make_request(), [cut, len(turn)]
             )
             if r.leaks:
-                raise AssertionError(f"[{label}] mid-{tag[:8]}... cut={cut}: {r.leaks[:3]}")
+                raise AssertionError(
+                    f"[{label}] mid-{tag[:8]}... cut={cut}: {r.leaks[:3]}"
+                )
             buffered = parser_cls(object(), TOOLS).extract_tool_calls(
                 turn, make_request()
             )
             streamed = [(name, r.args.get(idx, "")) for idx, name in r.names]
-            buf_calls = [(tc.function.name, tc.function.arguments) for tc in buffered.tool_calls]
+            buf_calls = [
+                (tc.function.name, tc.function.arguments) for tc in buffered.tool_calls
+            ]
             ok = len(streamed) == len(buf_calls) and all(
-                sn == bn and args_equal(sa, ba) for (sn, sa), (bn, ba) in zip(streamed, buf_calls)
+                sn == bn and args_equal(sa, ba)
+                for (sn, sa), (bn, ba) in zip(streamed, buf_calls)
             )
             if not ok:
                 raise AssertionError(
-                    f"[{label}] mid-close cut={cut}\n  streamed={streamed}\n  buffered={buf_calls}"
+                    f"[{label}] mid-close cut={cut}\n  streamed={streamed}\n"
+                    f"  buffered={buf_calls}"
                 )
 
 
@@ -411,8 +453,6 @@ def scoping(label: str, parser_cls, turn: str) -> None:
 # pytest entry points (the helpers above are the implementation)
 # --------------------------------------------------------------------------
 
-import pytest
-
 CLASSES = [MuseToolParser, MuseGlimmerToolParser]
 TURNS = [
     ("single", TURN_SINGLE, True),
@@ -428,27 +468,31 @@ TURNS = [
 
 
 @pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
-@pytest.mark.parametrize(
-    "label,turn,exhaustive", TURNS, ids=[t[0] for t in TURNS]
-)
+@pytest.mark.parametrize("label,turn,exhaustive", TURNS, ids=[t[0] for t in TURNS])
 def test_streamed_matches_buffered_at_every_cut(parser_cls, label, turn, exhaustive):
     check_turn(f"{parser_cls.__name__}/{label}", parser_cls, turn, exhaustive)
 
 
 @pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
-@pytest.mark.parametrize("label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS])
+@pytest.mark.parametrize(
+    "label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS]
+)
 def test_char_by_char_stream(parser_cls, label, turn):
     char_sweep(f"{parser_cls.__name__}/{label}", parser_cls, turn)
 
 
 @pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
-@pytest.mark.parametrize("label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS])
+@pytest.mark.parametrize(
+    "label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS]
+)
 def test_channel_scoping(parser_cls, label, turn):
     scoping(f"{parser_cls.__name__}/{label}", parser_cls, turn)
 
 
 @pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
-@pytest.mark.parametrize("label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS])
+@pytest.mark.parametrize(
+    "label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS]
+)
 def test_mid_close_tag_cuts(parser_cls, label, turn):
     # The delta boundary lands inside a parameter or invoke close tag while a
     # string value is open; the partial close tag must be held back, never
@@ -469,16 +513,25 @@ def test_truncated_invoke_does_not_crash(parser_cls):
 
 @pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
 @pytest.mark.parametrize(
-    "label,turn", [(TURNS[0][0], TURNS[0][1]), (TURNS[1][0], TURNS[1][1]), (TURNS[3][0], TURNS[3][1])],
+    "label,turn",
+    [
+        (TURNS[0][0], TURNS[0][1]),
+        (TURNS[1][0], TURNS[1][1]),
+        (TURNS[3][0], TURNS[3][1]),
+    ],
     ids=["single", "multi", "unclosed-param"],
 )
 def test_schema_less_dict_tools(parser_cls, label, turn):
     # Raw dict tools are skipped by the schema walker, so every parameter
     # buffers until complete; results must still match the buffered path.
-    check_turn(f"{parser_cls.__name__}/{label}/dict", parser_cls, turn, False, tools=TOOLS_DICT)
+    check_turn(
+        f"{parser_cls.__name__}/{label}/dict", parser_cls, turn, False, tools=TOOLS_DICT
+    )
 
 
-@pytest.mark.parametrize("label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS])
+@pytest.mark.parametrize(
+    "label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS]
+)
 def test_name_arrives_before_argument_text(label, turn):
     name_before_args(f"muse_glimmer/{label}", MuseGlimmerToolParser, turn)
 
@@ -505,9 +558,7 @@ def test_quoted_string_keeps_each_parsers_semantics(parser_cls):
         assert expected == {"city": '"Paris"'}
     else:
         assert expected == {"city": "Paris"}
-    char_sweep(
-        f"{parser_cls.__name__}/quoted-string", parser_cls, TURN_QUOTED_STRING
-    )
+    char_sweep(f"{parser_cls.__name__}/quoted-string", parser_cls, TURN_QUOTED_STRING)
 
 
 @pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
@@ -524,12 +575,14 @@ def test_compound_tool_close_and_reply_emits_together(parser_cls):
 
     def feed(prev, curr):
         return parser.extract_tool_calls_streaming(
-            prev, curr, curr[len(prev):], [], [], [], request
+            prev, curr, curr[len(prev) :], [], [], [], request
         )
 
-    first_cut = turn.find('<atem:parameter name="city">') + len(
-        '<atem:parameter name="city">'
-    ) + 2
+    first_cut = (
+        turn.find('<atem:parameter name="city">')
+        + len('<atem:parameter name="city">')
+        + 2
+    )
     first = feed("", turn[:first_cut])
     assert first is not None and first.tool_calls
     eot_at = turn.find("< |eot|>")
@@ -537,8 +590,7 @@ def test_compound_tool_close_and_reply_emits_together(parser_cls):
     assert compound is not None and compound.tool_calls
     assert compound.content == (buffered.content or "")
     assert any(
-        (tc.function.arguments or "").endswith("}")
-        for tc in compound.tool_calls
+        (tc.function.arguments or "").endswith("}") for tc in compound.tool_calls
     )
     parts = split_delta(compound)
     assert len(parts) == 2
@@ -560,12 +612,14 @@ def test_compound_final_open_reply_content_not_lost(parser_cls):
 
     def feed(prev, curr):
         return parser.extract_tool_calls_streaming(
-            prev, curr, curr[len(prev):], [], [], [], request
+            prev, curr, curr[len(prev) :], [], [], [], request
         )
 
-    first_cut = turn.find('<atem:parameter name="city">') + len(
-        '<atem:parameter name="city">'
-    ) + 2
+    first_cut = (
+        turn.find('<atem:parameter name="city">')
+        + len('<atem:parameter name="city">')
+        + 2
+    )
     assert feed("", turn[:first_cut]) is not None
     final = feed(turn[:first_cut], turn[: turn.find("< |eot|>")])
     assert final is not None and final.tool_calls
@@ -575,13 +629,17 @@ def test_compound_final_open_reply_content_not_lost(parser_cls):
 def test_completed_param_decoded_once(monkeypatch):
     """A completed array parameter must be decoded once, not on every
     subsequent delta while a following string parameter streams."""
-    turn = self_msg("Query.") + tool_msg(
-        "run_query",
-        invoke(
+    turn = (
+        self_msg("Query.")
+        + tool_msg(
             "run_query",
-            [("tags", '["a", "b"]'), ("sql", "SELECT " + "x" * 200)],
-        ),
-    ) + user_msg("Done.")
+            invoke(
+                "run_query",
+                [("tags", '["a", "b"]'), ("sql", "SELECT " + "x" * 200)],
+            ),
+        )
+        + user_msg("Done.")
+    )
     original_loads = json.loads
     decodes = 0
 

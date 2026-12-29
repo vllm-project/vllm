@@ -168,9 +168,7 @@ def test_streaming_uses_incremental_scanner_not_buffered_parse(monkeypatch):
                 prev = cur
                 i += chunk
             assert names == ["read.read"], f"pad={pad} chunk={chunk}: {names}"
-            assert json.loads("".join(argument_parts)) == {
-                "path": "/etc/hostname"
-            }
+            assert json.loads("".join(argument_parts)) == {"path": "/etc/hostname"}
             assert parses == 0, (
                 f"pad={pad} chunk={chunk}: buffered parse called {parses}x"
             )

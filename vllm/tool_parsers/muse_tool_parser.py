@@ -76,9 +76,9 @@ logger = init_logger(__name__)
 class _StreamInvoke:
     """One invoke re-derived from the cumulative text.
 
-    ``name`` is None for an open tag without a usable name attribute; such
+    `name` is None for an open tag without a usable name attribute; such
     entries are scanned (so later invokes are found) but never emitted.
-    ``args`` is the canonical arguments JSON built so far: it is always a
+    `args` is the canonical arguments JSON built so far: it is always a
     prefix of the value the next delta will compute (it only ever grows),
     and ends with the closing brace exactly once the invoke is closed.
     """
@@ -98,6 +98,7 @@ class _StreamCallState:
         self.index = index
         self.args_emitted = 0
         self.name = name
+
 
 # --- Message framing -------------------------------------------------------
 # An assistant message header. All three parts are optional except the
@@ -164,13 +165,13 @@ def _json_unquoted(s: str) -> str:
 
     Using the standard encoder (rather than hand-rolled escaping) keeps
     streamed string fragments byte-identical to what the buffered path's
-    final ``json.dumps`` would produce.
+    final `json.dumps` would produce.
     """
     return json.dumps(s, ensure_ascii=False)[1:-1]
 
 
 def _iter_invoke_params(block: str) -> Iterator[tuple[str, str]]:
-    """Yield ``(key, raw)`` parameter pairs from one complete invoke block.
+    """Yield `(key, raw)` parameter pairs from one complete invoke block.
 
     A parameter value normally ends at its own close tag. The model
     sometimes omits the close tag of the FINAL parameter and closes the
@@ -310,7 +311,6 @@ class MuseToolParser(ToolParser):
         # instance state is per-stream.
         self._streamed_content_len: int = 0
         self._streamed_reasoning_len: int = 0
-        self._emitted_tool_calls: int = 0
         # Per-invoke emission state, parallel to the scan entries: entry i
         # holds the call state for the i-th invoke seen (None while it is
         # still skipped/unemitted). Invokes only ever appear at the end of
@@ -530,7 +530,7 @@ class MuseToolParser(ToolParser):
     def _param_part(
         key: str, raw: str, props: dict[str, set[str] | None], extra: set[str] | None
     ) -> str:
-        """One finalized ``"key": value`` JSON member for a complete value."""
+        """One finalized `"key": value` JSON member for a complete value."""
         value = convert_value(raw, props.get(key, extra), _decode_value)
         return (
             json.dumps(key, ensure_ascii=False)
@@ -547,7 +547,7 @@ class MuseToolParser(ToolParser):
         props: dict[str, set[str] | None],
         extra: set[str] | None,
     ) -> str:
-        """``_param_part`` for a completed parameter, decoded at most once.
+        """`_param_part` for a completed parameter, decoded at most once.
 
         A completed parameter's raw value is fixed by its close tag, and
         the scan is deterministic left-to-right, so the (invoke, position,
@@ -582,7 +582,7 @@ class MuseToolParser(ToolParser):
         """Re-derive every invoke seen so far (open or closed) from *text*.
 
         Entries only ever appear at the end of the list and an entry's
-        ``args`` only ever grows, so the per-entry cursors stay valid across
+        `args` only ever grows, so the per-entry cursors stay valid across
         deltas. A parameter value ends at its own close tag -- or at the
         invoke close tag, which recovers a final parameter whose close the
         model omitted (dropping the one separating newline, the same rule as
@@ -590,8 +590,8 @@ class MuseToolParser(ToolParser):
         open value (e.g. file content containing ATEM markup) is value text,
         not a new invoke.
 
-        ``prev_state`` supplies the normalized name of already-emitted
-        invokes so ``_normalize_name`` (and its warning) runs exactly once,
+        `prev_state` supplies the normalized name of already-emitted
+        invokes so `_normalize_name` (and its warning) runs exactly once,
         when the invoke first appears.
         """
         entries: list[_StreamInvoke] = []
@@ -605,8 +605,10 @@ class MuseToolParser(ToolParser):
             name_m = _NAME_ATTR_RE.search(open_m.group(0))
             raw_name = name_m.group(1) if name_m else None
             prev = prev_state[i] if i < len(prev_state) else None
-            name = prev.name if prev is not None else (
-                self._normalize_name(raw_name, registered) if raw_name else None
+            name = (
+                prev.name
+                if prev is not None
+                else (self._normalize_name(raw_name, registered) if raw_name else None)
             )
             # ``types`` is the decode semantics of the buffered path
             # (walked for Muse, legacy/no-schema for Glimmer); ``stream_types``
@@ -702,7 +704,7 @@ class MuseToolParser(ToolParser):
                     args += ","
                 args += (
                     json.dumps(open_key, ensure_ascii=False)
-                    + ": \""
+                    + ': "'
                     + _json_unquoted(open_raw)
                 )
             if invoke_closed:
@@ -796,7 +798,6 @@ class MuseToolParser(ToolParser):
             # to "" when it hands the stream over). Reset the cursors.
             self._streamed_content_len = 0
             self._streamed_reasoning_len = 0
-            self._emitted_tool_calls = 0
             self._stream_state = []
             self._stream_index = 0
             self._param_part_cache = {}
@@ -837,7 +838,6 @@ class MuseToolParser(ToolParser):
                 self._stream_state += [None] * (len(entries) - len(self._stream_state))
 
             tool_deltas: list[DeltaToolCall] = []
-            emitted = 0
             for i, entry in enumerate(entries):
                 if entry.name is None:
                     continue  # open tag without a usable name: never emitted
@@ -866,7 +866,6 @@ class MuseToolParser(ToolParser):
                             ).model_dump(exclude_none=True),
                         )
                     )
-                    emitted += 1
                 else:
                     new_args = eff[st.args_emitted :]
                     if new_args:
@@ -879,7 +878,6 @@ class MuseToolParser(ToolParser):
                             )
                         )
                     st.args_emitted = len(eff)
-                    emitted += 1
 
             # A delta may carry both the tail of an active tool call
             # (typically its closing `}`) and the start of the following
@@ -894,7 +892,6 @@ class MuseToolParser(ToolParser):
 
             self._streamed_content_len = len(content)
             self._streamed_reasoning_len = len(reasoning)
-            self._emitted_tool_calls = emitted
 
             message = DeltaMessage()
             if content_delta:
