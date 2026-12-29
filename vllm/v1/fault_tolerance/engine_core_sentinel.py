@@ -22,6 +22,7 @@ from vllm.distributed.utils import (
     set_gloo_backend_timeout,
 )
 from vllm.logger import init_logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import (
@@ -255,15 +256,20 @@ class EngineCoreSentinel:
             start = max(request.num_computed_tokens - num_written, 0)
             end = request.num_computed_tokens - 1
 
-            for mgr in kv_cache_manager.coordinator.single_type_managers:
-                blocks = mgr.req_to_blocks.get(request.request_id)
-                if not blocks:
+            for block_ids, block_size in zip(
+                kv_cache_manager.get_block_ids(request.request_id),
+                kv_cache_manager.group_block_sizes,
+                strict=True,
+            ):
+                if not block_ids:
                     continue
-                blk_start = start // mgr.block_size
-                blk_end = end // mgr.block_size
-                for blk in blocks[blk_start : blk_end + 1]:
-                    if not blk.is_null:
-                        dirty_block_ids.add(blk.block_id)
+                blk_start = start // block_size
+                blk_end = end // block_size
+                dirty_block_ids.update(
+                    bid
+                    for bid in block_ids[blk_start : blk_end + 1]
+                    if bid != NULL_BLOCK_ID
+                )
 
         if dirty_block_ids:
             kv_cache_manager.evict_blocks(dirty_block_ids)
@@ -387,6 +393,7 @@ class EngineCoreSentinel:
 
         new_dead = self._dead_dp_ranks | newly_dead
         ft_request.params["dead_dp_ranks"] = sorted(new_dead)
+        ft_request.params["newly_dead_dp_ranks"] = sorted(newly_dead)
         self._prepare_round(ft_request, dead_ranks=new_dead)
         self._recover_and_vote(ft_request, terminal=True)
         # Commit the dead set only after the full recovery succeeded.

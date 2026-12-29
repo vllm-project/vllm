@@ -30,6 +30,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+from vllm.parser.utils import JsonMemberScan
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -63,6 +64,7 @@ class ToolCallSlot:
         "name",
         "_args_parts",
         "_args_joined",
+        "_args_joined_parts",
         "name_sent",
         "string_keys",
         "_streamed_parts",
@@ -72,13 +74,15 @@ class ToolCallSlot:
         "_name_window",
         "_name_parts_seen",
         "_json_name",
+        "arg_scan",
     )
 
     def __init__(self) -> None:
         self.id: str = ""
         self.name: str = ""
         self._args_parts: list[str] = []
-        self._args_joined: str | None = ""
+        self._args_joined = ""
+        self._args_joined_parts = 0
         self.name_sent: bool = False
         self.string_keys: set[str] | None = None
         self._streamed_parts: list[str] = []
@@ -88,16 +92,23 @@ class ToolCallSlot:
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
+        self.arg_scan: JsonMemberScan | None = None
 
     @property
     def args(self) -> str:
-        if self._args_joined is None:
-            self._args_joined = "".join(self._args_parts)
+        # Join only the parts appended since the last call.
+        text, self._args_joined_parts = self.args_since(self._args_joined_parts)
+        if text:
+            self._args_joined += text
         return self._args_joined
 
     def append_args(self, value: str) -> None:
         self._args_parts.append(value)
-        self._args_joined = None
+
+    def args_since(self, parts_seen: int) -> tuple[str, int]:
+        """The args appended after the first `parts_seen` parts, and the
+        part count to pass next time."""
+        return "".join(self._args_parts[parts_seen:]), len(self._args_parts)
 
     def search_name(self, pattern: re.Pattern[str]) -> str | None:
         """Group 1 of the leftmost `pattern` match in the args, or `None`.
@@ -196,6 +207,7 @@ class ParserEngine(Parser):
         )
         self._arg_structural_chars = parser_engine_config.arg_structural_chars
         self._arg_value_extender = parser_engine_config.arg_value_extender
+        self._arg_member_key = parser_engine_config.arg_member_key
         self._stream_arg_deltas = parser_engine_config.stream_arg_deltas
         self._strip_trailing_reasoning_ws = (
             parser_engine_config.strip_trailing_reasoning_whitespace
@@ -437,6 +449,19 @@ class ParserEngine(Parser):
                 last_colon = i
                 last_key = pending_key
                 pending_key = None
+        return ParserEngine._safe_arg_prefix_tail(
+            json_str, last_colon, last_key, string_keys
+        )
+
+    @staticmethod
+    def _safe_arg_prefix_tail(
+        json_str: str,
+        last_colon: int,
+        last_key: str | None,
+        string_keys: set[str] | None,
+    ) -> tuple[str, bool]:
+        """`_safe_arg_prefix` given the index and key of the last top-level
+        colon of *json_str*."""
         if last_colon < 0:
             return "", False
         end = last_colon + 1
@@ -478,13 +503,14 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         """Correct parameter types using the tool schema.
 
         String values are coerced via `coerce_to_schema_type`.
         Nested objects and arrays are recursed into when the schema
         defines `properties` or `items`.  Without a schema, values
-        stay as strings.
+        stay as strings.  *args_json* is kept when the corrected JSON would
+        rewrite `streamed`, the JSON already sent for this call.
         """
         if not self._tools or not func_name:
             return args_json
@@ -502,7 +528,9 @@ class ParserEngine(Parser):
         _, changed = self._coerce_dict(args, properties)
 
         if changed:
-            return json.dumps(args, ensure_ascii=False)
+            fixed = json.dumps(args, ensure_ascii=False)
+            if fixed.startswith(streamed):
+                return fixed
         return args_json
 
     def _is_valid_tool_name(self, name: str) -> bool:
@@ -1135,11 +1163,47 @@ class ParserEngine(Parser):
 
     # ── Arg conversion helpers ─────────────────────────────────────────
 
+    def _arg_scan(self, slot: ToolCallSlot) -> JsonMemberScan | None:
+        if self._arg_member_key is None:
+            return None
+        if slot.arg_scan is None:
+            slot.arg_scan = JsonMemberScan(self._arg_member_key)
+        scan = slot.arg_scan
+        text, scan.parts_seen = slot.args_since(scan.parts_seen)
+        scan.feed(text)
+        return scan
+
+    def _streaming_args_json(self, slot: ToolCallSlot) -> tuple[str, bool]:
+        """The converted args of a streaming call, and False when they are
+        known to be incomplete JSON (so type coercion cannot apply)."""
+        scan = self._arg_scan(slot)
+        if scan is not None:
+            return scan.span(slot.args) or "", scan.end >= 0
+        assert self._arg_converter is not None
+        return self._arg_converter(slot.args, True), True
+
+    def _safe_streaming_prefix(
+        self, slot: ToolCallSlot, current_json: str
+    ) -> tuple[str, bool]:
+        scan = slot.arg_scan
+        if scan is not None and current_json is scan.last_span:
+            return self._safe_arg_prefix_tail(
+                current_json, scan.last_colon, scan.last_key, slot.string_keys
+            )
+        return self._safe_arg_prefix(current_json, slot.string_keys)
+
+    def _new_value_extender(self, slot: ToolCallSlot) -> ArgValueExtender | None:
+        scan = self._arg_scan(slot)
+        if scan is not None:
+            return scan.extender()
+        assert self._arg_value_extender is not None
+        return self._arg_value_extender(slot.args)
+
     def _hold_open_value(self, slot) -> None:
         # Nothing has streamed yet, so the open value is the first one.
         # Hold it with the extender until its tag closes.
         if self._arg_value_extender is not None and not slot.streamed_json:
-            slot.extend_open_value = self._arg_value_extender(slot.args)
+            slot.extend_open_value = self._new_value_extender(slot)
             slot.open_value_streams = False
 
     def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
@@ -1164,7 +1228,7 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json = converter(slot.args, True)
+            current_json, maybe_complete = self._streaming_args_json(slot)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
@@ -1173,11 +1237,13 @@ class ParserEngine(Parser):
             self._hold_open_value(slot)
             return None
 
-        if slot.name:
-            current_json = self._fix_arg_types(current_json, slot.name)
+        if slot.name and maybe_complete:
+            current_json = self._fix_arg_types(
+                current_json, slot.name, slot.streamed_json
+            )
 
         prev = slot.streamed_json
-        safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
+        safe_json, value_streams = self._safe_streaming_prefix(slot, current_json)
 
         if not safe_json:
             self._hold_open_value(slot)
@@ -1186,14 +1252,14 @@ class ParserEngine(Parser):
             if self._arg_value_extender is not None:
                 # A repeated key replaced a streamed value. Deltas that only
                 # extend the new value skip the conversion until it closes.
-                slot.extend_open_value = self._arg_value_extender(slot.args)
+                slot.extend_open_value = self._new_value_extender(slot)
                 slot.open_value_streams = False
             return None
 
         slot.streamed_json = safe_json
         if self._arg_value_extender is not None:
             # Deltas that only extend the open value skip the conversion above.
-            slot.extend_open_value = self._arg_value_extender(slot.args)
+            slot.extend_open_value = self._new_value_extender(slot)
             slot.open_value_streams = value_streams
         return safe_json[len(prev) :] or None
 
@@ -1210,7 +1276,7 @@ class ParserEngine(Parser):
             return None
 
         if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name)
+            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
 
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):

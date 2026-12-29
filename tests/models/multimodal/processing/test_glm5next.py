@@ -119,7 +119,7 @@ def test_rust_engine_encoder_profile_builds_dummies(monkeypatch, modality):
     assert all(item_modality == modality for item_modality, _ in items)
 
 
-def _image_info(**kwargs):
+def _glm5next_info(**kwargs):
     ctx = build_model_context(
         "zai-org/GLM-5.3-Flash",
         limit_mm_per_prompt={"image": 1},
@@ -136,7 +136,7 @@ def test_image_encoder_cache_covers_full_token_budget():
     ordinary non-square images in 7922-8000 tokens were refused with
     HTTP 400 (#59539).
     """
-    info = _image_info()
+    info = _glm5next_info()
     assert info.get_max_image_tokens() == 8000
 
     # The shapes from the issue, with the token counts the processor
@@ -158,10 +158,82 @@ def test_image_encoder_cache_covers_full_token_budget():
 
 
 def test_image_encoder_cache_follows_max_pixels_override():
-    info = _image_info(mm_processor_kwargs={"max_pixels": 1568 * 100})
+    info = _glm5next_info(mm_processor_kwargs={"max_pixels": 1568 * 100})
     assert info.get_max_image_tokens() == 100
     size = info.get_image_size_with_most_features()
     assert (
         info.get_num_image_tokens(image_width=size.width, image_height=size.height)
         == 100
     )
+
+
+@pytest.mark.parametrize(
+    ("mm_processor_kwargs", "expected"),
+    [
+        (None, {"image": 8000, "video": 362_242}),
+        (
+            {"max_pixels": 47_040_000},
+            {"image": 30_000, "video": 47_242},
+        ),
+        (
+            {
+                "videos_kwargs": {
+                    "max_pixels": 47_040_000,
+                    "max_image_tokens": 100,
+                }
+            },
+            {"image": 8000, "video": 47_242},
+        ),
+        (
+            {
+                "images_kwargs": {
+                    "max_pixels": 1568 * 100,
+                    "max_image_tokens": 8000,
+                }
+            },
+            {"image": 100, "video": 362_242},
+        ),
+        (
+            {"videos_kwargs": {"max_image_tokens": 30_000}},
+            {"image": 8000, "video": 47_242},
+        ),
+        (
+            {
+                "max_pixels": 1568 * 100,
+                "videos_kwargs": {"max_pixels": 47_040_000},
+            },
+            {"image": 100, "video": 47_242},
+        ),
+    ],
+)
+def test_mm_processor_kwargs_match_frontend_precedence(mm_processor_kwargs, expected):
+    info = _glm5next_info(mm_processor_kwargs=mm_processor_kwargs)
+
+    assert info.get_mm_max_tokens_per_item(256, {"image": 1, "video": 1}) == expected
+
+
+@pytest.mark.parametrize(
+    ("max_image_tokens", "width", "height", "num_frames", "expected_tokens"),
+    [
+        (100, 280, 140, 5, 150),
+        (30_000, 3840, 2160, 5, 32_292),
+        (30_000, 3840, 2160, 9, 37_375),
+        (240_000, 3840, 2160, 49, 249_375),
+    ],
+)
+def test_video_encoder_cache_covers_temporal_padding(
+    max_image_tokens, width, height, num_frames, expected_tokens
+):
+    max_pixels = 1568 * max_image_tokens
+    info = _glm5next_info(mm_processor_kwargs={"max_pixels": max_pixels})
+    budget = info.get_mm_max_tokens_per_item(256, {"video": 1})["video"]
+
+    _, num_tokens = info._get_vision_info(
+        image_width=width,
+        image_height=height,
+        num_frames=num_frames,
+        max_image_pixels=max_pixels,
+    )
+
+    assert num_tokens == expected_tokens
+    assert num_tokens <= budget

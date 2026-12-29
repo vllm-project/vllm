@@ -15,6 +15,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
@@ -210,6 +211,10 @@ class CudaRuntime(DeviceRuntime):
                     device_to_cpu, host_memory_is_pinned, page_sizes
                 ),
                 clear_error=_clear_pending_device_error,
+                # Event timing fails under NVIDIA Confidential Computing
+                # (vLLM replaces torch.Event there) and is not reliable, so
+                # transfers are not timed.
+                enable_timing=not current_platform.is_confidential_compute(),
             ),
             device_to_cpu=device_to_cpu,
         )

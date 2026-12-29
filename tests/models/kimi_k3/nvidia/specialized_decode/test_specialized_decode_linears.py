@@ -94,13 +94,14 @@ def test_decode_projection_graph_and_pitch():
 def test_warp_tactic_residency(m):
     """Warp split-K tactics keep every wave's CTAs resident (one SM's shared memory
     holds `ceil(ctas / SMs)` rings) and fit the kernel's limits."""
+    fi = decode.warp_splitk
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     for n, k in SHAPES:
         t = decode.warp_tactic(m, n, k, sms)
         ctas = (n // t.output_tile) * -(-m // t.token_tile)
         resident = -(-ctas // sms)
-        need = resident * (decode._smem_bytes(t) + decode._CTA_RESERVED_SMEM)
-        assert need <= decode._SM_SMEM_BYTES or t.stages == 2
+        need = resident * (fi._smem_bytes(t) + fi._CTA_RESERVED_SMEM)
+        assert need <= fi._SM_SMEM_BYTES or t.stages == 2
         assert t.token_tile >= min(m, 16)
 
 
