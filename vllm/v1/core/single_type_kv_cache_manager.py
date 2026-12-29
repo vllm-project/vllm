@@ -715,11 +715,15 @@ class SingleTypeKVCacheManager(ABC):
         """
         return None
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(
+        self, request_id: str, *, defer_pool_free: bool = True
+    ) -> list[KVCacheBlock]:
         """Detach the request's block table without releasing its references.
 
         Args:
             request_id: The request ID.
+            defer_pool_free: Whether the caller will defer returning blocks to
+                the pool rather than freeing them immediately.
 
         Returns:
             The request's block table: block `i` covers tokens
@@ -732,10 +736,6 @@ class SingleTypeKVCacheManager(ABC):
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
-
-    def pop_blocks_for_deferred_free(self, request_id: str) -> list[KVCacheBlock]:
-        """Detach without releasing pool references until deferred drain."""
-        return self.pop_blocks_for_free(request_id)
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache blocks retained until the request stops computing."""
@@ -1513,9 +1513,11 @@ class _TailBackedSlidingWindowManager(SlidingWindowManager):
             self.block_pool.free_blocks(freed)
         self._num_null_prefix_blocks[request_id] = max(start, last_block)
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(
+        self, request_id: str, *, defer_pool_free: bool = True
+    ) -> list[KVCacheBlock]:
         self._num_null_prefix_blocks.pop(request_id, None)
-        return super().pop_blocks_for_free(request_id)
+        return super().pop_blocks_for_free(request_id, defer_pool_free=defer_pool_free)
 
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
         # The request span bounds short prompts; in-flight tails bound long ones.
@@ -2783,7 +2785,9 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return self.kv_cache_group_id, source_block, boundary_tokens
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(
+        self, request_id: str, *, defer_pool_free: bool = True
+    ) -> list[KVCacheBlock]:
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
@@ -2810,7 +2814,7 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        return super().pop_blocks_for_free(request_id, defer_pool_free=defer_pool_free)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -3284,14 +3288,11 @@ class HiSparseHostManager(FullAttentionManager):
         )
 
     def pop_blocks_for_free(
-        self, request_id: str, *, defer_pool_free: bool = False
+        self, request_id: str, *, defer_pool_free: bool = True
     ) -> list[KVCacheBlock]:
         assert self.coordinator is not None
         self.coordinator.free(request_id, defer_pool_free=defer_pool_free)
-        return super().pop_blocks_for_free(request_id)
-
-    def pop_blocks_for_deferred_free(self, request_id: str) -> list[KVCacheBlock]:
-        return self.pop_blocks_for_free(request_id, defer_pool_free=True)
+        return super().pop_blocks_for_free(request_id, defer_pool_free=defer_pool_free)
 
 
 class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
@@ -3450,10 +3451,12 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         req_blocks.extend(new_blocks)
         return new_blocks
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(
+        self, request_id: str, *, defer_pool_free: bool = True
+    ) -> list[KVCacheBlock]:
         self.hot_buffer_requests.discard(request_id)
         assert request_id not in self.preallocated
-        return super().pop_blocks_for_free(request_id)
+        return super().pop_blocks_for_free(request_id, defer_pool_free=defer_pool_free)
 
 
 class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
@@ -3551,17 +3554,14 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         return new_blocks
 
     def pop_blocks_for_free(
-        self, request_id: str, *, defer_pool_free: bool = False
+        self, request_id: str, *, defer_pool_free: bool = True
     ) -> list[KVCacheBlock]:
         assert self.coordinator is not None
         self.coordinator.free(request_id, defer_pool_free=defer_pool_free)
         blocks = self.get_residency_row(request_id)
         self.residency_changes.pop(request_id, None)
-        super().pop_blocks_for_free(request_id)
+        super().pop_blocks_for_free(request_id, defer_pool_free=defer_pool_free)
         return blocks
-
-    def pop_blocks_for_deferred_free(self, request_id: str) -> list[KVCacheBlock]:
-        return self.pop_blocks_for_free(request_id, defer_pool_free=True)
 
     def revive_device_pages(
         self,

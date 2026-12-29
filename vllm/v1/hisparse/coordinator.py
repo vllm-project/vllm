@@ -1153,8 +1153,7 @@ class HiSparseCoordinator:
                     released.append(block)
                 else:
                     continue
-                if not defer_pool_free:
-                    deprioritized.append(block)
+                deprioritized.append(block)
                 row_dropped.append(page_idx)
         if released:
             self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
