@@ -656,10 +656,7 @@ def finalize_mega_moe_weights(model: nn.Module) -> None:
     for module in list(model.modules()):
         experts = getattr(module, "experts", None)
         if isinstance(experts, DeepseekV4AiterMegaMoEExperts):
-            if (
-                experts.fuse_shared_expert
-                and getattr(module, "shared_experts", None) is not None
-            ):
+            if experts.fuse_shared_expert:
                 experts.load_shared_expert(module.shared_experts)
                 module.shared_experts = None
             experts.finalize_weights()
