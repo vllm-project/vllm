@@ -385,7 +385,9 @@ class SpecializedDecode:
         self.shared_up = buffer(shared, torch.bfloat16)
         # The shared expert's down output (aux stream; it publishes itself).
         self.shared_out = buffer(H, torch.bfloat16)
-        self.aux_stream = aux_stream()
+        side_stream = aux_stream()
+        assert side_stream is not None
+        self.aux_stream = side_stream
         self.forked, self.routed, self.quantized, self.shared_done = (
             torch.cuda.Event(),
             torch.cuda.Event(),
@@ -698,6 +700,7 @@ class SpecializedDecode:
                 )
             self.quantized.record()
             up = layer.shared_up.run(shared_x, self.shared_up[:num_tokens])
+            assert up is not None  # no mailbox
             if layer.shared_mxfp8:
                 q, _, swizzled = mxfp8_quantize(up, relu2=True)
                 h = QuantizedActivation(q, swizzled, up.dtype, up.shape, kMxfp8Dynamic)

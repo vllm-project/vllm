@@ -111,6 +111,7 @@ def unsupported(
 ) -> str | None:
     if (reason := unsupported_cache(kv_cache, window)) is not None:
         return reason
+    assert window is not None  # `unsupported_cache` refuses None.
     page_slots = kv_cache.shape[2]
     if heads != HEADS:
         return f"{heads} query heads, kernel needs {HEADS}"

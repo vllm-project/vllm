@@ -809,6 +809,7 @@ def test_shared_mxfp8(k, n, backend, tmp_path, default_vllm_config, dist_init):
             )
             for a, relu2 in ((x, False), (relu2_x, True)):
                 q, scale, swizzled = mxfp8_quantize(a, relu2=relu2)
+                assert swizzled is not None
                 y = torch.relu(a).square() if relu2 else a
                 expected_q, expected_scale = mxfp8_e4m3_quantize(y, False, 256)
                 assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))

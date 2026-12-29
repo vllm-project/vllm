@@ -143,6 +143,8 @@ class _SplitKvAttnBase:
     """Persistent split-KV decode attention on tcgen05, one CTA per SM."""
 
     tmem_q = TMEM_Q  # `_load_q` also serves the one-pass sliding-window kernel.
+    # Before v_scale, FP8 values are bounded by 448.
+    partial_dtype = Float16
 
     def __init__(
         self,
@@ -644,9 +646,6 @@ class _SplitKvAttnBase:
 
 
 class ErgoGlobalAttnKernel(_SplitKvAttnBase):
-    # Before v_scale, FP8 values are bounded by 448.
-    partial_dtype = Float16
-
     @cute.jit
     def __call__(
         self,
