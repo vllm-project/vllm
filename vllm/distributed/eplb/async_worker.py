@@ -55,7 +55,8 @@ class AsyncEplbExecutor:
         self.thread.start()
 
     def submit(self, name: str, fn: Callable[..., Any], **kwargs: Any) -> Future:
-        """Queue a job. Jobs run one at a time, in submission order.
+        """Queue a job. Jobs run one at a time, in submission order. A job sees every
+        event recorded before its submission.
 
         Args:
             name: What the job does, for the error log.
