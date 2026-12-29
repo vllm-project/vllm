@@ -141,6 +141,7 @@ steps:
 # 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
 - label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
   key: lm-eval-medium-models-1xh100
+  gpu_memory_gib: 39
   automatic_shard: true
   device: h100
   optional: true
@@ -179,6 +180,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models"
   key: lm-eval-small-models-1xb200
+  gpu_memory_gib: 35
   automatic_shard: true
   timeout_in_minutes: 50
   device: b200-k8s
@@ -218,6 +220,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models Distributed"
   key: lm-eval-small-models-distributed-2xb200
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 120
   device: b200-k8s
@@ -502,6 +505,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval ReplaySSM"
   key: lm-eval-replayssm-2xb200
+  gpu_memory_gib: 53
   automatic_shard: true
   timeout_in_minutes: 60
   device: b200-k8s
@@ -564,6 +568,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Large Models EP"
   key: lm-eval-large-models-ep-2xb200
+  gpu_memory_gib: 59
   automatic_shard: true
   timeout_in_minutes: 60
   device: b200-k8s
@@ -619,6 +624,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Qwen3.5 Models"
   key: lm-eval-qwen3-5-models-2xb200
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 45
   device: b200-k8s
@@ -923,6 +929,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-h100-temporary
+  gpu_memory_gib: 36
   automatic_shard: true
   device: h100
   optional: true
@@ -954,6 +961,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-b200-temporary
+  whole_gpu: true
   automatic_shard: true
   device: b200-k8s
   optional: true
@@ -990,6 +998,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] MoE Refactor DP Integration"
   key: moe-refactor-integration-test-b200-dp-temporary
+  whole_gpu: true
   automatic_shard: true
   device: b200-k8s
   optional: true
@@ -1074,6 +1083,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-h100-default
+  whole_gpu: true
   automatic_shard: true
   optional: true
   timeout_in_minutes: 70
@@ -1109,6 +1119,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-h100-act
+  whole_gpu: true
   automatic_shard: true
   optional: true
   timeout_in_minutes: 90
@@ -1144,6 +1155,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP"
   key: lm-eval-humming-h100-deepep
+  gpu_memory_gib: 26
   automatic_shard: true
   optional: true
   timeout_in_minutes: 60
@@ -1166,6 +1178,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-b200-default
+  gpu_memory_gib: 44
   automatic_shard: true
   optional: true
   timeout_in_minutes: 50
@@ -1205,6 +1218,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-b200-act
+  gpu_memory_gib: 44
   automatic_shard: true
   optional: true
   timeout_in_minutes: 50
@@ -1417,6 +1431,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xh100
+  gpu_memory_gib: 19
   automatic_shard: true
   timeout_in_minutes: 35
   device: h100
@@ -1456,6 +1471,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xb200
+  gpu_memory_gib: 15
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s
@@ -1796,6 +1812,7 @@ steps:
 
 - label: ":nvidia: (H100) LM Eval KV-Offload Medium"
   key: kv-offload-medium
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 45
   device: h100
