@@ -1413,6 +1413,9 @@ class FusedMoEConfig:
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
 
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
+    activation_clamped_relu2_limit: float | None = None
+
     max_capture_size: int = 0
 
     # Set by __post_init__
@@ -1490,14 +1493,10 @@ class FusedMoEConfig:
                 "Turn it off by setting VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0"
             )
 
-        if not self.is_act_and_mul and not (
-            current_platform.is_cuda_alike()
-            or current_platform.is_xpu()
-            or current_platform.is_cpu()
-        ):
+        if not self.is_act_and_mul and not current_platform.supports_non_gated_moe():
             raise NotImplementedError(
-                "is_act_and_mul=False is supported only for CUDA, XPU, ROCm and "
-                "CPU for now"
+                "is_act_and_mul=False is not supported on "
+                f"{type(current_platform).__name__}"
             )
 
     @property

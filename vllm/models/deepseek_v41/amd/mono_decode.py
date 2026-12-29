@@ -230,28 +230,31 @@ def _max_rows() -> int:
     return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
 
 
-def _capture_plain_experts(experts) -> None:
+def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
     """gfx942: vLLM converts the routed experts to its Triton kernels' format
     when the weights are loaded and frees the plain scales. Wrap that step so
     the gfx942 copies (`weights942.moe_copies`) are made from the
-    plain tensors first."""
+    plain tensors first. A whole layer's w13 is the copy its K2 reads (the
+    folded one where K2 takes the fast build, `weights942.folded`), an
+    `ffn_only` layer's the plain one."""
     qm = experts.quant_method
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
         if layer is experts:
+            from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
             from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
 
-            _keep_copies(
-                layer,
-                moe_copies(
-                    layer.w13_weight.data,
-                    _scale_bytes(layer.w13_weight_scale.data),
-                    layer.w2_weight.data,
-                    _scale_bytes(layer.w2_weight_scale.data),
-                    _routed_inter_942(),
-                ),
+            plain = (
+                layer.w13_weight.data,
+                _scale_bytes(layer.w13_weight_scale.data),
+                layer.w2_weight.data,
+                _scale_bytes(layer.w2_weight_scale.data),
+                _routed_inter_942(),
             )
+            fold = not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size())
+            copies = moe_copies(*plain, fold=True) if fold else moe_copies(*plain)
+            _keep_copies(layer, copies)
         return original(layer)
 
     qm.process_weights_after_loading = process_weights_after_loading
@@ -316,7 +319,7 @@ def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
     with that profile off or with `enforce_eager` they would not count. A
     layer that takes only the FFN launch needs no attention copies."""
     ffn = layer.ffn
-    _capture_plain_experts(ffn.experts.routed_experts)
+    _capture_plain_experts(ffn.experts.routed_experts, ffn_only)
     sh = ffn.shared_experts
     # _create refuses layers without a shared expert.
     assert sh is not None
@@ -446,10 +449,49 @@ def _select(
     normed: torch.Tensor,
     qr: torch.Tensor,
     qx: tuple[torch.Tensor, torch.Tensor] | None = None,
+    proj: tuple[torch.Tensor | None, torch.Tensor] | None = None,
 ) -> None:
     """An index layer's compressor and top-k selection, from K1's normed input,
-    bf16 qr and its MXFP8 form `qx` (`index_select.select`)."""
-    index_select.select(layer, positions, normed, qr, qx)
+    bf16 qr and its MXFP8 form `qx` (`index_select.select`); `proj`: K1's
+    kv_score and indexer weights (`DSV41MonoLayer.ixp_outs`)."""
+    index_select.select(layer, positions, normed, qr, qx, proj)
+
+
+# The TP size whose index sources run their indexer projections in K1.
+IXP_TP = 8
+
+
+def _ixp_weights(
+    layer: "DeepseekV4DecoderLayer",
+) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+    """(kv_score weight or None, weights_proj weight) for K1 to run an index
+    source's indexer projections between its q / kv norms and wq_b
+    (`stages.ixp`), or None (gfx942, or weights not in the layout K1 reads)."""
+    if _on_gfx942():
+        return None
+    attn = layer.attn
+    comp, ind = attn.compressor, attn.indexer
+    w_w = getattr(getattr(ind, "weights_proj", None), "weight", None)
+    w_kv = None if comp is None else comp.fused_wkv_wgate.weight
+    why = None
+    if w_w is None:
+        why = "no weights_proj weight"
+    for n, w in (("kv", w_kv), ("w", w_w)):
+        if w is not None and (
+            w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or w.shape[1] != 5120
+            or w.shape[0] % 16
+        ):
+            why = f"{n} weight {w.dtype} {tuple(w.shape)} {w.stride()}"
+    if why is not None:
+        logger.warning_once(
+            "DSv4.1 mono ixp off for layer %s: %s", layer.attn.layer_id, why
+        )
+        return None
+    logger.info_once("DSv4.1 mono ixp on (mid): K1 runs the index projections")
+    assert w_w is not None
+    return w_kv, w_w
 
 
 class MonoDecodeLayer:
@@ -711,7 +753,7 @@ class MonoDecodeLayer:
         f = layer.ffn
         e, sh = f.experts.routed_experts, f.shared_experts
         assert sh is not None, "DeepSeek-V4.1 layers have a shared expert"
-        w13, w13_s, w2, w2_s = e.mono942
+        w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
         sgu, sgu_s = sh.gate_up_proj.mono942
         sw2, sw2_s = sh.down_proj.mono942
         weights = MonoLayerWeights(
@@ -734,6 +776,7 @@ class MonoDecodeLayer:
             sgu_s=sgu_s,
             sw2=sw2,
             sw2_s=sw2_s,
+            w13_bases=bases[0] if bases else None,
         )
         weights.check_942(get_tensor_model_parallel_world_size(), f.n_routed_experts)
         return weights
@@ -948,9 +991,23 @@ class MonoDecodeLayer:
             fold = False
         kw: dict[str, Any] = {}
         if attn.indexer is not None:
-            kw["select"] = lambda normed, qr, qx=None: _select(
-                layer, positions, normed, qr, qx
+            # measured at TP8; other TP sizes keep the separate projections
+            ixp = (
+                _ixp_weights(layer)
+                if self.plain_fp8_kv and runner.tp == IXP_TP
+                else None
             )
+            if ixp is not None:
+                kw["ixp"] = ixp
+                n = x.shape[0]
+                rows = (0 if ixp[0] is None else ixp[0].shape[0], ixp[1].shape[0])
+                kw["select"] = lambda normed, qr, qx=None: _select(
+                    layer, positions, normed, qr, qx, runner.ixp_outs(n, *rows)
+                )
+            else:
+                kw["select"] = lambda normed, qr, qx=None: _select(
+                    layer, positions, normed, qr, qx
+                )
         if attn.compress_ratio:
             assert comp is not None
             kw.update(
