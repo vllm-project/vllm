@@ -1974,6 +1974,7 @@ def test_replicated_groups_exclude_unsupported_layouts(case):
         make_kv_cache_group(["layer"], replace(base_spec, max_tp_shards=1)),
         _mamba_group(["state"]),
     ]
+    kv_cache_config.global_kv_cache_groups = tuple(kv_cache_config.kv_cache_groups)
     tensor = kv_cache_config.kv_cache_tensors[0]
     if case == "host":
         tensor.host_resident = True
