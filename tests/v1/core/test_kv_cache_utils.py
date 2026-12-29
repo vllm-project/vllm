@@ -36,7 +36,6 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.attention import HiSparseConfig
-from vllm.config.cache import PrefixCachingHashAlgo
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_events import (
@@ -53,13 +52,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
-from vllm.utils.hashing import (
-    get_hash_fn_by_name,
-    sha256,
-    sha256_cbor,
-    xxhash,
-    xxhash_cbor,
-)
+from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -391,7 +384,6 @@ def make_request(
     cache_salt: str | None = None,
     prompt_embeds: torch.Tensor | None = None,
     num_hash_lookahead_tokens: int = 0,
-    prompt_is_token_ids: list[bool] | None = None,
     num_prompt_embeds_hash_threads: int = 1,
 ):
     mm_features = []
@@ -424,7 +416,6 @@ def make_request(
             num_prompt_embeds_hash_threads,
         ),
         prompt_embeds=prompt_embeds,
-        prompt_is_token_ids=prompt_is_token_ids,
     )
 
 
@@ -2421,50 +2412,46 @@ def test_prompt_embeds_hash_threads_setting_overrides_the_default(
     assert kv_cache_utils.num_prompt_embeds_hash_threads(vllm_config) == expected
 
 
-@pytest.mark.parametrize("hash_algo", get_args(PrefixCachingHashAlgo))
-@pytest.mark.parametrize("mixed_prompt", [False, True])
+@pytest.mark.parametrize("storage_offset", [0, 3])
 @pytest.mark.parametrize("num_lookahead", [0, 1])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_parallel_prompt_embeds_hashing_matches_sequential(
-    hash_algo: str,
-    mixed_prompt: bool,
-    num_lookahead: int,
-    dtype: torch.dtype,
+    storage_offset: int, num_lookahead: int, dtype: torch.dtype
 ):
     """Hashing prompt embeds on the thread pool must not change any block hash,
-    including blocks hashed later as the request grows. bfloat16 has no numpy
+    including blocks hashed later as the request grows. With lookahead, the
+    last prompt block reads past the prompt embeds. bfloat16 has no numpy
     dtype, so its bytes are exported through a uint8 view."""
-    hash_fn = get_hash_fn_by_name(hash_algo)
     block_size = 16
-    num_prompt_tokens = 64 * block_size + 5
-    prompt_embeds = torch.randn(num_prompt_tokens, 2048, dtype=dtype)
+    num_prompt_tokens = 64 * block_size
+    storage = torch.randn(storage_offset + num_prompt_tokens, 2048, dtype=dtype)
+    prompt_embeds = storage[storage_offset:]
     block_nbytes = block_size * prompt_embeds[:1].nbytes
     assert block_nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
     assert prompt_embeds.nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
-    prompt_token_ids = prompt_is_token_ids = None
-    if mixed_prompt:
-        prompt_token_ids = list(range(num_prompt_tokens))
-        prompt_is_token_ids = [i % 3 == 0 for i in range(num_prompt_tokens)]
+    kv_cache_utils._prompt_embeds_hash_pool.cache_clear()
 
     sequential, parallel = (
         make_request(
             request_id=str(num_threads),
-            prompt_token_ids=prompt_token_ids,
+            prompt_token_ids=None,
             block_size=block_size,
-            hash_fn=hash_fn,
+            hash_fn=sha256,
             prompt_embeds=prompt_embeds,
             num_hash_lookahead_tokens=num_lookahead,
-            prompt_is_token_ids=prompt_is_token_ids,
             num_prompt_embeds_hash_threads=num_threads,
         )
         for num_threads in (1, 4)
     )
-    assert len(parallel.block_hashes) == 64
+    # The pool is created only to hash blocks on it.
+    assert kv_cache_utils._prompt_embeds_hash_pool.cache_info().currsize == 1
+    num_blocks = (num_prompt_tokens - num_lookahead) // block_size
+    assert len(parallel.block_hashes) == num_blocks
     assert parallel.block_hashes == sequential.block_hashes
 
     for request in (sequential, parallel):
         request.append_output_token_ids(list(range(2 * block_size)))
-    assert len(parallel.block_hashes) == 66
+    assert len(parallel.block_hashes) == num_blocks + 2
     assert parallel.block_hashes == sequential.block_hashes
 
 
