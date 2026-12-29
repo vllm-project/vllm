@@ -113,7 +113,22 @@ def chunk_ranges(padded_bytes: int) -> list[tuple[int, int]]:
 
 @functools.cache
 def _device_numa_node(device: int) -> int:
-    # Cached: each query initializes and shuts down amdsmi.
+    # The device's node from its PCI address. The platform's list of every
+    # visible device's node fails when a DP rank is assigned one device of
+    # several visible ones (`--device-ids`). Cached: that list initializes
+    # and shuts down amdsmi.
+    try:
+        props = torch.cuda.get_device_properties(device)
+        bdf = (
+            f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
+            f"{props.pci_device_id:02x}.0"
+        )
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node") as f:
+            node = int(f.read())
+        if node >= 0:
+            return node
+    except (AttributeError, OSError, ValueError):
+        pass
     nodes = current_platform.get_all_device_numa_nodes()
     if nodes is None:
         raise RuntimeError("the GPU's NUMA node is unknown")

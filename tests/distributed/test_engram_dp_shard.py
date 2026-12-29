@@ -1175,6 +1175,24 @@ def test_engram_hip_host_table_failure_clears_hip_error():
     assert torch.ones(4, device="cuda").sum().item() == 4
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or torch.accelerator.device_count() < 2,
+    reason="needs 2 ROCm GPUs",
+)
+def test_engram_hip_host_table_numa_node_with_assigned_device(monkeypatch):
+    """A DP rank assigned one of several visible devices (`--device-ids`):
+    the platform cannot list every device's NUMA node, and the host table
+    still places its memory on the current device's node."""
+    from vllm.platforms import interface, rocm_host_memory
+
+    device = torch.accelerator.current_device_index()
+    expected = current_platform.get_all_device_numa_nodes()[device]
+    monkeypatch.setattr(interface, "_assigned_physical_gpu_ids", [device])
+    assert current_platform.get_all_device_numa_nodes() is None
+    rocm_host_memory._device_numa_node.cache_clear()
+    assert rocm_host_memory._gpu_numa_node() == expected
+
+
 @pytest.mark.parametrize(
     "cpu_offload,dp_size,error",
     [
