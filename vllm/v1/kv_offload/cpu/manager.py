@@ -8,9 +8,6 @@ from time import monotonic
 
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CommittedHits,
@@ -43,6 +40,7 @@ from vllm.v1.kv_offload.cpu.hints import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -116,6 +114,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
         self._num_write_pending_chunks: int = 0
+        self._invalidation_epoch: int = 0
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
@@ -134,14 +133,23 @@ class CPUOffloadingManager(OffloadingManager):
         # Ready chunks each request's commit_hits holds until its load, by
         # req_id. Only a request that holds a pin has an entry.
         self._commit_pins: dict[str, set[OffloadKey]] = {}
-        self._chunk_stats = OffloadingConnectorStats()
+        self._chunk_stats = OffloadingStats()
 
-        self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
+        self._retention = RetentionLeases(
+            self._policy, num_chunks, default_retention_ttl_s
+        )
 
         # Number of chunk references. It is ordered so can evict the LRU entry in O(1).
         self.counts: OrderedDict[OffloadKey, int] | None = (
             OrderedDict() if store_threshold >= 2 else None
         )
+
+    @property
+    def invalidation_epoch(self) -> int:
+        """How many ready chunks were invalidated while in use. An idle chunk
+        is removed at once and an invalidated pending write reads `MISS`, so
+        neither counts."""
+        return self._invalidation_epoch
 
     # --- chunk pool ---
 
@@ -215,6 +223,8 @@ class CPUOffloadingManager(OffloadingManager):
                 removed_keys.append(key)
             else:
                 chunk.invalidated = True
+                if chunk.is_ready:
+                    self._invalidation_epoch += 1
         self._add_removed_event(removed_keys)
         self._count_hint_keys(
             INVALIDATE_ACTION_TYPE,
@@ -761,19 +771,28 @@ class CPUOffloadingManager(OffloadingManager):
         return removed_keys
 
     @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        self._retention.on_request_keys(req_context, keys, positions)
+
+    @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         # A commit that never reached prepare_load (an abort, say) is released
         # here.
         self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
-            self._retention.on_request_finished(req_context, ())
+            self._retention.on_request_finished(req_context, frozenset())
             return
         stored_chunks = state.stored_chunks
-        # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
-        outcomes = self._retention.on_request_finished(req_context, keys)
+        outcomes = self._retention.on_request_finished(
+            req_context, state.seen_keys, dropped_keys=(stored_chunks or {}).keys()
+        )
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
         if stored_chunks:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
@@ -908,8 +927,8 @@ class CPUOffloadingManager(OffloadingManager):
         """Report the CPU cache facts of the one cache this manager holds."""
         return [self._config_info]
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
-        stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
+    def get_stats(self) -> OffloadingStats | None:
+        stats, self._chunk_stats = self._chunk_stats, OffloadingStats()
 
         resident = (
             self._num_allocated_chunks
