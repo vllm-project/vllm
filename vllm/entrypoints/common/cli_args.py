@@ -55,14 +55,21 @@ class LoRAParserAction(argparse.Action):
         for item in values:
             if item in [None, ""]:  # Skip if item is None or empty string
                 continue
-            if "=" in item and "," not in item:  # Old format: name=path
+            if not item.lstrip().startswith(("{", "[")) and "=" in item:
+                # Old format: name=path (the path may contain commas)
                 name, path = item.split("=", 1)
                 lora_list.append(LoRAModulePath(name, path))
-            else:  # Assume JSON format
+            else:  # Assume JSON format: an object or a list of objects
                 try:
-                    lora_dict = json.loads(item)
-                    lora = LoRAModulePath(**lora_dict)
-                    lora_list.append(lora)
+                    parsed = json.loads(item)
+                    lora_dicts = parsed if isinstance(parsed, list) else [parsed]
+                    for lora_dict in lora_dicts:
+                        if not isinstance(lora_dict, dict):
+                            raise TypeError(
+                                "expected a JSON object or a list of "
+                                f"JSON objects, got {type(lora_dict).__name__}"
+                            )
+                        lora_list.append(LoRAModulePath(**lora_dict))
                 except json.JSONDecodeError:
                     parser.error(f"Invalid JSON format for --lora-modules: {item}")
                 except TypeError as e:
