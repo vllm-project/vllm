@@ -99,8 +99,6 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     bf_lo,
     butterfly,
     div_rn,
-    fmax,
-    fmin,
     fp8_pack4,
     fresh,
     hw_exp2,
@@ -1556,7 +1554,7 @@ def lane63(v):
 def _silu_mul(g, u):
     """VLLM's silu_and_mul_with_clamp (the shared expert's): gate min limit,
     up clamped; silu = g / (1 + expf(-g)) rounded to bf16, then times up."""
-    g = bf16_round(fmin(g, fx.Float32(LIMIT)))
+    g = bf16_round(fx.min(g, fx.Float32(LIMIT)))
     u = fx.max(fx.min(u, fx.Float32(LIMIT)), fx.Float32(-LIMIT))
     act = bf16_round(g / (fx.Float32(1.0) + fx.Float32(fmath.exp(-g))))
     return act * u
@@ -1621,7 +1619,7 @@ def smid_quant(c, task, t0, n):
         ]
         amax = abs(vals[0])
         for y in vals[1:]:
-            amax = fmax(amax, abs(y))
+            amax = fx.max(amax, abs(y))
         # vLLM's down_proj input quant (mxfp8_e4m3_quantize)
         code = vllm_mx_code(amax)
         inv = ((254 - code) << 23).bitcast(fx.Float32)
@@ -2276,14 +2274,16 @@ def ug_epilogue(c, part0, idx, first, count):
                     )
                     for t in range(2)
                 ]
-            gc = fmin(g, fx.Float32(LIMIT))
-            uc = fmax(fmin(up, fx.Float32(LIMIT)), fx.Float32(-LIMIT))
+            gc = fx.min(g, fx.Float32(LIMIT))
+            uc = fx.max(fx.min(up, fx.Float32(LIMIT)), fx.Float32(-LIMIT))
             sig = hw_rcp(fx.Float32(1.0) + hw_exp2(gc * fx.Float32(-LOG2E)))
             # the stage-1 kernel stores the intermediate as bf16; the stage-2 input
             # quant (fused_mx_quant_moe_sort) makes it MXFP8: amax floored 1e-10,
             # the ceil code, x / scale clamped, RNE
             v = bf16_round(gc * sig * uc)
-            amax = fmax(butterfly(abs(v), (1, 2, 4, 8, 16), fmax), fx.Float32(1e-10))
+            amax = fx.max(
+                butterfly(abs(v), (1, 2, 4, 8, 16), fx.max), fx.Float32(1e-10)
+            )
             code = code_ceil(amax * fx.Float32(1.0 / FP8_MAX))
             q8 = clamp_fp8(v * rcp_pow2(code))
             row = first + t

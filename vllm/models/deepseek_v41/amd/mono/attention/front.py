@@ -37,7 +37,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from ..common.arch import GFX942
-from ..common.ops import bf16_pair, fmax
+from ..common.ops import bf16_pair
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -238,7 +238,7 @@ def stage_xq(c, unit, w, live):
         vals += [bf_lo(w[d]), bf_hi(w[d])]
     amax = abs(vals[0])
     for v in vals[1:]:
-        amax = fmax(amax, abs(v))
+        amax = fx.max(amax, abs(v))
     amax = butterfly(amax, (1, 2), fx.max)
     code = mx_code(amax)
     mul = mx_mul(code)
@@ -345,7 +345,7 @@ def quant_x_half(c, regs, n):
             vals += [bf_lo(w[d]), bf_hi(w[d])]
         amax = abs(vals[0])
         for v in vals[1:]:
-            amax = fmax(amax, abs(v))
+            amax = fx.max(amax, abs(v))
         amax = butterfly(amax, (1, 2), fx.max)
         code = mx_code(amax)
         mul = mx_mul(code)

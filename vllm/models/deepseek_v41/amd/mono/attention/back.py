@@ -37,7 +37,6 @@ from flydsl.expr.typing import T, as_ir_value
 
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, ocp_to_fnuz
-from ..common.ops import fmax
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -561,7 +560,9 @@ def stage_split(c, unit, pre=None):
                     for i in range(4)
                 ]
                 mw = butterfly(
-                    fmax(fmax(sv[0], sv[1]), fmax(sv[2], sv[3])), (32, 16), fmax
+                    fx.max(fx.max(sv[0], sv[1]), fx.max(sv[2], sv[3])),
+                    (32, 16),
+                    fx.max,
                 )
                 if owned(g == 0, owner):
                     fx.ptr_store(
@@ -574,7 +575,7 @@ def stage_split(c, unit, pre=None):
                 hti = hgi * nht + ht
                 m = fx.ptr_load(st + (hti * nkt) * HEAD_TILE + r16)
                 for j in range_constexpr(1, nkt):
-                    m = fmax(m, fx.ptr_load(st + (hti * nkt + j) * HEAD_TILE + r16))
+                    m = fx.max(m, fx.ptr_load(st + (hti * nkt + j) * HEAD_TILE + r16))
                 sv = svs[ht]
                 p = [
                     fx.Float32(valid[i].select(hw_exp2(sv[i] - m), fx.Float32(0.0)))
@@ -605,7 +606,7 @@ def stage_split(c, unit, pre=None):
             mm = fx.ptr_load(st + (hts * nkt) * HEAD_TILE + hr)
             ll = fx.ptr_load(lst + (hts * nkt) * HEAD_TILE + hr)
             for j in range_constexpr(1, nkt):
-                mm = fmax(mm, fx.ptr_load(st + (hts * nkt + j) * HEAD_TILE + hr))
+                mm = fx.max(mm, fx.ptr_load(st + (hts * nkt + j) * HEAD_TILE + hr))
                 ll = ll + fx.ptr_load(lst + (hts * nkt + j) * HEAD_TILE + hr)
             if const_expr(c["fuse"]):
                 fx.ptr_store(mm, st + (hts * nkt) * HEAD_TILE + hr)
@@ -1570,8 +1571,8 @@ def stage_combine(c, unit):
         for e in range_constexpr(pairs):
             vals += [bf_lo(pv[e]), bf_hi(pv[e])]
         vs.append([fx.Float32(live.select(v, fx.Float32(0.0))) for v in vals])
-        m = fmax(m, mc)
-    m_final = fmax(m, sink)
+        m = fx.max(m, mc)
+    m_final = fx.max(m, sink)
     lsum = hw_exp2(sink - m_final)
     tot = [fx.Float32(0.0)] * dims
     for cc in range_constexpr(nchunk):
@@ -1594,7 +1595,7 @@ def stage_combine(c, unit):
         y += [e * cs[i] + od * sn[i], od * cs[i] - e * sn[i]]
     amax = abs(y[0])
     for v in y[1:]:
-        amax = fmax(amax, abs(v))
+        amax = fx.max(amax, abs(v))
     if const_expr(ch == 2):
         amax = butterfly(amax, (1, 2, 4), fx.max)  # 32 dims = 8 lanes
         code = mx_code(amax)
