@@ -30,6 +30,8 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dcp_group
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -39,7 +41,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     build_prefill_chunk_metadata,
     get_max_prefill_buffer_size,
 )
-from vllm.v1.attention.ops.cp_common import symm_mem
+from vllm.v1.attention.ops.cp_common import direct_cp_enabled, symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec
 
@@ -396,6 +398,34 @@ def build_dcp_shardq_context(
         slot_mapping=to_device(slot_mapping, torch.int64),
         indexer_chunks=[chunk for chunk in indexer_chunks if chunk is not None],
         gather_indices=to_device(gather_indices, torch.int64),
+    )
+
+
+def dcp_shardq_eligible(vllm_config: "VllmConfig") -> bool:
+    """Whether the config can run DCP ShardQ's gathered-context path (DCP > 1).
+
+    Shared by the MLA and Mistral 5 SparseMQA gates. The gathered context is
+    laid out for interleave 1, in one workspace that micro-batches would
+    share, and its exchanges need symmetric memory and the CuTeDSL push
+    kernel. `dcp_comm_backend` is deliberately not checked: ShardQ's
+    exchanges run on the PCP attention group, and the MLA path is tested
+    end-to-end with both "ag_rs" and "a2a" combine backends
+    (tests/v1/attention/test_dcp_shardq.py).
+    """
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    # A disaggregated decode instance receives its prefills' KV, so it would
+    # hold the gathered-context workspace for nothing.
+    decode_instance = (
+        kv_transfer_config is not None and kv_transfer_config.kv_role == "kv_consumer"
+    )
+    return (
+        not decode_instance
+        and parallel_config.cp_kv_cache_interleave_size == 1
+        and not parallel_config.use_ubatching
+        and current_platform.is_device_capability_family(100)
+        and has_cutedsl()
+        and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
     )
 
 
