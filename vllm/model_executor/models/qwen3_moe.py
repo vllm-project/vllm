@@ -301,6 +301,9 @@ class Qwen3MoeAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        if self.o_proj.bias is not None:
+            # Match Transformers when the checkpoint omits o_proj.bias.
+            nn.init.zeros_(self.o_proj.bias)
 
         self.rotary_emb = get_rope(
             self.head_dim,
