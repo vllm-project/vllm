@@ -990,7 +990,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         self.paged_kv_indptr = torch.zeros(
             [max_num_batched_tokens + 1], dtype=torch.int32, device=device
         )
-        if self.use_shardq:
+        if self.num_attention_q_shards > 1:
             self._shardq_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
 
         # ----- Persistent MLA metadata buffers -----
@@ -1483,20 +1483,22 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             raise ValueError(reason)
 
         # ShardQ queries carry every rank's heads; only Triton takes any count.
-        self.use_shardq = self.use_shardq and (
-            kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
-        )
+        if not (kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla):
+            self.num_attention_q_shards = 1
         # Below this tile, ShardQ's all-head query covers more heads per KV
         # read; at or above it, ShardQ only adds the exchange. Per-tensor fp8
         # tiles wider and is unmeasured, so it stays off there too.
-        if self.use_shardq and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
+        if (
+            self.num_attention_q_shards > 1
+            and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE
+        ):
             logger.info_once(
                 "Disabling sparse MLA ShardQ: %d local heads already fill "
                 "AITER's %d-head tile, so ShardQ adds only exchange cost.",
                 self.num_heads,
                 AITER_SPARSE_MLA_HEAD_TILE,
             )
-            self.use_shardq = False
+            self.num_attention_q_shards = 1
 
         self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
         if self.use_hisparse:
@@ -1524,7 +1526,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
-        if self.sinks is None or not self.use_shardq:
+        if self.sinks is None or self.num_attention_q_shards == 1:
             return
         self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 

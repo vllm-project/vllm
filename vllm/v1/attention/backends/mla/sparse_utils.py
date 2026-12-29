@@ -331,12 +331,32 @@ class ConvertReqIndexToGlobalIndexKernel(
         vllm_config: VllmConfig,
         *,
         block_stride_rows: int,
+        gathered_table_width: int | None = None,
     ) -> list[CompileKey]:
+        """`gathered_table_width` is the block table width of a DCP ShardQ
+        context, which is gathered into contiguous blocks."""
+        num_topk_tokens = vllm_config.model_config.hf_text_config.index_topk
+        if gathered_table_width is not None:
+            return [
+                self.dispatch(
+                    BLOCK_SIZE=block_stride_rows,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    BLOCK_N=128,
+                    NUM_TOPK_TOKENS=num_topk_tokens,
+                    HAS_PREFILL_WORKSPACE=False,
+                    HAS_IDX_MAPPING=False,
+                    COUNT_VALID=True,
+                    COMPACT_TO_FRONT=True,
+                    DCP_SIZE=1,
+                    DCP_RANK=0,
+                    DCP_INTERLEAVE=1,
+                    max_num_blocks_per_req=gathered_table_width,
+                )
+            ]
         block_size = vllm_config.cache_config.block_size
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         dcp_interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
         dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
-        num_topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         max_num_blocks = cdiv(
             vllm_config.model_config.max_model_len,
             block_size * dcp_size,
@@ -373,7 +393,7 @@ class ConvertReqIndexToGlobalIndexKernel(
                     DCP_INTERLEAVE=dcp_interleave,
                 )
             )
-        keys = self._trace_dispatch(self.dispatch)(
+        return self._trace_dispatch(self.dispatch)(
             zip_inputs(
                 dict(
                     HAS_PREFILL_WORKSPACE=False,
@@ -429,28 +449,6 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        if dcp_size > 1 and vllm_config.parallel_config.use_attention_pcp:
-            from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
-
-            # DCP ShardQ steps remap onto the gathered context's pages, without
-            # DCP (vllm.v1.attention.ops.dcp_shardq).
-            keys.append(
-                self.dispatch(
-                    BLOCK_SIZE=PAGE_TOKENS,
-                    BLOCK_STRIDE_ROWS=PAGE_TOKENS,
-                    BLOCK_N=128,
-                    NUM_TOPK_TOKENS=num_topk_tokens,
-                    HAS_PREFILL_WORKSPACE=False,
-                    HAS_IDX_MAPPING=False,
-                    COUNT_VALID=True,
-                    COMPACT_TO_FRONT=True,
-                    DCP_SIZE=1,
-                    DCP_RANK=0,
-                    DCP_INTERLEAVE=1,
-                    max_num_blocks_per_req=TABLE_PAGES_ALIGN,
-                )
-            )
-        return keys
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)

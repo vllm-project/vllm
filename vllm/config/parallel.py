@@ -914,6 +914,17 @@ class ParallelConfig:
                     raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
         if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
             raise ValueError("-pcp.<group> requires pcp=1.")
+        attn_pcp = pcp_groups.get(attention, 1)
+        indexer_dcp = self.for_group(ParallelGroup.INDEXER).decode_context_parallel_size
+        if (
+            attn_pcp > 1
+            and dcp > 1
+            and {attn_pcp, self.decode_context_parallel_size, indexer_dcp} != {tp}
+        ):
+            raise ValueError(
+                "-pcp.attention with DCP requires pcp.attention, dcp and "
+                "dcp.indexer to all equal tp."
+            )
 
         if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
             # Deferred so the FlashInfer import stays off other DCP paths.
@@ -1067,12 +1078,6 @@ class ParallelConfig:
     def world_size_across_dp(self) -> int:
         """Process world size across TP, PCP, PP, and DP."""
         return self.world_size * self.data_parallel_size
-
-    @property
-    def use_attention_pcp(self) -> bool:
-        """Whether attention is configured to split prefill across TP ranks."""
-        sizes = self.prefill_context_parallel_group_sizes
-        return sizes.get(ParallelGroup.ATTENTION, 1) > 1
 
     @property
     def pcp_shard_decode_requests(self) -> bool:

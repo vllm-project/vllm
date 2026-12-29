@@ -553,14 +553,12 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2049, {}, _MASKED),
         (2048, {"force_mqa": True}, _MQA),
         (2048, {"hisparse": True}, _MQA),
-        (2048, {"shardq": True}, _MQA),
         (2048, {"pcp": True, "dcp": 2}, _MQA),
         (2048, {"pcp": True}, _DENSE),
         (2048, {"dcp": 2}, _DENSE),
         (8192, {}, _MASKED),
         (8192, {"force_mqa": True}, _MQA),
         (8192, {"hisparse": True}, _MQA),
-        (8192, {"shardq": True}, _MQA),
         (8192, {"dcp": 2}, _MQA),
         (8192, {"context": True}, _MQA),
         (8192, {"workspace_numel": None}, _MQA),
@@ -609,7 +607,6 @@ def test_prefill_route(seq_len, overrides, expected):
         prefill_max_query_len=64 if chunked_context else seq_len,
         prefill_query_lens_cpu=torch.tensor([64 if chunked_context else seq_len]),
         chunked_context=chunked_context,
-        use_shardq=overrides.get("shardq", False),
     )
 
     assert route is expected

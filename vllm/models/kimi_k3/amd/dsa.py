@@ -818,8 +818,9 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             shardq_eligible=True,
         )
-        if self.mla_attn.mla_attn.use_shardq:
-            self.dsa_indexer.k_cache.use_shardq = True
+        self.dsa_indexer.k_cache.num_attention_q_shards = (
+            self.mla_attn.mla_attn.num_attention_q_shards
+        )
 
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.

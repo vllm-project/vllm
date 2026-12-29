@@ -58,7 +58,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import build_shardq_split, get_shardq_settings
+from vllm.v1.attention.ops.shardq import build_shardq_split, get_num_q_shards
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -410,23 +410,21 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.use_shardq, use_q_proj_pcp = get_shardq_settings(layers)
+        self.num_attention_q_shards, self.num_q_proj_shards = get_num_q_shards(layers)
         # Under DCP, ShardQ steps attend a gathered copy of their context.
         self.dcp_shardq: DcpShardQPlanner | None = None
-        if self.use_shardq and self.dcp_world_size > 1:
+        if self.num_attention_q_shards > 1 and self.dcp_world_size > 1:
             from vllm.v1.attention.ops.dcp_shardq.context import (
                 make_dcp_shardq_planner,
             )
 
-            # Only MLAAttention layers set use_shardq.
+            # Only MLAAttention layers use ShardQ under DCP.
             assert isinstance(attention_layer, MLAAttention)
             self.dcp_shardq = make_dcp_shardq_planner(
                 kv_cache_spec, attention_layer, self.device
             )
-            self.use_shardq = self.dcp_shardq is not None
-        self.use_q_proj_pcp = (
-            self.use_shardq and self.dcp_world_size == 1 and use_q_proj_pcp
-        )
+            if self.dcp_shardq is None:
+                self.num_attention_q_shards = 1
 
     def _init_reorder_batch_threshold(
         self,
@@ -537,9 +535,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         shardq_split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
+                common_attn_metadata, self.vllm_config, self.num_q_proj_shards > 1
             )
-            if self.use_shardq
+            if self.num_attention_q_shards > 1
             else None
         )
         gathered_context = None
@@ -590,8 +588,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 prefill_max_query_len,
                 prefill_query_lens_cpu,
                 chunked_context,
-                use_shardq=shardq_split is not None,
             )
+            if shardq_split is not None:
+                # The indexer only writes each rank's own top-k.
+                route = SparseMLAPrefillRoute.SPARSE_MQA
             prefill = SparseMLAPrefillMetadata(
                 block_table=block_table,
                 query_start_loc=prefill_query_start_loc,
@@ -653,14 +653,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_max_query_len: int,
         prefill_query_lens_cpu: torch.Tensor,
         chunked_context: "MLACommonPrefillMetadata.ChunkedContextMetadata | None",
-        use_shardq: bool,
     ) -> SparseMLAPrefillRoute:
         attention_config = self.vllm_config.attention_config
-        # ShardQ's top-k are compact per rank, so its prefills run in forward_mqa.
         if (
             attention_config.sparse_mla_force_mqa
             or attention_config.hisparse_config is not None
-            or use_shardq
         ):
             return SparseMLAPrefillRoute.SPARSE_MQA
         if prefill_max_seq_len <= self.topk_tokens:
@@ -1010,22 +1007,12 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         cudagraph_mode = (
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
-        dcp_size = parallel_config.decode_context_parallel_size
         attention = parallel_config.for_group(ParallelGroup.ATTENTION)
-        attention_pcp_size = attention.prefill_context_parallel_size
-        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
-        indexer_dcp_size = indexer.decode_context_parallel_size
-        # The indexer follows this layer's split of the tokens.
-        if (
-            parallel_config.use_attention_pcp
-            and max(dcp_size, indexer_dcp_size) > 1
-            and {attention_pcp_size, dcp_size, indexer_dcp_size}
-            != {parallel_config.tensor_parallel_size}
-        ):
-            raise ValueError(
-                "ShardQ with DCP currently requires pcp.attention, dcp and "
-                "dcp.indexer to all equal tp."
-            )
+        # Model-wide PCP already split the batch.
+        num_q_shards = (
+            attention.prefill_context_parallel_size
+            // parallel_config.prefill_context_parallel_size
+        )
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.
@@ -1034,11 +1021,11 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and kv_transfer_config.kv_role == "kv_consumer"
         )
         # The attention layer decides whether to use ShardQ.
-        self.use_shardq = (
+        can_shard_q = (
             self.supports_shardq
-            and parallel_config.use_attention_pcp
+            and num_q_shards > 1
             and (
-                dcp_size == 1
+                attention.decode_context_parallel_size == 1
                 or (
                     self.supports_dcp_shardq
                     and not decode_instance
@@ -1054,6 +1041,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             )
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         )
+        self.num_attention_q_shards = num_q_shards if can_shard_q else 1
 
     def record_logical_topk_ready(self) -> None:
         if self.index_group is not None:

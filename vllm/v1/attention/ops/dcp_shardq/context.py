@@ -33,10 +33,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
+    _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
     DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerPrefillChunkMetadata,
     build_prefill_chunk_metadata,
     get_max_prefill_buffer_size,
+)
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL,
 )
 from vllm.v1.attention.ops.cp_common import symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
@@ -398,6 +402,15 @@ def make_dcp_shardq_planner(
     world = get_dcp_group().world_size
     DCP_CONTEXT_PUSH_KERNEL.register_warmup(
         world=world, mla_token_bytes=mla_bytes, index_token_bytes=index_bytes
+    )
+    _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup(
+        vllm_config, has_positions=True
+    )
+    # The top-k remap onto the gathered pages.
+    _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL.register_warmup(
+        vllm_config,
+        block_stride_rows=PAGE_TOKENS,
+        gathered_table_width=TABLE_PAGES_ALIGN,
     )
     return partial(
         build_dcp_shardq_context,

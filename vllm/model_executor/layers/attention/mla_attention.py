@@ -674,16 +674,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.impl = impl  # type: ignore[assignment]
         # ShardQ (see vllm.v1.attention.ops.shardq). An impl that supports it may
         # still skip it, e.g. when its kernels gain nothing from more heads.
-        self.use_shardq = (
+        if not (
             shardq_eligible
             and impl.supports_shardq
             and get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
-            and impl.use_shardq
-        )
-        impl.use_shardq = self.use_shardq
+        ):
+            impl.num_attention_q_shards = 1
+        self.num_attention_q_shards = impl.num_attention_q_shards
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
-        if self.use_shardq:
+        if self.num_attention_q_shards > 1:
             vllm_config = get_current_vllm_config()
             dtype = vllm_config.model_config.dtype
             fp8_query = (
@@ -701,7 +701,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # The indexer follows the split (skip-topk layers have none).
             indexer_op = getattr(indexer, "indexer_op", None)
             if indexer_op is not None:
-                indexer_op.k_cache.use_shardq = True
+                indexer_op.k_cache.num_attention_q_shards = self.num_attention_q_shards
                 # Under DCP the indexer gathers this layer's context too.
                 indexer_op.k_cache.shardq_layer_name = self.layer_name
                 self.shardq_index_entry_bytes = indexer_op.k_cache.head_dim
@@ -883,7 +883,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             and not self.impl.is_sparse
             and not self.use_pcp
-            and not self.use_shardq
+            and self.num_attention_q_shards == 1
             and self.hisparse_cache is None
             and rocm_aiter_ops.is_fused_bf16_bmm_rope_cat_quant_pad_cache_mla_tuned(
                 self.num_heads, self.kv_lora_rank, self.qk_nope_head_dim
@@ -968,7 +968,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k = like.new_empty((*shape, self.qk_nope_head_dim + self.qk_rope_head_dim))
         del kv_nope, k
         self.impl.reserve_workspace()
-        if self.use_shardq and self.impl.dcp_world_size > 1:
+        if self.num_attention_q_shards > 1 and self.impl.dcp_world_size > 1:
             from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
 
             reserve_dcp_shardq(self, like.device)

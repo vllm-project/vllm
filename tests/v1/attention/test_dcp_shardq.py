@@ -616,7 +616,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             with registry.activate():
                 attn = _dsa_layer(config, topk_buffer)
                 layer, indexer = attn.mla_attn.mla_attn, attn.dsa_indexer
-                assert layer.use_shardq
+                assert layer.num_attention_q_shards == world
                 assert layer.shardq_index_entry_bytes == INDEX_ENTRY
                 assert indexer.k_cache.shardq_layer_name == layer.layer_name
                 spec = layer.get_kv_cache_config(config).spec
@@ -829,14 +829,14 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             # The gathered context holds DCP interleave-1 shards only.
             config.parallel_config.cp_kv_cache_interleave_size = 64
             next_attn = _dsa_layer(config, topk_buffer, layer_index=1)
-            assert not next_attn.mla_attn.mla_attn.use_shardq
+            assert next_attn.mla_attn.mla_attn.num_attention_q_shards == 1
             # A disaggregated decode instance reserves no workspace.
             config.parallel_config.cp_kv_cache_interleave_size = 1
             config.kv_transfer_config = KVTransferConfig(
                 kv_connector="NixlConnector", kv_role="kv_consumer"
             )
             decode_attn = _dsa_layer(config, topk_buffer, layer_index=2)
-            assert not decode_attn.mla_attn.mla_attn.use_shardq
+            assert decode_attn.mla_attn.mla_attn.num_attention_q_shards == 1
         finally:
             cleanup_dist_env_and_memory()
 

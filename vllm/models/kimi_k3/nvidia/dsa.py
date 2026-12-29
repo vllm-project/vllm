@@ -284,7 +284,7 @@ class KimiK3DSAIndexer(nn.Module):
         rank's prefill tokens; see shardq_gather_indices), or None outside
         ShardQ steps and in cudagraph capture or replay: a graph would bake in
         the capture batch's row count and the address of its rows tensor."""
-        if not getattr(self.k_cache, "use_shardq", False):
+        if getattr(self.k_cache, "num_attention_q_shards", 1) == 1:
             return None
         forward_context = get_forward_context()
         if (
@@ -686,8 +686,9 @@ class KimiK3DSAAttention(nn.Module):
             indexer.dense_mha_metadata_layer_name = self.mla_attn.mla_attn.layer_name
         # ShardQ (sparse_mla_shard_q): the indexer is not an indexer_op, so
         # its cache follows the MLA layer's split here.
-        if self.mla_attn.mla_attn.use_shardq:
-            indexer.k_cache.use_shardq = True
+        num_q_shards = self.mla_attn.mla_attn.num_attention_q_shards
+        if num_q_shards > 1:
+            indexer.k_cache.num_attention_q_shards = num_q_shards
             # Under DCP the indexer gathers the MLA layer's context too.
             indexer.k_cache.shardq_layer_name = self.mla_attn.mla_attn.layer_name
             self.mla_attn.mla_attn.shardq_index_entry_bytes = indexer.k_cache.head_dim

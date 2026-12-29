@@ -407,9 +407,9 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
     weights = torch.rand((length, heads), device="cuda", dtype=torch.bfloat16)
     cache = torch.empty((length // 64, 64, 68), device="cuda", dtype=torch.uint8)
     outputs = []
-    for use_shardq in (False, True):
+    for num_q_shards in (1, 2):
         config.compilation_config.static_forward_context = {
-            "indexer": SimpleNamespace(use_shardq=use_shardq)
+            "indexer": SimpleNamespace(num_attention_q_shards=num_q_shards)
         }
         metadata = DeepseekV32IndexerMetadataBuilder(
             kv_cache_spec=MLAAttentionSpec(

@@ -1041,7 +1041,8 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     supports_pcp: bool = True
     # Whether forward_mqa runs ShardQ metadata and is validated.
     supports_shardq: ClassVar[bool] = False
-    use_shardq: bool = False
+    # Ways ShardQ splits a prefill step's query tokens; 1 when it does not.
+    num_attention_q_shards: int = 1
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         return 656

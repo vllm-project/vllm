@@ -196,7 +196,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     def __init__(self, vllm_config: VllmConfig, prefix: str, *args, **kwargs) -> None:
         super().__init__(vllm_config, prefix, *args, **kwargs)
         use_sp_shardq = _use_sp_shardq(vllm_config, prefix)
-        self.use_shardq = use_sp_shardq
+        num_q_shards = get_tensor_model_parallel_world_size() if use_sp_shardq else 1
+        self.num_attention_q_shards = num_q_shards
         self.use_sp_shardq = use_sp_shardq
         self.tp_weights: shardq.TPWeightViews | None = None
         self._shardq_shard = None
@@ -204,8 +205,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         if self.use_sp_shardq:
             self._init_replicated_sp_shardq_weights(vllm_config, prefix)
             if self.indexer is not None:
-                self.indexer.k_cache.use_shardq = True
-                self.indexer.k_cache.use_q_proj_pcp = True
+                self.indexer.k_cache.num_attention_q_shards = num_q_shards
+                self.indexer.k_cache.num_q_proj_shards = num_q_shards
                 self.indexer._shardq_shard = None
 
     def _init_replicated_sp_shardq_weights(

@@ -73,11 +73,13 @@ class ShardQMetadata:
     gathered_context: "DcpShardQContext | None" = None
 
 
-def get_shardq_settings(layers: list[object]) -> tuple[bool, bool]:
-    """Any layer can enable ShardQ, but all must agree on local Q projection."""
-    use_shardq = any(getattr(layer, "use_shardq", False) for layer in layers)
-    use_q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
-    return use_shardq, use_q_proj_pcp
+def get_num_q_shards(layers: list[object]) -> tuple[int, int]:
+    """The layers' attention and `q_proj` query shards. Any layer can enable
+    ShardQ, but all must agree on local Q projection."""
+    return (
+        max(getattr(layer, "num_attention_q_shards", 1) for layer in layers),
+        min(getattr(layer, "num_q_proj_shards", 1) for layer in layers),
+    )
 
 
 def can_use_q_proj_pcp(

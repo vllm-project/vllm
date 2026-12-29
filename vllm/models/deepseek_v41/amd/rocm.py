@@ -838,7 +838,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             # The indexer scores this rank's ShardQ tokens, then gathers the
             # top-k back into token order: attention stays head-sharded.
             k_cache = self.indexer.k_cache
-            k_cache.use_shardq = k_cache.gather_shardq_topk = True
+            attention_group = get_pcp_group(ParallelGroup.ATTENTION)
+            k_cache.num_attention_q_shards = attention_group.world_size
+            k_cache.gather_shardq_topk = True
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None

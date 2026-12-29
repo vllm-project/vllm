@@ -11,9 +11,8 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 from vllm import envs
-from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -918,13 +917,16 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     def reserve_workspace(self) -> None:
         if not self.use_prims_ts:
             return
-        heads = self.num_heads * self.dcp_world_size
-        # ShardQ uses all heads in the attention group for this rank's tokens.
-        attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
-        shardq_heads = self.num_heads * attention_pcp_size
+        vllm_config = get_current_vllm_config()
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # The (tokens, heads) of the largest steps.
+        steps = [(max_tokens, self.num_heads * self.dcp_world_size)]
+        if (num_shards := self.num_attention_q_shards) > 1:
+            shard_tokens = shardq_rank_tokens(vllm_config, max_tokens, num_shards)
+            steps.append((shard_tokens, self.num_heads * num_shards))
         # Plan (and compile) every row capacity before serving starts.
         if self.topk_indices_buffer is not None:
-            for num_heads in {heads, shardq_heads} if self.use_shardq else {heads}:
+            for num_heads in {heads for _, heads in steps}:
                 self._get_prims_ts_plans(
                     torch.device(
                         current_platform.device_type,
@@ -936,14 +938,6 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # Claim the transient peak of one long prefill step in the profile run:
         # one chunk's query, output and LSE, and, for a step of
         # several chunks, the step output.
-        vllm_config = get_current_vllm_config()
-        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        steps = [(max_tokens, heads)]
-        if self.use_shardq:
-            rank_tokens = shardq_rank_tokens(
-                vllm_config, max_tokens, attention_pcp_size
-            )
-            steps.append((rank_tokens, shardq_heads))
         peak = max(self._prims_ts_peak_bytes(*step) for step in steps)
         _ = torch.empty(peak, dtype=torch.uint8, device=current_platform.device_type)
 

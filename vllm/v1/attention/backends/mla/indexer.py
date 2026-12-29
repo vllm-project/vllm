@@ -55,7 +55,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     build_shardq_split,
-    get_shardq_settings,
+    get_num_q_shards,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -578,7 +578,9 @@ class BuildPrefillChunkMetadataKernel(
             input_variant=input_variant,
         )
 
-    def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
+    def get_warmup_keys(
+        self, vllm_config: VllmConfig, *, has_positions: bool = False
+    ) -> list[CompileKey]:
         max_tokens = max(1, min(vllm_config.scheduler_config.max_num_batched_tokens, 8))
         hf_text_config = vllm_config.model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
@@ -587,12 +589,12 @@ class BuildPrefillChunkMetadataKernel(
         dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world, HAS_POSITIONS=False)]
-        pcp = parallel_config.prefill_context_parallel_size
-        shardq = parallel_config.use_attention_pcp
-        if shardq or (pcp > 1 and dcp_world > 1):
-            # Both PCP paths plan over whole keys. Only ShardQ needs explicit
-            # positions for its non-contiguous query tokens.
-            dcp_cases.append(dict(DCP_RANK=0, DCP_WORLD=1, HAS_POSITIONS=shardq))
+        if has_positions:
+            # ShardQ plans its non-contiguous query tokens over whole keys.
+            dcp_cases = [dict(DCP_RANK=0, DCP_WORLD=1, HAS_POSITIONS=True)]
+        elif parallel_config.prefill_context_parallel_size > 1 and dcp_world > 1:
+            # PCP + DCP also plans over whole keys.
+            dcp_cases.append(dict(DCP_RANK=0, DCP_WORLD=1, HAS_POSITIONS=False))
         compress_ratios = tuple(
             dict.fromkeys(
                 max(1, int(ratio))
@@ -1051,8 +1053,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # (vllm.v1.attention.ops.dcp_shardq).
         context = self.vllm_config.compilation_config.static_forward_context
         layers = [context.get(name) for name in self.layer_names]
-        use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
-        self.use_shardq = self.dcp_world_size == 1 and use_shardq
+        num_q_shards, self.num_q_proj_shards = get_num_q_shards(layers)
+        self.num_attention_q_shards = num_q_shards if self.dcp_world_size == 1 else 1
+        if self.num_attention_q_shards > 1:
+            _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup(
+                self.vllm_config, has_positions=True
+            )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1604,9 +1610,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
+                common_attn_metadata, self.vllm_config, self.num_q_proj_shards > 1
             )
-            if self.use_shardq
+            if self.num_attention_q_shards > 1
             else None
         )
         if split is not None and split.q_proj_pcp:

@@ -29,6 +29,7 @@ from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
 )
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops import shardq
 from vllm.v1.attention.ops.pcp import (
@@ -442,7 +443,9 @@ def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
     # Captured prefills keep the TP layout, up to a limit that varies by GPU.
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(use_shardq=True, use_q_proj_pcp=q_proj_pcp),
+        "indexer": SimpleNamespace(
+            num_attention_q_shards=2, num_q_proj_shards=2 if q_proj_pcp else 1
+        ),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
@@ -467,7 +470,12 @@ def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("q_proj_pcp", [False, True])
 def test_indexer_scores_rank_tokens_over_their_contexts(monkeypatch, rank, q_proj_pcp):
-    """A rank's compact rows see the same keys as their tokens do unsplit."""
+    """A rank's compact rows see the same keys as their tokens do unsplit, and
+    the builder registers the kernel that plans them for warmup."""
+    from vllm.v1.attention.backends.mla.indexer import (
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+    )
+
     step = create_common_attn_metadata(
         BatchSpec(seq_lens=[50, 8192, 4096], query_lens=[1, 3000, 1201]),
         64,
@@ -478,7 +486,13 @@ def test_indexer_scores_rank_tokens_over_their_contexts(monkeypatch, rank, q_pro
         torch.tensor([1, 3000, 1201]).cuda()
     )
     context = lens - ends + torch.arange(4202, device="cuda") + 1
-    metadata = _indexer_builder(monkeypatch, q_proj_pcp, rank).build(0, step)
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        builder = _indexer_builder(monkeypatch, q_proj_pcp, rank)
+    [(args, kwargs)] = registry._registrations[_BUILD_PREFILL_CHUNK_METADATA_KERNEL]
+    keys = _BUILD_PREFILL_CHUNK_METADATA_KERNEL.get_warmup_keys(*args, **kwargs)
+    assert all(key.has_positions for key in keys)
+    metadata = builder.build(0, step)
     assert metadata.prefill is not None
     batch = metadata.prefill.shardq_split
     assert batch is not None and batch.q_proj_pcp == q_proj_pcp
@@ -630,8 +644,9 @@ def _check_builder_shardq_route(rank, world, rendezvous, hisparse=False):
                     config,
                     device,
                 )
-                assert layer.use_shardq == enabled
-                assert getattr(layer.impl, "use_shardq", None) == enabled
+                num_q_shards = world if enabled else 1
+                assert layer.num_attention_q_shards == num_q_shards
+                assert layer.impl.num_attention_q_shards == num_q_shards
                 if rocm:
                     assert layer.impl.use_hisparse == hisparse
                 metadata = builder.build(0, common)

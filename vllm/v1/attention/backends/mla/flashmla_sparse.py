@@ -9,9 +9,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
-from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -855,14 +855,19 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # kv_lora_rank-wide workspace, too narrow for the 576 rows.
             self.supports_dense_mha_prefill = False
 
-        self.use_shardq = (
-            self.use_shardq
-            and kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
-            and num_heads < MIN_HEADS_FOR_BF16_PREFILL
-        )
+        if (
+            kv_cache_dtype not in QUANTIZED_DS_MLA_CACHE_FORMATS
+            or num_heads >= MIN_HEADS_FOR_BF16_PREFILL
+        ):
+            self.num_attention_q_shards = 1
 
         vllm_config = get_current_vllm_config()
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # The most tokens and heads of a rank's query shard.
+        shard_tokens = shardq_rank_tokens(
+            vllm_config, max_tokens, self.num_attention_q_shards
+        )
+        shard_heads = num_heads * self.num_attention_q_shards
         q_concat_heads = num_heads
         if not is_quantized_kv_cache(kv_cache_dtype):
             q_concat_heads = (
@@ -916,16 +921,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
                 prefill_query_heads *= parallel_config.tensor_parallel_size
-            padded_head_rows = max_tokens * round_up(
-                prefill_query_heads, self.prefill_padding
+            padded_head_rows = max(
+                max_tokens * round_up(prefill_query_heads, self.prefill_padding),
+                shard_tokens * round_up(shard_heads, self.prefill_padding),
             )
-            if self.use_shardq and not self.fp8_use_mixed_batch:
-                attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
-                padded_head_rows = max(
-                    padded_head_rows,
-                    shardq_rank_tokens(vllm_config, max_tokens, attention_pcp_size)
-                    * round_up(num_heads * attention_pcp_size, self.prefill_padding),
-                )
             self.workspace_specs.extend(
                 (shape, torch.bfloat16)
                 for shape in (
@@ -943,18 +942,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # its split-KV accumulators by b + num_sm_parts splits.
         self.mixed_batch_profile_bytes = 0
         if self.fp8_use_mixed_batch:
-            self.mixed_batch_profile_bytes = self._mixed_batch_peak_bytes(
-                max_tokens, num_heads
+            self.mixed_batch_profile_bytes = max(
+                self._mixed_batch_peak_bytes(max_tokens, num_heads),
+                self._mixed_batch_peak_bytes(shard_tokens, shard_heads),
             )
-            if self.use_shardq:
-                attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
-                self.mixed_batch_profile_bytes = max(
-                    self.mixed_batch_profile_bytes,
-                    self._mixed_batch_peak_bytes(
-                        shardq_rank_tokens(vllm_config, max_tokens, attention_pcp_size),
-                        num_heads * attention_pcp_size,
-                    ),
-                )
 
     def _mixed_batch_peak_bytes(self, num_tokens: int, num_heads: int) -> int:
         heads = self._compute_fp8_decode_padded_heads(num_heads)
