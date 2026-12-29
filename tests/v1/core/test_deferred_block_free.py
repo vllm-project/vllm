@@ -25,7 +25,13 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import create_requests, create_scheduler, mock_kv
+from .utils import (
+    create_requests,
+    create_scheduler,
+    mamba_layer,
+    mock_kv,
+    new_mamba_spec,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -503,43 +509,43 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     destination) and overwritten by a transfer that is not ordered against
     the copy still pending in the in-flight step.
     """
-    scheduler = _create_deferring_scheduler()
+    scheduler = create_scheduler(
+        model=MODEL,
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        num_blocks=5,  # Null block, two copy endpoints and two running blocks.
+        block_size=16,
+        hash_block_size=8,
+        mamba_layer_config=mamba_layer(
+            new_mamba_spec(block_size=16),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+    )
+    scheduler.defer_block_free = True
     manager = scheduler.kv_cache_manager
 
-    request = create_requests(
-        num_requests=1,
-        num_tokens=NUM_PROMPT_TOKENS,
-        max_tokens=5,
-        stop_token_ids=[STOP_TOKEN_ID],
-    )[0]
+    # Continuing past a cached half-block queues a copy of the Mamba state.
+    # Free the owner so only the copy keeps its endpoints alive.
+    owner = create_requests(1, num_tokens=9, block_size=8, req_ids=["owner"])[0]
+    assert manager.allocate_slots(owner, 8) is not None
+    (src,) = manager.get_block_ids(owner.request_id)[1]
+    owner.num_computed_tokens = 8
+    assert manager.allocate_slots(owner, 1) is not None
+    dst = manager.get_cached_block_id(owner.block_hashes[0], 1)
+    assert dst is not None and dst != src
+    manager.free(owner)
+
+    request, late_request = create_requests(
+        2, num_tokens=4, block_size=8, req_ids=["running", "late"]
+    )
     scheduler.add_request(request)
+    out0 = scheduler.schedule()
+    assert out0.kv_cache_block_copies == [
+        KVCacheBlockCopy(src_block_id=src, dst_block_id=dst)
+    ]
 
-    # Simulate a partial-hit CoW performed while scheduling step 1, whose
-    # hitting request was freed within the same step: the copy rides out0
-    # and each endpoint stays alive only through its copy retention.
-    copy_request = create_requests(
-        num_requests=1, num_tokens=2 * scheduler.block_size, req_ids=["copy"]
-    )[0]
-    blocks = manager.allocate_slots(copy_request, 2 * scheduler.block_size)
-    assert blocks is not None
-    src, dst = blocks.get_block_ids()[0]
-    block_copy = KVCacheBlockCopy(src_block_id=src, dst_block_id=dst)
-    retained = manager.pop_blocks_for_free(copy_request)
-    with patch.object(
-        manager, "take_kv_cache_block_copies", return_value=([block_copy], retained)
-    ):
-        out0 = scheduler.schedule()
-    assert out0.kv_cache_block_copies == [block_copy]
-
-    # Exhaust the rest of the pool so the copy endpoints are the only blocks
-    # a new request could receive, then add one that fits exactly in them.
-    occupy_free_blocks(manager)
-    late_request = create_requests(
-        num_requests=1,
-        num_tokens=2 * scheduler.block_size,
-        max_tokens=5,
-        req_ids=["late"],
-    )[0]
+    assert manager.get_num_free_blocks() == 0
     scheduler.add_request(late_request)
 
     # Step 2 is scheduled while step 1 (which runs the copy) is still in
@@ -559,7 +565,9 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     assert manager.get_block_ref_count(dst) == 0
     assert not scheduler.deferred_frees
     out2 = scheduler.schedule()
-    assert [r.req_id for r in out2.scheduled_new_reqs] == ["late"]
+    (admitted,) = out2.scheduled_new_reqs
+    assert admitted.req_id == "late"
+    assert {bid for group in admitted.block_ids for bid in group} == {src, dst}
 
 
 def _setup_async_load(defer_async_loads: bool):

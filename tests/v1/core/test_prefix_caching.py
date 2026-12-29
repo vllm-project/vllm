@@ -2498,6 +2498,31 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_gro
     manager.free(req1)
 
 
+def test_rejected_async_load_leaves_no_request_bookkeeping():
+    manager = KVCacheManager(
+        make_kv_cache_config(16, 7),
+        max_model_len=128,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=True,
+    )
+    request = make_request("waiting", list(range(80)), 16, sha256)
+    # Six free blocks, three reserved for another in-flight load.
+    blocks = manager.allocate_slots(
+        request,
+        num_new_tokens=0,
+        num_external_computed_tokens=64,
+        delay_cache_blocks=True,
+        full_sequence_must_fit=True,
+        reserved_blocks=3,
+    )
+    assert blocks is None
+    assert not any(manager.get_block_ids(request.request_id))
+    (group,) = manager.coordinator.single_type_managers
+    assert not group.req_to_blocks
+    assert not group.num_cached_block
+
+
 @pytest.mark.parametrize("deferred_free", [False, True])
 def test_free_clears_request_bookkeeping(deferred_free):
     manager = make_python_manager(
@@ -4330,6 +4355,21 @@ def test_prefix_cache_stats_disabled(make_manager):
     assert manager.prefix_cache_stats is None
 
 
+def test_evict_blocks_removes_invalid_duplicates_from_index():
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
+    request = make_request("r", list(range(32)), 16, sha256)
+    valid = pool.get_new_blocks(2)
+    invalid = pool.get_new_blocks(2)
+    for blocks in (valid, invalid):
+        pool.cache_full_blocks(request, blocks, 0, 2, 16, 0)
+
+    index = pool.cached_block_hash_to_block
+    assert len(index._dup_ids) == 2
+    pool.evict_blocks({block.block_id for block in invalid})
+    assert index._cache == {block.block_hash: block.block_id for block in valid}
+    assert not index._dup_ids
+
+
 def test_maybe_evict_cached_block():
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     block_hash0 = make_block_hash_with_group_id(BlockHash(b"10"), 1000)
@@ -5833,11 +5873,11 @@ def test_mamba_retention_interval_only_allows_zero_or_none(
             hash_block_size=16,
             retention_interval=retention_interval,
         )
-        request = make_request("warm", list(range(32)), 16, sha256)
-        assert manager.allocate_slots(request, 32) is not None
-        assert manager.has_cached_block(
-            request.block_hashes[1], group_types.index("mamba")
-        )
+        request = make_request("warm", list(range(48)), 16, sha256)
+        _run_mamba_finished_request(manager, request, [16, 32, 48])
+        # Only dense retention keeps the chunk before both replay boundaries.
+        expected = {0, 1, 2} if retention_interval is None else {1, 2}
+        assert _cached_indices(manager, request, group_types.index("mamba")) == expected
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             make_manager(
@@ -7622,6 +7662,17 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group(make_manager)
     assert manager.estimate_cached_tokens(request) == 3 * block_size
 
 
+def _allocate_mamba_blocks(manager: KVCacheManager, num_blocks: int) -> Request:
+    # One full-attention group plus one state block per Mamba group.
+    block_size, *mamba_groups = manager.group_block_sizes
+    num_tokens = (num_blocks - len(mamba_groups)) * block_size
+    request = make_request("pressure", [0] * num_tokens, block_size, sha256)
+    free = manager.get_num_free_blocks()
+    assert manager.allocate_slots(request, num_tokens, delay_cache_blocks=True)
+    assert manager.get_num_free_blocks() == free - num_blocks
+    return request
+
+
 def _run_mamba_finished_request(
     manager: KVCacheManager, request: Request, chunk_ends: list[int]
 ) -> int:
@@ -7676,12 +7727,13 @@ def test_mamba_deprioritize_superseded_state(make_manager):
     assert num_uncached > 0
 
     # Consuming all uncached blocks keeps the deprioritized states alive.
-    occupy_free_blocks(manager, num_uncached)
+    filler = _allocate_mamba_blocks(manager, num_uncached)
     assert all(manager.has_cached_block(turn1.block_hashes[1], gid) for gid in (1, 2))
 
     # The first 2 cached evictions take turn1's superseded states across both
     # Mamba groups while keeping turn2's fallback and older's prefix intact.
-    occupy_free_blocks(manager, 2)
+    manager.free(filler)
+    _allocate_mamba_blocks(manager, num_uncached + 2)
     assert not manager.has_cached_block(turn1.block_hashes[1], 1)
     assert not manager.has_cached_block(turn1.block_hashes[1], 2)
     assert all(manager.has_cached_block(turn2.block_hashes[4], gid) for gid in (1, 2))
@@ -7714,7 +7766,7 @@ def test_mamba_deprioritize_keeps_shared_prefix_junction(make_manager):
     assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
 
     num_uncached = _num_uncached_free_blocks(manager)
-    occupy_free_blocks(manager, num_uncached + 1)
+    _allocate_mamba_blocks(manager, num_uncached + 1)
     assert manager.has_cached_block(writer.block_hashes[1], 1)
 
 
@@ -7785,7 +7837,7 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
     assert turn3.request_id not in mamba_mgr._req_tip
 
     num_uncached = _num_uncached_free_blocks(manager)
-    occupy_free_blocks(manager, num_uncached + 1)
+    _allocate_mamba_blocks(manager, num_uncached + 1)
     assert manager.has_cached_block(turn1.block_hashes[1], 1)
 
 
@@ -7832,7 +7884,7 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback(make_manager):
     )
     assert _run_mamba_finished_request(manager, branch_f, [144, 160]) == 112
     num_uncached = _num_uncached_free_blocks(manager)
-    occupy_free_blocks(manager, num_uncached + 1)
+    _allocate_mamba_blocks(manager, num_uncached + 1)
     assert not manager.has_cached_block(branch_b.block_hashes[4], 1)
     assert manager.has_cached_block(root_a.block_hashes[1], 1)
 
