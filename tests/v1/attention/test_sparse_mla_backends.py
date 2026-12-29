@@ -2164,7 +2164,7 @@ def _stub_residency_cache(block_table, state_indices) -> HiSparseCacheHandle:
     return _StubHiSparseCacheHandle(
         view=hisparse_runtime.PagedCacheView(kv, kv, 1, 1),
         block_table=block_table,
-        runtime=SimpleNamespace(request_state_indices=state_indices),
+        runtime=SimpleNamespace(request_state_indices=state_indices, host_cache=kv),
     )
 
 
@@ -4995,10 +4995,7 @@ def test_hisparse_mixed_batch_row_split(
             actual_rows[batch.topk[valid]], expected_rows[expected[valid]]
         )
         if batch.rows.start == metadata.num_decode_tokens:
-            # Only prefill blocks and the block-0 scratch page need staging.
-            assert (
-                batch.kv_cache.shape[0] <= cdiv(batch_spec.seq_lens[-1], block_size) + 1
-            )
+            assert batch.kv_cache.shape[0] == cdiv(batch_spec.seq_lens[-1], block_size)
     assert slices == [
         slice(0, metadata.num_decode_tokens),
         slice(metadata.num_decode_tokens, total_tokens),
@@ -5006,19 +5003,29 @@ def test_hisparse_mixed_batch_row_split(
 
 
 def test_hisparse_prefill_gathers_each_used_block_once():
-    """Prefills sharing a host block share its gathered copy, and block table
-    entries past a prefill's length stay 0."""
+    """A short verification routed to prefill still has a CPU length upper bound.
+    Gather the shared prefix once and ignore the unaccepted draft's page."""
     block_size = 4
-    block_table = torch.tensor([[5, 2, 7], [5, 3, 4]], dtype=torch.int32)
-    prefill = hisparse_runtime.HiSparsePrefill(block_size, torch.device("cpu"))
-    _prepare_hisparse_prefill(prefill, block_table, [5, 8])
+    device = torch.device("cpu")
+    cm = create_common_attn_metadata(
+        BatchSpec(seq_lens=[4, 8, 5], query_lens=[1, 2, 3]), block_size, device
+    )
+    cm.seq_lens_cpu_upper_bound = torch.tensor([4, 9, 5], dtype=torch.int32)
+    cm.block_table_tensor = torch.tensor(
+        [[1, 0, 0], [5, 2, 7], [5, 3, 4]], dtype=torch.int32
+    )
+    num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
+        cm, decode_threshold=2, require_uniform=True
+    )
+    req_ids = torch.tensor([0, 1, 1, 2, 2, 2], dtype=torch.int32)
+    prefill = hisparse_runtime.HiSparsePrefill(block_size, device)
+    prefill.prepare(cm, num_decodes, req_ids[num_decode_tokens:])
 
     host_rows = prefill.host_row_ids.view(-1, block_size)
     assert sorted(host_rows[host_rows[:, 0] >= 0, 0].tolist()) == [8, 12, 20]
     assert (prefill.block_table[:, 2] == 0).all()
-    expected = block_table[:, :2, None] * block_size + torch.arange(
-        block_size, dtype=torch.int32
-    )
+    blocks = cm.block_table_tensor[num_decodes:, :2, None]
+    expected = blocks * block_size + torch.arange(block_size, dtype=torch.int32)
     torch.testing.assert_close(host_rows[prefill.block_table[:, :2]], expected)
 
 
@@ -5034,15 +5041,13 @@ def test_hisparse_prefill_resolves_device_sources():
     # The last column is outside the device table, and block 3 is on host.
     device_table = torch.tensor([[11, 0], [11, 12]], dtype=torch.int32)
     state_indices = torch.tensor([0, 1, 0], dtype=torch.int32)
-    device_row_ids, miss_mask = prefill.resolve_rows(
-        _stub_residency_cache(device_table, state_indices)
-    )
+    sources = prefill.resolve_rows(_stub_residency_cache(device_table, state_indices))
     # Gathered blocks hold 2, 3, 5, the unused repeat of 5, and 7.
     expected = torch.tensor([12, -1, 11, -1, -1], dtype=torch.int32)
     rows = expected[:, None] * 4 + torch.arange(4, dtype=torch.int32)
-    torch.testing.assert_close(device_row_ids, rows.view(1, -1))
+    torch.testing.assert_close(sources.device_row_ids, rows.view(1, -1))
     torch.testing.assert_close(
-        miss_mask.view(-1, 4),
+        sources.miss_mask.view(-1, 4),
         torch.tensor([0, 1, 0, 0, 1], dtype=torch.int32)[:, None].expand(-1, 4),
     )
 
@@ -5066,8 +5071,8 @@ def test_hisparse_prefill_device_sources_follow_each_device_group():
         prefill.resolve_rows(_stub_residency_cache(state_rows[:, group], state_indices))
         for group in groups
     ]
-    for group, (device_row_ids, _) in zip(groups, device_rows):
-        gpu_blocks = device_row_ids[0].view(-1, block_size)[:, 0] // block_size
+    for group, rows in zip(groups, device_rows):
+        gpu_blocks = rows.device_row_ids[0, ::block_size] // block_size
         staged = {
             host_id: gpu_block
             for host_id, gpu_block in zip(host_ids, gpu_blocks.tolist())
@@ -5122,17 +5127,17 @@ def test_hisparse_gather_prefill_cache_prefers_device_rows(row_width, kv_dtype):
         block_table=device_table,
         slot_mapping=torch.empty(0, device=device, dtype=torch.int64),
     )
-    device_row_ids, miss_mask = prefill.resolve_rows(cache)
+    rows = prefill.resolve_rows(cache)
     staged = prefill.gather(cache)
 
     staged_flat = staged.view(-1, row_width).cpu()
     host_flat = host_cache.view(-1, row_width)
     device_flat = device_cache.reshape(-1, row_width).cpu()
-    gpu_rows = device_row_ids[0].cpu()
-    host_rows = prefill.host_row_ids[0].cpu()
+    gpu_rows = rows.device_row_ids[0].cpu()
+    host_rows = rows.host_row_ids[0].cpu()
     for i in range(staged_flat.shape[0]):
         if int(host_rows[i]) < 0:
-            assert int(miss_mask[0, i]) == 0
+            assert int(rows.miss_mask[0, i]) == 0
             continue
         expected = (
             device_flat[int(gpu_rows[i])]
@@ -6595,9 +6600,13 @@ def test_hisparse_prefill_shares_step_state_until_next_prepare():
     def layer_rows():
         return prefill.resolve_rows(_stub_residency_cache(table, state_indices))
 
-    device_row_ids, miss_mask = layer_rows()
+    first_layer = layer_rows()
     second_layer = layer_rows()
-    assert second_layer[0] is device_row_ids and second_layer[1] is miss_mask
+    assert second_layer.device_cache is not first_layer.device_cache
+    assert second_layer.host_cache is not first_layer.host_cache
+    assert second_layer.device_row_ids is first_layer.device_row_ids
+    assert second_layer.miss_mask is first_layer.miss_mask
+    device_row_ids = first_layer.device_row_ids
     torch.testing.assert_close(
         device_row_ids[device_row_ids >= 0].sort().values,
         torch.arange(2, 7, dtype=torch.int32),
@@ -6608,7 +6617,7 @@ def test_hisparse_prefill_shares_step_state_until_next_prepare():
 
     table.zero_()
     prefill.prepare(cm, 1, req_ids)
-    assert (layer_rows()[0] == -1).all()
+    assert (layer_rows().device_row_ids == -1).all()
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):

@@ -1114,9 +1114,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         if workspace is not None:
             prefill, hisparse_prefill = fp8.prefill, metadata.hisparse_prefill
             assert prefill is not None and hisparse_prefill is not None
-            cache = group.cache(self.index_group_index)
-            device_cache = cache.device_pages().view.cache
-            device_row_ids, _ = hisparse_prefill.resolve_rows(cache)
+            rows = hisparse_prefill.resolve_rows(group.cache(self.index_group_index))
             stream = self.prefill_stream
             ready = self.prefill_ready
 
@@ -1127,14 +1125,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 stream.wait_stream(torch.accelerator.current_stream())
                 with stream:
                     ops.cp_gather_and_upconvert_fp8_kv_cache(
-                        device_cache,
+                        rows.device_cache,
                         kv,
                         chunk.block_table,
                         chunk.workspace_starts,
                         len(chunk.block_table),
-                        host_cache=cache.runtime.host_cache,
-                        host_row_ids=hisparse_prefill.host_row_ids,
-                        device_row_ids=device_row_ids,
+                        host_cache=rows.host_cache,
+                        host_row_ids=rows.host_row_ids,
+                        device_row_ids=rows.device_row_ids,
                     )
                     ready.record(stream)
                 return kv
