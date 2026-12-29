@@ -23,6 +23,7 @@ from vllm.inputs import MultiModalDataDict, MultiModalHashes
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.transformers.utils import replace_linear_class
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
@@ -530,7 +531,8 @@ class DeepseekVLV2ForCausalLM(
     ) -> list[torch.Tensor]:
         pixel_values = self.input_norm(pixel_values, self.model_config.dtype)
         # [batch_all_tiles, vit_seq_len, c]
-        images_feature = self.vision.forward_features(pixel_values)
+        with get_offloader().onload(self.vision):
+            images_feature = self.vision.forward_features(pixel_values)
 
         # [batch_all_tiles, hw, D]
         images_embeds = self.projector(images_feature)

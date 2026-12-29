@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -1481,7 +1482,7 @@ class MiMoV2OmniForCausalLM(
             mel_specs = list(mel_specs)  # [1,T,128] or [N,T,128] → [[T,128],...]
         if not mel_specs:
             return ()
-        audio_embeds, item_token_lens = self.audio_encoder.get_audio_feature(mel_specs)
+        audio_embeds, item_token_lens = self.audio_encoder(mel_specs)
         return tuple(audio_embeds.split(item_token_lens))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
@@ -1507,10 +1508,12 @@ class MiMoV2OmniForCausalLM(
             for mel_spec in va_audio_features:
                 assert isinstance(mel_spec, torch.Tensor)
                 mel_list.append(mel_spec)
-            for mel_spec in mel_list:
-                embs, tok_lens = self.audio_encoder.get_audio_feature([mel_spec])
-                # tok_lens is a list/tensor with one entry (total tokens for this mel)
-                va_audio_embs_list.append(embs)  # shape (total_tok, hidden)
+            with get_offloader().onload(self.audio_encoder):
+                for mel_spec in mel_list:
+                    embs, tok_lens = self.audio_encoder([mel_spec])
+                    # tok_lens is a list/tensor with one entry (total tokens for
+                    # this mel)
+                    va_audio_embs_list.append(embs)  # shape (total_tok, hidden)
 
         va_cursor = 0  # index into va_audio_embs_list
         assert video_audio_n_segs is None or isinstance(

@@ -57,6 +57,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
@@ -607,11 +608,12 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
-        all_hidden_states = vm.encoder(
-            inputs_embeds=hidden_states,
-            return_all_hidden_states=True,
-        )
+        with get_offloader().onload(vm):
+            hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
+            all_hidden_states = vm.encoder(
+                inputs_embeds=hidden_states,
+                return_all_hidden_states=True,
+            )
         return all_hidden_states
 
     @cached_property

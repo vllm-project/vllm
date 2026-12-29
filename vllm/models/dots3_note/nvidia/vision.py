@@ -591,7 +591,9 @@ class DotsMoEVitModel(PreTrainedModel):
         rotary_pos_emb_full = self.rotary_pos_emb(max_grid_size)
         return rotary_pos_emb_full[pos_ids].flatten(1)
 
-    def prepare_meta(self, grid_thw_cpu: torch.Tensor) -> VitForwardMeta:
+    def prepare_meta(
+        self, grid_thw_cpu: torch.Tensor, device: torch.device
+    ) -> VitForwardMeta:
         if grid_thw_cpu.device.type != "cpu":
             raise ValueError("NOTE vision grid_thw must remain on CPU")
 
@@ -604,7 +606,7 @@ class DotsMoEVitModel(PreTrainedModel):
             self.config.attn_implementation, eager_fallback="eager_v2"
         )
         return VitForwardMeta(
-            cu_seqlens=async_tensor_h2d(cu_seqlens_cpu, device=self.device),
+            cu_seqlens=async_tensor_h2d(cu_seqlens_cpu, device=device),
             max_seqlen=int(seq_per_frame.max()),
             rotary_pos_emb=prepare_rotary_pos_emb_vision(
                 self.rot_pos_emb(grid_thw_cpu)

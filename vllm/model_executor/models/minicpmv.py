@@ -59,6 +59,7 @@ from vllm.model_executor.models.llama import LlamaForCausalLM
 from vllm.model_executor.models.minicpm import MiniCPMForCausalLM
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -2044,16 +2045,18 @@ class MiniCPMV2_0(MiniCPMVBaseModel):
         num_prefix_tokens = getattr(self.vpm, "num_prefix_tokens", 0)
 
         res = list[torch.Tensor]()
-        for pixel_value in pixel_values:
-            H, W = pixel_value[0].shape[-2:]
-            tgt_size = (math.ceil(H / P_h), math.ceil(W / P_w))
-            vision_embedding = self.vpm.forward_features(
-                pixel_value.unsqueeze(0).type(dtype)
-            )
+        offloader = get_offloader()
+        with offloader.onload(self.vpm), offloader.onload(self.resampler):
+            for pixel_value in pixel_values:
+                H, W = pixel_value[0].shape[-2:]
+                tgt_size = (math.ceil(H / P_h), math.ceil(W / P_w))
+                vision_embedding = self.vpm.forward_features(
+                    pixel_value.unsqueeze(0).type(dtype)
+                )
 
-            if num_prefix_tokens > 0:
-                vision_embedding = vision_embedding[:, num_prefix_tokens:]
-            res.append(self.resampler(vision_embedding, tgt_size))
+                if num_prefix_tokens > 0:
+                    vision_embedding = vision_embedding[:, num_prefix_tokens:]
+                res.append(self.resampler(vision_embedding, tgt_size))
 
         return torch.vstack(res)
 

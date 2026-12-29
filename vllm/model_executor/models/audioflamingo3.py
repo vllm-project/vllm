@@ -606,14 +606,11 @@ class AudioFlamingo3ForConditionalGeneration(
         input_features: torch.Tensor,
         feature_attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        input_features = input_features.to(
-            dtype=self.audio_tower.conv1.weight.dtype,
-            device=self.audio_tower.conv1.weight.device,
-        )
+        input_features = input_features.to(self.audio_tower.conv1.weight.dtype)
         audio_attention_mask = _build_audio_encoder_attention_mask(
             feature_attention_mask,
-            dtype=self.audio_tower.conv1.weight.dtype,
-            device=self.audio_tower.conv1.weight.device,
+            dtype=input_features.dtype,
+            device=input_features.device,
         )
 
         return self.audio_tower(input_features, attention_mask=audio_attention_mask)

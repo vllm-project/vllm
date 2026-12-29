@@ -18,6 +18,7 @@ from transformers import (
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize
@@ -142,11 +143,12 @@ class Siglip2EmbeddingModel(SiglipEmbeddingModel):
         cu_seqlens = torch.zeros(len(lengths) + 1, dtype=torch.int32)
         cu_seqlens[1:] = lengths_cpu.cumsum(0)
 
-        hidden_states = self.vision_model(
-            packed.unsqueeze(0),
-            spatial_shapes,
-            async_tensor_h2d(cu_seqlens, packed.device),
-            lengths_cpu.max().reshape(1),
-        )[0]
-        head = self.vision_model.head
-        return torch.cat([head(h[None]) for h in hidden_states.split(lengths)])
+        with get_offloader().onload(self.vision_model):
+            hidden_states = self.vision_model(
+                packed.unsqueeze(0),
+                spatial_shapes,
+                async_tensor_h2d(cu_seqlens, packed.device),
+                lengths_cpu.max().reshape(1),
+            )[0]
+            head = self.vision_model.head
+            return torch.cat([head(h[None]) for h in hidden_states.split(lengths)])

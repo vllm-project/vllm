@@ -51,6 +51,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -1248,9 +1249,6 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
                 f"Expected 4D tensor for crops, got {tuple(pixel_values.shape)}."
             )
 
-        device = self.vision.patch_emb.weight.device
-        pixel_values = pixel_values.to(device=device)
-
         features = self.vision(pixel_values)
 
         # Grid size = crop_size / patch_size (e.g., 378 / 14 = 27)
@@ -1308,11 +1306,15 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
         bos_embedding = self.text.embed_input_ids(self._bos_ids)
 
         embeddings: list[torch.Tensor] = []
-        for image_input in image_inputs:
-            image_embeddings = self._encode_image_input(image_input)
-            embeddings.append(
-                torch.cat([bos_embedding.to(image_embeddings.dtype), image_embeddings])
-            )
+        offloader = get_offloader()
+        with offloader.onload(self.vision), offloader.onload(self.vision_proj):
+            for image_input in image_inputs:
+                image_embeddings = self._encode_image_input(image_input)
+                embeddings.append(
+                    torch.cat(
+                        [bos_embedding.to(image_embeddings.dtype), image_embeddings]
+                    )
+                )
         return embeddings
 
     def forward(

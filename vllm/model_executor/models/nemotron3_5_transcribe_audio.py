@@ -1023,7 +1023,7 @@ class Nemotron3_5TranscribeAudioTower(nn.Module):
         ):
             groups.setdefault(num_windows, []).append(index)
 
-        device = self.encoder.asr_norm.weight.device
+        device = self.preprocessor.featurizer.window.device
         embeddings: dict[int, torch.Tensor] = {}
         for indices in groups.values():
             lengths_cpu = num_samples_cpu[indices]

@@ -552,7 +552,7 @@ def run_dp_sharded_hyv4_vision_tower(
         # instead (cf. DeepSeek-VL's aligner.w2.weight.dtype).
         embeds_local = torch.empty(
             (0, visual.config.out_hidden_size),
-            device=visual.device,
+            device=pixel_values.device,
             dtype=visual.dtype,
         )
     if embeds_local.shape[0] < max_rows:
