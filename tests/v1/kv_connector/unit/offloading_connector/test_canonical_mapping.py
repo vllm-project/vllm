@@ -47,7 +47,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.rows import TensorRows
-from vllm.v1.kv_offload.cpu.worker import CopyPlanner
+from vllm.v1.kv_offload.cpu.worker import CopyPlanner, _build_copy_plan
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -201,8 +201,6 @@ def test_kernel_blocks_preserve_canonical_bytes(form, tp, total):
 @pytest.mark.parametrize("ratio", [2, 4])
 def test_padded_kernel_pages_preserve_payload(layout_name, tp, ratio):
     from tests.v1.attention.utils import dense_kv_cache_views
-    from vllm.v1.kv_offload.base import CanonicalKVCacheRef
-    from vllm.v1.kv_offload.cpu.worker import _build_copy_plan
 
     spec = _full_spec()
     padded = replace(spec, page_size_padded=spec.page_size_bytes + 128)
@@ -234,7 +232,7 @@ def test_padded_kernel_pages_preserve_payload(layout_name, tp, ratio):
         mapping = _mapping(padded, cache, ctx)
         expected = _mapping(spec, full, ctx)
         mappings.append(mapping)
-        ref = CanonicalKVCacheRef(0, spec.page_size_bytes, mapping, payload, stride)
+        ref = CanonicalKVCacheRef(0, spec.page_size_bytes, mapping)
         store = _build_copy_plan(ref, True)
         load = _build_copy_plan(ref, False)
         restored = torch.full_like(raw, -91)
@@ -269,7 +267,17 @@ def test_padded_kernel_pages_preserve_payload(layout_name, tp, ratio):
                 restored[page * stride + payload : (page + 1) * stride] == -91
             ).all()
             assert (raw[page * stride + payload : (page + 1) * stride] == -73).all()
-    _verify_tiling("padded_attention", mappings)
+    _verify_tiling("padded_attention", mappings, (ratio, stride))
+
+
+def test_padded_opaque_tiling_rejects_crossing_padding():
+    pages = (2, 64)
+    mappings = [_opaque_fallback_mapping(96, 2, r, pages) for r in range(2)]
+    _verify_tiling("opaque", mappings, pages)
+    # Same byte count, but a contiguous copy includes 16 bytes of padding.
+    mappings[1] = _opaque_fallback_mapping(96, 2, 1)
+    with pytest.raises(AssertionError, match="local page"):
+        _verify_tiling("opaque", mappings, pages)
 
 
 # ---------------------------------------------------------------------------

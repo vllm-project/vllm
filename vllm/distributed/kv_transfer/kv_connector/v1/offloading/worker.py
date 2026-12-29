@@ -123,32 +123,29 @@ class OffloadingConnectorWorker:
         tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
         # layer_name -> size of the (un-padded) page in bytes, per span
         unpadded_page_size_bytes: dict[str, int] = {}
-        kernel_pages: dict[str, tuple[int, int]] = {}
         for group_id in selected_group_ids:
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             assert not kv_cache_group.host_resident
-            ratio = kv_cache_group.block_size // kv_caches.kernel_block_sizes[group_id]
+            split = kv_caches.kernel_block_sizes[group_id] != kv_cache_group.block_size
             for layer_name, spec in kv_cache_group.kv_cache_specs.items():
                 if not isinstance(spec, (AttentionSpec, MambaSpec)):
                     raise NotImplementedError
                 unpadded = spec.unpadded_page_size_bytes
                 spans = memory.layer_spans[layer_name]
                 # Only canonical copies skip the padding between kernel pages.
-                if ratio > 1 and spec.page_size_bytes > unpadded:
-                    if (
+                if (
+                    split
+                    and spec.page_size_bytes > unpadded
+                    and (
                         not self.spec.config.canonical_layout
                         or not isinstance(spec, AttentionSpec)
                         or len(spans) != 1
-                    ):
-                        raise NotImplementedError(
-                            "KV offloading does not support padded KV pages split "
-                            f"into kernel blocks (layer {layer_name}). Use an "
-                            "attention backend that takes the full block size."
-                        )
-                    cache = kv_caches[layer_name]
-                    kernel_pages[layer_name] = (
-                        unpadded // ratio,
-                        cache.stride(0) * cache.element_size(),
+                    )
+                ):
+                    raise NotImplementedError(
+                        "KV offloading does not support padded KV pages split "
+                        f"into kernel blocks (layer {layer_name}). Use an "
+                        "attention backend that takes the full block size."
                     )
                 tensors_per_block[layer_name] = tuple(
                     memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
@@ -216,12 +213,6 @@ class OffloadingConnectorWorker:
                             tensor_idx=curr_tensor_idx,
                             page_size_bytes=(unpadded_page_size_bytes[layer_name]),
                             mapping=mapping,
-                            kernel_page_size_bytes=kernel_pages.get(
-                                layer_name, (None, None)
-                            )[0],
-                            kernel_page_stride_bytes=kernel_pages.get(
-                                layer_name, (None, None)
-                            )[1],
                         )
                     )
 

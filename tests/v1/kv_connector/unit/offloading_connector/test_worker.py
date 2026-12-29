@@ -32,6 +32,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CopyRun,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingManager,
@@ -815,11 +816,15 @@ def test_register_split_padded_pages(canonical_layout):
         with pytest.raises(NotImplementedError, match="split into kernel blocks"):
             worker.register_kv_caches(kv_caches)
         return
+    offload_spec.config.parallel.is_parallelism_agnostic = False
     worker.register_kv_caches(kv_caches)
     caches = offload_spec.get_worker.call_args[0][0]
-    ref = caches.group_data_refs[0][0]
-    assert ref.kernel_page_size_bytes == unpadded // 4
-    assert ref.kernel_page_stride_bytes == spec.page_size_bytes // 4
+    mapping = caches.group_data_refs[0][0].mapping
+    assert mapping is not None and not mapping.parallelism_agnostic
+    payload = unpadded // 4
+    assert mapping.runs == (
+        CopyRun(0, 0, payload, 4, spec.page_size_bytes // 4, payload),
+    )
 
 
 def _assert_registers_whole_blocks(

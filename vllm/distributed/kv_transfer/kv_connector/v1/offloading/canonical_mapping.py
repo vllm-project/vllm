@@ -469,8 +469,8 @@ def _layer_mapping(
         )
         if regions is None:
             return None
-        # Runs index payload bytes; copy plans skip physical page padding.
-        kernel_stride = page // kernel_blocks
+        # Local offsets include the padding between physical kernel pages.
+        kernel_stride = kv_cache.stride(0) * kv_cache.element_size()
         runs = _coalesce_runs(
             [
                 replace(run, local_offset=run.local_offset + i * kernel_stride)
@@ -496,12 +496,15 @@ def _layer_mapping(
 
 
 def _opaque_fallback_mapping(
-    page_size_bytes: int, num_ranks: int, rank: int
+    page_size_bytes: int,
+    num_ranks: int,
+    rank: int,
+    padded_pages: tuple[int, int] | None = None,
 ) -> CanonicalPageMapping:
-    """Fallback: place the worker's page whole at a worker-exclusive offset."""
-    run = CopyRun(
-        0, rank * page_size_bytes, page_size_bytes, 1, page_size_bytes, page_size_bytes
-    )
+    """Pack the worker's payload at a worker-exclusive offset, skipping padding."""
+    count, stride = padded_pages or (1, page_size_bytes)
+    payload = page_size_bytes // count
+    run = CopyRun(0, rank * page_size_bytes, payload, count, stride, payload)
     return CanonicalPageMapping(
         canonical_page_size_bytes=num_ranks * page_size_bytes,
         local_page_size_bytes=page_size_bytes,
@@ -532,7 +535,11 @@ def _is_exact_partition(intervals: list[tuple[int, int]], size: int) -> bool:
     )
 
 
-def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> None:
+def _verify_tiling(
+    layer_name: str,
+    per_rank: list[CanonicalPageMapping],
+    padded_pages: tuple[int, int] | None = None,
+) -> None:
     """Whichever ranks a block elects as writers must tile the canonical page
     exactly once, and each rank's runs must cover exactly its local page."""
     size = per_rank[0].canonical_page_size_bytes
@@ -541,7 +548,17 @@ def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> Non
         assert mapping.canonical_page_size_bytes == size
         assert mapping.num_writers == num_writers
         local = _run_intervals(mapping.runs, canonical=False)
-        assert _is_exact_partition(local, mapping.local_page_size_bytes), (
+        local_size = mapping.local_page_size_bytes
+        if padded_pages is not None:
+            count, stride = padded_pages
+            payload, remainder = divmod(local_size, count)
+            assert remainder == 0 and payload <= stride
+            # Filling only the known gaps catches missing bytes and runs that
+            # overlap padding, including a run crossing a kernel-page boundary.
+            local.extend((i * stride + payload, (i + 1) * stride) for i in range(count))
+            local.sort()
+            local_size = count * stride
+        assert _is_exact_partition(local, local_size), (
             f"runs do not cover the local page of layer {layer_name}"
         )
     for block_id in range(num_writers):
@@ -604,11 +621,23 @@ def derive_canonical_mappings(
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
+            cache = kv_caches.get(layer_name)
+            padded_pages = None
+            if (
+                isinstance(spec, AttentionSpec)
+                and spec.page_size_bytes > spec.unpadded_page_size_bytes
+                and isinstance(cache, torch.Tensor)
+                and cache.shape[0] > num_blocks
+            ):
+                count, remainder = divmod(cache.shape[0], num_blocks)
+                stride = cache.stride(0) * cache.element_size()
+                assert remainder == 0 and count * stride == spec.page_size_bytes
+                padded_pages = (count, stride)
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
                 mapping = _layer_mapping(
                     spec,
-                    kv_caches.get(layer_name),
+                    cache,
                     num_blocks,
                     ctx(rank),
                     kv_cache_group.manager_cls,
@@ -623,9 +652,9 @@ def derive_canonical_mappings(
                 if page is None:
                     continue
                 per_rank = [
-                    _opaque_fallback_mapping(page, group_size, rank)
+                    _opaque_fallback_mapping(page, group_size, rank, padded_pages)
                     for rank in range(group_size)
                 ]
-            _verify_tiling(layer_name, per_rank)
+            _verify_tiling(layer_name, per_rank, padded_pages)
             mappings[layer_name] = per_rank[my_rank]
     return mappings
