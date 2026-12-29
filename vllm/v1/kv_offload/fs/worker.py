@@ -10,6 +10,7 @@ from abc import abstractmethod
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from math import inf
 from typing import Any, ClassVar
 
 import torch
@@ -43,6 +44,12 @@ class FileOp:
 
 
 DEFAULT_MAX_THREADS = 400
+
+
+@dataclass(slots=True)
+class _FileTiming:
+    start: float
+    end: float
 
 
 @dataclass(slots=True)
@@ -153,13 +160,27 @@ class FSOffloadingWorker(OffloadingWorker):
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
                 success = True
+                timed = bool(t.completions)
+                start, end = inf, -inf
                 for c in t.completions:
                     try:
-                        c.result()
+                        result = c.result()
                     except Exception:
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
-                elapsed = time.perf_counter() - t.start_time
+                        continue
+                    if isinstance(result, _FileTiming):
+                        start = min(start, result.start)
+                        end = max(end, result.end)
+                    else:
+                        timed = False
+                # Parallel files share one interval. Completions without I/O
+                # timestamps still use the host's observation of the transfer.
+                elapsed = (
+                    end - start
+                    if success and timed
+                    else time.perf_counter() - t.start_time
+                )
                 results.append(
                     TransferResult(
                         job_id=t.job_id,
@@ -324,9 +345,11 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             fn,
             path: str,
             ops: list[FileOp],
-        ):
+        ) -> _FileTiming:
             event.synchronize()
-            return fn(path, ops)
+            start = time.perf_counter()
+            fn(path, ops)
+            return _FileTiming(start, time.perf_counter())
 
         return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)

@@ -162,7 +162,8 @@ class PosixFSWorker(ThreadPoolFSWorker):
     """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
 
     def __init__(self):
-        super().__init__(file_mapper=MagicMock(), blocks_per_file=2, max_io_threads=1)
+        self.mapper = MagicMock()
+        super().__init__(file_mapper=self.mapper, blocks_per_file=2, max_io_threads=1)
         self.before_read: Callable[[], None] = lambda: None
 
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -183,6 +184,84 @@ def posix_worker() -> Iterator[PosixFSWorker]:
     worker = PosixFSWorker()
     yield worker
     worker.shutdown()
+
+
+def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypatch):
+    path = tmp_path / "block.bin"
+    path.write_bytes(_FULL)
+    posix_worker.mapper.get_file_name.return_value = str(path)
+    clock = MagicMock()
+    monkeypatch.setattr(fs_worker, "time", clock)
+    monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
+
+    # A single I/O thread reads two files in sequence, taking 2s each.
+    clock.perf_counter.return_value = 0.0
+
+    def advance_clock():
+        clock.perf_counter.return_value += 2.0
+
+    posix_worker.before_read = advance_clock
+    ptrs = _make_device_ptrs(4, 1, 4, (0,))
+    posix_worker.submit_load(1, FSLoadStoreSpec(_keys(2)), ptrs)
+    posix_worker.wait({1})
+    clock.perf_counter.return_value = 100.0
+    [result] = posix_worker.get_finished()
+    assert result.success
+    assert result.transfer_time == 4.0
+
+
+@pytest.mark.parametrize("is_store", [False, True], ids=["load", "store"])
+def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
+    clock = MagicMock()
+    clock.perf_counter.return_value = 2.0
+    monkeypatch.setattr(fs_worker, "time", clock)
+    monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
+    started = threading.Barrier(2, timeout=10)
+    release_first = threading.Event()
+
+    class ParallelFSWorker(ThreadPoolFSWorker):
+        def submit_io(self, file_ops, is_store, ready_event):
+            completions = super().submit_io(file_ops, is_store, ready_event)
+            # Both files start at 2; the second finishes at 5 before submission returns.
+            completions[1].result(timeout=10)
+            return completions
+
+        def read_block(self, file_path, ops):
+            started.wait()
+            if file_path == "first":
+                assert release_first.wait(timeout=10)
+            else:
+                clock.perf_counter.return_value = 5.0
+
+        write_block = read_block
+
+    mapper = MagicMock()
+    mapper.get_file_name.side_effect = ["first", "second"]
+    worker = ParallelFSWorker(mapper, blocks_per_file=1, max_io_threads=2)
+    ptrs = _make_device_ptrs(2, 1, 4, (0,))
+    spec = FSLoadStoreSpec(_keys(2))
+    try:
+        if is_store:
+            worker.submit_store(1, ptrs, spec)
+        else:
+            worker.submit_load(1, spec, ptrs)
+
+        assert worker.get_finished() == []
+        clock.perf_counter.return_value = 9.0
+        release_first.set()
+        if is_store:
+            worker.make_compute_wait({1})
+        else:
+            worker.wait({1})
+
+        clock.perf_counter.return_value = 100.0
+        [result] = worker.get_finished()
+        assert result.success
+        assert result.transfer_time == 7.0
+        assert worker.get_finished() == []
+    finally:
+        release_first.set()
+        worker.shutdown()
 
 
 def _load(worker: ThreadPoolFSWorker, path) -> None:
