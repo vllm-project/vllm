@@ -620,7 +620,7 @@ fn parse_header(header: &str, role_prefilled: bool) -> Option<Header> {
     // A recipient starting with `<|constrain|>` is a content type, as
     // Python's `HarmonyParser._normalize_recipient` has it.
     let recipient = recipient_part
-        .map(|part| part.strip_prefix(RECIPIENT_PREFIX).unwrap_or(part))
+        .map(|part| part.trim_prefix(RECIPIENT_PREFIX))
         .filter(|recipient| !recipient.is_empty() && !recipient.starts_with(CONSTRAIN))
         .map(str::to_string);
 

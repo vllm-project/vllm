@@ -137,7 +137,12 @@ def test_mooncake_forbidden_import_edges():
     # Implementation modules never import compatibility shims; native transfer
     # backends stay encapsulated under transfer/.
     concrete_backends = {"transfer.te", "transfer.tent"}
-    backend_allowed = {"transfer.factory", "transfer.te", "transfer.tent"} | _SHIMS
+    backend_allowed = {
+        "config_report",
+        "transfer.factory",
+        "transfer.te",
+        "transfer.tent",
+    } | _SHIMS
     for mod, deps in internal_deps.items():
         if mod not in _SHIMS:
             assert not (deps & _SHIMS), (
