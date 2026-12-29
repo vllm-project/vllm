@@ -39,6 +39,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.config import get_int_option
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 
@@ -254,7 +255,7 @@ class SchedulerOffloadConfig(NamedTuple):
             )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         cache_hit_alignment = kv_cache_config.cache_hit_alignment_tokens
         supports_partial_tail = (
             spec.blocks_per_chunk == 1
@@ -297,7 +298,9 @@ class SchedulerOffloadConfig(NamedTuple):
                     )
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
-        sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        sync_load_budget_bytes = get_int_option(
+            spec.extra_config, "sync_load_budget_bytes", 0
+        )
         if sync_load_budget_bytes < 0:
             raise ValueError(
                 f"sync_load_budget_bytes "
