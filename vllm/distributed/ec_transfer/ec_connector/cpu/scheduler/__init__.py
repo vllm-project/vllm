@@ -78,6 +78,11 @@ class ECCPUScheduler:
         self._is_consumer: bool = ec_config.is_ec_consumer
 
         self._region = create_ec_shared_region(vllm_config)
+        # Ray kills workers without running their cleanup, so remove the file
+        # name now that every worker has mapped the region. Other executors keep
+        # it until shutdown: CRIU cannot dump a large file that has no name.
+        if vllm_config.parallel_config.use_ray:
+            self._region.unlink()
         # Block allocator + LRU eviction policy for the shared region.
         ec_events_config = vllm_config.ec_events_config
         self._cache = EmbeddingCache(

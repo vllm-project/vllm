@@ -221,7 +221,7 @@ class UMBPStoreConnectorScheduler:
             kv_cache_config, vllm_config
         )
         self.kv_cache_config = kv_cache_config
-        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_size = vllm_config.parallel_config.max_dcp_size
         self._dcp_size = dcp_size
         self._retention_interval = kv_cache_config.prefix_cache_retention_interval
         self._pd_load_ends_early = any(

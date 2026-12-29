@@ -152,6 +152,7 @@ from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
 from vllm.v1.worker.workspace import init_workspace_manager
 
 logger = init_logger(__name__)
@@ -201,15 +202,15 @@ class WeightCacheDaemon:
         parallel_config = replace(parallel_config, **parallel_updates)
         vllm_config = copy.copy(vllm_config)
         vllm_config.parallel_config = parallel_config
-        self.vllm_config = vllm_config
-        # A draft daemon builds the draft with the target's VllmConfig, like
-        # the engine does; only the ModelConfig differs.
+        # A draft daemon builds the draft with the same configs as the engine.
         if is_draft:
             spec = vllm_config.speculative_config
             assert spec is not None and spec.draft_model_config is not None
             self.model_config = spec.draft_model_config
+            vllm_config = get_draft_vllm_config(vllm_config)
         else:
             self.model_config = vllm_config.model_config
+        self.vllm_config = vllm_config
         self.global_rank = global_rank
         # A peer's local weight handle names its device by index, so a same-host
         # mirror keeps every device visible and places its own ranks on the

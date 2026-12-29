@@ -365,7 +365,7 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
+        """Finish the weight update and optionally commit its version (idempotent)."""
         raise NotImplementedError
 
     async def update_weight_version(self, new_version: str) -> None:
