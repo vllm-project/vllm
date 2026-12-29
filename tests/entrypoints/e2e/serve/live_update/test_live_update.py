@@ -12,6 +12,7 @@ import pytest
 import vllm
 from tests.utils import RemoteOpenAIServer
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 
 MODEL = "Qwen/Qwen3-0.6B"
 ADMIN = "/v1/admin/engine"
@@ -47,6 +48,17 @@ def _candidate(root: Path, *, structural: bool = False) -> dict:
         )
     else:
         candidate = source.replace(first, body + first)
+    return _stage(
+        root,
+        source,
+        candidate,
+        target=f"vllm.v1.worker.{module}:{cls}.apply_sampling_params",
+        kind="python",
+        **({"mode": "structural"} if structural else {}),
+    )
+
+
+def _stage(root, source, candidate, **entry):
     digest = hashlib.sha256(candidate).hexdigest()
     path = root / f"{digest}.py"
     path.write_bytes(candidate)
@@ -54,9 +66,7 @@ def _candidate(root: Path, *, structural: bool = False) -> dict:
     return {
         "code": [
             {
-                "target": f"vllm.v1.worker.{module}:{cls}.apply_sampling_params",
-                "kind": "python",
-                **({"mode": "structural"} if structural else {}),
+                **entry,
                 "base_hash": hashlib.sha256(source).hexdigest(),
                 "artifact_sha256": digest,
             }
@@ -112,7 +122,7 @@ def test_live_sampler_restore_and_failed_verification():
                 ).raise_for_status()
                 return response.json()["choices"][0]["token_ids"]
 
-            def update(op, rev, desired, expected=None, dry_run=False):
+            def update(op, rev, desired, expected=None, dry_run=False, level="L0"):
                 return client.put(
                     ADMIN,
                     json={
@@ -120,6 +130,7 @@ def test_live_sampler_restore_and_failed_verification():
                         "expected_revision": rev,
                         "operation_id": op,
                         "spec": desired,
+                        "max_level": level,
                         "dry_run": dry_run,
                         "verify": {
                             "prompt_token_ids": [1, 2, 3],
@@ -165,3 +176,50 @@ def test_live_sampler_restore_and_failed_verification():
             assert generate() == [0, 0]
             assert update("undo", 3, {"code": []}).json()["outcome"] == "restored"
             assert generate() == before
+
+            if HAS_TRITON and not current_platform.is_cpu():
+                _exercise_triton_helper(root, update, generate, before)
+
+
+def _exercise_triton_helper(root, update, generate, before):
+    from vllm.v1.worker.gpu.sample import gumbel
+
+    source = Path(gumbel.__file__).read_bytes()
+    marker = b"    return tl.max(logits, axis=0, return_indices=True)"
+    assert source.count(marker) == 1
+
+    def edit(line):
+        return _stage(
+            root,
+            source,
+            source.replace(marker, b"    " + line + b"\n" + marker),
+            kind="triton",
+            target=f"{gumbel.__name__}:gumbel_noised_argmax",
+        )
+
+    spec = edit(b"logits = tl.where(mask & (keys == 0), 1.0e6, logits)")
+    assert update("limit", 4, spec).status_code == 422
+    plan = update("plan-jit", 4, spec, dry_run=True, level="L1").json()
+    assert f"{gumbel.__name__}:gumbel_block_argmax" in plan["affected"]
+    caller = f"{gumbel.__name__}:_gumbel_sample_kernel"
+    assert caller in plan["affected"] and generate() == before
+    applied = update("jit", 4, spec, 0, level="L1").json()
+    assert applied["outcome"] == "applied" and generate() == [0, 0]
+    old = applied["probes"]["before"][0]["launches"]
+    new = applied["probes"]["after"][0]["launches"]
+    assert old[0]["kernel"] == new[0]["kernel"] == caller
+    assert old[0]["hash"] != new[0]["hash"]
+    assert update("restore-jit", 5, {"code": []}).status_code == 422
+    restored = update("restore-jit", 5, {"code": []}, level="L1").json()
+    assert restored["outcome"] == "restored" and generate() == before
+    assert restored["probes"]["after"][0]["launches"] == old
+    bad = update("wrong-jit", 6, spec, level="L1").json()
+    assert bad["outcome"] == "rolled_back" and bad["revision"] == 6
+    assert bad["probes"]["rollback"][0]["launches"] == old
+    assert generate() == before
+    invalid = edit(b'tl.static_assert(False, "bad kernel")')
+    failed = update("compile-error", 6, invalid, level="L1").json()
+    assert failed["outcome"] == "rolled_back" and failed["revision"] == 6
+    assert "after" not in failed["probes"]
+    assert failed["probes"]["rollback"][0]["launches"] == old
+    assert generate() == before

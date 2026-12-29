@@ -123,17 +123,25 @@ class CodeChange:
             raise ValueError("Unsupported generator or closure change")
         if ast.dump(old) == ast.dump(new):
             raise ValueError("No change to the target")
-        edits.changed[name] = new
-        new.body = old.body
+        body, new.body = new.body, old.body
         if ast.dump(before) != ast.dump(after):
             raise ValueError("Only the target body may change")
+        new.body = body
+        edits.changed[name] = new
         if self.kind == "python":
             if old.decorator_list:
                 raise ValueError("Expected an undecorated Python function")
             return "L0", edits
-        decorators = [ast.unparse(d) for d in old.decorator_list]
-        if len(names) != 1 or decorators != ["triton.jit"]:
-            raise ValueError("Expected a direct @triton.jit function")
+        decorators = [
+            ast.unparse(d.func if isinstance(d, ast.Call) else d)
+            for d in old.decorator_list
+        ]
+        if (
+            len(names) != 1
+            or decorators[-1:] != ["triton.jit"]
+            or set(decorators[:-1]) - {"triton.autotune", "triton.heuristics"}
+        ):
+            raise ValueError("Expected a top-level @triton.jit function")
         if max_level == "L0":
             raise ValueError("Triton change requires L1")
         return "L1", edits
@@ -149,6 +157,11 @@ class CodePlan:
     mode: Mode = "body"
     changed: tuple[str, ...] = ()
     added: tuple[str, ...] = ()
+    affected: tuple[str, ...] = ()
+
+    @property
+    def kind(self) -> Kind:
+        return "triton" if self.level == "L1" else "python"
 
 
 def _check_engine(config: "VllmConfig") -> int:
@@ -205,6 +218,15 @@ def _check_ranks(
     return ranks
 
 
+def _check_affected(replies: list[dict], target: str) -> tuple[str, ...]:
+    affected = tuple(replies[0].get("affected", ()))
+    if target not in affected or any(
+        tuple(r.get("affected", ())) != affected for r in replies
+    ):
+        raise RankError("Triton dependencies differ across ranks")
+    return affected
+
+
 async def plan_code_change(
     engine: "EngineClient", change: CodeChange, *, max_level: Level = "L1"
 ) -> CodePlan:
@@ -227,4 +249,5 @@ async def plan_code_change(
         change.mode,
         tuple(edits.changed) if structural else (),
         tuple(edits.added),
+        _check_affected(replies, change.target) if level == "L1" else (),
     )

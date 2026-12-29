@@ -12,14 +12,16 @@ import pytest
 from tests.config_utils import create_test_model_config, create_test_vllm_config
 from vllm.config import ParallelConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
-from vllm.triton_utils import HAS_TRITON
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.live_update.coordinator import ConflictError, LiveUpdateCoordinator
 from vllm.v1.live_update.plan import (
     WORKER_EXTENSION,
     CodeChange,
     CodePlan,
+    _check_affected,
     _check_engine,
     _check_ranks,
     plan_code_change,
@@ -27,7 +29,7 @@ from vllm.v1.live_update.plan import (
 )
 from vllm.v1.live_update.worker import LiveUpdateWorkerExtension, _check_loaded_source
 from vllm.v1.worker import utils, worker_base
-from vllm.v1.worker.gpu.sample import min_p, sampler
+from vllm.v1.worker.gpu.sample import gumbel, min_p, sampler
 
 
 class Worker(worker_base.WorkerBase, LiveUpdateWorkerExtension):
@@ -98,6 +100,134 @@ def test_disk_and_triton_source_can_drift_independently():
         _check_loaded_source(
             base, fn, jit_source.replace("min_p == 0.0", "min_p <= 0.0")
         )
+
+
+def test_triton_wrappers_must_keep_their_signature_and_configuration():
+    base = """\
+@triton.autotune(configs=configs, key=["n"])
+@triton.jit(do_not_specialize=["n"])
+def kernel(x, n):
+    return x + n
+"""
+    change = CodeChange(
+        kind="triton",
+        target="vllm.v1.worker.example:kernel",
+        base=base,
+        candidate=base.replace("x + n", "x - n"),
+    )
+    assert change.compile()[0] == "L1"
+    for old, new in (("x, n", "x, n=1"), ('["n"]', '["x"]')):
+        with pytest.raises(ValueError, match="Only the target body"):
+            replace(change, candidate=change.candidate.replace(old, new)).compile()
+    with pytest.raises(ValueError, match="top-level"):
+        replace(
+            change,
+            base=base.replace("triton.autotune", "other"),
+            candidate=change.candidate.replace("triton.autotune", "other"),
+        ).compile()
+
+
+def test_triton_plan_requires_the_same_callers_on_every_rank():
+    target = "example:helper"
+    first = {"rank": 0, "affected": [target, "example:kernel"]}
+    for other in ({}, {"affected": [target]}, {"affected": ["example:kernel"]}):
+        with pytest.raises(ValueError, match="dependencies differ"):
+            _check_affected([first, {"rank": 1, **other}], target)
+
+
+if HAS_TRITON:
+
+    @triton.autotune(
+        configs=[triton.Config({}, num_warps=w) for w in (1, 2)], key=["n"]
+    )
+    @triton.jit
+    def _tuned_caller(out, n):
+        x = tl.arange(0, 32)
+        y = gumbel._murmur3_rotl32(x.to(tl.uint32), 1)
+        tl.store(out + x, y, mask=x < n)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Requires native Triton JIT")
+def test_triton_helper_restores_compiled_callers_and_tuner(worker):
+    import torch
+
+    base = Path(gumbel.__file__).read_text()
+    change = CodeChange(
+        kind="triton",
+        target=f"{gumbel.__name__}:_murmur3_rotl32",
+        base=base,
+        candidate=base.replace("(value << shift) | (value >> (32 - shift))", "value"),
+    )
+    out = torch.empty(17, device=current_platform.device_type, dtype=torch.int32)
+
+    def run():
+        _tuned_caller[(1,)](out, out.numel())
+        return out.tolist()
+
+    a = run()
+    assert a == list(range(0, 34, 2))
+    entry = _tuned_caller.fn
+    caches = entry.device_caches
+    tuner = _tuned_caller.cache
+    timings = _tuned_caller.configs_timings
+    best = _tuned_caller.best_config
+    assert tuner
+    unrelated = gumbel._gumbel_combine_kernel.device_caches
+    plan = worker.inspect_code_binding(change.target, change.kind)
+    affected = plan["affected"]
+    assert f"{gumbel.__name__}:_gumbel_sample_kernel" in affected
+    assert f"{__name__}:_tuned_caller" in affected
+    assert entry.device_caches is caches and _tuned_caller.cache is tuner
+
+    def transact(op, before, after, changes, expected):
+        ready = worker.prepare_code_change(
+            op, before, after, changes, change.kind, tuple(affected)
+        )
+        assert "error" not in ready
+        step = worker.update_code_binding
+        run()
+        original = step(op, "verify")["launches"]
+        assert step(op, "commit")["base_hash"] == after
+        assert run() == expected
+        current = step(op, "verify")["launches"]
+        assert current[0]["hash"] != original[0]["hash"]
+        assert step(op, "finalize")["base_hash"] == after
+
+    changes = [(change.target, change.mode, change.candidate)]
+    transact(
+        "install", change.base_hash, change.candidate_hash, changes, list(range(17))
+    )
+    assert entry.device_caches is not caches and _tuned_caller.cache is not tuner
+    assert _tuned_caller.configs_timings is not timings
+
+    @triton.jit
+    def late_caller(out, helper: tl.constexpr):
+        x = tl.arange(0, 16)
+        tl.store(out + x, helper(x.to(tl.uint32), 1))
+
+    alias = gumbel._murmur3_rotl32
+    late_caller[(1,)](out, alias)
+    assert out.tolist()[:16] == list(range(16))
+    assert late_caller.device_caches
+    stale = worker.prepare_code_change(
+        "stale",
+        change.candidate_hash,
+        change.base_hash,
+        [],
+        change.kind,
+        tuple(affected),
+    )
+    assert "error" in stale
+    affected = worker.inspect_code_binding(change.target, change.kind)["affected"]
+    assert f"{__name__}:{late_caller.fn.__qualname__}" in affected
+    transact("restore", change.candidate_hash, change.base_hash, [], a)
+    assert entry.device_caches is caches and _tuned_caller.cache is tuner
+    assert _tuned_caller.configs_timings is timings
+    assert _tuned_caller.best_config is best
+    assert gumbel._gumbel_combine_kernel.device_caches is unrelated
+    assert not late_caller.device_caches
+    late_caller[(1,)](out, alias)
+    assert out.tolist()[:16] == a[:16]
 
 
 @pytest.mark.parametrize(

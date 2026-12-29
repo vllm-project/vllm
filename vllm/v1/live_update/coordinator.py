@@ -4,7 +4,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from vllm.engine.protocol import EngineClient
@@ -18,6 +18,7 @@ from vllm.v1.live_update.plan import (
     CodePlan,
     Level,
     RankError,
+    _check_affected,
     _check_engine,
     _check_ranks,
     plan_code_change,
@@ -87,7 +88,7 @@ class LiveUpdateCoordinator:
             for p in self.active.plans:
                 entry = {
                     "target": p.target,
-                    "kind": "python",
+                    "kind": p.kind,
                     "base_hash": p.base_hash,
                     "artifact_sha256": p.candidate_hash,
                 }
@@ -171,16 +172,19 @@ class LiveUpdateCoordinator:
             plans = self.active.plans
             for p in plans:
                 replies = await self.engine.collective_rpc(
-                    "inspect_code_binding", args=(p.target, "python")
+                    "inspect_code_binding", args=(p.target, p.kind)
                 )
                 _check_ranks(replies, self.size, p.candidate_hash)
+                if p.level == "L1":
+                    affected = _check_affected(replies, p.target)
+                    plans = (replace(p, affected=affected),)
             probe = self.active.restore_probe
         base = version(tuple(p.base_hash for p in plans))
         candidate = version(tuple(p.candidate_hash for p in plans))
         if not changes:
             base, candidate = candidate, base
         plan = plans[0]
-        result = {
+        result: dict = {
             "operation_id": op,
             "level": plan.level,
             "ranks": list(plan.ranks),
@@ -194,6 +198,10 @@ class LiveUpdateCoordinator:
                 {"target": p.target, "changed": list(p.changed), "added": list(p.added)}
                 for p in plans
             ]
+        if plan.level == "L1":
+            if max_level != "L1":
+                raise ValueError("Triton change requires L1")
+            result["affected"] = list(plan.affected)
         model = self.engine.vllm_config.model_config
         tokens = probe.prompt_token_ids
         if not 1 <= len(tokens) < model.max_model_len or any(
@@ -206,8 +214,6 @@ class LiveUpdateCoordinator:
             raise ValueError("Invalid expected token")
         if dry_run:
             return result
-        if plan.level != "L0":
-            raise ValueError("Only L0 can be applied")
         self.ready.clear()
         try:
             try:
@@ -220,7 +226,7 @@ class LiveUpdateCoordinator:
                 async with asyncio.timeout(120):
                     tx = f"{self.revision}:{op}"
                     outcome = await self._transaction(
-                        tx, plans, changes, base, candidate, probe
+                        tx, plans, changes, base, candidate, probe, result
                     )
             except asyncio.CancelledError:
                 self.failed = True
@@ -256,14 +262,18 @@ class LiveUpdateCoordinator:
         base: str,
         candidate: str,
         probe: Probe,
+        result: dict,
     ) -> str:
-        async def step(phase: str, digest: str | None) -> None:
+        plan = plans[0]
+
+        async def step(phase: str, digest: str | None) -> list[dict]:
             replies = await self.engine.collective_rpc(
                 "update_code_binding", args=(op, phase)
             )
             _check_ranks(replies, self.size, digest, ack=f"{op}:{phase}")
+            return replies
 
-        async def probe_version(digest: str) -> int:
+        async def probe_version(digest: str, stage: str) -> int:
             await self.engine.resume_generation()
             try:
                 actual = await self._sample(probe)
@@ -277,7 +287,13 @@ class LiveUpdateCoordinator:
             await self.engine.pause_generation(mode="wait")
             if actual is None:
                 raise RankError("Verification request did not produce a token")
-            await step("verify", digest)
+            replies = await step("verify", digest)
+            if plan.level == "L1":
+                if not all(r.get("launches") for r in replies):
+                    raise RankError("Missing Triton launch evidence")
+                result.setdefault("probes", {})[stage] = [
+                    {"rank": r["rank"], "launches": r["launches"]} for r in replies
+                ]
             return actual
 
         await self.engine.pause_generation(mode="wait")
@@ -288,11 +304,13 @@ class LiveUpdateCoordinator:
                 base,
                 candidate,
                 [(c.target, c.mode, c.candidate) for c in changes],
+                plan.kind,
+                plan.affected,
             ),
         )
         try:
             _check_ranks(replies, self.size, base, ack=f"{op}:prepare")
-            before = await probe_version(base)
+            before = await probe_version(base, "before")
         except RankError:
             await step("abort", None)
             await self.engine.resume_generation()
@@ -303,13 +321,13 @@ class LiveUpdateCoordinator:
             expected = before
         try:
             await step("commit", candidate)
-            accepted = await probe_version(candidate) == expected
+            accepted = await probe_version(candidate, "after") == expected
         except RankError:
             accepted = False
 
         if not accepted:
             await step("rollback", base)
-            if await probe_version(base) != before:
+            if await probe_version(base, "rollback") != before:
                 raise RuntimeError("Rollback verification failed")
         await step("finalize", candidate if accepted else base)
         await self.engine.resume_generation()

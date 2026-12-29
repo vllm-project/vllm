@@ -1,6 +1,6 @@
 # Live Update for Python workers (experimental)
 
-Use `--live-update-root` to try a reviewed set of Python worker changes on a
+Use `--live-update-root` to try reviewed Python or Triton worker changes on a
 running generation server. The server exposes `GET` and `PUT /v1/admin/engine`
 only when this option is set. A restart always loads the original code.
 
@@ -95,9 +95,8 @@ The default dry run checks the edit and the loaded version on each rank.
 It leaves admission open. The request body is limited to 4 KiB. Artifacts are
 full UTF-8 modules up to 256 KiB, selected by SHA-256. The endpoint accepts
 neither source text nor arbitrary file paths. L0 supports an existing
-undecorated synchronous function or method under `vllm.v1.worker`. A direct
-`@triton.jit` kernel can be inspected with `kind: "triton"` and `max_level: "L1"`
-in a dry run only. Restore the current change before applying another.
+undecorated synchronous function or method under `vllm.v1.worker`. Restore the
+current change before applying another.
 
 ## Update a function and its callers together
 
@@ -138,6 +137,40 @@ The whole set shares one revision. PUT with `spec.code=[]` restores the
 previous function bodies, defaults, annotations and docstrings, and removes
 the new bindings. Keep helper objects local to the request. Restoring a
 binding cannot revoke a reference saved elsewhere.
+
+## Update a Triton kernel or an inlined helper (L1)
+
+Use one existing top-level `@triton.jit` definition under `vllm.v1.worker`.
+Change only its body. Keep its signature, defaults and decorators, including
+any `@triton.autotune` or `@triton.heuristics` wrappers. The worker needs a
+native Triton JIT with inspectable source and device caches.
+
+For example, copy `v1/worker/gpu/sample/gumbel.py` from the installed package
+to `reviewed_gumbel.py`. In `gumbel_noised_argmax`, insert
+`logits = tl.where(mask, logits, float("-inf"))` immediately before the
+final `return tl.max(...)`. Adapt the client above as follows.
+
+1. Set `module` to the installed `gumbel.py` and read `candidate` from
+   `reviewed_gumbel.py`. Stage the file and compute both hashes as above.
+2. Set `kind` to `"triton"` and `target` to
+   `"vllm.v1.worker.gpu.sample.gumbel:gumbel_noised_argmax"`.
+3. Set `"max_level": "L1"` on **every** PUT, including the dry run and the
+   empty `code` list for restore. The default limit is L0.
+
+Check the dry run's `affected` list for the helper, `gumbel_block_argmax`
+and `_gumbel_sample_kernel`. Ranks must agree on the loaded callers.
+The worker invalidates the in-memory JIT and autotuning caches of the target
+and its transitive callers. It precompiles the specializations exercised by
+the baseline before running the candidate probe. Check `probes.before` and
+`probes.after` for the kernel names and compiled hashes launched on each
+rank. An inlined helper is verified through its calling kernel. A failed
+compile or probe triggers rollback and a fresh probe of the previous code.
+Restore reinstates the original cached binaries. Triton manages its own
+content-addressed disk cache.
+
+Use this with trusted code only. A probe cannot cover untested shapes or
+recover from a GPU fault. External compiled handles, captured graphs and
+callers hidden in application-owned caches are outside the transaction.
 
 ## Interpret the result
 
