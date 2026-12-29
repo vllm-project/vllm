@@ -1115,8 +1115,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         global_sf_num_experts = (
             global_num_experts if self.use_global_sf else num_experts
         )
-        # On a fresh load NaN marks a scale the checkpoint leaves out, for the fill
-        # in convert_to_nvfp4_moe_kernel_format.
+        # NaN marks a scale that the checkpoint leaves out.
         w13_input_scale = PerTensorScaleParameter(
             data=torch.full(
                 (global_sf_num_experts, w13_num_shards),

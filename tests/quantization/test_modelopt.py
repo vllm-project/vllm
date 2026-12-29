@@ -1719,31 +1719,26 @@ def test_modelopt_nvfp4_moe_dispatches_to_marlin_when_w4a16(
         assert kwargs["activation_key"] is kNvfp4Dynamic
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 def test_modelopt_nvfp4_moe_fills_missing_input_scales(
     tmp_path, dist_init, workspace_init, monkeypatch
 ):
     """ModelOpt leaves out the input_scale of an expert it did not calibrate."""
     from safetensors.torch import save_file
 
-    from vllm.config import KernelConfig
-
     config, weights = _tiny_checkpoint(moe=True)
     for name in [name for name in weights if ".experts." in name]:
-        out_features, in_features = weights[name].shape
-        prefix = name.removesuffix(".weight")
-        weights[name] = torch.zeros(out_features, in_features // 2, dtype=torch.uint8)
-        weights[f"{prefix}.weight_scale"] = torch.ones(
-            out_features, in_features // 16
-        ).to(torch.float8_e4m3fn)
-        weights[f"{prefix}.weight_scale_2"] = torch.tensor(1e-2)
+        rows, cols = weights[name].shape
+        scale = torch.ones(rows, cols // 16).to(torch.float8_e4m3fn)
+        weights[name] = torch.zeros(rows, cols // 2, dtype=torch.uint8)
+        weights[f"{name}_scale"] = scale
+        weights[f"{name}_scale_2"] = torch.tensor(1e-2)
         if ".experts.2." not in name:
-            weights[f"{prefix}.input_scale"] = torch.tensor(0.5)
+            input_scale = name.replace(".weight", ".input_scale")
+            weights[input_scale] = torch.tensor(0.5)
     config.quantization_config = {
         "quant_method": "modelopt",
         "quant_algo": "NVFP4",
-        "group_size": 16,
-        "kv_cache_quant_algo": None,
         "exclude_modules": ["lm_head", "*.mlp.gate", "*self_attn*"],
     }
     config.save_pretrained(tmp_path)
@@ -1754,13 +1749,10 @@ def test_modelopt_nvfp4_moe_fills_missing_input_scales(
 
     model, _ = load_model_without_vllm_runner(
         str(tmp_path),
-        vllm_config_kwargs={"kernel_config": KernelConfig(moe_backend="emulation")},
+        vllm_config_kwargs={"kernel_config": {"moe_backend": "emulation"}},
     )
-
-    quant_config = model.model.layers[
-        0
-    ].mlp.experts.routed_experts.quant_method.moe_quant_config
-    assert quant_config.a1_gscale.item() == quant_config.a2_gscale.item() == 2.0
+    experts = model.model.layers[0].mlp.experts.routed_experts
+    assert experts.w13_input_scale.item() == experts.w2_input_scale.item() == 2.0
 
 
 @pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt_mixed"])

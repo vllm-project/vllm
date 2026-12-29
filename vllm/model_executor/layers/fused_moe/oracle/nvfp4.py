@@ -338,33 +338,29 @@ def select_nvfp4_moe_backend(
 def _fill_uncalibrated_scale(
     layer: RoutedExperts, name: str, scale: torch.Tensor
 ) -> torch.Tensor:
-    """Fill the activation scales of experts that calibration never routed to.
+    """Experts without a calibrated scale take the largest one of the layer.
 
-    ModelOpt leaves such a scale out (NaN here), compressed-tensors can store 0
-    (inf once inverted). It takes the largest scale of the expert's other w13
-    shard, which quantizes the same input, else of the whole tensor.
+    ModelOpt leaves such a scale out (NaN here), compressed-tensors can store 0 (inf
+    once inverted).
     """
-    rows = scale.reshape(scale.shape[0], -1)
-    valid = rows.isfinite() & (rows != 0)
-    if bool(valid.all()):
+    valid = scale.isfinite() & (scale != 0)
+    if valid.all():
         return scale
     message = (
-        f"NVFP4 MoE layer '{layer.layer_name}' has uncalibrated {name} activation "
-        f"scales in expert rows {(~valid).any(dim=1).nonzero().flatten().tolist()}"
+        f"NVFP4 MoE layer '{layer.layer_name}' has no calibrated {name} activation "
+        f"scale for expert rows {(~valid).nonzero()[:, 0].unique().tolist()}"
     )
-    if not bool(valid.any()):
-        raise ValueError(f"{message} and none to fill them from")
+    if not valid.any():
+        raise ValueError(message)
     if envs.VLLM_STRICT_QUANT_SCHEME:
-        raise ValueError(f"{message}; VLLM_STRICT_QUANT_SCHEME forbids filling them")
+        raise ValueError(f"{message}; VLLM_STRICT_QUANT_SCHEME forbids filling it")
     logger.warning_once(
-        "%s; filling them from the calibrated ones. Set VLLM_STRICT_QUANT_SCHEME=1 "
-        "to refuse such checkpoints.",
+        "%s; using the largest one. Set VLLM_STRICT_QUANT_SCHEME=1 to refuse such "
+        "checkpoints.",
         message,
         scope="process",
     )
-    row_max = rows.where(valid, -torch.inf).amax(dim=1, keepdim=True)
-    fill = row_max.where(row_max.isfinite(), rows[valid].max())
-    return rows.where(valid, fill).reshape(scale.shape)
+    return scale.where(valid, scale[valid].max())
 
 
 def convert_to_nvfp4_moe_kernel_format(
@@ -393,18 +389,15 @@ def convert_to_nvfp4_moe_kernel_format(
     torch.Tensor,
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
-    # These backends do not read the checkpoint's activation scales, or (MoE-EP on
-    # SM107) refuse non-finite ones on all ranks together.
-    if not use_a16 and nvfp4_backend not in (
+    # The first three do not read these scales; MoE-EP has its own check.
+    if not (use_a16 or a13_scale is None or a2_scale is None) and nvfp4_backend not in (
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.HUMMING,
         NvFp4MoeBackend.FLASHINFER_B12X,
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
     ):
-        if a13_scale is not None:
-            a13_scale = _fill_uncalibrated_scale(layer, "w13", a13_scale)
-        if a2_scale is not None:
-            a2_scale = _fill_uncalibrated_scale(layer, "w2", a2_scale)
+        a13_scale = _fill_uncalibrated_scale(layer, "w13", a13_scale)
+        a2_scale = _fill_uncalibrated_scale(layer, "w2", a2_scale)
     if nvfp4_backend == NvFp4MoeBackend.B12X:
         if a13_scale is None or a2_scale is None:
             if not use_a16:

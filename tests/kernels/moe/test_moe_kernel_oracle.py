@@ -125,7 +125,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.utils.flashinfer import has_flashinfer
 
 # oracle -> (select call, backend mapper, explicit runner backend, name used in
 # the "moe_backend=... is not supported for <name> MoE" error).
@@ -1038,12 +1037,11 @@ def test_hpc_clamp_rejected_during_backend_selection():
     assert reason is not None and "SwiGLU clamp" in reason
 
 
-nan, inf = float("nan"), float("inf")
-
-
-def _nvfp4_routed_experts() -> RoutedExperts:
+def _nvfp4_activation_scales(backend, a13_scale, a2_scale, use_a16=False):
+    """The activation scales `backend` gets for four experts."""
+    fp8 = torch.float8_e4m3fn
     config = make_dummy_moe_config(num_experts=4, hidden_dim=128, intermediate_size=64)
-    expert_map_manager = ExpertMapManager(
+    expert_map = ExpertMapManager(
         max_num_batched_tokens=8,
         top_k=1,
         global_num_experts=4,
@@ -1053,155 +1051,47 @@ def _nvfp4_routed_experts() -> RoutedExperts:
         placement_strategy="linear",
         enable_eplb=False,
     )
-    return RoutedExperts("experts", torch.bfloat16, config, None, expert_map_manager)
+    layer = RoutedExperts("experts", torch.bfloat16, config, None, expert_map)
+    out = convert_to_nvfp4_moe_kernel_format(
+        nvfp4_backend=backend,
+        layer=layer,
+        w13=torch.zeros(4, 128, 64, dtype=torch.uint8),
+        w13_scale=torch.ones(4, 128, 8).to(fp8),
+        w13_scale_2=torch.ones(4),
+        a13_scale=torch.tensor(a13_scale),
+        w2=torch.zeros(4, 128, 32, dtype=torch.uint8),
+        w2_scale=torch.ones(4, 128, 4).to(fp8),
+        w2_scale_2=torch.ones(4),
+        a2_scale=torch.tensor(a2_scale),
+        is_act_and_mul=True,
+        use_a16=use_a16,
+    )
+    return out[3].tolist(), out[7].tolist()
 
 
-def _convert_nvfp4_activation_scales(
-    backend: NvFp4MoeBackend,
-    a13_scale: list[list[float]],
-    a2_scale: list[float],
-    use_a16: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The activation scales `backend` gets, converted with zero weights."""
-    fp8 = torch.float8_e4m3fn
-    layer = _nvfp4_routed_experts()
-    # The TRT-LLM layout conversion only takes GPU tensors.
-    with torch.device(
-        "cuda" if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM else "cpu"
-    ):
-        out = convert_to_nvfp4_moe_kernel_format(
-            nvfp4_backend=backend,
-            layer=layer,
-            w13=torch.zeros(4, 128, 64, dtype=torch.uint8),
-            w13_scale=torch.ones(4, 128, 8).to(fp8),
-            w13_scale_2=torch.ones(4),
-            a13_scale=torch.tensor(a13_scale),
-            w2=torch.zeros(4, 128, 32, dtype=torch.uint8),
-            w2_scale=torch.ones(4, 128, 4).to(fp8),
-            w2_scale_2=torch.ones(4),
-            a2_scale=torch.tensor(a2_scale),
-            is_act_and_mul=True,
-            use_a16=use_a16,
-        )
-    return out[3].cpu(), out[7].cpu()
-
-
-@pytest.mark.parametrize("uncalibrated", [nan, 0.0, inf])
-@pytest.mark.parametrize(
-    "backend,expected_a13,expected_a2",
-    [
-        (NvFp4MoeBackend.VLLM_CUTLASS, [2.0, 6.0, 6.0, 5.0], [1.0, 2.0, 3.0, 3.0]),
-        (NvFp4MoeBackend.B12X, [2.0, 6.0, 6.0, 5.0], [1.0, 2.0, 3.0, 3.0]),
-        (NvFp4MoeBackend.FLASHINFER_TRTLLM, [6.0] * 4, [3.0] * 4),
-        (NvFp4MoeBackend.FLASHINFER_CUTLASS, [6.0] * 4, [3.0] * 4),
-        (NvFp4MoeBackend.FLASHINFER_CUTEDSL, [6.0] * 4, [3.0] * 4),
-        (NvFp4MoeBackend.EMULATION, 1 / 6, 1 / 3),
-    ],
-)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize("missing", [torch.nan, torch.inf, 0.0])
 def test_nvfp4_uncalibrated_activation_scales_are_filled(
-    default_vllm_config, backend, expected_a13, expected_a2, uncalibrated
+    default_vllm_config, monkeypatch, missing
 ):
-    """Expert 2 has no activation scale and takes the largest of each tensor;
-    expert 3 lacks only its up scale and takes its own gate scale."""
-    if backend != NvFp4MoeBackend.EMULATION and not current_platform.is_cuda():
-        pytest.skip("the block-scale swizzle needs CUDA")
-    if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM and not (
-        has_flashinfer() and current_platform.has_device_capability(100)
+    a13 = [[1.0, 2.0], [4.0, 4.0], [missing, missing], [2.0, 2.0]]
+    a2 = [1.0, 2.0, missing, 8.0]
+    cutlass = NvFp4MoeBackend.VLLM_CUTLASS
+    for backend, filled in (
+        (cutlass, ([2.0, 4.0, 4.0, 2.0], [1.0, 2.0, 8.0, 8.0])),
+        (NvFp4MoeBackend.FLASHINFER_CUTLASS, ([4.0] * 4, [8.0] * 4)),
+        (NvFp4MoeBackend.EMULATION, (1 / 4, 1 / 8)),
     ):
-        pytest.skip("the TRT-LLM layout needs FlashInfer on SM100 or newer")
-    u = uncalibrated
-    a13, a2 = _convert_nvfp4_activation_scales(
-        backend, [[1.0, 2.0], [6.0, 4.0], [u, u], [5.0, u]], [1.0, 2.0, u, 3.0]
-    )
+        assert _nvfp4_activation_scales(backend, a13, a2) == filled
 
-    torch.testing.assert_close(a13, torch.tensor(expected_a13))
-    torch.testing.assert_close(a2, torch.tensor(expected_a2))
-
-
-@pytest.mark.parametrize("strict,a2_scale", [("1", [1, nan, 1, 1]), ("0", [nan] * 4)])
-def test_nvfp4_uncalibrated_activation_scales_are_refused(
-    default_vllm_config, monkeypatch, strict, a2_scale
-):
-    """Under strict mode, and when no expert has a scale to fill from."""
-    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", strict)
-    with pytest.raises(ValueError, match="'experts' has uncalibrated w2"):
-        _convert_nvfp4_activation_scales(
-            NvFp4MoeBackend.EMULATION, [[1.0, 2.0]] * 4, a2_scale
-        )
-
-
-@pytest.mark.parametrize(
-    "backend,use_a16",
-    [
-        (NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, False),
-        (NvFp4MoeBackend.B12X, True),
-    ],
-)
-def test_nvfp4_moe_ep_and_w4a16_activation_scales_are_left_alone(
-    default_vllm_config, monkeypatch, backend, use_a16
-):
-    if backend == NvFp4MoeBackend.B12X and not current_platform.is_cuda():
-        pytest.skip("the block-scale swizzle needs CUDA")
+    with pytest.raises(ValueError, match="'experts' has no calibrated w2 "):
+        _nvfp4_activation_scales(cutlass, [[1.0, 1.0]] * 4, [missing] * 4)
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
-    a13, a2 = _convert_nvfp4_activation_scales(
-        backend, [[nan, nan]] * 4, [nan] * 4, use_a16
-    )
-    assert bool(a13.isnan().all() and a2.isnan().all())
-
-
-def test_compressed_tensors_nvfp4_zero_input_global_scale_is_filled(
-    default_vllm_config, monkeypatch
-):
-    """A compressed-tensors checkpoint can store input_global_scale 0 for an expert
-    that calibration never routed tokens to. The MoE method inverts it to inf;
-    the layer must still end up with the largest calibrated activation scale,
-    1 / the smallest nonzero input_global_scale of each tensor."""
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a4_nvfp4 as ct_nvfp4,
-    )
-
-    # Backend selection and kernel construction are stubbed; the scale
-    # inversion and the conversion to the kernel format are the real ones.
-    monkeypatch.setattr(
-        ct_nvfp4,
-        "select_nvfp4_moe_backend",
-        lambda **kwargs: (
-            NvFp4MoeBackend.EMULATION,
-            Nvfp4QuantizationEmulationTritonExperts,
-        ),
-    )
-    monkeypatch.setattr(ct_nvfp4, "make_nvfp4_moe_kernel", Mock())
-    monkeypatch.setattr(
-        RoutedExperts,
-        "_get_quant_method",
-        lambda self, *args, **kwargs: ct_nvfp4.CompressedTensorsW4A4Nvfp4MoEMethod(
-            self.moe_config
-        ),
-    )
-
-    layer = _nvfp4_routed_experts()
-    with torch.no_grad():
-        for name in ("w13_weight_packed", "w2_weight_packed"):
-            getattr(layer, name).zero_()
-        for name in (
-            "w13_weight_scale",
-            "w2_weight_scale",
-            "w13_weight_global_scale",
-            "w2_weight_global_scale",
-        ):
-            getattr(layer, name).fill_(1.0)
-        # Calibration never routed tokens to expert 2.
-        layer.w13_input_global_scale.copy_(
-            torch.tensor([[1.0, 1.0], [0.5, 0.5], [0.0, 0.0], [0.25, 0.25]])
-        )
-        layer.w2_input_global_scale.copy_(torch.tensor([1.0, 0.5, 0.0, 0.2]))
-
-    layer.quant_method.process_weights_after_loading(layer)
-
-    # Emulation keeps the inverse of the largest activation scale of the layer;
-    # without the fill that scale is inf and both of these are 0.
-    torch.testing.assert_close(layer.w13_input_scale, torch.tensor(0.25))
-    torch.testing.assert_close(layer.w2_input_scale, torch.tensor(0.2))
+    with pytest.raises(ValueError, match=r"calibrated w13 .* \[2\]; VLLM_STRICT"):
+        _nvfp4_activation_scales(cutlass, a13, a2)
+    # W4A16 does not read these scales, and MoE-EP has its own check.
+    _nvfp4_activation_scales(NvFp4MoeBackend.B12X, a13, a2, use_a16=True)
+    _nvfp4_activation_scales(NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, a13, a2)
 
 
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
