@@ -156,6 +156,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             )
         else:
             ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
+        self._apply_lora_projection(q_nope, ql_nope, is_query=True)
 
         return ql_nope, q_pe
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Extend token sharding without changing TP/EP weights or model outputs."""
 
+import json
 import logging
 from functools import partial
 from pathlib import Path
@@ -14,6 +15,7 @@ from transformers import AutoModelForCausalLM, DeepseekV32Config, PreTrainedConf
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
+from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
 
@@ -464,6 +466,112 @@ def test_parallel_groups_match_tp(vllm_runner, shardq_checkpoint, monkeypatch):
             name_0="TP",
             name_1=name,
         )
+
+
+@pytest.fixture(scope="module")
+def kv_b_proj_adapter(shardq_checkpoint, tmp_path_factory):
+    """A LoRA adapter on `kv_b_proj`, and the checkpoint with it merged in."""
+    adapter = tmp_path_factory.mktemp("kv_b_proj_adapter")
+    merged = tmp_path_factory.mktemp("deepseek_v32_kv_b_proj_merged")
+    rank = 8
+    weights = load_file(Path(shardq_checkpoint) / "model.safetensors")
+    lora = {}
+    generator = torch.Generator().manual_seed(7)
+    for name in [name for name in weights if name.endswith("kv_b_proj.weight")]:
+        rows, columns = weights[name].shape
+        a = torch.randn(rank, columns, generator=generator)
+        b = torch.randn(rows, rank, generator=generator) * 0.1
+        prefix = f"base_model.model.{name.removesuffix('.weight')}"
+        lora[f"{prefix}.lora_A.weight"] = a
+        lora[f"{prefix}.lora_B.weight"] = b
+        weights[name] = (weights[name].float() + b @ a).to(torch.bfloat16)
+    save_file(lora, adapter / "adapter_model.safetensors")
+    (adapter / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "r": rank,
+                "lora_alpha": rank,
+                "target_modules": ["kv_b_proj"],
+            }
+        )
+    )
+    DeepseekV32Config.from_pretrained(shardq_checkpoint).save_pretrained(merged)
+    save_file(weights, merged / "model.safetensors", metadata={"format": "pt"})
+    return str(adapter), str(merged)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA sparse MLA path")
+@pytest.mark.parametrize(
+    ("dcp", "q_tp", "attention_pcp"),
+    [(1, 2, 1), (1, 2, 2), (2, 1, 1)],
+    ids=["tp", "tp-shardq", "dcp-replicated-q"],
+)
+def test_kv_b_proj_lora_matches_merged_weights(
+    vllm_runner,
+    shardq_checkpoint,
+    kv_b_proj_adapter,
+    monkeypatch,
+    dcp,
+    q_tp,
+    attention_pcp,
+):
+    """The absorbed query and value must both apply a request's adapter."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    adapter, merged = kv_b_proj_adapter
+    # Fills the first step. The second prompt then prefills beside its decode.
+    prompt = {"prompt_token_ids": [2 + i % 997 for i in range(769)]}
+    sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
+
+    def run(model, lora_requests):
+        with vllm_runner(
+            model,
+            tensor_parallel_size=2,
+            tensor_parallel_group_sizes={"q_proj": q_tp},
+            prefill_context_parallel_group_sizes={"attention": attention_pcp},
+            decode_context_parallel_size=dcp,
+            dcp_comm_backend="a2a",
+            enable_lora=any(lora_requests),
+            max_lora_rank=8,
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            dtype="bfloat16",
+            max_model_len=780,
+            max_num_seqs=2,
+            max_num_batched_tokens=769,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            block_size=64,
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=1 << 30,
+            kv_cache_dtype="fp8_ds_mla",
+            attention_config={
+                "backend": "FLASHMLA_SPARSE",
+                "sparse_mla_shard_q_min_tokens": 64,
+            },
+        ) as runner:
+            enabled = runner.llm.collective_rpc(
+                lambda worker: (
+                    worker.model_runner.model.model.layers[0].self_attn.use_shardq
+                )
+            )
+            assert enabled == [attention_pcp > 1] * 2
+            outputs = runner.llm.generate(
+                [prompt] * 2, sampling, lora_request=lora_requests, use_tqdm=False
+            )
+        completions = [output.outputs[0] for output in outputs]
+        return [(list(c.token_ids), "", c.logprobs) for c in completions]
+
+    base = run(shardq_checkpoint, [None, None])[0]
+    expected = run(merged, [None, None])[1]
+    actual = run(shardq_checkpoint, [None, LoRARequest("kv_b_proj", 1, adapter)])
+    check_logprobs_close(
+        outputs_0_lst=[base, expected],
+        outputs_1_lst=actual,
+        name_0="Merged weights",
+        name_1="LoRA",
+        always_check_logprobs=True,
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")
