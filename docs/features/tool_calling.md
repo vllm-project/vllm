@@ -624,7 +624,7 @@ Supported models:
 * `Qwen/Qwen4-35B-A3B`
 * `Qwen/Qwen4-35B-A3B-FP8`
 
-Qwen4 uses the Qwen3-Coder XML format and vLLM's built-in Qwen4 tokenizer (no `--trust-remote-code` required). Pair it with `--reasoning-parser qwen4`.
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 
