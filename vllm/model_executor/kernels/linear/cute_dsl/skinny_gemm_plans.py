@@ -557,9 +557,28 @@ SM90_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+# A10, PaddleOCR-VL-1.8 decoder at TP=1.
+_SM86_QKV_GATE_UP: SkinnyGemmPlan = {
+    1: SkinnyGemmConfig(1, 128, 1),
+    2: SkinnyGemmConfig(2, 128, 1),
+    4: SkinnyGemmConfig(4, 128, 1),
+    6: SkinnyGemmConfig(6, 64, 1, k_unroll=2),
+    8: SkinnyGemmConfig(8, 32, 1, k_unroll=2),
+}
+_SM86_OUT_DOWN: SkinnyGemmPlan = {
+    m: SkinnyGemmConfig(m, 32, 1, k_unroll=2) for m in (1, 2, 4, 6, 8)
+}
+SM86_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    (2560, 1024): _SM86_QKV_GATE_UP,
+    (6144, 1024): _SM86_QKV_GATE_UP,
+    (1024, 2048): _SM86_OUT_DOWN,
+    (1024, 3072): _SM86_OUT_DOWN,
+}
+
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
+    (8, 6): SM86_SKINNY_GEMM_PLANS,
     (9, 0): SM90_SKINNY_GEMM_PLANS,
     (10, 0): SM100_SKINNY_GEMM_PLANS,
     # B300: every entry also beats cuBLAS by at least 10% on SM103.

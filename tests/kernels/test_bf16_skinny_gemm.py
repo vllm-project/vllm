@@ -1291,6 +1291,29 @@ def test_skinny_gemm_plans_are_valid(
 
 
 @pytest.mark.parametrize(
+    "n,k", [(2560, 1024), (6144, 1024), (1024, 2048), (1024, 3072)]
+)
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 16])
+def test_sm86_skinny_gemm_dispatch(n: int, k: int, m: int) -> None:
+    """Check BF16 projections and exact linear fallback for unplanned rows."""
+    _require_capability_and_cute((8, 6))
+    plan = skinny_plans.get_skinny_gemm_plan(n, k)
+    assert plan is not None
+    assert (m in plan) == (m != 16)
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+    expected = torch.nn.functional.linear(x, weight)
+    actual = torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+    if m == 16:
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    else:
+        error = torch.linalg.vector_norm(actual.float() - expected.float(), dim=1)
+        norm = torch.linalg.vector_norm(expected.float(), dim=1)
+        assert torch.all(error < 0.01 * norm)
+
+
+@pytest.mark.parametrize(
     "dtype,bias,k,ndim,batch_invariant,expected",
     [
         pytest.param(torch.bfloat16, False, 1024, 2, False, True, id="planned"),
