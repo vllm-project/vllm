@@ -276,6 +276,15 @@ async def _async_read_response_bytes(
     return b"".join(chunks)
 
 
+def extract_http_status_code(exc: Exception) -> int | None:
+    """Return the HTTP status code from a requests or aiohttp response error."""
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return exc.status
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return exc.response.status_code
+    return None
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Return True for transient errors that are worth retrying.
 
@@ -318,15 +327,9 @@ def _is_retryable(exc: Exception) -> bool:
     # aiohttp server-side disconnects
     if isinstance(exc, aiohttp.ServerDisconnectedError):
         return True
-    # requests 5xx -- raise_for_status() throws HTTPError
-    if (
-        isinstance(exc, requests.exceptions.HTTPError)
-        and exc.response is not None
-        and exc.response.status_code >= 500
-    ):
-        return True
-    # aiohttp 5xx -- raise_for_status() throws ClientResponseError
-    return isinstance(exc, aiohttp.ClientResponseError) and exc.status >= 500
+    # HTTP 5xx -- raise_for_status() throws HTTPError / ClientResponseError
+    status_code = extract_http_status_code(exc)
+    return status_code is not None and status_code >= 500
 
 
 def _log_retry(

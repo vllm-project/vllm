@@ -53,7 +53,7 @@ impl ToolParser for MiMoToolParser {
         self.inner.finish()
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -141,6 +141,7 @@ mod tests {
             tool_strict_level: ToolStrictLevel::Auto,
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         })
         .unwrap()
         .unwrap();

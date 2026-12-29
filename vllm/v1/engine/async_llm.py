@@ -20,7 +20,9 @@ from vllm.config.profiler import (
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
+    staging_finished,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.entrypoints.serve.elastic_ep.middleware import (
@@ -90,6 +92,8 @@ from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
+
+_STAGING_POLL_INTERVAL_S = 0.5
 
 
 class InputStreamError(Exception):
@@ -328,11 +332,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if renderer := getattr(self, "renderer", None):
-            renderer.shutdown()
-
         if engine_core := getattr(self, "engine_core", None):
             engine_core.shutdown(timeout=timeout)
+
+        # Requests use the renderer until the drain in engine_core.shutdown() ends.
+        if renderer := getattr(self, "renderer", None):
+            renderer.shutdown()
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
@@ -1397,8 +1402,10 @@ class AsyncLLM(EngineClient):
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return await self.engine_core.compute_weight_checksums_async()
+    async def compute_weight_checksums(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        return await self.engine_core.compute_weight_checksums_async(model)
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
@@ -1579,12 +1586,31 @@ class AsyncLLM(EngineClient):
         """Release the trainer connection without shutting down inference."""
         await self.collective_rpc("shutdown_weight_transfer_engine")
 
+    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
+        """Stage the next version on every worker while the engine keeps serving.
+
+        Returns once all workers have finished staging.
+        """
+        await self.engine_core.stage_weights_async(request.update_info)
+        await self._wait_for_staging()
+
+    async def _wait_for_staging(self) -> None:
+        # Workers can't hold an RPC reply open without stalling execute_model,
+        # so poll a status RPC. Each poll costs a step of async-scheduling
+        # overlap, hence the long interval.
+        while not staging_finished(await self.engine_core.staging_status_async()):
+            await asyncio.sleep(_STAGING_POLL_INTERVAL_S)
+
     async def start_weight_update(self) -> None:
         """Start a new weight update."""
+        # Check staging on all ranks first, so a failed stage raises before any
+        # rank starts.
+        await self._wait_for_staging()
         await self.collective_rpc("start_weight_update")
 
     async def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""
+        await self._wait_for_staging()
         await self.collective_rpc("start_draft_weight_update")
 
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:
@@ -1599,10 +1625,8 @@ class AsyncLLM(EngineClient):
         )
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        await self.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            await self.update_weight_version(weight_version)
+        """Finish the weight update and optionally commit its version (idempotent)."""
+        await self.engine_core.finish_weight_update_async(weight_version)
 
     async def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""
@@ -1611,6 +1635,10 @@ class AsyncLLM(EngineClient):
     async def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return await self.engine_core.get_weight_version_async()
+
+    async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        """Return the committed weight version and weight update state."""
+        return await self.engine_core.get_weight_info_async()
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         return self.engine_core.get_kv_event_sources()
