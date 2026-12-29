@@ -680,6 +680,10 @@ With `--multi-turn`, `--num-prompts` controls the number of **conversations**, n
 - Turn 2: send `[user_1, assistant_1, user_2]`, get `assistant_2`
 - Turn N: send full history + `user_N` — measures growing-context performance
 
+Use `--save-result --save-detailed` to save
+[server timings for each attempted turn](../../../docs/benchmarking/cli.md#saving-server-side-per-request-metrics)
+when the server reports them.
+
 **Data sources:**
 
 - `--dataset-name random` — synthetic conversations with controllable per-turn token lengths. Auto-sets `min_tokens` to enforce output length without `ignore_eos`.
