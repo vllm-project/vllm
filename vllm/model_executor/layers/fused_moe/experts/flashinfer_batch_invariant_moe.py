@@ -95,7 +95,6 @@ def flashinfer_bi_activation(
         GeGLUTanh,
         ReLU2,
         SiLU,
-        SiTU,
         SwiGLU,
         SwiGLUStep,
     )
@@ -104,6 +103,8 @@ def flashinfer_bi_activation(
     if activation == MoEActivation.SILU:
         return SwiGLU() if limit is None else SwiGLU(limit=float(limit))
     if activation == MoEActivation.SITU:
+        from flashinfer.fused_moe import SiTU
+
         if activation_config.activation_situ_beta is None:
             raise ValueError("SITU requires moe_config.activation_situ_beta")
         lin_beta = activation_config.activation_situ_linear_beta
@@ -146,9 +147,6 @@ def _fi_quant_and_backend(
 ) -> tuple[Any, Any, str]:
     from flashinfer.fused_moe import (
         BatchInvariantBf16Config,
-        BatchInvariantFp4Config,
-        BatchInvariantFp8BlockConfig,
-        BatchInvariantFp8PerTensorConfig,
         QuantConfig,
         QuantFormat,
     )
@@ -160,6 +158,12 @@ def _fi_quant_and_backend(
             BatchInvariantBf16Config(),
             "bf16",
         )
+    from flashinfer.fused_moe import (
+        BatchInvariantFp4Config,
+        BatchInvariantFp8BlockConfig,
+        BatchInvariantFp8PerTensorConfig,
+    )
+
     if pair == (kFp8StaticTensorSym, kFp8StaticTensorSym):
         return (
             QuantConfig(
@@ -907,28 +911,50 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
         assert self.g1_alphas is not None and self.g2_alphas is not None
         return self.g1_alphas, self.g2_alphas
 
-    def _weight_pack(self, w1: torch.Tensor, w2: torch.Tensor) -> Any:
+    def _build_or_cache_pack(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        key: tuple[int, ...],
+        backend_key: str,
+        build_view: Any,
+    ) -> Any:
+        # Skip caching transient `functional_call` tensors (e.g. non-UVA CPU offload)
+        # so per-layer GPU copies are freed immediately after forward returns.
+        cacheable = isinstance(w1, torch.nn.Parameter) and isinstance(
+            w2, torch.nn.Parameter
+        )
+        if cacheable and key == self._weights_key:
+            return self._weights
         from flashinfer.fused_moe import MoEWeightPack
+
+        pack = MoEWeightPack({})
+        pack.prepare_for(backend_key, build_view())
+        if cacheable:
+            self._weights_key, self._weights = key, pack
+        return pack
+
+    def _weight_pack(self, w1: torch.Tensor, w2: torch.Tensor) -> Any:
         from flashinfer.fused_moe.batch_invariant.spec import activation_of
 
         mode = self._mode
         chain = activation_of(self._fi_activation)
         if mode == "bf16":
-            key: tuple[int, ...] = (w1.data_ptr(), w2.data_ptr())
-            if key != self._weights_key:
-                from flashinfer.fused_moe.batch_invariant.api import MoEWeights
+            from flashinfer.fused_moe.batch_invariant.api import MoEWeights
 
-                view = MoEWeights(
+            return self._build_or_cache_pack(
+                w1,
+                w2,
+                (w1.data_ptr(), w2.data_ptr()),
+                "batch_invariant_bf16",
+                lambda: MoEWeights(
                     w1i=w1,
                     w2=w2,
                     gated=chain.gated,
                     act=chain.act,
                     params=chain.params,
-                ).view()
-                pack = MoEWeightPack({})
-                pack.prepare_for("batch_invariant_bf16", view)
-                self._weights_key, self._weights = key, pack
-            return self._weights
+                ).view(),
+            )
 
         s1, s2 = self._current_scales()
         assert s1 is not None and s2 is not None
@@ -942,41 +968,46 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
                 and self._fi_bi_m_x is not None
                 and self._fi_bi_m_inter is not None
             )
-            key = (
-                w1.data_ptr(),
-                w2.data_ptr(),
-                s1.data_ptr(),
-                s2.data_ptr(),
-                self._fi_bi_s_x.data_ptr(),
-                self._fi_bi_s_inter.data_ptr(),
-                self._fi_bi_m_x.data_ptr(),
-                self._fi_bi_m_inter.data_ptr(),
-            )
-            if key != self._weights_key:
-                view = MoEWeightsE4M3(
+            sx, si = self._fi_bi_s_x, self._fi_bi_s_inter
+            mx, mi = self._fi_bi_m_x, self._fi_bi_m_inter
+            return self._build_or_cache_pack(
+                w1,
+                w2,
+                (
+                    w1.data_ptr(),
+                    w2.data_ptr(),
+                    s1.data_ptr(),
+                    s2.data_ptr(),
+                    sx.data_ptr(),
+                    si.data_ptr(),
+                    mx.data_ptr(),
+                    mi.data_ptr(),
+                ),
+                "batch_invariant_fp8_per_tensor",
+                lambda: MoEWeightsE4M3(
                     w1q=w1,
                     w2q=w2,
                     s_w1=s1,
                     s_w2=s2,
-                    s_x=self._fi_bi_s_x,
-                    s_inter=self._fi_bi_s_inter,
-                    m_inter=self._fi_bi_m_inter,
-                    m_x=self._fi_bi_m_x,
+                    s_x=sx,
+                    s_inter=si,
+                    m_inter=mi,
+                    m_x=mx,
                     gated=chain.gated,
                     act=chain.act,
                     params=chain.params,
-                ).view()
-                pack = MoEWeightPack({})
-                pack.prepare_for("batch_invariant_fp8_per_tensor", view)
-                self._weights_key, self._weights = key, pack
-            return self._weights
+                ).view(),
+            )
 
         if mode == "deepseek_fp8":
             from flashinfer.fused_moe.batch_invariant.api_fp8bs import MoEWeightsE4M3BS
 
-            key = (w1.data_ptr(), w2.data_ptr(), s1.data_ptr(), s2.data_ptr())
-            if key != self._weights_key:
-                view = MoEWeightsE4M3BS(
+            return self._build_or_cache_pack(
+                w1,
+                w2,
+                (w1.data_ptr(), w2.data_ptr(), s1.data_ptr(), s2.data_ptr()),
+                "batch_invariant_fp8_block",
+                lambda: MoEWeightsE4M3BS(
                     w1=w1,
                     w1_sf=s1,
                     w2=w2,
@@ -985,18 +1016,18 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
                     act=chain.act,
                     params=chain.params,
                     block=128,
-                ).view()
-                pack = MoEWeightPack({})
-                pack.prepare_for("batch_invariant_fp8_block", view)
-                self._weights_key, self._weights = key, pack
-            return self._weights
+                ).view(),
+            )
 
         if mode == "mxfp8":
             from flashinfer.fused_moe.batch_invariant.api_mxfp8 import MoEWeightsMXFP8
 
-            key = (w1.data_ptr(), w2.data_ptr(), s1.data_ptr(), s2.data_ptr())
-            if key != self._weights_key:
-                view = MoEWeightsMXFP8(
+            return self._build_or_cache_pack(
+                w1,
+                w2,
+                (w1.data_ptr(), w2.data_ptr(), s1.data_ptr(), s2.data_ptr()),
+                "batch_invariant_fp8_block",
+                lambda: MoEWeightsMXFP8(
                     w1=w1,
                     w1_sf=s1,
                     w2=w2,
@@ -1004,11 +1035,8 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
                     gated=chain.gated,
                     act=chain.act,
                     params=chain.params,
-                ).view()
-                pack = MoEWeightPack({})
-                pack.prepare_for("batch_invariant_fp8_block", view)
-                self._weights_key, self._weights = key, pack
-            return self._weights
+                ).view(),
+            )
 
         from flashinfer.fused_moe.batch_invariant.api_fp4 import (
             MXFP4,
@@ -1020,10 +1048,13 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
         h = self.moe_config.hidden_dim
         inter_size = self.moe_config.intermediate_size_per_partition
         if mode in ("mxfp4", "mxfp4_mxfp8"):
-            key = (w1.data_ptr(), w2.data_ptr(), s1.data_ptr(), s2.data_ptr())
-            if key != self._weights_key:
-                pair = MXFP4W8A if mode == "mxfp4_mxfp8" else MXFP4
-                view = MoEWeightsFp4(
+            pair = MXFP4W8A if mode == "mxfp4_mxfp8" else MXFP4
+            return self._build_or_cache_pack(
+                w1,
+                w2,
+                (w1.data_ptr(), w2.data_ptr(), s1.data_ptr(), s2.data_ptr()),
+                "batch_invariant_fp4",
+                lambda: MoEWeightsFp4(
                     pair=pair,
                     w1=w1.view(torch.uint8),
                     w1_sf=s1.view(torch.uint8),
@@ -1034,11 +1065,8 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
                     gated=chain.gated,
                     act=chain.act,
                     params=chain.params,
-                ).view()
-                pack = MoEWeightPack({})
-                pack.prepare_for("batch_invariant_fp4", view)
-                self._weights_key, self._weights = key, pack
-            return self._weights
+                ).view(),
+            )
 
         assert mode in ("nvfp4_static", "nvfp4_per_token"), mode
         g1, g2 = self._current_nvfp4_alphas()
@@ -1046,18 +1074,22 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
             assert (
                 self._fi_bi_a2_gscale is not None and self._fi_bi_a2_scale is not None
             )
-            key = (
-                w1.data_ptr(),
-                w2.data_ptr(),
-                s1.data_ptr(),
-                s2.data_ptr(),
-                g1.data_ptr(),
-                g2.data_ptr(),
-                self._fi_bi_a2_gscale.data_ptr(),
-                self._fi_bi_a2_scale.data_ptr(),
-            )
-            if key != self._weights_key:
-                view = MoEWeightsFp4(
+            a2_gs, a2_inv = self._fi_bi_a2_gscale, self._fi_bi_a2_scale
+            return self._build_or_cache_pack(
+                w1,
+                w2,
+                (
+                    w1.data_ptr(),
+                    w2.data_ptr(),
+                    s1.data_ptr(),
+                    s2.data_ptr(),
+                    g1.data_ptr(),
+                    g2.data_ptr(),
+                    a2_gs.data_ptr(),
+                    a2_inv.data_ptr(),
+                ),
+                "batch_invariant_fp4",
+                lambda: MoEWeightsFp4(
                     pair=NVFP4,
                     w1=w1.view(torch.uint8),
                     w1_sf=s1.view(torch.uint8),
@@ -1071,24 +1103,24 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
                     w1_alpha=g1,
                     w2_alpha=g2,
                     intermediate="static",
-                    gs2=self._fi_bi_a2_gscale,
-                    inv2=self._fi_bi_a2_scale,
-                ).view()
-                pack = MoEWeightPack({})
-                pack.prepare_for("batch_invariant_fp4", view)
-                self._weights_key, self._weights = key, pack
-            return self._weights
+                    gs2=a2_gs,
+                    inv2=a2_inv,
+                ).view(),
+            )
 
-        key = (
-            w1.data_ptr(),
-            w2.data_ptr(),
-            s1.data_ptr(),
-            s2.data_ptr(),
-            g1.data_ptr(),
-            g2.data_ptr(),
-        )
-        if key != self._weights_key:
-            view = MoEWeightsFp4(
+        return self._build_or_cache_pack(
+            w1,
+            w2,
+            (
+                w1.data_ptr(),
+                w2.data_ptr(),
+                s1.data_ptr(),
+                s2.data_ptr(),
+                g1.data_ptr(),
+                g2.data_ptr(),
+            ),
+            "batch_invariant_fp4",
+            lambda: MoEWeightsFp4(
                 pair=NVFP4,
                 w1=w1.view(torch.uint8),
                 w1_sf=s1.view(torch.uint8),
@@ -1102,11 +1134,8 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
                 w1_alpha=g1,
                 w2_alpha=g2,
                 intermediate="per_token",
-            ).view()
-            pack = MoEWeightPack({})
-            pack.prepare_for("batch_invariant_fp4", view)
-            self._weights_key, self._weights = key, pack
-        return self._weights
+            ).view(),
+        )
 
     def _pack_activations(
         self, hidden_states: torch.Tensor

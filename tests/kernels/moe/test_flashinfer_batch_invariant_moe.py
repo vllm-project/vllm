@@ -1100,3 +1100,57 @@ def test_flashinfer_batch_invariant_sm107_mxfp8_align_and_untied_nvfp4(
         atol=2.5e-1,
         rtol=2.5e-1,
     )
+
+
+def test_flashinfer_batch_invariant_transient_offload_weights_released():
+    """Transient GPU weight tensors (as `UVAOffloader` creates via
+    `functional_call` when `VLLM_WEIGHT_OFFLOADING_DISABLE_UVA=1`) must not be
+    retained by `_weights` after forward completes."""
+    import gc
+    import weakref
+
+    from torch.func import functional_call
+
+    set_random_seed(97)
+    m, n, k, e, topk = 8, 128, 512, 8, 2
+    cfg = _make_moe_config(e, topk, k, n)
+    a, w13, w2, tw, ti = _random_moe_inputs(m, n, k, e, topk, MoEActivation.SILU)
+    backend = UnquantizedMoeBackend.FLASHINFER_BATCH_INVARIANT
+    w13_k, w2_k = convert_to_unquantized_kernel_format(
+        backend, cfg, w13.clone(), w2.clone()
+    )
+    kernel = make_unquantized_moe_kernel(
+        FusedMoEQuantConfig.make(), cfg, backend, FlashInferBatchInvariantExperts
+    )
+
+    class _OffloadedLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w13_weight = torch.nn.Parameter(w13_k.cpu(), requires_grad=False)
+            self.w2_weight = torch.nn.Parameter(w2_k.cpu(), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out = kernel.apply(
+                hidden_states=x,
+                w1=self.w13_weight,
+                w2=self.w2_weight,
+                topk_weights=tw,
+                topk_ids=ti,
+                activation=cfg.activation,
+                global_num_experts=cfg.num_experts,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+            assert isinstance(out, torch.Tensor)
+            return out
+
+    mod = _OffloadedLayer()
+    device_state = {name: t.to("cuda") for name, t in mod.state_dict().items()}
+    w1_ref = weakref.ref(device_state["w13_weight"])
+    w2_ref = weakref.ref(device_state["w2_weight"])
+    out = functional_call(mod, device_state, args=(a,), tie_weights=False)
+    ref = _reference(cfg, a, w13, w2, tw, ti)
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+    del device_state
+    gc.collect()
+    assert w1_ref() is None and w2_ref() is None
