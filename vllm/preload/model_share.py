@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified engine for sharing and loading post-processed model weights."""
 
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, suppress
+from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, contextmanager, suppress
 from weakref import WeakKeyDictionary
 
 import torch
@@ -25,6 +25,7 @@ from vllm.preload.protocol import (
 )
 from vllm.preload.transport import SeedConfig, SeedTransport
 from vllm.preload.utils import (
+    apply_exported_model_attrs,
     build_weight_cache_key,
     collect_tensors,
     export_model_attrs,
@@ -33,9 +34,8 @@ from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
-from vllm.preload.weight_seed.inplace import fill_into
 from vllm.preload.weight_seed.seed import WeightShardSeed
-from vllm.preload.weight_seed.utils import build_manifest
+from vllm.preload.weight_seed.utils import WeightsSeedPayload, build_manifest
 from vllm.tracing import instrument
 
 logger = init_logger(__name__)
@@ -213,86 +213,77 @@ class ModelShareEngine:
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
 
-    @instrument(span_name="Reload model")
-    def reload_weights(self, model: torch.nn.Module) -> None:
-        """Reload this rank's post-processed weights in place from the peer."""
-        from vllm.model_executor.model_loader.reload.lifecycle import (
-            maybe_rewrap_lora,
-            maybe_unwrap_lora,
-        )
-        from vllm.model_executor.model_loader.utils import (
-            _load_device,
-            process_weights_after_loading,
-        )
-        from vllm.model_executor.utils import weights_already_processed
-
-        if (
+    @property
+    def is_exporting(self) -> bool:
+        return (
             self.transport._seed_config.listen is not None
             or self.seed.state is not None
-        ):
-            raise ValueError("Cannot reload weights on an exporting ModelShareEngine")
-        check_weight_cache_loader_support(
-            self.vllm_config, self.model_config, is_draft=self.is_draft
         )
-        wait_for_async_model_load(model)
+
+    def _resolve_device(self) -> torch.device:
+        from vllm.model_executor.model_loader.utils import _load_device
+
         target_device, device_index = _load_device(
             self.vllm_config.load_config, self.vllm_config
         )
-        device = (
+        return (
             torch.device("cpu")
             if target_device.type == "cpu"
             else torch.device(target_device.type, device_index)
         )
 
-        maybe_unwrap_lora(model)
+    @contextmanager
+    def _fetch_lease(self) -> Generator[WeightsSeedPayload, None, None]:
+        payload = self.transport.fetch(self.seed, None)
+        assert payload is not None
+        succeeded = False
         try:
-            check_ipc_quant_support(model)
-            tensors, kinds, target_aliases = collect_tensors(model)
-            live_tensors = dict(tensors)
-            param_names = {n for n, k in kinds.items() if k != "buffer"}
-            for alias_name, canonical_name in target_aliases.items():
-                live_tensors[alias_name] = tensors[canonical_name]
-                if canonical_name in param_names:
-                    param_names.add(alias_name)
-
-            payload = self.transport.fetch(self.seed, None)
-            assert payload is not None
-            manifest, seed = payload["manifest"], payload["seed"]
-            aliases = payload.get("aliases") or {}
-            attrs = payload.get("attrs") or {}
-            try:
-                fill_into(
-                    get_mover(seed["backend"]),
-                    manifest,
-                    seed,
-                    live_tensors,
-                    device,
-                    required_names=param_names,
-                    aliases=aliases,
-                )
-            except BaseException:
-                with suppress(Exception):
-                    acknowledge_lease(self.transport)
-                raise
-
+            yield payload
+            succeeded = True
+        finally:
             try:
                 acknowledge_lease(self.transport)
             except Exception as e:
-                logger.warning(
-                    "Failed to acknowledge weight-cache lease after reload: %s", e
+                if succeeded:
+                    logger.warning(
+                        "Failed to acknowledge weight-cache lease after reload: %s", e
+                    )
+
+    @instrument(span_name="Reload model")
+    def reload_weights(self, model: torch.nn.Module) -> None:
+        """Reload this rank's post-processed weights in place from the peer."""
+        from vllm.model_executor.model_loader.reload import unwrapped_lora
+        from vllm.model_executor.model_loader.utils import process_weights_after_loading
+        from vllm.model_executor.utils import weights_already_processed
+
+        if self.is_exporting:
+            raise ValueError("Cannot reload weights on an exporting ModelShareEngine")
+        check_weight_cache_loader_support(
+            self.vllm_config, self.model_config, is_draft=self.is_draft
+        )
+        wait_for_async_model_load(model)
+        device = self._resolve_device()
+
+        with unwrapped_lora(model):
+            check_ipc_quant_support(model)
+            with self._fetch_lease() as payload:
+                mover = get_mover(payload["seed"]["backend"])
+                mover.fill_into(
+                    model,
+                    payload["manifest"],
+                    payload["seed"],
+                    device,
+                    aliases=payload.get("aliases") or {},
                 )
 
-            for name, value in attrs.items():
-                setattr(model, name, value)
+            apply_exported_model_attrs(model, payload.get("attrs") or {})
             with weights_already_processed():
                 process_weights_after_loading(model, self.model_config, device)
             logger.info(
                 "Reloaded %d tensors in place from peer (%s)",
-                len(manifest["tensors"]),
-                seed["backend"],
+                len(payload["manifest"]["tensors"]),
+                payload["seed"]["backend"],
             )
-        finally:
-            maybe_rewrap_lora(model)
 
     # TODO(Isotr0py, liusy58): Refactor WeightCacheState and split share().
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:

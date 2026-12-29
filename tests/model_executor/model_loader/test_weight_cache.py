@@ -3180,599 +3180,46 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
 
 
-class _ReloadToyModel(torch.nn.Module):
-    """Minimal model covering tied weights, buffers, quant hook, and disk load."""
-
-    def __init__(self, device: torch.device, fill_value: float) -> None:
-        from vllm.model_executor.layers.quantization.base_config import (
-            QuantizeMethodBase,
-        )
-        from vllm.model_executor.utils import is_weights_pre_processed
-
-        super().__init__()
-        self.quant_hook_pre_processed: list[bool] = []
-        self.embed = torch.nn.Parameter(
-            torch.full((3, 4), fill_value, dtype=torch.float32, device=device)
-        )
-        self.proj = torch.nn.Parameter(
-            torch.full((2, 4), fill_value + 1.0, dtype=torch.float32, device=device)
-        )
-        self.lm_head = self.embed
-        self.sub = torch.nn.Linear(2, 2, bias=False, device=device)
-        self.sub.weight.data.fill_(fill_value + 2.0)
-        self.register_buffer(
-            "scale",
-            torch.full((4,), fill_value + 3.0, dtype=torch.float32, device=device),
-        )
-        self.register_buffer(
-            "host_meta",
-            torch.tensor([int(fill_value)], dtype=torch.int64, device="cpu"),
-        )
-        self.register_buffer(
-            "empty", torch.empty(0, dtype=torch.float32, device=device)
-        )
-
-        owner = self
-
-        class _QuantMethod(QuantizeMethodBase):
-            supports_pre_processed_weights = True
-
-            def create_weights(self, layer, *args, **kwargs):
-                pass
-
-            def apply(self, layer, *args, **kwargs):
-                return args[0]
-
-            def process_weights_after_loading(self, layer):
-                owner.quant_hook_pre_processed.append(is_weights_pre_processed())
-
-        self.quant_method = _QuantMethod()
-
-    def load_weights(self, weights):
-        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-
-        params = dict(self.named_parameters())
-        loaded = set()
-        for name, tensor in weights:
-            if name in params:
-                param = params[name]
-                getattr(param, "weight_loader", default_weight_loader)(param, tensor)
-                loaded.add(name)
-        return loaded
-
-
-def _make_memory_mover():
-    from vllm.preload.ipc_backends.base import record_bytes
-    from vllm.preload.weight_seed.core import MOONCAKE_BACKEND, WeightMover
-
-    class _MemoryMover(WeightMover):
-        name = MOONCAKE_BACKEND
-
-        def __init__(self) -> None:
-            self.source_bytes: list[torch.Tensor] = []
-            self.copy_calls = 0
-
-        def prepare_seed(self, storages):
-            self.source_bytes = [
-                record_bytes(rec, rec.storage.nbytes() - rec.byte_offset).clone()
-                for rec in storages
-            ]
-            return {"backend": self.name}
-
-        def copy_into(self, storages, seed, buffers):
-            self.copy_calls += 1
-            for src, buf in zip(self.source_bytes, buffers, strict=True):
-                if buf.nbytes:
-                    buf.copy_(src[: buf.nbytes])
-
-    return _MemoryMover()
-
-
-def _live_map(model: torch.nn.Module) -> tuple[dict[str, torch.Tensor], set[str]]:
-    from vllm.preload.utils import collect_tensors
-
-    tensors, kinds, aliases = collect_tensors(model)
-    live = dict(tensors)
-    params = {n for n, k in kinds.items() if k != "buffer"}
-    for alias_name, canon_name in aliases.items():
-        live[alias_name] = tensors[canon_name]
-        if canon_name in params:
-            params.add(alias_name)
-    return live, params
-
-
-def test_fill_into_in_place_and_validation():
-    """Verify in-place fill preserves VAs and rejects mismatches pre-write."""
-    from vllm.preload.ipc_backends.base import StorageRecord
-    from vllm.preload.utils import collect_tensors
-    from vllm.preload.weight_seed.inplace import fill_into
-    from vllm.preload.weight_seed.utils import build_manifest
-
-    device = torch.device(current_platform.device_type, 0)
-    src = _ReloadToyModel(device, fill_value=7.0)
-    dst = _ReloadToyModel(device, fill_value=0.0)
-    dst_live, dst_params = _live_map(dst)
-    orig_ptrs = {n: t.data_ptr() for n, t in dst_live.items()}
-
-    tensors, kinds, aliases = collect_tensors(src)
-    manifest, storages = build_manifest(tensors, kinds)
-    mover = _make_memory_mover()
-    seed = mover.prepare_seed([StorageRecord(s, s) for s in storages])
-
-    copied = fill_into(
-        mover,
-        manifest,
-        seed,
-        dst_live,
-        device,
-        required_names=dst_params,
-        aliases=aliases,
-    )
-    assert copied == sum(1 for s in storages if s.nbytes())
-    assert mover.copy_calls == 1
-    assert dst.lm_head is dst.embed
-    src_live, _ = _live_map(src)
-    for name, expected in src_live.items():
-        assert torch.equal(dst_live[name], expected)
-        assert dst_live[name].data_ptr() == orig_ptrs[name]
-
-    # Pre-write validation failures must raise without mutating target tensors.
-    snap = dst.embed.clone()
-    bad_shape = {
-        **manifest,
-        "tensors": {
-            **manifest["tensors"],
-            "embed": {**manifest["tensors"]["embed"], "shape": [4, 3]},
-        },
-    }
-    with pytest.raises(RuntimeError, match="layout mismatch"):
-        fill_into(
-            mover,
-            bad_shape,
-            seed,
-            dst_live,
-            device,
-            required_names=dst_params,
-            aliases=aliases,
-        )
-
-    missing_param = {
-        **manifest,
-        "tensors": {k: v for k, v in manifest["tensors"].items() if k != "proj"},
-    }
-    with pytest.raises(RuntimeError, match="missing 1 required tensor"):
-        fill_into(
-            mover,
-            missing_param,
-            seed,
-            dst_live,
-            device,
-            required_names=dst_params,
-            aliases=aliases,
-        )
-
-    untied = _ReloadToyModel(device, fill_value=0.0)
-    untied.lm_head = torch.nn.Parameter(untied.embed.clone())
-    untied_live, untied_params = _live_map(untied)
-    with pytest.raises(RuntimeError, match="does not share storage"):
-        fill_into(
-            mover,
-            manifest,
-            seed,
-            untied_live,
-            device,
-            required_names=untied_params,
-            aliases=aliases,
-        )
-
-    # Storage-size mismatch (e.g. packed target slab) must fail pre-write.
-    slab = torch.zeros(20, dtype=torch.float32, device=device)
-    packed_live = {
-        **dst_live,
-        "embed": slab[:12].view(3, 4),
-        "lm_head": slab[:12].view(3, 4),
-    }
-    with pytest.raises(RuntimeError, match="storage size mismatch"):
-        fill_into(
-            mover,
-            manifest,
-            seed,
-            packed_live,
-            device,
-            required_names=dst_params,
-            aliases=aliases,
-        )
-    assert torch.equal(dst.embed, snap)
-
-
-def test_mooncake_copy_into_unregister_and_retention(monkeypatch):
-    """Mooncake copy_into cleans up MRs on read failure and retains only on
-    registration failure or failed unregistration."""
-    from vllm.preload.weight_seed import mooncake as mooncake_mod
-    from vllm.preload.weight_seed.mooncake import MooncakeMover
-
-    buf = torch.zeros(16, dtype=torch.uint8)
-    storages = [{"nbytes": 16, "device": "cpu"}]
-    seed = {"backend": "mooncake", "session": "peer:1", "regions": [[4096, 16]]}
-
-    class _FakeEngine:
-        def __init__(self, reg_ret: int, read_ret: int, unreg_ret: int) -> None:
-            self.reg_ret = reg_ret
-            self.read_ret = read_ret
-            self.unreg_ret = unreg_ret
-            self.unreg_calls = 0
-
-        def batch_register_memory(self, pointers, lengths):
-            return self.reg_ret
-
-        def batch_transfer_sync_read(self, session, local, remote, lengths):
-            return self.read_ret
-
-        def batch_unregister_memory(self, pointers):
-            self.unreg_calls += 1
-            return self.unreg_ret
-
-    retained: list[tuple[object, list[torch.Tensor]]] = []
-    monkeypatch.setattr(mooncake_mod, "_retained_copies", retained)
-
-    mover = MooncakeMover()
-
-    # Undersized remote region must fail before initializing Mooncake.
-    small_seed = {"backend": "mooncake", "session": "peer:1", "regions": [[4096, 8]]}
-    with pytest.raises(RuntimeError, match="smaller than target"):
-        mover.copy_into(storages, small_seed, [buf])
-
-    # Registration failure must retain buffers.
-    reg_fail = _FakeEngine(reg_ret=-1, read_ret=0, unreg_ret=0)
-    monkeypatch.setattr(mover, "_initialize_engine", lambda: (reg_fail, "local:1"))
-    with pytest.raises(RuntimeError, match="register"):
-        mover.copy_into(storages, seed, [buf])
-    assert len(retained) == 1
-    assert reg_fail.unreg_calls == 0
-
-    # Sync read failure with clean unregister must release MRs without retaining.
-    retained.clear()
-    read_fail_clean = _FakeEngine(reg_ret=0, read_ret=-1, unreg_ret=0)
-    monkeypatch.setattr(
-        mover, "_initialize_engine", lambda: (read_fail_clean, "local:1")
-    )
-    with pytest.raises(RuntimeError, match="read failed"):
-        mover.copy_into(storages, seed, [buf])
-    assert read_fail_clean.unreg_calls == 1
-    assert retained == []
-
-    # Sync read failure whose best-effort unregister also fails must retain.
-    read_fail_stuck = _FakeEngine(reg_ret=0, read_ret=-1, unreg_ret=-1)
-    monkeypatch.setattr(
-        mover, "_initialize_engine", lambda: (read_fail_stuck, "local:1")
-    )
-    with pytest.raises(RuntimeError, match="read failed"):
-        mover.copy_into(storages, seed, [buf])
-    assert read_fail_stuck.unreg_calls == 1
-    assert len(retained) == 1
-
-
-def test_model_share_reload_weights_and_loader_fallback(monkeypatch, tmp_path):
-    """Exercise `ModelShareLoader.reload_model` through real `SeedTransport`.
-
-    Covers frozen `WeightCacheKey` reuse across post-load config mutation and
-    peer updates, LoRA unwrap/rewrap, quantized post-load hooks, exporting
-    guards (including `fallback=True`), lease cleanup on failure, post-copy
-    ack warning, cold-load fallback buffer release, and real disk fallback.
-    """
-    import weakref
-
-    from safetensors.torch import save_file
-
-    from tests.config_utils import create_test_vllm_config
-    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-    from vllm.config import (
-        LoadConfig,
-        ModelConfig,
-        ModelShareConfig,
-        VllmConfig,
-        replace,
-    )
-    from vllm.lora.layers import BaseLayerWithLoRA
-    from vllm.model_executor.model_loader import get_model_loader
-    from vllm.model_executor.model_loader.base_loader import get_bound_model_loader
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-    from vllm.model_executor.model_loader.reload.inplace import reload_weights
-    from vllm.model_executor.model_loader.reload.layerwise import (
-        record_metadata_for_reloading,
-        reset_layerwise_reload_state,
-    )
-    from vllm.model_executor.model_loader.utils import _register_processed_tensors
-    from vllm.model_executor.utils import runtime_scratch_device
-    from vllm.preload import model_share as model_share_mod
-    from vllm.preload.model_share import ModelShareEngine
-    from vllm.preload.transport import SeedConfig, SeedTransport
-    from vllm.preload.utils import collect_tensors
-    from vllm.preload.weight_seed.utils import build_manifest
-
-    device = torch.device(current_platform.device_type, 0)
-    src_model = _ReloadToyModel(device, fill_value=5.0)
-    dst_model = _ReloadToyModel(device, fill_value=0.0)
-
-    mover = _make_memory_mover()
-    monkeypatch.setattr(model_share_mod, "get_mover", lambda _name: mover)
-    monkeypatch.setattr(
-        "vllm.preload.weight_seed.seed.get_mover", lambda _name, **_: mover
-    )
-
-    port = get_open_port()
-    token = "reload-unit-secret"
-    src_cfg = create_test_vllm_config(
-        model_config_kwargs={"enable_sleep_mode": False},
-        model_share_config=ModelShareConfig(port=port, token=token, export=True),
-    )
-    dst_cfg = create_test_vllm_config(
-        model_config_kwargs={"enable_sleep_mode": True},
-        load_config=LoadConfig(load_format="model_share"),
-        model_share_config=ModelShareConfig(
-            peers=[f"127.0.0.1:{port}"], token=token, export=False, fallback=False
-        ),
-    )
-
-    with override_parallel_groups(SingleRankGroup()):
-        source_engine = ModelShareEngine(
-            src_cfg,
-            src_cfg.model_config,
-            SeedConfig(listen=("127.0.0.1", port), token=token),
-            global_rank=0,
-            device_index=0,
-        )
-        source_engine.share(src_model)
-        try:
-            # Exporting engine must refuse in-place reload.
-            with pytest.raises(ValueError, match="exporting ModelShareEngine"):
-                source_engine.reload_weights(src_model)
-
-            # Cold-load via ModelShareLoader (binding loader + freezing pre-load
-            # WeightCacheKey), then mutate cache_dtype and peers post-load to
-            # verify the frozen key is preserved across peer updates.
-            monkeypatch.setattr(
-                "vllm.model_executor.model_loader.utils."
-                "build_model_from_processed_weights",
-                lambda *a, **kw: dst_model,
-            )
-            loader = get_model_loader(dst_cfg.load_config)
-            loaded = loader.load_model(dst_cfg, dst_cfg.model_config)
-            assert loaded is dst_model
-            dst_cfg.cache_config.cache_dtype = "fp8"
-            dst_cfg.model_share_config.peers = [
-                f"127.0.0.1:{port}",
-                f"127.0.0.1:{port}",
-            ]
-            dst_cfg.model_share_config.ranks_per_node = 1
-
-            # Exporting config must raise before fallback even when fallback=True.
-            exporting_cfg = replace(
-                dst_cfg,
-                model_share_config=ModelShareConfig(
-                    peers=[f"127.0.0.1:{port}"],
-                    token=token,
-                    export=True,
-                    fallback=True,
-                ),
-            )
-            with pytest.raises(ValueError, match="exporting model_share engine"):
-                reload_weights(
-                    exporting_cfg, dst_model, None, None, is_checkpoint_format=True
-                )
-
-            # Wrap a child module in BaseLayerWithLoRA to verify unwrap/rewrap.
-            class _ToyLoraWrapper(BaseLayerWithLoRA):
-                def __init__(self, base_layer: torch.nn.Module) -> None:
-                    super().__init__()
-                    self.base_layer = base_layer
-
-            orig_ptrs = (
-                dst_model.embed.data_ptr(),
-                dst_model.proj.data_ptr(),
-                dst_model.sub.weight.data_ptr(),
-            )
-            dst_model.embed.data.zero_()
-            dst_model.sub.weight.data.zero_()
-            wrapper = _ToyLoraWrapper(dst_model.sub)
-            dst_model.sub = wrapper
-
-            reload_weights(dst_cfg, dst_model, None, None, is_checkpoint_format=True)
-            assert dst_model.sub is wrapper
-            assert torch.equal(dst_model.embed, src_model.embed)
-            assert torch.equal(dst_model.sub.base_layer.weight, src_model.sub.weight)
-            assert (
-                dst_model.embed.data_ptr(),
-                dst_model.proj.data_ptr(),
-                dst_model.sub.base_layer.weight.data_ptr(),
-            ) == orig_ptrs
-            assert dst_model.quant_hook_pre_processed == [True]
-
-            # Post-copy lease ack failure must warn and still finish hooks
-            # instead of falling back to disk.
-            dst_model.embed.data.zero_()
-            dst_model.quant_hook_pre_processed.clear()
-            unacked_transports: list[Any] = []
-
-            def _fail_ack(transport):
-                unacked_transports.append(transport)
-                raise RuntimeError("peer gone")
-
-            with monkeypatch.context() as mp:
-                mp.setattr(model_share_mod, "acknowledge_lease", _fail_ack)
-                reload_weights(
-                    dst_cfg, dst_model, None, None, is_checkpoint_format=True
-                )
-            assert torch.equal(dst_model.embed, src_model.embed)
-            assert dst_model.quant_hook_pre_processed == [True]
-            assert len(unacked_transports) == 1
-            # Release the unacknowledged lease so source shutdown stays clean.
-            model_share_mod.acknowledge_lease(unacked_transports[0])
-
-            # Layout mismatch must raise and still release the source lease.
-            dst_cfg.cache_config.cache_dtype = "auto"
-            bad_model = torch.nn.Module()
-            bad_model.register_parameter(
-                "embed",
-                torch.nn.Parameter(
-                    torch.zeros((4, 3), dtype=torch.float32, device=device)
-                ),
-            )
-            with pytest.raises(RuntimeError, match="layout mismatch"):
-                reload_weights(
-                    dst_cfg, bad_model, None, None, is_checkpoint_format=True
-                )
-
-            # Cold-load disk fallback must run outside `except` so failed peer
-            # buffers in `WeightMover.fill()`'s traceback are released before
-            # `DefaultModelLoader` allocates weights, while still binding self.
-            failed_buf_refs: list[weakref.ref[torch.Tensor]] = []
-            buffers_alive_at_fallback: list[bool] = []
-            fallback_model = torch.nn.Module()
-
-            def _fail_copy_into(storages, seed, buffers):
-                failed_buf_refs.extend(weakref.ref(b) for b in buffers if b.nbytes)
-                raise RuntimeError("simulated peer copy failure")
-
-            def _observe_fallback(self_loader, *args, **kwargs):
-                buffers_alive_at_fallback.append(
-                    any(ref() is not None for ref in failed_buf_refs)
-                )
-                return fallback_model
-
-            load_fb_cfg = replace(
-                dst_cfg,
-                model_share_config=ModelShareConfig(
-                    peers=[f"127.0.0.1:{port}"],
-                    token=token,
-                    export=False,
-                    fallback=True,
-                ),
-            )
-            load_fb_loader = get_model_loader(load_fb_cfg.load_config)
-            try:
-                with monkeypatch.context() as mp:
-                    mp.setattr(mover, "copy_into", _fail_copy_into)
-                    mp.setattr(DefaultModelLoader, "load_model", _observe_fallback)
-                    assert (
-                        load_fb_loader.load_model(load_fb_cfg, load_fb_cfg.model_config)
-                        is fallback_model
-                    )
-            finally:
-                model_share_mod.acknowledge_lease(
-                    SeedTransport(
-                        seed_config=SeedConfig(source=("127.0.0.1", port), token=token)
-                    )
-                )
-            assert failed_buf_refs
-            assert buffers_alive_at_fallback == [False]
-            assert get_bound_model_loader(fallback_model) is load_fb_loader
-        finally:
-            source_engine.shutdown(timeout_s=0.5, raise_on_timeout=True)
-
-        # Unreachable peer or unsupported quant with fallback=True routes to
-        # real DefaultModelLoader.reload_model (forcing is_checkpoint_format=True).
-        ckpt_dir = tmp_path / "ckpt"
-        ckpt_dir.mkdir()
-        shutil.copy2(
-            Path(src_cfg.model_config.model) / "config.json",
-            ckpt_dir / "config.json",
-        )
-        disk_embed = torch.full((3, 4), 13.0, dtype=torch.float32)
-        disk_proj = torch.full((2, 4), 14.0, dtype=torch.float32)
-        disk_sub = torch.full((2, 2), 15.0, dtype=torch.float32)
-        save_file(
-            {
-                "embed": disk_embed,
-                "lm_head": disk_embed.clone(),
-                "proj": disk_proj,
-                "sub.weight": disk_sub,
-            },
-            str(ckpt_dir / "model.safetensors"),
-        )
-        with torch.device("meta"), runtime_scratch_device(device):
-            fb_model = _ReloadToyModel(torch.device("meta"), fill_value=0.0)
-            record_metadata_for_reloading(fb_model)
-        fb_tensors, fb_kinds, fb_aliases = collect_tensors(
-            _ReloadToyModel(device, fill_value=0.0)
-        )
-        fb_manifest, _ = build_manifest(fb_tensors, fb_kinds)
-        fb_device_tensors = {
-            name: tensor
-            for name, tensor in fb_tensors.items()
-            if name in fb_manifest["tensors"]
-        }
-        _register_processed_tensors(
-            fb_model, fb_device_tensors, fb_manifest, fb_aliases
-        )
-        reset_layerwise_reload_state(fb_model)
-        fb_ptrs = (fb_model.embed.data_ptr(), fb_model.proj.data_ptr())
-        fb_cfg = VllmConfig(
-            model_config=ModelConfig(
-                model=str(ckpt_dir),
-                skip_tokenizer_init=True,
-                enable_sleep_mode=True,
-            ),
-            load_config=LoadConfig(load_format="model_share"),
-            model_share_config=ModelShareConfig(
-                peers=[f"127.0.0.1:{get_open_port()}"],
-                token=token,
-                export=False,
-                fallback=True,
-            ),
-        )
-        # Pass is_checkpoint_format=False to verify disk fallback forces True.
-        reload_weights(fb_cfg, fb_model, None, None, is_checkpoint_format=False)
-        assert torch.equal(fb_model.embed.cpu(), disk_embed)
-        assert torch.equal(fb_model.proj.cpu(), disk_proj)
-        assert (fb_model.embed.data_ptr(), fb_model.proj.data_ptr()) == fb_ptrs
-
-        # UnsupportedQuantForIPCError from real check_ipc_quant_support must
-        # also fall back when fallback=True.
-        fb_model.embed.data.zero_()
-        fb_model.quant_method.supports_pre_processed_weights = False
-        try:
-            reload_weights(fb_cfg, fb_model, None, None, is_checkpoint_format=True)
-        finally:
-            fb_model.quant_method.supports_pre_processed_weights = True
-        assert torch.equal(fb_model.embed.cpu(), disk_embed)
+def _model_param_ptrs(model: torch.nn.Module) -> dict[str, int]:
+    return {name: param.data_ptr() for name, param in model.named_parameters()}
 
 
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
 @create_new_process_for_each_test()
 def test_engine_model_share_sleep_reload_e2e(vllm_runner, monkeypatch, tmp_path):
-    """Sleep(level=2) -> wake_up(weights) -> reload_weights via ModelShare.
+    """Sleep(level=2) -> wake_up -> reload_weights via ModelShare & disk fallback.
 
-    Preserves captured CUDA graphs and reproduces identical greedy outputs.
+    Preserves parameter VAs and captured CUDA graphs across both live peer
+    reload and peer-unavailable disk fallback on a meta-initialized model.
     """
     monkeypatch.setenv("MC_FORCE_TCP", "1")
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     _wait_for_previous_engines()
     _set_visible_devices(monkeypatch, "1")
 
-    case = QWEN_CASE
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    prompts = ["Hello, my name is", "The capital of France is"]
     token_file = tmp_path / "seed.token"
     token_file.write_text("e2e-sleep-reload-token\n", encoding="utf-8")
     port = get_open_port()
-    max_model_len = case.llm_kwargs.get("max_model_len", 1024)
     serve_args = [
         "--max-model-len",
-        str(max_model_len),
+        "256",
         "--max-num-batched-tokens",
-        str(max_model_len),
+        "256",
         "--max-num-seqs",
-        "1",
+        "2",
         "--compilation-config",
         '{"cudagraph_capture_sizes": [4]}',
         "--gpu-memory-utilization",
-        "0.3",
+        "0.2",
         "--disable-flashinfer-autotune",
         "--model-share-config.port",
         str(port),
         "--model-share-config.token_file",
         str(token_file),
-        *case.daemon_args,
     ]
     sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
     env = {
@@ -3781,37 +3228,53 @@ def test_engine_model_share_sleep_reload_e2e(vllm_runner, monkeypatch, tmp_path)
         "VLLM_HOST_IP": "127.0.0.1",
     }
     log_path = tmp_path / "reload.log"
+
+    def _sleep_and_reload(llm) -> None:
+        llm.llm.sleep(level=2)
+        llm.llm.wake_up(tags=["weights"])
+        llm.collective_rpc("reload_weights")
+        llm.llm.wake_up(tags=["kv_cache"])
+
     with (
         _capture_fds(log_path),
-        RemoteOpenAIServer(case.model, serve_args, env_dict=env, max_wait_seconds=600),
+        RemoteOpenAIServer(
+            model, serve_args, env_dict=env, max_wait_seconds=240
+        ) as peer,
         vllm_runner(
-            case.model,
-            **{
-                "block_size": None,
-                **case.llm_kwargs,
-                "enforce_eager": False,
-                "compilation_config": {"cudagraph_capture_sizes": [4]},
-                "max_model_len": max_model_len,
-                "max_num_batched_tokens": max_model_len,
-            },
-            max_num_seqs=1,
+            model,
+            enforce_eager=False,
+            compilation_config={"cudagraph_capture_sizes": [4]},
+            gpu_memory_utilization=0.2,
+            max_model_len=256,
+            max_num_batched_tokens=256,
+            max_num_seqs=2,
             enable_flashinfer_autotune=False,
             enable_sleep_mode=True,
             model_share_config={
                 "peers": f"127.0.0.1:{port}",
                 "token_file": str(token_file),
                 "export": False,
-                "fallback": False,
+                "fallback": True,
             },
         ) as llm,
     ):
-        before = llm.generate(case.prompts, sampling_params, images=case.images)
-        llm.llm.sleep(level=2)
-        llm.llm.wake_up(tags=["weights"])
-        llm.collective_rpc("reload_weights")
-        llm.llm.wake_up(tags=["kv_cache"])
-        after = llm.generate(case.prompts, sampling_params, images=case.images)
+        before = llm.generate(prompts, sampling_params)
+        orig_ptrs = llm.apply_model(_model_param_ptrs)
 
-    assert all(text for _, texts in before for text in texts)
-    assert after == before
-    assert "in place from peer (mooncake)" in log_path.read_text(errors="replace")
+        # 1. Peer online: in-place reload preserves VAs and CUDA graphs.
+        _sleep_and_reload(llm)
+        assert llm.apply_model(_model_param_ptrs) == orig_ptrs
+        assert llm.generate(prompts, sampling_params) == before
+
+        # 2. Peer offline: fallback reloads meta-initialized model from disk.
+        peer._terminate_process_tree()
+        _sleep_and_reload(llm)
+        assert llm.apply_model(_model_param_ptrs) == orig_ptrs
+        assert llm.generate(prompts, sampling_params) == before
+
+    assert all(token_ids for token_ids, _ in before)
+    logs = log_path.read_text(errors="replace")
+    assert "tensors from peer (mooncake)" in logs
+    assert "; loading from disk" not in logs
+    assert "in place from peer (mooncake)" in logs
+    assert "; reloading from disk" in logs

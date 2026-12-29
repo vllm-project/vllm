@@ -11,14 +11,14 @@ import torch
 from pydantic import TypeAdapter
 
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import TensorKind
+from vllm.preload.ipc_backends.base import TensorKind, storage_bytes
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.protocol import (
     WeightCacheKey,
     parse_seed_address,
     verify_socket_owner,
 )
-from vllm.preload.utils import EXPORTED_MODEL_ATTRS
+from vllm.preload.utils import EXPORTED_MODEL_ATTRS, collect_tensors
 
 _CONNECT_TIMEOUT_S = 5.0
 
@@ -118,6 +118,142 @@ def rebuild_tensors(
             buffer.untyped_storage(), offset, view["shape"], view["stride"]
         )
     return tensors
+
+
+def _storage_key(storage: torch.UntypedStorage) -> tuple[torch.device, int]:
+    return (storage.device, storage.data_ptr())
+
+
+def _same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a is b or (
+        a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.storage_offset() == b.storage_offset()
+        and (
+            a.numel() == 0
+            or _storage_key(a.untyped_storage()) == _storage_key(b.untyped_storage())
+        )
+    )
+
+
+def resolve_inplace_buffers(
+    model: torch.nn.Module,
+    manifest: Mapping[str, Any],
+    device: torch.device,
+    aliases: Mapping[str, str] | None = None,
+) -> tuple[list[torch.Tensor], int]:
+    """Validate `manifest` against `model` and map each storage 1:1 to a buffer."""
+    aliases = aliases or {}
+    storages = manifest["storages"]
+    views = manifest["tensors"]
+
+    tensors, kinds, target_aliases = collect_tensors(model)
+    live = dict(tensors)
+    required_params = {n for n, k in kinds.items() if k != "buffer"}
+    for alias_name, canonical_name in target_aliases.items():
+        live[alias_name] = tensors[canonical_name]
+        if canonical_name in required_params:
+            required_params.add(alias_name)
+
+    missing = sorted(required_params - set(views) - set(aliases))
+    if missing:
+        preview = ", ".join(missing[:5])
+        suffix = "..." if len(missing) > 5 else ""
+        raise RuntimeError(
+            f"Peer manifest is missing {len(missing)} required tensor(s): "
+            f"{preview}{suffix}"
+        )
+
+    live_by_storage: dict[tuple[torch.device, int], set[str]] = {}
+    for name, tensor in live.items():
+        if (s := tensor.untyped_storage()).nbytes():
+            live_by_storage.setdefault(_storage_key(s), set()).add(name)
+
+    names_by_storage: list[set[str]] = [set() for _ in storages]
+    storage_targets: list[torch.UntypedStorage | None] = [None] * len(storages)
+    for name, view in views.items():
+        dst = live.get(name)
+        if dst is None:
+            raise RuntimeError(f"Model is missing tensor {name!r} from peer manifest")
+        idx = view["storage"]
+        if not isinstance(idx, int) or not 0 <= idx < len(storages):
+            raise RuntimeError(f"Seed manifest entry {name!r} names no storage")
+        storage = storages[idx]
+        dtype = manifest_dtype(view["dtype"])
+        expected_dev = torch.device("cpu") if storage["device"] == "cpu" else device
+        device_ok = dst.device.type == storage["device"] == expected_dev.type and (
+            expected_dev.index is None or dst.device == expected_dev
+        )
+        if (
+            dst.dtype != dtype
+            or list(dst.shape) != view["shape"]
+            or list(dst.stride()) != view["stride"]
+            or (dst.numel() > 0 and dst.storage_offset() != view["offset"])
+            or not device_ok
+        ):
+            raise RuntimeError(
+                f"In-place reload mismatch for {name!r}: "
+                f"target=({dst.dtype}, {list(dst.shape)}, {list(dst.stride())}, "
+                f"offset={dst.storage_offset()}, {dst.device}), "
+                f"peer=({dtype}, {view['shape']}, {view['stride']}, "
+                f"offset={view['offset']}, {expected_dev})"
+            )
+        names_by_storage[idx].add(name)
+        if dst.numel() > 0:
+            s = dst.untyped_storage()
+            prev = storage_targets[idx]
+            if prev is None:
+                if s.nbytes() != storage["nbytes"]:
+                    raise RuntimeError(
+                        f"In-place reload storage size mismatch for {name!r}: "
+                        f"target={s.nbytes()}, peer={storage['nbytes']}"
+                    )
+                storage_targets[idx] = s
+            elif _storage_key(prev) != _storage_key(s):
+                raise RuntimeError(
+                    f"In-place reload storage layout mismatch for {name!r}"
+                )
+
+    for alias_name, canonical_name in aliases.items():
+        view = views.get(canonical_name)
+        if view is None:
+            raise RuntimeError(
+                f"Peer alias {alias_name!r} references missing canonical "
+                f"tensor {canonical_name!r}"
+            )
+        alias_t = live.get(alias_name)
+        if alias_t is None or not _same_tensor_view(alias_t, live[canonical_name]):
+            raise RuntimeError(
+                f"Model alias {alias_name!r} does not match {canonical_name!r}"
+            )
+        names_by_storage[view["storage"]].add(alias_name)
+
+    buffers: list[torch.Tensor] = []
+    used_storages: set[tuple[torch.device, int]] = set()
+    copied = 0
+    for idx, (storage, target) in enumerate(
+        zip(storages, storage_targets, strict=True)
+    ):
+        if not storage["nbytes"] or target is None:
+            buffers.append(torch.empty(0, dtype=torch.uint8, device="cpu"))
+            continue
+        key = _storage_key(target)
+        if key in used_storages:
+            raise RuntimeError(
+                f"In-place reload conflict: storage {idx} collides with "
+                "an already-mapped target storage"
+            )
+        if extra := live_by_storage.get(key, set()) - names_by_storage[idx]:
+            raise RuntimeError(
+                f"In-place reload cannot overwrite storage {idx} shared "
+                f"with unrelated tensor(s): {sorted(extra)[:5]}"
+            )
+        used_storages.add(key)
+        buffers.append(storage_bytes(target))
+        copied += 1
+
+    return buffers, copied
 
 
 def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:

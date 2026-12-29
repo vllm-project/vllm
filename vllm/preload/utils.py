@@ -8,7 +8,7 @@ wire format.
 """
 
 import gc
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -80,6 +80,11 @@ def export_model_attrs(model: Any) -> dict[str, bool]:
         for name in EXPORTED_MODEL_ATTRS
         if hasattr(model, name)
     }
+
+
+def apply_exported_model_attrs(model: Any, attrs: Mapping[str, Any]) -> None:
+    for name, value in attrs.items():
+        setattr(model, name, value)
 
 
 def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bool:
