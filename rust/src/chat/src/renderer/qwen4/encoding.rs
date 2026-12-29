@@ -5,17 +5,17 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
 use serde_json::{Value, json};
-use serde_json_fmt::JsonFormat;
 use vllm_tokenizer::Tokenizer;
 
 use super::super::hf::to_template_tools;
 use super::super::tool_reference::run_schema_lines;
-use super::super::{MediaPartSource, tool_call_arguments_or_empty};
+use super::super::{MediaPartSource, python_json, tool_call_arguments_or_empty};
 use crate::error::{Result, invalid_chat_template_kwargs, invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, OperatorText, ResolvedToolContext,
+};
 use crate::{
     AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue, Error,
 };
@@ -215,8 +215,16 @@ pub(super) fn render_request_with_media_order(
     )?;
     for (normalized_index, item) in messages.iter().enumerate() {
         match item.message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { content }
+            | ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text: Some(OperatorText { content, .. }),
+                ..
+            } => {
                 render_system(&mut out, tool_context, content, item.message_index, &[])?;
+            }
+            ChatMessage::ToolDeclaration { text: None, .. } => {
+                unreachable!("`normalize_messages` skips it")
             }
             ChatMessage::User { content } => {
                 out.control(&format!("{IM_START}user\n"))?;
@@ -257,7 +265,7 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
     let mut index = 0;
     while index < request.messages.len() {
         let message = &request.messages[index];
-        if writes_no_turn(message) {
+        if message.only_declares_tools() {
             index += 1;
             continue;
         }
@@ -288,7 +296,7 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
             let message = &request.messages[index];
             // Skipped inside the run too, so the tool results around it stay
             // one run.
-            if writes_no_turn(message) {
+            if message.only_declares_tools() {
                 index += 1;
                 continue;
             }
@@ -314,13 +322,6 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
         }
     }
     normalized
-}
-
-/// A developer message that carries only tools writes no turn: its tools are
-/// listed up front.
-fn writes_no_turn(message: &ChatMessage) -> bool {
-    matches!(message, ChatMessage::Developer { content, .. } if content.is_empty())
-        && message.declared_tools().is_some()
 }
 
 fn render_system(
@@ -358,7 +359,7 @@ fn render_assistant(
     let mut text_parts: Vec<&str> = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -395,7 +396,7 @@ fn render_tool_call(out: &mut Qwen4TokenWriter<'_>, call: &AssistantToolCall) ->
     for (key, value) in tool_call_arguments_or_empty(&call.arguments) {
         let text = match value {
             Value::String(value) => value,
-            value => json_dumps(&value),
+            value => python_json::dumps(&value),
         };
         body.push_str(&format!("<parameter={key}>\n{text}\n</parameter>\n"));
     }
@@ -411,7 +412,7 @@ fn render_tools(out: &mut Qwen4TokenWriter<'_>, tools: &[crate::ChatTool]) -> Re
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     )?;
     for tool in to_template_tools(tools) {
-        out.ordinary(&json_dumps(&tool))?;
+        out.ordinary(&python_json::dumps(&tool))?;
         out.control("\n")?;
     }
     out.control("</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
@@ -468,17 +469,4 @@ fn render_content(
             Ok(())
         }
     }
-}
-
-/// `json.dumps(value, ensure_ascii=False)`, as the reference encoder writes
-/// tool schemas and non-string argument values.
-fn json_dumps<T: Serialize>(value: &T) -> String {
-    JsonFormat::new()
-        .comma(", ")
-        .expect("literal comma separator is valid JSON")
-        .colon(": ")
-        .expect("literal colon separator is valid JSON")
-        .ascii(false)
-        .format_to_string(value)
-        .expect("JSON serialization cannot fail")
 }

@@ -12,10 +12,10 @@ import torch.nn as nn
 
 from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import VllmConfig, get_layers_from_vllm_config
-from vllm.config import replace as replace_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.parallel_state import only_parallel_groups_of
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -45,6 +45,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
@@ -172,14 +173,7 @@ class DraftModelSpeculator(BaseSpeculator):
     can_reuse_target_attn_metadata: bool = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        assert vllm_config.speculative_config is not None
-        parallel_config = vllm_config.parallel_config
-        dcp = vllm_config.speculative_config.draft_decode_context_parallel_size
-        if dcp and dcp != parallel_config.decode_context_parallel_size:
-            vllm_config = copy.copy(vllm_config)
-            vllm_config.parallel_config = replace_config(
-                parallel_config, decode_context_parallel_size=dcp
-            )
+        vllm_config = get_draft_vllm_config(vllm_config)
         self.vllm_config = vllm_config
         self.device = device
 
@@ -311,7 +305,8 @@ class DraftModelSpeculator(BaseSpeculator):
             ).keys()
         )
 
-        self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        with only_parallel_groups_of(self.vllm_config.parallel_config):
+            self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
@@ -323,6 +318,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_attn_layer_names = set(all_attn_layers) - target_attn_layer_names
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
+            all_attn_layers[layer_name].parallel_group = None
 
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
@@ -426,6 +422,10 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
+        # The engine resolves this after the draft copied the target's config.
+        self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
+            block_tables.cp_interleave
+        )
         # Use the sizes the KV cache was allocated with: draft layers can share a
         # group with target layers whose backends need smaller kernel blocks.
         self.attn_groups, self.attn_cg_support, _ = init_attn_backend(
@@ -631,11 +631,21 @@ class DraftModelSpeculator(BaseSpeculator):
         draft_logits: DraftLogitsCache | None,
         spec_step_idx: int = 0,
         num_steps: int = 1,
+        *,
+        logits_as_input: bool = False,
     ) -> torch.Tensor:
-        if draft_logits is None and self.use_local_argmax_reduction:
+        if (
+            draft_logits is None
+            and not logits_as_input
+            and self.use_local_argmax_reduction
+        ):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
-        logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+        logits = (
+            hidden_states
+            if logits_as_input
+            else self.compute_draft_logits(hidden_states, spec_step_idx)
+        )
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,

@@ -54,6 +54,17 @@ class TransferEngineBackend(TransferBackend):
             )
 
     @property
+    def config_report_reader(self) -> Callable[[], object] | None:
+        getter = getattr(self._engine, "get_config_report", None)
+        if not callable(getter):
+            logger.info(
+                "Skipping native Mooncake configuration checks and the startup "
+                "report because this classic TE build lacks get_config_report()."
+            )
+            return None
+        return getter
+
+    @property
     def rpc_port(self) -> int:
         return self._rpc_port
 
