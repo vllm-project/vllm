@@ -392,20 +392,13 @@ def _replayssm_materialize_kernel(
     ring_start_ptr,
     replay_prefix_len_ptr,
     active_request_indices_ptr,
-    pad_slot_id,
     num_reqs,
     num_layers,
-    num_tiles,
-    dim,
-    dstate,
-    nheads_ngroups_ratio,
-    stride_state_head,
-    stride_state_dim,
-    stride_x_cache_head,
-    stride_x_cache_pos,
-    stride_dt_cache_head,
-    stride_B_cache_group,
-    stride_B_cache_pos,
+    NUM_TILES: tl.constexpr,
+    DIM: tl.constexpr,
+    DSTATE: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    PAD_SLOT_ID: tl.constexpr,
     STATE_DTYPE: tl.constexpr,
     INPUT_DTYPE: tl.constexpr,
     A_DTYPE: tl.constexpr,
@@ -417,11 +410,11 @@ def _replayssm_materialize_kernel(
     """Persistent: each program strides over the (active list entry, layer,
     head x dim tile) work items and stops at the first `-1` entry, so a step
     without prefix snapshots is one short launch."""
-    num_m_blocks = tl.cdiv(dim, BLOCK_SIZE_M)
-    num_items = num_reqs * (num_layers * num_tiles)
+    num_m_blocks: tl.constexpr = tl.cdiv(DIM, BLOCK_SIZE_M)
+    num_items = num_reqs * (num_layers * NUM_TILES)
     item = tl.program_id(axis=0)
     while item < num_items:
-        layer_item = item // num_tiles
+        layer_item = item // NUM_TILES
         pid_r = layer_item // num_layers
         pid_l = layer_item % num_layers
         req = tl.load(active_request_indices_ptr + pid_r)
@@ -431,13 +424,13 @@ def _replayssm_materialize_kernel(
             slot = pid_l * MAX_NUM_REQS + req
             src = tl.load(src_slots_ptr + slot).to(tl.int64)
             dst = tl.load(dst_slots_ptr + slot).to(tl.int64)
-            if (src != pad_slot_id) & (dst != pad_slot_id):
-                pid_hm = item % num_tiles
+            if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
+                pid_hm = item % NUM_TILES
                 pid_h = pid_hm // num_m_blocks
                 pid_m = pid_hm % num_m_blocks
                 offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
                 offs_n = tl.arange(0, BLOCK_SIZE_DSTATE)
-                mask = (offs_m[:, None] < dim) & (offs_n[None, :] < dstate)
+                mask = (offs_m[:, None] < DIM) & (offs_n[None, :] < DSTATE)
 
                 state = tl.load(state_ptrs + pid_l).to(tl.pointer_type(STATE_DTYPE))
                 state_slot_stride = tl.load(state_slot_strides + pid_l)
@@ -449,9 +442,7 @@ def _replayssm_materialize_kernel(
                 A_ptr = tl.load(A_ptrs + pid_l).to(tl.pointer_type(A_DTYPE))
 
                 offs_state = (
-                    pid_h * stride_state_head
-                    + offs_m[:, None] * stride_state_dim
-                    + offs_n[None, :]
+                    pid_h * (DIM * DSTATE) + offs_m[:, None] * DSTATE + offs_n[None, :]
                 )
                 S = tl.load(
                     state + src * state_slot_stride + offs_state, mask=mask, other=0.0
@@ -460,24 +451,24 @@ def _replayssm_materialize_kernel(
                     S.to(tl.float32),
                     x_cache
                     + src * tl.load(x_cache_slot_strides + pid_l)
-                    + pid_h * stride_x_cache_head,
+                    + pid_h * (RING_BUFFER_LEN * DIM),
                     dt_cache
                     + src * tl.load(dt_cache_slot_strides + pid_l)
-                    + pid_h * stride_dt_cache_head,
+                    + pid_h * RING_BUFFER_LEN,
                     B_cache
                     + src * tl.load(B_cache_slot_strides + pid_l)
-                    + (pid_h // nheads_ngroups_ratio) * stride_B_cache_group,
+                    + (pid_h // HEADS_PER_GROUP) * (RING_BUFFER_LEN * DSTATE),
                     tl.load(ring_start_ptr + req),
                     tl.load(replay_prefix_len_ptr + req),
                     tl.load(A_ptr + pid_h).to(tl.float32),
                     offs_m,
                     offs_n,
-                    dim,
-                    dstate,
-                    stride_x_cache_pos,
+                    DIM,
+                    DSTATE,
+                    DIM,
                     1,
                     1,
-                    stride_B_cache_pos,
+                    DSTATE,
                     1,
                     RING_BUFFER_LEN,
                 )
@@ -552,22 +543,15 @@ def replayssm_materialize(
         ring_start,
         replay_prefix_len,
         active_request_indices,
-        pad_slot_id,
         num_reqs,
         num_layers,
-        num_tiles,
-        dim,
-        dstate,
-        heads_per_group,
-        dim * dstate,
-        dstate,
-        ring_buffer_len * dim,
-        dim,
-        ring_buffer_len,
-        ring_buffer_len * dstate,
-        dstate,
     )
     kwargs = dict(
+        NUM_TILES=num_tiles,
+        DIM=dim,
+        DSTATE=dstate,
+        HEADS_PER_GROUP=heads_per_group,
+        PAD_SLOT_ID=pad_slot_id,
         STATE_DTYPE=_tl_dtype(state_dtype),
         INPUT_DTYPE=_tl_dtype(input_dtype),
         A_DTYPE=_tl_dtype(matrixA_dtype),
@@ -580,7 +564,7 @@ def replayssm_materialize(
     programs_per_cu = replayssm_materialize_programs_per_cu(
         _replayssm_materialize_kernel,
         src_slots.device,
-        (num_heads, dim, dstate, heads_per_group, *kwargs.values()),
+        tuple(kwargs.values()),
         args,
         kwargs,
         default=MAMBA2_MATERIALIZE_PROGRAMS_PER_CU,
