@@ -425,6 +425,68 @@ def test_incomplete_peer_metadata_is_rejected_before_queueing(connector):
     assert scheduler.schedule().num_scheduled_tokens[local.request_id] > 0
 
 
+@pytest.mark.parametrize("case", ["missing", "null", "flag-only"])
+def test_remote_prefill_requires_block_ids(case):
+    scheduler = create_scheduler(create_vllm_config())
+    req = create_request(do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    if case == "missing":
+        del req.kv_transfer_params["remote_block_ids"]
+    elif case == "null":
+        req.kv_transfer_params["remote_block_ids"] = None
+    else:
+        req.kv_transfer_params = {"do_remote_prefill": True}
+
+    with pytest.raises(VLLMValidationError):
+        scheduler.add_request(req)
+    assert_scheduler_empty(scheduler)
+
+
+@pytest.mark.parametrize("block_ids", [[], [[]], ([], [])])
+def test_empty_block_ids_schedule_local_prefill(block_ids):
+    scheduler = create_scheduler(create_vllm_config())
+    req = create_request(do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_block_ids"] = block_ids
+
+    scheduler.add_request(req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {req.request_id: req.num_prompt_tokens}
+    assert isinstance(output.kv_connector_metadata, NixlConnectorMetadata)
+    assert not output.kv_connector_metadata.reqs_to_recv
+    assert not output.kv_connector_metadata.heartbeat_by_engine
+
+
+def test_unidirectional_prefill_ignores_previous_turn_blocks():
+    config = create_vllm_config()
+    scheduler = create_scheduler(config)
+    block_size = config.cache_config.block_size
+    req = _make_p_node_turn2_request(1, block_size, 3 * block_size)
+
+    scheduler.add_request(req)
+    output = scheduler.schedule()
+
+    assert req.status == RequestStatus.RUNNING
+    assert output.num_scheduled_tokens == {req.request_id: req.num_prompt_tokens}
+    assert isinstance(output.kv_connector_metadata, NixlConnectorMetadata)
+    assert not output.kv_connector_metadata.reqs_to_recv
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "NixlPushConnector"])
+def test_abort_without_prefill_peer_skips_recv(connector):
+    scheduler = create_scheduler(create_vllm_config(kv_connector=connector))
+    req = create_request()
+    req.kv_transfer_params = {"do_remote_prefill": True}
+    req.abort_immediately = True
+
+    scheduler.add_request(req)
+    scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert not meta.reqs_to_recv
+    assert_scheduler_empty(scheduler)
+
+
 def test_invalid_block_metadata_is_rejected_before_bidirectional_pull():
     config = create_vllm_config(kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG)
     scheduler = create_scheduler(config)
