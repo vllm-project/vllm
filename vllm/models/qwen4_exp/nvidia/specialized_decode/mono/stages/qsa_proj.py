@@ -240,6 +240,12 @@ def stage_qsa_qkv_proj(
 
         k_base = warp_id * Int32(128) + tid * Int32(8)
         xb_base = x_addr + Int64(grp) * Int64(row_stride) + Int64(k_base) * Int64(2)
+        xb_base1 = (
+            x_addr
+            + Int64(Int32(8) + grp) * Int64(row_stride)
+            + Int64(k_base) * Int64(2)
+        )
+        has_nt1: cutlass.Constexpr[bool] = num_tokens > 8
 
         total_tasks: cutlass.Constexpr[int] = qkv_out_dim // 16
         w_elem_bytes: cutlass.Constexpr[int] = 1 if fp8_mode != 0 else 2
@@ -258,6 +264,10 @@ def stage_qsa_qkv_proj(
             c1 = Float32(0.0)
             c2 = Float32(0.0)
             c3 = Float32(0.0)
+            d0 = Float32(0.0)
+            d1 = Float32(0.0)
+            d2 = Float32(0.0)
+            d3 = Float32(0.0)
             for k_it in cutlass.range_constexpr(2):
                 off = Int64(k_it * 128)
                 if cutlass.const_expr(fp8_mode == 0):
@@ -292,6 +302,19 @@ def stage_qsa_qkv_proj(
                 c0, c1, c2, c3 = mma_m16n8k16_bf16(
                     a02, b02, a03, b03, x02, x03, c0, c1, c2, c3
                 )
+                if cutlass.const_expr(has_nt1):
+                    y00 = Uint32(0)
+                    y01 = Uint32(0)
+                    y02 = Uint32(0)
+                    y03 = Uint32(0)
+                    if Int32(8) + grp < Int32(num_tokens):
+                        y00, y01, y02, y03 = ld_global_v4(xb_base1 + off)
+                    d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                        a00, b00, a01, b01, y00, y01, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                        a02, b02, a03, b03, y02, y03, d0, d1, d2, d3
+                    )
 
                 if grp < Int32(num_tokens):
                     x00, x01, x02, x03 = ld_global_v4(xb_base + off + Int64(64))
@@ -301,6 +324,19 @@ def stage_qsa_qkv_proj(
                 c0, c1, c2, c3 = mma_m16n8k16_bf16(
                     a12, b12, a13, b13, x02, x03, c0, c1, c2, c3
                 )
+                if cutlass.const_expr(has_nt1):
+                    y00 = Uint32(0)
+                    y01 = Uint32(0)
+                    y02 = Uint32(0)
+                    y03 = Uint32(0)
+                    if Int32(8) + grp < Int32(num_tokens):
+                        y00, y01, y02, y03 = ld_global_v4(xb_base1 + off + Int64(64))
+                    d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                        a10, b10, a11, b11, y00, y01, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                        a12, b12, a13, b13, y02, y03, d0, d1, d2, d3
+                    )
 
             if cutlass.const_expr(fp8_mode != 0):
                 sc = Float32(1.0)
@@ -315,6 +351,11 @@ def stage_qsa_qkv_proj(
                 c1 = c1 * sc
                 c2 = c2 * sc
                 c3 = c3 * sc
+                if cutlass.const_expr(has_nt1):
+                    d0 = d0 * sc
+                    d1 = d1 * sc
+                    d2 = d2 * sc
+                    d3 = d3 * sc
 
             sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
             smem_f32[sbase] = c0
@@ -341,4 +382,33 @@ def stage_qsa_qkv_proj(
                         f32_to_bf16_u32(tot),
                     )
             cute.arch.sync_threads()
+
+            if cutlass.const_expr(has_nt1):
+                smem_f32[sbase] = d0
+                smem_f32[sbase + Int32(1)] = d1
+                smem_f32[sbase + Int32(2)] = d2
+                smem_f32[sbase + Int32(3)] = d3
+                cute.arch.sync_threads()
+
+                if tidx < Int32(128):
+                    ln = tidx >> Int32(2)
+                    el = tidx & Int32(3)
+                    out_t = Int32(8) + (ln & Int32(3)) * Int32(2) + (el & Int32(1))
+                    out_row = (
+                        row_base + (ln >> Int32(2)) + ((el >> Int32(1)) * Int32(8))
+                    )
+                    if out_t < Int32(num_tokens):
+                        tot = Float32(0.0)
+                        for w in cutlass.range_constexpr(16):
+                            tot = (
+                                tot
+                                + smem_f32[(Int32(w) * Int32(32) + ln) * Int32(4) + el]
+                            )
+                        st_global_u16(
+                            qkv_out_addr
+                            + (Int64(out_t) * Int64(qkv_out_dim) + Int64(out_row))
+                            * Int64(2),
+                            f32_to_bf16_u32(tot),
+                        )
+                cute.arch.sync_threads()
             task = task + Int32(num_blocks)

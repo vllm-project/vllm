@@ -485,6 +485,7 @@ class SM90MonoDecode:
         self.p2p: SM90P2PComm | None = None
         self.tp_size: int = 1
         self.tp_rank: int = 0
+        self.max_dispatch_t: int = 8
         self.fp8_mode: int = 0  # 0=BF16, 1=per-tensor/expert FP8, 2=block-128x128 FP8
         self.fuse_qsa_proj: bool = False
         self.qsa_qkv_dim: int = 0
@@ -521,6 +522,10 @@ class SM90MonoDecode:
         self.tp_size = tp_group.world_size
         self.tp_rank = tp_group.rank_in_group
         tp = self.tp_size
+        # Pareto crossover: on TP<=2 stock cuBLAS/W8A8 wins above M=8; on TP>=4
+        # 80+ fused NVLink P2P AllReduces keep the monokernel ahead up to M=16.
+        self.max_dispatch_t = C.MAX_T if tp >= 4 else min(8, C.MAX_T)
+        self.max_reqs = min(C.MAX_R, self.max_dispatch_t // self.L)
 
         self.runner = SM90MonoRunner(dev, ctas_per_sm=2)
         if tp > 1:
@@ -1009,6 +1014,7 @@ class SM90MonoMTP:
         self.p2p: SM90P2PComm | None = None
         self.tp_size: int = 1
         self.tp_rank: int = 0
+        self.max_dispatch_t: int = 8
         self.fp8_mode: int = 0
         self.fuse_qsa_proj: bool = False
         self.qsa_qkv_dim: int = 0
@@ -1037,6 +1043,7 @@ class SM90MonoMTP:
         self.tp_size = tp_group.world_size
         self.tp_rank = tp_group.rank_in_group
         tp = self.tp_size
+        self.max_dispatch_t = C.MAX_T if tp >= 4 else min(8, C.MAX_T)
 
         self.runner = SM90MonoRunner(dev, ctas_per_sm=2)
         self.p2p = SM90P2PComm(tp_group.cpu_group, dev) if tp > 1 else None
@@ -1210,7 +1217,7 @@ class SM90MonoMTP:
         if not isinstance(md, dict):
             return None
         S = int(hidden_states.shape[0])
-        if not (1 <= S <= C.MAX_T):
+        if not (1 <= S <= self.max_dispatch_t):
             return None
         layer = self.model.layers[layer_idx]
         qsa = layer.self_attn

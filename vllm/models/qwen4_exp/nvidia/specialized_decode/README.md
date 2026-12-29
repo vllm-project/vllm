@@ -24,21 +24,26 @@ A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent de
    - Eliminates stock FP8's dynamic activation-quantization kernel launches and skinny W8A8 overhead, reversing the stock FP8 decode regression on H20.
 4. **Fused QSA Projections (`mono/stages/qsa_proj.py`, `qsa.py:forward_core_only`)**:
    - Fuses all 10 QSA `qkv_proj` (+ fused indexer Q/K, `[9856/5248/3200/2176, 2048]` across `TP=1/2/4/8`) into the trailing `attn_hc` launch (`14.6 µs/layer` in FP8 `M=4`), and reuses `stage_gdn_out_proj` (`[2048, 4096/TP]`) for `qsa.o_proj` at the start of the next launch to fuse the final 10/80 NVLink P2P AllReduces.
-5. **Hybrid Streaming GEMV + Active-Token-Aware MoE + Permuted-K Tensor Core MMA (`mono/stages/{hc,gdn,moe,moe_fp8}.py`)**:
-   - `M == 1` and BF16 MoE `n_act <= 4`: 512B/warp contiguous-row streaming GEMV (`ld.global.nc.L1::no_allocate.v4.u32`) for peak HBM3 burst efficiency.
-   - FP8 MoE `n_act >= 2` and BF16 MoE `n_act >= 5` (plus `M >= 2` GDN/HC): 128-bit permuted-K `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (dequantizes FP8 weights once per tile for all active tokens, flat-lining `M=2/4/8` MoE at `~51 µs/layer` vs `104–142 µs` scalar).
+5. **Hybrid Streaming GEMV + Active-Token-Aware MoE + Permuted-K Tensor Core MMA + Adaptive `MAX_T=16` (`mono/stages/{hc,gdn,moe,moe_fp8}.py`)**:
+   - `M == 1` (`HC` `up_gate_mix` 512B/warp zero-SMEM GEMV, GDN/QSA, BF16 MoE `n_act <= 4`): contiguous-row streaming GEMV (`ld.global.nc.L1::no_allocate.v4.u32`) for peak HBM3 burst efficiency.
+   - FP8 MoE `n_act >= 2` and BF16 MoE `n_act >= 5` (plus `M >= 2` GDN/HC/QSA): 128-bit permuted-K `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (dequantizes FP8 weights once per tile for all active tokens, flat-lining `M=2/4/8` MoE at `~51 µs/layer` vs `104–142 µs` scalar), with dual-N-tile weight reuse supporting up to `MAX_T = 16` (`c=16` decode / `c=4` MTP3).
+   - **Pareto-Optimal Runtime Dispatch**: Automatically dispatches up to `M <= 8` on `TP <= 2` (seamlessly handing off larger batches to stock cuBLAS/W8A8 so `c >= 16` never regresses) and up to `M <= 16` on `TP >= 4` where 80+ fused NVLink P2P AllReduces dominate.
 6. **Zero Extra Expert Memory**:
    - Reads vLLM's FusedMoE `w13_weight` and `w2_weight` strictly in-place (0 GB additional GPU RAM), and fuses FP32 `moe_acc` directly into the next `stage_hc_combine_norm` (deleting 40 `acc_to_bf16` passes + 40 grid barriers).
 
 ## Verification & Benchmarks (NVIDIA H20 SM90, NV18 NVSwitch, 40L Qwen4-35B-A3B)
 
-- **Unit & Parity Tests**: `pytest tests/kernels/test_qwen4_sm90_monokernel.py` — **47/47 passed** (layout, split plan, HC `M=1,4,8`, BF16 + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8`, BF16 + FP8 per-tensor + FP8 block-128 QSA `qkv_proj` `M=1,4` `qkv_dim=9856,5248,3200,2176`).
+- **Unit & Parity Tests**: `pytest tests/kernels/test_qwen4_sm90_monokernel.py` — **58/58 passed** (layout, split plan, HC `M=1,4,8,16`, BF16 + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16` `qkv_dim=9856,5248,3200,2176`).
 - **2× H20 NV18 P2P AllReduce (70× in CUDA Graph)**: **`4.46 µs/AllReduce`**, `max_err = 1e-6`, `sync_err = 0`.
 - **End-to-End 40-Layer Parity** (`load_format="dummy"`, FULL CUDA Graph, `VLLM_GPU_SYNC_CHECK=error` clean): **100% bit-exact 32-token greedy match** vs stock vLLM across:
   - BF16 decode: `TP=1`, `TP=2` (`c=1, 2, 4`)
   - BF16 + MTP3 (`num_speculative_tokens=3`, fused target + fused `SM90MonoMTP` draft): `TP=1`, `TP=2` (`c=1, 2`, 82/82 P2P AllReduces fused)
   - FP8 (`fp8_per_tensor` & `fp8_per_block`, fused QSA proj): `TP=1`, `TP=2`, **`TP=4` (4× H20 NVLink P2P)** (`c=1, 2, 4`)
   - FP8 + MTP3 (fused target + fused `SM90MonoMTP` draft): `TP=1`, `TP=2` (`c=1, 2`, 82/82 P2P AllReduces fused)
+  - Long-context (`ctx=2048`) Agent FP8 decode (`c=1, 4, 8, 16`: `928/928` tokens exact) and FP8 + MTP3 (`c=1, 2, 4`: `224/224` tokens exact)
+
+### Roofline Note
+Single-GPU BF16 `c=1` reads ~5.54 GB of weights/token and is largely HBM3-bandwidth-bound on H20 (`-2.8%` E2E / `-18.3%` GPU kernel time despite 8× fewer launches). Cross-layer persistent fusion shines brightest in the regimes typical of low-latency Agent serving: **FP8 decode (`-38.8%`)**, **FP8 + MTP3 (`-26.5%`)**, and **multi-GPU TP + MTP3 (`-19.7%` even in BF16 with 82/82 P2P AllReduces fused)**.
 
 | Precision / Mode | Concurrency | Stock Pure Decode TPOT | **SM90 `--monokernel` TPOT** | Delta | Kernels / Step (`c=1`) |
 |---|---|---:|---:|---:|---|

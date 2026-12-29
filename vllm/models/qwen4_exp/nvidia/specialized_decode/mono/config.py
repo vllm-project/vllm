@@ -34,9 +34,9 @@ THREADS = 512
 WARPS = THREADS // 32  # 16
 
 # Supported low-latency decode / MTP verify batch bounds
-MAX_R = 8
+MAX_R = 16
 MAX_L = 4
-MAX_T = 8  # Pure decode up to 8 seqs or MTP3 up to 2 seqs
+MAX_T = 16  # Pure decode up to 16 seqs or MTP3 up to 4 seqs
 
 # Hardware deadline guard (nanoseconds) so a bug can never hang the GPU
 DEFAULT_DEADLINE_NS = 5_000_000_000  # 5 seconds

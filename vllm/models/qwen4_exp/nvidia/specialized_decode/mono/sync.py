@@ -32,15 +32,15 @@ SYNC_STATE_U64S = 4
 #   [0..127]    : uint64[0] = monotonic sys-scope release generation
 #                 uint64[1] = p2p error flag
 #                 uint64[2] = p2p deadline_ns
-#   [128..]     : 4 ring-buffered payload slots of 65,536 bytes each (slot = gen & 3)
-#                 (65,536 B holds up to MAX_T=8 x HIDDEN=2048 x 4B FP32)
+#   [128..]     : 4 ring-buffered payload slots of 131,072 bytes each (slot = gen & 3)
+#                 (131,072 B holds up to MAX_T=16 x HIDDEN=2048 x 4B FP32)
 P2P_FLAG_OFF = 0
 P2P_ERROR_OFF = 8
 P2P_DEADLINE_OFF = 16
 P2P_PAYLOAD_OFF = 128
-P2P_SLOT_BYTES = 65536
+P2P_SLOT_BYTES = 131072
 P2P_NUM_SLOTS = 4
-P2P_TOTAL_BYTES = P2P_PAYLOAD_OFF + P2P_NUM_SLOTS * P2P_SLOT_BYTES  # 262,272 bytes
+P2P_TOTAL_BYTES = P2P_PAYLOAD_OFF + P2P_NUM_SLOTS * P2P_SLOT_BYTES  # 524,416 bytes
 
 
 # ---------------------------------------------------------------------------

@@ -80,7 +80,7 @@ def test_split_plan_qwen4_35b_40_layers():
     assert specs_ple1[-1].final_mix
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4, 8])
+@pytest.mark.parametrize("num_tokens", [1, 4, 8, 16])
 def test_sm90_hc_stage_parity(num_tokens: int):
     _require_sm90_cutedsl()
     import cutlass
@@ -218,7 +218,8 @@ def test_sm90_hc_stage_parity(num_tokens: int):
 
 
 @pytest.mark.parametrize(
-    "num_tokens,tp_size", [(1, 1), (4, 1), (1, 2), (4, 2), (1, 4), (4, 4), (1, 8)]
+    "num_tokens,tp_size",
+    [(1, 1), (4, 1), (16, 1), (1, 2), (4, 2), (1, 4), (4, 4), (1, 8), (16, 8)],
 )
 def test_sm90_moe_stage_parity(num_tokens: int, tp_size: int):
     _require_sm90_cutedsl()
@@ -376,7 +377,16 @@ def test_sm90_moe_stage_parity(num_tokens: int, tp_size: int):
 
 @pytest.mark.parametrize(
     "nreq,ntok,tp_size",
-    [(1, 1, 1), (4, 1, 1), (1, 4, 1), (1, 1, 2), (4, 1, 2), (1, 1, 4), (4, 1, 8)],
+    [
+        (1, 1, 1),
+        (4, 1, 1),
+        (1, 4, 1),
+        (4, 4, 1),
+        (1, 1, 2),
+        (4, 1, 2),
+        (1, 1, 4),
+        (4, 1, 8),
+    ],
 )
 def test_sm90_gdn_stage_parity(nreq: int, ntok: int, tp_size: int):
     _require_sm90_cutedsl()
@@ -673,6 +683,7 @@ def _dequant_fp8(
     [
         (1, 1, 1),
         (1, 4, 1),
+        (1, 16, 1),
         (1, 1, 2),
         (1, 4, 4),
         (1, 1, 8),
@@ -681,6 +692,7 @@ def _dequant_fp8(
         (2, 1, 2),
         (2, 4, 4),
         (2, 4, 8),
+        (2, 16, 8),
     ],
 )
 def test_sm90_moe_stage_fp8_parity(fp8_mode: int, num_tokens: int, tp_size: int):
@@ -901,12 +913,14 @@ def test_sm90_moe_stage_fp8_parity(fp8_mode: int, num_tokens: int, tp_size: int)
     [
         (1, 1, 1, 1),
         (1, 1, 4, 1),
+        (1, 4, 4, 1),
         (1, 1, 1, 4),
         (1, 1, 4, 8),
         (2, 1, 1, 1),
         (2, 1, 4, 1),
         (2, 1, 1, 4),
         (2, 1, 4, 8),
+        (2, 4, 4, 4),
     ],
 )
 def test_sm90_gdn_stage_fp8_parity(fp8_mode: int, nreq: int, ntok: int, tp_size: int):
@@ -1199,14 +1213,17 @@ def test_sm90_gdn_stage_fp8_parity(fp8_mode: int, nreq: int, ntok: int, tp_size:
     [
         (0, 1, 9856),
         (0, 4, 9856),
+        (0, 16, 9856),
         (0, 1, 5248),
         (0, 4, 3200),
         (0, 1, 2176),
         (1, 1, 9856),
         (1, 4, 5248),
+        (1, 16, 5248),
         (2, 1, 9856),
         (2, 4, 3200),
         (2, 4, 2176),
+        (2, 16, 2176),
     ],
 )
 def test_sm90_qsa_qkv_proj_parity(fp8_mode: int, num_tokens: int, qkv_dim: int):
