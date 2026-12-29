@@ -152,6 +152,28 @@ def test_only_creator_unlinks_file_on_cleanup():
     assert not os.path.exists(path), "creator cleanup must unlink the file"
 
 
+def test_cleanup_keeps_a_newer_region_at_the_same_path():
+    """A creator whose file name is already gone must not remove the file that
+    now uses the path."""
+    instance_id = str(uuid.uuid4())
+    regions = []
+    try:
+        for _ in range(2):
+            regions.append(
+                ECSharedRegion(engine_id=instance_id, num_blocks=4, block_size_bytes=64)
+            )
+        creator, joined = regions
+        joined.unlink()
+        newer = ECSharedRegion(engine_id=instance_id, num_blocks=4, block_size_bytes=64)
+        regions.append(newer)
+
+        creator.cleanup()
+        assert os.path.exists(newer._mmap_path)
+    finally:
+        for region in regions:
+            region.cleanup()
+
+
 # ── _wait_for_file_size ──────────────────────────────────────────────────────
 
 

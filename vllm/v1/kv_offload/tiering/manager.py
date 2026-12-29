@@ -31,9 +31,6 @@ from typing import Any, NamedTuple
 import numpy as np
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CommittedHits,
@@ -56,6 +53,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -104,6 +102,12 @@ class PendingPromotion:
     positions: dict[OffloadKey, int] = field(default_factory=dict)
 
 
+class _PendingCommit(NamedTuple):
+    keys: tuple[OffloadKey, ...]
+    unlanded: tuple[OffloadKey, ...]
+    invalidation_epoch: int
+
+
 @dataclass(slots=True)
 class RequestState:
     # Context from the request's latest manager call, forwarded on the calls
@@ -120,6 +124,7 @@ class RequestState:
     # Pins held on readable chunks of the committed plan: taken by the commit,
     # or by its promotion as it claims primary slots, and as each key lands.
     commit_pins: set[OffloadKey] = field(default_factory=set)
+    pending_commit: _PendingCommit | None = None
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
@@ -787,6 +792,7 @@ class TieringOffloadingManager(OffloadingManager):
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
             for key in (*failed_keys, *skipped_keys):
                 if state.plan_sources.get(key) == source:
+                    state.pending_commit = None
                     if key in skipped_keys or key in state.commit_pins:
                         # A host hit: another store lands it in the primary tier.
                         state.plan_sources[key] = CacheHitSource.HOST
@@ -1156,6 +1162,8 @@ class TieringOffloadingManager(OffloadingManager):
         blocks are allocated; an unscheduled request's pins are released at
         the end of the step. A repeat call reconciles the plan, promotes a key
         evicted since, or else re-pins readable keys; an empty set releases it.
+        A repeat call for the same set rechecks only its unlanded keys and
+        returns the recorded plan while all of them are still pending.
 
         Args:
             keys: Every key the load will read.
@@ -1170,6 +1178,19 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
+        waiting = state.pending_commit
+        if (
+            waiting is not None
+            and self.primary_tier.invalidation_epoch == waiting.invalidation_epoch
+            and tuple(keys) == waiting.keys
+            and len(positions) == len(keys)
+            and all(
+                result is LookupResult.HIT_PENDING
+                for result in self._lookup_primary(waiting.unlanded, req_context)
+            )
+        ):
+            return CommittedHits(state.plan_sources.copy(), readable=False)
+        state.pending_commit = None
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
@@ -1221,6 +1242,12 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
         if not to_promote:
             self._pin_hits(state, to_pin)
+            if len(state.commit_pins) < len(wanted):
+                state.pending_commit = _PendingCommit(
+                    tuple(keys),
+                    tuple(key for key in wanted if key not in state.commit_pins),
+                    self.primary_tier.invalidation_epoch,
+                )
         return CommittedHits(
             {key: state.plan_sources[key] for key in wanted},
             readable=len(state.commit_pins) == len(wanted),
@@ -1257,6 +1284,7 @@ class TieringOffloadingManager(OffloadingManager):
         to_release = [key for key in dict.fromkeys(keys) if key in state.commit_pins]
         if not to_release:
             return
+        state.pending_commit = None
         state.commit_pins.difference_update(to_release)
         # Drops the one reference `_pin_hits`'s prepare_read took per key.
         self.primary_tier.complete_load(to_release, state.req_context)
@@ -1279,6 +1307,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+            state.pending_commit = None
         self._drop_unshared_queued_promotions(req_id)
 
     def _promotion_req_state(
@@ -1541,6 +1570,20 @@ class TieringOffloadingManager(OffloadingManager):
         unpinned = (k for k in state.plan_sources if k not in state.commit_pins)
         return has_pending([next(unpinned)]) or has_pending(list(unpinned))
 
+    def _lookup_primary(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        """Look up `keys` in the primary tier. A queued promotion claims its
+        primary slot when it materializes, so its key is a pending hit."""
+        return [
+            LookupResult.HIT_PENDING
+            if result is LookupResult.MISS and key in self._inflight_promotion_keys
+            else result
+            for key, result in zip(
+                keys, self.primary_tier.lookup(keys, req_context), strict=True
+            )
+        ]
+
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
@@ -1575,18 +1618,12 @@ class TieringOffloadingManager(OffloadingManager):
         """
         if not keys:
             return zip((), (), (), strict=True)
-        results = list(self.primary_tier.lookup(keys, req_context))
+        results = self._lookup_primary(keys, req_context)
         sources: list[int | None] = [None] * len(keys)
-        unresolved: list[int] = []
-        for idx, result in enumerate(results):
-            if result is not LookupResult.MISS:
-                continue
-            if keys[idx] in self._inflight_promotion_keys:
-                results[idx] = LookupResult.HIT_PENDING
-            elif promote and not self._promotions_held:
-                unresolved.append(idx)
-
-        if unresolved:
+        if promote and not self._promotions_held and LookupResult.MISS in results:
+            unresolved = [
+                idx for idx, result in enumerate(results) if result is LookupResult.MISS
+            ]
             self._lookup_secondary(
                 keys,
                 req_context,
@@ -2366,6 +2403,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._issued_lookups.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
+            state.pending_commit = None
             state.commit_pins.clear()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
@@ -2397,7 +2435,7 @@ class TieringOffloadingManager(OffloadingManager):
     def on_reset_flushed(self) -> None:
         self._promotions_held = False
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.primary_tier.get_stats()
 
         if stats is not None and stats.is_empty():
