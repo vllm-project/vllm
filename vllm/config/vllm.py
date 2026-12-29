@@ -1472,15 +1472,19 @@ class VllmConfig:
                 "Nonnegative hidden_state_layer_ids are incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        # DCP shards only the KV cache: every DCP rank routes the full batch, and
-        # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which capture cannot restore.
         if self.parallel_config.prefill_context_parallel_size > 1:
-            raise ValueError(
-                "AuxOutput Connector is incompatible with "
-                "prefill context parallelism (PCP > 1): auxiliary capture "
-                "does not gather PCP-sharded token rows."
-            )
+            if self.aux_output_config.aux_fields:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "prefill context parallelism (PCP > 1): auxiliary field "
+                    "capture does not gather PCP-sharded token rows."
+                )
+            if self.parallel_config.distributed_executor_backend == "external_launcher":
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "external_launcher and prefill context parallelism "
+                    "(PCP > 1)."
+                )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
@@ -1918,25 +1922,18 @@ class VllmConfig:
         self._verify_trace_replay_config()
         self._verify_prefill_hold()
 
-        # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
             self.kv_transfer_config is not None
             and self.kv_transfer_config.has_connector("NixlPullConnector")
+            and self.model_config is not None
         ):
-            dcp_size = self.parallel_config.decode_context_parallel_size
-            transfer_tp_size = max(
-                self.parallel_config.tensor_parallel_size,
-                self.parallel_config.prefill_context_parallel_size,
+            assert (
+                self.model_config.use_mla
+                or self.parallel_config.decode_context_parallel_size == 1
+            ), (
+                "PD with decode_context_parallel_size > 1 is only "
+                "supported for MLA models."
             )
-            assert dcp_size in (1, transfer_tp_size), (
-                f"decode_context_parallel_size={dcp_size} must be 1 or equal "
-                f"to the NIXL transfer parallel size={transfer_tp_size}."
-            )
-            if self.model_config is not None:
-                assert self.model_config.use_mla or dcp_size == 1, (
-                    "PD with decode_context_parallel_size > 1 is only "
-                    "supported for MLA models."
-                )
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
