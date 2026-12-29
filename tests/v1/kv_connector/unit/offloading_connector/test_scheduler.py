@@ -88,6 +88,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     state as state_module,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.manager_session import (  # noqa: E501
+    ManagerSession,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
     OffloadingConnectorScheduler,
     _create_req_context,
@@ -2812,7 +2815,7 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
         assert req_status.load_sources
         assert not primary.is_evictable(keys[1])
-        scheduler._release_step()
+        scheduler._session.close_step()
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
         manager.complete_store(keys[:1], [16], producer, trigger=trigger, success=False)
@@ -2820,14 +2823,14 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         assert req_status.load_sources == {}
         assert req_status.partial_tail_boundary is None
         assert primary.is_evictable(keys[1])
-        scheduler._release_step()
+        scheduler._session.close_step()
 
         manager.on_schedule_end(_NO_LIVE_PLANS)
         manager.complete_store(keys[2:], [48], producer, trigger=trigger, success=True)
         assert primary.is_evictable(keys[2])
         manager.on_request_finished(producer)
     finally:
-        scheduler._release_step()
+        scheduler._session.close_step()
         manager.shutdown()
 
 
@@ -2841,19 +2844,19 @@ def test_waiting_plan_is_committed_again_without_lookups(tmp_path):
     try:
         manager.complete_store(keys[:2], [16, 32], env.producer, trigger=trigger)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        scheduler._release_step()
+        scheduler._session.close_step()
         manager.on_schedule_end(_NO_LIVE_PLANS)
 
         with patch.object(manager, "lookup", wraps=manager.lookup) as lookup:
             assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-            scheduler._release_step()
+            scheduler._session.close_step()
             manager.on_schedule_end(_NO_LIVE_PLANS)
             lookup.assert_not_called()
 
         manager.complete_store(keys[2:], [48], env.producer, trigger=trigger)
         assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
     finally:
-        scheduler._release_step()
+        scheduler._session.close_step()
         manager.shutdown()
 
 
@@ -2869,14 +2872,14 @@ def test_plan_readable_after_waiting_picks_up_a_longer_hit(tmp_path):
             keys[2:], [48], env.producer, trigger=trigger, success=False
         )
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        scheduler._release_step()
+        scheduler._session.close_step()
         manager.on_schedule_end(_NO_LIVE_PLANS)
 
         assert manager.prepare_store(keys[2:], [48], env.producer, trigger=trigger)
         manager.complete_store(keys[1:], [32, 48], env.producer, trigger=trigger)
         assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
     finally:
-        scheduler._release_step()
+        scheduler._session.close_step()
         manager.shutdown()
 
 
@@ -2904,7 +2907,7 @@ def test_plan_readable_after_a_failed_store_reports_only_stored_chunks(tmp_path)
     try:
         assert manager.prepare_store(keys, [16, 32, 48], producer, trigger=trigger)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        scheduler._release_step()
+        scheduler._session.close_step()
 
         manager.complete_store(keys[1:2], producer, trigger=trigger, success=False)
         manager.complete_store(keys[::2], producer, trigger=trigger)
@@ -2912,12 +2915,12 @@ def test_plan_readable_after_a_failed_store_reports_only_stored_chunks(tmp_path)
         # The failed chunk is probed on disk before the walk can settle.
         while (hit := scheduler.get_num_new_matched_tokens(request, 0)[0]) is None:
             assert time.monotonic() < deadline, "disk lookup did not resolve"
-            scheduler._release_step()
+            scheduler._session.close_step()
             manager.on_schedule_end(_NO_LIVE_PLANS)
             time.sleep(0.01)
         assert hit == 16
     finally:
-        scheduler._release_step()
+        scheduler._session.close_step()
         manager.shutdown()
 
 
@@ -5265,8 +5268,6 @@ def test_step_releases_the_manager_before_the_model_runs(request_runner):
     runner.new_request(token_ids=[1] * 4)
     runner.run(decoded_tokens=[EOS_TOKEN_ID])
 
-    scheduler = runner.connector_scheduler
-    assert scheduler._step_region is None
     lock = runner.manager.lock
     assert lock.__enter__.call_count > 0
     assert lock.__enter__.call_count == lock.__exit__.call_count
@@ -6741,8 +6742,8 @@ def test_windowed_chunk_events_match_across_restore(
             )
         ],
     )
-    runner.connector_scheduler.manager = CPUOffloadingManager(
-        num_chunks=2, enable_events=True
+    runner.connector_scheduler._session = ManagerSession(
+        CPUOffloadingManager(num_chunks=2, enable_events=True)
     )
     publisher = MagicMock()
     runner.scheduler.kv_event_publisher = publisher
@@ -6943,7 +6944,7 @@ def _make_scheduler_with_lookup(
     _as_mock(manager.lookup).side_effect = _as_batched(lookup)
 
     scheduler = object.__new__(OffloadingConnectorScheduler)
-    scheduler.manager = manager
+    scheduler._session = ManagerSession(manager)
     scheduler._events_tracker = MagicMock()
     return scheduler
 
@@ -7346,7 +7347,7 @@ def test_swa_load_does_not_wait_for_unusable_pending_suffix(
     )
     sched = runner.connector_scheduler
     manager = CPUOffloadingManager(num_chunks=16)
-    sched.manager = manager
+    sched._session = ManagerSession(manager)
     sched._store_handlers[StoreTrigger.ON_COMPUTE] = OnComputeStoreHandler(
         sched.config, sched._events_tracker
     )
@@ -9099,8 +9100,9 @@ def test_pending_transfer_defers_prefix_lookup():
     looking up offloaded chunks and later asserting when a load is queued while
     the store job is still tracked.
     """
+    manager = MagicMock(spec=OffloadingManager)
     scheduler = object.__new__(OffloadingConnectorScheduler)
-    scheduler.manager = MagicMock(spec=OffloadingManager)
+    scheduler._session = ManagerSession(manager)
 
     request = SimpleNamespace(request_id="req-0")
     group_state = SimpleNamespace(block_ids=[1, 2, 3])
@@ -9907,7 +9909,7 @@ def test_shared_sliding_window_block_survives_delayed_store(
     # itself must not be treated as a write.
     assert runner.scheduler.needs_kv_cache_zeroing is False
     manager = CPUOffloadingManager(num_chunks=8)
-    runner.connector_scheduler.manager = manager
+    runner.connector_scheduler._session = ManagerSession(manager)
     prompt_length = 12 if blocks_per_chunk == 1 else 16
     runner.new_request(token_ids=list(range(prompt_length)))
     state = runner.connector_scheduler._req_status["0"]
@@ -10285,7 +10287,7 @@ def test_reset_cache_before_binding_the_kv_cache_manager(
     # A real CPU manager holding one stored chunk shows whether the reset
     # evicted it.
     manager = CPUOffloadingManager(num_chunks=4)
-    connector.connector_scheduler.manager = manager
+    connector.connector_scheduler._session = ManagerSession(manager)
     key = make_offload_key(b"\x00", 0)
     req_context = ReqContext("r")
     manager.prepare_store([key], [16], req_context, trigger=StoreTrigger.ON_COMPUTE)
@@ -12618,7 +12620,7 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     assert req_status.num_offload_hit_tokens == 2 * tokens_per_chunk
 
     # The reset evicts every chunk, including the ones the lookup confirmed.
-    runner.connector_scheduler._release_step()
+    runner.connector_scheduler._session.close_step()
     runner.connector_scheduler.reset_cache()
     assert req_status.num_offload_hit_tokens == 0
 

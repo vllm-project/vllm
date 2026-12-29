@@ -12,8 +12,8 @@ vLLM core
   Scheduler ─ KVCacheManager ─ BlockPool
         │  KVConnectorBase_V1 (scheduler hooks / worker hooks)
 Connector adapter
-  OffloadingConnector ─ scheduler/ (scheduler, state, events, store triggers),
-                        worker, config, metrics
+  OffloadingConnector ─ scheduler/ (scheduler, manager session, state, events,
+                        store triggers), worker, config, metrics
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
@@ -35,6 +35,7 @@ Native offload core
 | `KVConnectorBase_V1` | The two-role contract: scheduler-side planning and worker-side transfer hooks. | Any concrete policy or backend. |
 | `OffloadingConnector` | The v1 facade: builds an `OffloadingSpec` and owns the scheduler/worker halves. | Policy, transfer mechanics, tiering. |
 | `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
+| `ManagerSession` | The manager lock's step region and the manager's pending flag, events and stats until they are handed out. | Requests, jobs, lookup and store policy. |
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |

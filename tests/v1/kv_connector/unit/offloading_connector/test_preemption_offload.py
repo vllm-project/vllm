@@ -22,6 +22,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.manager_session import (  # noqa: E501
+    ManagerSession,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
@@ -77,7 +80,7 @@ def _attach_cpu_manager(
     runner: RequestRunner, *, num_chunks: int = 32
 ) -> _RecordingCPUManager:
     manager = _RecordingCPUManager(num_chunks=num_chunks)
-    runner.connector_scheduler.manager = manager
+    runner.connector_scheduler._session = ManagerSession(manager)
     return manager
 
 
@@ -728,7 +731,7 @@ def _setup_two_req_preemption(
     if manager is None:
         manager = _attach_cpu_manager(runner, num_chunks=num_chunks)
     else:
-        runner.connector_scheduler.manager = manager
+        runner.connector_scheduler._session = ManagerSession(manager)
     sched = runner.scheduler
     conn = runner.connector_scheduler
 
