@@ -281,3 +281,62 @@ def test_packed_qk_rope_correctness(
     torch.testing.assert_close(xqkv[:, 1], xk_ref, atol=k_atol, rtol=0)
     # V is never read or written by the kernel, so it stays exact.
     torch.testing.assert_close(xqkv[:, 2], xv, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only test.")
+@torch.inference_mode()
+def test_packed_qk_rope_int64_row_offset():
+    """Rows past `2**31 // (3 * num_heads * head_dim)` require int64 offsets."""
+    from vllm.model_executor.layers.rotary_embedding.packed_qk_rope import (
+        packed_qk_rope_,
+    )
+
+    num_heads, head_dim = 12, 128
+    row_stride = 3 * num_heads * head_dim
+    boundary = 2**31 // row_stride
+    num_tokens = boundary + 10  # not a multiple of BLOCK_M (4)
+    # xqkv (bf16) plus freqs_cis (complex64) and its polar creation temporaries.
+    need = num_tokens * (row_stride * 2 + (head_dim // 2) * 16)
+    free, _ = torch.accelerator.get_memory_info()
+    if free < need + (1 << 30):
+        pytest.skip("not enough free device memory")
+
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    angles = (
+        torch.rand(num_tokens, head_dim // 2, device="cuda", generator=rng) * torch.pi
+    )
+    freqs_cis = torch.polar(torch.ones_like(angles), angles)
+    xqkv = torch.randn(
+        num_tokens,
+        3,
+        num_heads,
+        head_dim,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=rng,
+    )
+
+    rows = torch.tensor(
+        [
+            0,
+            boundary - 1,
+            boundary,
+            boundary + 1,
+            boundary + 2,
+            num_tokens - 2,
+            num_tokens - 1,
+        ],
+        device="cuda",
+    )
+    xqkv_ref = xqkv[rows].clone()
+    xv_ref = xqkv_ref[:, 2].clone()
+    freqs_ref = freqs_cis[rows].clone()
+    packed_qk_rope_(xqkv_ref, freqs_ref)
+
+    packed_qk_rope_(xqkv, freqs_cis)
+
+    # Same kernel and compute order; selected rows differ only in offset.
+    torch.testing.assert_close(xqkv[rows, 0], xqkv_ref[:, 0], atol=0, rtol=0)
+    torch.testing.assert_close(xqkv[rows, 1], xqkv_ref[:, 1], atol=0, rtol=0)
+    # V is never read or written by the kernel, so it stays exact.
+    torch.testing.assert_close(xqkv[rows, 2], xv_ref, atol=0, rtol=0)
