@@ -137,7 +137,7 @@ def test_schema_coercion_keeps_streamed_arguments_complete(tokenizer, args, expe
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        ('{"path":"a.py","x":5', {"path": "a.py", "x": 5}),
+        ('{"path":"a.py","x":5', {"path": "a.py"}),
         ('{"path":"a.py","x":', {"path": "a.py"}),
         ('{"path":"a.py","x', {"path": "a.py"}),
         ('{"x":5,"path":"a.', {"x": 5, "path": "a."}),

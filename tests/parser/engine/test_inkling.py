@@ -741,16 +741,17 @@ class TestStreaming:
 class TestTruncatedArgsFlush:
     """Generation that stops inside the args object must still stream valid JSON.
 
-    A dangling key, separator, partial literal or partial escape is dropped, and
-    the span is closed after its last complete value.
+    A dangling key, separator, partial literal, partial escape or number that ends
+    at the cut is dropped, and the span is closed after its last complete value.
     """
 
     @pytest.mark.parametrize(
         "args, expected",
         [
-            ('{"s": "hello", "n": 4', {"s": "hello", "n": 4}),
+            ('{"s": "hello", "n": 4', {"s": "hello"}),
+            ('{"s": "hello", "n": 4 ', {"s": "hello", "n": 4}),
             ('{"s": "hello", "n": ', {"s": "hello"}),
-            ('{"s": "hello", "xs": [1, 2', {"s": "hello", "xs": [1, 2]}),
+            ('{"s": "hello", "xs": [1, 2', {"s": "hello", "xs": [1]}),
             ('{"s": "hello", "n', {"s": "hello"}),
             ('{"s": "hello", "n"', {"s": "hello"}),
             ('{"s": "hello", ', {"s": "hello"}),
@@ -766,6 +767,7 @@ class TestTruncatedArgsFlush:
         ],
         ids=[
             "number",
+            "finished_number",
             "separator",
             "array",
             "key",

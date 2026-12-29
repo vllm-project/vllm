@@ -1922,8 +1922,12 @@ class TestCloseTruncatedJson:
             ('{"a": "x', '{"a": "x"}'),
             ('{"a": [', '{"a": []}'),
             ('{"a": {"b": "x', '{"a": {"b": "x"}}'),
-            ('{"a": [{"b": 1}, {"b": 2', '{"a": [{"b": 1}, {"b": 2}]}'),
-            ('{"a": "x", "n": 4', '{"a": "x", "n": 4}'),
+            ('{"a": [{"b": 1}, {"b": true', '{"a": [{"b": 1}, {"b": true}]}'),
+            # A number that ends at the cut may be missing digits.
+            ('{"a": "x", "n": 4', '{"a": "x"}'),
+            ('{"a": [{"b": 1}, {"b": 2', '{"a": [{"b": 1}, {}]}'),
+            ('{"a": [1, 2', '{"a": [1]}'),
+            ('{"a": "x", "n": 4\n', '{"a": "x", "n": 4\n}'),
             # A key without a value is dropped with its separator, at any depth.
             ('{"count": ', "{}"),
             ('{"a": "x", "b": ', '{"a": "x"}'),

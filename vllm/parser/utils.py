@@ -125,8 +125,9 @@ def close_truncated_json(text: str) -> str | None:
 
     Completed values are kept, and so is the text of an open string value. A
     trailing key without a value, a separator, and a partial literal or escape
-    are dropped, so nothing is invented. Returns `None` when *text* is not cut
-    off, or when it does not parse even after closing.
+    are dropped, and so is a number that ends at the cut: `12` may be the start
+    of `1200`. Returns `None` when *text* is not cut off, or when it does not
+    parse even after closing.
     """
     try:
         json.loads(text)
@@ -169,7 +170,9 @@ def close_truncated_json(text: str) -> str | None:
         return None
     if in_string and is_value:
         cut = partial_escape_start(text)
-    elif scalar >= 0:
+    elif scalar >= 0 and (
+        text[-1] in _JSON_WS or text[scalar:] in ("true", "false", "null")
+    ):
         try:
             json.loads(text[scalar:])
             cut = len(text)
