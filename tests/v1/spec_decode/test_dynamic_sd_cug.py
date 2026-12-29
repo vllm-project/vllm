@@ -422,6 +422,10 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
     )
     manager._graphs_captured = True
 
+    # The larger width must stop at its tier's upper bound.
+    assert query_lens == {5: 31, 4: 128}
+    assert manager.dispatch(32, 32 * 5, 5, 0).cg_mode == CUDAGraphMode.PIECEWISE
+
     for max_query_len in range(1, max_decode_query_len + 1):
         # A query length's batches have at most its schedule tier's requests.
         for num_reqs in range(1, query_lens.get(max_query_len, max_num_seqs) + 1):
