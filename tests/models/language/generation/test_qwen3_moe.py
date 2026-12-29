@@ -7,8 +7,10 @@ from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 
 @pytest.mark.core_model
-@pytest.mark.parametrize("attention_bias", [False, True])
-def test_qwen3_moe_attention_output_bias(tmp_path, vllm_runner, attention_bias):
+@pytest.mark.parametrize("bias_case", ["disabled", "present", "missing"])
+def test_qwen3_moe_attention_output_bias(
+    tmp_path, vllm_runner, bias_case, monkeypatch, request
+):
     config = Qwen3MoeConfig(
         vocab_size=32,
         hidden_size=128,
@@ -19,7 +21,7 @@ def test_qwen3_moe_attention_output_bias(tmp_path, vllm_runner, attention_bias):
         num_experts=2,
         num_experts_per_tok=1,
         moe_intermediate_size=128,
-        attention_bias=attention_bias,
+        attention_bias=bias_case != "disabled",
     )
     model = Qwen3MoeForCausalLM(config)
     # The residual selects token 2. Only o_proj.bias can flip it to token 3.
@@ -30,9 +32,21 @@ def test_qwen3_moe_attention_output_bias(tmp_path, vllm_runner, attention_bias):
         model.model.norm.weight.fill_(1)
         model.lm_head.weight[2, 0] = 1
         model.lm_head.weight[3, 1] = 1
-        if attention_bias:
+        if bias_case == "present":
             model.model.layers[0].self_attn.o_proj.bias[1] = 2
+        elif bias_case == "missing":
+            model.model.layers[0].self_attn.o_proj.bias = None
     model.save_pretrained(tmp_path)
+
+    if bias_case == "missing":
+        # Fill uninitialized memory with NaNs even if the allocator returns zeros.
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        monkeypatch.setattr(
+            torch.utils.deterministic, "fill_uninitialized_memory", True
+        )
+        mode = torch.get_deterministic_debug_mode()
+        request.addfinalizer(lambda: torch.set_deterministic_debug_mode(mode))
+        torch.set_deterministic_debug_mode("warn")
 
     with vllm_runner(
         str(tmp_path),
@@ -45,4 +59,4 @@ def test_qwen3_moe_attention_output_bias(tmp_path, vllm_runner, attention_bias):
         kv_cache_memory_bytes=16 << 20,
     ) as runner:
         tokens, _ = runner.generate_greedy([[1]], max_tokens=1)[0]
-    assert tokens[-1] == (3 if attention_bias else 2)
+    assert tokens[-1] == (3 if bias_case == "present" else 2)
