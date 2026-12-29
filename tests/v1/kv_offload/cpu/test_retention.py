@@ -528,6 +528,25 @@ def test_lease_stats_forget_the_oldest_expired_leases(
     assert _lease_stats(mgr) == ([2.0, 1.0], 3)
 
 
+def test_lease_stats_keep_a_lease_that_was_granted_again(
+    clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(retention_module, "MAX_LEASES", 2)
+    mgr = CPUOffloadingManager(num_chunks=3)
+    # Two requests of session 1 overlap. The second one ends after session 2.
+    second = _ctx(_act("cpu.retain", lease_id="session 1", ttl_s=1.0))
+    mgr.on_new_request(second)
+    _store(mgr, [_key(1)], retain="session 1", ttl_s=1.0)
+    clock.advance(0.25)
+    _store(mgr, [_key(2)], retain="session 2", ttl_s=1.0)
+    clock.advance(0.25)
+    mgr.on_request_finished(second)
+    clock.advance(2.0)
+    _store(mgr, [_key(3)], retain="session 3", ttl_s=1.0)
+    _send(mgr, *(_act("cpu.retain", lease_id=f"session {n}") for n in (1, 2)))
+    assert _lease_stats(mgr) == ([2.0], 2)
+
+
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_retained_evicted_last_and_still_evictable(
     clock: _FakeClock, policy: str

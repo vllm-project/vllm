@@ -303,6 +303,7 @@ class RetentionLeases:
         for lease_id in pending.ttls:
             if lease_id in self._leases:
                 self._last_grants[lease_id] = now
+                self._last_grants.move_to_end(lease_id)
         while len(self._last_grants) > MAX_LEASES:
             self._last_grants.popitem(last=False)
         return HintKeyOutcomes(
