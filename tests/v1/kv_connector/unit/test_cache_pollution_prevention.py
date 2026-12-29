@@ -92,18 +92,9 @@ def test_invalid_blocks_evicted_prevents_cache_pollution(
     invalid_block_id = req_block_ids[invalid_block_idx]
     invalid_block_ids = {invalid_block_id}
 
-    # get the block object to verify eviction later
-    block = fail_scheduler.kv_cache_manager.block_pool.blocks[invalid_block_id]
-
-    # cache the blocks to simulate they've been computed and cached
-    # (in real scenario blocks would be cached after compute)
-    fail_scheduler.kv_cache_manager.cache_blocks(request1, num_external_computed_tokens)
-
-    # verify block has a hash (is cached) before reporting invalid blocks
-    assert block.block_hash is not None, (
-        f"block {invalid_block_id} should be cached (have a hash) before "
-        f"eviction test, but hash is None"
-    )
+    manager = fail_scheduler.kv_cache_manager
+    manager.cache_blocks(request1, num_external_computed_tokens)
+    assert manager.get_block_hash_info(invalid_block_id).block_hash is not None
 
     # report invalid blocks
     model_runner_output = create_model_runner_output(
@@ -117,45 +108,18 @@ def test_invalid_blocks_evicted_prevents_cache_pollution(
     # verify request finished with error (fail policy)
     assert request1.status == RequestStatus.FINISHED_ERROR
 
-    # critical assertion: invalid block and all subsequent blocks should be evicted
-    # all blocks from invalid_block_idx onwards become invalid since they were
-    # computed based on the failed block
-    for idx in range(invalid_block_idx, len(req_block_ids)):
-        block_id = req_block_ids[idx]
-        block_obj = fail_scheduler.kv_cache_manager.block_pool.blocks[block_id]
-        assert block_obj.block_hash is None, (
-            f"block {block_id} at index {idx} should have been evicted "
-            f"(hash reset to None), but hash is {block_obj.block_hash}. "
-            f"All blocks from index {invalid_block_idx} onwards should be evicted "
-            f"since they depend on the invalid block at index {invalid_block_idx}."
-        )
+    # A failed block invalidates the suffix computed from it. Check both
+    # the physical slots and prefix lookups for the original request.
+    for idx, block_id in enumerate(req_block_ids):
+        info = manager.get_block_hash_info(block_id)
+        assert (info.block_hash is not None) == (idx < invalid_block_idx)
+        if idx < len(request1.block_hashes):
+            cached_id = manager.get_cached_block_id(request1.block_hashes[idx], 0)
+            assert cached_id == (block_id if idx < invalid_block_idx else None)
 
-    # verify cache contains exactly the valid blocks (before first affected block)
-    # and none of the invalid blocks (from first affected block onwards)
-
-    # valid blocks: all blocks before invalid_block_idx should be cached
-    for idx in range(invalid_block_idx):
-        block_id = req_block_ids[idx]
-        block_obj = fail_scheduler.kv_cache_manager.block_pool.blocks[block_id]
-        assert block_obj.block_hash is not None, (
-            f"valid block {block_id} at index {idx} should still be cached "
-            f"(have a hash), but hash is None. Only blocks from index "
-            f"{invalid_block_idx} onwards should be evicted."
-        )
-
-    # invalid blocks: verify they're not in the cached_block_hash_to_block map
-    cached_blocks = (
-        fail_scheduler.kv_cache_manager.block_pool.cached_block_hash_to_block
-    )
-    cached_block_ids = set(cached_blocks._cache.values()).union(
-        *cached_blocks._dup_ids.values()
-    )
-
-    for idx in range(invalid_block_idx, len(req_block_ids)):
-        block_id = req_block_ids[idx]
-        assert block_id not in cached_block_ids, (
-            f"invalid block {block_id} at index {idx} should not be in cache hash table"
-        )
+    # Removing the valid copies must not expose a stale duplicate.
+    manager.evict_blocks(set(req_block_ids[:invalid_block_idx]))
+    assert not any(manager.has_cached_block(h, 0) for h in request1.block_hashes)
 
 
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
@@ -192,8 +156,11 @@ def test_blocks_computed_over_shared_invalid_block_evicted(policy: str):
         new_req.block_ids for new_req in scheduler_output.scheduled_new_reqs
     )
     assert block_ids2[:2] == block_ids1[:2]
-    blocks = scheduler.kv_cache_manager.block_pool.blocks
-    assert all(blocks[block_id].block_hash is not None for block_id in block_ids2)
+    manager = scheduler.kv_cache_manager
+    assert all(
+        manager.get_block_hash_info(block_id).block_hash is not None
+        for block_id in block_ids2
+    )
 
     scheduler.update_from_output(
         scheduler_output,
@@ -202,4 +169,7 @@ def test_blocks_computed_over_shared_invalid_block_evicted(policy: str):
         ),
     )
 
-    assert all(blocks[block_id].block_hash is None for block_id in block_ids2)
+    assert all(
+        manager.get_block_hash_info(block_id).block_hash is None
+        for block_id in block_ids2
+    )
