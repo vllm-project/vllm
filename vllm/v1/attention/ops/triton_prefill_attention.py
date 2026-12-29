@@ -339,7 +339,7 @@ def context_attention_fwd(
     BLOCK = get_block_size(q.dtype)
     if Lk >= 512:
         BLOCK = min(BLOCK, 32)
-    if current_platform.is_cuda():
+    if current_platform.is_cuda() or current_platform.is_xpu():
         BLOCK = _fit_block_to_shared_memory(
             BLOCK, triton.next_power_of_2(Lk), q.element_size()
         )

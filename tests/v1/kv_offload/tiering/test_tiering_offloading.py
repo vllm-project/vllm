@@ -24,13 +24,13 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import make_offloading_config, positions_for
-from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-    _ConnectorMetricName,
+from tests.v1.kv_offload.conftest import (
+    flatten_stats,
+    make_offloading_config,
+    positions_for,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
@@ -66,6 +66,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -440,7 +441,7 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.stats: OffloadingConnectorStats | None = None
+        self.stats: OffloadingStats | None = None
         self.lookup_result = LookupResult.MISS
         self.finished_jobs: list[JobResult] = []
         self.submitted_loads: list[TransferJob] = []
@@ -472,7 +473,7 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         return SecondaryTierRequestContext()
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.stats
         self.stats = None
         return stats
@@ -559,7 +560,7 @@ def test_tiering_manager_aggregates_secondary_stats(manager_lock):
             parent_ctx=parent_ctx,
             tier_type="test_metrics",
         )
-        tier.stats = OffloadingConnectorStats()
+        tier.stats = OffloadingStats()
         tier.stats.increase_counter(tier.MY_TIER_METRIC, value, ("read",))
         tier.stats.set_gauge("active_jobs", value)
         secondary_tiers.append(tier)
@@ -942,8 +943,8 @@ class TestTieringOffloadingManager:
         self, manager_setup, monkeypatch
     ):
         event = OffloadingEvent(to_keys([1]), Medium.CPU, removed=False)
-        stats = OffloadingConnectorStats()
-        stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
+        stats = OffloadingStats()
+        stats.increase_counter(CPUOffloadingMetrics.STORES_SKIPPED)
         monkeypatch.setattr(self.primary_tier, "take_events", lambda: [event])
         monkeypatch.setattr(self.primary_tier, "get_stats", lambda: stats)
 
@@ -951,7 +952,7 @@ class TestTieringOffloadingManager:
 
         assert result.events == [event]
         assert result.stats is not None
-        assert result.stats.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+        assert flatten_stats(result.stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     def test_on_step_end_completes_loads_and_failed_stores(self, manager_setup):
         loaded, failed = to_keys([0]), to_keys([1])
@@ -982,7 +983,7 @@ class TestTieringOffloadingManager:
 
         stats = self.primary_tier.get_stats()
         assert stats is not None
-        assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0
+        assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0
         assert count_hits(self.primary_tier, failed) == 0
 
     def test_take_events_aggregates_tier_owned_events(self, manager_setup, monkeypatch):
@@ -1399,6 +1400,26 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(keys, positions, _CTX) is not None
         assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
 
+    def test_a_key_report_reaches_the_leases_of_the_primary_tier(self, manager_setup):
+        """A lease retains a reported key that is stored after its request."""
+        early, *others = to_keys(range(6))
+        turn = ReqContext(
+            req_id="turn",
+            kv_hints=KvHintsEnvelope(
+                "0.1", "m", [KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "L"})]
+            ),
+        )
+        self._start_request(turn)
+        self.manager.on_request_keys([early], [16], turn)
+        self.manager.on_request_finished(turn)
+
+        self._start_request()
+        for key in (early, *others[:4]):
+            self._write_primary([key])
+        # early is the oldest of the five chunks that fill the primary.
+        result = self.primary_tier.prepare_write(others[4:], {}, _CTX)
+        assert result is not None and result.evicted_keys == others[:1]
+
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
         slot, so another request's commit cannot count the same room."""
@@ -1596,7 +1617,7 @@ class TestTieringOffloadingManager:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -1764,7 +1785,7 @@ class TestTieringOffloadingManager:
     def _reduced_stats(self) -> dict[str, int | float]:
         stats = self.manager.get_stats()
         assert stats is not None
-        return stats.reduce()
+        return flatten_stats(stats)
 
     def _release(self, events: list[threading.Event]) -> None:
         for event in events:
@@ -1928,7 +1949,7 @@ class TestTieringOffloadingManager:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -1972,7 +1993,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end(new_req_ids=[_CTX.req_id])
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
@@ -2002,7 +2023,7 @@ class TestTieringOffloadingManager:
         stats = self.manager.get_stats()
         if stats is not None:
             assert not has_histogram_count(
-                stats.reduce(), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
+                flatten_stats(stats), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
             )
 
     def test_lookup_reports_async_delay_when_deferred_lookup_resolves(
@@ -2024,14 +2045,14 @@ class TestTieringOffloadingManager:
         stats = self.manager.get_stats()
         if stats is not None:
             assert not has_histogram_count(
-                stats.reduce(), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
+                flatten_stats(stats), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
             )
 
         assert self.manager.lookup([chunk], ctx)[0] is LookupResult.HIT_PENDING
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         assert (
             reduced[
                 histogram_count_key(
