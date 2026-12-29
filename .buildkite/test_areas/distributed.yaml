@@ -577,6 +577,7 @@ steps:
   - vllm/config/parallel.py
   - vllm/model_executor/layers/attention/mla_attention.py
   - vllm/v1/attention/ops/dcp.py
+  - vllm/v1/attention/ops/pcp.py
   - vllm/v1/worker/gpu/pcp_manager.py
   - tests/distributed/test_dcp_a2a.py
   - vllm/distributed/

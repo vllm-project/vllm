@@ -8,6 +8,7 @@ Tests cover:
 3. LSE-weighted combination correctness
 """
 
+import functools
 import math
 from itertools import product
 
@@ -146,6 +147,8 @@ def _distributed_pcp_dcp_a2a_worker(env: dict[str, str]) -> None:
                 prefill_context_model_parallel_size=pcp_size,
                 decode_context_model_parallel_size=dcp_size,
             )
+            if dcp_size > pcp_size:
+                _check_pcp_decode_prefix(tp_size)
             for dtype, masked in product(
                 (torch.bfloat16, torch.float16), (False, True)
             ):
@@ -154,8 +157,30 @@ def _distributed_pcp_dcp_a2a_worker(env: dict[str, str]) -> None:
             cleanup_dist_env_and_memory()
 
 
+def _check_pcp_decode_prefix(tp_size: int) -> None:
+    """Only the decode prefix is merged. Prefills retain this TP rank's heads."""
+    from vllm.v1.attention.ops.pcp import finalize_mla_pcp_decode
+
+    heads = 128 // tp_size
+    start = dist.get_rank() % tp_size * heads
+    full = torch.arange(5 * 128 * 512, device="cuda").view(5, 128, 512)
+    local = full[:, start : start + heads]
+    for n in (0, 1, 5):
+        expected = local.clone()
+        expected[:n] += full.numel()
+        for decode in (full[:n], local[:n]):
+            combined = decode + full.numel() if n else None
+            actual = finalize_mla_pcp_decode(full.clone(), heads, combined)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _check_pcp_dcp_a2a(config: VllmConfig, dtype: torch.dtype, masked: bool) -> None:
-    from vllm.v1.attention.ops.dcp import MLADCPManager, _lse_weighted_combine
+    from vllm.distributed import get_pcp_group, get_tp_group
+    from vllm.v1.attention.ops.dcp import (
+        MLADCPManager,
+        _lse_weighted_combine,
+        dcp_pcp_a2a_lse_reduce,
+    )
 
     rank = dist.get_rank()
     device = torch.device("cuda", rank)
@@ -179,6 +204,14 @@ def _check_pcp_dcp_a2a(config: VllmConfig, dtype: torch.dtype, masked: bool) -> 
         is_lse_base_on_e=base_e,
         use_pcp=True,
     )
+    assert get_tp_group().world_size == tp_size
+    assert isinstance(manager.combine, functools.partial)
+    assert manager.combine.func is dcp_pcp_a2a_lse_reduce
+    assert manager.combine.keywords["scatter_group"] is (
+        get_tp_group() if scatter else None
+    )
+    assert manager.combine.keywords["reduce_group"] is get_pcp_group()
+
     seq_lens = query_start_loc = None
     if masked:
         seq_lens = torch.tensor([int(rank != 0), 2], device=device, dtype=torch.int32)
@@ -750,6 +783,7 @@ def test_distributed_packed_a2a_matches_reference(dtype_name: str):
         pytest.param(1, 8, 8, marks=multi_gpu_marks(num_gpus=8), id="tp1-pcp8"),
         pytest.param(2, 2, 2, marks=multi_gpu_marks(num_gpus=4), id="tp2-pcp2"),
         pytest.param(2, 2, 4, marks=multi_gpu_marks(num_gpus=4), id="tp2-pcp2-scatter"),
+        pytest.param(4, 2, 8, marks=multi_gpu_marks(num_gpus=8), id="tp4-pcp2-scatter"),
     ],
 )
 def test_distributed_pcp_dcp_packed_a2a_matches_reference(
