@@ -337,7 +337,7 @@ SCHEDULES: dict[tuple[int, int, int, int], tuple[Direct | Grouped, ...]] = {
         ),
         Grouped(  # M = 16
             Panel(
-                48, 64, 128, 16, 16, tie=8, fixed_stride=True, stagger=12,
+                48, 64, 128, 16, 16, tie=8, fixed_stride=True, stagger=4,
                 store_policy=3, encoding=2,
             ),
             Panel(
