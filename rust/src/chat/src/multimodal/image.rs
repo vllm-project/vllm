@@ -120,6 +120,7 @@ impl MultimodalModelInfo {
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
         tokio::task::spawn_blocking(move || {
+            ImageFrame::decode_all(&image_frames)?;
             let images = image_frames
                 .iter()
                 .map(|frame| frame.image())
