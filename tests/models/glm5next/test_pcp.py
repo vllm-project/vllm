@@ -252,13 +252,11 @@ def test_pcp_prompt_tail_uses_rollback_states(state, prefix_hit):
         assert kda.spec_query_start_loc.tolist() == [0, 4, 8]
         assert kda.spec_state_indices_tensor[1].tolist() == [8, 9, 10, 11]
         assert kda.num_accepted_tokens.tolist() == [4, 1]
-        assert ctx.num_decode_tokens == 8
     else:
         assert kda.spec_query_start_loc.tolist() == [0, 4]
         assert kda.non_spec_query_start_loc.tolist() == [0, 1]
         assert kda.non_spec_state_indices_tensor.tolist() == [8]
         assert kda.prefill_has_initial_state.tolist() == [False]
-        assert ctx.num_decode_tokens == 5
 
 
 def _slot_gather(monkeypatch, rank, slots):
@@ -299,7 +297,7 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
     assert kda.pcp is indexer.pcp is ctx
     assert indexer.num_decode_tokens == 2
     assert indexer.block_table[:, 0].tolist() == [8, 12]
-    assert kda.num_actual_tokens == ctx.num_decode_tokens == 3
+    assert kda.num_actual_tokens == 3
     assert kda.non_spec_query_start_loc.tolist() == [0, 1, 2, 3]
     assert kda.non_spec_state_indices_tensor.tolist() == [4, 5, 6]
     assert indexer.slot_mapping.tolist() == [4, 5, 6]

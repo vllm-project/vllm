@@ -51,6 +51,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
+    KpoolTailMetadata,
     dense_logits_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -119,7 +120,7 @@ def _write_kpool_cache(
     ape: torch.Tensor,
     kv_cache: torch.Tensor,
     tail_cache: torch.Tensor | None,
-    tail: DeepseekV32IndexerMetadata | None,
+    tail: KpoolTailMetadata | None,
     kpool: int,
     head_dim: int,
     round_scale: bool,
@@ -135,7 +136,7 @@ def _write_kpool_cache(
         # The tail kernel expects packed rows, not strided column slices.
         k, gate = (x.contiguous() for x in packet[: slots.numel()].chunk(2, dim=-1))
         positions = tail.positions if tail is not None else None
-        ndecode = pcp.num_decode_tokens
+        ndecode = tail.num_decode_tokens if tail is not None else 0
     else:
         ndecode = metadata.num_decode_tokens
 
@@ -165,9 +166,10 @@ def _write_kpool_cache(
 
     # Restore request boundaries after flattened speculative verification.
     if pcp is not None:
-        num_requests = pcp.num_decodes
-        width = pcp.max_decode_len
-        lens = pcp.decode_lens
+        assert tail is not None
+        num_requests = tail.num_decodes
+        width = tail.max_decode_len
+        lens = tail.decode_lens
         uniform = lens is None
     else:
         decode = metadata.decode
@@ -339,7 +341,7 @@ def sparse_attn_indexer_kpool(
                 if tail_prefix is not None
                 else None
             )
-            assert tail is None or isinstance(tail, DeepseekV32IndexerMetadata)
+            assert tail is None or isinstance(tail, KpoolTailMetadata)
             _write_kpool_cache(
                 attn_metadata_narrowed,
                 k,

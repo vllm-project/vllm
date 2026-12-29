@@ -758,6 +758,12 @@ class DeepseekV32IndexerMetadata:
     pcp: PCPGlobalContext | None = None
 
 
+@dataclass
+class KpoolTailMetadata(DeepseekV32IndexerMetadata):
+    max_decode_len: int = 0
+    decode_lens: torch.Tensor | None = None
+
+
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
 def _kpool_tail_slot_mapping_kernel(
     slot_mapping_ptr,
@@ -852,6 +858,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
     supports_update_block_table = False
     supports_draft_decode_metadata_update = True
     reorder_batch_threshold = None
+    decode_threshold: int = 1
 
     def __init__(
         self,
@@ -861,6 +868,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.decode_threshold = 1 + vllm_config.num_speculative_tokens
         self.slot_mapping_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
@@ -872,20 +880,24 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-    ) -> DeepseekV32IndexerMetadata:
-        pcp = common_attn_metadata.pcp
-        if pcp is not None:
-            # Multi-token verification rows share the indexer's decode boundary.
-            num_decodes = pcp.num_decodes
-            num_decode_tokens = pcp.num_decode_tokens
-            num_prefills = common_attn_metadata.num_reqs - num_decodes
-            num_prefill_tokens = (
-                common_attn_metadata.num_actual_tokens - num_decode_tokens
+    ) -> KpoolTailMetadata:
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
             )
-        else:
-            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-                split_decodes_and_prefills(common_attn_metadata)
+        )
+        max_decode_len = 0
+        decode_lens = None
+        if common_attn_metadata.pcp is not None and num_decodes > 0:
+            decode_lens_cpu = torch.diff(
+                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
             )
+            max_decode_len = int(decode_lens_cpu.max().item())
+            if num_decode_tokens != num_decodes * max_decode_len:
+                decode_lens = torch.diff(
+                    common_attn_metadata.query_start_loc[: num_decodes + 1]
+                )
         slot_mapping = common_attn_metadata.slot_mapping
         positions = common_attn_metadata.positions
         if positions is not None:
@@ -902,7 +914,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
                 self.kv_cache_spec.block_size,
                 out=slot_mapping_buffer,
             )
-        return DeepseekV32IndexerMetadata(
+        return KpoolTailMetadata(
             seq_lens=common_attn_metadata.seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
             slot_mapping=slot_mapping,
@@ -912,6 +924,8 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             positions=positions,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
+            max_decode_len=max_decode_len,
+            decode_lens=decode_lens,
         )
 
     def update_draft_decode_metadata(

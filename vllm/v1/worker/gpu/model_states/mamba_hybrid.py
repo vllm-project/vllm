@@ -357,26 +357,6 @@ class MambaHybridModelState(DefaultModelState):
                         )
 
         if pcp_global_ctx is not None:
-            # Match the non-PCP indexer's decode/prefill split on the global
-            # batch so Kpool writes handle short prefills and clipped decodes
-            # identically.
-            is_prefill = (
-                input_batch.num_scheduled_tokens[:num_reqs]
-                > self.num_speculative_tokens + 1
-            )
-            num_decodes = int(is_prefill.argmax()) if is_prefill.any() else num_reqs
-            num_decode_tokens = int(input_batch.query_start_loc_np[num_decodes])
-            decode_lens = input_batch.num_scheduled_tokens[:num_decodes]
-            max_decode_len = int(decode_lens.max(initial=0))
-            pcp_global_ctx.num_decodes = num_decodes
-            pcp_global_ctx.num_decode_tokens = num_decode_tokens
-            pcp_global_ctx.max_decode_len = max_decode_len
-            pcp_global_ctx.decode_lens = (
-                input_batch.query_start_loc[: num_decodes + 1].diff()
-                if num_decode_tokens != num_decodes * max_decode_len
-                else None
-            )
-
             # Keep the cache group ids, including groups with both layouts.
             local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
             global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
