@@ -441,7 +441,7 @@ class DsaAttentionStage:
             (w.q_lora_rank is not None and w.fuse_qkv_rmsnorm, "a fused q/kv a-norm"),
             (w.rotary_emb is None and w.qk_rope_head_dim == 0, "NoPE"),
             (w.indexer is not None and not w.skip_topk, "its own indexer"),
-            (w.g_proj is None and not w.dcp_q_replicate, "no gate or DCP query"),
+            (w.g_proj is None, "no gate"),
             (
                 self.split_query or isinstance(impl, FlashInferMLASparseImpl),
                 "the FlashInfer sparse MLA backend",

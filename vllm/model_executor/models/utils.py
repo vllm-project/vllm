@@ -20,6 +20,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -1019,6 +1020,21 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     return not getattr(draft_cls, "has_own_embed_tokens", False)
 
 
+def resolve_language_model(model: nn.Module) -> nn.Module:
+    """Unwrap a multimodal model to its inner language model, or return `model`."""
+    get_lm = getattr(model, "get_language_model", None)
+    return get_lm() if callable(get_lm) else model
+
+
+def resolve_lm_head(
+    model: nn.Module, language_model: nn.Module | None = None
+) -> nn.Module | None:
+    """Resolve `lm_head`, returning `None` if absent or PP-missing."""
+    lm = resolve_language_model(model) if language_model is None else language_model
+    lm_head = getattr(lm, "lm_head", None) or getattr(model, "lm_head", None)
+    return None if isinstance(lm_head, PPMissingLayer) else lm_head
+
+
 def build_target_embed_for_drafter(
     model: nn.Module, vllm_config: VllmConfig, prefix: str = ""
 ) -> None:
@@ -1029,9 +1045,7 @@ def build_target_embed_for_drafter(
     """
     if not spec_decode_needs_target_embed(vllm_config):
         return
-    language_model = (
-        model.get_language_model() if hasattr(model, "get_language_model") else model
-    )
+    language_model = resolve_language_model(model)
     inner = getattr(language_model, "model", None)
     missing = getattr(inner, "embed_tokens", None) or getattr(inner, "embedding", None)
     if not isinstance(missing, PPMissingLayer):
@@ -1266,11 +1280,23 @@ def get_draft_quant_config(vllm_config: VllmConfig) -> "QuantizationConfig | Non
     draft_model_config = speculative_config.draft_model_config
     draft_load_config = vllm_config.load_config
 
-    return (
-        VllmConfig.get_quantization_config(draft_model_config, draft_load_config)
-        if draft_model_config
-        else None
+    if not draft_model_config:
+        return None
+    quant_config = VllmConfig.get_quantization_config(
+        draft_model_config, draft_load_config
     )
+    if quant_config is None:
+        return None
+
+    # The draft model's packed_modules_mapping never reaches the draft's quant
+    # config: SupportsQuant and configure_quant_config() set it only on the
+    # target's config. Without it, fused layers such as qkv_proj and gate_up_proj
+    # match none of the checkpoint's per-projection targets and are built
+    # unquantized.
+    draft_cls = get_model_cls(draft_model_config)
+    if packed_modules_mapping := getattr(draft_cls, "packed_modules_mapping", None):
+        quant_config.packed_modules_mapping.update(packed_modules_mapping)
+    return quant_config
 
 
 def map_draft_quant_config(

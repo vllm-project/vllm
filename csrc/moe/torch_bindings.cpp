@@ -1,4 +1,3 @@
-#include "core/registration.h"
 #include "moe_ops.h"
 
 #include <torch/csrc/stable/library.h>
@@ -199,5 +198,3 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CompositeExplicitAutograd, m) {
          TORCH_BOX(&moe_permute_sort_workspace_size));
 }
 #endif
-
-REGISTER_EXTENSION(_moe_C_stable_libtorch)

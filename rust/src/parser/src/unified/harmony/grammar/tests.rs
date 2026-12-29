@@ -39,6 +39,7 @@ fn build(
             tool_strict_level,
             parallel_tool_calls: true,
             answer,
+            commentary: None,
         },
         false,
     )
@@ -198,59 +199,133 @@ fn answer_goes_into_the_final_channel() {
         let format = build(&[], ToolChoice::none(), ToolStrictLevel::Auto, Some(answer)).unwrap();
         expected.assert_eq(&outline(&format));
     }
-    // With `auto`, the answer is the alternative to a call.
+    // With `auto`, the answer is the alternative to a call. At most one
+    // commentary preamble, holding the answer format, comes before a call,
+    // and none before the answer.
     check(
         ToolChoice::auto(),
         Some(&schema),
         expect![[r#"
-        or
-          sequence
-            star
-              or
+            or
+              sequence
+                star
+                  sequence
+                    tag `<|channel|>analysis<|message|>` text `<|end|>`
+                    `<|start|>assistant`
+                optional
+                  sequence
+                    sequence
+                      tag `<|channel|>commentary<|message|>` json(object) `<|end|>`
+                      `<|start|>assistant`
+                    star
+                      sequence
+                        tag `<|channel|>analysis<|message|>` text `<|end|>`
+                        `<|start|>assistant`
+                or
+                  tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag `<|channel|>final to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                  tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+              sequence
+                star
+                  sequence
+                    tag `<|channel|>analysis<|message|>` text `<|end|>`
+                    `<|start|>assistant`
+                or
+                  tag `<|channel|>final json<|message|>` json(object) `<|end|>` | ``
+                  tag `<|channel|>final <|constrain|>json<|message|>` json(object) `<|end|>` | ``
+        "#]],
+    );
+    // A choice that obliges a call keeps the answer constraint on its one
+    // commentary preamble.
+    check(
+        ToolChoice::required(),
+        Some(&schema),
+        expect![[r#"
+            sequence
+              star
                 sequence
                   tag `<|channel|>analysis<|message|>` text `<|end|>`
                   `<|start|>assistant`
+              optional
                 sequence
-                  tag `<|channel|>commentary<|message|>` text `<|end|>`
-                  `<|start|>assistant`
+                  sequence
+                    tag `<|channel|>commentary<|message|>` json(object) `<|end|>`
+                    `<|start|>assistant`
+                  star
+                    sequence
+                      tag `<|channel|>analysis<|message|>` text `<|end|>`
+                      `<|start|>assistant`
+              or
+                tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag `<|channel|>final to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+                tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
+        "#]],
+    );
+}
+
+#[test]
+fn labeled_commentary_comes_before_a_constrained_answer_for_every_tool_choice() {
+    // A route that labels commentary apart from the answer leaves it free.
+    let schema = Format::json_schema(json!({ "type": "object" }));
+    let commentary = Format::any_text();
+    let tools = [tool("get_weather")];
+    let build = |tools: &[Tool], tool_choice: ToolChoice| {
+        let grammar = build_output_grammar(
+            &OutputGrammarContext {
+                tools,
+                tool_choice: &tool_choice,
+                tool_strict_level: ToolStrictLevel::Auto,
+                parallel_tool_calls: true,
+                answer: Some(&schema),
+                commentary: Some(&commentary),
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let Format::Sequence(sequence) = grammar.format else {
+            panic!("messages, then the final message");
+        };
+        sequence.elements
+    };
+
+    let answer_only = build(&[], ToolChoice::none());
+    expect![[r#"
+        sequence
+          star
             or
-              tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag `<|channel|>final to=functions.get_weather json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
-              tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ city?: string }) `<|end|>` | ``
-          sequence
-            star
               sequence
                 tag `<|channel|>analysis<|message|>` text `<|end|>`
                 `<|start|>assistant`
-            or
-              tag `<|channel|>final json<|message|>` json(object) `<|end|>` | ``
-              tag `<|channel|>final <|constrain|>json<|message|>` json(object) `<|end|>` | ``
-    "#]],
-    );
-    // A choice that obliges a call ignores the answer.
-    assert_eq!(
-        build(
-            &[tool("get_weather")],
-            ToolChoice::required(),
-            ToolStrictLevel::Auto,
-            Some(&schema),
-        ),
-        build(
-            &[tool("get_weather")],
-            ToolChoice::required(),
-            ToolStrictLevel::Auto,
-            None,
-        ),
-    );
+              sequence
+                tag `<|channel|>commentary<|message|>` text `<|end|>`
+                `<|start|>assistant`
+          or
+            tag `<|channel|>final json<|message|>` json(object) `<|end|>` | ``
+            tag `<|channel|>final <|constrain|>json<|message|>` json(object) `<|end|>` | ``
+    "#]]
+    .assert_eq(&outline(&Format::sequence(answer_only.clone())));
+    for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {
+        assert_eq!(build(&tools, tool_choice)[0], answer_only[0]);
+    }
 }
 
 #[test]
@@ -264,6 +339,7 @@ fn prompt_without_generation_prompt_opens_the_first_message() {
         tool_strict_level: ToolStrictLevel::Auto,
         parallel_tool_calls: true,
         answer: None,
+        commentary: None,
     };
     let after_generation_prompt = build_output_grammar(&ctx, false).unwrap().unwrap();
     let after_message = build_output_grammar(&ctx, true).unwrap().unwrap();
@@ -317,9 +393,11 @@ fn parser_routes_every_header_the_grammar_admits() {
         .unwrap();
         tag_begins(&format, &mut begins);
     }
-    // Per grammar: two kinds of preamble or one, 12 tags per call, three free
-    // answers or two constrained ones.
-    assert_eq!(begins.len(), (2 + 2 * 12 + 3) + (2 + 2 * 12 + 1 + 2));
+    // Without an answer constraint: two kinds of preamble, 12 tags per call,
+    // three free answers. With one: `analysis` around the single preamble
+    // before a call and before the answer, the preamble, 12 tags per call,
+    // two constrained answers.
+    assert_eq!(begins.len(), (2 + 2 * 12 + 3) + (3 + 1 + 2 * 12 + 2));
 
     for begin in begins {
         let mut parser = HarmonyUnifiedParser::new(&[], Arc::new(tokenizer.clone())).unwrap();
@@ -343,7 +421,7 @@ fn parser_routes_every_header_the_grammar_admits() {
                 format!("call {}", delta.name.as_deref().unwrap())
             }
             Some(UnifiedParserEvent::Reasoning(_)) => "reasoning".to_string(),
-            Some(UnifiedParserEvent::Text(_)) => "text".to_string(),
+            Some(UnifiedParserEvent::Text { .. }) => "text".to_string(),
             None => "dropped".to_string(),
         };
         assert_eq!(actual, expected, "{begin:?}");
