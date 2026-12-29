@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, overload
 
-from vllm.v1.core.block_pool import BlockPoolEvents
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -96,13 +95,8 @@ class _LazyBlockList(Sequence[KVCacheBlock]):
         return block
 
 
-class _BlockPoolFacade(BlockPoolEvents):
+class _BlockPoolFacade:
     def __init__(self, manager: RustKVCacheManager) -> None:
-        super().__init__(
-            manager.hash_block_size,
-            manager.num_hash_lookahead_tokens,
-            manager.enable_kv_cache_events,
-        )
         self._manager = manager
         self.blocks = _LazyBlockList(manager._core, manager.kv_cache_config.num_blocks)
 

@@ -94,8 +94,8 @@ Both backends sit behind the same top-level `KVCacheManager` contract
   top-level `KVCacheManager` method rather than a reach-through proxy.
 - `ForwardAnchoredSends` gets per-group skip counts from
   `get_num_skipped_blocks()`. Rust exposes no Python coordinator.
-- The legacy `.block_pool` adapter in `rust_kv_cache_proxy.py` shares
-  `BlockPoolEvents` with the Python pool for full, partial and reused blocks.
+- The Python pool and Rust manager each own their event queue. Both call
+  `build_block_stored_event()` for full, partial and reused blocks.
 
 ### 2. Pure Core + Thin Binding, One-Way Calls
 

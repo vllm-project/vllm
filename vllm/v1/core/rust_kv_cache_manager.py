@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
 
 from vllm import envs
 from vllm.distributed.kv_events import (
+    MEDIUM_GPU,
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
@@ -18,6 +19,7 @@ from vllm.distributed.kv_events import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import build_block_stored_event
 from vllm.v1.core.kv_cache_coordinator import (
     _validate_prefix_cache_retention_interval,
 )
@@ -445,6 +447,7 @@ class RustKVCacheManager:
         )
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
+        self._kv_event_queue: list[KVCacheEvent] = []
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.collect_stats = collect_stats
         self.metrics_collector = metrics_collector
@@ -696,38 +699,44 @@ class RustKVCacheManager:
                 collector.on_block_evicted(blk)
 
     def _flush_events(self, request: Request | None = None) -> None:
-        raw_events = self._core.take_raw_events()
-        if not raw_events:
-            return
-        pool = self.block_pool
-        queue = pool.kv_event_queue
-        for ev in raw_events:
+        for ev in self._core.take_raw_events():
             if ev[0] == 0:
-                _, group_id, block_size, num_cached, num_full, stored_indices = ev
-                assert request is not None
-                pool.emit_block_stored(
-                    request, block_size, group_id, num_cached, num_full, stored_indices
-                )
+                _, group_id, block_size, start, end, stored_indices = ev
             elif ev[0] == 1:
                 _, group_id, num_tokens = ev
-                assert request is not None
-                end = num_tokens // self.hash_block_size
-                pool.emit_block_stored(
-                    request, self.hash_block_size, group_id, end - 1, end
-                )
+                block_size = self.hash_block_size
+                end = num_tokens // block_size
+                start = end - 1
+                stored_indices = None
             elif ev[0] == 2:
                 _, group_id, raw_hash = ev
-                queue.append(
+                self._kv_event_queue.append(
                     BlockRemoved(
                         block_hashes=[maybe_convert_block_hash(BlockHash(raw_hash))],
-                        medium=pool.medium,
+                        medium=MEDIUM_GPU,
                         group_idx=group_id,
                     )
                 )
+                continue
             elif ev[0] == 3:
-                queue.append(AllBlocksCleared())
+                self._kv_event_queue.append(AllBlocksCleared())
+                continue
             else:
                 raise RuntimeError(f"Unknown raw KV cache event tag: {ev[0]!r}")
+
+            assert request is not None
+            self._kv_event_queue.append(
+                build_block_stored_event(
+                    request,
+                    block_size,
+                    group_id,
+                    start,
+                    end,
+                    stored_indices,
+                    hash_block_size=self.hash_block_size,
+                    num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                )
+            )
 
     def _flush_post_hooks(self, request: Request | None = None) -> None:
         if not self._has_post_hooks:
@@ -887,11 +896,16 @@ class RustKVCacheManager:
         ):
             for group_idx, group_ids in enumerate(view.to_lists()):
                 if group_ids:
-                    self.block_pool.emit_cached_block_events(
-                        request,
-                        len(group_ids),
-                        self.group_block_sizes[group_idx],
-                        group_idx,
+                    self._kv_event_queue.append(
+                        build_block_stored_event(
+                            request,
+                            self.group_block_sizes[group_idx],
+                            group_idx,
+                            0,
+                            len(group_ids),
+                            hash_block_size=self.hash_block_size,
+                            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                        )
                     )
         shared_prefix_boundary = (
             num_computed_tokens + num_uncached if num_uncached else 0
@@ -1184,7 +1198,8 @@ class RustKVCacheManager:
         return KVCacheBlockIds(tuple(result), self.block_pool.blocks)
 
     def take_events(self) -> list[KVCacheEvent]:
-        events = self.block_pool.take_events()
+        events = self._kv_event_queue
+        self._kv_event_queue = []
         for event in events:
             if not isinstance(event, BlockStored):
                 continue

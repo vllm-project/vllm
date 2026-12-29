@@ -2857,7 +2857,6 @@ def test_rust_kv_cache_events_full_lifecycle_parity():
         assert mgr.allocate_slots(r0, num_tokens) is not None
         ev_store = mgr.take_events()
         assert mgr.take_events() == []
-        assert len(mgr.block_pool.kv_event_queue) == 0
 
         # Free and reallocate with a different prompt to force LRU eviction
         # (BlockRemoved events must precede the new BlockStored event).
