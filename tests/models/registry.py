@@ -1194,11 +1194,15 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "MiniCPMO": _HfExamplesInfo(
         "openbmb/MiniCPM-o-2_6",
+        extras={"4.5": "openbmb/MiniCPM-o-4_5"},
         trust_remote_code=True,
         max_transformers_version="4.57",
         transformers_version_reason={
             "hf": "Custom processor code is not compatible with Transformers v5."
         },
+    ),
+    "MiniCPMO5_5": _HfExamplesInfo(
+        "openbmb/MiniCPM-o-5_5", trust_remote_code=True, is_available_online=False
     ),
     "MiniCPMOcrForConditionalGeneration": _HfExamplesInfo(
         "openbmb/MiniCPM-OCR-1.0",
@@ -1719,6 +1723,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         # FIXME: Investigate the NVML failure in CI.
         is_available_online=False,
+    ),
+    "LingV3ForCausalLMDSparkMLA": _HfExamplesInfo(
+        "inclusionAI/Ling-3.3-flash",
+        # Set speculative_model when the separate MLA draft is published.
+        speculative_method="dspark",
+        is_available_online=False,
+        use_original_num_layers=True,
     ),
     "MuseSparkDSparkModel": _HfExamplesInfo(
         "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",

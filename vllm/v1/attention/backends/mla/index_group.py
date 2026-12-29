@@ -36,6 +36,7 @@ class SparseMLAIndexGroup:
     physical_topk_ready: torch.Event
     has_indexer: bool
     num_layers: int = 0
+    kv_cache_dtype: str | None = None
 
     def _current_stream(self) -> Any:
         return current_stream()
@@ -48,6 +49,15 @@ class SparseMLAIndexGroup:
         kv_cache_dtype: str | None = None,
         rows_per_unit: int = 1,
     ) -> int:
+        # Layers share the converted physical top-k indices.
+        if kv_cache_dtype not in (None, self.kv_cache_dtype):
+            if self.kv_cache_dtype is not None:
+                raise ValueError(
+                    "Sparse MLA layers sharing top-k indices must use the same "
+                    f"KV cache dtype, got {self.kv_cache_dtype!r} and "
+                    f"{kv_cache_dtype!r}."
+                )
+            self.kv_cache_dtype = kv_cache_dtype
         layer_index = self.num_layers
         self.num_layers += 1
         return layer_index
@@ -192,7 +202,9 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         assert vllm_config is not None
         assert row_width is not None
         assert kv_cache_dtype is not None
-        layer_index = super().register_layer()
+        layer_index = super().register_layer(
+            vllm_config, row_width=row_width, kv_cache_dtype=kv_cache_dtype
+        )
         if self.prefill_stream is None:
             self.prefill_stream = new_unpooled_stream(self.logical_topk_indices.device)
         if kv_cache_dtype == "fp8_ds_mla":

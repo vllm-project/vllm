@@ -44,9 +44,10 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
-    get_aux_output_connector,
+    attach_aux_output_connector,
 )
 from vllm.distributed.parallel_state import (
+    check_parallel_groups_used,
     get_dcp_group,
     get_pp_group,
     single_pp_stage,
@@ -296,7 +297,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
 
         # Decode context parallelism.
-        self.dcp_size = self.parallel_config.decode_context_parallel_size
+        self.dcp_size = self.parallel_config.max_dcp_size
         self.use_dcp = self.dcp_size > 1
         self.dcp_rank = get_dcp_group().rank_in_group if self.use_dcp else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -455,6 +456,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_config=self.vllm_config.model_config,
                 )
             log_layer_backends(self.model, self.vllm_config.model_config)
+            check_parallel_groups_used(self.model, self.parallel_config)
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
@@ -951,12 +953,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             # AuxOutput connector requires resolved kv_cache_config.
-            if self.vllm_config.aux_output_config.enabled:
-                if self.aux_output_connector is None:
-                    self.aux_output_connector = get_aux_output_connector(
-                        self.model, self.vllm_config
-                    )
-                self.aux_output_connector.initialize_output_storage(kv_cache_config)
+            if (connector := attach_aux_output_connector(self)) is not None:
+                connector.initialize_output_storage(kv_cache_config)
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1183,10 +1181,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        if self.vllm_config.aux_output_config.enabled:
-            self.aux_output_connector = get_aux_output_connector(
-                self.model, self.vllm_config
-            )
+        attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -2333,6 +2328,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                query_start_loc_cpu=torch.from_numpy(
+                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+                ),
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
@@ -2507,8 +2505,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
+            aux_hidden = (
+                (hidden_states, aux_hidden_states)
+                if aux_hidden_states is not None
+                else hidden_states
+            )
             pending_aux_output = self.aux_output_connector.prepare_output(
-                input_batch, FieldCaptureContext(hidden_states=hidden_states)
+                input_batch, FieldCaptureContext(hidden_states=aux_hidden)
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
