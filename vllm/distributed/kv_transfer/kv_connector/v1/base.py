@@ -41,7 +41,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -819,6 +819,19 @@ class KVConnectorBase_V1(ABC):
         """
         params = request.kv_transfer_params
         return bool(params and params.get("do_remote_prefill"))
+
+    def on_blocks_invalidated(self, block_ids: Sequence[set[int]]) -> None:
+        """Called when a failed synchronous load makes GPU blocks invalid.
+
+        They hold KV that was not loaded or was computed from it, so the
+        connector must not store them, nor publish stores already issued.
+        Called before the affected requests are failed or preempted.
+
+        Args:
+            block_ids: the invalid block IDs, one set per KV cache group.
+
+        """
+        return
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.

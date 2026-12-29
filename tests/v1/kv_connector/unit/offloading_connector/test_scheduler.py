@@ -4534,6 +4534,23 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
 
 
+def test_drain_drops_invalidated_blocks():
+    """Neither a chunk with an invalid block nor a saved decode state is stored
+    when the block became invalid after the request finished."""
+    scheduler = _make_dense_drain_scheduler(blocks_per_chunk=3)
+    _finish_drain_request(scheduler, num_chunks=3, blocks_per_chunk=3)
+    req_status = scheduler._req_status["req"]
+    req_status.finished_boundary_state_offloads = [(0, 15, 24)]
+
+    scheduler.on_blocks_invalidated([{15}])
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12, 13, 17, 18, 19]],
+    )
+
+
 def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
     """Add a running request that stores one chunk per step, from block 100,
     so a transfer completes before every drain pass but the first. A drain

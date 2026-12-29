@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from math import lcm
@@ -990,6 +990,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.pending_async_loads = self._async_load_connectors_to_send
             self._async_load_connectors_to_send = {}
         return metadata
+
+    def on_blocks_invalidated(self, block_ids: Sequence[set[int]]) -> None:
+        for c in self._connectors:
+            c.on_blocks_invalidated(block_ids)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
