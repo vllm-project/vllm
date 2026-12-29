@@ -13,7 +13,7 @@ send them in their own messages. A consumer uses the checksums in its
 request's kv_transfer_params, or those its connector received with the load.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -46,7 +46,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -405,21 +404,18 @@ class KVChecksumScheduler:
         running-state slot, the one connectors transfer, at position 0.
         """
         groups: dict[int, tuple[int, list[int]]] = {}
+        ids = blocks.get_block_ids()
         for group_id, (group, block_size) in self._groups.items():
             params = group.manager_config.params
             if isinstance(params, MambaManager.Params):
-                block_ids = [
-                    b.block_id for b in blocks.blocks[group_id] if not b.is_null
-                ]
+                block_ids = [bid for bid in ids[group_id] if bid != 0]
                 if state := clip_ssm_state_blocks(
                     block_ids, params.num_speculative_blocks
                 ):
                     groups[group_id] = (0, state)
                 continue
             first = start_token // block_size
-            run = _non_null_run(
-                blocks.blocks[group_id], first, cdiv(end_token, block_size)
-            )
+            run = _non_null_run(ids[group_id], first, cdiv(end_token, block_size))
             if run is None:
                 continue
             start, block_ids = run
@@ -601,26 +597,26 @@ class KVChecksumScheduler:
         bad = np.zeros(len(chunks), dtype=bool)
         for _, sums in checks:
             bad |= sums[index - first] != sent_sums[index - sent_first]
+        end = start + len(block_ids)
         return [
             pos
             for chunk in index[bad].tolist()
-            for pos in range(chunk * blocks_per_chunk, (chunk + 1) * blocks_per_chunk)
-            if start <= pos < start + len(block_ids)
+            for pos in range(
+                max(start, chunk * blocks_per_chunk),
+                min(end, (chunk + 1) * blocks_per_chunk),
+            )
         ]
 
 
 def _non_null_run(
-    blocks: Sequence["KVCacheBlock"], first: int, end: int
+    blocks: list[int], first: int, end: int
 ) -> tuple[int, list[int]] | None:
     """The position and ids of the non-null blocks in `blocks[first:end]`,
     if they are consecutive and any."""
-    block_ids = [block.block_id for block in blocks[first:end]]
-    nulls = [block.is_null for block in blocks[first:end]]
-    try:
-        offset = nulls.index(False)
-    except ValueError:
-        return None
-    return None if any(nulls[offset:]) else (first + offset, block_ids[offset:])
+    while first < end and first < len(blocks) and blocks[first] == 0:
+        first += 1
+    ids = blocks[first:end]
+    return (first, ids) if ids and 0 not in ids else None
 
 
 def _chunk_sums(
@@ -647,13 +643,21 @@ def _chunk_sums(
     """
     blocks_per_chunk = chunk_size // block_size
     end = start + len(values)
-    if end >= cdiv(num_tokens, block_size):
-        values = np.pad(values, (0, -end % blocks_per_chunk))
-        end += -end % blocks_per_chunk
     first = cdiv(start, blocks_per_chunk)
-    last = max(first, end // blocks_per_chunk)
-    whole = values[first * blocks_per_chunk - start : last * blocks_per_chunk - start]
-    return first, whole.reshape(-1, blocks_per_chunk).sum(axis=1, dtype=np.uint64)
+    offset = first * blocks_per_chunk - start
+    if offset >= len(values):
+        return first, np.empty(0, dtype=np.uint64)
+    tail = values[offset:]
+    num_full, rem_len = divmod(len(tail), blocks_per_chunk)
+    has_partial = bool(rem_len and end >= cdiv(num_tokens, block_size))
+    sums = np.empty(num_full + has_partial, dtype=np.uint64)
+    if num_full:
+        tail[: num_full * blocks_per_chunk].reshape(num_full, blocks_per_chunk).sum(
+            axis=1, dtype=np.uint64, out=sums[:num_full]
+        )
+    if has_partial:
+        sums[num_full] = tail[num_full * blocks_per_chunk :].sum(dtype=np.uint64)
+    return first, sums
 
 
 def _sum_replicas(
