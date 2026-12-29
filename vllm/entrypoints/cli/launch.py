@@ -6,6 +6,7 @@ import inspect
 
 import uvloop
 
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -15,7 +16,7 @@ from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.render.entry import run_launch_fastapi
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-DESCRIPTION = "Launch individual vLLM components."
+DESCRIPTION = CLI_COMMANDS["launch"].help
 
 
 class LaunchSubcommandBase(CLISubcommand):

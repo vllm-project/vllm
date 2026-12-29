@@ -10,6 +10,7 @@ import uvloop
 import vllm
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -195,8 +196,7 @@ class ServeSubcommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         serve_parser = subparsers.add_parser(
             self.name,
-            help="Launch a local OpenAI-compatible API server to serve LLM "
-            "completions via HTTP.",
+            help=CLI_COMMANDS["serve"].help,
             description=DESCRIPTION,
             usage="vllm serve [model_tag] [options]",
         )

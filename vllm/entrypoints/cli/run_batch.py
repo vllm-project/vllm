@@ -6,6 +6,7 @@ import asyncio
 import importlib.metadata
 import typing
 
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.logger import init_logger
@@ -54,7 +55,7 @@ class RunBatchSubcommand(CLISubcommand):
 
         run_batch_parser = subparsers.add_parser(
             self.name,
-            help="Run batch prompts and write results to file.",
+            help=CLI_COMMANDS["run-batch"].help,
             description=(
                 "Run batch prompts using vLLM's OpenAI-compatible API.\n"
                 "Supports local or HTTP input/output files."

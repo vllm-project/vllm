@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 
 if TYPE_CHECKING:
@@ -241,8 +242,8 @@ class ChatCommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         parser = subparsers.add_parser(
             "chat",
-            help="Generate chat completions via the running API server.",
-            description="Generate chat completions via the running API server.",
+            help=CLI_COMMANDS["chat"].help,
+            description=CLI_COMMANDS["chat"].help,
             usage="vllm chat [options]",
         )
         return ChatCommand.add_cli_args(parser)
@@ -309,14 +310,8 @@ class CompleteCommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         parser = subparsers.add_parser(
             "complete",
-            help=(
-                "Generate text completions based on the given prompt "
-                "via the running API server."
-            ),
-            description=(
-                "Generate text completions based on the given prompt "
-                "via the running API server."
-            ),
+            help=CLI_COMMANDS["complete"].help,
+            description=CLI_COMMANDS["complete"].help,
             usage="vllm complete [options]",
         )
         return CompleteCommand.add_cli_args(parser)

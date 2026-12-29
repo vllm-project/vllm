@@ -12,6 +12,7 @@ import signal
 import sys
 import typing
 
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.logger import init_logger
@@ -64,7 +65,7 @@ class PreloadSubcommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         preload_parser = subparsers.add_parser(
             self.name,
-            help="Run the zero-CUDA WeightVault keepalive server for fast restarts.",
+            help=CLI_COMMANDS["preload"].help,
             description="Run a zero-CUDA WeightVault that retains VMM weight "
             "allocations across engine restarts.",
             usage="vllm preload [options]",

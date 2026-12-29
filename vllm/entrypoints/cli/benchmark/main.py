@@ -8,6 +8,7 @@ import typing
 
 from vllm import envs
 from vllm.entrypoints.cli.benchmark.base import BenchmarkSubcommandBase
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.logger import init_logger
@@ -51,7 +52,7 @@ class BenchmarkSubcommand(CLISubcommand):
     """The `bench` subcommand for the vLLM CLI."""
 
     name = "bench"
-    help = "vLLM bench subcommand."
+    help = CLI_COMMANDS[name].help
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
