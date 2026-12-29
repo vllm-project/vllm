@@ -9,6 +9,7 @@ from einops import rearrange
 from torch import nn
 from torch.nn.parameter import Parameter
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -30,8 +31,13 @@ from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
+    GDNAttentionMetadata,
+)
 
 from ...linear import (
     ColumnParallelLinear,
@@ -160,8 +166,23 @@ class _KimiGDNMergedColumnParallelLinear(MergedColumnParallelLinear):
                 param.tp_rank = param_tp_rank
 
 
+class KimiGDNAttentionBackend(GDNAttentionBackend):
+    """GDN_ATTN for the Kimi layer."""
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return current_platform.is_cuda()
+
+
 @PluggableLayer.register("kimi_gated_delta_net_attention")
 class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return KimiGDNAttentionBackend
+
+    def get_prefill_chunk_alignment(self) -> int:
+        # The FLA chunks start at each prefill chunk's first token.
+        return FLA_CHUNK_SIZE if envs.VLLM_BATCH_INVARIANT else 1
+
     def get_state_dtype(
         self,
     ) -> tuple[torch.dtype, torch.dtype]:
@@ -558,6 +579,43 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out_non_spec = None
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
+            raw_qkv_ns = mixed_qkv_ns
+            prefill_start_loc = non_spec_query_start_loc
+            prefill_state_indices = non_spec_state_indices_tensor
+            decode_out = None
+            if m.convolve_decodes_separately:
+                # Batch invariance: decodes (the leading tokens) take the decode
+                # kernels, and the conv metadata covers the prefills only.
+                num_decode_tokens = m.num_decode_tokens
+                assert non_spec_state_indices_tensor is not None
+                decode_in = mixed_qkv_ns[:num_decode_tokens]
+                decode_indices = non_spec_state_indices_tensor[:num_decode_tokens]
+                decode_conv = causal_conv1d_update(
+                    decode_in,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=decode_indices,
+                    validate_data=True,
+                    out=torch.empty_like(decode_in),
+                )
+                decode_out, _ = fused_recurrent_kda_packed_decode(
+                    mixed_qkv=decode_conv,
+                    raw_g=g1_ns[:, :num_decode_tokens],
+                    raw_beta=beta_ns[:, :num_decode_tokens],
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    initial_state=recurrent_state,
+                    state_indices=decode_indices,
+                )
+                mixed_qkv_ns = mixed_qkv_ns[num_decode_tokens:]
+                g1_ns = g1_ns[:, num_decode_tokens:]
+                beta_ns = beta_ns[:, num_decode_tokens:]
+                prefill_start_loc = m.prefill_query_start_loc
+                prefill_state_indices = m.prefill_state_indices
+                has_initial_state = m.prefill_has_initial_state
             if m.num_prefills > 0:
                 q_ns, k_ns, v_ns = mixed_qkv_ns.split(
                     self.local_projection_size, dim=-1
@@ -580,8 +638,8 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                         activation="silu",
                         conv_states=state,
                         has_initial_state=has_initial_state,
-                        cache_indices=non_spec_state_indices_tensor,
-                        query_start_loc=non_spec_query_start_loc,
+                        cache_indices=prefill_state_indices,
+                        query_start_loc=prefill_start_loc,
                         metadata=m,
                     ).transpose(0, 1)
 
@@ -593,17 +651,29 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     for x in (q_ns, k_ns, v_ns)
                 )
 
-                assert non_spec_state_indices_tensor is not None
+                assert prefill_state_indices is not None
                 assert has_initial_state is not None
                 initial_state = gather_initial_states(
                     recurrent_state,
-                    non_spec_state_indices_tensor,
+                    prefill_state_indices,
                     has_initial_state,
                 )
                 checkpoint = m.checkpoint
+                # Checkpoint rows cover every non-spec request; the prefill
+                # kernel runs the trailing ones when decodes were peeled off.
                 checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
-                    checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
+                    checkpoint,
+                    self._triton_checkpoint_spec,
+                    initial_state.shape[0]
+                    if checkpoint is None
+                    else checkpoint.checkpoint_offsets.shape[0],
                 )
+                kernel_checkpoint_state = checkpoint_state
+                if checkpoint_state is not None:
+                    assert checkpoint_offsets is not None
+                    first = checkpoint_state.shape[0] - initial_state.shape[0]
+                    kernel_checkpoint_state = checkpoint_state[first:]
+                    checkpoint_offsets = checkpoint_offsets[first:]
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -619,14 +689,14 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     initial_state=initial_state,
                     output_final_state=True,
                     use_qk_l2norm_in_kernel=True,
-                    cu_seqlens=non_spec_query_start_loc,
-                    checkpoint_state=checkpoint_state,
+                    cu_seqlens=prefill_start_loc,
+                    checkpoint_state=kernel_checkpoint_state,
                     checkpoint_offsets=checkpoint_offsets,
                 )
                 if checkpoint is not None:
                     self._checkpoint_exporter.export(
                         checkpoint,
-                        raw_qkv=mixed_qkv_ns,
+                        raw_qkv=raw_qkv_ns,
                         conv_state=conv_state,
                         recurrent_checkpoint=checkpoint_state,
                         recurrent_state=recurrent_state,
@@ -634,8 +704,12 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 # Init cache
                 scatter_states(
-                    recurrent_state, last_recurrent_state, non_spec_state_indices_tensor
+                    recurrent_state, last_recurrent_state, prefill_state_indices
                 )
+                if decode_out is not None:
+                    core_attn_out_non_spec = torch.cat(
+                        [decode_out, core_attn_out_non_spec], dim=1
+                    )
 
             else:
                 # pure-decode non-spec batch
