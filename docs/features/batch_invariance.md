@@ -176,6 +176,7 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
+    Prefix caching is turned off when the attention backend does not support it yet in this mode (today `TRITON_MLA`), also with tensor or pipeline parallelism.
 
 ## Future Improvements
 
