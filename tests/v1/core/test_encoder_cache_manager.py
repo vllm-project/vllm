@@ -672,3 +672,415 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_reservation_is_hidden_until_completion(success):
+    from tests.v1.core.utils import create_requests
+
+    owner, other = create_requests(
+        num_requests=2,
+        num_tokens=4,
+        mm_hashes_list=[["image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=4)] for _ in range(2)],
+    )
+    manager = EncoderCacheManager(4, enable_events=True)
+    assert manager.can_allocate(owner, 0, 4, 0)
+    manager.reserve(owner, 0)
+    assert manager.num_free_slots == manager.num_freeable_slots == 0
+    assert manager.get_cached_num_encoder_embeds(other, 0) is None
+    assert not manager.check_and_update_cache(other, 0)
+    assert not manager.can_allocate(other, 0, 4, 0)
+    assert not manager.take_events()
+
+    if success:
+        manager.cache_output(owner, 0)
+        assert manager.num_free_slots == manager.num_freeable_slots == 0
+        assert manager.get_cached_num_encoder_embeds(other, 0) == 4
+        assert manager.check_and_update_cache(other, 0)
+        assert manager.take_events() == [ECStored(["image"], "GPU")]
+        manager.cache_output(owner, 0)
+        assert not manager.take_events()
+    else:
+        assert manager.try_rollback_allocations(owner, [0])
+        assert manager.num_free_slots == manager.num_freeable_slots == 4
+        assert manager.get_cached_num_encoder_embeds(other, 0) is None
+        assert not manager.take_events()
+        assert manager.can_allocate(other, 0, 4, 0)
+        manager.allocate(other, 0)
+        assert manager.num_free_slots == 0
+        assert manager.get_cached_num_encoder_embeds(other, 0) == 4
+
+    manager.free(owner)
+    manager.free(other)
+    assert manager.num_freeable_slots == 4
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_shared_loads_keep_io_holds_until_siblings_settle(success):
+    """Cancellation cannot free in-flight loads or another request's result."""
+    from tests.v1.core.utils import create_requests
+
+    owner, peer = create_requests(
+        num_requests=2,
+        num_tokens=12,
+        mm_hashes_list=[["a", "b"], ["a"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(offset=2, length=3),
+            ],
+            [PlaceholderRange(offset=0, length=2)],
+        ],
+        req_ids=["owner", "peer"],
+    )
+    manager = EncoderCacheManager(10, enable_events=True)
+    owning = manager.reserve_loads(owner, [0, 1])
+    sharing = manager.reserve_loads(peer, [0])
+    assert owning is not None and sharing is not None
+    assert manager.num_free_slots == manager.num_freeable_slots == 5
+    assert not manager.request_cached_ids
+    assert not manager.check_and_update_cache(owner, 0)
+    assert manager.get_cached_num_encoder_embeds(owner, 0, include_pending=True) == 2
+    manager.free(owner)
+    if not success:
+        manager.free(peer)
+    owning["a"](success)
+    sharing["a"](success)
+    assert manager.num_freeable_slots == 5
+    assert set(manager.request_cached_ids) <= {"owner", "peer"}
+    owning["b"](success)
+    assert set(manager.request_cached_ids) == ({"peer"} if success else set())
+    assert len(manager.take_events()) == (2 if success else 0)
+    manager.free(owner)
+    manager.free(peer)
+    assert manager.num_freeable_slots == 10
+    assert manager.num_free_slots == (5 if success else 10)
+    if success:
+        assert manager.get_cached_num_encoder_embeds(owner, 0) == 2
+    else:
+        assert (
+            manager.get_cached_num_encoder_embeds(owner, 0, include_pending=True)
+            is None
+        )
+    assert not manager.get_freed_mm_hashes()
+
+
+def test_load_group_pins_existing_targets_before_eviction():
+    """Admitting a new sibling must not evict a group's already-ready target."""
+    from tests.v1.core.utils import create_requests
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        mm_hashes_list=[["new", "ready", "victim"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(offset=2, length=2),
+                PlaceholderRange(offset=4, length=2),
+            ]
+        ],
+    )
+    manager = EncoderCacheManager(4)
+    manager.allocate(request, 1)
+    manager.allocate(request, 2)
+    manager.free(request)
+    releases = manager.reserve_loads(request, [0, 1])
+    assert releases is not None
+    assert manager.get_freed_mm_hashes() == ["victim"]
+    assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+    assert manager.num_free_slots == manager.num_freeable_slots == 0
+    releases["ready"](True)
+    manager.free_encoder_input(request, 1)
+    assert manager.num_freeable_slots == 0
+    releases["new"](False)
+    assert manager.num_free_slots == 2
+    assert manager.num_freeable_slots == 4
+    assert (
+        manager.get_cached_num_encoder_embeds(request, 0, include_pending=True) is None
+    )
+    assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_late_load_completion_does_not_restore_cancelled_request(reset):
+    """A cancelled load cannot attach references to a resumed or reset request."""
+    from tests.v1.core.utils import create_requests
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+    )
+    manager = EncoderCacheManager(4, enable_events=True)
+    old = manager.reserve_loads(request, [0])
+    assert old is not None
+    manager.free(request)
+    if reset:
+        manager.reset()
+        manager.take_events()
+    current = manager.reserve_loads(request, [0])
+    assert current is not None
+    old["a"](True)
+    assert not manager.get_cached_input_ids(request)
+    assert manager.num_freeable_slots == 2
+    current["a"](True)
+    assert manager.get_cached_input_ids(request) == {0}
+    assert manager.num_free_slots == manager.num_freeable_slots == 2
+    assert len(manager.take_events()) == 1
+    manager.free(request)
+    assert manager.num_freeable_slots == 4
+
+
+def test_connector_reserves_cache_without_async_loader(tmp_path):
+    """Custom loading can reserve capacity and roll back through the Base API."""
+    from tests.config_utils import create_test_vllm_config
+    from tests.v1.core.utils import create_requests
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import (
+        ECExampleConnector,
+    )
+
+    config = create_test_vllm_config(
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        )
+    )
+    connector = ECExampleConnector(config, ECConnectorRole.SCHEDULER)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 2)]],
+    )
+    manager = EncoderCacheManager(2)
+    connector.bind_encoder_cache_reservation(manager.reserve_loads)
+    assert connector.get_async_load_scheduler() is None
+    callbacks = connector.reserve_encoder_cache(request, [0])
+    assert callbacks is not None and manager.num_free_slots == 0
+    assert manager.get_cached_num_encoder_embeds(request, 0) is None
+    assert connector.reserve_encoder_cache(request, [1]) is None
+    callbacks["a"](False)
+    assert manager.num_free_slots == manager.num_freeable_slots == 2
+    callbacks = connector.reserve_encoder_cache(request, [1])
+    assert callbacks is not None
+    callbacks["b"](True)
+    assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+    manager.free(request)
+    assert manager.num_freeable_slots == 2
+
+
+def test_default_load_selection_defers_existence_checks_to_worker():
+    """Worker-confirmed hits/misses share reservations and do not retry misses."""
+    import threading
+    import time
+
+    from tests.v1.core.utils import create_requests
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+        ECAsyncLoadWorker,
+    )
+
+    owner, peer = create_requests(
+        num_requests=2,
+        num_tokens=8,
+        mm_hashes_list=[["a", "missing"], ["a"]],
+        mm_positions=[
+            [PlaceholderRange(0, 2), PlaceholderRange(2, 2)],
+            [PlaceholderRange(0, 2)],
+        ],
+    )
+    manager = EncoderCacheManager(4)
+    coordinator = ECAsyncLoadScheduler()
+    coordinator.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    values = {"a": torch.arange(4).reshape(2, 2)}
+    entered, finish = threading.Event(), threading.Event()
+    reads = []
+    caller = threading.get_ident()
+
+    class MemoryWorker(ECAsyncLoadWorker):
+        def load(self, load, device):
+            reads.append((load, threading.get_ident()))
+            entered.set()
+            assert finish.wait(5)
+            return (load, values[load].to(device)) if load in values else False
+
+    worker = MemoryWorker()
+    cache = {}
+    try:
+        assert not coordinator.prepare(owner, [0, 1], reserve=manager.reserve_loads)
+        assert not coordinator.prepare(
+            peer, [], blocked_input_id=0, reserve=manager.reserve_loads
+        )
+        assert not reads and manager.num_free_slots == 0
+        assert manager.get_cached_num_encoder_embeds(owner, 0) is None
+        jobs = coordinator.take_loads()
+        assert {job.identifier for job in jobs} == {"a", "missing"}
+        for job in jobs:
+            worker.submit(job.load_id, job.identifier, "cpu")
+        assert entered.wait(5)
+        assert worker.progress(cache) == ({}, set())
+        finish.set()
+        results = {}
+        deadline = time.monotonic() + 5
+        while len(results) < len(jobs):
+            assert time.monotonic() < deadline
+            failed, ready = worker.progress(cache)
+            results.update(failed)
+            results.update(dict.fromkeys(ready, True))
+        assert {job.identifier: results[job.load_id] for job in jobs} == {
+            "a": True,
+            "missing": False,
+        }
+        assert sorted(key for key, _ in reads) == ["a", "missing"]
+        assert all(thread != caller for _, thread in reads)
+        assert coordinator.complete(results) == {"a"}
+        assert set(cache) == {"a"} and torch.equal(cache["a"], values["a"])
+        assert manager.num_free_slots == 2
+        assert manager.get_cached_num_encoder_embeds(peer, 0) == 2
+        assert coordinator.prepare(owner, [0, 1], reserve=manager.reserve_loads)
+        assert not coordinator.take_loads()
+        manager.free(owner)
+        manager.free(peer)
+        assert manager.num_freeable_slots == 4
+        worker.submit("reset", "a", "cpu")
+        worker.reset()
+        assert worker.progress(cache) == ({}, set())
+    finally:
+        finish.set()
+        worker.shutdown()
+
+
+@pytest.fixture
+def generic_async_connector(tmp_path):
+    from tests.config_utils import create_test_vllm_config
+    from tests.v1.core.utils import create_requests
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.base import (
+        ECConnectorBase,
+        ECConnectorRole,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import (
+        ECExampleConnector,
+    )
+
+    class MemoryLoads(ECAsyncLoadScheduler):
+        def __init__(self):
+            super().__init__()
+            self.queries = []
+
+        def select_loads(self, identifiers):
+            self.queries.append(set(identifiers))
+            return set(identifiers) & {"a"}
+
+    class AsyncExampleConnector(ECExampleConnector):
+        def __init__(self, config):
+            super().__init__(config, ECConnectorRole.SCHEDULER)
+            self.loads = MemoryLoads()
+
+        def get_async_load_scheduler(self):
+            return self.loads
+
+        def request_finished(self, request):
+            return ECConnectorBase.request_finished(self, request)
+
+    config = create_test_vllm_config(
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        )
+    )
+    connector = AsyncExampleConnector(config)
+    manager = EncoderCacheManager(8, enable_events=True)
+    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    connector.bind_encoder_cache_reservation(manager.reserve_loads)
+    owner, peer = create_requests(
+        num_requests=2,
+        num_tokens=12,
+        mm_hashes_list=[["a"], ["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)] for _ in range(2)],
+        req_ids=["owner", "peer"],
+    )
+    return connector, manager, owner, peer
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "resume-owner",
+        "cancel-all",
+        "cancel-queued",
+    ],
+)
+def test_generic_async_loading_through_base_connector(generic_async_connector, outcome):
+    """Shared loads survive owner resumption and release cancelled waiters safely."""
+    connector, manager, owner, peer = generic_async_connector
+    loads = connector.get_async_load_scheduler()
+    assert connector.prepare_encoder_inputs(owner, [], blocked_input_id=0)
+    assert not loads.queries
+    assert not connector.prepare_encoder_inputs(owner, [0])
+    assert connector.has_pending_push_work()
+    assert not connector.prepare_encoder_inputs(peer, [], blocked_input_id=0)
+    assert loads.queries == [{"a"}]
+    assert manager.num_free_slots == manager.num_freeable_slots == 6
+    if outcome == "cancel-queued":
+        connector.request_finished(owner)
+        manager.free(owner)
+        connector.request_finished(peer)
+        manager.free(peer)
+        assert not loads.take_loads() and not loads.has_pending()
+        assert manager.num_free_slots == manager.num_freeable_slots == 8
+        return
+    [load] = loads.take_loads()
+    assert load.identifier == "a" and not loads.take_loads()
+    connector.request_finished(owner)
+    manager.free(owner)
+    if outcome == "resume-owner":
+        assert not connector.prepare_encoder_inputs(owner, [0])
+        assert not loads.take_loads()
+    else:
+        connector.request_finished(peer)
+        manager.free(peer)
+    assert manager.num_freeable_slots == 6
+    assert loads.complete({load.load_id: True}) == {"a"}
+    assert not loads.has_pending()
+    assert not connector.has_pending_push_work()
+    assert len(manager.take_events()) == 1
+    assert set(manager.request_cached_ids) == (
+        {"owner", "peer"} if outcome == "resume-owner" else set()
+    )
+    assert connector.prepare_encoder_inputs(owner, [0])
+    assert loads.queries == [{"a"}]
+    manager.free(owner)
+    manager.free(peer)
+    assert manager.num_freeable_slots == 8
+    assert manager.num_free_slots == 6
+
+
+def test_generic_async_reset_ignores_old_completion(generic_async_connector):
+    """A delayed completion report cannot publish a post-reset reservation."""
+    connector, manager, request, _ = generic_async_connector
+    loads = connector.get_async_load_scheduler()
+    assert not connector.prepare_encoder_inputs(request, [0])
+    [old] = loads.take_loads()
+    manager.reset()
+    connector.reset()
+    assert not connector.prepare_encoder_inputs(request, [0])
+    [current] = loads.take_loads()
+    assert current.load_id != old.load_id
+    assert not loads.complete({old.load_id: True})
+    assert manager.get_cached_num_encoder_embeds(request, 0) is None
+    assert connector.has_pending_push_work()
+    assert loads.complete({current.load_id: True}) == {"a"}
+    assert manager.get_cached_num_encoder_embeds(request, 0) == 2
+    manager.free(request)
+    assert manager.num_freeable_slots == 8
