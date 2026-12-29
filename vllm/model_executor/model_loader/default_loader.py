@@ -476,6 +476,9 @@ class DefaultModelLoader(BaseModelLoader):
         """
         from vllm.config import get_current_vllm_config
 
+        self.local_expert_ids = None
+        self.ep_filter_enabled = False
+
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
@@ -522,10 +525,27 @@ class DefaultModelLoader(BaseModelLoader):
             # The set comes from the config; skipping is only safe when the
             # model allocated exactly that layout.
             from vllm.model_executor.models.interfaces import (
+                MixtureOfExperts,
+                SupportsMultiModal,
                 get_mixture_of_experts_model,
             )
 
             moe_model = get_mixture_of_experts_model(model)
+            # The helper also returns None for unknown models. Only a
+            # directly reported empty PP stage can skip every routed expert.
+            if (
+                self.ep_filter_enabled
+                and parallel_config.pipeline_parallel_size > 1
+                and moe_model is None
+                and isinstance(model, MixtureOfExperts)
+                and not isinstance(model, SupportsMultiModal)
+                and getattr(model, "num_moe_layers", None) == 0
+                and isinstance(getattr(model, "moe_layers", None), list)
+                and not model.moe_layers
+            ):
+                self.local_expert_ids = set()
+                return
+
             layout = (
                 getattr(moe_model, "num_logical_experts", None),
                 getattr(moe_model, "num_physical_experts", None),
