@@ -2143,6 +2143,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 return None
             if LookupResult.MISS in statuses:
                 continue
+            if self._chunks_being_loaded and not self._chunks_being_loaded.isdisjoint(
+                batch.keys
+            ):
+                # Another request is loading this boundary; wait for it.
+                return None
             committed = self.manager.commit_hits(
                 batch.keys, batch.positions, req_context
             )

@@ -12962,3 +12962,74 @@ def test_divergent_hybrid_hit_resumes_from_tier_boundary(
                 (1, 3),
             ),
         )
+
+
+def test_hybrid_backfill_waits_for_a_boundary_loaded_in_the_same_step(
+    request_runner,
+):
+    """Two same-prefix replays backfilled in one step load the boundary once:
+    the second waits for the first's load instead of loading it again."""
+    runner = request_runner(
+        block_size=16,
+        num_gpu_blocks=32,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full_layer"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            make_kv_cache_group(
+                ["mamba_layer"],
+                mamba_layer(
+                    block_size=16,
+                    shapes=((16,),),
+                    dtypes=(torch.float16,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    token_ids = [0] * 112
+    runner.manager.prepare_store.side_effect = lambda *args, **kwargs: (
+        generate_store_output(list(args[0]))
+    )
+    runner.new_request(token_ids=token_ids)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=((0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 5)),
+    )
+
+    # Keep the local full-attention prefix (6 blocks), drop every Mamba state,
+    # and back the 96-token boundary in the tier for both groups.
+    runner.new_request(token_ids=token_ids)
+    runner.new_request(token_ids=token_ids)
+    first, second = runner.scheduler.requests["1"], runner.scheduler.requests["2"]
+    hashes = first.block_hashes
+    tier_keys = {make_offload_key(hashes[5], 0), make_offload_key(hashes[5], 1)}
+    runner.manager.lookup.side_effect = _as_batched(
+        lambda key, req_context: (
+            LookupResult.HIT if key in tier_keys else LookupResult.MISS
+        )
+    )
+    runner.manager.commit_hits.side_effect = lambda keys, positions, ctx: (
+        CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
+        if all(key in tier_keys for key in keys)
+        else None
+    )
+    pool = runner.scheduler.kv_cache_manager.block_pool
+    pool.evict_blocks(
+        {
+            block.block_id
+            for hash in hashes
+            if (blocks := pool.get_cached_block(hash, [1]))
+            for block in blocks
+        }
+    )
+
+    runner.scheduler.schedule()
+
+    assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert first.num_computed_tokens == 96
+    assert second.status == RequestStatus.WAITING
