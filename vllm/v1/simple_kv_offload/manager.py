@@ -30,6 +30,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     ExternalBlockHash,
     get_block_hash,
+    get_event_mm_lengths,
     get_group_id,
     is_mamba_group,
     make_block_hash_with_group_id,
@@ -82,6 +83,7 @@ class BlockStoreMeta:
     extra_keys: tuple[Any, ...] | None
     block_size: int | None = None
     lookahead_token_ids: list[int] | None = None
+    mm_lengths: list[int] | None = None
 
 
 @dataclass(slots=True)
@@ -938,6 +940,9 @@ class SimpleCPUOffloadScheduler:
                                 if self.cpu_block_pool.num_hash_lookahead_tokens
                                 else None
                             ),
+                            mm_lengths=get_event_mm_lengths(
+                                request, extra_keys, token_start, token_end
+                            ),
                         )
                     }
                     first_hash_idx = token_start // self.hash_block_size
@@ -977,6 +982,9 @@ class SimpleCPUOffloadScheduler:
                                 )
                                 if self.cpu_block_pool.num_hash_lookahead_tokens
                                 else None
+                            ),
+                            mm_lengths=get_event_mm_lengths(
+                                request, secondary_extra_keys, hash_start, hash_end
                             ),
                         )
                     block_meta.append(meta_by_hash)
@@ -1196,6 +1204,11 @@ class SimpleCPUOffloadScheduler:
                                 if token_ids
                                 and meta is not None
                                 and meta.lookahead_token_ids is not None
+                                else None
+                            ),
+                            mm_lengths=(
+                                [meta.mm_lengths]
+                                if token_ids and meta is not None and meta.mm_lengths
                                 else None
                             ),
                         )

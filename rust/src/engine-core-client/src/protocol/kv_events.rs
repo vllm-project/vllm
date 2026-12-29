@@ -144,6 +144,10 @@ pub struct BlockStored {
     /// None when lookahead hashing is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookahead_token_ids: Option<Vec<Vec<u32>>>,
+    /// Tokens of each multimodal input inside the block, one list per
+    /// block_hashes entry. None when no block contains a multimodal input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_lengths: Option<Vec<Vec<u32>>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

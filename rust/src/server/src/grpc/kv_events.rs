@@ -156,6 +156,9 @@ fn stored_to_proto(stored: BlockStored) -> pb::BlockStored {
         lookahead_token_ids: (stored.lookahead_token_ids.unwrap_or_default().into_iter())
             .map(|ids| pb::TokenIds { ids })
             .collect(),
+        mm_lengths: (stored.mm_lengths.unwrap_or_default().into_iter())
+            .map(|lengths| pb::MmLengths { lengths })
+            .collect(),
     }
 }
 
