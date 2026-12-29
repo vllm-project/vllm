@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -165,6 +165,9 @@ class MockLoadStoreSpec(LoadStoreSpec):
     def __init__(self, offload_keys: Iterable[OffloadKey]):
         self.offload_keys: list[OffloadKey] = list(offload_keys)
 
+    def select_chunks(self, indices: Sequence[int]) -> "MockLoadStoreSpec":
+        return MockLoadStoreSpec([self.offload_keys[i] for i in indices])
+
     def __repr__(self) -> str:
         return repr(self.offload_keys)
 
@@ -262,7 +265,9 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager.prepare_load = lambda keys, positions, req_context: (
             MockLoadStoreSpec(keys)
         )
-        self.manager.lookup.return_value = LookupResult.MISS
+        self.manager.lookup.side_effect = lambda keys, req_context, **_: (
+            [LookupResult.MISS] * len(keys)
+        )
         self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False

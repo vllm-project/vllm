@@ -64,6 +64,7 @@ from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
+    WeightUpdateState,
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -78,10 +79,7 @@ from vllm.model_executor.model_loader.base_loader import (
     unbind_model_loader,
 )
 from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
-from vllm.model_executor.model_loader.weight_checksum import (
-    compute_tensor_digests,
-    zero_weights,
-)
+from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.model_executor.model_loader.weight_utils import (
     release_checkpoint_page_cache,
 )
@@ -149,6 +147,11 @@ from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
+)
+from vllm.v1.worker.weight_checker import (
+    compute_worker_weight_checksums,
+    reset_worker_weights,
+    weight_checker_conflict,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
@@ -255,8 +258,8 @@ class Worker(WorkerBase):
         # is available, since the engine needs a reference to the model.
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        # Update targets (is_draft) whose weights may be incomplete.
-        self._incomplete_weight_updates: set[bool] = set()
+        # State of each update target (is_draft) not left COMMITTED.
+        self._weight_update_states: dict[bool, WeightUpdateState] = {}
         self._weight_update_is_draft = False
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
@@ -433,21 +436,18 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
-    def _weight_checksum_prefix(self) -> str:
-        # data_parallel_rank is 0 in dense workers; only the index is unique.
-        dp = self.parallel_config.data_parallel_index
-        pp = get_pp_group().rank_in_group
-        pcp = get_pcp_group().rank_in_group
-        tp = get_tp_group().rank_in_group
-        return f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
+    def weight_checker_conflict(
+        self, model: WeightCheckerModel, reset: bool
+    ) -> str | None:
+        return weight_checker_conflict(self, model, reset)
 
-    def compute_weight_checksums(self) -> dict[str, str]:
-        prefix = self._weight_checksum_prefix()
-        digests = compute_tensor_digests(self.model_runner.get_model())
-        return {prefix + name: digest for name, digest in digests.items()}
+    def compute_weight_checksums(
+        self, model: WeightCheckerModel = "target"
+    ) -> dict[str, str]:
+        return compute_worker_weight_checksums(self, model)
 
-    def reset_weights(self) -> None:
-        zero_weights(self.model_runner.get_model())
+    def reset_weights(self, model: WeightCheckerModel = "target") -> None:
+        reset_worker_weights(self, model)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
@@ -716,14 +716,12 @@ class Worker(WorkerBase):
 
         # Fingerprint before loading: model init and process_weights_after_loading
         # may mutate cache_config or hf_config.quantization_config.
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
+        if not load_dummy_weights and self.vllm_config.model_share_config is not None:
             self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
+                self.vllm_config,
+                export=self.vllm_config.model_share_config.export,
             )
+            self.model_share_engine.pull_before_load()
 
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(
@@ -771,9 +769,6 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
-
-        if self.model_share_engine is not None and not load_dummy_weights:
-            self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1235,6 +1230,9 @@ class Worker(WorkerBase):
             )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
+        if self.model_share_engine is not None:
+            self.model_share_engine.pull_before_warmup(self.model_runner.get_model())
+
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
@@ -1396,6 +1394,10 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
         startup_timing.dump()
 
+        if self.model_share_engine is not None:
+            self.model_share_engine.push_warmup_caches()
+            self.model_share_engine.share(self.model_runner.get_model())
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1470,16 +1472,23 @@ class Worker(WorkerBase):
     def get_draft_model(self) -> nn.Module | None:
         return self.model_runner.get_draft_model()
 
+    def has_resident_draft_config(self) -> bool:
+        spec = self.speculative_config
+        return (
+            spec is not None
+            and spec.draft_model_config is not None
+            and not spec.prefill_context_kv_only
+        )
+
+    def get_resident_draft_model(self) -> nn.Module | None:
+        return self.get_draft_model() if self.has_resident_draft_config() else None
+
     def supports_draft_weight_updates(self) -> bool:
         engine = self.weight_transfer_engine
-        speculative_config = self.speculative_config
         return (
             engine is not None
             and engine.supports_draft_weight_update
-            and self.model_runner.get_draft_model() is not None
-            and speculative_config is not None
-            and speculative_config.draft_model_config is not None
-            and not speculative_config.prefill_context_kv_only
+            and self.get_resident_draft_model() is not None
         )
 
     def _set_draft_weight_update_target(self) -> None:
@@ -1917,14 +1926,15 @@ class Worker(WorkerBase):
             logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
-        return bool(self._incomplete_weight_updates)
+        return bool(self._weight_update_states)
+
+    def get_weight_update_state(self) -> str:
+        return WeightUpdateState.worst(self._weight_update_states.values()).value
 
     def start_weight_update(self) -> None:
-        """Start a new weight update session.
+        """Start a weight update session, restarting if one is already active.
 
-        Delegates engine-specific preparation (e.g. layerwise reload setup) to
-        the configured weight transfer engine. The worker only tracks that a
-        session is active.
+        Delegates preparation to the configured weight transfer engine.
         """
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update()
@@ -1958,10 +1968,7 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            raise RuntimeError(
-                "start_weight_update called while a weight update is already "
-                "active. Call finish_weight_update first."
-            )
+            self._end_weight_update(refresh=False)
 
         draft_model = self.get_draft_model() if is_draft else None
         try:
@@ -1973,9 +1980,11 @@ class Worker(WorkerBase):
                 share_source_lm_heads(draft_model)
             # Starting may already move weights; only a successful finish
             # restores them.
-            self._incomplete_weight_updates.add(is_draft)
+            self._weight_update_states[is_draft] = WeightUpdateState.INCOMPLETE
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
+            if is_draft in self._weight_update_states:
+                self._weight_update_states[is_draft] = WeightUpdateState.POISONED
             self.weight_transfer_engine.reset_weight_update_target()
             if draft_model is not None:
                 restore_quantized_lm_heads(draft_model, refresh=False)
@@ -2035,6 +2044,10 @@ class Worker(WorkerBase):
     def _end_weight_update(self, refresh: bool) -> None:
         assert self.weight_transfer_engine is not None
         self._weight_update_active = False
+        if not refresh:
+            self._weight_update_states[self._weight_update_is_draft] = (
+                WeightUpdateState.POISONED
+            )
         self._weight_update_kv_cache_loan.close()
         self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (
@@ -2055,19 +2068,19 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             try:
                 self.weight_transfer_engine.finish_weight_update()
+                self._end_weight_update(refresh=True)
+                # Weight transfer bypasses GPUModelRunner.reload_weights().
+                if not self._weight_update_is_draft:
+                    self.model_runner.on_target_weights_replaced()
             except BaseException:
-                # a failed finish cannot be retried: end the session so that
-                # a new full update can start
-                self._end_weight_update(refresh=False)
+                if self._weight_update_active:
+                    self._end_weight_update(refresh=False)
+                else:
+                    self._weight_update_states[self._weight_update_is_draft] = (
+                        WeightUpdateState.POISONED
+                    )
                 raise
-            finally:
-                self._weight_update_kv_cache_loan.close()
-            self._end_weight_update(refresh=True)
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
-
-        # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft:
-            self.model_runner.on_target_weights_replaced()
+            self._weight_update_states.pop(self._weight_update_is_draft, None)
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
@@ -2170,7 +2183,7 @@ def init_worker_distributed_environment(
         parallel_config.tensor_parallel_size,
         parallel_config.pipeline_parallel_size,
         parallel_config.prefill_context_parallel_size,
-        parallel_config.decode_context_parallel_size,
+        parallel_config.max_dcp_size,
     )
 
     # Init ec connector here before KV caches init

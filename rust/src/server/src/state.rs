@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use openssl::error::ErrorStack;
-use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::warn;
@@ -16,7 +15,9 @@ use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
 use vllm_llm::{EngineCoreLlm, Llm};
 
-use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePath};
+use crate::config::{
+    AccessLogConfig, ApiServerOptions, CorsConfig, EngineCoreConfig, LoraModulePath,
+};
 use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
 };
@@ -24,9 +25,16 @@ use crate::middleware::ApiKeyAuth;
 use crate::model_names::ServedModelNames;
 use crate::routes::decisions::NextTokenReads;
 use crate::runtime::build_request_runtime;
-use crate::server_info::{ServerInfoConfigFormat, ServerInfoSnapshot};
+use crate::server_info::ServerInfoSnapshot;
 
 const SHUTDOWN_REFCOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The engine-core connection that the server made itself.
+pub(crate) struct EngineCoreState {
+    pub config: EngineCoreConfig,
+    /// Runtime server information returned by `/server_info`.
+    pub server_info: ServerInfoSnapshot,
+}
 
 /// Shared router state for the minimal single-model OpenAI server.
 pub struct AppState {
@@ -44,8 +52,6 @@ pub struct AppState {
     pub cors: CorsConfig,
     /// HTTP access log settings.
     pub access_log: AccessLogConfig,
-    /// Runtime server information returned by `/server_info`, when available.
-    server_info: Option<ServerInfoSnapshot>,
     pub(crate) api_key_auth: ApiKeyAuth,
     /// Number of in-flight inference requests currently owned by this frontend.
     server_load: AtomicU64,
@@ -55,12 +61,10 @@ pub struct AppState {
     model_path: Option<String>,
     /// Lazily initialized runtime for heavyweight request paths.
     request_runtime: OnceLock<BackgroundShutdownRuntime>,
-    /// Profiler mode that registers `/start_profile` and `/stop_profile`
-    /// routes when present.
-    pub profiler: Option<String>,
-    /// Whether the `Llm` is an [`EngineCoreLlm`] the server connected itself,
-    /// so routes and services that drive its engine-core client are served.
-    has_engine_core_client: bool,
+    /// Present when the `Llm` is an [`EngineCoreLlm`] the server connected
+    /// itself, so routes and services that drive its engine-core client are
+    /// served.
+    engine_core: Option<EngineCoreState>,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
 }
@@ -86,14 +90,12 @@ impl AppState {
             system_fingerprint: None,
             cors: CorsConfig::default(),
             access_log: AccessLogConfig::default(),
-            server_info: None,
             api_key_auth: ApiKeyAuth::default(),
             server_load: AtomicU64::new(0),
             lora_manager: LoraManager::new(),
             model_path: None,
             request_runtime: OnceLock::new(),
-            profiler: None,
-            has_engine_core_client: false,
+            engine_core: None,
             decisions: None,
         }
     }
@@ -146,39 +148,19 @@ impl AppState {
         self
     }
 
-    /// Mark the `Llm` as an [`EngineCoreLlm`] the server connected itself, so
+    /// Set the engine-core connection that the server made for its `Llm`, so
     /// routes and services that drive its engine-core client are served.
     ///
     /// # Panics
     ///
     /// Panics if the `Llm` is not an [`EngineCoreLlm`].
-    pub(crate) fn with_engine_core_client(mut self) -> Self {
+    pub(crate) fn with_engine_core(mut self, engine_core: EngineCoreState) -> Self {
         assert!(
             self.engine_core_llm().is_some(),
             "the server's `Llm` is not an `EngineCoreLlm`"
         );
-        self.has_engine_core_client = true;
+        self.engine_core = Some(engine_core);
         self
-    }
-
-    /// Set the profiler mode that enables `/start_profile` and `/stop_profile`.
-    pub fn with_profiler(mut self, profiler: Option<String>) -> Self {
-        self.profiler = profiler;
-        self
-    }
-
-    /// Attach the runtime server information snapshot used by `/server_info`.
-    pub(crate) fn with_server_info(mut self, server_info: ServerInfoSnapshot) -> Self {
-        self.server_info = Some(server_info);
-        self
-    }
-
-    /// Build a `/server_info` response payload.
-    pub(crate) fn server_info_response(
-        &self,
-        config_format: ServerInfoConfigFormat,
-    ) -> Option<Value> {
-        self.server_info.as_ref().map(|server_info| server_info.response(config_format))
     }
 
     /// Configure API keys accepted by guarded HTTP routes.
@@ -247,6 +229,7 @@ impl AppState {
         self: &Arc<Self>,
         module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         self.ensure_lora_enabled()?;
         // A load whose caller goes away runs to completion: the engines finish
@@ -260,6 +243,7 @@ impl AppState {
                     &state.served_model_names,
                     module,
                     load_inplace,
+                    lora_version,
                 )
                 .await
         })
@@ -310,11 +294,17 @@ impl AppState {
         (self.llm() as &dyn Any).downcast_ref()
     }
 
-    /// Whether the `Llm` is an [`EngineCoreLlm`] the server connected itself,
-    /// so routes and services that need its engine-core client can be served.
-    /// A provided `Llm` is opaque even when it is an `EngineCoreLlm`.
-    pub(crate) fn has_engine_core_client(&self) -> bool {
-        self.has_engine_core_client
+    /// The engine-core connection, if the server made it itself, so routes and
+    /// services that need its engine-core client can be served. A provided
+    /// `Llm` is opaque even when it is an `EngineCoreLlm`.
+    pub(crate) fn engine_core(&self) -> Option<&EngineCoreState> {
+        self.engine_core.as_ref()
+    }
+
+    /// Profiler mode that registers `/start_profile` and `/stop_profile`
+    /// routes when present.
+    pub(crate) fn profiler(&self) -> Option<&str> {
+        self.engine_core()?.config.profiler.as_deref()
     }
 
     /// Return a reference to the underlying engine core client for utility
@@ -323,8 +313,8 @@ impl AppState {
     /// # Panics
     ///
     /// Panics if the server does not run an [`EngineCoreLlm`]. Routes and
-    /// services that call this are only built when
-    /// [`Self::has_engine_core_client`] holds.
+    /// services that call this are only built when [`Self::engine_core`] is
+    /// present.
     pub(crate) fn engine_core_client(&self) -> &EngineCoreClient {
         (self.engine_core_llm().expect("route requires an `EngineCoreLlm`")).engine_core_client()
     }

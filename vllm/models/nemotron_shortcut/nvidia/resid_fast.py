@@ -1456,18 +1456,51 @@ def _layer_fast(layer, streams, pre, spec: _Spec, store: bool):
     return new, _pre_from(spec, a, b, b1, b2)
 
 
+def _configure_weight_offload() -> bool:
+    """The fused loop bypasses the offloader's per-layer forward wrappers."""
+    from vllm.model_executor.offloader import (
+        NoopOffloader,
+        PrefetchOffloader,
+        UVAOffloader,
+        get_offloader,
+    )
+    from vllm.model_executor.offloader.prefetch import _get_next_prefetch_index
+
+    offloader = get_offloader()
+    if isinstance(offloader, NoopOffloader):
+        return True
+    if isinstance(offloader, UVAOffloader):
+        # The embedding lookup finishes before the loop. An empty selector
+        # can also offload decoder weights.
+        return (
+            offloader.uva_offloading
+            and bool(offloader.cpu_offload_params)
+            and offloader.cpu_offload_params <= {"embed_tokens", "embed_tokens.weight"}
+        )
+    # The preceding layer already reads the next layer's norms and scales.
+    # Only the routed matrices can safely wait until their own layer.
+    if not (
+        isinstance(offloader, PrefetchOffloader)
+        and offloader.offload_params
+        and offloader.offload_params <= {"w13_weight", "w2_weight"}
+    ):
+        return False
+
+    selected = offloader.module_offloaders
+    if not all(_is_shortcut(entry.module) for entry in selected):
+        return False
+    for i, entry in enumerate(selected):
+        target = _get_next_prefetch_index(i, offloader.prefetch_step, len(selected))
+        entry.module._expert_prefetch = (i, target)
+    return True
+
+
 def model_supported(model, vllm_config) -> str | None:
     """None if the fast path applies to this NemotronShortcutTextModel, else
     the reason."""
     from vllm.distributed import get_pp_group
-    from vllm.model_executor.offloader import NoopOffloader, get_offloader
 
     cfg = model.config
-    # CPU weight prefetch wraps each layer's forward() to wait for that layer's
-    # weights and start the next layer's load; the fused backbones (this one
-    # and resid_quant's, which needs it) call the blocks without forward().
-    if not isinstance(get_offloader(), NoopOffloader):
-        return "CPU weight prefetch is active"
     if get_pp_group().world_size != 1:
         return "pipeline parallel"
     if not getattr(cfg, "residual_in_fp32", False):
@@ -1491,6 +1524,8 @@ def model_supported(model, vllm_config) -> str | None:
         for c in conns:
             if c is None or getattr(c, "retention_logit", None) is None:
                 return f"{type(layer).__name__} has no learned-retention wide residual"
+    if not _configure_weight_offload():
+        return "CPU weight prefetch is active"
     for layer in model.layers:
         # Piecewise shortcut-MoE (DP > 1) mixers read BF16 hidden states
         # (mix_piecewise runs the input projections itself): no FP8 prequant.
@@ -1503,7 +1538,11 @@ def model_supported(model, vllm_config) -> str | None:
 
 
 def forward_backbone(
-    model, streams: torch.Tensor, aux_hidden_states: list[torch.Tensor]
+    model,
+    streams: torch.Tensor,
+    aux_hidden_states: list[torch.Tensor],
+    next_spec=_next_spec,
+    run_layer=_layer_fast,
 ) -> torch.Tensor:
     """All blocks of `model` (a NemotronShortcutTextModel) plus the final
     readout norm."""
@@ -1511,11 +1550,17 @@ def forward_backbone(
     pre = _orig_pre(layers[0], streams)
     for i, layer in enumerate(layers):
         nxt = layers[i + 1] if i + 1 < len(layers) else None
-        spec = _next_spec(model, nxt)
+        spec = next_spec(model, nxt)
         capture = i + 1 in model.aux_hidden_state_layers
-        streams, pre = _layer_fast(
+        prefetch = getattr(layer, "_expert_prefetch", None)
+        if prefetch is not None:
+            torch.ops.vllm.wait_prefetch(streams, prefetch[0])
+        streams, pre = run_layer(
             layer, streams, pre, spec, store=nxt is not None or capture
         )
+        if prefetch is not None:
+            output = streams if nxt is not None else pre[0]
+            torch.ops.vllm.start_prefetch(output, prefetch[1])
         if capture:
             aux_hidden_states.append(model._read_aux_hidden(streams))
     return pre[0]
