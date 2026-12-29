@@ -12,8 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from tests.utils import multi_gpu_only
-from vllm.config import SpeculativeConfig, get_current_vllm_config
-from vllm.config.mamba import MambaConfig
+from vllm.config import get_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
@@ -86,11 +85,9 @@ def _step(mixer, state, q, k, v, a, b, l2norm: bool = True):
 @pytest.mark.parametrize("heads", [4, 10, 24])
 @pytest.mark.parametrize("width", [1, 4, 8, 16])
 @pytest.mark.parametrize("batch", [1, 8])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads, dtype):
+def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     """Decode and verify keep every accepted token's state snapshot, skip
-    unallocated (-1) slots and leave the other slots alone, also in a graph.
-    An FP16 pool rounds each stored snapshot to nearest."""
+    unallocated (-1) slots and leave the other slots alone, also in a graph."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
     mixer = _mixer(heads)
@@ -103,15 +100,14 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads, dtype
     a = torch.randn(batch, width, heads, device=device, dtype=q.dtype)
     b = torch.randn(batch, width, n, heads, device=device, dtype=q.dtype)
     pool = torch.randn(batch * (width + 1) + 1, heads, VALUE, KEY, device=device)
-    pool = pool.to(dtype)
     original = pool.clone()
     read = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
     slots = torch.arange(
         batch + 1, batch * (width + 1) + 1, device=device, dtype=torch.int32
     ).reshape(batch, width)
     slots[-1, -1] = -1  # an unallocated snapshot, as in a ragged window
-    state = original[read.long()].float()
-    expected_pool = original.to(torch.float32, copy=True)
+    state = original[read.long()].clone()
+    expected_pool = original.clone()
     expected = torch.empty_like(v[:, :, 0], dtype=torch.float32)
     for t in range(width):
         expected[:, t] = _step(
@@ -141,10 +137,8 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads, dtype
     actual, returned_pool = run(out)
     assert actual.data_ptr() == out.data_ptr()
     assert returned_pool.data_ptr() == pool.data_ptr()
-    # FP16 adds the store's rounding, half a unit in the last place.
-    pool_tol = dict(atol=2e-4, rtol=2e-3 if dtype == torch.float32 else 3e-3)
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(pool.float(), expected_pool, **pool_tol)
+    torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
     torch.testing.assert_close(pool[0], original[0], atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -153,7 +147,7 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads, dtype
     graph.replay()
     torch.accelerator.synchronize()
     torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(pool.float(), expected_pool, **pool_tol)
+    torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
 
 
 @pytest.mark.parametrize("drafts", [(3, 1, 0, 3), (0, 0)])
@@ -216,87 +210,6 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     torch.testing.assert_close(captured, eager, atol=0, rtol=0)
     torch.testing.assert_close(conv, eager_states[0], atol=0, rtol=0)
     torch.testing.assert_close(ssm, eager_states[1], atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("width", [1, 4])
-def test_fp16_decode_replay_skips_padded_rows(width):
-    """A real row becomes padding at replay, for decode and MTP verification."""
-    cfg = get_current_vllm_config()
-    cfg.cache_config.enable_prefix_caching = True
-    cfg.cache_config.mamba_ssm_cache_dtype = "float16"
-    cfg.mamba_config = MambaConfig(
-        backend="flashinfer",
-        enable_stochastic_rounding=True,
-        stochastic_rounding_philox_rounds=5,
-    )
-    if width > 1:
-        cfg.speculative_config = SpeculativeConfig(
-            method="ngram", num_speculative_tokens=width - 1
-        )
-    mixer = _mixer(4, num_householder=3).bfloat16()
-    assert mixer.get_cache_checkpoint_alignment() is None
-    tokens = 2 * width
-    with torch.device(mixer.A_log.device):
-        conv = torch.randn(
-            tokens + 1, mixer.conv_kernel_size + width - 2, mixer.conv_dim
-        ).bfloat16()
-        if is_conv_state_dim_first():
-            conv = conv.transpose(1, 2).contiguous()
-        state = torch.zeros(
-            tokens + 1, mixer.num_heads, VALUE, KEY, dtype=torch.float16
-        )
-        mixer.kv_cache = (conv, state)
-        slots = torch.arange(1, tokens + 1, dtype=torch.int32).view(2, width)
-        starts = torch.arange(3, dtype=torch.int32) * width
-        if width == 1:
-            meta = GDNAttentionMetadata(
-                0,
-                0,
-                2,
-                2,
-                0,
-                0,
-                tokens,
-                non_spec_query_start_loc=starts,
-                non_spec_state_indices_tensor=slots[:, 0],
-            )
-        else:
-            meta = GDNAttentionMetadata(
-                0,
-                0,
-                0,
-                0,
-                2,
-                tokens,
-                tokens,
-                spec_query_start_loc=starts,
-                spec_state_indices_tensor=slots,
-                spec_sequence_masks=torch.ones(2, dtype=torch.bool),
-                spec_token_indx=torch.arange(tokens, dtype=torch.int32),
-                num_accepted_tokens=torch.ones(2, dtype=torch.int32),
-            )
-        inputs = [
-            torch.randn(tokens, dim).bfloat16()
-            for dim in (
-                mixer.conv_dim,
-                mixer.num_householder * mixer.num_heads,
-                mixer.num_heads,
-            )
-        ]
-        out = torch.empty(tokens, mixer.num_heads, VALUE, dtype=torch.bfloat16)
-
-    with set_forward_context({"gdp": meta}, cfg):
-        torch.ops.vllm.nemotron_shortcut_gdp(*inputs, out, "gdp")
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            torch.ops.vllm.nemotron_shortcut_gdp(*inputs, out, "gdp")
-    slots[1].zero_()
-    state.zero_()
-    out.fill_(float("nan"))
-    graph.replay()
-    assert torch.isfinite(out).all() and not out[width:].count_nonzero()
-    assert not state[0].count_nonzero() and not state[width + 1 :].count_nonzero()
-    assert state[width].count_nonzero()
 
 
 @pytest.mark.parametrize("heads", [4, 24])
@@ -828,3 +741,88 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
         assert torch.equal(actual_ssm, expected_ssm)
     # The conv windows are copies of the input on either path.
     assert torch.equal(actual_conv, expected_conv)
+
+
+@pytest.mark.parametrize(
+    "prefills,decodes,spec", [(0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 0, 1)]
+)
+def test_fp16_cache_rejects_decode_before_mutation(prefills, decodes, spec):
+    mixer = _mixer(4, num_householder=3)
+    state = torch.ones(2, device="cuda", dtype=torch.float16)
+    mixer.kv_cache = (state.clone(), state)
+    md = GDNAttentionMetadata(
+        prefills,
+        2 * prefills,
+        decodes,
+        decodes,
+        spec,
+        2 * spec,
+        2 * prefills + decodes + 2 * spec,
+    )
+    with (
+        set_forward_context({mixer.prefix: md}, get_current_vllm_config()),
+        pytest.raises(ValueError, match="FP16 GDP decode requires"),
+    ):
+        mixer._forward(state, state, state, state)
+    for tensor in mixer.kv_cache:
+        assert torch.all(tensor == 1)
+
+
+@pytest.mark.parametrize(
+    "enabled,rounds,expected", [(False, 0, 0), (True, 0, 10), (True, 7, 7)]
+)
+def test_fp16_prefill_rounding(monkeypatch, enabled, rounds, expected):
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg.cache_config, "mamba_ssm_cache_dtype", "float16")
+    monkeypatch.setattr(cfg.mamba_config, "enable_stochastic_rounding", enabled)
+    monkeypatch.setattr(cfg.mamba_config, "stochastic_rounding_philox_rounds", rounds)
+    mixer = _mixer(4, num_householder=3)
+    assert mixer.philox_rounds == expected
+    assert mixer.get_cache_checkpoint_alignment() is None
+
+
+def test_fp16_prefill_without_replay(monkeypatch):
+    """Run the native mixer on a new prompt and a resumed prompt."""
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg.cache_config, "mamba_ssm_cache_dtype", "float16")
+    mixer = _mixer(4, num_householder=3).bfloat16()
+    device = mixer.A_log.device
+    conv = torch.zeros(4, mixer.conv_dim, 3, device=device, dtype=torch.bfloat16)
+    if not is_conv_state_dim_first():
+        conv = conv.transpose(-1, -2).contiguous()
+    state = torch.randn(4, 4, VALUE, KEY, device=device, dtype=torch.float16)
+    before = state.clone()
+    mixer.kv_cache = conv, state
+    loc = torch.tensor([0, 6, 12], device="cpu", dtype=torch.int32)
+    nums, batch_ptr, offsets = compute_causal_conv1d_metadata(loc, device=device)
+    md = GDNAttentionMetadata(
+        2,
+        12,
+        0,
+        0,
+        0,
+        0,
+        12,
+        has_initial_state=torch.tensor([False, True], device=device),
+        non_spec_query_start_loc=loc.to(device),
+        non_spec_query_start_loc_cpu=loc,
+        non_spec_state_indices_tensor=torch.tensor(
+            [3, 1], device=device, dtype=torch.int32
+        ),
+        nums_dict=nums,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=offsets,
+    )
+    inputs = [
+        torch.randn(12, width, device=device, dtype=torch.bfloat16)
+        for width in (mixer.conv_dim, 12, 4)
+    ]
+    out = torch.empty(12, 4, VALUE, device=device, dtype=torch.bfloat16)
+    with set_forward_context({mixer.prefix: md}, cfg):
+        mixer._forward(*inputs, out)
+    assert torch.isfinite(out).all()
+    assert torch.equal(state[::2], before[::2])
+    for slot in (1, 3):
+        assert not torch.equal(state[slot], before[slot])
