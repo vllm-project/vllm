@@ -1554,6 +1554,10 @@ def resolve_tuned_matmul_configs() -> None:
     _TUNED_MATMUL_CONFIGS_RESOLVED = True
 
 
+_FP32_SMALL_TILE_MAX_M = 256
+_FP32_SMALL_TILE_MAX_N = 384
+
+
 def _get_matmul_config(
     M: int,
     N: int,
@@ -1561,6 +1565,23 @@ def _get_matmul_config(
     dtype: torch.dtype,
     default: dict[str, int],
 ) -> dict[str, int]:
+    if dtype == torch.float32:
+        # Keep BLOCK_SIZE_K fixed at 32 so small-tile (16x16) and large-tile
+        # (128x128) IEEE FP32 FMA paths share the exact same K-reduction order.
+        if (
+            current_platform.is_cuda()
+            and M <= _FP32_SMALL_TILE_MAX_M
+            and N <= _FP32_SMALL_TILE_MAX_N
+        ):
+            return {
+                "BLOCK_SIZE_M": 16,
+                "BLOCK_SIZE_N": 16,
+                "BLOCK_SIZE_K": 32,
+                "GROUP_SIZE_M": 1 if M <= 16 else 8,
+                "num_warps": 2,
+                "num_stages": 4,
+            }
+        return default
     if not _TUNED_MATMUL_CONFIGS_RESOLVED:
         resolve_tuned_matmul_configs()
     if dtype != torch.bfloat16:
