@@ -412,13 +412,16 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             # {"quant_algo": "...", "quant_method": "modelopt"}
             quant_method = config.get("quant_algo")
 
-            # "kv_cache_scheme" (a dict) instead of "kv_cache_quant_algo" (a string).
+            # "kv_cache_scheme" is a dict for FP8. Other algorithms, NVFP4 among
+            # them, would come as a bare string under "kv_cache_scheme".
             kv_cache_scheme = config.get("kv_cache_scheme")
             if isinstance(kv_cache_scheme, dict) and (
                 kv_cache_scheme.get("type") == "float"
                 and kv_cache_scheme.get("num_bits") == 8
             ):
                 kv_cache_quant_method = "FP8"
+            elif isinstance(kv_cache_scheme, str):
+                kv_cache_quant_method = kv_cache_scheme
             else:
                 kv_cache_quant_method = None
 

@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo routing for decode batches of at most 16 tokens, in one launch: the
-sigmoid of the FP32 router logits plus the correction bias, top-8 of 256
-experts, the selected sigmoid scores renormalized and scaled, written as
-global expert ids (int32 [b, 8]) and weights (FP32 [b, 8]), and the TRT-LLM-gen
-routing metadata of this rank's experts for one GEMM tile, so the routed MoE
-op runs its GEMMs without a routing kernel of its own.
+"""Ergo top-8 routing and TRT-LLM metadata for decode.
 
 The ids and weights are bitwise those of vLLM's `topkGating` (the stock
 router's `select_experts`): sigmoid as 1 / (1 + __expf(-x)) without fast
@@ -14,18 +9,8 @@ score + bias with ties to the lowest expert, weights score * (scale / sum) with
 the sum of the selected scores taken in selection order (1 when not
 positive), all in round-to-nearest FP32.
 
-The metadata is Muse Spark's routing metadata (`cutedsl/moe/routing.py`) at
-16 tokens: local expert e takes ceil(count_e / tile) CTAs at the exclusive
-prefix sum of the CTA counts in expert order, and its routes take the permuted
-rows from that CTA offset times tile, in token order; a route to another
-rank's expert and the padding rows of each expert's last CTA map to -1. The
-histogram and per-expert token counts are not written, nor the guard element.
-
-Launch: one CTA of 512 threads, one warp per token row, with programmatic
-dependent launch: the bias is read before `griddepcontrol.wait`, the logits
-after it. `ErgoRouting.route` also computes the logits (the BF16 router GEMM,
-FP32 sums in another order than cuBLAS's) in the same launch
-(`_RouterKernel`).
+Local experts receive tile-aligned rows in token order. Padding and remote
+routes map to -1. The histogram, expert counts and guard remain unwritten.
 """
 
 import functools
@@ -34,7 +19,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64, const_expr
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import dsl_user_op
 
@@ -44,10 +29,13 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (  # noqa: E501
     _f32_op,
+    _ordered,
     add_rn,
     atomic_add1_acq_rel_u32_address,
     atomic_exch_zero_u32_address,
-    load_global_nc_u32x4_address,
+    f32_bits,
+    load_global_f32x4_address,
+    load_global_u32_address,
     load_global_u32x4,
     lowest_set_bit,
     mma_m16n8k16_bf16,
@@ -58,19 +46,25 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.moe import (
     routing as muse,
 )
+from vllm.utils.math_utils import cdiv, round_up
 
-EXPERTS = 256
-TOP_K = 8
-MAX_TOKENS = 16
+from ..ops.routed_moe import EXPERTS, HIDDEN, TOP_K, max_ctas
+
+# Last 16-row tile that fits the fused router's shared memory.
+MAX_TOKENS = 400
+# When hooks supply logits, unrolling the full workspace slows small batches.
+SMALL_ROUTING_TOKENS = 128
 WARP = 32
-THREADS = WARP * MAX_TOKENS
+WARPS = 16
+THREADS = WARP * WARPS
 EXPERTS_PER_LANE = EXPERTS // WARP
-WARPS = THREADS // WARP
+# Bit t % 32 of word t // 32 of a local expert's token mask: token t routes to it.
+MASK_WORDS = cdiv(MAX_TOKENS, WARP)
 ROUTES = MAX_TOKENS * TOP_K
-HIDDEN = 8192
 # The router: CTAs of ROUTER_EXPERTS experts (the MMA's N) and 1 / ROUTER_SPLITS
 # of the columns, each warp ROUTER_WARP_COLUMNS of them in chunks of
-# ROUTER_CHUNK (4 lanes x 8).
+# ROUTER_CHUNK (4 lanes x 8), for each 16-row tile (the MMA's M) of tokens.
+M_TILE = 16
 ROUTER_EXPERTS = 8
 ROUTER_SPLITS = 4
 ROUTER_GROUPS = EXPERTS // ROUTER_EXPERTS
@@ -78,6 +72,14 @@ ROUTER_CTAS = ROUTER_GROUPS * ROUTER_SPLITS
 ROUTER_WARP_COLUMNS = HIDDEN // ROUTER_SPLITS // WARPS
 ROUTER_CHUNK = 32
 ROUTER_CHUNKS = ROUTER_WARP_COLUMNS // ROUTER_CHUNK
+# The router's shared memory at MAX_TOKENS rows, its allocations in order: the
+# tiles' FP32 partial logits and `last`, padded to the 16-byte alignment of the
+# token masks, CTA offsets, warp CTAs and routes that follow.
+ROUTER_SMEM_BYTES = (
+    round_up(cdiv(MAX_TOKENS, M_TILE) * THREADS * 4 * 4 + 4, 16)
+    + (MASK_WORDS * EXPERTS + EXPERTS + WARPS + ROUTES) * 4
+)
+assert MAX_TOKENS % M_TILE == 0 and ROUTER_SMEM_BYTES <= 227 * 1024
 
 # The int32 metadata buffer: offsets of its fields, each 16-byte aligned. A
 # CTA holds at least one route.
@@ -89,7 +91,7 @@ META_CTA_BATCH = META_EXPANDED_TO_PERMUTED + ROUTES  # [CTAs]
 META_CTA_LIMIT = META_CTA_BATCH + MAX_CTAS  # [CTAs]
 META_PERMUTED_TO_TOKEN = META_CTA_LIMIT + MAX_CTAS  # [CTAs * tile]
 MAX_TILE = 256
-assert ROUTES <= THREADS and EXPERTS <= THREADS
+assert EXPERTS <= THREADS
 assert META_PERMUTED_TO_TOKEN % 4 == 0
 
 
@@ -118,7 +120,39 @@ def _div_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     return _f32_op("div.rn.f32 $0, $1, $2;", "=f,f,f", (a, b), loc, ip)
 
 
+@dsl_user_op
+def _wait_until(address: Int64, count: Int32, *, loc=None, ip=None) -> None:
+    """Wait for count with GPU-scope acquire semantics. Polls with relaxed
+    loads that skip L1 and fences once: ld.acquire would invalidate L1 on
+    every poll."""
+    _ordered(
+        "\n".join(
+            [
+                "{",
+                ".reg .pred p;",
+                ".reg .u32 v;",
+                "W${:uid}:",
+                "ld.relaxed.gpu.global.L1::no_allocate.u32 v, [$0];",
+                "setp.lt.u32 p, v, $1;",
+                "@p bra W${:uid};",
+                "fence.acquire.gpu;",
+                "}",
+            ]
+        ),
+        "l,r,~{memory}",
+        (Int64(address), Int32(count)),
+        loc,
+        ip,
+    )
+
+
 class _RoutingKernel:
+    def __init__(self, rows: int, fc2_offset: int) -> None:
+        self.rows = rows
+        self.steps = cdiv(rows, WARPS)
+        self.mask_words = cdiv(rows, WARP)
+        self.fc2_offset = fc2_offset
+
     @cute.jit
     def __call__(
         self,
@@ -160,41 +194,62 @@ class _RoutingKernel:
         # tokens[e]: bit t set when token t routes to local expert e;
         # cta_offset[e]: its first CTA; warp_ctas[w]: the CTAs of warp w's
         # experts; routes: the selected ids.
-        tokens = smem.allocate_tensor(Uint32, cute.make_layout(EXPERTS), 16)
+        tokens = smem.allocate_tensor(
+            Uint32, cute.make_layout(self.mask_words * EXPERTS), 16
+        )
         cta_offset = smem.allocate_tensor(Int32, cute.make_layout(EXPERTS), 16)
         warp_ctas = smem.allocate_tensor(Int32, cute.make_layout(WARPS), 16)
-        routes = smem.allocate_tensor(Int32, cute.make_layout(ROUTES), 16)
+        routes = smem.allocate_tensor(Int32, cute.make_layout(self.rows * TOP_K), 16)
         bias_row = muse._load_row(bias_at)
         cute.arch.griddepcontrol_wait()
-        self.route(
-            logits, bias_row, ids, weights, meta, tokens, cta_offset, warp_ctas,
-            routes, scale, local_offset, num_local, tile, num_tokens, tidx, warp,
-            lane,
+        self.route_rows(
+            logits, bias_row, ids, weights, routes, scale, Int32(0), num_tokens,
+            warp, lane,
+        )  # fmt: skip
+        self.write_metadata(
+            meta, tokens, cta_offset, warp_ctas, routes, local_offset, num_local,
+            tile, num_tokens, tidx, warp, lane,
         )  # fmt: skip
 
     @cute.jit
-    def route(
-        self,
-        logits, bias_row, ids, weights, meta, tokens, cta_offset, warp_ctas,
-        routes, scale, local_offset, num_local, tile, num_tokens, tidx, warp, lane,
+    def route_rows(
+        self, logits, bias_row, ids, weights, routes, scale, first, num_tokens,
+        warp, lane,
     ) -> None:  # fmt: skip
-        """The routing of the logits rows (after the PDL wait)."""
-        if tidx < num_local:
-            tokens[tidx] = Uint32(0)
-        cute.arch.sync_threads()
-        if warp < num_tokens:
-            picked_id = self.route_row(
-                logits, bias_row, ids, weights, scale, warp, lane
+        """Warp w routes rows first + w + 16k, clamping speculative loads."""
+        rows = [
+            self.load_logits(
+                logits, cutlass.min(first + warp + step * WARPS, num_tokens - 1), lane
             )
-            if lane < TOP_K:
-                routes[warp * TOP_K + lane] = picked_id
-                expert = picked_id - local_offset
-                if Uint32(expert) < Uint32(num_local):
-                    cute.arch.atomic_or(
-                        tokens.iterator + expert,
-                        Uint32(1) << Uint32(warp),
-                        scope="cta",
-                    )
+            for step in range(self.steps)
+        ]
+        for step in cutlass.range_constexpr(self.steps):
+            token = first + warp + step * WARPS
+            if token < num_tokens:
+                picked_id = self.route_row(
+                    rows[step], bias_row, ids, weights, scale, token, lane
+                )
+                if lane < TOP_K:
+                    routes[token * TOP_K + lane] = picked_id
+
+    @cute.jit
+    def write_metadata(
+        self, meta, tokens, cta_offset, warp_ctas, routes, local_offset, num_local,
+        tile, num_tokens, tidx, warp, lane,
+    ) -> None:  # fmt: skip
+        if tidx < num_local:
+            for word in cutlass.range_constexpr(self.mask_words):
+                tokens[word * EXPERTS + tidx] = Uint32(0)
+        cute.arch.sync_threads()
+        for route in cutlass.range(tidx, num_tokens * TOP_K, THREADS, unroll=1):
+            token = route // TOP_K
+            expert = routes[route] - local_offset
+            if Uint32(expert) < Uint32(num_local):
+                cute.arch.atomic_or(
+                    tokens.iterator + (token // WARP * EXPERTS + expert),
+                    Uint32(1) << Uint32(token % WARP),
+                    scope="cta",
+                )
         cute.arch.sync_threads()
         self.write_expert_metadata(
             meta, tokens, cta_offset, warp_ctas, num_local, tile, tidx, warp, lane
@@ -206,27 +261,25 @@ class _RoutingKernel:
         )  # fmt: skip
 
     @cute.jit
-    def load_logits(self, logits: cute.Tensor, warp: Int32, lane: Int32):
-        """Lane `lane`'s 8 logits of row `warp`."""
+    def load_logits(self, logits: cute.Tensor, token: Int32, lane: Int32):
         row = logits.iterator + (
-            Int64(warp) * logits.stride[0] + lane * EXPERTS_PER_LANE
+            Int64(token) * logits.stride[0] + lane * EXPERTS_PER_LANE
         )
         return muse._load_row(Int64(row.toint()))
 
     @cute.jit
     def route_row(
         self,
-        logits: cute.Tensor,
+        g: cute.Tensor,
         bias_row: cute.Tensor,
         ids: cute.Tensor,
         weights: cute.Tensor,
         scale: Float32,
-        warp: Int32,
+        token: Int32,
         lane: Int32,
     ) -> Int32:
-        """Warp `warp`: the top-8 of logits row `warp` into its ids and
-        weights rows; lanes 0..7 return the global id of pick `lane`."""
-        g = self.load_logits(logits, warp, lane)
+        """The top-8 of logits row `token` (lane `lane`'s 8 in `g`) into its ids
+        and weights rows; lanes 0..7 return the global id of pick `lane`."""
         s = []
         for j in cutlass.range_constexpr(EXPERTS_PER_LANE):
             v = _sigmoid(g[j])
@@ -271,8 +324,8 @@ class _RoutingKernel:
             mine = muse._select(lane == Int32(k), picked[k], mine)
             mine_id = muse._select(lane == Int32(k), picked_ids[k], mine_id)
         if lane < TOP_K:
-            ids[warp, lane] = mine_id
-            weights[warp, lane] = mul_rn(mine, inverse)
+            ids[token, lane] = mine_id
+            weights[token, lane] = mul_rn(mine, inverse)
         return mine_id
 
     @cute.jit
@@ -288,11 +341,12 @@ class _RoutingKernel:
         warp: Int32,
         lane: Int32,
     ) -> None:
-        """Muse's `write_expert_metadata` at 16 tokens and 16 warps."""
-        mask = Uint32(0)
+        """Adapt the per-expert route metadata to this graph's mask width and 16 warps.
+        `write_route_metadata` writes the permuted token indices separately."""
+        count = Int32(0)
         if expert < num_local:
-            mask = tokens[expert]
-        count = Int32(cute.arch.popc(mask))
+            for word in cutlass.range_constexpr(self.mask_words):
+                count += Int32(cute.arch.popc(tokens[word * EXPERTS + expert]))
         ctas = Int32(Uint32(count + tile - 1) // Uint32(tile))
         inclusive = ctas
         for shift in cutlass.range_constexpr(5):
@@ -311,16 +365,11 @@ class _RoutingKernel:
         if expert < num_local:
             cta_offset[expert] = cta0
             row0 = cta0 * tile
-            for j in cutlass.range_constexpr(MAX_TOKENS):
-                if j < ctas:
-                    meta[META_CTA_BATCH + cta0 + j] = expert
-                    meta[META_CTA_LIMIT + cta0 + j] = cutlass.min(
-                        (cta0 + j + 1) * tile, row0 + count
-                    )
-            for t in cutlass.range_constexpr(MAX_TOKENS):
-                if ((mask >> Uint32(t)) & Uint32(1)) != Uint32(0):
-                    rank = Int32(cute.arch.popc(mask & Uint32((1 << t) - 1)))
-                    meta[META_PERMUTED_TO_TOKEN + row0 + rank] = Int32(t)
+            for j in cutlass.range(ctas, unroll=1):
+                meta[META_CTA_BATCH + cta0 + j] = expert
+                meta[META_CTA_LIMIT + cta0 + j] = cutlass.min(
+                    (cta0 + j + 1) * tile, row0 + count
+                )
             first = row0 + count
             end = (cta0 + ctas) * tile
             body = cutlass.min((first + 3) & Int32(-4), end)
@@ -347,38 +396,44 @@ class _RoutingKernel:
         num_local: Int32,
         tile: Int32,
         num_tokens: Int32,
-        route: Int32,
+        tidx: Int32,
     ) -> None:
-        """Thread r (r < 8 b): route r's permuted row, or -1 for another
-        rank's expert."""
-        if route < num_tokens * TOP_K:
+        """Routes tidx, tidx + THREADS, ... (< 8 b): each route's permuted row
+        (and that row's token), or -1 for another rank's expert."""
+        for route in cutlass.range(tidx, num_tokens * TOP_K, THREADS, unroll=1):
+            token = route // TOP_K
             expert = routes[route] - local_offset
             permuted = Int32(-1)
             if Uint32(expert) < Uint32(num_local):
-                earlier = (Uint32(1) << Uint32(route // TOP_K)) - Uint32(1)
-                permuted = cta_offset[expert] * tile + Int32(
-                    cute.arch.popc(tokens[expert] & earlier)
+                earlier = (Uint32(1) << Uint32(token % WARP)) - Uint32(1)
+                rank = Int32(
+                    cute.arch.popc(tokens[token // WARP * EXPERTS + expert] & earlier)
                 )
+                # The tokens of the earlier mask words.
+                for word in cutlass.range_constexpr(self.mask_words - 1):
+                    if token >= (word + 1) * WARP:
+                        rank += Int32(cute.arch.popc(tokens[word * EXPERTS + expert]))
+                permuted = cta_offset[expert] * tile + rank
+                meta[META_PERMUTED_TO_TOKEN + permuted] = token
+                if const_expr(self.fc2_offset != 0):
+                    # FC2 consumes addresses in expert order, two rows at a time.
+                    slots = cute.recast_tensor(meta, Int64)
+                    slots[self.fc2_offset + ROUTES + permuted] = slots[
+                        self.fc2_offset + route
+                    ]
             meta[META_EXPANDED_TO_PERMUTED + route] = permuted
 
 
 class _RouterKernel(_RoutingKernel):
-    """The router GEMM and the routing in one launch (`ErgoRouting.route`).
+    """Fuse the gate GEMM and routing. Each CTA reuses eight experts' weights
+    across row tiles. The last CTAs sum four K splits in order and route one
+    tile each, so FP32 rounding can differ from cuBLAS.
+    """
 
-    CTA c computes, on the tensor cores (mma m16n8k16: the token rows padded
-    to 16 with zeros, its experts as N), the FP32 partial logits of experts
-    8 (c % 32) .. + 7 over columns 2048 (c // 32) .. + 2047 for the `rows`
-    tokens. Warp w takes 128 of those columns in 4 chunks of 32; lane (g, k)
-    of a chunk loads 8 consecutive columns from 8k of token rows g and g + 8
-    and of expert g, and feeds words (0, 1) to one MMA and (2, 3) to the next
-    (a dot product's columns may take any order, the same for both operands).
-    The weights load before `griddepcontrol.wait`; the 16 warps' accumulators
-    add in warp order. The last CTA to publish its partials (a release-acquire
-    ticket, as CUTLASS's `GenericBarrier`) adds the 4 splits in order and
-    routes the logits as `_RoutingKernel`."""
-
-    def __init__(self, rows: int) -> None:
-        self.rows = rows
+    def __init__(self, rows: int, fc2_offset: int) -> None:
+        super().__init__(rows, fc2_offset)
+        self.steps = 1  # Each routing CTA owns one 16-row tile.
+        self.split_stride = round_up(rows, M_TILE)
 
     @cute.jit
     def __call__(
@@ -428,19 +483,23 @@ class _RouterKernel(_RoutingKernel):
         lane = cute.arch.lane_idx()
         g, k = lane // 4, lane % 4
         smem = cutlass.utils.SmemAllocator()
-        parts = smem.allocate_tensor(Float32, cute.make_layout(WARPS * WARP * 4), 16)
+        tiles: cutlass.Constexpr = -(-rows // M_TILE)
+        parts = smem.allocate_tensor(Float32, cute.make_layout(tiles * THREADS * 4), 16)
         last = smem.allocate_tensor(Int32, cute.make_layout(1), 4)
-        tokens = smem.allocate_tensor(Uint32, cute.make_layout(EXPERTS), 16)
+        tokens = smem.allocate_tensor(
+            Uint32, cute.make_layout(self.mask_words * EXPERTS), 16
+        )
         cta_offset = smem.allocate_tensor(Int32, cute.make_layout(EXPERTS), 16)
         warp_ctas = smem.allocate_tensor(Int32, cute.make_layout(WARPS), 16)
-        routes = smem.allocate_tensor(Int32, cute.make_layout(ROUTES), 16)
+        routes = smem.allocate_tensor(Int32, cute.make_layout(rows * TOP_K), 16)
 
         group, split = cta % ROUTER_GROUPS, cta // ROUTER_GROUPS
         column = (split * WARPS + warp) * ROUTER_WARP_COLUMNS + k * 8
         expert_row = gate.iterator + ((group * ROUTER_EXPERTS + g) * HIDDEN + column)
+        # A coherent load: ptxas would move a read-only-path one past the wait.
         w = [
-            load_global_nc_u32x4_address(
-                Int64((expert_row + chunk * ROUTER_CHUNK).toint())
+            load_global_f32x4_address(
+                Int64((expert_row + chunk * ROUTER_CHUNK).toint()), ordered=True
             )
             for chunk in range(ROUTER_CHUNKS)
         ]
@@ -449,51 +508,103 @@ class _RouterKernel(_RoutingKernel):
         )
         cute.arch.griddepcontrol_wait()
 
-        low = x.iterator + (g * HIDDEN + column)
-        high = low + 8 * HIDDEN
-        acc = (Float32(0.0),) * 4
-        for chunk in cutlass.range_constexpr(ROUTER_CHUNKS):
-            a = load_global_u32x4(low + chunk * ROUTER_CHUNK, Int32(g < rows))
-            b = load_global_u32x4(high + chunk * ROUTER_CHUNK, Int32(g + 8 < rows))
-            for half in cutlass.range_constexpr(2):
-                acc = mma_m16n8k16_bf16(
-                    (a[2 * half], b[2 * half], a[2 * half + 1], b[2 * half + 1]),
-                    Uint32(w[chunk][2 * half]),
-                    Uint32(w[chunk][2 * half + 1]),
-                    acc,
+        # One tile's loads at a time: more in flight thrash the L1.
+        for t in cutlass.range(tiles, unroll=1):
+            low = x.iterator + ((t * M_TILE + g) * HIDDEN + column)
+            high = low + 8 * HIDDEN
+            acc = (Float32(0.0),) * 4
+            for chunk in cutlass.range_constexpr(ROUTER_CHUNKS):
+                a = load_global_u32x4(
+                    low + chunk * ROUTER_CHUNK, Int32(t * M_TILE + g < rows)
                 )
-        for j in cutlass.range_constexpr(4):
-            parts[(warp * WARP + lane) * 4 + j] = acc[j]
+                b = load_global_u32x4(
+                    high + chunk * ROUTER_CHUNK, Int32(t * M_TILE + g + 8 < rows)
+                )
+                for half in cutlass.range_constexpr(2):
+                    acc = mma_m16n8k16_bf16(
+                        (a[2 * half], b[2 * half], a[2 * half + 1], b[2 * half + 1]),
+                        Uint32(f32_bits(w[chunk][2 * half])),
+                        Uint32(f32_bits(w[chunk][2 * half + 1])),
+                        acc,
+                    )
+            for j in cutlass.range_constexpr(4):
+                parts[((t * WARPS + warp) * WARP + lane) * 4 + j] = acc[j]
         cute.arch.sync_threads()
-        # Thread t < 128: token t // 8, expert t % 8, held by lane
-        # 4 (token % 8) + expert // 2 at accumulator 2 (token // 8) + expert % 2.
-        if tidx < MAX_TOKENS * ROUTER_EXPERTS:
-            token, n = tidx // ROUTER_EXPERTS, tidx % ROUTER_EXPERTS
-            at = ((token % 8) * 4 + n // 2) * 4 + (token // 8) * 2 + n % 2
+        # Entry 128 t + i (i < 128): token 16 t + i // 8, expert i % 8, held
+        # by lane 4 (token % 8) + expert // 2 of tile t at accumulator
+        # 2 (token % 16 // 8) + expert % 2.
+        for entry in cutlass.range(
+            tidx, tiles * M_TILE * ROUTER_EXPERTS, THREADS, unroll=1
+        ):
+            token, n = entry // ROUTER_EXPERTS, entry % ROUTER_EXPERTS
+            at = (
+                token // M_TILE * THREADS * 4
+                + ((token % 8) * 4 + n // 2) * 4
+                + (token % M_TILE // 8) * 2
+                + n % 2
+            )
             total = parts[at]
             for s in cutlass.range_constexpr(1, WARPS):
                 total = add_rn(total, parts[s * WARP * 4 + at])
             out = logits.iterator + (
-                (split * MAX_TOKENS + token) * EXPERTS + group * ROUTER_EXPERTS + n
+                (split * self.split_stride + token) * EXPERTS
+                + group * ROUTER_EXPERTS
+                + n
             )
             store_global_f32_address(Int64(out.toint()), total, Int32(token < rows))
-        cute.arch.sync_threads()
-        if tidx == 0:
-            arrived = atomic_add1_acq_rel_u32_address(Int64(ticket.iterator.toint()))
-            last[0] = Int32(arrived == Uint32(ROUTER_CTAS - 1))
-            if arrived == Uint32(ROUTER_CTAS - 1):
-                atomic_exch_zero_u32_address(Int64(ticket.iterator.toint()))
-        cute.arch.sync_threads()
-        if last[0] != Int32(0):
-            self.route(
-                logits, bias_row, ids, weights, meta, tokens, cta_offset,
-                warp_ctas, routes, scale, local_offset, num_local, tile,
-                Int32(rows), tidx, warp, lane,
+        # The last `tiles` CTAs each route one tile after all CTAs publish
+        # their partials via release-acquire tickets (CUTLASS GenericBarrier).
+        arrived = self.arrive(ticket, 0, ROUTER_CTAS, (0,) if tiles == 1 else (), last)
+        if arrived >= ROUTER_CTAS - tiles:
+            # The routed MoE op may launch while routing waits for publication.
+            cute.arch.griddepcontrol_launch_dependents()
+            if const_expr(tiles > 1):
+                if tidx == 0:
+                    _wait_until(Int64(ticket.iterator.toint()), Int32(ROUTER_CTAS))
+                cute.arch.sync_threads()
+            first = (arrived - (ROUTER_CTAS - tiles)) * M_TILE
+            self.route_rows(
+                logits, bias_row, ids, weights, routes, scale, first, Int32(rows),
+                warp, lane,
             )  # fmt: skip
+            # All waiters have passed before the final CTA resets the tickets.
+            done = Int32(1)
+            if const_expr(tiles > 1):
+                done = Int32(self.arrive(ticket, 1, tiles, (0, 1), last) == tiles - 1)
+                if done != Int32(0):
+                    for route in cutlass.range(tidx, rows * TOP_K, THREADS, unroll=1):
+                        routes[route] = Int32(
+                            load_global_u32_address(
+                                Int64((ids.iterator + route).toint()), ordered=True
+                            )
+                        )
+            if done != Int32(0):
+                self.write_metadata(
+                    meta, tokens, cta_offset, warp_ctas, routes, local_offset,
+                    num_local, tile, Int32(rows), tidx, warp, lane,
+                )  # fmt: skip
 
     @cute.jit
-    def load_logits(self, logits: cute.Tensor, warp: Int32, lane: Int32):
-        """Lane `lane`'s 8 logits of row `warp`: the K splits' partial sums
+    def arrive(self, ticket: cute.Tensor, index: int, count: int, resets, last):
+        """This CTA's arrival order at `ticket[index]` (release-acquire); the
+        last of `count` zeroes the tickets `resets`."""
+        cute.arch.sync_threads()
+        if cute.arch.thread_idx()[0] == 0:
+            arrived = atomic_add1_acq_rel_u32_address(
+                Int64((ticket.iterator + index).toint())
+            )
+            last[0] = Int32(arrived)
+            if arrived == Uint32(count - 1):
+                for reset in cutlass.range_constexpr(len(resets)):
+                    atomic_exch_zero_u32_address(
+                        Int64((ticket.iterator + resets[reset]).toint())
+                    )
+        cute.arch.sync_threads()
+        return last[0]
+
+    @cute.jit
+    def load_logits(self, logits: cute.Tensor, token: Int32, lane: Int32):
+        """Lane `lane`'s 8 logits of row `token`: the K splits' partial sums
         added in split order."""
         rows = [
             muse._load_row(
@@ -501,7 +612,7 @@ class _RouterKernel(_RoutingKernel):
                     (
                         logits.iterator
                         + (
-                            (split * MAX_TOKENS + warp) * EXPERTS
+                            (split * self.split_stride + token) * EXPERTS
                             + lane * EXPERTS_PER_LANE
                         )
                     ).toint()
@@ -516,12 +627,12 @@ class _RouterKernel(_RoutingKernel):
 
 
 @functools.cache
-def compiled_router(rows: int):
+def compiled_router(rows: int, fc2_offset: int = 0):
     """The compiled router + routing for `rows` tokens (before CUDA graph
     capture)."""
     assert_not_capturing("the Ergo router")
     return cute.compile(
-        _RouterKernel(rows),
+        _RouterKernel(rows, fc2_offset),
         make_fake_tensor(BFloat16, (rows, HIDDEN), (HIDDEN, 1), assumed_align=16),
         make_fake_tensor(BFloat16, (EXPERTS, HIDDEN), (HIDDEN, 1), assumed_align=16),
         make_fake_tensor(
@@ -530,7 +641,7 @@ def compiled_router(rows: int):
             (EXPERTS, 1),
             assumed_align=16,
         ),
-        make_fake_tensor(Int32, (1,), (1,), assumed_align=4),
+        make_fake_tensor(Int32, (2,), (1,), assumed_align=4),
         make_fake_tensor(Float32, (EXPERTS,), (1,), assumed_align=16),
         make_fake_tensor(Int32, (rows, TOP_K), (TOP_K, 1), assumed_align=4),
         make_fake_tensor(Float32, (rows, TOP_K), (TOP_K, 1), assumed_align=4),
@@ -545,12 +656,11 @@ def compiled_router(rows: int):
 
 
 @functools.cache
-def compiled_routing():
-    """The compiled kernel, once per process (before CUDA graph capture)."""
+def compiled_routing(max_tokens: int, fc2_offset: int):
     assert_not_capturing("the Ergo routing")
     rows = cute.sym_int32()
     return cute.compile(
-        _RoutingKernel(),
+        _RoutingKernel(max_tokens, fc2_offset),
         make_fake_tensor(
             Float32,
             (rows, EXPERTS),
@@ -581,7 +691,11 @@ class ErgoRouting:
         num_local_experts: int,
         tile_n: int,
         device: torch.device,
+        route_slots: torch.Tensor | None = None,
+        capacity: int = MAX_TOKENS,
     ) -> None:
+        assert 1 <= capacity <= MAX_TOKENS
+        self.capacity = capacity
         assert 1 <= tile_n <= MAX_TILE
         assert local_expert_offset >= 0
         assert local_expert_offset + num_local_experts <= EXPERTS
@@ -590,16 +704,29 @@ class ErgoRouting:
             num_local_experts,
             tile_n,
         )
-        # -1 everywhere: the guard element and the unwritten rows stay defined.
-        self.metadata = torch.full(
-            (metadata_size(tile_n),), -1, dtype=torch.int32, device=device
-        )
+        size = metadata_size(tile_n)
+        self.fc2_offset = 0
+        self.destinations = None
+        if route_slots is not None:
+            # Append the fixed and permuted FC2 addresses, aligned in pairs.
+            self.fc2_offset = round_up(size, 4) // 2
+            size = 2 * (self.fc2_offset + ROUTES + MAX_CTAS * tile_n)
+        self.metadata = torch.full((size,), -1, dtype=torch.int32, device=device)
+        if route_slots is not None:
+            slots = self.metadata.view(torch.int64)[self.fc2_offset :]
+            slots[: route_slots.numel()].copy_(route_slots)
+            self.destinations = slots[ROUTES:]
         self.histogram = torch.zeros(2 * EXPERTS, dtype=torch.int32, device=device)
         self.expert_counts = torch.zeros(EXPERTS, dtype=torch.int32, device=device)
-        # The router's logits and its CTA ticket (zero between launches).
+        # The router's split partial logits and its tickets: of its CTAs, then
+        # of the CTAs routing a tile (zero between launches).
         self.logits = torch.zeros(ROUTER_SPLITS * MAX_TOKENS, EXPERTS, device=device)
-        self.ticket = torch.zeros(1, dtype=torch.int32, device=device)
-        compiled_routing()
+        self.ticket = torch.zeros(2, dtype=torch.int32, device=device)
+        # The cache shares one kernel when all captured graphs are small.
+        self.small_routing = compiled_routing(
+            min(capacity, SMALL_ROUTING_TOKENS), self.fc2_offset
+        )
+        self.large_routing = compiled_routing(capacity, self.fc2_offset)
 
     def __call__(
         self,
@@ -609,10 +736,14 @@ class ErgoRouting:
         ids: torch.Tensor,
         weights: torch.Tensor,
     ) -> None:
-        """`ids` and `weights` [b, 8] of FP32 `logits` [b, 256] (1 <= b <= 16)
-        and the routing metadata of this rank's experts."""
-        assert 1 <= logits.shape[0] <= MAX_TOKENS
-        compiled_routing()(
+        """`ids` and `weights` [b, 8] of FP32 `logits` [b, 256] (1 <= b <=
+        capacity) and the routing metadata of this rank's experts."""
+        rows = logits.shape[0]
+        assert 1 <= rows <= self.capacity
+        kernel = (
+            self.small_routing if rows <= SMALL_ROUTING_TOKENS else self.large_routing
+        )
+        kernel(
             logits,
             bias,
             ids,
@@ -635,8 +766,8 @@ class ErgoRouting:
     ) -> None:
         """`__call__` of the logits `x @ gate.T` (BF16 [b, 8192] and
         [256, 8192], FP32 sums) in the same launch (`_RouterKernel`)."""
-        assert 1 <= x.shape[0] <= MAX_TOKENS and x.is_contiguous()
-        compiled_router(x.shape[0])(
+        assert 1 <= x.shape[0] <= self.capacity and x.is_contiguous()
+        compiled_router(x.shape[0], self.fc2_offset)(
             x,
             gate,
             self.logits,
@@ -653,24 +784,20 @@ class ErgoRouting:
 
     def slot(self, weights: torch.Tensor):
         """The routed MoE op's routing metadata slot for the tokens of
-        `weights`, at the extents the op allocates for them (with at most 256
-        routes, at most one CTA per route)."""
+        `weights`, at the extents the op allocates for them."""
         from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
 
-        m, routes = self.metadata, weights.shape[0] * TOP_K
+        m, b = self.metadata, weights.shape[0]
+        ctas = max_ctas(b, self.tile_n)
         return TrtllmMoERoutingMetadataSlot(
             self.tile_n,
             m[META_PADDED_TOKENS : META_PADDED_TOKENS + 1],
-            m[META_EXPANDED_TO_PERMUTED : META_EXPANDED_TO_PERMUTED + routes],
-            m[
-                META_PERMUTED_TO_TOKEN : META_PERMUTED_TO_TOKEN
-                + routes * self.tile_n
-                + 1
-            ],
+            m[META_EXPANDED_TO_PERMUTED : META_EXPANDED_TO_PERMUTED + b * TOP_K],
+            m[META_PERMUTED_TO_TOKEN : META_PERMUTED_TO_TOKEN + ctas * self.tile_n + 1],
             weights,
             self.histogram,
             self.expert_counts,
-            m[META_CTA_BATCH : META_CTA_BATCH + routes],
-            m[META_CTA_LIMIT : META_CTA_LIMIT + routes],
+            m[META_CTA_BATCH : META_CTA_BATCH + ctas],
+            m[META_CTA_LIMIT : META_CTA_LIMIT + ctas],
             m[META_NUM_CTAS : META_NUM_CTAS + 1],
         )
