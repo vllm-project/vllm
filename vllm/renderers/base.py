@@ -977,7 +977,7 @@ class BaseRenderer(ABC, Generic[_T]):
             # IDs the caller passed directly were never produced by the
             # tokenizer, which cannot emit ids outside its own vocabulary:
             # validate them before they can index the embedding table.
-            self.validate_token_ids(prompt["prompt_token_ids"])
+            self.validate_token_ids(cast(Sequence[int], prompt["prompt_token_ids"]))
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
@@ -1045,7 +1045,7 @@ class BaseRenderer(ABC, Generic[_T]):
             # IDs the caller passed directly were never produced by the
             # tokenizer, which cannot emit ids outside its own vocabulary:
             # validate them before they can index the embedding table.
-            self.validate_token_ids(prompt["prompt_token_ids"])
+            self.validate_token_ids(cast(Sequence[int], prompt["prompt_token_ids"]))
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
