@@ -600,14 +600,19 @@ def test_kv_checksum_rejects_child_only_enablement():
 
 
 @pytest.mark.cpu_test
-def test_kv_checksum_rejects_partial_verification():
+def test_kv_checksum_rejects_partial_verification(caplog):
+    """A plan that spans a checksum child and a plain child is not
+    verifiable: the callback is None, the load is served unverified."""
     config = _range_config([{"endpoint": 64}, {"endpoint": 96, "checksum": True}])
     config.kv_transfer_config.enable_kv_checksum = True
     connector = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
-    with pytest.raises(ValueError, match="single"):
-        connector.get_kv_checksum_mismatch_callback(request)
+    with caplog.at_level(
+        "WARNING", logger="vllm.distributed.kv_transfer.kv_connector.v1.multi_connector"
+    ):
+        assert connector.get_kv_checksum_mismatch_callback(request) is None
+    assert "spans multiple connectors" in caplog.text
 
 
 @pytest.mark.parametrize(

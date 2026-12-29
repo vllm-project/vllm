@@ -966,11 +966,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             on_mismatch = self._connectors[i].get_kv_checksum_mismatch_callback(request)
             if on_mismatch is not None:
                 if len(indices) != 1:
-                    # Guaranteed by the range_load check in __init__.
-                    raise ValueError(
-                        "KV checksums require a single load source with "
-                        "range_aware loading"
+                    # The __init__ check allows one checksum child alongside
+                    # children that do not verify; a plan that spans several
+                    # of them cannot be verified as a whole.
+                    logger.warning_once(
+                        "KV checksums cannot verify a range_aware load that "
+                        "spans multiple connectors (%s); loading it "
+                        "unverified.",
+                        ", ".join(type(self._connectors[i]).__name__ for i in indices),
                     )
+                    return None
                 return on_mismatch
         return None
 
