@@ -474,6 +474,25 @@ fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
     assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
 }
 
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::assistant_blocks(vec![
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "call_1".to_string(),
+                name: "tune".to_string(),
+                arguments: r#"{"rate": 1e-05, "count": 6.02e+23}"#.to_string(),
+            }),
+        ])],
+        ..ChatRequest::for_test()
+    };
+    let prompt = render_symbolic_tokens(&render_token_ids(&request));
+    assert!(
+        prompt.contains(r#"{"name":"tune","args":{"count":6.02e+23,"rate":1e-05}}"#),
+        "{prompt}"
+    );
+}
+
 /// Inkling has no form of a tool reference: a tool search result is one text
 /// block of the referenced tools' schema lines.
 #[test]

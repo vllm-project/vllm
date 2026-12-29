@@ -270,6 +270,23 @@ fn tool_results_after_last_user_resume_thinking() {
 }
 
 #[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let rendered = render_request(&thinking_request(vec![
+        ChatMessage::user("Tune it."),
+        ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: "call-tune".to_string(),
+            name: "tune".to_string(),
+            arguments: r#"{"rate": 1e-05}"#.to_string(),
+        })]),
+        ChatMessage::tool_response("ok", "call-tune"),
+    ]));
+    assert!(
+        rendered.contains("name=\"rate\" string=\"false\">1e-05</｜DSML｜parameter>"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
     let render_arguments = |arguments: &str| {
         render_request(&thinking_request(vec![
