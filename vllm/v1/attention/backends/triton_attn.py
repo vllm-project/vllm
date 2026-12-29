@@ -233,10 +233,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         )
         # FA2 on SM 8.x, FA3 on SM 9.x (no SM 12.x cubins; SM 10.x has FA4 and
         # FlashInfer). Off when batch invariant: dispatch depends on the batch.
+        # Off for image prefix-LMs, whose outputs would depend on how the image
+        # and text tokens are split into steps.
         self.prefix_lm_fa_version: int | None = None
         if (
             current_platform.is_cuda()
             and not envs.VLLM_BATCH_INVARIANT
+            and not model_config.is_mm_prefix_lm
             and model_config.rswa_window is None
             and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
             and kv_cache_spec.head_size <= 256

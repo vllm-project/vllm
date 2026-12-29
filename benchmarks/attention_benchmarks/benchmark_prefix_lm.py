@@ -109,8 +109,10 @@ def run(
     scheduler = vllm_config.scheduler_config
     budget = max(scheduler.max_num_batched_tokens, sum(q_lens))
     scheduler.max_num_batched_tokens = budget
-    # FlashInfer reads the ranges only for models flagged as mm-prefix LMs.
-    vllm_config.model_config.__dict__["is_mm_prefix_lm"] = True
+    # FlashInfer reads the ranges only for models flagged as mm-prefix LMs;
+    # Triton takes its FlashAttention path only for models that are not.
+    is_flashinfer = config.backend == "FLASHINFER"
+    vllm_config.model_config.__dict__["is_mm_prefix_lm"] = is_flashinfer
     dtype = vllm_config.model_config.dtype
     with set_current_vllm_config(vllm_config):
         backend_class, impl, layer = _create_backend_impl(

@@ -918,7 +918,9 @@ PREFIX_LM_MM_RANGES = {
 
 @requires_prefix_lm_fa
 @pytest.mark.parametrize("head_size", [128, 256])
-@pytest.mark.parametrize("case", ["prefill", "decode", "window", "causal_layer"])
+@pytest.mark.parametrize(
+    "case", ["prefill", "decode", "window", "causal_layer", "image_model"]
+)
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
 def test_triton_prefix_lm_matches_dense_reference(
     head_size: int,
@@ -927,7 +929,8 @@ def test_triton_prefix_lm_matches_dense_reference(
     monkeypatch,
 ):
     """Only a PrefixLM prefill takes FlashAttention. With a 32-token window it
-    would let query 200 of request 0 see key 0, so window layers keep Triton."""
+    would let query 200 of request 0 see key 0, so window layers keep Triton.
+    Image prefix-LMs (`is_mm_prefix_lm`) keep Triton for every batch."""
     with_decode = case == "decode"
     sliding_window = 32 if case == "window" else None
     import vllm.v1.attention.backends.fa_utils as fa_utils
@@ -946,15 +949,16 @@ def test_triton_prefix_lm_matches_dense_reference(
     query_lens = PREFIX_LM_QUERY_LENS[:num_reqs]
     mm_ranges = {i: PREFIX_LM_MM_RANGES[i] for i in range(num_reqs)}
 
-    vllm_config = _enable_mm_prefix(
-        create_vllm_config(
-            model_name=MODEL,
-            max_model_len=max(seq_lens),
-            block_size=BLOCK_SIZE,
-            num_gpu_blocks=512,
-        )
+    vllm_config = create_vllm_config(
+        model_name=MODEL,
+        max_model_len=max(seq_lens),
+        block_size=BLOCK_SIZE,
+        num_gpu_blocks=512,
     )
+    if case == "image_model":
+        _enable_mm_prefix(vllm_config)
     mc = vllm_config.model_config
+    assert mc.is_mm_prefix_lm == (case == "image_model")
     mc.get_head_size = MethodType(lambda self, size=head_size: size, mc)
     num_heads = mc.get_num_attention_heads(vllm_config.parallel_config)
     num_kv_heads = mc.get_num_kv_heads(vllm_config.parallel_config)
@@ -1082,14 +1086,12 @@ def test_triton_prefix_lm_cache_hit_batch_memory(monkeypatch):
     mm_ranges = {
         i: [(0, state_len - 1), (state_len, s - 1)] for i, s in enumerate(seq_lens)
     }
-    vllm_config = _enable_mm_prefix(
-        create_vllm_config(
-            model_name=MODEL,
-            max_model_len=max(seq_lens),
-            block_size=BLOCK_SIZE,
-            num_gpu_blocks=num_blocks,
-            max_num_seqs=len(seq_lens),
-        )
+    vllm_config = create_vllm_config(
+        model_name=MODEL,
+        max_model_len=max(seq_lens),
+        block_size=BLOCK_SIZE,
+        num_gpu_blocks=num_blocks,
+        max_num_seqs=len(seq_lens),
     )
     mc = vllm_config.model_config
     mc.get_head_size = MethodType(lambda self: head_size, mc)

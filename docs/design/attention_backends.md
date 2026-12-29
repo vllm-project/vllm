@@ -107,14 +107,8 @@ vllm serve google/gemma-4-31B-it \
 
 ### FlashAttention Prefill in `TRITON_ATTN` (SM 8.x and 9.x)
 
-This applies wherever `TritonAttentionImpl` runs a batch with bidirectional
-ranges: with `TRITON_ATTN` selected, for example through
-`--attention-backend TRITON_ATTN`, and on SM 9.x also under the
-`TRITON_FLASH_ATTN` composite, which automatic selection prefers for
-multimodal-prefix models and which sends image steps to `TritonAttentionImpl`.
-A full-attention layer such as a Gemma 3 global layer (head size 256) can
-therefore run an image step on FlashAttention-3; the mask is the same. On
-SM 8.x automatic selection prefers `FLASHINFER` for these models.
+This applies to PrefixLM decision models, which attend bidirectionally inside
+each prompt block, when they run on `TRITON_ATTN`.
 
 A batch in which every scheduled query token lies in a bidirectional range is
 computed with FlashAttention instead of the Triton kernel: FlashAttention-2 on
@@ -124,6 +118,9 @@ A query in range `[start, end]` attends to keys `0..end`, so each
 path also requires:
 
 - the FA2 or FA3 build to be available;
+- a model that is not a multimodal prefix-LM (`is_mm_prefix_lm`, for example
+  Gemma 3 or Moondream3): whether an image step qualifies would depend on how
+  the prompt is split into steps, and the two kernels round differently;
 - a decoder layer that uses the multimodal-prefix mask (`use_mm_prefix`), with
   a head size that is a multiple of 8 and at most 256 (equal for keys and
   values), and no sliding window, chunked local attention, R-SWA, ALiBi, logits
@@ -132,10 +129,9 @@ path also requires:
 - `VLLM_BATCH_INVARIANT` off, since the choice depends on the whole batch.
 
 Any other batch, including one with decodes or causal text tokens, runs the
-Triton kernel. Images inside a text prompt therefore stay on Triton. Other GPUs
-keep the Triton kernel; there, FlashAttention-4 and FlashInfer apply the ranges
-natively in their own backends. The path has been measured on A100 (SM 8.0) and
-H100 (SM 9.0).
+Triton kernel. Other GPUs keep the Triton kernel; there, FlashAttention-4 and
+FlashInfer apply the ranges natively in their own backends. The path has been
+measured on A100 (SM 8.0) and H100 (SM 9.0).
 
 ### Manual Selection
 
