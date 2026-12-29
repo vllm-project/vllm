@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
@@ -85,6 +85,8 @@ pub struct MultimodalRegistry {
     /// By checkpoint `model_type` rather than the resolved spec, which may also
     /// match a model by its path.
     overrides: HashMap<String, MultimodalOverrides>,
+    /// Names of the specs whose image placeholders expand by image size alone.
+    pub(super) image_expansion_by_size: HashSet<&'static str>,
 }
 
 impl MultimodalRegistry {
@@ -108,6 +110,17 @@ impl MultimodalRegistry {
     /// `model_type`, to fill in.
     pub fn overrides_mut(&mut self, model_type: &str) -> &mut MultimodalOverrides {
         self.overrides.entry(model_type.to_string()).or_default()
+    }
+
+    /// Declare that the spec named `spec_name` expands an image's placeholder
+    /// by the image's size alone: its replacements read nothing of a
+    /// preprocessed batch but `feature_token_counts` and `item_sizes`, and its
+    /// processor's token count does not depend on the request's token budget.
+    /// A frontend that leaves preprocessing to a remote worker serves the
+    /// images of only these specs.
+    pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
+        self.image_expansion_by_size.insert(spec_name);
+        self
     }
 
     /// Resolve the model processor spec for one loaded model: a registered

@@ -69,6 +69,29 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     registry.overrides_mut("mistral3").separate_images = true;
     registry.overrides_mut("llava").separate_images = true;
 
+    // Checked against full preprocessing by
+    // `images_expanded_by_size_match_full_preprocessing`.
+    for spec_name in [
+        "deepseek_v41",
+        "gemma4",
+        "glm53_flash",
+        "hy_v4_vl",
+        "inkling",
+        "inkling2",
+        "kimi_k25",
+        "kimi_k3",
+        "llava",
+        "llava_next",
+        "minimax_m3",
+        "muse_spark",
+        "phi3_v",
+        "qwen3_omni",
+        "qwen3_vl",
+        "qwen_vl",
+    ] {
+        registry.expand_images_by_size(spec_name);
+    }
+
     // Phi-3-V's HF processor tokenizes each piece of text around the images on
     // its own, so each starts with a BOS token.
     registry.overrides_mut("phi3_v").split_prompt_at_images = true;
