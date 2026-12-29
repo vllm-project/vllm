@@ -22,6 +22,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
     decode_rows,
@@ -173,19 +174,27 @@ def post_load(model, draft: bool) -> None:
         w = getattr(layer.wo_a, "weight_preshuffled", None)
         scale = getattr(layer.wo_a, "weight_scale", None)
         if ROUTES.on("wo_a") and w is not None and scale is not None:
-            st.wo_a = prepared(
+            refill_derived(
+                st,
                 "wo_a",
-                prepare_mxfp8_grouped_gemm(w, scale, layer.n_local_groups),
+                prepared(
+                    "wo_a",
+                    prepare_mxfp8_grouped_gemm(w, scale, layer.n_local_groups),
+                ),
             )
         if (
             ROUTES.on("wo_b")
             and st.wo_a is not None
             and getattr(layer.wo_b, "tp_size", 1) == 1
         ):
-            st.wo_b = prepared("wo_b", mxfp8_linear(layer.wo_b))
+            refill_derived(st, "wo_b", prepared("wo_b", mxfp8_linear(layer.wo_b)))
             if st.wo_b is not None:
-                st.wo_a_bf16 = prepare_mxfp8_grouped_gemm(
-                    w, scale, layer.n_local_groups, mxfp8_out=False
+                refill_derived(
+                    st,
+                    "wo_a_bf16",
+                    prepare_mxfp8_grouped_gemm(
+                        w, scale, layer.n_local_groups, mxfp8_out=False
+                    ),
                 )
         states.append(st)
     logger.info(
