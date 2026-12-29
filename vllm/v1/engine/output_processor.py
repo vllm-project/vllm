@@ -257,6 +257,7 @@ class RequestState:
         # Output tokens before this offset belong to earlier input chunks.
         self.streaming_output_start = 0
         self._previous_prompt: tuple[str | None, list[int] | None, int] | None = None
+        self._restart_detokenizer = False
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
@@ -284,6 +285,9 @@ class RequestState:
                 *(update.prompt_token_ids or ()),
             ]
         )
+        # Re-sending the dropped token (as Voxtral realtime does) leaves the
+        # context as the detokenizer already has it.
+        self._restart_detokenizer = update.prompt_token_ids != output_token_ids[-1:]
         self.streaming_output_start = len(output_token_ids)
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
@@ -298,6 +302,9 @@ class RequestState:
                     self._previous_prompt
                 )
                 self.prompt_len = len(self.prompt_token_ids or ())
+            elif self._restart_detokenizer:
+                assert self.detokenizer is not None
+                self.detokenizer.restart_after_prompt(self.prompt_token_ids or [])
             self._previous_prompt = None
 
         stats = output.prefill_stats
