@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -196,6 +197,8 @@ pub(super) struct SamplingDefaults {
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub max_new_tokens: Option<u32>,
+    /// vLLM-specific, `--override-generation-config` only.
+    pub default_max_new_tokens: Option<NonZeroU32>,
     pub skip_special_tokens: Option<bool>,
 }
 
@@ -468,7 +471,7 @@ mod tests {
         }
 
         for input in [r#"{"top_k":-2}"#, r#"{"top_k":4294967296}"#] {
-            assert!(serde_json::from_str::<SamplingDefaults>(input).is_err());
+            serde_json::from_str::<SamplingDefaults>(input).unwrap_err();
         }
     }
 

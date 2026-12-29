@@ -297,7 +297,13 @@ def _layer_mapping(
             parallelism_agnostic=ctx.cp_size == 1,
         )
 
-    if spec.kv_quant_mode.is_per_token_head or not isinstance(kv_cache, torch.Tensor):
+    if (
+        spec.kv_quant_mode.is_per_token_head
+        or spec.num_head_slots is not None
+        or spec.state_content_bytes is not None
+        or spec.head_size_v != spec.head_size
+        or not isinstance(kv_cache, torch.Tensor)
+    ):
         return None
     total, tp = ctx.total_kv_heads, ctx.tp_size
     if spec.num_kv_heads != max(1, total // tp):
@@ -419,7 +425,7 @@ def derive_canonical_mappings(
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
             tp_size=tp_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size,
             pcp_size=pcp_size,
             interleave=parallel_config.cp_kv_cache_interleave_size,
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
