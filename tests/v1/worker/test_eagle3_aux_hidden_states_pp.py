@@ -9,6 +9,7 @@ from vllm.distributed import parallel_state
 from vllm.model_executor.models import interfaces
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.model_executor.models.mimo import MiMoModel
+from vllm.models.kimi_k3.amd import linear as kimi_k3_amd
 from vllm.models.minimax_m3.nvidia import model as minimax_m3
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -397,3 +398,97 @@ def test_minimax_aux_taps_follow_deferred_tp_all_reduce(minimax_pp_stage, taps):
     for hidden, tap in zip(aux, taps, strict=True):
         torch.testing.assert_close(hidden, _pp_aux_state(_expected_aux_value(tap)))
     torch.testing.assert_close(output, _pp_aux_state(_expected_aux_value(6)))
+
+
+class _KimiAuxLayer(torch.nn.Module):
+    """Moves its input into the residual and adds `index + 1`, so for input 7
+    the tap after layer L reads 7 + L * (L + 1) / 2."""
+
+    def __init__(self, index):
+        super().__init__()
+        self.index = index
+
+    def forward(self, positions, hidden_states, residual):
+        residual = hidden_states if residual is None else residual + hidden_states
+        return torch.zeros_like(hidden_states), residual + self.index + 1
+
+
+def _kimi_aux_value(tap):
+    return torch.full((2, 4), 7.0 + tap * (tap + 1) // 2)
+
+
+@pytest.mark.parametrize("taps", [(0, 3, 6), (0, 1, 3), (4, 5, 6), (2, 3)])
+def test_amd_kimi_k3_pp2_delivers_every_tap_once(monkeypatch, taps):
+    """The AMD Kimi-K3 decoder takes its entry tap only on the first stage and
+    sends its taps on, so a DSpark drafter on the last stage gets each once."""
+    group = SimpleNamespace(world_size=2, is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(kimi_k3_amd, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+
+    def stage(start, end):
+        group.is_first_rank, group.is_last_rank = start == 0, end == 6
+        model = kimi_k3_amd.KimiLinearModel.__new__(kimi_k3_amd.KimiLinearModel)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(attn_res_block_size=None, hidden_size=4)
+        model.start_layer, model.end_layer = start, end
+        model.layers = torch.nn.ModuleList(_KimiAuxLayer(i) for i in range(6))
+        model._set_aux_hidden_state_layers(taps)
+        target = SimpleNamespace(
+            model=model,
+            make_empty_intermediate_tensors=model.make_empty_intermediate_tensors,
+        )
+        verify_supports_aux_hidden_states_over_pp(target, "dspark")
+        return model, target
+
+    first, first_target = stage(0, 3)
+    sent = _pp_handler(first_target).relay_aux_hidden_states(
+        None, first(None, _PP_POSITIONS, None, torch.full((2, 4), 7.0))
+    )
+    last, target = stage(3, 6)
+    handler = _pp_handler(target)
+    reserved = handler.allocate_intermediate_tensors(target, torch.float32, 2, 0)
+    assert set(sent.tensors) == set(reserved.tensors)
+    output, aux = handler.add_upstream_aux_hidden_states(
+        sent, last(None, _PP_POSITIONS, sent)
+    )
+    torch.testing.assert_close(output, _kimi_aux_value(6))
+    assert len(aux) == len(taps)
+    for hidden, tap in zip(aux, taps, strict=True):
+        torch.testing.assert_close(hidden, _kimi_aux_value(tap))
+
+
+class _KimiAttnResLayer(torch.nn.Module):
+    """An attention-residual layer: returns its output as `prefix_delta`, so the
+    tap after layer L reads `hidden + prefix_delta`."""
+
+    def __init__(self, index):
+        super().__init__()
+        self.index = index
+
+    def forward(self, positions, hidden_states, residual, prefix_delta):
+        return hidden_states, residual, torch.full_like(hidden_states, self.index + 1)
+
+
+def test_amd_kimi_k3_attn_res_stage_sends_its_taps(monkeypatch):
+    """With attention residuals (Kimi-K3.1), a non-last stage sends its taps."""
+    group = SimpleNamespace(world_size=2, is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(kimi_k3_amd, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    model = kimi_k3_amd.KimiLinearModel.__new__(kimi_k3_amd.KimiLinearModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(attn_res_block_size=2, hidden_size=4)
+    model.start_layer, model.end_layer = 0, 3
+    model.layers = torch.nn.ModuleList(_KimiAttnResLayer(i) for i in range(6))
+    model._set_aux_hidden_state_layers((0, 2, 3, 5))
+
+    sent = model(None, _PP_POSITIONS, None, torch.full((2, 4), 7.0))
+    assert {k for k in sent.tensors if k.startswith("aux")} == {
+        "aux_hidden_states_0",
+        "aux_hidden_states_1",
+        "aux_hidden_states_2",
+    }
+    torch.testing.assert_close(sent["aux_hidden_states_0"], torch.full((2, 4), 7.0))
+    torch.testing.assert_close(sent["aux_hidden_states_1"], torch.full((2, 4), 9.0))
+    torch.testing.assert_close(sent["aux_hidden_states_2"], torch.full((2, 4), 10.0))
