@@ -94,6 +94,9 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
 
+    def router_weight_application(self) -> mk.RouterWeightApplication:
+        return mk.RouterWeightApplication.GEMM1
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
