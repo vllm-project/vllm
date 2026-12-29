@@ -75,6 +75,10 @@ class RequestOutputCollector:
         if isinstance(output, Exception):
             self.error = output
             self.ready.set()
+        elif self.error is not None and output.finished:
+            # An n>1 sibling finished after the failure. Delivering this would
+            # end the request without raising the error.
+            return
         elif self.output is None:
             self.output = output
             self.ready.set()

@@ -2134,6 +2134,84 @@ async def test_collector_blocks_after_raising_error():
     assert not queue.ready.is_set()
 
 
+def _add_parallel_request(
+    processor: OutputProcessor, output_kind: RequestOutputKind
+) -> tuple[RequestOutputCollector, list[str]]:
+    """Add an n=2 request, returning its queue and child request IDs."""
+    queue = RequestOutputCollector(output_kind, "parent")
+    request = _make_streaming_input_request("parent", [1, 2, 3])
+    request.resumable = False
+    request.sampling_params = SamplingParams(
+        n=2, output_kind=output_kind, detokenize=False
+    )
+    parent = ParentRequest(request)
+    child_ids = []
+    for index in range(2):
+        child_id, params = parent.get_child_info(index)
+        child = _make_streaming_input_request(child_id, [1, 2, 3])
+        child.resumable = False
+        child.external_req_id = request.external_req_id
+        child.sampling_params = params
+        processor.add_request(child, None, parent, index, queue)
+        child_ids.append(child_id)
+    return queue, child_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+async def test_sibling_finish_does_not_hide_error(output_kind: RequestOutputKind):
+    """With n>1, a child's error is raised even if its sibling finishes before
+    the caller reads, which marks the parent request as finished."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue, child_ids = _add_parallel_request(processor, output_kind)
+    error = RequestError(code="engine_paused", message="paused", retryable=True)
+
+    for output in (
+        EngineCoreOutput(
+            child_ids[1], [], finish_reason=FinishReason.ERROR, error=error
+        ),
+        EngineCoreOutput(child_ids[0], [4], finish_reason=FinishReason.LENGTH),
+    ):
+        processor.process_outputs([output])
+
+    with pytest.raises(RetryableRequestError, match="paused"):
+        await queue.get()
+
+
+@pytest.mark.asyncio
+async def test_engine_error_follows_unread_output_of_all_siblings():
+    """With n>1, tokens held back for every child are delivered when the engine
+    fails them all, e.g. at the shutdown deadline."""
+    processor = OutputProcessor(None, collect_stats=False, stream_interval=10)
+    queue, child_ids = _add_parallel_request(processor, RequestOutputKind.DELTA)
+    error = RequestError(code="engine_shutting_down", message="down", retryable=True)
+
+    for tokens in ([4], [5, 6]):
+        processor.process_outputs(
+            [EngineCoreOutput(child_id, tokens) for child_id in child_ids]
+        )
+    for child_id in child_ids:
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    child_id, [], finish_reason=FinishReason.ERROR, error=error
+                )
+            ]
+        )
+
+    output = await queue.get()
+    assert isinstance(output, RequestOutput)
+    assert not output.finished
+    assert {c.index: list(c.token_ids) for c in output.outputs} == {
+        0: [4, 5, 6],
+        1: [4, 5, 6],
+    }
+    with pytest.raises(RetryableRequestError, match="down"):
+        await queue.get()
+
+
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))
 def test_sampling_masks_follow_output_kind(output_kind):
     state = RequestState.__new__(RequestState)
