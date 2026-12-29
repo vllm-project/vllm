@@ -1004,3 +1004,251 @@ def test_lpt_2d_placement_invariants_under_skewed_workloads(
         phy2log = policy.rebalance_experts(stats)
         assert phy2log.shape == (num_layers, num_replicas)
         _check_placement(phy2log, num_experts, num_gpus)
+
+
+def test_lpt_2d_vectorized_helpers_match_scalar_reference(monkeypatch):
+    """Verify vectorized _plan_layer, _match_gpus, _best_swap, _best_retarget,
+    and _improve_layer match the scalar reference bit-for-bit across 1D/2D/3D
+    objectives, relocation triggers, ties, and duplicate-expert placements."""
+    import numpy as np
+
+    from vllm.distributed.eplb.policy import lpt_2d
+
+    def ref_plan_layer(V: np.ndarray, num_slots: int, num_gpus: int) -> np.ndarray:
+        num_experts = V.shape[1]
+        peak = V.max(0)
+        nrep = np.ones(num_experts, dtype=np.int64)
+        for _ in range(num_slots - num_experts):
+            share = np.where(nrep < num_gpus, peak / nrep, -1.0)
+            nrep[int(np.argmax(share))] += 1
+        slots_per_gpu = num_slots // num_gpus
+        order = sorted(
+            (-peak[e] / nrep[e], e) for e in range(num_experts) for _ in range(nrep[e])
+        )
+        load = np.zeros((num_gpus, V.shape[0]))
+        held: list[set[int]] = [set() for _ in range(num_gpus)]
+        for _, e in order:
+            w = V[:, e] / nrep[e]
+            best, best_key = -1, None
+            for g in range(num_gpus):
+                if len(held[g]) < slots_per_gpu and e not in held[g]:
+                    key = ((load[g] + w).max(), (load[g] + w).sum())
+                    if best_key is None or key < best_key:
+                        best, best_key = g, key
+            if best != -1:
+                held[best].add(e)
+                load[best] += w
+            else:
+                lpt_2d._relocate_for(e, w, V, nrep, held, load, slots_per_gpu)
+        return np.array([e for h in held for e in sorted(h)], dtype=np.int64)
+
+    def ref_match_gpus(
+        row: np.ndarray, old_row: np.ndarray, num_gpus: int
+    ) -> np.ndarray:
+        spg = len(row) // num_gpus
+        n = int(max(row.max(), old_row.max())) + 1
+        new_c = np.stack(
+            [
+                np.bincount(row[g * spg : (g + 1) * spg], minlength=n)
+                for g in range(num_gpus)
+            ]
+        )
+        old_c = np.stack(
+            [
+                np.bincount(old_row[g * spg : (g + 1) * spg], minlength=n)
+                for g in range(num_gpus)
+            ]
+        )
+        overlap = np.minimum(new_c[:, None, :], old_c[None, :, :]).sum(2)
+        out = np.empty_like(row)
+        free_new, free_old = set(range(num_gpus)), set(range(num_gpus))
+        for flat in np.argsort(-overlap, axis=None, kind="stable"):
+            a, b = divmod(int(flat), num_gpus)
+            if a in free_new and b in free_old:
+                out[b * spg : (b + 1) * spg] = row[a * spg : (a + 1) * spg]
+                free_new.discard(a)
+                free_old.discard(b)
+        return out
+
+    def ref_best_swap(V, row, loads, gpu, num_gpus):
+        p = lpt_2d._SMOOTH_MAX_POWER
+        nrep = np.bincount(row, minlength=V.shape[1])
+        cost = loads.max(1)
+        h = int(np.argmax(cost))
+        a_slots = np.flatnonzero(gpu == h)
+        b_slots = np.flatnonzero(gpu != h)
+        w_a = (V[:, row[a_slots]] / nrep[row[a_slots]]).T
+        w_b = (V[:, row[b_slots]] / nrep[row[b_slots]]).T
+        g_b = gpu[b_slots]
+        new_h = np.maximum.reduce(
+            [loads[h, k] - w_a[:, k, None] + w_b[None, :, k] for k in range(V.shape[0])]
+        )
+        new_g = np.maximum.reduce(
+            [
+                loads[g_b, k][None] - w_b[None, :, k] + w_a[:, k, None]
+                for k in range(V.shape[0])
+            ]
+        )
+        delta = new_h**p + new_g**p - cost[h] ** p - (cost[g_b] ** p)[None]
+        on_gpu = np.zeros((num_gpus, V.shape[1]), dtype=bool)
+        on_gpu[gpu, row] = True
+        e_a, e_b = row[a_slots][:, None], row[b_slots][None]
+        invalid = (e_a == e_b) | on_gpu[h][e_b] | on_gpu[g_b[None], e_a]
+        delta = np.where(invalid, np.inf, delta)
+        i, j = np.unravel_index(int(np.argmin(delta)), delta.shape)
+        return float(delta[i, j]), (int(a_slots[i]), int(b_slots[j]))
+
+    def ref_best_retarget(V, row, loads, gpu, num_gpus):
+        p = lpt_2d._SMOOTH_MAX_POWER
+        num_experts = V.shape[1]
+        nrep = np.bincount(row, minlength=num_experts)
+        slots = np.flatnonzero(nrep[row] >= 2)
+        share = (V / np.maximum(nrep, 1)).max(0)
+        hot = np.argsort(-share)[: lpt_2d._RETARGET_HOT_EXPERTS]
+        hot = hot[nrep[hot] < num_gpus]
+        if len(slots) == 0 or len(hot) == 0:
+            return np.inf, None
+        on_gpu = np.zeros((num_experts, num_gpus))
+        np.add.at(on_gpu, (row, gpu), 1.0)
+        s = np.repeat(slots, len(hot))
+        y = np.tile(hot, len(slots))
+        x, r = row[s], gpu[s]
+        ok = (y != x) & (on_gpu[y, r] == 0)
+        s, y, x, r = s[ok], y[ok], x[ok], r[ok]
+        if len(s) == 0:
+            return np.inf, None
+        vx, vy = V[:, x].T, V[:, y].T
+        nx, ny = nrep[x][:, None], nrep[y][:, None]
+        new = (
+            loads[None]
+            + on_gpu[x][:, :, None] * (vx / (nx - 1) - vx / nx)[:, None]
+            + on_gpu[y][:, :, None] * (vy / (ny + 1) - vy / ny)[:, None]
+        )
+        idx = np.arange(len(s))
+        new[idx, r] += vy / (ny + 1) - vx / (nx - 1)
+        delta = (new.max(2) ** p).sum(1) - (loads.max(1) ** p).sum()
+        best = int(np.argmin(delta))
+        return float(delta[best]), (int(s[best]), int(y[best]))
+
+    def ref_improve_layer(V, row, num_gpus, budget, eps=1e-4):
+        row = row.copy()
+        gpu = np.arange(len(row)) // (len(row) // num_gpus)
+        moved = 0
+        while moved < budget:
+            loads = lpt_2d._gpu_loads(V, row, num_gpus)
+            total = float((loads.max(1) ** lpt_2d._SMOOTH_MAX_POWER).sum())
+            swap = (
+                ref_best_swap(V, row, loads, gpu, num_gpus)
+                if budget - moved >= 2
+                else None
+            )
+            retarget = ref_best_retarget(V, row, loads, gpu, num_gpus)
+            options = [(retarget[0], "retarget", retarget[1])]
+            if swap is not None:
+                options.append((swap[0] / 2, "swap", swap[1]))
+            gain, kind, op = min(options, key=lambda t: t[0])
+            if op is None or not gain < -eps * total:
+                break
+            if kind == "swap":
+                a, b = op
+                row[a], row[b] = row[b], row[a]
+                moved += 2
+            else:
+                slot, expert = op
+                row[slot] = expert
+                moved += 1
+        return row
+
+    rng = np.random.default_rng(123)
+    # 1D/2D/3D objectives, G=1, no redundancy, full replication, exact ties.
+    cases = [
+        (1, 16, 24, 4),
+        (2, 8, 16, 4),
+        (2, 64, 80, 16),
+        (3, 24, 32, 8),
+        (2, 16, 16, 4),  # no redundant slots
+        (2, 4, 16, 4),  # full replication (num_slots == num_gpus * num_experts)
+        (2, 8, 8, 1),  # single GPU
+    ]
+    for num_obj, num_experts, num_slots, num_gpus in cases:
+        for trial in range(4):
+            raw = rng.zipf(1.4, size=(num_obj, num_experts)).astype(np.float64)
+            if trial == 0:
+                # Force exact equal weights to stress tie-breaking on (cmax, csum).
+                raw[:, : num_experts // 2] = 1.0
+            V = raw / raw.sum(axis=1, keepdims=True)
+            row_ref = ref_plan_layer(V, num_slots, num_gpus)
+            row_got = lpt_2d._plan_layer(V, num_slots, num_gpus)
+            assert np.array_equal(row_got, row_ref)
+
+            # Binary old_row matching parity.
+            perm = rng.permutation(num_gpus)
+            spg = num_slots // num_gpus
+            old_row = np.concatenate([row_ref[g * spg : (g + 1) * spg] for g in perm])
+            assert np.array_equal(
+                lpt_2d._match_gpus(row_got, old_row, num_gpus),
+                ref_match_gpus(row_ref, old_row, num_gpus),
+            )
+
+            # Drifted load parity for _best_swap, _best_retarget, and _improve_layer.
+            raw2 = raw * rng.uniform(0.5, 2.0, size=raw.shape)
+            V2 = raw2 / raw2.sum(axis=1, keepdims=True)
+            gpu = np.arange(num_slots) // spg
+            loads = lpt_2d._gpu_loads(V2, row_ref, num_gpus)
+
+            if num_gpus > 1:
+                sd_ref, sop_ref = ref_best_swap(V2, row_ref, loads, gpu, num_gpus)
+                sd_got, sop_got = lpt_2d._best_swap(V2, row_ref, loads, gpu, num_gpus)
+                assert sop_got == sop_ref
+                assert sd_got == sd_ref
+
+            rd_ref, rop_ref = ref_best_retarget(V2, row_ref, loads, gpu, num_gpus)
+            rd_got, rop_got = lpt_2d._best_retarget(V2, row_ref, loads, gpu, num_gpus)
+            assert rop_got == rop_ref
+            assert rd_got == rd_ref
+
+            if num_gpus > 1:
+                imp_ref = ref_improve_layer(V2, row_ref, num_gpus, budget=8)
+                imp_got = lpt_2d._improve_layer(V2, row_ref, num_gpus, budget=8)
+                assert np.array_equal(imp_got, imp_ref)
+
+    # Non-binary _match_gpus fallback where dot product would pick the wrong GPU:
+    # GPU 0 of old_row holds [0, 0, 0] (multiset overlap with [0, 1, 2] is 1,
+    # whereas dot product is 3); GPU 1 of old_row holds [1, 2, 3] (overlap 2).
+    row_bin = np.array([0, 1, 2, 3, 4, 5], dtype=np.int64)
+    old_dup = np.array([0, 0, 0, 1, 2, 3], dtype=np.int64)
+    assert np.array_equal(
+        lpt_2d._match_gpus(row_bin, old_dup, 2),
+        ref_match_gpus(row_bin, old_dup, 2),
+    )
+    # Negative expert indices must be rejected (matching legacy bincount ValueError).
+    with pytest.raises(ValueError, match="non-negative"):
+        lpt_2d._match_gpus(row_bin, np.array([-1, 0, 1, 2, 3, 4], dtype=np.int64), 2)
+
+    # Explicit relocation case with spy confirming _relocate_for actually executes
+    # and subsequent placements after state sync match the scalar reference.
+    total_reloc = np.array([15.0, 4.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0])
+    prefill_reloc = np.array([14.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    decode_reloc = total_reloc - prefill_reloc
+    V_reloc = np.stack(
+        [decode_reloc / decode_reloc.sum(), prefill_reloc / prefill_reloc.sum()]
+    )
+
+    relocate_calls = 0
+    orig_relocate = lpt_2d._relocate_for
+
+    def spy_relocate(*args, **kwargs):
+        nonlocal relocate_calls
+        relocate_calls += 1
+        return orig_relocate(*args, **kwargs)
+
+    monkeypatch.setattr(lpt_2d, "_relocate_for", spy_relocate)
+    reloc_ref = ref_plan_layer(V_reloc, 16, 4)
+    ref_calls = relocate_calls
+    relocate_calls = 0
+    reloc_got = lpt_2d._plan_layer(V_reloc, 16, 4)
+    got_calls = relocate_calls
+
+    assert ref_calls >= 1
+    assert got_calls == ref_calls
+    assert np.array_equal(reloc_got, reloc_ref)

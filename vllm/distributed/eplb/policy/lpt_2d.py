@@ -104,21 +104,57 @@ def _plan_layer(V: np.ndarray, num_slots: int, num_gpus: int) -> np.ndarray:
     order = sorted(
         (-peak[e] / nrep[e], e) for e in range(num_experts) for _ in range(nrep[e])
     )
-    load = np.zeros((num_gpus, V.shape[0]))
+    num_obj = V.shape[0]
+    W = V / nrep
+    load = np.zeros((num_gpus, num_obj))
     held: list[set[int]] = [set() for _ in range(num_gpus)]
+    held_mask = np.zeros((num_gpus, num_experts), dtype=bool)
+    counts = np.zeros(num_gpus, dtype=np.int64)
+    load0 = load[:, 0] if num_obj >= 1 else None
+    load1 = load[:, 1] if num_obj == 2 else None
+
     for _, e in order:
-        w = V[:, e] / nrep[e]
-        best, best_key = -1, None
-        for g in range(num_gpus):
-            if len(held[g]) < slots_per_gpu and e not in held[g]:
-                key = ((load[g] + w).max(), (load[g] + w).sum())
-                if best_key is None or key < best_key:
-                    best, best_key = g, key
-        if best != -1:
+        w = W[:, e]
+        avail = (counts < slots_per_gpu) & (~held_mask[:, e])
+        if avail.any():
+            if num_obj == 2:
+                c0 = load0 + w[0]
+                c1 = load1 + w[1]
+                cmax = np.maximum(c0, c1)
+                cmax_masked = cmax.copy()
+                cmax_masked[~avail] = np.inf
+                best = int(np.argmin(cmax_masked))
+                tied = avail & (cmax == cmax_masked[best])
+                if int(tied.sum()) > 1:
+                    csum = c0 + c1
+                    csum[~tied] = np.inf
+                    best = int(np.argmin(csum))
+            elif num_obj == 1:
+                c0 = load0 + w[0]
+                c0[~avail] = np.inf
+                best = int(np.argmin(c0))
+            else:
+                cand = load + w
+                cmax = cand.max(1)
+                cmax_masked = cmax.copy()
+                cmax_masked[~avail] = np.inf
+                best = int(np.argmin(cmax_masked))
+                tied = avail & (cmax == cmax_masked[best])
+                if int(tied.sum()) > 1:
+                    csum = cand.sum(1)
+                    csum[~tied] = np.inf
+                    best = int(np.argmin(csum))
             held[best].add(e)
+            held_mask[best, e] = True
+            counts[best] += 1
             load[best] += w
         else:
             _relocate_for(e, w, V, nrep, held, load, slots_per_gpu)
+            held_mask.fill(False)
+            for g, h in enumerate(held):
+                counts[g] = len(h)
+                if h:
+                    held_mask[g, list(h)] = True
     return np.array([e for h in held for e in sorted(h)], dtype=np.int64)
 
 
@@ -126,28 +162,35 @@ def _match_gpus(row: np.ndarray, old_row: np.ndarray, num_gpus: int) -> np.ndarr
     """Permute the GPU blocks of `row` so that many replicas keep their GPU
     (greedy max-overlap matching); the balance does not change."""
     spg = len(row) // num_gpus
+    if (len(row) > 0 and row.min() < 0) or (len(old_row) > 0 and old_row.min() < 0):
+        raise ValueError("Expert indices in row and old_row must be non-negative.")
     n = int(max(row.max(), old_row.max())) + 1
-    new_c = np.stack(
-        [
-            np.bincount(row[g * spg : (g + 1) * spg], minlength=n)
-            for g in range(num_gpus)
-        ]
-    )
-    old_c = np.stack(
-        [
-            np.bincount(old_row[g * spg : (g + 1) * spg], minlength=n)
-            for g in range(num_gpus)
-        ]
-    )
-    overlap = np.minimum(new_c[:, None, :], old_c[None, :, :]).sum(2)
+    gpu_ids = np.repeat(np.arange(num_gpus, dtype=np.int64), spg)
+    new_c = np.zeros((num_gpus, n), dtype=np.int64)
+    np.add.at(new_c, (gpu_ids, row), 1)
+    old_c = np.zeros((num_gpus, n), dtype=np.int64)
+    np.add.at(old_c, (gpu_ids, old_row), 1)
+    if new_c.size > 0 and new_c.max() <= 1 and old_c.max() <= 1:
+        # For binary per-GPU indicators, min(a, b) == a * b, so BLAS matmul
+        # computes exact overlap without allocating a 3D [G, G, E] array.
+        overlap = np.rint(new_c.astype(np.float64) @ old_c.astype(np.float64).T).astype(
+            np.int64
+        )
+    else:
+        overlap = np.minimum(new_c[:, None, :], old_c[None, :, :]).sum(2)
     out = np.empty_like(row)
-    free_new, free_old = set(range(num_gpus)), set(range(num_gpus))
+    free_new = [True] * num_gpus
+    free_old = [True] * num_gpus
+    remaining = num_gpus
     for flat in np.argsort(-overlap, axis=None, kind="stable"):
         a, b = divmod(int(flat), num_gpus)
-        if a in free_new and b in free_old:
+        if free_new[a] and free_old[b]:
             out[b * spg : (b + 1) * spg] = row[a * spg : (a + 1) * spg]
-            free_new.discard(a)
-            free_old.discard(b)
+            free_new[a] = False
+            free_old[b] = False
+            remaining -= 1
+            if remaining == 0:
+                break
     return out
 
 
@@ -207,14 +250,23 @@ def _best_retarget(V, row, loads, gpu, num_gpus):
         return np.inf, None
     vx, vy = V[:, x].T, V[:, y].T
     nx, ny = nrep[x][:, None], nrep[y][:, None]
-    new = (
-        loads[None]
-        + on_gpu[x][:, :, None] * (vx / (nx - 1) - vx / nx)[:, None]
-        + on_gpu[y][:, :, None] * (vy / (ny + 1) - vy / ny)[:, None]
-    )
+    dx = vx / (nx - 1) - vx / nx
+    dy = vy / (ny + 1) - vy / ny
+    dr = vy / (ny + 1) - vx / (nx - 1)
     idx = np.arange(len(s))
-    new[idx, r] += vy / (ny + 1) - vx / (nx - 1)
-    delta = (new.max(2) ** p).sum(1) - (loads.max(1) ** p).sum()
+    og_x = on_gpu[x]
+    og_y = on_gpu[y]
+    # Reduce max across objectives in 2D instead of materializing a 3D [N, G, K] tensor.
+    new_max: np.ndarray | None = None
+    for k in range(V.shape[0]):
+        nk = loads[None, :, k] + og_x * dx[:, k : k + 1] + og_y * dy[:, k : k + 1]
+        nk[idx, r] += dr[:, k]
+        if new_max is None:
+            new_max = nk
+        else:
+            np.maximum(new_max, nk, out=new_max)
+    assert new_max is not None
+    delta = (new_max**p).sum(1) - (loads.max(1) ** p).sum()
     best = int(np.argmin(delta))
     return float(delta[best]), (int(s[best]), int(y[best]))
 
