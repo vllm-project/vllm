@@ -176,7 +176,11 @@ def is_shared_expert_quant_fse_compatible(
 
     """
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+        ModelOptMxFp8Config,
+        ModelOptNvFp4Config,
+    )
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         is_layer_skipped,
@@ -194,9 +198,12 @@ def is_shared_expert_quant_fse_compatible(
     if quant_config is None:
         return True, None
 
-    # Re-quantization of a pre-quantized checkpoint.
+    # Re-quantization of a pre-quantized checkpoint. FSE is not implemented for
+    # ModelOpt NVFP4 and mixed-precision checkpoints, re-quantized or not.
     online_quant_config = quant_config.online_quantization_config
-    if online_quant_config is not None:
+    if online_quant_config is not None and not isinstance(
+        quant_config, (ModelOptMixedPrecisionConfig, ModelOptNvFp4Config)
+    ):
         from vllm.model_executor.layers.fused_moe import RoutedExperts
         from vllm.model_executor.layers.linear import LinearBase
 
@@ -214,9 +221,8 @@ def is_shared_expert_quant_fse_compatible(
         )
         if is_online_quantized:
             # Only check that the routed and shared experts run with the same
-            # keys and no input transform, and that the shared expert is stored
-            # in one format. Unsupported loading paths (e.g. that format) raise
-            # NotImplementedError at weight loading.
+            # keys. Unsupported loading paths (e.g. the format the shared expert
+            # is stored in) raise NotImplementedError at weight loading.
             try:
                 if (
                     isinstance(
@@ -253,42 +259,6 @@ def is_shared_expert_quant_fse_compatible(
                         f"{routed_keys}"
                     ),
                 )
-            shared_targets = [
-                online_quant_config.resolve_quant_method_cls(LinearBase, prefix)
-                for prefix in shared_prefixes
-            ]
-            if any(t is not None and t[3].hadamard_size for t in shared_targets):
-                return False, (
-                    f"shared expert targets at {shared_expert_prefix} rotate their "
-                    "inputs with a Hadamard transform, which fused shared experts "
-                    "do not apply"
-                )
-            if moe_backend != "aiter_mega_moe":
-                # OnlineSharedExpertLoader loads every shard of the shared
-                # projections in one stored format; AITER MegaMoE loads them
-                # itself.
-                from vllm.config.quantization import quant_key_name
-
-                shard_prefixes = [
-                    f"{shared_expert_prefix}.{shard_name}"
-                    for projection_name in projection_names
-                    for shard_name in quant_config.packed_modules_mapping.get(
-                        projection_name, [projection_name]
-                    )
-                ]
-                try:
-                    stored_weight_keys = {
-                        get_checkpoint_quant_keys(quant_config, prefix, LinearBase)[0]
-                        for prefix in shard_prefixes
-                    }
-                except NotImplementedError as e:
-                    return False, str(e)
-                if len(stored_weight_keys) > 1:
-                    formats = sorted(map(str, map(quant_key_name, stored_weight_keys)))
-                    return False, (
-                        f"shared expert projections at {shared_expert_prefix} are "
-                        f"stored in different formats {formats}"
-                    )
             return True, None
 
     if moe_backend == "aiter_mega_moe":

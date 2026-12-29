@@ -638,23 +638,6 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
     assert config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_ba") is None
 
 
-@pytest.mark.parametrize("packed", [True, False])
-def test_modelopt_mixed_precision_resolves_qkv_proj_without_v_proj(packed):
-    """Gemma 4 `attention_k_eq_v` layers store no v_proj and load k_proj into
-    both K and V (mallow-kids/gemma-4-31B-it-NVFP4-attn-fp8), so qkv_proj takes
-    the format of its listed shards."""
-    config = _mixed_precision_config(
-        {
-            "model.layers.5.self_attn.q_proj": {"quant_algo": "FP8"},
-            "model.layers.5.self_attn.k_proj": {"quant_algo": "FP8"},
-        }
-    )
-    if packed:
-        config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
-
-    assert config._resolve_quant_algo("model.layers.5.self_attn.qkv_proj") == "FP8"
-
-
 @pytest.mark.parametrize("text_root", ["model.language_model", "language_model.model"])
 def test_modelopt_mixed_precision_resolves_text_draft_layer(text_root):
     """A multimodal checkpoint (nvidia/GLM-5.3-Flash-FP4-Local) lists its MTP

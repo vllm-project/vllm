@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMixedPrecisionConfig,
     ModelOptMxFp8Config,
+    ModelOptNvFp4Config,
 )
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
@@ -2064,82 +2065,44 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
         )
 
 
-_FSE_EXPERTS = "model.layers.0.mlp.experts"
-_FSE_SHARED_EXPERT = "model.layers.0.mlp.shared_experts"
-
-
-def _mixed_fse_config(
-    routed: str, mxfp8_projections: list[str], targets: dict[str, str]
-):
-    """Routed experts stored as `routed`, shared expert projections stored as
-    MXFP8 in `mxfp8_projections` (BF16 otherwise), and the online `targets`."""
-    quant_config = ModelOptMixedPrecisionConfig.from_config(
-        {
-            "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {
-                f"{_FSE_EXPERTS}.0.gate_proj": {"quant_algo": routed},
-                **{
-                    f"{_FSE_SHARED_EXPERT}.{p}": {"quant_algo": "MXFP8"}
-                    for p in mxfp8_projections
+@pytest.mark.parametrize(
+    ("config_cls", "hf_config"),
+    [
+        (ModelOptNvFp4Config, {"quant_algo": "NVFP4"}),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.experts": {"quant_algo": "NVFP4"}
                 },
             },
-        }
-    )
-    # Set by the model before its layers are built.
-    quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
-    quant_config.online_quantization_config = OnlineQuantizationConfig(
-        QuantizationConfigArgs(targets=targets)
-    )
-    return quant_config
-
-
-@pytest.mark.parametrize(
-    "bf16_projections", [(), ("gate_proj", "up_proj"), ("gate_proj",), ("up_proj",)]
+        ),
+    ],
 )
-def test_online_shared_expert_fse_requires_one_stored_format(
-    bf16_projections: tuple[str, ...],
+def test_online_shared_expert_fse_refuses_modelopt_nvfp4_checkpoints(
+    config_cls: type[ModelOptNvFp4Config | ModelOptMixedPrecisionConfig],
+    hf_config: dict[str, Any],
 ) -> None:
-    """OnlineSharedExpertLoader loads all shared projections in one stored
-    format, so FSE is refused when they, or the shards of gate_up_proj, are
-    stored differently, even if all of them run with the routed experts' keys."""
-    projections = [
-        p for p in ("gate_proj", "up_proj", "down_proj") if p not in bf16_projections
-    ]
-    quant_config = _mixed_fse_config(
-        "MXFP8", projections, {"*.shared_experts.*": "mxfp8"}
+    """FSE is not implemented for ModelOpt NVFP4 and mixed-precision
+    checkpoints, also when the routed and shared experts are re-quantized
+    online to one format."""
+    quant_config = config_cls.from_config(hf_config)
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*.mlp.experts": "mxfp4", "*.shared_experts.*": "mxfp4"}
+        )
     )
 
     compatible, reason = is_shared_expert_quant_fse_compatible(
-        quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
+        quant_config, "model.layers.0.mlp.experts", "model.layers.0.mlp.shared_experts"
     )
 
-    assert compatible is (not bf16_projections)
-    assert (reason is None) is compatible
-    if reason is not None:
-        assert reason.startswith(
-            f"shared expert projections at {_FSE_SHARED_EXPERT} are stored in "
-            "different formats"
-        )
-
-
-@pytest.mark.parametrize(
-    ("shared_target", "compatible"), [("mxfp4", True), ("mxfp4_hadamard32", False)]
-)
-def test_online_shared_expert_fse_rejects_hadamard_targets(
-    shared_target: str, compatible: bool
-) -> None:
-    """Fused shared experts do not apply the input Hadamard transform of their
-    online target, so FSE is refused for such targets."""
-    quant_config = _mixed_fse_config(
-        "NVFP4", [], {"*.mlp.experts": "mxfp4", "*.shared_experts.*": shared_target}
+    assert not compatible
+    assert reason == (
+        "shared-expert FSE quantization compatibility is not implemented for "
+        f"{config_cls.__name__}"
     )
-
-    result, reason = is_shared_expert_quant_fse_compatible(
-        quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
-    )
-
-    assert result is compatible
-    assert compatible or "Hadamard" in str(reason)
 
 
 def test_quark_shared_expert_fse_exclude_is_scoped_to_the_layer() -> None:
