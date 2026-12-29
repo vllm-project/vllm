@@ -455,6 +455,7 @@ mod tests {
                 timestamp: 0.0,
                 token_ids: vec![token_id],
                 logprobs: None,
+                raw_logprobs: None,
                 sampling_mask: Some(SamplingMask {
                     rows: vec![vec![token_id]],
                 }),

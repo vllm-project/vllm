@@ -221,6 +221,7 @@ pub(super) fn prepare_chat_request(
             stop_strings: request.stop.map(|stop| stop.into_vec()),
             min_tokens: request.min_tokens.unwrap_or(0),
             detokenize: true,
+            raw_logprobs: false,
         },
         intermediate: request.stream,
         prompt_truncation,
@@ -1155,6 +1156,7 @@ mod tests {
                 stop_strings: None,
                 min_tokens: 0,
                 detokenize: true,
+                raw_logprobs: false,
             }
         );
         assert!(prepared.chat_request.initial_tools().is_empty());
@@ -1231,6 +1233,7 @@ mod tests {
                 stop_strings: None,
                 min_tokens: 0,
                 detokenize: true,
+                raw_logprobs: false,
             }
         );
         assert!(prepared.chat_request.initial_tools().is_empty());

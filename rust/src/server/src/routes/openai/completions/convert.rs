@@ -206,6 +206,7 @@ pub(super) fn prepare_completion_request(
             stop_strings: request.stop.map(|stop| stop.into_vec()),
             min_tokens: request.min_tokens.unwrap_or(0),
             detokenize: true,
+            raw_logprobs: false,
         },
         intermediate: request.stream,
         prompt_truncation,

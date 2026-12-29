@@ -294,6 +294,7 @@ pub(crate) fn prepare_responses_request(
             stop_strings: stop.map(|stop| stop.into_vec()),
             min_tokens: min_tokens.unwrap_or(0),
             detokenize: true,
+            raw_logprobs: false,
         },
         intermediate: stream.unwrap_or(false),
         prompt_truncation,

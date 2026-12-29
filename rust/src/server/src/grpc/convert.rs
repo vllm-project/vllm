@@ -137,6 +137,7 @@ pub fn to_text_request(
         stop_strings: stopping.map(|s| &s.stop_strings).filter(|ss| !ss.is_empty()).cloned(),
         min_tokens: stopping.map_or(0, |s| s.min_new_tokens),
         detokenize: response.and_then(|options| options.output_text).unwrap_or(true),
+        raw_logprobs: false,
     };
 
     Ok(TextRequest {

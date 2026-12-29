@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
 use vllm_engine_core_client::protocol::output::{AuxObject, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_llm::WeightVersionSpan;
-use vllm_text::SamplingParams;
+use vllm_llm::{Logprobs, WeightVersionSpan};
+use vllm_text::{DecodedLogprobs, SamplingParams};
 
 use super::features::MultiModalFeatures;
 use crate::routes::openai::utils::metrics::{
@@ -108,6 +108,14 @@ pub enum GenerateOutputMode {
     Text,
 }
 
+/// Output logprobs of one choice, not yet rendered as [`GenerateChoiceLogProbs`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum ChoiceLogprobs {
+    Tokens(Logprobs),
+    Text(DecodedLogprobs),
+}
+
 /// Output logprobs of one choice, shaped by the response level.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -131,7 +139,8 @@ pub(super) struct GenerateResponseChoice {
     /// `token_ids` keeps every generated token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    pub logprobs: Option<GenerateChoiceLogProbs>,
+    /// Rendered by [`super::body::json_response`], which takes them out first.
+    pub logprobs: Option<ChoiceLogprobs>,
     pub finish_reason: Option<String>,
     pub stop_reason: Option<StopReason>,
     pub token_ids: Vec<u32>,

@@ -882,6 +882,7 @@ mod tests {
                 timestamp: finished.as_ref().map_or(0.0, |value| value.timestamps.last_token_ts),
                 token_ids,
                 logprobs,
+                raw_logprobs: None,
                 sampling_mask: None,
             },
             finished: finished.map(Box::new),
