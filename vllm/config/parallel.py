@@ -1069,6 +1069,12 @@ class ParallelConfig:
         return self.world_size * self.data_parallel_size
 
     @property
+    def use_attention_pcp(self) -> bool:
+        """Whether attention is configured to split prefill across TP ranks."""
+        sizes = self.prefill_context_parallel_group_sizes
+        return sizes.get(ParallelGroup.ATTENTION, 1) > 1
+
+    @property
     def pcp_shard_decode_requests(self) -> bool:
         """Whether PCP can shard decode requests across its ranks.
 
