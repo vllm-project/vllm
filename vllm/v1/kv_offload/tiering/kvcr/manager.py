@@ -51,9 +51,6 @@ from kvcr.types import (
 )
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -79,6 +76,7 @@ from vllm.v1.kv_offload.config import (
     check_bool_option,
     get_bool_option,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -465,9 +463,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     framework_control=control,
                     key_adapter=self._key_adapter,
                     inventory_sink=(self._record_inventory if events_enabled else None),
-                    stats_factory=(
-                        OffloadingConnectorStats if enable_telemetry else None
-                    ),
+                    stats_factory=(OffloadingStats if enable_telemetry else None),
                     policy=selected_policy,
                 ),
                 KVCRBackendConfigs(
@@ -515,16 +511,25 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._failed_load_req_ids: set[str] = set()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
         if req_context.req_id in self._failed_load_req_ids:
-            return LookupResult.MISS
-        block_key = self._key_adapter.decode_from_framework(key)
-        status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
-        if status is QueryStatus.FETCHING:
-            return LookupResult.RETRY
-        if status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
-            return LookupResult.HIT
-        return LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
+        if not keys:
+            return []
+        block_keys = tuple(self._key_adapter.decode_from_framework(key) for key in keys)
+        results: list[LookupResult] = []
+        for status, _ in self._kvcr.query(block_keys, req_context.req_id):
+            if status is QueryStatus.FETCHING:
+                results.append(LookupResult.RETRY)
+            elif status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -615,8 +620,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return results
 
     @override
-    def get_stats(self) -> OffloadingConnectorStats | None:
-        stats = cast(OffloadingConnectorStats | None, self._kvcr.get_stats())
+    def get_stats(self) -> OffloadingStats | None:
+        stats = cast(OffloadingStats | None, self._kvcr.get_stats())
         if stats is not None:
             # Add the framework namespace only at the vLLM boundary.
             for metrics in stats.metric_sections():

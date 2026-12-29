@@ -143,6 +143,8 @@ def get_kv_cache_layer_configs(
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    parallel_config = vllm_config.parallel_config
+    use_dcp = parallel_config.max_dcp_size > 1
     for layer_name, attn_module in attn_layers.items():
         if attn_module.kv_sharing_target_layer_name:
             # This layer will use KV cache of the sharing target layer.
@@ -152,6 +154,10 @@ def get_kv_cache_layer_configs(
             layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
+            group_config = parallel_config.for_group(attn_module.parallel_group)
+            if use_dcp and group_config.decode_context_parallel_size == 1:
+                spec = replace(layer_config.spec, dcp_sharded=False)
+                layer_config = replace(layer_config, spec=spec)
             if attn_module.is_draft_layer:
                 layer_config = replace(layer_config, is_draft=True)
             layer_configs[layer_name] = layer_config
