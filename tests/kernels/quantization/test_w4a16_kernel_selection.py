@@ -6,6 +6,8 @@
 Run `pytest tests/kernels/quantization/test_w4a16_kernel_selection.py`.
 """
 
+import types
+
 import pytest
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -17,10 +19,14 @@ from vllm.model_executor.kernels.linear import (
     XPUwNa16LinearKernel,
     choose_mp_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision import (
+    pytorch as pytorch_linear_module,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsWNA4Int,
     CompressedTensorsWNA8Int,
 )
+from vllm.model_executor.parameter import PackedvLLMParameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
@@ -295,3 +301,165 @@ def test_xpu_torch_int4_w4a16_numerics(
     ).item()
     assert cos > 0.9999
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=0.15)
+
+
+def _run_torch_int4_process_weights(
+    monkeypatch,
+    *,
+    K: int,
+    N: int,
+    group_size: int,
+    layout: str,
+    w_zp_param: torch.nn.Parameter,
+) -> torch.nn.Module:
+    monkeypatch.setattr(
+        pytorch_linear_module,
+        "current_platform",
+        types.SimpleNamespace(is_xpu=lambda: True),
+    )
+    num_groups = K // group_size
+    w_q_nk8 = torch.zeros((N, K // 8), dtype=torch.int32)
+    scales_gn = torch.ones((num_groups, N), dtype=torch.bfloat16)
+
+    layer = torch.nn.Module()
+    if layout == "compressed_tensors":
+        layer.register_parameter(
+            "w_q", torch.nn.Parameter(w_q_nk8, requires_grad=False)
+        )
+        layer.register_parameter(
+            "w_s", torch.nn.Parameter(scales_gn.t().contiguous(), requires_grad=False)
+        )
+    else:
+        layer.register_parameter(
+            "w_q", torch.nn.Parameter(w_q_nk8.t().contiguous(), requires_grad=False)
+        )
+        layer.register_parameter(
+            "w_s", torch.nn.Parameter(scales_gn, requires_grad=False)
+        )
+    layer.register_parameter("w_zp", w_zp_param)
+
+    cfg = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=scalar_types.uint4,
+        act_type=torch.bfloat16,
+        group_size=group_size,
+        zero_points=True,
+    )
+    kernel = TorchInt4W4A16LinearKernel(
+        cfg,
+        w_q_param_name="w_q",
+        w_s_param_name="w_s",
+        w_zp_param_name="w_zp",
+    )
+    kernel.process_weights_after_loading(layer)
+    return layer
+
+
+def _make_asymmetric_zp(K: int, N: int, group_size: int) -> torch.Tensor:
+    num_groups = K // group_size
+    g_idx = torch.arange(num_groups, dtype=torch.int32).unsqueeze(1)
+    n_idx = torch.arange(N, dtype=torch.int32).unsqueeze(0)
+    return (g_idx + 3 * n_idx) % 16
+
+
+@pytest.mark.parametrize("layout", ["compressed_tensors", "auto_awq", "gptq"])
+@pytest.mark.parametrize(
+    ("K", "N", "group_size"),
+    [
+        # Square packed w_zp: G == N // 8 (8 == 8).
+        (256, 64, 32),
+        # Non-square control: G != N // 8 (4 != 32).
+        (512, 256, 128),
+    ],
+)
+def test_torch_int4_w4a16_process_weights_zp_orientation(
+    dist_init, monkeypatch, layout, K, N, group_size
+):
+    """Verify TorchInt4W4A16LinearKernel unpacks w_zp in [K//gs, N] order,
+    including when packed w_zp is square (K // gs == N // 8)."""
+    zp_gn = _make_asymmetric_zp(K, N, group_size)
+    zp_gn8 = _pack_u4_to_int32(zp_gn)  # [G, N // 8]
+
+    def _noop_loader(*args, **kwargs):
+        pass
+
+    if layout in ("compressed_tensors", "auto_awq"):
+        # CompressedTensors and AutoAWQ (after _convert_awq_to_standard_format)
+        # store packed w_zp as [N//8, G] with output_dim=0.
+        w_zp_param = PackedvLLMParameter(
+            data=zp_gn8.t().contiguous(),
+            input_dim=1,
+            output_dim=0,
+            packed_dim=0,
+            packed_factor=8,
+            weight_loader=_noop_loader,
+        )
+    else:
+        w_zp_param = PackedvLLMParameter(
+            data=zp_gn8.contiguous(),
+            input_dim=0,
+            output_dim=1,
+            packed_dim=1,
+            packed_factor=8,
+            weight_loader=_noop_loader,
+        )
+
+    layer = _run_torch_int4_process_weights(
+        monkeypatch,
+        K=K,
+        N=N,
+        group_size=group_size,
+        layout=layout,
+        w_zp_param=w_zp_param,
+    )
+
+    assert layer.w_zp.shape == (K // group_size, N)
+    assert layer.w_zp.dtype == torch.int8
+    assert torch.equal(layer.w_zp, zp_gn.to(torch.int8))
+
+
+@pytest.mark.parametrize(
+    ("layout", "K", "N", "group_size"),
+    [
+        ("compressed_tensors", 512, 256, 128),
+        ("gptq", 512, 256, 128),
+        ("gptq", 256, 64, 32),
+    ],
+)
+def test_torch_int4_w4a16_process_weights_zp_shape_fallback(
+    monkeypatch, layout, K, N, group_size
+):
+    """Plain torch.nn.Parameter w_zp without output_dim falls back to shape check."""
+    zp_gn = _make_asymmetric_zp(K, N, group_size)
+    zp_gn8 = _pack_u4_to_int32(zp_gn)
+    zp_data = zp_gn8.t().contiguous() if layout == "compressed_tensors" else zp_gn8
+    layer = _run_torch_int4_process_weights(
+        monkeypatch,
+        K=K,
+        N=N,
+        group_size=group_size,
+        layout=layout,
+        w_zp_param=torch.nn.Parameter(zp_data, requires_grad=False),
+    )
+    assert torch.equal(layer.w_zp, zp_gn.to(torch.int8))
+
+
+def test_torch_int4_w4a16_process_weights_unpacked_int8_zp_ignores_packed_metadata(
+    monkeypatch,
+):
+    """Unpacked int8 w_zp already in [G, N] layout must not use packed output_dim."""
+    K, N, group_size = 256, 64, 32
+    zp_gn = _make_asymmetric_zp(K, N, group_size).to(torch.int8)
+    w_zp_param = torch.nn.Parameter(zp_gn.clone(), requires_grad=False)
+    w_zp_param.output_dim = 0
+    layer = _run_torch_int4_process_weights(
+        monkeypatch,
+        K=K,
+        N=N,
+        group_size=group_size,
+        layout="gptq",
+        w_zp_param=w_zp_param,
+    )
+    assert layer.w_zp.shape == (K // group_size, N)
+    assert torch.equal(layer.w_zp, zp_gn)

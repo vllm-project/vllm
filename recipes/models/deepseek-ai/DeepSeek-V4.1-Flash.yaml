@@ -5,7 +5,7 @@ meta:
   provider: "DeepSeek"
   description: "DeepSeek V4.1 Flash vision-language MoE (552B backbone; 8B active per prompt token, 16B per output token) combining sliding-window plus compressed sparse attention with a two-level indexer, engram n-gram memory, hyper-connections, and a DSpark multi-token draft head."
   date_added: 2026-09-09
-  date_updated: 2026-12-21
+  date_updated: 2026-12-29
   tasks:
     - text
     - multimodal
@@ -1738,8 +1738,6 @@ presets:
       VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: "1"
       VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "NONE"
       OMP_NUM_THREADS: "1"
-      # The Python frontend (vLLM's default), as the lane runs both roles.
-      VLLM_USE_RUST_FRONTEND: "0"
       HIP_FORCE_DEV_KERNARG: "1"
       HSA_ENABLE_IPC_MODE_LEGACY: "1"
       NCCL_DMABUF_ENABLE: "0"

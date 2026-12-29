@@ -24,6 +24,7 @@ from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
@@ -695,6 +696,12 @@ class RocmPlatform(Platform):
     @classmethod
     def get_hisparse_backend_cls(cls) -> str | None:
         return "vllm.v1.hisparse.backend.ROCmHiSparseBackend"
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> "MemAllocator":
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        return CuMemAllocator.get_instance()
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:
