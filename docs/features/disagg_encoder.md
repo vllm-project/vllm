@@ -348,7 +348,7 @@ vllm serve Qwen/Qwen2.5-VL-3B-Instruct --ec-transfer-config '{
 - The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
 - If the GPU evicts an embedding while its local CPU save is in flight, the scheduler can process tokens before the image. It retries the image on subsequent steps and reloads the embedding once the worker reports completion. A missing or invalidated CPU entry still allows local encoding.
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
-- The region is unlinked from `/dev/shm` in `shutdown()`.
+- The region is unlinked from `/dev/shm` in `shutdown()`. Ray kills workers without calling `shutdown()`, so with Ray the scheduler unlinks the region as soon as it has mapped it. Existing mappings stay valid until the processes exit.
 
 ### Usage With P2P NIXL
 
@@ -518,7 +518,7 @@ See the [protocol](#protocol) for timeout and retry behavior.
 ### Limitations
 
 - A producer can evict an embedding before the consumer requests it. The consumer detects this through `NACK_MISSING`.
-- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
+- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually. With Ray, this only happens before the scheduler maps the region, or on nodes that do not run the scheduler.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
 - If a remote encoding becomes unavailable after the orchestrator has replaced the media with metadata, the scheduler fails the affected request unless another local input is available.
@@ -704,7 +704,7 @@ When stats collection is enabled (the default; disabled with `--disable-log-stat
 
 ## Cross-Encoder Output Reuse
 
-If another request for image A reaches a different encoder, that worker can
+If another request for image A reaches a different encoder, its scheduler can
 check a shared Mooncake Store on a local cache miss. Encoders publish newly
 computed image embeddings asynchronously. A hit skips vision model execution.
 
@@ -720,8 +720,8 @@ to E.
   for the base E/PD configuration.
 - Encoder TP=1 and no dynamic LoRA.
 - `--mm-processor-cache-gb` greater than zero to preserve content identifiers.
-- Mooncake 0.3.12 or later with a running RAM Store. Disk offloading
-  (`enable_offload: true`) is not supported.
+- Mooncake 0.3.12 or later with a running Store. RAM-only and SSD offloading
+  (`enable_offload: true` in `MOONCAKE_CONFIG_PATH`) are supported.
 
 Shared reuse supports images with contiguous 2D FP16, BF16 or FP32 encoder outputs.
 Other modalities use normal encoding; non-contiguous outputs are not published.
@@ -766,7 +766,10 @@ before starting vLLM:
 export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 ```
 
-This connects to an existing Store; it does not start the storage services.
+This connects to an existing Store. To use SSD offloading, set
+`"enable_offload": true` in the Mooncake configuration file. For standalone
+mode, also enable offloading on the Store service and provide a writable
+storage directory.
 For Store setup and tenant configuration, see the
 [Mooncake Store guide](mooncake_store_connector_usage.md#prerequisites).
 
@@ -779,9 +782,11 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `cross_encoder_cache` | `false` | Enable shared output reuse. |
 | `embedding_cache_prefix` | `""` | Namespace prefix for shared embeddings. |
 | `embedding_model_identity` | Configured model path | Override the model field in Store keys. Matching multimodal identifiers are still required. |
-| `store_max_pending_items` | `32` | Maximum pending publications per Encoder. Must be positive. |
+| `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_read_buffer_bytes` | `134217728` (128 MiB) | Maximum reusable CPU staging buffer per Encoder; pinned for CUDA outputs. Must be positive. |
+| `store_max_put_pool_bytes` | unset (`None`) | Optional positive byte limit on shared P2P send-pool regions retained by Store PUT per Encoder. Objects exceeding the limit use the original-tensor PUT path. |
+| `preferred_segment` | unset (`None`) | Preferred Mooncake Store segment for embedding publication. |
 
 Encoders sharing outputs must use the same immutable weights, compatible
 preprocessing and matching multimodal identifiers. Use the same configured model
@@ -792,11 +797,11 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
 
 ### Store limitations
 
-- Store reads are synchronous. Reuse skips Encoder computation, but not
+- Store reads run in background threads. Reuse skips Encoder computation, but not
   preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
-- Hits are read in batches through one lazily allocated, registered CPU staging
-  buffer. Each chunk is copied to independent output tensors before the buffer
-  is reused. Reads are split by `store_read_buffer_bytes`; an individual object
+- Hits are read through one lazily allocated, registered CPU staging buffer.
+  Each image is copied to an independent output tensor before its staging range
+  is reused. Concurrent reads share `store_read_buffer_bytes`; an individual object
   larger than this capacity (including its 24-byte header) falls back to encoding.
   Staging memory is additional to the Store's `local_buffer_size` and is released
   on healthy shutdown. The first load includes allocation and registration costs.

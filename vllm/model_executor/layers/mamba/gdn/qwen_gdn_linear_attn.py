@@ -1236,6 +1236,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
         num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
+        logical_window = self.replayssm_buffer_len
+        assert logical_window is not None
 
         def materialize(num_reqs: int) -> None:
             gdn_replayssm_materialize(
@@ -1249,6 +1251,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
                 ring_buffer_len=ring_buffer_len,
+                logical_window=logical_window,
             )
 
         return materialize
@@ -3608,24 +3611,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         out: torch.Tensor,
     ) -> None:
         from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-            layer_norm_fwd,
+            rms_norm_gated_per_head,
         )
 
-        num_tokens, num_heads, head_dim = x.shape
-        assert output_gate.shape == x.shape
-        assert out.shape == x.shape
-        # A row per token, a group per head: reads the strided gate in place.
-        layer_norm_fwd(
-            x.view(num_tokens, num_heads * head_dim),
-            self.norm.weight.expand(num_heads, head_dim),
-            self.norm.bias,
+        rms_norm_gated_per_head(
+            x,
+            output_gate,
+            self.norm.weight,
             self.norm.eps,
-            z=output_gate.flatten(-2),
-            out=out.view(num_tokens, num_heads * head_dim),
-            group_size=head_dim,
-            norm_before_gate=self.norm.norm_before_gate,
-            is_rms_norm=True,
-            activation=self.norm.activation,
+            self.norm.norm_before_gate,
+            self.norm.activation,
+            bias=self.norm.bias,
+            out=out,
         )
 
     def _forward_core_fused_norm(

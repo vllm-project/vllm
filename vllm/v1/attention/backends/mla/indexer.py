@@ -52,7 +52,11 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQMetadata, build_shardq_split
+from vllm.v1.attention.ops.shardq import (
+    ShardQMetadata,
+    build_shardq_split,
+    get_shardq_settings,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -584,8 +588,7 @@ class BuildPrefillChunkMetadataKernel(
         dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world, HAS_POSITIONS=False)]
         pcp = parallel_config.prefill_context_parallel_size
-        attention = parallel_config.for_group(ParallelGroup.ATTENTION)
-        shardq = attention.prefill_context_parallel_size > pcp
+        shardq = parallel_config.use_attention_pcp
         if shardq or (pcp > 1 and dcp_world > 1):
             # Both PCP paths plan over whole keys. Only ShardQ needs explicit
             # positions for its non-contiguous query tokens.
@@ -1046,14 +1049,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Whether a main MLA layer reads these indexers' top-k token-sharded.
         # Under DCP the MLA layer's gathered context plans them instead
         # (vllm.v1.attention.ops.dcp_shardq).
-        layers = self.vllm_config.compilation_config.static_forward_context
-        self.use_shardq = self.dcp_world_size == 1 and any(
-            getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
-        )
-        self.use_q_proj_pcp = all(
-            getattr(layers.get(name), "use_q_proj_pcp", False)
-            for name in self.layer_names
-        )
+        context = self.vllm_config.compilation_config.static_forward_context
+        layers = [context.get(name) for name in self.layer_names]
+        use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
+        self.use_shardq = self.dcp_world_size == 1 and use_shardq
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
