@@ -159,7 +159,8 @@ def mix_down(g, gemm, state, rrms, norm_w, w_di, part, pending=None):
 #
 # No grid barrier between the down GEMM and mix_up: a unit of split s > 0 publishes
 # its partial sums as tagged pairs, the unit of split 0 adds them in split order and
-# publishes the tile's low-rank rows, and the mix_up units poll those.
+# publishes the tile's low-rank rows, and the mix_up units poll those. `inj` is a
+# plain store: readable after the next grid barrier.
 
 
 def mix_words(rows: int) -> tuple[int, int]:
@@ -176,7 +177,7 @@ def _mix_ctas(rows: int):
     a (row, stream)), the last to reach the barrier before a mix, where a CTA's
     issued weights would hold it. A down unit has a CTA of its own (an owner
     polls the other splits, which must not wait behind it on its CTA)."""
-    assert rows + down_plan(rows).units <= BLOCKS, (rows, BLOCKS)
+    assert rows + down_plan(rows, cold=True).units <= BLOCKS, (rows, BLOCKS)
     return rows, max(BLOCKS - UP_UNITS, 0)
 
 

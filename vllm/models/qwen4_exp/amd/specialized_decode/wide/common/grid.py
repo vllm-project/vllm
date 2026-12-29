@@ -4,12 +4,12 @@
 last-arriver count.
 
 The grid barrier counts arrivals on `STRIPES` counters, a cache line each. The k-th
-barrier of a launch waits for `4 k` on every stripe, so a launch must start from
+barrier of a launch waits for `PER_STRIPE * k` on every stripe, so a launch starts from
 zeroed counters: launches alternate between two slots, and each zeroes the other.
 Every CTA must take every barrier, one CTA a CU, all co-resident.
 
-Every wait is bounded by `WAIT_TICKS`. A CTA that gives up records where, raises its
-rank's flag (`alarm`) and sets FAILED; all later waits then exit at once.
+Every wait is bounded by `WAIT_TICKS`. A CTA that gives up records where and sets
+FAILED; all later waits then exit at once.
 """
 
 from __future__ import annotations
@@ -69,9 +69,9 @@ class TraceInvariant:
 class Grid(TraceInvariant):
     """A CTA's identity and its synchronization words (byte addresses).
 
-    `sync` / `sync_next`: this launch's barrier slot and the next one's; `alarm`: this
-    rank's flag on the output rank (0: none); `scratch`: an LDS word for verdicts;
-    `launch`: `abi.launch_id`, a trace-time int for the records."""
+    `sync` / `sync_next`: this launch's barrier slot and the next one's; `scratch`: an
+    LDS word for verdicts; `launch`: `abi.launch_id`, a trace-time int for the
+    records."""
 
     def __init__(
         self,
@@ -81,7 +81,6 @@ class Grid(TraceInvariant):
         sync_next,
         folds,
         health,
-        alarm,
         scratch,
         layer=0,
         launch=0,
@@ -94,7 +93,6 @@ class Grid(TraceInvariant):
         self.sync_next = fx.Int64(sync_next)
         self.folds = fx.Int64(folds)
         self.health = fx.Int64(health)
-        self.alarm = fx.Int64(alarm)
         self.scratch = scratch
         self.layer = fx.Int32(layer)
         self.launch = launch
@@ -117,7 +115,7 @@ class Grid(TraceInvariant):
 @traced
 def give_up(g, site, seen, target, behind=None):
     """A wait that timed out: this CTA's record (once, `abi.RECORD_FIELDS`),
-    the alarm, FAILED. `behind`: a grid barrier's ballot of stripes behind."""
+    then FAILED. `behind`: a grid barrier's ballot of stripes behind."""
     rec = (g.bid + 1) * RECORD_WORDS
     lo = hi = fx.Int32(0)
     if const_expr(behind is not None):
@@ -131,8 +129,6 @@ def give_up(g, site, seen, target, behind=None):
         st(g.health, rec + 4, fx.Vector.from_elements(tail, fx.Int32), cm=CM_SYS)
         mask = [lo, hi, fx.Int32(0), fx.Int32(0)]
         st(g.health, rec + 8, fx.Vector.from_elements(mask, fx.Int32), cm=CM_SYS)
-    if g.alarm != fx.Int64(0):
-        st(g.alarm, 0, fx.Int32(1), cm=CM_SYS)
     rocdl.s_waitcnt(vmcnt=0)
     st(g.health, FAILED, fx.Int32(1), cm=CM_SYS)
 
@@ -197,8 +193,9 @@ def _wait(g, target):
 @traced
 def fold_arrive(g, counter, arrivals):
     """A split-K unit's arrival at fold counter `counter` after its partials:
-    True on the CTA that arrives last of `arrivals`, which resets the counter
-    for the next launch."""
+    True on the CTA that arrives last of `arrivals`, which resets the counter.
+    A later fold may reuse the counter and the partials only after a grid barrier:
+    folds of one phase need their own."""
     drain_stores()
     fx.barrier()
     if g.tid == 0:

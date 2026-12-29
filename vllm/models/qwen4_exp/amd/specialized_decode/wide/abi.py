@@ -5,9 +5,6 @@
 Health words, one set a rank: FAILED, set once any in-kernel wait of the rank gave
 up (sticky, so the failed step runs to its end), then a record a CTA of the first
 wait it gave up on (`decode_records`).
-
-Flags, on the output rank: one int32 a TP rank in the first PEER_HEAD bytes of its
-peer buffer. A rank raises its flag, and drains that store, before it sets FAILED.
 """
 
 from typing import Any
@@ -17,7 +14,7 @@ RECORD_FIELDS = (
     "flag",  # 1 once the CTA gave up
     "site",  # SITE_*
     "seen",  # the counter or tag seen (a grid barrier: stripe 0's count)
-    "target",  # the count or tag waited for (a grid barrier: barrier * 4)
+    "target",  # the count or tag waited for (a grid barrier: PER_STRIPE a barrier)
     "cta",
     "clock",  # s_memrealtime, low 31 bits
     "layer",
@@ -26,18 +23,17 @@ RECORD_FIELDS = (
     "behind_hi",
 )
 FAILED = 0
-PEER_HEAD = 256  # bytes: the output rank's flags, a word a rank
 WAIT_SECONDS = 10  # an in-kernel wait gives up after this long
 WAIT_TICKS = WAIT_SECONDS * 100_000_000  # s_memrealtime ticks at 100 MHz
 
 # wait sites a record names
 SITE_GRID = 1  # a grid barrier
 SITE_PEER = 2  # a TP exchange line
-SITE_FOLD = 3  # a split-K fold's arrival count
+SITE_TAGGED = 3  # a tagged hand-off (`stages.tagged.poll`)
 SITE_NAMES = {
     SITE_GRID: "grid barrier",
     SITE_PEER: "TP exchange line",
-    SITE_FOLD: "fold",
+    SITE_TAGGED: "tagged hand-off",
 }
 
 LAUNCH_KINDS = ("gdn", "qsa_front", "qsa_back")

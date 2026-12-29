@@ -127,7 +127,6 @@ ABI = KernelAbi(
         "sync_next",
         "folds",
         "health",
-        "alarm",
         "w_qkv",
         "w_ix",
         "qkv_out",
@@ -165,21 +164,32 @@ def _resident_chunks(sh) -> int:
     return max([p.per for p in plans] + [hc.UP_CHUNKS])
 
 
+def _handoff_bytes(sh, rows: int) -> dict[str, int]:
+    """The buffers that hold tagged pairs at the resident widths."""
+    qkv, ba, core = gdn.handoff_words(sh, rows)
+    mixp, mixd = hc.mix_words(rows)
+    words = dict(qkv=qkv, ba=ba, core=core, mixp=mixp, mixd=mixd)
+    return {name: n * 4 for name, n in words.items()}
+
+
 def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
     """Name -> (byte offset, bytes) of a width's scratch, 256-byte aligned.
-    `split` (the MoE's split-unit marks) comes first and is sized for the
-    widest step, so every width's marks share one zeroed region that nothing
-    else writes."""
+    What a kernel compares with a tag comes first, at the same place for every
+    width and sized for the widest: `split` (the MoE's split-unit marks) and the
+    resident widths' tagged pairs. Nothing else writes there, so a tag word only
+    ever holds an older tag, never another width's data."""
+    resident = range(1, tiled.RESIDENT_MAX + 1)
+    tagged_max = {
+        name: max(_handoff_bytes(sh, r)[name] for r in resident)
+        for name in _handoff_bytes(sh, 1)
+    }
+    fixed = {"split": MAX_TOKENS * SLOTS * 4} | tagged_max
     sizes = {
-        "split": MAX_TOKENS * SLOTS * 4,
         "rrms": rows * HC * 4,
         "inj_a": rows * HC * 4,
         "inj_m": rows * HC * 4,
         "down": rows * LOWRANK * 2,
-        "qkv": gdn.handoff_words(sh, rows)[0] * 4,
         "z": rows * sh.VALUE_DIM * 2,
-        "ba": gdn.handoff_words(sh, rows)[1] * 4,
-        "core": gdn.handoff_words(sh, rows)[2] * 4,
         "part": _part_words(sh, rows) * 4,
         # out_proj's partials where it shares a phase with the projection
         "opart": gdn.out_plan(sh.VALUE_DIM).partial_words(rows) * 4
@@ -190,19 +200,18 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
         "x4s": rows * HIDDEN // 32 * 4,
         "mpart": rows * SLOTS * HIDDEN * 4,
         "mpart2": rows * SLOTS * HIDDEN * 4,
-        "mixp": hc.mix_words(rows)[0] * 4,
-        "mixd": hc.mix_words(rows)[1] * 4,
     }
+    if not tiled.resident(rows):
+        sizes |= _handoff_bytes(sh, rows)  # plain data: outside the tagged area
     out, off = {}, 0
-    for name, n in sizes.items():
+    for name, n in [*fixed.items(), *sizes.items()]:
         out[name] = (off, n)
         off = (off + n + 255) // 256 * 256
     return out
 
 
 def scratch_bytes(sh, widths) -> int:
-    """Bytes that hold the scratch of any of `widths`: a resident width's tagged
-    buffers can need more than a wider width's."""
+    """Bytes that hold the scratch of any of `widths`."""
     return max(o + n for w in widths for o, n in scratch_layout(sh, w).values())
 
 
@@ -311,7 +320,6 @@ def build(key: LayerBuild):
         sync_next: Int64,
         folds: Int64,
         health: Int64,
-        alarm: Int64,
         w_qkv: Int64,
         w_ix: Int64,
         qkv_out: Int64,
@@ -331,7 +339,6 @@ def build(key: LayerBuild):
             sync_next,
             folds,
             health,
-            alarm,
             sm.word.ptr,
             layer,
             launch_id(key.kind, S),
@@ -566,7 +573,6 @@ def build(key: LayerBuild):
         sync_next: Int64,
         folds: Int64,
         health: Int64,
-        alarm: Int64,
         w_qkv: Int64,
         w_ix: Int64,
         qkv_out: Int64,
@@ -613,7 +619,6 @@ def build(key: LayerBuild):
             sync_next,
             folds,
             health,
-            alarm,
             w_qkv,
             w_ix,
             qkv_out,

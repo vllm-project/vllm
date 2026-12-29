@@ -769,8 +769,8 @@ def combine(g, xch, route_buf, part, part2, flags, rows: int):
 # - ``experts_down+allreduce``: a CTA owns 16 output rows of every unit, and a line
 #   group's last owner pushes its lines.
 #
-# Sums, top-k, quantization and K order are the whole unit's, so a row's result
-# matches the expert-major path's.
+# The top-k, quantization and rounding points are the expert-major path's; the f32
+# sums of the router and of split units add up in another order.
 
 SMALL_MAX = 12  # widest step the small-batch path runs (16: mixed, measured)
 # the router barrier runs ``stage_rows`` in its wait (``mlp``), and the layer

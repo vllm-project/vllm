@@ -14,10 +14,7 @@ import torch
 
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
-    PEER_HEAD,
-    health_words,
-)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import health_words
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
     FOLD_BASE,
     SLOT_WORDS,
@@ -70,16 +67,12 @@ class Launcher:
         self.health = torch.zeros(health_words(L.BLOCKS), dtype=torch.int32, device=dev)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=dev)
         # collective: every TP rank builds its executor at the same point
-        self.peers = PeerBuffer(
-            PEER_HEAD + exchange.mailbox_bytes(tp), group, rank, tp, dev
-        )
+        self.peers = PeerBuffer(exchange.mailbox_bytes(tp), group, rank, tp, dev)
         peer_bytes = self.peers.bytes
         assert peer_bytes is not None
         peer_bytes.zero_()
         self.peer_table = torch.zeros(4, dtype=torch.int64, device=dev)
-        self.peer_table[:tp] = self.peers.addresses + PEER_HEAD
-        self.alarm = int(self.peers.addresses[0].item()) + 4 * rank
-        self.flags = peer_bytes[: 4 * tp].view(torch.int32)
+        self.peer_table[:tp] = self.peers.addresses
         base = self.sync.data_ptr()
         self.slots = (base, base + 4 * SLOT_WORDS)
         self.folds = base + 4 * FOLD_BASE
@@ -113,7 +106,6 @@ class Launcher:
             "layer": layer.layer_idx,
             "folds": self.folds,
             "health": self.health,
-            "alarm": self.alarm,
         }
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn

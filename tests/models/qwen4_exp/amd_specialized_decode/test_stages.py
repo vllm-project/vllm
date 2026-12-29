@@ -186,7 +186,7 @@ def _gemm_kernel(rows, n, k, splits, fmt, fold):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr)
         prologue(g)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, k_total=k, chunks=plan.per)
         if fx.const_expr(not fold):
@@ -366,7 +366,7 @@ def _hc_kernel(rows, cold):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr)
         prologue(g)
         # past the resident widths the down weights issued during the stats, as
         # the layer kernels do up to ``tiled.PRELOAD_ROWS``
@@ -616,7 +616,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr)
         prologue(g)
         w = gdn.Bufs(
             **sh._asdict(),
@@ -1114,7 +1114,7 @@ def _moe_kernel(sh, rows):
         alloc = fx.SharedAllocator()
         sm = alloc.allocate(Smem).peek()
         ph = alloc.allocate(PhaseLds)
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr)
         prologue(g)
         tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 9
         gemm = tiled.Gemm(ph.gemm.peek().stage.ptr, rows, tid)
@@ -1531,6 +1531,27 @@ def test_moe_small(harness, small_moe_weights, rows, routing):
     assert (flags != 0).sum().item() == 0  # no split marks on this path
 
 
+def test_tag_words_hold_only_tags():
+    """Fails if a width stores plain data where a resident width compares tags, or
+    a resident width's tagged buffers move: a stale word could then pass as a
+    tag."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import (
+        scratch_layout,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import tiled
+
+    tagged = ("split", "qkv", "ba", "core", "mixp", "mixd")
+    sh = L.shard(1)
+    one = scratch_layout(sh, 1)
+    end = max(sum(one[name]) for name in tagged)
+    for rows in range(1, sh.MAX_TOKENS + 1):
+        layout = scratch_layout(sh, rows)
+        fixed = tagged if tiled.resident(rows) else ("split",)
+        assert all(layout[name] == one[name] for name in fixed), rows
+        plain = [at for name, (at, _) in layout.items() if name not in fixed]
+        assert min(plain) >= end, rows
+
+
 @pytest.fixture
 def deployment(monkeypatch):
     """A deployment `--monokernel` serves; only the checkpoint's config is a
@@ -1692,7 +1713,6 @@ def test_grid_barrier_give_up_records_the_wait():
             s1,
             folds,
             health,
-            fx.Int64(0),
             sm.word.ptr,
             layer,
             launch_id("gdn", 4),
@@ -1794,7 +1814,7 @@ def _qsa_proj_kernel(sh, rows):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr)
         prologue(g)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
         qsa.proj(g, gemm, sh, w_qkv, w_ix, x, qkv, ix, part, rows)

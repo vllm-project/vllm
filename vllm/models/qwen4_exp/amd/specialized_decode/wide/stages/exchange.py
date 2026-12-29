@@ -9,10 +9,10 @@ writes it holds token `l // 8`, columns `8 (l % 8) ..`. The last line of a group
 be partial, at the same addresses. After its payload a wave drains its stores and
 sets the line's flag to the use's tag; readers poll the flag first.
 
-A mailbox is `SLOTS` payload slots, then the flags at a fixed offset, so a flag word
-never holds payload. The exchange (attention, MLP) and the layer's parity pick the
-slot: a rank is at most one layer ahead of its peer, so no slot is rewritten while a
-reader still needs it.
+A mailbox is `SLOTS` slots of one row a source rank: the widest payload, then the
+flags at `FLAGS_AT`, so a flag word never holds payload. The exchange (attention,
+MLP) and the layer's parity pick the slot: a rank is at most one layer ahead of its
+peer, so no slot is rewritten while a reader still needs it.
 """
 
 from __future__ import annotations

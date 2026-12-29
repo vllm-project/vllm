@@ -687,7 +687,8 @@ def fold(g, gemm, plan, part, counter0, finish, done=None, other=None, begin=Non
     arriving unit sums the partials and calls `finish(group, first_row, lane, acc)` a
     weight tile, then `done(group)`. `begin(group, first_row, lane)` runs before each
     tile's partial loads. With two splits, `other(group)` runs on the first arriver.
-    `counter0`: the first of the plan's `groups` fold counters."""
+    `counter0`: the first of the plan's `groups` fold counters; they and `part` are
+    this fold's alone until the next grid barrier (`fold_arrive`)."""
     assert other is None or plan.splits == 2, plan.splits
     epilogue = partial_epilogue(gemm, plan, part)
 
