@@ -777,6 +777,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer = mod.MambaMixer2.__new__(mod.MambaMixer2)
     torch.nn.Module.__init__(mixer)
     mixer.prefix = "mixer"
+    mixer.in_proj_groups = [mod.MAMBA2_IN_PROJ_SLICES]
     mixer.tped_intermediate_size = 0
     mixer.tped_conv_size = 1
     mixer.tped_dt_size = 2

@@ -18,10 +18,12 @@ from vllm.config.profiler import (
 )
 from vllm.distributed import stateless_destroy_torch_distributed_process_group
 from vllm.distributed.parallel_state import get_dp_group
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import ProfilerAlreadyActiveError, VLLMValidationError
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -73,6 +75,10 @@ class LLMEngine:
             raise ValueError(
                 "checkpoint_prepare_on_startup requires "
                 "VLLM_ENABLE_V1_MULTIPROCESSING=1"
+            )
+        if resolve_dp_lora_mode(vllm_config.lora_config, vllm_config.parallel_config):
+            raise ValueError(
+                "Data-parallel LoRA for MoE models requires AsyncLLM or vllm serve."
             )
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
@@ -552,9 +558,16 @@ class LLMEngine:
     def set_weight_version(self, weight_version: str) -> None:
         self.engine_core.set_weight_version(weight_version)
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.engine_core.finish_weight_update(weight_version)
+
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self.engine_core.get_weight_version()
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return the current weight update state."""
+        return self.engine_core.get_weight_info()[1]
 
     def apply_model(self, func: Callable[[nn.Module], _R]) -> list[_R]:
         return self.collective_rpc("apply_model", args=(func,))

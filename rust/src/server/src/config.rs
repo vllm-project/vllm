@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -58,6 +58,19 @@ pub enum HttpListenerMode {
     InheritedFd { fd: i32 },
 }
 
+impl fmt::Display for HttpListenerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BindTcp { host, port } if host.contains(':') && !host.starts_with('[') => {
+                write!(f, "[{host}]:{port}")
+            }
+            Self::BindTcp { host, port } => write!(f, "{host}:{port}"),
+            Self::BindUnix { path } => write!(f, "unix:{path}"),
+            Self::InheritedFd { fd } => write!(f, "fd {fd}"),
+        }
+    }
+}
+
 /// Which coordinator implementation should be active when one is present for a
 /// frontend client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,9 +115,6 @@ pub struct ApiServerOptions {
     pub skip_model_name_validation: bool,
     /// When `true`, register the development routes (`VLLM_SERVER_DEV_MODE`).
     pub server_dev_mode: bool,
-    /// When `true`, register the LoRA load and unload routes
-    /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
-    pub allow_runtime_lora_updating: bool,
     /// Idle interval after which streaming SSE responses send a keep-alive
     /// comment. `None` disables keep-alive comments.
     pub sse_keep_alive_interval: Option<Duration>,
@@ -427,6 +437,8 @@ pub struct ServerConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// How many requests may prepare media at once.
+    pub media_concurrency: NonZeroUsize,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the
@@ -476,6 +488,9 @@ pub struct EngineCoreConfig {
     /// modality's name, and applied to chat requests that name no adapter
     /// but carry that modality.
     pub default_mm_loras: DefaultMmLoras,
+    /// When `true`, register the LoRA load and unload routes
+    /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
+    pub allow_runtime_lora_updating: bool,
     /// Minimum number of newly generated tokens batched into each streamed
     /// output after the first one. Requests can raise it with their own
     /// `stream_interval`.
@@ -667,14 +682,14 @@ mod lora_module_path_tests {
 
     #[test]
     fn rejects_empty_name_or_path() {
-        assert!("=org/a".parse::<LoraModulePath>().is_err());
-        assert!("a=".parse::<LoraModulePath>().is_err());
+        "=org/a".parse::<LoraModulePath>().unwrap_err();
+        "a=".parse::<LoraModulePath>().unwrap_err();
     }
 
     #[test]
     fn rejects_bare_path_and_bad_json() {
-        assert!("org/a".parse::<LoraModulePath>().is_err());
-        assert!(r#"{"name": "a"}"#.parse::<LoraModulePath>().is_err());
-        assert!(r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().is_err());
+        "org/a".parse::<LoraModulePath>().unwrap_err();
+        r#"{"name": "a"}"#.parse::<LoraModulePath>().unwrap_err();
+        r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().unwrap_err();
     }
 }
