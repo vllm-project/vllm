@@ -952,7 +952,7 @@ def dense_logits_rows(
     if max_logits_bytes is None:
         max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     if prefill_mqa_heads is not None and max_seqlen_k >= MIN_PACKED_MQA_KEYS:
-        # SM120 DeepGEMM allocates whole 128 token-head tiles and rounds
+        # SM12x DeepGEMM allocates whole 128 token-head tiles and rounds
         # each FP32 logits row up to a 1024-byte stride before narrowing.
         stride = round_up(max_seqlen_k, 256)
         rows = max_logits_bytes // (4 * stride)

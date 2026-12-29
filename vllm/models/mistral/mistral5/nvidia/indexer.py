@@ -639,7 +639,7 @@ class Mistral5Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             self_addressed=True,
         )
-        # SM120 DeepGEMM accepts 16 heads. Nano has four live heads, and
+        # SM12x DeepGEMM accepts 16 heads. Nano has four live heads, and
         # the fused quantizer zeroes the remaining query and weight columns.
         if (
             self.use_fused_fp8
@@ -647,7 +647,7 @@ class Mistral5Indexer(nn.Module):
             and self.n_heads_padded == 32
             and self.topk_tokens == 2048
             and vllm_config.parallel_config.tensor_parallel_size == 1
-            and current_platform.is_device_capability(120)
+            and current_platform.is_device_capability_family(120)
             and getattr(_import_deep_gemm(), "__name__", None)
             == "vllm.third_party.deep_gemm"
         ):
