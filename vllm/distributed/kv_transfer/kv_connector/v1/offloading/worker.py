@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -96,6 +97,7 @@ class OffloadingConnectorWorker:
                 self.kv_cache_config,
                 kv_caches,
                 get_offloading_group_ids(self.kv_cache_config),
+                canonical_layout=self.spec.config.canonical_layout,
             )
         )
 
@@ -115,6 +117,15 @@ class OffloadingConnectorWorker:
                 continue
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+
+        if (
+            kv_connector_metadata.store_jobs
+            and StoreTrigger.ON_PREEMPTION in self.spec.store_triggers
+        ):
+            # Remaining preemption stores already have computed KV; queue them
+            # so the drain below submits them after any compute waits.
+            self.prepare_store_kv(kv_connector_metadata)
+            kv_connector_metadata.store_jobs.clear()
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
@@ -181,9 +192,10 @@ class OffloadingConnectorWorker:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
-            # NOTE(orozery): defer the store to the beginning of the next
-            # engine step, so that offloading starts AFTER transfers related
-            # to token sampling, thereby avoiding delays to token generation.
+            # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
+            # the next engine step so offloading starts AFTER transfers related
+            # to token sampling; ON_PREEMPTION stores queued from
+            # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
                 _StoreJob(job_id, entry.src_spec, entry.dst_spec)

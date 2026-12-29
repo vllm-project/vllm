@@ -70,6 +70,7 @@ class NewRequestData:
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
+        cached_encoder_input_ids: set[int] | None = None,
     ) -> "NewRequestData":
         prompt_embeds = request.prompt_embeds
         is_token_ids = request.prompt_is_token_ids
@@ -85,6 +86,7 @@ class NewRequestData:
                 request.mm_features,
                 request.num_computed_tokens,
                 uses_mrope=uses_mrope,
+                cached_encoder_input_ids=cached_encoder_input_ids,
             ),
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
@@ -267,6 +269,8 @@ class KVConnectorBlockState:
     resolve_block_ids: Callable[[str], tuple[list[int], ...]]
     # Exact Mamba boundary-state hand-offs.
     boundary_state_offloads: dict[str, list[tuple[int, int, int]]]
+    # Whether any earlier or current step still has an unverified sync KV load.
+    has_inflight_sync_kv_loads: bool = False
 
     def get_block_ids(self, req_id: str) -> tuple[list[int], ...] | None:
         if req_id not in self.req_ids:

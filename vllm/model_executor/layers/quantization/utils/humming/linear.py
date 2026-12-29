@@ -340,6 +340,8 @@ class HummingLinearForward:
             scale_layout=scale_layout,
         )
         expose_input_quant_key(layer, fwd)
+        # Read by maybe_humming_act_quant to quantize this layer's input early.
+        layer.humming_forward = fwd
         return fwd
 
     def __call__(

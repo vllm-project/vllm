@@ -63,7 +63,11 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
         self._group_index = {gid: idx for idx, gid in enumerate(self._group_ids)}
         self._is_store_writer = is_direct_store_writer(self._spec)
         self._kv_caches = build_canonical_kv_caches(
-            vllm_config, kv_cache_config, kv_caches, self._group_ids
+            vllm_config,
+            kv_cache_config,
+            kv_caches,
+            self._group_ids,
+            canonical_layout=self._spec.config.canonical_layout,
         )
         self._worker = self._spec.get_worker(self._kv_caches)
         self._worker.start_deferred_setup()

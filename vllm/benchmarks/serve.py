@@ -44,6 +44,7 @@ import numpy as np
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
+from vllm.benchmarks.datasets.datasets import CHAT_TEMPLATE_BACKENDS
 from vllm.benchmarks.lib.endpoint_request_func import (
     ASYNC_REQUEST_FUNCS,
     OPENAI_COMPATIBLE_BACKENDS,
@@ -67,6 +68,42 @@ from vllm.utils.network_utils import join_host_port
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 _SENSITIVE_ARG_FIELDS = ("header",)
+
+# Chat backends whose server renders the chat template and reads
+# `chat_template_kwargs` from the request body. `get_samples` skips the
+# client-side render for every chat backend, so for these the kwargs must
+# travel with each request instead.
+SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-systemone",
+)
+
+
+def _add_chat_template_kwargs(
+    extra_body: dict, backend: str, chat_template_kwargs: dict | None
+) -> dict:
+    """Send `--chat-template-kwargs` to a server that renders the template.
+
+    Keys also set in `--extra-body`'s `chat_template_kwargs` take precedence.
+    """
+    if not chat_template_kwargs:
+        return extra_body
+    if backend not in SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS:
+        if backend in CHAT_TEMPLATE_BACKENDS:
+            warnings.warn(
+                f"--chat-template-kwargs is not applied with --backend {backend}: "
+                "the client does not render the chat template for chat backends.",
+                stacklevel=2,
+            )
+        return extra_body
+    return {
+        **extra_body,
+        "chat_template_kwargs": {
+            **chat_template_kwargs,
+            **(extra_body.get("chat_template_kwargs") or {}),
+        },
+    }
 
 
 def _merge_overrides(base: dict | None, override: dict | None) -> dict | None:
@@ -1525,10 +1562,19 @@ async def benchmark(
             print("{:<40} {:<10.2f}".format(f"P{p_word} {metric_name} (ms):", value))
             result[f"p{p_word}_{metric_attribute_name}_ms"] = value
 
-    if task_type == TaskType.GENERATION and tokenizer:
-        process_one_metric("ttft", "TTFT", "Time to First Token")
-        process_one_metric("tpot", "TPOT", "Time per Output Token (excl. 1st token)")
-        process_one_metric("itl", "ITL", "Inter-token Latency")
+    if isinstance(metrics, BenchmarkMetrics):
+        # TTFT and ITL come from the stream. TPOT also needs token counts.
+        if tokenizer or any(o.success and o.ttft > 0 for o in outputs):
+            process_one_metric("ttft", "TTFT", "Time to First Token")
+        if tokenizer or (
+            metrics.total_output > metrics.completed
+            and all(o.output_tokens for o in outputs if o.success)
+        ):
+            process_one_metric(
+                "tpot", "TPOT", "Time per Output Token (excl. 1st token)"
+            )
+        if tokenizer or any(o.success and o.itl for o in outputs):
+            process_one_metric("itl", "ITL", "Inter-token Latency")
     process_one_metric("e2el", "E2EL", "End-to-end Latency")
     if queue_times is not None:
         process_one_metric(
@@ -1708,7 +1754,12 @@ def compute_result_filename(
         The computed filename path or None if no result saving is requested
 
     """
-    if not (args.plot_timeline or args.save_result or args.append_result):
+    if not (
+        args.plot_timeline
+        or args.plot_dataset_stats
+        or args.save_result
+        or args.append_result
+    ):
         return None
 
     base_model_id = model_id.split("/")[-1]
@@ -2102,9 +2153,12 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--chat-template-kwargs",
         type=json.loads,
         default=None,
-        help="A JSON string of kwargs forwarded to the tokenizer's "
-        "apply_chat_template when a dataset renders prompts client-side "
-        "(e.g. custom / speed_bench). "
+        help="A JSON string of kwargs for the chat template. With a completion "
+        "backend they are forwarded to the tokenizer's apply_chat_template when a "
+        "dataset renders prompts client-side (e.g. custom / speed_bench). With "
+        "--backend openai-chat, openai-responses or vllm-systemone, the server "
+        "renders the template, so they are sent as `chat_template_kwargs` in "
+        "each request. "
         "Example: '{\"thinking\": true}' to enable reasoning models.",
     )
     parser.add_argument(
@@ -2364,6 +2418,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
     extra_body = args.extra_body or {}
     extra_body = {**sampling_params, **extra_body}
+    extra_body = _add_chat_template_kwargs(
+        extra_body, args.backend, args.chat_template_kwargs
+    )
 
     percentile_metrics: str = args.percentile_metrics or default_percentile_metrics
 

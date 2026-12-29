@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     KVConnectorCapabilities,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_offload.config import get_bool_option, get_int_option
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
@@ -53,16 +54,16 @@ def validate_offloading_config(
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     extra = kv_transfer_config.kv_connector_extra_config
-    if extra.get("async_init", False):
+    if get_bool_option(extra, "async_init", False):
         raise ValueError("KV connector API V2 OffloadingConnector rejects async_init")
-    if extra.get("sync_load_budget_bytes", 0):
+    if get_int_option(extra, "sync_load_budget_bytes", 0):
         raise ValueError(
             "KV connector API V2 OffloadingConnector rejects sync_load_budget_bytes"
         )
     if (
         vllm_config.kv_events_config is not None
         and vllm_config.kv_events_config.enable_kv_cache_events
-    ) or extra.get("self_describing_kv_events", False):
+    ) or get_bool_option(extra, "self_describing_kv_events", False):
         raise ValueError(
             "KV connector API V2 OffloadingConnector does not support "
             "KV cache events yet"

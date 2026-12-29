@@ -15,6 +15,7 @@ from transformers import OPTConfig
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     FinishedJob,
     JobSpec,
@@ -41,6 +42,10 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     TransferJob,
     WorkerFailed,
 )
+from vllm.distributed.kv_transfer.kv_connector.v2.offloading.config import (
+    create_validated_cpu_spec,
+    validate_offloading_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v2.offloading.scheduler import (
     OffloadingStoreConnector,
 )
@@ -55,6 +60,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import KVCacheStage
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -939,6 +945,9 @@ def test_v2_offloading_store_chunked_load_and_max_load_tokens(tmp_path):
             1,
         )
         store.on_transfers_done([FinishedJob(save_job, True)])
+        stats = store.get_stats()
+        assert isinstance(stats, KVConnectorStats)
+        assert stats.reduce()
 
         # Full-prompt lookup hits all 64 tokens; a chunk-aligned trim loads only
         # the requested prefix, while an unaligned trim fails loudly instead of
@@ -1124,8 +1133,193 @@ def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
             len(store.prepare_save(preempted_info, preempted_hashes, resolve_blocks))
             == 1
         )
+
+        # When a request has both a local GPU prefix hit and a CPU offload hit,
+        # lookup() only certified the CPU suffix; prepare_load() must not skip
+        # offering the uncertified local prefix on subsequent prepare_save().
+        local_only = BlockHash(b"local_only_0")
+        mixed_hashes = [local_only, hashes[1]]
+        mix_info = RequestInfo(
+            request_id="r_mix",
+            num_prompt_tokens=32,
+            num_tokens=32,
+            num_computed_tokens=0,
+        )
+        store.on_new_request(mix_info)
+        mix_hit = store.lookup(
+            mix_info, mixed_hashes, local_hit_tokens=16, max_hit_tokens=32
+        )
+        assert mix_hit is not None and mix_hit.num_matched_tokens == 16
+        [mix_load] = store.prepare_load(
+            "r_mix", GPUBlocks([GroupBlocks(0, 0, [7, 8])]), 16, 16
+        )
+        store.on_transfers_done(
+            [
+                FinishedJob(
+                    TransferJob(
+                        3,
+                        mix_load.connector,
+                        mix_load.request_id,
+                        mix_load.src,
+                        mix_load.dst,
+                        0,
+                    ),
+                    True,
+                )
+            ]
+        )
+        mix_save_info = RequestInfo(
+            request_id="r_mix",
+            num_prompt_tokens=32,
+            num_tokens=32,
+            num_computed_tokens=32,
+        )
+        mix_saves = store.prepare_save(mix_save_info, mixed_hashes, resolve_blocks)
+        assert len(mix_saves) == 1
+        assert mix_saves[0].src == GPUBlocks([GroupBlocks(0, 0, [1])])
     finally:
         store.shutdown()
+
+
+def test_v2_offloading_commit_pins_retention_and_option_validation(tmp_path):
+    """V2 OffloadingConnector rejects non-bool/non-int options at startup,
+    releases CPU commit pins on cancel_load_plan(), and reports request keys so
+    cpu.retain leases cover chunks stored on a later turn."""
+    sched, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 20})
+    chunk_bytes = create_validated_cpu_spec(
+        sched.vllm_config, sched.kv_cache_config
+    ).kv_bytes_per_chunk
+    bad_cfg = sched.vllm_config
+    assert bad_cfg.kv_transfer_config is not None
+    for bad_extra in ({"async_init": "false"}, {"sync_load_budget_bytes": "bad"}):
+        bad_cfg.kv_transfer_config.kv_connector_extra_config = {
+            "cpu_bytes_to_use": chunk_bytes,
+            **bad_extra,
+        }
+        with pytest.raises(ValueError):
+            validate_offloading_config(bad_cfg)
+    bad_cfg.kv_transfer_config.kv_connector_extra_config = {
+        "cpu_bytes_to_use": chunk_bytes
+    }
+
+    # 1-chunk CPU cache: a committed load plan pins the chunk against eviction
+    # until cancel_load_plan() releases it.
+    store = OffloadingStoreConnector(
+        "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
+    )
+    try:
+        h0, h1 = [BlockHash(b"pin0")], [BlockHash(b"pin1")]
+        seed = RequestInfo("seed", 16, 16, 16)
+        store.on_new_request(seed)
+        [s0] = store.prepare_save(seed, h0, lambda: GPUBlocks([GroupBlocks(0, 0, [1])]))
+        store.on_transfers_done(
+            [
+                FinishedJob(
+                    TransferJob(1, s0.connector, s0.request_id, s0.src, s0.dst, 1), True
+                )
+            ]
+        )
+
+        reader = RequestInfo("reader", 16, 16, 0)
+        store.on_new_request(reader)
+        assert store.lookup(reader, h0, local_hit_tokens=0, max_hit_tokens=16)
+
+        writer = RequestInfo("writer", 16, 16, 16)
+        store.on_new_request(writer)
+        assert (
+            store.prepare_save(writer, h1, lambda: GPUBlocks([GroupBlocks(0, 0, [2])]))
+            == []
+        )
+
+        store.cancel_load_plan("reader")
+        assert (
+            len(
+                store.prepare_save(
+                    writer, h1, lambda: GPUBlocks([GroupBlocks(0, 0, [2])])
+                )
+            )
+            == 1
+        )
+    finally:
+        store.shutdown()
+
+    # 2-chunk CPU cache with store_threshold=2: turn 1 carries cpu.retain and
+    # finishes without storing; turn 2 stores h_ret; two later prompts cannot
+    # evict h_ret because on_request_keys() registered it for the lease.
+    ret_dir = tmp_path / "ret"
+    ret_dir.mkdir()
+    ret_sched, _ = _make_offloading_scheduler(
+        ret_dir,
+        {"cpu_bytes_to_use": 2 * chunk_bytes, "store_threshold": 2},
+    )
+    ret_store = OffloadingStoreConnector(
+        "OffloadingConnector", ret_sched.vllm_config, ret_sched.kv_cache_config
+    )
+    try:
+        next_job_id = 1
+
+        def run_turn(
+            req_id: str,
+            chunk_hash: BlockHash,
+            hint: KvHintsEnvelope | None = None,
+        ) -> None:
+            nonlocal next_job_id
+            info = RequestInfo(
+                request_id=req_id,
+                num_prompt_tokens=16,
+                num_tokens=16,
+                num_computed_tokens=16,
+                kv_hints=hint,
+            )
+            ret_store.on_new_request(info)
+            specs = ret_store.prepare_save(
+                info, [chunk_hash], lambda: GPUBlocks([GroupBlocks(0, 0, [1])])
+            )
+            specs.extend(
+                ret_store.on_request_finished(
+                    info, [chunk_hash], lambda: GPUBlocks([GroupBlocks(0, 0, [1])])
+                )
+            )
+            for spec in specs:
+                ret_store.on_transfers_done(
+                    [
+                        FinishedJob(
+                            TransferJob(
+                                next_job_id,
+                                spec.connector,
+                                spec.request_id,
+                                spec.src,
+                                spec.dst,
+                                1,
+                            ),
+                            True,
+                        )
+                    ]
+                )
+                next_job_id += 1
+
+        h_ret, h_a, h_b = (
+            BlockHash(b"ret0"),
+            BlockHash(b"ret_a"),
+            BlockHash(b"ret_b"),
+        )
+        retain_hint = KvHintsEnvelope(
+            "0.1",
+            "t1",
+            [KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "s1"})],
+        )
+        run_turn("t1", h_ret, retain_hint)
+        run_turn("t2", h_ret)
+        for idx, h in enumerate((h_a, h_a, h_b, h_b), start=3):
+            run_turn(f"t{idx}", h)
+
+        probe = RequestInfo("probe", 16, 16, 0)
+        ret_store.on_new_request(probe)
+        hit = ret_store.lookup(probe, [h_ret], local_hit_tokens=0, max_hit_tokens=16)
+        assert hit is not None and hit.num_matched_tokens == 16
+        ret_store.cancel_load_plan("probe")
+    finally:
+        ret_store.shutdown()
 
 
 def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
