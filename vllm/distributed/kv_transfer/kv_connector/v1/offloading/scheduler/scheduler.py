@@ -1551,6 +1551,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status,
             req_status.last_max_num_new_tokens,
             _LookupProbe(scheduling=False),
+            req_status.last_commit_readable_hits,
         )
         if num_hit_tokens == 0:
             self._release_plan(req_status)
@@ -1606,6 +1607,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         req_status.num_locally_computed_tokens = num_computed_tokens
         req_status.last_max_num_new_tokens = max_num_new_tokens
+        req_status.last_commit_readable_hits = commit_readable_hits
 
         num_hit_tokens: int | None
         if (
@@ -1694,14 +1696,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status, req_status.num_locally_computed_tokens + num_hit_tokens
             ).keys
             if keys and probe.readable_keys.issuperset(keys):
-                sources = req_status.load_sources
-                partial_tail_boundary = req_status.partial_tail_boundary
-                self._release_plan(req_status)
-                req_status.partial_tail_boundary = partial_tail_boundary
-                # A key no promotion delivered is read from the primary tier.
-                req_status.load_sources = {
-                    key: sources.get(key, CacheHitSource.HOST) for key in keys
-                }
+                # A plan that became readable is not committed again, so its
+                # pins go at the end of the step.
+                req_status.committed_plan = None
                 return num_hit_tokens
         return self._commit_load(
             req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
@@ -2227,11 +2224,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
-        src_spec = self.manager.prepare_load(
-            keys_to_load,
-            positions,
-            req_status.make_req_context(),
-        )
+        req_context = req_status.make_req_context()
+        if req_status.committed_plan is None:
+            # The hit was returned uncommitted. Commit it for its sources; the
+            # load below takes over the pins.
+            committed = self.manager.commit_hits(keys_to_load, positions, req_context)
+            assert committed is not None
+            req_status.load_sources = dict(committed.sources)
+        src_spec = self.manager.prepare_load(keys_to_load, positions, req_context)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )

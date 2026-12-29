@@ -3215,6 +3215,41 @@ def test_commit_map_becomes_the_load_sources():
 
 
 @pytest.mark.cpu_test
+def test_uncommitted_hit_is_committed_when_its_load_is_scheduled():
+    """A waiting request commits nothing; the scheduled load reads the
+    manager's sources."""
+    scheduler = _make_partial_tail_scheduler()
+    request, _ = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
+    )
+    commit_hits = _as_mock(scheduler.manager.commit_hits)
+    commit_hits.side_effect = lambda keys, positions, req_context: CommittedHits(
+        dict.fromkeys(keys, CacheHitSource.DISK), readable=True
+    )
+
+    for _ in range(2):
+        assert scheduler.get_num_new_matched_tokens(
+            request, 0, commit_readable_hits=False
+        ) == (28, True)
+    commit_hits.assert_not_called()
+
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    commit_hits.assert_called_once()
+    assert scheduler.get_external_cache_hit_sources(request, 28) == {
+        CacheHitSource.DISK: 28
+    }
+
+
+@pytest.mark.cpu_test
 def test_zero_external_tokens_releases_plan_without_prepare_load():
     """No hits means no load: release the commit, never prepare a load."""
     scheduler = _make_partial_tail_scheduler()
@@ -5420,13 +5455,17 @@ def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
     assert reduced[f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_sum"] > 0
 
 
-def test_refresh_request_resolves_deferred_lookup(request_runner):
-    """An off-step refresh turns a deferred lookup into a committed hit."""
+@pytest.mark.parametrize("reclaim", [True, False])
+def test_refresh_request_resolves_deferred_lookup(request_runner, reclaim):
+    """An off-step refresh resolves a deferred lookup, and commits a readable
+    hit only if the poll would."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
     )
+    if reclaim:
+        runner.scheduler.kv_cache_manager.reclaim_blocks = MagicMock()
     runner.manager.lookup.side_effect = _lookup_all(LookupResult.RETRY)
     runner.manager.commit_hits.side_effect = lambda keys, positions, req_context: (
         CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
@@ -5442,7 +5481,7 @@ def test_refresh_request_resolves_deferred_lookup(request_runner):
     commit_hits.reset_mock()
     runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.connector_scheduler.refresh_request(req_id)
-    commit_hits.assert_called_once()
+    assert commit_hits.call_count == int(reclaim)
     hits, _ = runner.connector_scheduler.get_num_new_matched_tokens(
         req_status.req, req_status.num_locally_computed_tokens
     )
