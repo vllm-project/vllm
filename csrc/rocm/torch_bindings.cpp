@@ -97,7 +97,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor sorted_token_ids, Tensor expert_ids, "
       "Tensor num_tokens_post_padded, "
       "int top_k, int block_size_m, bool mul_topk_weight, "
-      "int output_topk) -> ()");
+      "int output_topk, bool use_v2_format) -> ()");
 
   // W4A16 MoE GEMM with WMMA for prefill-sized row counts (gfx1100).
   rocm_ops.def(

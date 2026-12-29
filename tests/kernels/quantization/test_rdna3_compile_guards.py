@@ -448,20 +448,20 @@ class TestMoEDispatchMocked:
         with patch("vllm.platforms.rocm.on_gfx11", return_value=False):
             assert rdna3_int4_int8_moe_kernel_available() is False
 
-    @pytest.mark.parametrize(
-        "weight_key",
-        [kInt8Static, kInt4StaticAsym, kInt4Static32Asym, None],
-    )
-    def test_quant_scheme_rejects_non_symmetric_int4(self, weight_key):
-        """Only symmetric int4 weight-only schemes reach the kernel."""
+    @pytest.mark.parametrize("weight_key", [kInt8Static, None])
+    def test_quant_scheme_rejects_non_int4(self, weight_key):
+        """Only int4 weight-only schemes reach the kernel."""
         from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
             Rdna3WNA16Experts,
         )
 
         assert Rdna3WNA16Experts._supports_quant_scheme(weight_key, None) is False
 
-    @pytest.mark.parametrize("weight_key", [kInt4Static, kInt4Static32])
-    def test_quant_scheme_accepts_symmetric_int4(self, weight_key):
+    @pytest.mark.parametrize(
+        "weight_key",
+        [kInt4Static, kInt4Static32, kInt4StaticAsym, kInt4Static32Asym],
+    )
+    def test_quant_scheme_accepts_int4(self, weight_key):
         from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
             Rdna3WNA16Experts,
         )

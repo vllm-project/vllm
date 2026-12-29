@@ -99,14 +99,21 @@ def _make_qzeros(E, groups, N):
     return qz.unsqueeze(0).expand(E, -1, -1).contiguous()
 
 
-def _make_ct_weights(E, N, K, group_size, dtype):
-    """Compressed-tensors canonical N-first layout: packed `[E, N, K // 8]`
-    and scales `[E, N, K // group_size]`, plus the dequantized weights."""
+def _make_ct_weights(E, N, K, group_size, dtype, asym=False):
+    """Compressed-tensors canonical N-first layout: packed `[E, N, K // 8]`,
+    scales `[E, N, K // group_size]` and, if `asym`, zero points
+    `[E, N // 8, K // group_size]`, plus the dequantized weights."""
     q = torch.randint(0, 16, (E, N, K), dtype=torch.int32, device=device)
     s = torch.rand(E, N, K // group_size, dtype=dtype, device=device) * 0.1 + 0.01
     packed = pack_quantized_values_into_int32(q, scalar_types.uint4b8, packed_dim=2)
-    w = (q - 8).float() * s.float().repeat_interleave(group_size, dim=2)
-    return packed.contiguous(), s, w
+    z = torch.full_like(s, 8, dtype=torch.int32)
+    qz = None
+    if asym:
+        z = torch.randint_like(z, 0, 16)
+        qz = pack_quantized_values_into_int32(z, scalar_types.uint4, packed_dim=1)
+    w = (q - z.repeat_interleave(group_size, dim=2)).float()
+    w *= s.float().repeat_interleave(group_size, dim=2)
+    return packed.contiguous(), s, qz, w
 
 
 @gfx1100_only
@@ -430,17 +437,21 @@ def test_expert_id_minus_one():
 
 @gfx1100_only
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_process_weights_from_compressed_tensors_layout(dtype):
+@pytest.mark.parametrize("asym", [False, True])
+def test_process_weights_from_compressed_tensors_layout(dtype, asym):
     """Weights in the layout compressed-tensors hands to the oracle go through
     the RDNA3 post-processing and a full MoE forward, against a dequantized
     reference. The tests above build the kernel layout directly, so they do
-    not notice when the layout upstream of the kernel changes (#52798)."""
+    not notice when the layout upstream of the kernel changes (#52798).
+    `asym` covers checkpoints with their own zero points."""
     E, K, N_inter, top_k, group_size, M = 8, 512, 256, 2, 32, 16
     torch.manual_seed(5)
-    w13, w13_s, w13_ref = _make_ct_weights(E, 2 * N_inter, K, group_size, dtype)
-    w2, w2_s, w2_ref = _make_ct_weights(E, K, N_inter, group_size, dtype)
+    w13, w13_s, w13_qz, w13_ref = _make_ct_weights(
+        E, 2 * N_inter, K, group_size, dtype, asym
+    )
+    w2, w2_s, w2_qz, w2_ref = _make_ct_weights(E, K, N_inter, group_size, dtype, asym)
     w13, w2, w13_s, w2_s, w13_z, w2_z, *_ = _process_weights_rdna3(
-        w13, w2, w13_s, w2_s, group_size
+        w13, w2, w13_s, w2_s, group_size, w13_qz, w2_qz
     )
     assert w13_z is not None and w2_z is not None
 
@@ -464,6 +475,7 @@ def test_process_weights_from_compressed_tensors_layout(dtype):
         1,
         False,
         0,
+        use_v2_format=True,
     )
     act_out = torch.empty(M * top_k, N_inter, dtype=dtype, device=device)
     apply_moe_activation(MoEActivation.SILU, act_out, w1_out)
@@ -482,6 +494,7 @@ def test_process_weights_from_compressed_tensors_layout(dtype):
         1,
         True,
         top_k,
+        use_v2_format=True,
     )
 
     ref = torch.zeros(M, K, device=device)
