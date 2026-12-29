@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -372,3 +373,52 @@ def test_dump_stack_finds_main_thread_among_200_threads(tmp_path):
 
     all_tids = set(re.findall(r"--- (?:\(Main\))?thread (\d+) ---", content))
     assert len(all_tids) >= 2, "expected at least the main thread plus a worker"
+
+
+@pytest.mark.parametrize("enable", [False, True])
+@pytest.mark.parametrize("dump_on_termination", [False, True])
+@pytest.mark.parametrize("has_dump_dir", [False, True])
+def test_start_watch_dog_enable_and_dump_on_termination_matrix(
+    tmp_path, enable, dump_on_termination, has_dump_dir
+):
+    dump_dir = str(tmp_path) if has_dump_dir else ""
+    config = WatchdogConfig(
+        enable=enable, dump_dir=dump_dir, dump_on_termination=dump_on_termination
+    )
+    with patch("faulthandler.enable") as faulthandler_enable:
+        start_watch_dog("engine_0", config, MagicMock())
+    if dump_on_termination:
+        faulthandler_enable.assert_called_once_with(all_threads=True)
+    else:
+        faulthandler_enable.assert_not_called()
+
+    wd = get_watch_dog()
+    installed = isinstance(wd, ThreadedWatchDog)
+    assert installed == (enable or dump_on_termination)
+    wd.handle_failure("SIGTERM")
+    dump_file = tmp_path / f"VLLM_STACK_DUMP_for_engine_0_{os.getpid()}.log"
+    try:
+        if installed:
+            assert (wd.thread is not None) == enable
+            if enable:
+                assert wd.thread.is_alive()
+            assert wd.main_thread_id == threading.get_ident()
+        assert os.path.exists(dump_file) == (has_dump_dir and installed)
+    finally:
+        if installed:
+            wd.stop()
+
+
+def test_start_watch_dog_dump_only_invokes_registered_handlers(tmp_path):
+    handler = MagicMock()
+    ThreadedWatchDog.register_handler(handler)
+    config = WatchdogConfig(
+        enable=False, dump_dir=str(tmp_path), dump_on_termination=True
+    )
+    with patch("faulthandler.enable"):
+        start_watch_dog("engine_0", config, MagicMock())
+    wd = get_watch_dog()
+    assert isinstance(wd, ThreadedWatchDog)
+    assert wd.thread is None
+    wd.handle_failure("SIGTERM")
+    handler.assert_called_once_with("SIGTERM")

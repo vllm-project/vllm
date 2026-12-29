@@ -193,6 +193,8 @@ fn build_sampling_hints(
         // `lower_sampling_params` applies vLLM fallback values instead.
         GenerationConfigMode::Vllm => Map::new(),
     };
+    // vLLM-specific, so only the override sets it.
+    sampling.remove("default_max_new_tokens");
     sampling.extend(overrides.clone());
     let defaults = parse_sampling_defaults(sampling)?;
     if mode == GenerationConfigMode::Auto && defaults != SamplingDefaults::default() {
@@ -204,13 +206,13 @@ fn build_sampling_hints(
         );
     }
     // An operator-set `max_new_tokens` caps every request; the model's is a fallback.
-    let default_max_tokens = defaults.max_new_tokens.map(|max_tokens| {
-        if overrides.contains_key("max_new_tokens") {
-            DefaultMaxTokens::Cap(max_tokens)
-        } else {
-            DefaultMaxTokens::Fallback(max_tokens)
-        }
-    });
+    let cap = (defaults.max_new_tokens).filter(|_| overrides.contains_key("max_new_tokens"));
+    let fallback = defaults.default_max_new_tokens.map(|n| n.get());
+    let default_max_tokens = match (fallback, cap) {
+        (Some(fallback), Some(cap)) => Some(DefaultMaxTokens::FallbackAndCap { fallback, cap }),
+        (None, Some(cap)) => Some(DefaultMaxTokens::Cap(cap)),
+        (fallback, None) => fallback.or(defaults.max_new_tokens).map(DefaultMaxTokens::Fallback),
+    };
 
     Ok(SamplingHints {
         primary_eos_token_id,
@@ -630,5 +632,35 @@ mod tests {
             .default_skip_special_tokens,
             Some(true)
         );
+    }
+
+    #[test]
+    fn default_max_new_tokens_is_a_default_below_the_cap() {
+        use crate::backend::DefaultMaxTokens::{Fallback, FallbackAndCap};
+        let hint = |overrides: &str| {
+            let model = json_object(r#"{"max_new_tokens": 256, "default_max_new_tokens": 1}"#);
+            let overrides = json_object(overrides);
+            build_sampling_hints(
+                GenerationConfigMode::Auto,
+                model,
+                &overrides,
+                None,
+                BTreeSet::new(),
+            )
+            .map(|hints| hints.default_max_tokens)
+        };
+        assert_eq!(hint("{}").unwrap(), Some(Fallback(256)));
+        assert_eq!(
+            hint(r#"{"default_max_new_tokens": 8}"#).unwrap(),
+            Some(Fallback(8))
+        );
+        assert_eq!(
+            hint(r#"{"default_max_new_tokens": 8, "max_new_tokens": 64}"#).unwrap(),
+            Some(FallbackAndCap {
+                fallback: 8,
+                cap: 64
+            })
+        );
+        assert!(hint(r#"{"default_max_new_tokens": 0}"#).is_err());
     }
 }
