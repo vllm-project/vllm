@@ -79,6 +79,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
         if self.specialized_decode is not None:
             self.specialized_decode.bind_caches()
 
+    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        if self.specialized_decode is not None:
+            self.specialized_decode.after_step()
+
     def _prepare_ngram_context(
         self,
         input_batch: InputBatch,

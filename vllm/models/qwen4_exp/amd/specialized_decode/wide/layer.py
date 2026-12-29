@@ -43,8 +43,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
     ld,
     ld_ptr64,
-    memrealtime,
-    st,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import (
     KernelAbi,
@@ -87,7 +85,6 @@ class LayerBuild:
     rip: int = 384
     hc_eps: float = 1e-6
     gdn_eps: float = 1e-6
-    trace: bool = False  # CTA 0 stamps the clock at every phase end (``phase_names``)
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -138,40 +135,12 @@ ABI = KernelAbi(
         "folds",
         "health",
         "alarm",
-        "trace",
         "w_qkv",
         "w_ix",
         "qkv_out",
         "ix_out",
     )
 )
-TRACE_WORDS = 32  # i64 stamps a layer in the trace buffer
-TRACE_BACK = 8  # where a QSA layer's second launch stamps in its layer's row
-
-
-def phase_names(key) -> list[str]:
-    """The stamps of a traced build (`LayerBuild.trace`), in order: each
-    marks the end of the named phase ("start": the kernel's start)."""
-    parts = ["mix_down", "mix_reduce", "mix_up"]
-    if tiled.resident(key.tokens):
-        parts = ["mix_down+up"]  # one phase (hc.mix_resident)
-    mix = lambda t: [f"{t}.{p}" for p in parts]  # noqa: E731
-    mlp = mix("mlp") + moe.phase_names(key.tokens)
-    out = ["start"] + (["stats"] if key.stats else [])
-    if key.kind != "qsa_back":
-        out += mix("attn")
-    if key.kind == "qsa_front":
-        out += ["qsa_proj"]
-    if key.kind == "gdn":
-        gdn_ = ["gdn_proj+conv", "gdn_recur", "out+allreduce+combine"]
-        if tiled.resident(key.tokens):
-            gdn_ = ["gdn+out+allreduce+combine"]  # one phase (tagged hand-offs)
-        out += gdn_ + mlp
-    if key.kind == "qsa_back":
-        out += ["out+allreduce+combine"] + mlp
-    return out
-
-
 # --------------------------------------------------------------------------
 # scratch: a width's intermediate buffers at static offsets
 # --------------------------------------------------------------------------
@@ -350,7 +319,6 @@ def build(key: LayerBuild):
         folds: Int64,
         health: Int64,
         alarm: Int64,
-        trace: Int64,
         w_qkv: Int64,
         w_ix: Int64,
         qkv_out: Int64,
@@ -385,24 +353,12 @@ def build(key: LayerBuild):
         for r in fx.range_constexpr(1, tp):
             own = (rank == r).select(bases[r], own)
         ep = ld(epoch, 0, fx.Int32)
-        names: list[str] = []
-        first = TRACE_BACK if key.kind == "qsa_back" else 0
 
-        def stamp(name):
-            if const_expr(key.trace):
-                if (bid == 0) & (tid == 0):
-                    st(trace, layer * TRACE_WORDS + first + len(names), memrealtime())
-                names.append(name)
-
-        def end_phase(name, issue=None):
+        def end_phase(issue=None):
             """The phase's grid barrier; at resident widths `issue()` (the
             next phase's first weights, or the small MoE path's
             `stage_rows`) runs inside it, its result returned."""
-            out = grid_sync(g, issue if tiled.resident(S) else None)
-            stamp(name)
-            return out
-
-        stamp("start")
+            return grid_sync(g, issue if tiled.resident(S) else None)
 
         def exchange(kind: int):
             slot = (layer % 2) * 2 + kind
@@ -422,7 +378,7 @@ def build(key: LayerBuild):
         def ahead(weights, plan):
             return tiled.unit_preload(gemm, weights, plan, g.bid) if early else None
 
-        def mix(tag, kind, norm, di, up, inj, pending=None, then=None, nxt=None):
+        def mix(kind, norm, di, up, inj, pending=None, then=None, nxt=None):
             """`pending`: the down GEMM's first weights in flight, at the
             resident widths `hc.mix_issue`'s, else `ahead`'s. The next
             GEMM's are issued by `then()` inside the last barrier at the
@@ -446,18 +402,18 @@ def build(key: LayerBuild):
                     S,
                     pending,
                 )
-                return end_phase(f"{tag}.mix_down+up", then)
+                return end_phase(then)
             if const_expr(early):
                 pre = hc.UpLoads(g, up_gemm, up, state, scr.rrms, norm, S)
             hc.mix_down(g, gemm, state, scr.rrms, norm, di, scr.part, pending)
-            end_phase(f"{tag}.mix_down")
+            end_phase()
             pre_next = None if nxt is None else ahead(*nxt)
             if const_expr(not early):
                 pre = hc.UpLoads(g, up_gemm, up, state, scr.rrms, norm, S)
             hc.mix_reduce(g, scr.part, scr.down, inj, S, True)
-            end_phase(f"{tag}.mix_reduce")
+            end_phase()
             hc.mix_up(g, up_gemm, aux_f32, scr.down, up, x, S, pre)
-            end_phase(f"{tag}.mix_up")
+            end_phase()
             return pre_next
 
         def back(
@@ -465,7 +421,6 @@ def build(key: LayerBuild):
             source,
             k,
             pending=None,
-            name="out+allreduce+combine",
             part=scr.part,
             fold0=0,
         ):
@@ -474,16 +429,14 @@ def build(key: LayerBuild):
             gdn.out(g, gemm, weights, source, part, tile, xch, k, fold0, pending)
             pre_down = ahead(hc.down_weights(m_di), hc.down_plan(S))
             hc.combine(g, xch, state, scr.inj_a, scr.rrms, S, key.hc_eps)
-            issued = end_phase(name, lambda: hc.mix_issue(g, m_di, m_up, S))
+            issued = end_phase(lambda: hc.mix_issue(g, m_di, m_up, S))
             return issued if tiled.resident(S) else pre_down
 
         def mlp_half(pending):
             mw = moe.Weights(w_gate, w13, w13s, w2, w2s)
             pre = moe.prefetch(g, shape, mw)  # in flight through the mix
             router_w = (moe.router_weights(w_gate), moe.router_plan())
-            routed = mix(
-                "mlp", MLP, m_norm, m_di, m_up, scr.inj_m, pending, nxt=router_w
-            )
+            routed = mix(MLP, m_norm, m_di, m_up, scr.inj_m, pending, nxt=router_w)
             xch = exchange(MLP)
             moe.mlp(
                 g,
@@ -506,20 +459,16 @@ def build(key: LayerBuild):
                 pre if moe.small(S) else routed,
             )
             hc.combine(g, xch, state, scr.inj_m, scr.rrms, S, key.hc_eps)
-            if const_expr(key.trace):
-                end_phase(moe.phase_names(S)[-1])
 
         down_w = None
         if const_expr(key.stats):
             pre_attn = ahead(hc.down_weights(a_di), hc.down_plan(S))
             hc.stats(g, state, scr.rrms, S, key.hc_eps)
-            issued = end_phase("stats", lambda: hc.mix_issue(g, a_di, a_up, S))
+            issued = end_phase(lambda: hc.mix_issue(g, a_di, a_up, S))
             down_w = issued if tiled.resident(S) else pre_attn
         if const_expr(key.kind == "qsa_front"):
-            mix("attn", ATTN, a_norm, a_di, a_up, scr.inj_a, down_w)
+            mix(ATTN, a_norm, a_di, a_up, scr.inj_a, down_w)
             qsa_.proj(g, gemm, sh, w_qkv, w_ix, x, qkv_out, ix_out, scr.part, S)
-            if const_expr(key.trace):
-                end_phase("qsa_proj")
         if const_expr(key.kind == "gdn"):
             w = gdn.Bufs(
                 **sh._asdict(),
@@ -547,7 +496,6 @@ def build(key: LayerBuild):
                 ssm_stride=ssm_stride,
             )
             proj_w = mix(
-                "attn",
                 ATTN,
                 a_norm,
                 a_di,
@@ -569,21 +517,19 @@ def build(key: LayerBuild):
                 pending = tiled.issue_unit(bid, tid, out_w, gdn.out_plan(sh.VALUE_DIM))
                 gdn.recur(g, w, b, aux_f32, S, key.gdn_eps, None, gtag)
                 source = tagged.Pairs(g, scr.core, sh.VALUE_DIM, gtag)
-                name = "gdn+out+allreduce+combine"
                 # no grid barrier separates the two folds: counters and
                 # partials of their own
                 part, fold0 = scr.opart, gdn.proj_plan(sh).groups
             else:
                 gdn.proj(g, gemm, w, b, S, 0, proj_w)
-                end_phase("gdn_proj+conv")
+                end_phase()
                 # lands under the recurrence
                 pending = ahead(out_w, gdn.out_plan(sh.VALUE_DIM))
                 gdn.recur(g, w, b, aux_f32, S, key.gdn_eps)
-                end_phase("gdn_recur")
+                end_phase()
                 source = tiled.Source(scr.core, sh.VALUE_DIM)  # type: ignore[assignment]
-                name = "out+allreduce+combine"
                 part, fold0 = scr.part, 0
-            mlp_half(back(out_w, source, sh.VALUE_DIM, pending, name, part, fold0))
+            mlp_half(back(out_w, source, sh.VALUE_DIM, pending, part, fold0))
         if const_expr(key.kind == "qsa_back"):
             pending = back(
                 tiled.Bf16Weights(w_out, HIDDEN, sh.QSA_CORE),
@@ -591,8 +537,6 @@ def build(key: LayerBuild):
                 sh.QSA_CORE,
             )
             mlp_half(pending)
-        if const_expr(key.trace):
-            assert names == phase_names(key), (names, phase_names(key))
 
     @flyc.jit
     def launch(
@@ -635,7 +579,6 @@ def build(key: LayerBuild):
         folds: Int64,
         health: Int64,
         alarm: Int64,
-        trace: Int64,
         w_qkv: Int64,
         w_ix: Int64,
         qkv_out: Int64,
@@ -683,7 +626,6 @@ def build(key: LayerBuild):
             folds,
             health,
             alarm,
-            trace,
             w_qkv,
             w_ix,
             qkv_out,

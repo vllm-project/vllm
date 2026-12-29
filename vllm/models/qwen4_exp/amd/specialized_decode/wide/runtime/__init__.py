@@ -13,7 +13,6 @@ states at every KV cache bind (`decode.SpecializedDecode.bind_caches`)."""
 
 from dataclasses import dataclass
 
-from vllm.logger import init_logger
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
 __all__ = [
@@ -27,8 +26,6 @@ __all__ = [
     "unsupported",
 ]
 
-logger = init_logger(__name__)
-
 NAME = "Qwen3.8-Flash-Next specialized decode (--monokernel)"
 
 SERVED_TPS = (1,)
@@ -39,7 +36,7 @@ sizes the kernels are built for."""
 @dataclass(frozen=True)
 class DecodeConfig:
     """`widths`: the step widths (rows) the wide kernels are built for, the
-    deployment's CUDA graph capture sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
+    deployment's decode CUDA graph sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
     at its TP; a step of another width runs vLLM's decode."""
 
     widths: tuple[int, ...]
@@ -52,7 +49,7 @@ def decode_widths(vllm_config) -> tuple[int, ...]:
     if tp not in L.TPS:
         return ()
     cap = L.shard(tp).MAX_TOKENS
-    sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+    sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes or ()
     return tuple(sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap))
 
 
@@ -76,19 +73,13 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     tp = vllm_config.parallel_config.tensor_parallel_size
     if not widths and tp in SERVED_TPS:
         reasons.append(
-            f"no CUDA graph capture size in {L.MIN_TOKENS}-{L.shard(tp).MAX_TOKENS} "
+            f"no decode CUDA graph size in {L.MIN_TOKENS}-{L.shard(tp).MAX_TOKENS} "
             f"at TP{tp}: the wide kernels serve FULL decode graphs of those widths"
         )
     if reasons:
         raise ValueError(
             f"{NAME} does not support: " + "; ".join(reasons) + " (without "
             "--monokernel, vLLM's decode runs)"
-        )
-    if piecewise_graphs_only(vllm_config):
-        logger.warning(
-            "%s: PIECEWISE-only CUDA graphs capture every decode step as stock; "
-            "use FULL decode graphs",
-            NAME,
         )
     return DecodeConfig(widths=widths)
 
@@ -179,6 +170,10 @@ def unsupported(vllm_config) -> list[str]:
             vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE,
             "torch.compile (compilation mode STOCK_TORCH_COMPILE)",
         ),
+        (
+            piecewise_graphs_only(vllm_config),
+            "PIECEWISE-only CUDA graphs (they capture vLLM's decode; use FULL ones)",
+        ),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode (VLLM_BATCH_INVARIANT=1)"),
     )
     reasons = [why for bad, why in checks if bad]
@@ -205,13 +200,9 @@ def text_shapes(text) -> tuple:
 
 
 def platform_reasons(tp: int) -> list[str]:
-    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not current_platform.is_rocm():
-        return ["this platform (ROCm only)"]
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
+    if get_cdna_version() != 4:
         return ["this GPU (gfx950 / MI355X or MI350P only)"]
     # every CTA of a launch must be resident, one a CU: a partitioned GPU
     # deadlocks

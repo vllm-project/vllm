@@ -15,7 +15,6 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
@@ -35,14 +34,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
-
-# Profiling: set True in the worker before the model is built (for example on
-# import of a ``--worker-extension-cls`` module) to build every launch with
-# ``LayerBuild.trace``: CTA 0 stamps the clock at each of its phase ends into
-# ``Launcher.trace`` ([layers, layer.TRACE_WORDS] int64, s_memrealtime ticks at
-# 100 MHz; the phase names are ``layer.phase_names(key)``). Off: no stamps are
-# compiled.
-TRACE = False
 
 
 def _hc_args(hc, prefix: str) -> dict:
@@ -78,10 +69,6 @@ class Launcher:
             max(widths), self.shard.QKV, dtype=torch.bfloat16, device=dev
         )
         self.ixqk = torch.empty(max(widths), qsa_.IX, dtype=torch.bfloat16, device=dev)
-        # vLLM's skinny GEMMs create their workspace pool on first use, which
-        # must not be inside a graph capture; the decode steps no longer run
-        # one eagerly before the stock graphs are captured
-        warmup_rocm_skinny_gemm_workspaces(dev)
         self.sync = torch.zeros(sync_words(), dtype=torch.int32, device=dev)
         self.health = torch.zeros(health_words(L.BLOCKS), dtype=torch.int32, device=dev)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=dev)
@@ -100,10 +87,6 @@ class Launcher:
         self.slots = (base, base + 4 * SLOT_WORDS)
         self.folds = base + 4 * FOLD_BASE
         self.rip = experts_rip(next(ly.mlp for ly in model.layers))
-        self.traced = TRACE
-        self.trace = torch.zeros(
-            len(model.layers) * K.TRACE_WORDS, dtype=torch.int64, device=dev
-        )
         self.args = [self._static_args(ly) for ly in model.layers]
         self.launches = sum(
             2 if ly.layer_type != "linear_attention" else 1 for ly in model.layers
@@ -134,7 +117,6 @@ class Launcher:
             "folds": self.folds,
             "health": self.health,
             "alarm": self.alarm,
-            "trace": self.trace if self.traced else 0,
         }
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn
@@ -181,7 +163,6 @@ class Launcher:
             tp=self.tp,
             rip=self.rip,
             hc_eps=layer.attn_hyper_connection.config.rms_norm_eps,
-            trace=self.traced,
         )
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn

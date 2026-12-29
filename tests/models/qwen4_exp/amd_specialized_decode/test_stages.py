@@ -1156,7 +1156,7 @@ def _moe_kernel(sh, rows):
             moe.Weights(w_gate, w13, w13s, w2, w2s),
             moe.Bufs(part, route, x4, x4s, mpart, mpart2, flags),
             ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 2, tag, rows),
-            lambda name, between=None: grid_sync(g, between),
+            lambda between=None: grid_sync(g, between),
             pre,
         )
 
@@ -1579,7 +1579,7 @@ def test_decode_widths_take_every_capture_size():
     widths = (1, 2, 3, 4, 8, 12, 16, 24, 32, 64, 128, 129, 136, 160, 184, 192)
     config = VllmConfig()
     config.compilation_config = CompilationConfig(
-        cudagraph_capture_sizes=[*widths, 193, 200, 256]
+        decode_cudagraph_capture_request_sizes=[*widths, 193, 200, 256]
     )
     for tp, cap in ((1, 128 if BLOCKS == 128 else 64),):
         config.parallel_config.tensor_parallel_size = tp
@@ -1612,7 +1612,9 @@ def test_tp2_is_refused():
     config = VllmConfig()
     config.kernel_config.monokernel = True
     config.parallel_config.tensor_parallel_size = 2
-    config.compilation_config = CompilationConfig(cudagraph_capture_sizes=[1, 8, 64])
+    config.compilation_config = CompilationConfig(
+        decode_cudagraph_capture_request_sizes=[1, 8, 64]
+    )
     config.model_config = SimpleNamespace(
         enable_sleep_mode=False,
         dtype=torch.bfloat16,

@@ -68,17 +68,8 @@ def gdn_states(attn) -> tuple[torch.Tensor, torch.Tensor]:
 
 def router_gate(mlp) -> torch.Tensor:
     """The router gate with the shared expert's gate as its last row, [E + 1,
-    HIDDEN] bf16: the MoE runner's own fused copy (the stock fused shared
-    expert path routes with it), made here if it does not exist yet."""
-    runner = mlp.experts
-    if getattr(runner, "_fse_fuse_gate", False):
-        if runner._combined_gate_weight is None:
-            # The loader fuses it (process_weights_after_loading, vllm#64692);
-            # before #64692 the runner fused it on first use.
-            fuse = getattr(runner, "process_weights_after_loading", None)
-            (fuse or runner._maybe_fuse_gate_weights)()
-        return runner._combined_gate_weight
-    return torch.cat([mlp.gate.weight, mlp.shared_expert_gate.weight], 0).contiguous()
+    HIDDEN] bf16, as the MoE runner fuses it after loading."""
+    return mlp.experts._combined_gate_weight
 
 
 def experts_rip(mlp) -> int:
@@ -109,6 +100,8 @@ def _layer_reasons(layer, sh) -> list[str]:
         out.append("a dense MLP")
     elif not mlp.is_fused_shared_expert_enabled:
         out.append("the shared expert not fused")
+    elif mlp.experts._combined_gate_weight is None:
+        out.append("the shared expert's gate not fused into the router's")
     else:
         ex = mlp.experts.routed_experts
         backend = getattr(ex.quant_method, "mxfp4_backend", None)
@@ -275,9 +268,7 @@ class FailStop:
         self.steps = 0
 
     def after_step(self) -> None:
-        """Once per step on every TP rank (compute_logits, itself collective)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
+        """Once per sampled step on every TP rank."""
         if self.copied is None or self.copied.query():
             if self.copied is not None:
                 self.seen |= bool(self.host[0])

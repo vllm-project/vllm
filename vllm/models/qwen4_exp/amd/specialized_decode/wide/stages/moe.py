@@ -853,14 +853,6 @@ class SmallScratch(TraceInvariant):
         self.y = b.mpart2
 
 
-def phase_names(rows: int) -> list[str]:
-    """The MoE's phases, in order; `mlp` ends all but the last, whose end
-    is the caller's (the MLP exchange's readers follow it)."""
-    if small(rows):
-        return ["router", "route+experts_up", "experts_down+allreduce+combine"]
-    return ["router", "route+quant", "experts", "moe_combine+allreduce+combine"]
-
-
 def _lds_struct(name: str, words: dict[str, int]):
     """An `fx.struct` of i32 arrays (built here: this module's annotations
     are strings)."""
@@ -932,15 +924,13 @@ def lds_struct(s: Shape):
 
 
 def mlp(g, s: Shape, gemm, ml, x, w: Weights, b: Bufs, xch, end_phase, pre=None):
-    """The MoE of `x` ([rows, HIDDEN] bf16) into exchange `xch`: every phase
-    of `phase_names`, `end_phase(name, between=None)` after each but the
-    last (the phase's grid barrier, `between()` run in its wait, as
-    `grid_sync`'s: on the small path the router's quantizes `x` there,
-    `stage_rows`). `ml`: the `lds_struct` view; `pre`: the router's
-    weights in flight, on the small path `prefetch`'s (issued here if
-    None), else the CTA's `tiled.unit_preload` of `router_weights` (or
-    None)."""
-    names = phase_names(s.rows)
+    """The MoE of `x` ([rows, HIDDEN] bf16) into exchange `xch`, with
+    `end_phase(between=None)` after each phase but the last (the phase's grid
+    barrier, `between()` run in its wait, as `grid_sync`'s: on the small path
+    the router's quantizes `x` there, `stage_rows`). `ml`: the `lds_struct`
+    view; `pre`: the router's weights in flight, on the small path `prefetch`'s
+    (issued here if None), else the CTA's `tiled.unit_preload` of
+    `router_weights` (or None)."""
     if const_expr(small(s.rows)):
         work = {k: ml.work.ptr + v for k, v in small_work(s).items() if k != "words"}
         lds = Lds(
@@ -955,16 +945,16 @@ def mlp(g, s: Shape, gemm, ml, x, w: Weights, b: Bufs, xch, end_phase, pre=None)
         router_gemv(
             g, lds, prefetch(g, s, w) if pre is None else pre, x, b.part, s.rows
         )
-        end_phase(names[0], lambda: stage_rows(g, s.rows, lds))
+        end_phase(lambda: stage_rows(g, s.rows, lds))
         small_up(g, s, lds, x, w, b, sc)
-        end_phase(names[1])
+        end_phase()
         small_down(g, s, lds, w, b, sc, xch)
         return
     router(g, gemm, w.w_gate, x, b.part, pre)
-    end_phase(names[0])
+    end_phase()
     quantize_rows(g, x, b.x4, b.x4s, s.rows)
     route(g, b.part, b.route, s.rows)
-    end_phase(names[1])
+    end_phase()
     lds = Lds(
         index=ml.index.ptr,
         units=ml.units.ptr,
@@ -991,7 +981,7 @@ def mlp(g, s: Shape, gemm, ml, x, w: Weights, b: Bufs, xch, end_phase, pre=None)
         b.split,
         xch.tag,
     )
-    end_phase(names[2])
+    end_phase()
     combine(g, xch, b.route, b.mpart, b.mpart2, b.split, s.rows)
 
 

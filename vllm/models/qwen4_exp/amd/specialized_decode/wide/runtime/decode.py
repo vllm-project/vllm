@@ -237,15 +237,12 @@ class SpecializedDecode:
     LOG_EVERY = 1024
 
     def after_step(self) -> None:
-        """Once per executed step, from compute_logits (eager on every rank,
-        also under graph replay). Raises on every rank once a rank gave up an
-        in-kernel wait; every LOG_EVERY steps logs how many of the steps up to
-        the previous LOG_EVERY ran on the kernels (the epoch counts
-        specialized steps, graph replays included; copied without a host
-        sync, so the count trails by LOG_EVERY steps)."""
+        """Once per sampled step, on every rank, also under graph replay
+        (`Qwen4ExpModelState.postprocess_state`). Raises on every rank once a
+        rank gave up an in-kernel wait. Every LOG_EVERY steps it logs how many
+        steps ran on the kernels: the epoch, copied without a host sync, so the
+        count is LOG_EVERY steps old."""
         self.failstop.after_step()
-        if torch.cuda.is_current_stream_capturing():
-            return
         self.steps += 1
         if self.steps % self.LOG_EVERY:
             return

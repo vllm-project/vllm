@@ -138,11 +138,6 @@ error names the earliest records of the rank's CTAs.
   gated delta net (`gdn`), the MoE (`moe`), MXFP4 activations (`mx`), the TP
   exchange (`exchange`).
 
-For profiling, `wide.runtime.layers.TRACE = True` (set in the worker before the
-model is built, for example by a `--worker-extension-cls` module) builds
-every launch with per-phase clock stamps (`Launcher.trace`,
-`wide.layer.phase_names`).
-
 ### Toolchain
 
 FlyDSL comes in through AITER; measured with FlyDSL 0.4.2.

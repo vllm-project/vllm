@@ -133,7 +133,7 @@ def _make_vllm_config(capture_sizes: list[int]):
         ),
         compilation_config=CompilationConfig(
             mode=CompilationMode.NONE,
-            cudagraph_capture_sizes=capture_sizes,
+            decode_cudagraph_capture_request_sizes=capture_sizes,
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         ),
         kernel_config=KernelConfig(monokernel=True),
@@ -159,7 +159,7 @@ def _make_vllm_config(capture_sizes: list[int]):
         compile_factors=lambda: [],
         using_transformers_backend=lambda: False,
     )
-    cfg.compilation_config.cudagraph_capture_sizes = list(capture_sizes)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = list(capture_sizes)
     return cfg
 
 
@@ -778,7 +778,7 @@ def _check_late_workgroups(model, cfg) -> None:
         _restore_caches(model, snap)
         with set_forward_context(md, cfg):
             out = model(ids, pos).clone()
-            model.after_specialized_decode_step()
+            decode.after_step()
         torch.accelerator.synchronize()
         return out
 
@@ -899,7 +899,7 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
             prev_calls = run_calls
             with set_forward_context(md, cfg):
                 mono_out = model(ids, pos)
-                model.after_specialized_decode_step()
+                decode.after_step()
             torch.accelerator.synchronize()
             assert decode.launch.epoch[0].item() == prev_epoch + 1
             assert run_calls == prev_calls + 1

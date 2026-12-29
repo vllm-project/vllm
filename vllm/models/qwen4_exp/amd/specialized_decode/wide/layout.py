@@ -77,10 +77,24 @@ def device_cus() -> int | None:
     return current_platform.num_compute_units(torch.accelerator.current_device_index())
 
 
-# the grid of this process's GPU (256 without one, or for a CU count outside
-# GRIDS, which the runtime refuses); part of every build's JIT cache key
-BLOCKS = device_cus() or 256
-BLOCKS = BLOCKS if BLOCKS in GRIDS else 256
+@functools.cache
+def _blocks() -> int:
+    cus = device_cus()
+    return cus if cus in GRIDS else 256
+
+
+def __getattr__(name: str) -> int:
+    """`BLOCKS`, the grid of this process's GPU (256 for a CU count outside
+    `GRIDS`, which the runtime refuses), and `MAX_TOKENS`, the widest step of any
+    TP. Both read the GPU, so they are resolved on first use: every start of the
+    model imports this module, with or without `--monokernel`."""
+    if name == "BLOCKS":
+        return _blocks()
+    if name == "MAX_TOKENS":
+        return max(shard(tp).MAX_TOKENS for tp in TPS)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 THREADS = 256
 WAVES = THREADS // 64
 
@@ -90,7 +104,7 @@ MIN_TOKENS = 1
 # TP1 stops at 64 on 256 CUs: the gain over vLLM's TP1 decode falls with the
 # width, and an earlier TP1 build was slower than it above 64 rows; on 128 CUs
 # it stays ahead or level up to 128 rows
-_MAX_TOKENS = {1: 128 if BLOCKS == 128 else 64, 2: 192}
+_MAX_TOKENS = {1: {128: 128, 256: 64}, 2: {128: 192, 256: 192}}  # by TP and grid
 
 
 class Shard(NamedTuple):
@@ -131,10 +145,5 @@ def shard(tp: int) -> Shard:
         QKV=(2 * QSA_HEADS + 2 * QSA_KV_HEADS) // tp * QSA_DIM,
         QSA_CORE=QSA_HEADS // tp * QSA_DIM,
         RI=MOE_INTER // tp,
-        MAX_TOKENS=_MAX_TOKENS[tp],
+        MAX_TOKENS=_MAX_TOKENS[tp][_blocks()],
     )
-
-
-# the widest step of any TP: it sizes the exchange mailbox and the MoE's split
-# marks, which every build shares
-MAX_TOKENS = max(shard(tp).MAX_TOKENS for tp in TPS)

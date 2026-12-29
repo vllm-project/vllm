@@ -4,9 +4,8 @@
 model only calls them: `init_specialized_decode` in `__init__` (the config
 check, before any module allocates weights), then `plan_specialized_decode`
 and `run_specialized_decode` in `forward` (and in the multimodal wrapper's
-`forward`, through its language model), and `after_specialized_decode_step`
-in `compute_logits`. The model state (`Qwen4ExpModelState`) builds the
-executor after load."""
+`forward`, through its language model). The model state (`Qwen4ExpModelState`)
+builds the executor after load and calls its `after_step`."""
 
 from typing import TYPE_CHECKING
 
@@ -67,10 +66,6 @@ class SpecializedDecodeMixin:
         if decode is None:
             return None
         return decode.plan(input_ids, positions, intermediate_tensors)
-
-    def after_specialized_decode_step(self) -> None:
-        if self.specialized_decode is not None:
-            self.specialized_decode.after_step()
 
     def run_specialized_decode(
         self, step: "Step", input_ids, positions, inputs_embeds, kwargs
