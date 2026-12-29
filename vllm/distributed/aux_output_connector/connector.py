@@ -791,14 +791,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return request.num_computed_tokens - in_flight
 
     def max_cache_hit(self, request: Request) -> int:
-        return min(self._hit_limit(request), request.num_tokens - 1)
-
-    def _hit_limit(self, request: Request) -> int:
         window = aux_output_window(request.sampling_params)
         if window is None:
-            return self._before_dropped(request)
-        # A window computes its own rows; an empty one needs none.
-        return window[0] if window[0] < window[1] else request.num_tokens
+            limit = self._before_dropped(request)
+        else:
+            # A window computes its own rows; an empty one needs none.
+            limit = window[0] if window[0] < window[1] else request.num_tokens
+        return min(limit, request.num_tokens - 1)
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
@@ -806,8 +805,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         num_hit = num_local + num_external
         if aux_output_window(request.sampling_params) is not None:
             # A whole-prompt load (P/D) still recomputes the last prompt token.
-            computed = min(num_hit, request.num_tokens - 1)
-            return num_external if computed <= self._hit_limit(request) else 0
+            skipped = min(num_hit, request.num_tokens - 1)
+            return num_external if skipped <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(
             hashed, self._before_dropped(request)
