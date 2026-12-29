@@ -153,6 +153,8 @@ pub struct MultimodalModelInfo {
     /// Modalities the engine accepts for this checkpoint but no lane above
     /// serves, so requests carrying them name the Rust frontend.
     unserved_modalities: Vec<MmModality>,
+    /// Whether the text around each image is tokenized as a prompt of its own.
+    splits_prompt_at_images: bool,
     media_connector: Arc<MediaConnector>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
@@ -805,6 +807,7 @@ impl MultimodalModelInfo {
             .collect();
 
         Ok(Some(Self {
+            splits_prompt_at_images: registry.splits_prompt_at_images(&context.metadata()),
             context,
             placeholder_token_ids,
             image,
@@ -992,6 +995,35 @@ impl MultimodalModelInfo {
         prompt
     }
 
+    /// Tokenize a rendered prompt, leaving the marker tokens of its media for
+    /// placeholder expansion.
+    fn encode_prompt(
+        &self,
+        prompt: String,
+        media_parts: &[MediaContentPart],
+        add_special_tokens: bool,
+    ) -> Result<Vec<u32>> {
+        let prompt = self.rewrite_rendered_markers(prompt, media_parts);
+        let encode = |text: &str, add_special_tokens| {
+            (self.context.tokenizer().encode(text, add_special_tokens))
+                .map_err(|error| multimodal!("{error}"))
+        };
+        let Some(image) = self.image.as_ref().filter(|_| self.splits_prompt_at_images) else {
+            return encode(&prompt, add_special_tokens);
+        };
+
+        // Expansion replaces the first marker of each item, so a later one is text.
+        let pieces = prompt.splitn(media_parts.len() + 1, &image.placeholder.token);
+        let mut token_ids = Vec::new();
+        for (index, text) in pieces.enumerate() {
+            if index > 0 {
+                token_ids.extend(&image.placeholder.marker_token_ids);
+            }
+            token_ids.extend(encode(text, true)?);
+        }
+        Ok(token_ids)
+    }
+
     fn rewrite_tokenized_markers(
         &self,
         token_ids: &mut Vec<u32>,
@@ -1054,14 +1086,9 @@ pub(crate) async fn finalize_rendered_prompt(
     }
     let info = info.ok_or(Error::UnsupportedMultimodalRenderer)?;
     let mut prompt_token_ids = match rendered.prompt {
-        Prompt::Text(prompt) => info
-            .context
-            .tokenizer()
-            .encode(
-                &info.rewrite_rendered_markers(prompt, &media_parts),
-                request.add_special_tokens,
-            )
-            .map_err(|error| multimodal!("{error}"))?,
+        Prompt::Text(prompt) => {
+            info.encode_prompt(prompt, &media_parts, request.add_special_tokens)?
+        }
         Prompt::TokenIds(token_ids) => token_ids,
     };
     let prepared = info
@@ -2742,6 +2769,46 @@ mod tests {
             info.rewrite_rendered_markers(prompt.clone(), &[png_640x480()]),
             prompt
         );
+    }
+
+    /// Every piece of text around a Phi-3-V image starts with a BOS token, whether
+    /// or not the request asks for one.
+    #[test]
+    fn splits_a_phi3_prompt_at_its_images() {
+        const BOS: u32 = 1001;
+        const IMAGE: u32 = 1002;
+        let info = test_info(
+            "phi3_v",
+            serde_json::json!({"model_type": "phi3_v"}),
+            TestTokenizer::new()
+                .with_bos_token("<s>", BOS)
+                .with_special_token("<|image|>", IMAGE),
+        );
+        let [a, b, c] = *b"abc";
+        for add_special_tokens in [false, true] {
+            let tokens = info
+                .encode_prompt(
+                    // Two images: the third marker is part of the user's text.
+                    "a<|image|>b<|image|>c<|image|>".to_string(),
+                    &[png_640x480(), png_640x480()],
+                    add_special_tokens,
+                )
+                .unwrap();
+            assert_eq!(
+                tokens,
+                [
+                    BOS,
+                    a.into(),
+                    IMAGE,
+                    BOS,
+                    b.into(),
+                    IMAGE,
+                    BOS,
+                    c.into(),
+                    IMAGE
+                ]
+            );
+        }
     }
 
     /// Prepare a full-size 640x480 image after 100 text tokens, then append
