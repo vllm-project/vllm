@@ -7,6 +7,7 @@ draft is cached, or how a daemon group is named, do not have to import the
 wire format.
 """
 
+import gc
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -22,6 +23,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
+    from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.ipc_backends.base import StorageRecord, TensorKind
     from vllm.preload.protocol import WeightCacheKey
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -175,6 +177,29 @@ def build_warmup_runner(
         return GPUModelRunner(vllm_config, device)
 
 
+@contextmanager
+def warmup_runner(
+    daemon: "WeightCacheDaemon",
+) -> Generator["GPUModelRunner", None, None]:
+    """A model runner over the daemon's weights for warmup dummy runs."""
+    vllm_config = daemon.vllm_config
+    try:
+        current_platform.update_block_size_for_backend(vllm_config)
+        runner = build_warmup_runner(
+            vllm_config,
+            daemon.device_index,
+            is_draft=daemon.is_draft,
+            model_config=daemon.model_config,
+        )
+        assert daemon.model is not None, "warmup ran before load_model"
+        runner.load_model(model=daemon.model)
+        yield runner
+    finally:
+        # Free the runner and activations; the daemon's weights are untouched.
+        gc.collect()
+        torch.accelerator.empty_cache()
+
+
 def collect_tensors(
     model: torch.nn.Module,
 ) -> tuple[dict[str, torch.Tensor], dict[str, "TensorKind"], dict[str, str]]:
@@ -190,8 +215,9 @@ def collect_tensors(
 
     Returns:
         A `(tensors, kinds, aliases)` triple: `tensors` maps a canonical
-        name to its tensor, `kinds` maps it to "param" or "buffer", and
-        `aliases` maps each duplicate name to its canonical name.
+        name to its tensor, `kinds` maps it to `"param"`,
+        `"deferrable_param"`, or `"buffer"`, and `aliases` maps each
+        duplicate name to its canonical name.
 
     """
     tensors: dict[str, torch.Tensor] = {}
@@ -210,8 +236,9 @@ def collect_tensors(
         tensors[name] = tensor
         kinds[name] = kind
 
+    deferrable = _deferrable_params(model)
     for name, param in model.named_parameters(remove_duplicate=False):
-        _add(name, param, "param")
+        _add(name, param, "deferrable_param" if id(param) in deferrable else "param")
     # named_buffers includes non-persistent buffers (e.g. rotary embedding
     # caches) that state_dict would miss.
     for name, buffer in model.named_buffers(remove_duplicate=False):
@@ -219,6 +246,25 @@ def collect_tensors(
             continue
         _add(name, buffer, "buffer")
     return tensors, kinds, aliases
+
+
+def _deferrable_params(model: torch.nn.Module) -> set[int]:
+    """Object ids of parameters safe to fill asynchronously after model init."""
+    from vllm.model_executor.layers.attention import is_deferred_attention_layer
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    eligible: set[int] = set()
+    excluded: set[int] = set()
+    for module in model.modules():
+        if is_deferred_attention_layer(module):
+            excluded.update(id(param) for param in module.parameters())
+        elif isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
+            eligible.update(
+                id(param)
+                for param in module.parameters(recurse=False)
+                if getattr(param, "dummy_weight_value", None) is None
+            )
+    return eligible - excluded
 
 
 def exported_weight_bytes(storages: Iterable["StorageRecord"] | None) -> int:

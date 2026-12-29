@@ -4,13 +4,8 @@
 use std::error::Error as StdError;
 use std::time::Instant;
 
-use futures::{Stream, StreamExt};
-
-use super::streaming::StreamedResponseHandler;
-use super::{
-    CompletionChunk, NO_VALID_CHUNK_ERROR, RequestFuncInput, RequestFuncOutput, build_headers,
-    update_server_metrics,
-};
+use super::streaming::read_stream;
+use super::{CompletionChoice, RequestFuncInput, RequestFuncOutput, build_headers};
 use crate::error::Result;
 
 /// Backend for OpenAI-compatible Completions API (/v1/completions).
@@ -82,7 +77,12 @@ impl OpenAICompletionsBackend {
         match request.send().await {
             Ok(response) => {
                 if response.status().is_success() {
-                    read_stream(response.bytes_stream(), &mut output, st).await;
+                    read_stream::<CompletionChoice, _, _, _>(
+                        response.bytes_stream(),
+                        &mut output,
+                        st,
+                    )
+                    .await;
                 } else {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
@@ -111,120 +111,23 @@ impl OpenAICompletionsBackend {
     }
 }
 
-/// Read a completions SSE body into `output`, one `add_chunk` call per stream
-/// item. `send_request` passes the response body; tests pass recorded chunks
-/// directly.
-pub(super) async fn read_stream<S, B, E>(mut stream: S, output: &mut RequestFuncOutput, st: Instant)
-where
-    S: Stream<Item = std::result::Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-    E: std::fmt::Display,
-{
-    let mut handler = StreamedResponseHandler::new();
-    let mut most_recent_timestamp = st;
-    let mut generated_text = String::new();
-    let mut first_chunk_received = false;
-
-    while let Some(chunk_result) = stream.next().await {
-        let chunk_bytes = match chunk_result {
-            Ok(b) => b,
-            Err(e) => {
-                output.success = false;
-                output.error = format!("Stream error: {e}");
-                return;
-            }
-        };
-
-        let messages = handler.add_chunk(chunk_bytes.as_ref());
-        for message in messages {
-            // Take the data: line of each event, which may carry other
-            // fields (Dynamo sends "event: message\ndata: {...}").
-            // Comments and other events without data are skipped.
-            let Some(chunk) = message.lines().find_map(|l| l.strip_prefix("data: ")) else {
-                continue;
-            };
-
-            if chunk == "[DONE]" {
-                continue;
-            }
-
-            // Typed deserialization — avoids allocating a full
-            // serde_json::Value tree; only extracts needed fields.
-            let data: CompletionChunk = match serde_json::from_str(chunk) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            update_server_metrics(output, data.metrics.as_ref());
-
-            if !data.choices.is_empty() {
-                let text = data.choices[0].text.as_deref().unwrap_or("");
-
-                let timestamp = Instant::now();
-
-                if !first_chunk_received {
-                    first_chunk_received = true;
-                    output.ttft = timestamp.duration_since(st).as_secs_f64();
-                } else {
-                    output.itl.push(timestamp.duration_since(most_recent_timestamp).as_secs_f64());
-                }
-
-                most_recent_timestamp = timestamp;
-                generated_text.push_str(text);
-            }
-            // Separate `if` (not `else if`) — Dynamo may send
-            // both choices and usage in the same chunk.
-            if let Some(usage) = &data.usage {
-                usage.apply(output);
-            }
-        }
-    }
-
-    if first_chunk_received {
-        output.success = true;
-    } else {
-        output.success = false;
-        output.error = NO_VALID_CHUNK_ERROR.to_string();
-    }
-    output.generated_text = generated_text;
-    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::tests::spawn_server;
 
     /// Serve `body` as one streaming completions response over a raw socket.
     /// Returns the endpoint URL.
     fn spawn_sse_server(body: &'static str) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Write;
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            reader.read_exact(&mut vec![0; content_length]).unwrap();
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                         connection: close\r\n\r\n{body}"
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
+        let addr = spawn_server(move |stream| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 connection: close\r\n\r\n{body}"
+            )
+            .unwrap();
         });
         format!("http://{addr}/v1/completions")
     }

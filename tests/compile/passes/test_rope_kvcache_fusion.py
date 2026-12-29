@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
+
 import pytest
 import torch
 from torch._higher_order_ops import auto_functionalized
@@ -285,16 +287,24 @@ class QKRoPEStaticQKVCacheTestModel(QKRoPEKVCacheTestModel):
         AttentionBackendEnum.ROCM_AITER_FA,
     ],
 )
-@pytest.mark.parametrize("enable_rope_custom_op", [True, False])
-@pytest.mark.parametrize("enable_aiter_triton_rope", [True, False])
 @pytest.mark.parametrize("num_heads", [64])
 @pytest.mark.parametrize("num_kv_heads", [8])
 @pytest.mark.parametrize("head_size", [64])
 @pytest.mark.parametrize("block_size", [16])
-@pytest.mark.parametrize("is_neox", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 # Fused RoPE+KV-cache kernels only rotate whole heads; partial rotary stays unfused.
-@pytest.mark.parametrize("rotary_ratio", [1.0, 0.5])
+# That rejection depends only on the cos/sin cache width, so partial rotary runs
+# with one set of RoPE flags instead of every combination.
+@pytest.mark.parametrize(
+    "enable_rope_custom_op, enable_aiter_triton_rope, is_neox, rotary_ratio",
+    [
+        *(
+            pytest.param(*flags, 1.0)
+            for flags in itertools.product([True, False], repeat=3)
+        ),
+        pytest.param(True, True, True, 0.5, id="partial_rotary"),
+    ],
+)
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 # ROCM_ATTN layers switched to the interleaved V cache (by the QK-norm fusion)
 # must still get the same cache from the fused op as from the unfused write.
