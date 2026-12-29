@@ -9,12 +9,17 @@ prompts at chance or worse. The engine still reports success. This holds for
 `int4_per_token_head` (scaled per token and head), `nvfp4` (per block of 16
 values) and `fp8` at its default scales.
 
-Why: the bias adds the same offset to every cached key of that layer. The
-quantizer sets its per-token range from that offset instead of from the
-signal, so the signal rounds away. The rotated query then reads noise.
+Why: the bias adds the same offset to every cached key of that layer. That
+offset, not the signal, sets the rounding step. For int4 and `nvfp4` the step
+follows the scale, for `fp8` the floating-point exponent. So the signal rounds
+away. The rotated query then reads noise.
+
 Leaving the first layer unquantized (`--kv-cache-dtype-skip-layers 0`)
-recovers most or, with `nvfp4`, part of the accuracy. On an RTX 5090 it cost
-two Qwen2.5 models 2.1 to 2.6 percent of the quantized option's throughput.
+recovers most or, with `nvfp4`, part of the accuracy on Qwen2.5-7B and
+Qwen2.5-1.5B. It does not on Qwen2.5-0.5B. That model answered 160 of 300
+unquantized, 0 under `int4_per_token_head` and 5 with the first layer left
+unquantized. On an RTX 5090 the setting cost the two larger models 2.1 to 2.6
+percent of the quantized option's throughput.
 On ROCm it can cost more (see the KV-cache quantization docs). With an FP8
 cache on FlashAttention 3 that setting currently crashes for some models
 (#65821).
@@ -26,7 +31,7 @@ unchanged. Thirteen checkpoints have this statistic next to a retrieval count
 under `int4_per_token_head`. Six collapsed (91.5 to 354), four held (7.75 to
 27.4). StableLM-2-1.6B (36) answered 40 against 263 unquantized; its zephyr
 fine-tune (36) held, 191 against 242. A Qwen2-7B fine-tune (46.25) kept 91 of
-213. No surveyed checkpoint reads between 27.4 and 34.5; the threshold is 30.
+213. No surveyed checkpoint reads above 27.4 and below 34.5; the threshold is 30.
 The check also warns on held models: the zephyr tune and four Qwen2.5-3B tunes (91.5).
 A warning costs a verification run; a missed collapse, wrong answers.
 
@@ -35,7 +40,7 @@ is not quantized, when layer 0 is already in the skip list, or when the first
 attention layer has no key bias. It is also skipped when that layer's
 attention op resolved an unquantized cache, as a skipped layer type does.
 Encoder-only and encoder attention ops keep no KV cache and are passed over.
-Under `int8_per_token_head` it warns above 470 (`KEY_BIAS_WARN_THRESHOLDS`).
+Under `int8_per_token_head` it warns above 432 (`KEY_BIAS_WARN_THRESHOLDS`).
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ Measured: collapsed 91.5 to 354, the four below 30 held, StableLM-2-1.6B
 lost most at 36 (module docstring). A constant, as the check only warns.
 """
 
-KEY_BIAS_WARN_THRESHOLDS: dict[str, float] = {"int8_per_token_head": 470.0}
+KEY_BIAS_WARN_THRESHOLDS: dict[str, float] = {"int8_per_token_head": 432.0}
 """Cache dtypes whose threshold is not `KEY_BIAS_WARN_THRESHOLD`.
 
 `int8_per_token_head` rounds each head in steps of its largest value / 127,
@@ -63,8 +68,13 @@ so it tolerates a larger bias. Qwen2.5-1.5B-Instruct (316) kept 97.0% of
 retrieval answers under it. A CPU simulation scaled that model's layer-0
 key bias: int8 kept 52 of 60 answers at 474 and 26 of 60 at 553 (60 of 60
 unquantized). Qwen2-Math-1.5B and its Instruct model (512) kept 21 and 28
-of 60 in the same simulation. So 470 warns at 474 and on both Qwen2-Math
-models.
+of 60 in the same simulation. Qwen2-1.5B-Instruct kept 60 of 60 as released
+(432) and 44 of 60 with its bias scaled to 470. So the check warns above 432.
+Nothing was measured between 432 and 470. At 395 the scaled
+Qwen2.5-1.5B-Instruct kept 18 of 20 (20 of 20 unquantized).
+
+Both thresholds (30 and 432) come from measurements. Measure again if a
+dtype's rounding changes.
 """
 
 
@@ -337,16 +347,18 @@ def check_key_bias_under_quantized_kv(
         logger.warning_once(
             "The first attention layer has a key bias of %.1f on its slowest "
             "rotary band (threshold %.0f). Models with such a bias (the Qwen2 "
-            "and Qwen2.5 families, their derivatives, StableLM-2) can answer "
-            "at chance or worse under kv_cache_dtype=%s: the bias dominates "
+            "and Qwen2.5 families, their derivatives, StableLM-2) can lose most "
+            "of their accuracy under kv_cache_dtype=%s: the bias dominates "
             "the quantization of every cached key in that layer. Keeping layer 0 "
-            "unquantized recovers most or, with nvfp4, part of the accuracy (on "
-            "an RTX 5090 it cost two Qwen2.5 models 2.1 to 2.6 percent of "
+            "unquantized recovers most or, with nvfp4, part of it on some of "
+            "them (on an RTX 5090 it cost two Qwen2.5 models 2.1 to 2.6 percent of "
             "throughput with int4_per_token_head; on other hardware it can cost "
-            "more): pass --kv-cache-dtype-skip-layers 0 (with an "
+            "more), but Qwen2.5-0.5B stayed near 0 with int4_per_token_head: "
+            "try --kv-cache-dtype-skip-layers 0 (with an "
             "FP8 cache on FlashAttention 3 this currently crashes for some "
-            "models, see vllm-project/vllm#65821). Otherwise verify your "
-            "workload against the unquantized cache before serving.",
+            "models, see vllm-project/vllm#65821). Either way, verify your "
+            "workload against the unquantized cache before serving, and leave "
+            "the KV cache unquantized if the accuracy is not restored.",
             stat,
             threshold,
             kv_cache_dtype,

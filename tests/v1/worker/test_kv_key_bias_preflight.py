@@ -143,7 +143,11 @@ def test_warns_on_a_large_bias_under_a_quantized_cache(caplog):
     with caplog.at_level("WARNING"):
         stat = check_key_bias_under_quantized_kv(model, "int4_per_token_head")
     assert stat == 250.0
-    assert any("kv-cache-dtype-skip-layers" in r.getMessage() for r in caplog.records)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "kv-cache-dtype-skip-layers" in m and "leave the KV cache unquantized" in m
+        for m in messages
+    )
 
 
 def test_no_warning_below_the_threshold(caplog):
@@ -186,6 +190,10 @@ def test_threshold_against_the_measured_checkpoints(caplog, value, warns):
         # CPU simulation: int8 kept 52/60 at 474 (bias scaled), and 21/60 and
         # 28/60 on Qwen2-Math-1.5B and its Instruct model (512)
         ("int8_per_token_head", 474.0, True),
+        # CPU simulation, Qwen2-1.5B-Instruct: int8 kept 60/60 as released (432) and
+        # 44/60 with the bias scaled to 470
+        ("int8_per_token_head", 432.0, False),
+        ("int8_per_token_head", 470.0, True),
         ("int8_per_token_head", 512.0, True),
     ],
 )
