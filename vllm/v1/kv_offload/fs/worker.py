@@ -10,7 +10,6 @@ from abc import abstractmethod
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from math import inf
 from typing import Any, ClassVar
 
 import torch
@@ -47,7 +46,9 @@ DEFAULT_MAX_THREADS = 400
 
 
 @dataclass(slots=True)
-class _FileTiming:
+class FileTiming:
+    """Start and end of a file operation in time.perf_counter() seconds."""
+
     start: float
     end: float
 
@@ -110,7 +111,11 @@ class FSOffloadingWorker(OffloadingWorker):
                 backend stream. Never wait on it on the calling thread.
 
         Returns:
-            IOCompletions whose completion signals the I/O is done.
+            IOCompletions that signal when I/O is done. Each completion's
+            result() may return a FileTiming measured after ready_event.
+            If all completions return timings, the job spans the earliest
+            start to the latest end. Otherwise, timing runs from the end
+            of submission until get_finished() observes completion.
 
         """
 
@@ -160,8 +165,7 @@ class FSOffloadingWorker(OffloadingWorker):
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
                 success = True
-                timed = bool(t.completions)
-                start, end = inf, -inf
+                timings: list[FileTiming] = []
                 for c in t.completions:
                     try:
                         result = c.result()
@@ -169,18 +173,14 @@ class FSOffloadingWorker(OffloadingWorker):
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
                         continue
-                    if isinstance(result, _FileTiming):
-                        start = min(start, result.start)
-                        end = max(end, result.end)
-                    else:
-                        timed = False
-                # Parallel files share one interval. Completions without I/O
-                # timestamps still use the host's observation of the transfer.
-                elapsed = (
-                    end - start
-                    if success and timed
-                    else time.perf_counter() - t.start_time
-                )
+                    if isinstance(result, FileTiming):
+                        timings.append(result)
+                if timings and len(timings) == len(t.completions):
+                    start = min(timing.start for timing in timings)
+                    end = max(timing.end for timing in timings)
+                    elapsed = end - start
+                else:
+                    elapsed = time.perf_counter() - t.start_time
                 results.append(
                     TransferResult(
                         job_id=t.job_id,
@@ -345,11 +345,11 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             fn,
             path: str,
             ops: list[FileOp],
-        ) -> _FileTiming:
+        ) -> FileTiming:
             event.synchronize()
             start = time.perf_counter()
             fn(path, ops)
-            return _FileTiming(start, time.perf_counter())
+            return FileTiming(start, time.perf_counter())
 
         return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)

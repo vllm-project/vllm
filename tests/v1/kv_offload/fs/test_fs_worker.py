@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.fs import worker as fs_worker
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import (
     FileOp,
+    FileTiming,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
 )
@@ -186,21 +187,45 @@ def posix_worker() -> Iterator[PosixFSWorker]:
     worker.shutdown()
 
 
+@pytest.mark.parametrize("second, expected", [(FileTiming(2, 5), 7.0), (None, 90.0)])
+def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expected):
+    clock = MagicMock()
+    clock.perf_counter.side_effect = [10.0, 100.0]
+    monkeypatch.setattr(fs_worker, "time", clock)
+    monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
+    worker = RecordingFSWorker(blocks_per_file=1)
+    first, last = Future(), Future()
+    first.set_result(FileTiming(4, 9))
+    last.set_result(second)
+    monkeypatch.setattr(worker, "submit_io", MagicMock(return_value=[first, last]))
+
+    worker.submit_load(1, FSLoadStoreSpec(_keys(2)), _make_device_ptrs(2, 1, 4, (0,)))
+    [result] = worker.get_finished()
+    assert result.success
+    assert result.transfer_time == expected
+
+
 def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypatch):
     path = tmp_path / "block.bin"
     path.write_bytes(_FULL)
     posix_worker.mapper.get_file_name.return_value = str(path)
     clock = MagicMock()
     monkeypatch.setattr(fs_worker, "time", clock)
-    monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
-
-    # A single I/O thread reads two files in sequence, taking 2s each.
+    ready_event = MagicMock()
+    monkeypatch.setattr(fs_worker.torch, "Event", lambda: ready_event)
     clock.perf_counter.return_value = 0.0
 
-    def advance_clock():
+    # The first read waits 3s for the device. Only the two 2s reads count.
+    def wait_for_device():
+        clock.perf_counter.return_value = max(clock.perf_counter.return_value, 3.0)
+
+    ready_event.synchronize.side_effect = wait_for_device
+
+    def before_read():
+        assert clock.perf_counter.return_value >= 3.0
         clock.perf_counter.return_value += 2.0
 
-    posix_worker.before_read = advance_clock
+    posix_worker.before_read = before_read
     ptrs = _make_device_ptrs(4, 1, 4, (0,))
     posix_worker.submit_load(1, FSLoadStoreSpec(_keys(2)), ptrs)
     posix_worker.wait({1})
