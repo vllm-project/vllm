@@ -1070,3 +1070,79 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+def _context_rows_speculator(context_kv_only, rows=None, groups=None):
+    """A DFlashSpeculator holding only what a no-draft step's context K/V
+    store reads, with a drafter stub that records what it is given."""
+    num_tokens, hidden_size = 6, 4
+    speculator = DFlashSpeculator.__new__(DFlashSpeculator)
+    calls = []
+
+    def store(hidden_states, positions, slots):
+        calls.append(
+            (
+                hidden_states.clone(),
+                positions.clone(),
+                [s.clone() for s in slots]
+                if isinstance(slots, list)
+                else slots.clone(),
+            )
+        )
+
+    speculator.model = SimpleNamespace(
+        combine_hidden_states=lambda h: h * 2,
+        precompute_and_store_context_kv=store,
+    )
+    speculator.dtype = torch.float32
+    speculator.hidden_states = torch.zeros(num_tokens, hidden_size)
+    speculator.context_positions = torch.arange(num_tokens) + 100
+    speculator._layer_group_idx = groups
+    speculator._context_slot_mappings = [
+        torch.arange(num_tokens) + 1000 * (group + 1) for group in range(2)
+    ]
+    speculator._aux_staging = None
+    speculator.context_kv_only = context_kv_only
+    speculator.model_state = SimpleNamespace(draft_context_rows=lambda: rows)
+    return speculator, calls
+
+
+@pytest.mark.parametrize("aux", [False, True])
+@pytest.mark.parametrize("groups", [None, [1, 0]])
+def test_context_rows_path_matches_all_rows_on_kept_rows(aux, groups):
+    """`_store_context_rows` passes the drafter the same hidden states,
+    positions and slot mappings for the kept rows as the all-rows path."""
+    num_tokens = 6
+    last_hidden_states = torch.randn(num_tokens, 4)
+    aux_hidden_states = (
+        [torch.randn(num_tokens, 2), torch.randn(num_tokens, 2)] if aux else None
+    )
+    rows = torch.tensor([1, 4, 5])
+
+    every, every_calls = _context_rows_speculator(True, groups=groups)
+    every._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
+    every._precompute_context_kv(0, num_tokens)
+    kept, kept_calls = _context_rows_speculator(True, rows, groups=groups)
+    kept._store_context_rows(rows, last_hidden_states, aux_hidden_states)
+
+    ((all_hidden, all_positions, all_slots),) = every_calls
+    ((hidden, positions, slots),) = kept_calls
+    torch.testing.assert_close(hidden, all_hidden[rows])
+    assert torch.equal(positions, all_positions[rows])
+    if groups is None:
+        assert torch.equal(slots, all_slots[rows])
+    else:
+        assert len(slots) == len(all_slots) == len(groups)
+        for group_slots, all_group_slots in zip(slots, all_slots):
+            assert torch.equal(group_slots, all_group_slots[rows])
+
+
+@pytest.mark.parametrize("context_kv_only", [False, True])
+def test_colocated_skip_drafts_keeps_storing_every_row(context_kv_only):
+    """Only a P/D prefill instance (`prefill_context_kv_only`) stores just the
+    model's kept rows; a co-located step that skips drafts stores every row."""
+    rows = torch.tensor([2])
+    speculator, _ = _context_rows_speculator(context_kv_only, rows)
+    assert speculator._kept_context_rows(dummy_run=True) is None
+    kept = speculator._kept_context_rows(dummy_run=False)
+    assert kept is (rows if context_kv_only else None)

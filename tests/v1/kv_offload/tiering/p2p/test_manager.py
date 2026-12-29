@@ -1622,7 +1622,7 @@ class TestHasPendingWork:
         """
         from unittest.mock import MagicMock
 
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
             _ManagerResults,
         )
@@ -1688,7 +1688,7 @@ class TestHasPendingWork:
         driver, so the tiering manager must keep the engine stepping."""
         from unittest.mock import MagicMock
 
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
             _ManagerResults,
         )
