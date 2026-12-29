@@ -963,3 +963,44 @@ def test_lpt_2d_replans_when_decode_and_prefill_peak_on_different_gpus():
     for load in (decode, prefill):
         assert (_imbalance(load, old, num_gpus) == 2).all()
         assert (_imbalance(load, new, num_gpus) < 1.2).all()
+
+
+def test_lpt_2d_relocates_when_all_underfilled_gpus_hold_expert():
+    """When every underfilled GPU already holds the next expert, _plan_layer
+    must relocate an expert from a full GPU instead of overflowing GPU -1."""
+    num_gpus, num_replicas, num_experts = 4, 16, 8
+    total = torch.tensor([[15.0, 4.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0]])
+    prefill = torch.tensor([[14.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]])
+    phy2log = Lpt2dEplbPolicy().rebalance_experts(
+        PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
+    )
+    assert phy2log.shape == (1, num_replicas)
+    _check_placement(phy2log, num_experts, num_gpus)
+
+
+@pytest.mark.parametrize(
+    "num_gpus, num_experts, num_replicas",
+    [(4, 8, 16), (6, 10, 24), (8, 16, 32)],
+)
+def test_lpt_2d_placement_invariants_under_skewed_workloads(
+    num_gpus: int, num_experts: int, num_replicas: int
+):
+    """Skewed 1D and 2D loads always yield valid placements with exact GPU slot
+    counts and no duplicate experts on any GPU."""
+    g = torch.Generator().manual_seed(0)
+    num_layers = 250
+    decode = (
+        torch.empty(num_layers, num_experts).exponential_(generator=g).pow(3).round()
+        + 1
+    )
+    prefill = (
+        torch.empty(num_layers, num_experts).exponential_(generator=g).pow(3).round()
+    )
+    policy = Lpt2dEplbPolicy()
+    for stats in (
+        PhasedEplbStats(decode + prefill, num_replicas, 1, 1, num_gpus, prefill),
+        EplbStats(decode, num_replicas, 1, 1, num_gpus),
+    ):
+        phy2log = policy.rebalance_experts(stats)
+        assert phy2log.shape == (num_layers, num_replicas)
+        _check_placement(phy2log, num_experts, num_gpus)
