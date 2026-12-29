@@ -10,7 +10,7 @@
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
-use vllm_text::DecodedLogprobs;
+use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs};
 
 use super::{AssistantEvent, AssistantEventStream};
 use crate::Result;
@@ -81,11 +81,12 @@ impl StructuredEventState {
         &mut self,
         kind: AssistantBlockKind,
         delta: String,
-        token_count: Option<usize>,
+        token_count: usize,
+        logprobs: Vec<DecodedPositionLogprobs>,
     ) -> Result<Vec<ChatEvent>> {
         let mut events = Vec::new();
         self.close_open_tool_call(&mut events);
-        self.push_text_delta(kind, delta, token_count, &mut events);
+        self.push_text_delta(kind, delta, token_count, logprobs, &mut events);
         Ok(events)
     }
 
@@ -159,7 +160,8 @@ impl StructuredEventState {
         &mut self,
         kind: AssistantBlockKind,
         delta: String,
-        token_count: Option<usize>,
+        token_count: usize,
+        logprobs: Vec<DecodedPositionLogprobs>,
         events: &mut Vec<ChatEvent>,
     ) {
         if delta.is_empty() {
@@ -175,6 +177,7 @@ impl StructuredEventState {
                     kind,
                     delta,
                     token_count,
+                    logprobs,
                 });
             }
             // Otherwise, close the currently open block (if any) and start a
@@ -193,6 +196,7 @@ impl StructuredEventState {
                     kind,
                     delta,
                     token_count,
+                    logprobs,
                 });
             }
         }
@@ -205,8 +209,9 @@ impl StructuredEventState {
         };
 
         let block = match open_block.kind {
-            AssistantBlockKind::Text => AssistantContentBlock::Text {
+            AssistantBlockKind::Text { phase } => AssistantContentBlock::Text {
                 text: open_block.text,
+                phase,
             },
             AssistantBlockKind::Reasoning => AssistantContentBlock::Reasoning {
                 text: open_block.text,
@@ -262,10 +267,12 @@ pub(crate) async fn structured_chat_event_stream(
         match event {
             AssistantEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
             } => {
                 y.yield_ok(ChatEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -274,8 +281,9 @@ pub(crate) async fn structured_chat_event_stream(
                 kind,
                 delta,
                 token_count,
+                logprobs,
             } => {
-                for next in state.process_text_delta(kind, delta, token_count)? {
+                for next in state.process_text_delta(kind, delta, token_count, logprobs)? {
                     y.yield_ok(next).await;
                 }
             }
@@ -312,7 +320,7 @@ pub(crate) async fn structured_chat_event_stream(
                     y.yield_ok(next).await;
                 }
                 y.yield_ok(ChatEvent::Done {
-                    message: state.message.clone(),
+                    message: std::mem::take(&mut state.message),
                     usage,
                     timestamps,
                     first_content_token_ts,
@@ -332,6 +340,8 @@ pub(crate) async fn structured_chat_event_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use futures::{StreamExt as _, stream};
 
     use super::structured_chat_event_stream;
@@ -374,11 +384,8 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[0], ChatEvent::ToolCallStart { .. }));
-        assert!(matches!(
-            events[1],
-            ChatEvent::ToolCallArgumentsDelta { .. }
-        ));
+        assert_matches!(events[0], ChatEvent::ToolCallStart { .. });
+        assert_matches!(events[1], ChatEvent::ToolCallArgumentsDelta { .. });
         let ChatEvent::ToolCallEnd { call, .. } = &events[2] else {
             panic!("expected tool call end");
         };
@@ -434,16 +441,13 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[0], ChatEvent::ToolCallStart { .. }));
-        assert!(matches!(
-            events[1],
-            ChatEvent::ToolCallArgumentsDelta { .. }
-        ));
+        assert_matches!(events[0], ChatEvent::ToolCallStart { .. });
+        assert_matches!(events[1], ChatEvent::ToolCallArgumentsDelta { .. });
         let ChatEvent::ToolCallEnd { call, .. } = &events[2] else {
             panic!("expected first tool call end");
         };
         assert_eq!(call.name, "first");
-        assert!(matches!(events[3], ChatEvent::ToolCallStart { .. }));
+        assert_matches!(events[3], ChatEvent::ToolCallStart { .. });
         let ChatEvent::Done { message, .. } = &events[6] else {
             panic!("expected done");
         };
@@ -457,9 +461,10 @@ mod tests {
     async fn structured_stream_numbers_tool_calls_independent_of_text_blocks() {
         let events = stream::iter(vec![
             Ok(AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "before".to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::ToolCallStart {
                 id: "call_1".to_string(),
@@ -492,23 +497,20 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             events[0],
             ChatEvent::BlockStart {
                 index: 0,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { .. },
             }
-        ));
-        assert!(matches!(events[2], ChatEvent::BlockEnd { index: 0, .. }));
-        assert!(matches!(
-            events[3],
-            ChatEvent::ToolCallStart { index: 0, .. }
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(events[2], ChatEvent::BlockEnd { index: 0, .. });
+        assert_matches!(events[3], ChatEvent::ToolCallStart { index: 0, .. });
+        assert_matches!(
             events[4],
             ChatEvent::ToolCallArgumentsDelta { index: 0, .. }
-        ));
-        assert!(matches!(events[5], ChatEvent::ToolCallEnd { index: 0, .. }));
+        );
+        assert_matches!(events[5], ChatEvent::ToolCallEnd { index: 0, .. });
     }
 
     #[tokio::test]
@@ -522,9 +524,10 @@ mod tests {
                 delta: r#"{"city":"Paris"}"#.to_string(),
             }),
             Ok(AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "done".to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage::from(vllm_llm::TokenUsage {
@@ -550,14 +553,14 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[2], ChatEvent::ToolCallEnd { .. }));
-        assert!(matches!(
+        assert_matches!(events[2], ChatEvent::ToolCallEnd { .. });
+        assert_matches!(
             events[3],
             ChatEvent::BlockStart {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { .. },
                 ..
             }
-        ));
+        );
         let ChatEvent::Done { message, .. } = &events[6] else {
             panic!("expected done");
         };
@@ -579,7 +582,7 @@ mod tests {
             .expect("expected one event")
             .expect_err("expected invariant error");
 
-        assert!(matches!(err, Error::ToolCallStreamInvariant { .. }));
+        assert_matches!(err, Error::ToolCallStreamInvariant { .. });
     }
 
     #[tokio::test]
@@ -623,15 +626,12 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(
-            events[0],
-            ChatEvent::ToolCallStart { index: 0, .. }
-        ));
-        assert!(matches!(
+        assert_matches!(events[0], ChatEvent::ToolCallStart { index: 0, .. });
+        assert_matches!(
             events[1],
             ChatEvent::ToolCallArgumentsDelta { index: 0, .. }
-        ));
-        assert!(matches!(events[2], ChatEvent::ToolCallEnd { index: 0, .. }));
+        );
+        assert_matches!(events[2], ChatEvent::ToolCallEnd { index: 0, .. });
         let ChatEvent::Done { message, .. } = &events[3] else {
             panic!("expected done");
         };
@@ -645,12 +645,14 @@ mod tests {
         let events = stream::iter(vec![
             Ok(AssistantEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: Some(3),
+                token_count: 3,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage {
@@ -679,15 +681,15 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[0], ChatEvent::Start { .. }));
-        assert!(matches!(
+        assert_matches!(events[0], ChatEvent::Start { .. });
+        assert_matches!(
             events[2],
             ChatEvent::BlockDelta {
                 kind: AssistantBlockKind::Reasoning,
-                token_count: Some(3),
+                token_count: 3,
                 ..
             }
-        ));
+        );
         let ChatEvent::Done { usage, .. } = &events[4] else {
             panic!("expected done");
         };

@@ -20,6 +20,8 @@ from vllm.config.kernel import (
     validate_flashinfer_moe_ep_model,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import config as fused_moe_config
 from vllm.model_executor.layers.fused_moe import flashinfer_moe_ep as fi_ep
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -71,6 +73,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
@@ -163,6 +166,8 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         activation=MoEActivation.SILU,
         has_hash_routing=False,
         require_decomposed_backend=False,
+        require_partial_expert_execution=False,
+        require_routing_replay_capture=False,
         routing_method=RoutingMethodType.DeepseekV4,
         router_logits_dtype=torch.float32,
         hidden_dim=256,
@@ -172,6 +177,7 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         has_bias=False,
         swiglu_alpha=None,
         swiglu_beta=None,
+        qat_activation_key=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -193,7 +199,9 @@ def megakernel_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A vLLM config without DBO/EPLB/weight transfer, on a supported device."""
     config = SimpleNamespace(
         weight_transfer_config=None,
-        parallel_config=SimpleNamespace(enable_dbo=False, enable_eplb=False),
+        parallel_config=SimpleNamespace(
+            enable_dbo=False, enable_eplb=False, enable_elastic_ep=False
+        ),
     )
     monkeypatch.setattr(fi_ep, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
@@ -274,16 +282,22 @@ def test_sm107_admits_cutedsl_and_refuses_deep_gemm(monkeypatch, megakernel_host
     assert _is_supported(deep_gemm, kMxfp4Static, None) == (True, "")
 
 
-def test_sm107_refuses_eplb(monkeypatch, megakernel_host):
-    megakernel_host.parallel_config.enable_eplb = True
+def test_sm107_eplb_requires_fixed_ep(monkeypatch, megakernel_host):
+    parallel_config = megakernel_host.parallel_config
+    parallel_config.enable_eplb = True
     moe = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL)
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
-    _, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
-    assert reason.endswith("EPLB on SM107")
-    _, reason = _is_supported(moe, kMxfp4Static, None)
-    assert reason.endswith("EPLB on SM107")
+    assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+    assert _is_supported(moe, kMxfp4Static, None) == (True, "")
 
+    parallel_config.enable_elastic_ep = True
+    supported, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
+    assert not supported and reason.endswith("Elastic EP on SM107")
+    supported, reason = _is_supported(moe, kMxfp4Static, None)
+    assert not supported and reason.endswith("Elastic EP on SM107")
+
+    parallel_config.enable_elastic_ep = False
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
     assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
 
@@ -397,14 +411,6 @@ def test_mxfp4_weights_run_packed_on_hopper_without_eplb(
     )
     assert "FlashInfer DeepGEMM kernel on Hopper" in reason
 
-    tensors = tuple(torch.zeros(2, 2, dtype=torch.uint8) for _ in range(4))
-    weights = fi_ep.mxfp4_moe_ep_weights(FLASHINFER_MOE_EP_CUTEDSL, *tensors)
-    assert all(
-        out is src
-        for out, src in zip(
-            (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale), tensors
-        )
-    )
     quant_config = make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
     )
@@ -464,15 +470,14 @@ def test_megakernel_is_a_modular_kernel_with_pass_through_stages():
     # Generic stages: the int32 top-k ids the megakernel wants are its concern.
     assert kernel.prepare_finalize.topk_indices_dtype() is None
     assert kernel.fused_experts.expects_unquantized_inputs
-    assert isinstance(
-        kernel.fused_experts.finalize_weight_and_reduce_impl(), TopKWeightAndReduceNoOP
-    )
-    assert kernel.fused_experts.workspace_shapes(
+    reduce_impl = kernel.fused_experts.finalize_weight_and_reduce_impl()  # type: ignore[attr-defined]
+    assert isinstance(reduce_impl, TopKWeightAndReduceNoOP)
+    assert kernel.fused_experts.workspace_shapes(  # type: ignore[attr-defined]
         16, 256, 256, 2, 8, 8, None, MoEActivation.SILU
     ) == ((0,), (0,), (16, 256))
 
     tokens = torch.zeros(4, 256, dtype=torch.bfloat16)
-    prepared = kernel.prepare_finalize.prepare(
+    prepared = kernel.prepare_finalize.prepare(  # type: ignore[attr-defined]
         tokens,
         torch.ones(4, 2),
         torch.zeros(4, 2, dtype=torch.int32),
@@ -530,7 +535,7 @@ def test_nvfp4_kernel_format_passes_megakernel_weights_through():
     """The megakernel takes the canonical tensors as they are; the oracle must
     not reject or reshape them."""
     tensors = tuple(torch.arange(4.0).reshape(2, 2) + i for i in range(8))
-    converted = convert_to_nvfp4_moe_kernel_format(
+    converted = convert_to_nvfp4_moe_kernel_format(  # type: ignore[misc]
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
         SimpleNamespace(),
         *tensors,
@@ -539,32 +544,28 @@ def test_nvfp4_kernel_format_passes_megakernel_weights_through():
     assert all(out is src for out, src in zip(converted, tensors))
 
 
-def test_mxfp4_kernel_format_passes_megakernel_weights_through_on_sm107(monkeypatch):
-    """SM107 takes MXFP4 experts as stored; SM100/SM103 still get bf16."""
-    w13 = torch.zeros(2, 64, 32, dtype=torch.uint8)
-    w2 = torch.zeros(2, 64, 16, dtype=torch.uint8)
-    w13_scale = torch.full((2, 64, 2), 127, dtype=torch.uint8)
-    w2_scale = torch.full((2, 64, 1), 127, dtype=torch.uint8)
-    # E2M1 1.0 in the low nibble of the first byte, at block scale 2**1.
-    w13[0, 0, 0] = 0x02
-    w13_scale[0, 0, 0] = 128
-    tensors = (w13, w2, w13_scale, w2_scale)
-
-    def convert():
-        return convert_weight_to_mxfp4_moe_kernel_format(
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, torch.nn.Module(), *tensors
-        )
-
-    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
-    assert all(out is src for out, src in zip(convert(), tensors))
-
-    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
-    w13_out, w2_out, w13_scale_out, w2_scale_out, _, _ = convert()
-    expected_w13 = torch.zeros(2, 64, 64, dtype=torch.bfloat16)
-    expected_w13[0, 0, 0] = 2.0
-    assert torch.equal(w13_out, expected_w13)
-    assert torch.equal(w2_out, torch.zeros(2, 64, 32, dtype=torch.bfloat16))
-    assert w13_scale_out is None and w2_scale_out is None
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3), (10, 7)])
+def test_mxfp4_kernel_format_passes_megakernel_weights_through(
+    monkeypatch, capability: tuple[int, int]
+):
+    """Every FlashInfer MoE-EP kernel takes MXFP4 experts as stored."""
+    tensors = (
+        torch.zeros(2, 64, 32, dtype=torch.uint8),
+        torch.zeros(2, 64, 16, dtype=torch.uint8),
+        torch.full((2, 64, 2), 127, dtype=torch.uint8),
+        torch.full((2, 64, 1), 127, dtype=torch.uint8),
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config()
+    layer.moe_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
+    converted = convert_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        FlashInferMoeEpExperts,
+        layer,
+        *tensors,
+    )
+    assert all(out is src for out, src in zip(converted, tensors))
 
 
 def test_passthrough_all2all_backend_selects_the_pass_through_stages():
@@ -614,3 +615,56 @@ def test_megakernel_moe_backend_binds_the_all2all_backend():
     untouched = SimpleNamespace(all2all_backend="deepep_low_latency")
     bind_passthrough_all2all_backend("flashinfer_trtllm", untouched)
     assert untouched.all2all_backend == "deepep_low_latency"
+
+
+def test_mxfp4_layer_startup_binds_megakernel_buffers_on_blackwell(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    """Post-load setup hands the stored MXFP4 experts to the megakernel, then
+    points all four layer parameters at its buffers.
+
+    Real FusedMoE layer, fake megakernel adapter (it needs GPUs and NVSHMEM).
+    """
+    default_vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    bind_passthrough_all2all_backend(
+        FLASHINFER_MOE_EP_CUTEDSL, default_vllm_config.parallel_config
+    )
+    monkeypatch.setattr(fused_moe_config, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
+    names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    kernel_weights = tuple(torch.empty(1, dtype=torch.uint8) for _ in names)
+    received = []
+
+    class FakeFlashInferMoeEp:
+        def __init__(self, moe_config, weights, *args, **kwargs):
+            tensors = (weights.w13, weights.w13_scale, weights.w2, weights.w2_scale)
+            received.extend(None if t is None else t.data_ptr() for t in tensors)
+
+        def warmup(self):
+            pass
+
+        def kernel_weights(self):
+            return kernel_weights
+
+    monkeypatch.setattr(fi_experts, "FlashInferMoeEp", FakeFlashInferMoeEp)
+
+    with torch.device("cpu"):
+        layer = FusedMoEFactory(
+            num_experts=2,
+            top_k=1,
+            hidden_size=32,
+            intermediate_size=32,
+            params_dtype=torch.bfloat16,
+            quant_config=Mxfp4Config(),
+            tp_size=2,
+            dp_size=1,
+            pcp_size=1,
+            prefix="model.layers.0.mlp.experts",
+        ).routed_experts
+        stored = [getattr(layer, name).data_ptr() for name in names]
+        layer.quant_method.process_weights_after_loading(layer)
+
+    assert received == stored
+    for name, tensor in zip(names, kernel_weights):
+        assert getattr(layer, name).data_ptr() == tensor.data_ptr()

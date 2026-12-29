@@ -33,14 +33,15 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+from vllm.distributed.device_communicators.base_device_communicator import (
+    DeviceCommunicatorBase,
+)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
-    get_tp_pynccl_comm,
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -84,7 +85,7 @@ class DSparkSpeculator(DFlashSpeculator):
         self.use_confidence_head: bool = False
 
         # Set when the sequential sampling can be batch-sharded across TP.
-        self._sharded_sequential_comm: PyNcclCommunicator | None = None
+        self._sharded_sequential_comm: DeviceCommunicatorBase | None = None
 
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
@@ -106,9 +107,10 @@ class DSparkSpeculator(DFlashSpeculator):
         )
 
     def _try_enable_sharded_sequential_sampling(self) -> None:
-        tp_size = get_tp_group().world_size
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        comm = tp_group.device_communicator
         lm_head = getattr(self.model, "lm_head", None)
-        pynccl_comm = get_tp_pynccl_comm()
         reason = None
         if self.draft_logits is not None and self.draft_logits.row_mapping is None:
             reason = "the draft logits cache is replicated"
@@ -119,14 +121,14 @@ class DSparkSpeculator(DFlashSpeculator):
             )
         elif self._draft_topk is not None:
             reason = "top-k Markov sampling is not supported"
-        elif hasattr(self.model, "sample_sequential"):
+        elif not self._model_sampler_honors_row_mapping():
             reason = "the draft model fuses its own sequential sampling"
         elif not hasattr(self.model, "compute_draft_logits_local") or (
             getattr(lm_head, "tp_size", None) != tp_size
         ):
             reason = "the draft model cannot compute vocab-sharded draft logits"
-        elif pynccl_comm is None:
-            reason = "PyNCCL is unavailable"
+        elif comm is None or not comm.supports_sharded_sequential_sampling:
+            reason = "the TP communicator does not support sharded sequential sampling"
 
         if reason is not None:
             logger.info(
@@ -135,7 +137,7 @@ class DSparkSpeculator(DFlashSpeculator):
             )
             return
 
-        self._sharded_sequential_comm = pynccl_comm
+        self._sharded_sequential_comm = comm
         logger.info(
             "DSpark sequential sampling is batch-sharded across %d TP ranks.",
             tp_size,
@@ -174,8 +176,19 @@ class DSparkSpeculator(DFlashSpeculator):
         return model
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # A model's own sample_sequential kernels write the full-size cache.
-        return not hasattr(self.model, "sample_sequential")
+        return (
+            super().supports_batch_sharded_draft_logits()
+            and self._model_sampler_honors_row_mapping()
+        )
+
+    def _model_sampler_honors_row_mapping(self) -> bool:
+        """A model's own `sample_sequential` writes the full-size cache unless it
+        sets `supports_batch_sharded_draft_logits` (it then also honors
+        DraftLogitsCache.row_mapping)."""
+        sample_sequential = getattr(self.model, "sample_sequential", None)
+        return sample_sequential is None or getattr(
+            sample_sequential, "supports_batch_sharded_draft_logits", False
+        )
 
     def _sample_logits(
         self,
@@ -245,17 +258,24 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
+    def _model_sample_sequential(
+        self, num_reqs: int, head_hidden: torch.Tensor
+    ) -> bool:
+        """Run the Markov steps with the draft model's own kernels, if it has
+        them (under batch-sharded sampling, only one that
+        `_model_sampler_honors_row_mapping` accepts). It returns False, having
+        done nothing, for a step that the stock loop of the active layout must
+        run."""
+        sample_sequential = getattr(self.model, "sample_sequential", None)
+        return sample_sequential is not None and sample_sequential(
+            self, num_reqs, head_hidden
+        )
+
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return
-        # A draft model can run the Markov steps below with its own kernels.
-        # It returns False, having done nothing, for a step that the loop
-        # below must run.
-        sample_sequential = getattr(self.model, "sample_sequential", None)
-        if sample_sequential is not None and sample_sequential(
-            self, num_reqs, head_hidden
-        ):
+        if self._model_sample_sequential(num_reqs, head_hidden):
             return
 
         # Sequential Markov sampling over the backbone's output hidden states.
@@ -422,8 +442,7 @@ class DSparkSpeculator(DFlashSpeculator):
             packed = torch.cat(
                 [local_tokens, confidence.float().view(torch.int32).long()], dim=1
             )
-        gathered = packed.new_empty(tp_size * capacity, packed.shape[1])
-        self._sharded_sequential_comm.all_gather(gathered, packed.contiguous())
+        gathered = self._sharded_sequential_comm.all_gather(packed.contiguous(), dim=0)
 
         # Write the output draft tokens and confidences.
         packed = gathered[gathered_src_idxs]
@@ -502,7 +521,7 @@ class DSparkSpeculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        if self._sharded_sequential_comm is not None:
-            self._sample_sequential_sharded(num_reqs, head_hidden)
-        else:
+        if self._sharded_sequential_comm is None:
             self._sample_sequential(num_reqs, head_hidden)
+        elif not self._model_sample_sequential(num_reqs, head_hidden):
+            self._sample_sequential_sharded(num_reqs, head_hidden)

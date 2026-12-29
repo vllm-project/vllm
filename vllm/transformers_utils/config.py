@@ -179,11 +179,14 @@ class LazyConfigDict(dict):
 
 
 _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
+    alpamayo2_edge="Alpamayo2EdgeConfig",
     alpamayo2_super="Alpamayo2SuperConfig",
     bagel="BagelConfig",
     bailing_moe_v3_vl="BailingMoeV3VLConfig",
     beam="BeamConfig",
     chatglm="ChatGLMConfig",
+    cohere_asr_v2="CohereAsrV2Config",
+    cohere_dspark="CohereDSparkConfig",
     ultravbert="ColUltraVBertConfig",
     colqwen3="ColQwen3Config",
     ops_colqwen3="OpsColQwen3Config",
@@ -191,8 +194,11 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     deepseek_vl_v2="DeepseekVLV2Config",
     dory="DoryConfig",
     dots3_note="Dots3NoteConfig",
+    eka_v1="EkaV1Config",
+    ergo="ErgoConfig",
     k3_dspark="K3DSparkConfig",
     funaudiochat="FunAudioChatConfig",
+    qwen_audio_jev="QwenAudioJevConfig",
     hy_v4="HYV4Config",
     hy_v4_vl="HYV4VLConfig",
     hy_v4_flash="HYV4FlashConfig",
@@ -216,9 +222,12 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     lfm3_vl="Lfm3VlConfig",
     nemotron_labs_diffusion="NemotronLabsDiffusionConfig",
     midashenglm="MiDashengLMConfig",
+    minicpm5_moe="MiniCPM5MoEConfig",
     minimax_m3_vl="MiniMaxM3VLConfig",  # Upstream class, hub code uses old schema
     minimax_m3_mtp="MiniMaxM3MTPConfig",
     ming_v3_asr="MingV3ASRConfig",
+    mistral_contrastive="MistralContrastiveConfig",
+    molmo3="Molmo3Config",
     moondream3="Moondream3Config",
     nemo_speechlm="Nemotron3_5TranscribeConfig",
     eagle="EAGLEConfig",
@@ -247,6 +256,15 @@ _SPECULATIVE_DECODING_CONFIGS: set[str] = {"eagle", "speculators"}
 _ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
     "LongcatFlashForCausalLM": "longcat_flash",
     "LongcatFlashNgramForCausalLM": "longcat_flash",
+}
+
+# (model type, saved architecture) -> published architecture. Transformers builds these
+# model types with another model's class and saves that class's name, for which vLLM
+# would pick the other model's native class.
+_SHARED_CLASS_ARCHITECTURES: dict[tuple[str, str], str] = {
+    ("param2moe", "Glm4MoeForCausalLM"): "Param2MoEForCausalLM",
+    ("sarvam_mla", "DeepseekV3ForCausalLM"): "SarvamMLAForCausalLM",
+    ("sarvam_moe", "Glm4MoeForCausalLM"): "SarvamMoEForCausalLM",
 }
 
 # Checkpoints whose served model is nested in `thinker_config`
@@ -441,6 +459,18 @@ class HFConfigParser(ConfigParserBase):
             }
             kwargs.setdefault("name_or_path", str(model))
             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
+        elif model_type == "qwen4_moe":
+            from transformers import Qwen4ExpConfig
+
+            # Temporary adapter until Transformers supports qwen4_moe configs.
+            for section in ("text", "vision"):
+                if f"{section}_config" in config_dict:
+                    config_dict[f"{section}_config"]["model_type"] = (
+                        f"qwen4_exp_{section}"
+                    )
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
         elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
             thinker_config = config_dict.pop("thinker_config")
             kwargs.setdefault("name_or_path", str(model))
@@ -1028,7 +1058,8 @@ def get_config(
         f"Error parsing config for {model}",
     )
 
-    # Architecture mapping for models without explicit architectures field
+    # Architecture mapping for models without explicit architectures field, or with
+    # the name of a class that Transformers shares between models
     if not config.architectures:
         if config.model_type not in MODEL_MAPPING_NAMES:
             logger.warning(
@@ -1039,6 +1070,10 @@ def get_config(
         else:
             model_type = MODEL_MAPPING_NAMES[config.model_type]
             config.update({"architectures": [model_type]})
+    elif architecture := _SHARED_CLASS_ARCHITECTURES.get(
+        (config.model_type, config.architectures[0])
+    ):
+        config.update({"architectures": [architecture]})
 
     # ModelOpt 0.31.0 and after saves the quantization config in the model
     # config file.

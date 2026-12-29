@@ -2,9 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
+from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
 
@@ -18,11 +23,25 @@ class DSpineSpeculator(DFlash2Speculator):
         _maybe_override_dspine_config(draft_config)
         super().__init__(vllm_config, device)
 
+    def load_draft_model(
+        self, target_model: nn.Module, target_attn_layer_names: set[str]
+    ) -> nn.Module:
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        # The transition scores gather rows of the lm_head weight.
+        if not isinstance(
+            model.lm_head.quant_method,
+            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+        ):
+            raise ValueError("DSpine needs an unquantized lm_head.")
+        return model
+
     def _prepare_candidates(self, model_output, num_reqs):
         hidden_states, final_pre_injection = model_output
         num_sample = num_reqs * self.num_speculative_steps
         sample_indices = self.sample_indices[:num_sample]
-        candidate_ids, _ = self.model.compute_candidates(hidden_states[sample_indices])
+        candidate_ids, _ = self.model.compute_candidates(
+            self.to_head_dtype(hidden_states[sample_indices])
+        )
         final_pre_injection = final_pre_injection[sample_indices].view(
             num_reqs, self.num_speculative_steps, -1
         )

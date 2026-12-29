@@ -4,6 +4,7 @@
 mod client;
 mod coordinator;
 mod error;
+pub mod kv_events;
 mod metrics;
 pub mod mock_engine;
 mod prompt_block_hasher;
@@ -15,9 +16,10 @@ mod transport;
 
 pub use client::{
     AbortCause, CoordinatorMode, EngineCoreClient, EngineCoreClientConfig, EngineCoreOutputStream,
-    EngineCoreStreamDelivery, EngineCoreStreamOutput, RequestObserver, TransportMode,
+    EngineCoreStreamDelivery, EngineCoreStreamOutput, NotReady, RequestObserver, TransportMode,
 };
 pub use error::{Error, Result};
+pub use metrics::EngineLoadReport;
 pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId};
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -12,8 +13,9 @@ use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _, ChatBackend, ChatEvent,
     ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatRole,
     ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    DynChatRenderer, FinishReason, GenerationPromptMode, NewChatOutputProcessorOptions,
-    ParserSelection, RenderedPrompt, ResolvedParsers, ResolvedToolContext, SamplingParams,
+    DynChatRenderer, FinishReason, GenerationPromptMode, ModelRegistry,
+    NewChatOutputProcessorOptions, OperatorRole, ParserSelection, RenderedPrompt, ResolvedParsers,
+    ResolvedToolContext, SamplingParams, register_builtin_models,
 };
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
@@ -26,7 +28,7 @@ use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_prompt_token_ids, spawn_mock_engine_task,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
-use vllm_llm::EngineCoreLlm;
+use vllm_llm::{EngineCoreLlm, MmInputFormat};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob, Prompt,
@@ -39,6 +41,13 @@ use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
 const SPECIAL_STOP_TOKEN_ID: u32 = 256;
 const UNKNOWN_DECODE_TOKEN_ID: u32 = 10_000;
+
+/// The registry with the model families built into `vllm-chat`.
+fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    registry
+}
 
 fn request_output(
     request_id: &str,
@@ -247,6 +256,7 @@ fn resolve_parsers(
         Arc::clone(tokenizer),
         &tool_call_parser,
         &reasoning_parser,
+        &builtin_registry(),
     )
     .unwrap()
 }
@@ -294,8 +304,8 @@ impl ChatRenderer for FakeChatBackend {
         }
 
         let mut prompt = String::new();
-        if !request.tools().is_empty() {
-            let names = request.tools().iter().map(|tool| tool.name.as_str());
+        if !request.listed_tools().is_empty() {
+            let names = request.listed_tools().iter().map(|tool| tool.name.as_str());
             prompt.push_str(&format!("tools: {}\n", names.collect::<Vec<_>>().join(",")));
         }
         for message in &request.messages {
@@ -431,6 +441,7 @@ async fn chat_streams_text_events() {
         ChatEvent::Start {
             prompt_token_ids,
             prompt_logprobs: None,
+            ..
         } => {
             assert_eq!(
                 prompt_token_ids.len(),
@@ -444,25 +455,27 @@ async fn chat_streams_text_events() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "H".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "i".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -471,6 +484,7 @@ async fn chat_streams_text_events() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "Hi".to_string(),
+                phase: None,
             },
         }
     );
@@ -542,27 +556,28 @@ async fn chat_stream_waits_for_complete_utf8_before_emitting() {
 
     let mut stream = chat.chat(sample_request("chat-utf8")).await.unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         next_semantic(&mut stream).await,
         Some(Ok(ChatEvent::Start {
             prompt_logprobs: None,
             ..
         }))
-    ));
+    );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "你".to_string(),
-            token_count: None,
+            token_count: 3,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -571,6 +586,7 @@ async fn chat_stream_waits_for_complete_utf8_before_emitting() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "你".to_string(),
+                phase: None,
             },
         }
     );
@@ -629,27 +645,28 @@ async fn chat_stream_flushes_held_text_on_finish() {
 
     let mut stream = chat.chat(sample_request("chat-final-flush")).await.unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         next_semantic(&mut stream).await,
         Some(Ok(ChatEvent::Start {
             prompt_logprobs: None,
             ..
         }))
-    ));
+    );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "ok st".to_string(),
-            token_count: None,
+            token_count: 5,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -658,6 +675,7 @@ async fn chat_stream_flushes_held_text_on_finish() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "ok st".to_string(),
+                phase: None,
             },
         }
     );
@@ -687,10 +705,7 @@ fn chat_request_rejects_conflicting_generation_modes() {
     request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
     let error = request.validate().unwrap_err();
 
-    assert!(matches!(
-        error,
-        vllm_chat::Error::InvalidContinueFinalMessage { .. }
-    ));
+    assert_matches!(error, vllm_chat::Error::InvalidContinueFinalMessage { .. });
 }
 
 #[test]
@@ -707,7 +722,7 @@ fn backend_requires_a_template() {
     let request = sample_request("chat-3");
     let backend = FakeChatBackend::without_template();
     let error = backend.chat_renderer().render(&request).unwrap_err();
-    assert!(matches!(error, vllm_chat::Error::MissingChatTemplate));
+    assert_matches!(error, vllm_chat::Error::MissingChatTemplate);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -751,13 +766,13 @@ async fn chat_stream_reports_decode_failure_as_error_event() {
 
     let mut stream = chat.chat(sample_request("chat-4")).await.unwrap();
     assert_eq!(stream.request_id(), "chat-4");
-    assert!(matches!(
+    assert_matches!(
         next_semantic(&mut stream).await,
         Some(Ok(ChatEvent::Start {
             prompt_logprobs: None,
             ..
         }))
-    ));
+    );
 
     match timeout(Duration::from_secs(2), stream.next()).await.unwrap() {
         Some(Err(vllm_chat::Error::Text(vllm_text::Error::Tokenizer(message)))) => {
@@ -817,27 +832,28 @@ async fn chat_stream_preserves_terminal_stop_token_when_requested() {
     request.decode_options.include_stop_str_in_output = true;
     let mut stream = chat.chat(request).await.unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         next_semantic(&mut stream).await,
         Some(Ok(ChatEvent::Start {
             prompt_logprobs: None,
             ..
         }))
-    ));
+    );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "Hi!".to_string(),
-            token_count: None,
+            token_count: 3,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -846,6 +862,7 @@ async fn chat_stream_preserves_terminal_stop_token_when_requested() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "Hi!".to_string(),
+                phase: None,
             },
         }
     );
@@ -915,13 +932,13 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
 
     let mut stream = chat.chat(sample_request("chat-reasoning")).await.unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         next_semantic(&mut stream).await,
         Some(Ok(ChatEvent::Start {
             prompt_logprobs: None,
             ..
         }))
-    ));
+    );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
@@ -935,7 +952,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 0,
             kind: AssistantBlockKind::Reasoning,
             delta: "reason ".to_string(),
-            token_count: Some(7),
+            token_count: 7,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -944,7 +962,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 0,
             kind: AssistantBlockKind::Reasoning,
             delta: "more".to_string(),
-            token_count: Some(4),
+            token_count: 4,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -960,16 +979,17 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 1,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 1,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "answer".to_string(),
-            token_count: None,
+            token_count: 6,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -978,6 +998,7 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 1,
             block: AssistantContentBlock::Text {
                 text: "answer".to_string(),
+                phase: None,
             },
         }
     );
@@ -1404,6 +1425,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         ChatEvent::Start {
             prompt_token_ids,
             prompt_logprobs,
+            ..
         } => {
             assert_eq!(
                 prompt_token_ids.len(),
@@ -1415,20 +1437,11 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
                 Some(DecodedPromptLogprobs {
                     first_token_id: b's' as u32,
                     first_token: "s".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![
-                            DecodedTokenLogprob {
-                                token_id: b'i' as u32,
-                                token: "i".to_string(),
-                                logprob: -0.3,
-                                rank: 1,
-                            },
-                            DecodedTokenLogprob {
-                                token_id: b'!' as u32,
-                                token: "!".to_string(),
-                                logprob: -0.4,
-                                rank: 1,
-                            },
+                            DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.3, 1),
+                            DecodedTokenLogprob::from_text(b'!' as u32, "!", -0.4, 1),
                         ],
                     }],
                 })
@@ -1440,16 +1453,17 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "H".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -1458,18 +1472,8 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
             logprobs: Some(DecodedLogprobs {
                 positions: vec![DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'H' as u32,
-                            token: "H".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'h' as u32,
-                            token: "h".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'H' as u32, "H", -0.1, 1),
+                        DecodedTokenLogprob::from_text(b'h' as u32, "h", -0.2, 1),
                     ],
                 }],
             }),
@@ -1493,20 +1497,11 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         Some(DecodedPromptLogprobs {
             first_token_id: b's' as u32,
             first_token: "s".to_string(),
+            detokenized: true,
             scored_positions: vec![DecodedPositionLogprobs {
                 entries: vec![
-                    DecodedTokenLogprob {
-                        token_id: b'i' as u32,
-                        token: "i".to_string(),
-                        logprob: -0.3,
-                        rank: 1,
-                    },
-                    DecodedTokenLogprob {
-                        token_id: b'!' as u32,
-                        token: "!".to_string(),
-                        logprob: -0.4,
-                        rank: 1,
-                    },
+                    DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.3, 1),
+                    DecodedTokenLogprob::from_text(b'!' as u32, "!", -0.4, 1),
                 ],
             }],
         })
@@ -1517,34 +1512,14 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
             positions: vec![
                 DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'H' as u32,
-                            token: "H".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'h' as u32,
-                            token: "h".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'H' as u32, "H", -0.1, 1),
+                        DecodedTokenLogprob::from_text(b'h' as u32, "h", -0.2, 1),
                     ],
                 },
                 DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'i' as u32,
-                            token: "i".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'I' as u32,
-                            token: "I".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.1, 1),
+                        DecodedTokenLogprob::from_text(b'I' as u32, "I", -0.2, 1),
                     ],
                 },
             ],
@@ -1585,10 +1560,7 @@ async fn chat_rejects_tool_requests_when_tool_parser_is_disabled() {
         Err(error) => error,
     };
 
-    assert!(matches!(
-        error,
-        vllm_chat::Error::ParserDisabled { kind: "tool" }
-    ));
+    assert_matches!(error, vllm_chat::Error::ParserDisabled { kind: "tool" });
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -1608,7 +1580,11 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
         let mut request = sample_request("exclude-tools");
         request.messages.insert(
             0,
-            ChatMessage::developer("Dynamic tools.", Some(vec![tool("lookup")])),
+            ChatMessage::tool_declaration_with_text(
+                vec![tool("lookup")],
+                OperatorRole::Developer,
+                "Dynamic tools.",
+            ),
         );
         request.tool_context = ResolvedToolContext::new(
             &request.messages,
@@ -1617,8 +1593,12 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
             true,
         )
         .unwrap();
-        let processor = ChatRequestProcessor::new(Arc::new(FakeChatBackend::new()), None, None)
-            .with_exclude_tools_when_tool_choice_none(exclude);
+        let processor = ChatRequestProcessor::new(
+            Arc::new(FakeChatBackend::new()),
+            MmInputFormat::for_test(),
+            None,
+        )
+        .with_exclude_tools_when_tool_choice_none(exclude);
         let text_request = processor.prepare_for_tokenization(request).await.unwrap();
         let Prompt::Text(prompt) = text_request.prompt else {
             panic!("expected a text prompt");

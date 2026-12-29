@@ -5,9 +5,6 @@
 import vllm.envs as envs
 from vllm.config import VllmConfig
 
-# Smallest step that shards the iHC rows; shorter ones keep them replicated.
-IHC_SP_MIN_TOKENS = 1024
-
 
 def ihc_sequence_parallel_enabled(vllm_config: VllmConfig, supported: bool) -> bool:
     """Whether the iHC rows may be sharded across TP ranks."""

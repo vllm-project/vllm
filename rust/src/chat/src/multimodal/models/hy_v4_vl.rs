@@ -66,9 +66,19 @@ use llm_multimodal::{
 };
 
 use self::processor::{HyV4VLImageProcessor, HyV4VLVideoProcessor, HyV4VisionParams};
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
 mod sampling;
+
+/// Python's `round`: a value within 1e-9 of a half goes to the even neighbour.
+fn round_half_to_even(x: f64) -> f64 {
+    let rounded = x.round();
+    if (x - x.floor() - 0.5).abs() < 1e-9 && rounded as i64 % 2 != 0 {
+        return rounded - 1.0;
+    }
+    rounded
+}
 
 pub(super) struct Hy4VLSpec;
 
@@ -151,7 +161,7 @@ impl Hy4VLSpec {
             Some(ModelSpecificValue::IntTensor { data, shape })
                 if shape.len() == 2 && shape[1] == 3 && data.len() == shape[0] * 3 =>
             {
-                Ok(data.chunks_exact(3).map(|row| [row[0], row[1], row[2]]).collect())
+                Ok(data.as_chunks().0.to_vec())
             }
             _ => Err(ModelRegistryError::InvalidPreprocessedField {
                 field: key.to_string(),
@@ -657,6 +667,7 @@ impl ModelProcessorSpec for Hy4VLSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use image::{DynamicImage, Rgb, RgbImage};
@@ -674,7 +685,7 @@ mod tests {
         MultimodalModelContext, MultimodalModelInfo, ResolvedMultimodalSpec, TokenizerResolver,
         item,
     };
-    use super::super::{lookup_spec, test_helpers::*};
+    use super::super::test_helpers::*;
     use super::*;
 
     fn test_metadata<'a>(tokenizer: &'a dyn Tokenizer, config: &'a Value) -> ModelMetadata<'a> {
@@ -784,13 +795,13 @@ mod tests {
             spec.placeholder_token_id_for(&metadata, Modality::Video).unwrap(),
             120124
         );
-        assert!(matches!(
+        assert_matches!(
             spec.placeholder_token_for(&metadata, Modality::Audio),
             Err(ModelRegistryError::UnsupportedModality {
                 spec: "hy_v4_vl",
                 ..
             })
-        ));
+        );
 
         // Without the structural tokens in the vocabulary, the markers fall
         // back to the plain-text reference markers.
@@ -961,6 +972,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30, 42],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1015,6 +1027,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1071,6 +1084,7 @@ mod tests {
                     source_fps: 24.0,
                     frame_indices: vec![0, 12],
                 }),
+                ..Default::default()
             },
             MediaItemInfo::default(),
         ];
@@ -1155,6 +1169,7 @@ mod tests {
         ] {
             let media = [MediaItemInfo {
                 video_sampling: Some(sampling),
+                ..Default::default()
             }];
             let replacements = Hy4VLSpec
                 .prompt_replacements_with_media(
@@ -1187,10 +1202,10 @@ mod tests {
 
         // Missing grid.
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &base(), Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_grid_thw"
-        ));
+        );
 
         // Missing timestamps.
         let preprocessed = base().with_extra(
@@ -1198,18 +1213,18 @@ mod tests {
             ModelSpecificValue::int_2d(vec![1, 4, 4], 1, 3),
         );
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_timestamps"
-        ));
+        );
 
         // Fewer timestamps than merged frames.
         let preprocessed = preprocessed.with_extra("video_timestamps", timestamps_1d(&[]));
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_timestamps"
-        ));
+        );
 
         // A feature count that does not divide into whole frames.
         let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[5])
@@ -1219,10 +1234,10 @@ mod tests {
             )
             .with_extra("video_timestamps", timestamps_1d(&[0.0, 1.0]));
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_grid_thw"
-        ));
+        );
     }
 
     #[test]
@@ -1287,11 +1302,9 @@ mod tests {
     fn hy4_spec_builds_image_and_video_processors() {
         let config = hy4_config();
         for modality in [Modality::Image, Modality::Video] {
-            assert!(
-                Hy4VLSpec
-                    .vision_processor(&config, &PreProcessorConfig::default(), modality)
-                    .is_ok()
-            );
+            Hy4VLSpec
+                .vision_processor(&config, &PreProcessorConfig::default(), modality)
+                .unwrap();
         }
         assert!(matches!(
             Hy4VLSpec.vision_processor(&config, &PreProcessorConfig::default(), Modality::Audio),
@@ -1340,16 +1353,14 @@ mod tests {
             ));
             let preprocessor =
                 PreProcessorConfig::from_value(json!({"temporal_patch_size": 2})).unwrap();
-            assert!(Hy4VLSpec.vision_processor(&config, &preprocessor, modality).is_ok());
+            Hy4VLSpec.vision_processor(&config, &preprocessor, modality).unwrap();
         }
 
         // An absent vision_config skips the check entirely.
         let config = hy4_config();
-        assert!(
-            Hy4VLSpec
-                .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
-                .is_ok()
-        );
+        Hy4VLSpec
+            .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
+            .unwrap();
     }
 
     /// The reference reads `use_image_newline_token` / `cat_extra_token` from
@@ -1441,7 +1452,6 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            vec![None, None],
             ModelDtype::Float32,
         )
         .unwrap();
@@ -1456,14 +1466,14 @@ mod tests {
             assert_eq!(tensor.shape, vec![rows, 768]);
 
             let grid = &item.data["image_grid_thw"];
-            assert!(matches!(&grid.field, MmField::Batched(_)));
+            assert_matches!(&grid.field, MmField::Batched(_));
             let Some(MmKwargValue::Tensor(tensor)) = &grid.data else {
                 panic!("image_grid_thw must be a tensor");
             };
             assert_eq!(tensor.shape, vec![3]);
 
             let counts = &item.data["image_patch_counts"];
-            assert!(matches!(&counts.field, MmField::Batched(_)));
+            assert_matches!(&counts.field, MmField::Batched(_));
         }
         let Some(MmKwargValue::Tensor(tensor)) = &items[1].data["image_grid_thw"].data else {
             panic!("image_grid_thw must be a tensor");
@@ -1487,7 +1497,9 @@ mod tests {
             config: hy4_config(),
             tokenizer: TokenizerResolver(Arc::new(WireTestTokenizer::new())),
         };
-        let model_spec = context.resolve_model_spec().expect("hy_v4_vl spec should resolve");
+        let registry = crate::multimodal::models::test_helpers::builtin();
+        let model_spec =
+            context.resolve_model_spec(&registry).expect("hy_v4_vl spec should resolve");
         let info = MultimodalModelInfo::from_loaded(
             context,
             model_spec,
@@ -1495,6 +1507,8 @@ mod tests {
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
+            &Default::default(),
+            &registry,
         )
         .unwrap()
         .expect("hy_v4_vl multimodal support should resolve");
@@ -1509,17 +1523,23 @@ mod tests {
                 2.0,
             ))
         };
-        let prepared = info
-            .prepare_videos(
-                vec![clip(2, "two"), clip(5, "five")],
-                vec![None, None],
-                ModelDtype::Float32,
-            )
-            .await
-            .unwrap();
+        let support = info.video.as_ref().unwrap();
+        let mut items = Vec::new();
+        for (frames, hash) in [(2usize, "two"), (5, "five")] {
+            let (_, item) = info
+                .preprocess_video_item(
+                    support,
+                    clip(frames, hash),
+                    format!("content:{hash}"),
+                    ModelDtype::Float32,
+                )
+                .await
+                .unwrap();
+            items.push(item);
+        }
 
-        assert_eq!(prepared.items.len(), 2);
-        for (item, (frames, stamps)) in prepared.items.iter().zip([
+        assert_eq!(items.len(), 2);
+        for (item, (frames, stamps)) in items.iter().zip([
             (2usize, &[0.0_f32, 0.5][..]),
             (5, &[0.0, 0.5, 1.0, 1.5, 2.0][..]),
         ]) {
@@ -1538,9 +1558,9 @@ mod tests {
             );
 
             let timestamp_counts = &item.data["video_timestamp_counts"];
-            assert!(matches!(&timestamp_counts.field, MmField::Batched(_)));
+            assert_matches!(&timestamp_counts.field, MmField::Batched(_));
             let patch_counts = &item.data["video_patch_counts"];
-            assert!(matches!(&patch_counts.field, MmField::Batched(_)));
+            assert_matches!(&patch_counts.field, MmField::Batched(_));
         }
     }
 }

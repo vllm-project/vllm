@@ -5,7 +5,10 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    sliding_window_layer,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
@@ -337,6 +340,88 @@ def test_cross_tp_store_load(form):
         assert _store_all(mappings, pages, canonical_size) == reference
 
 
+def _sliding_window_mappings(
+    tp: int, rank: int, total_heads: int, hybrid: bool
+) -> dict[str, CanonicalPageMapping]:
+    local_heads = total_heads // tp
+    swa_layer = sliding_window_layer(
+        block_size=4,
+        num_kv_heads=local_heads,
+        head_size=64,
+        dtype=torch.int8,
+        sliding_window=16,
+    )
+    groups = [make_kv_cache_group(["swa_layer"], swa_layer)]
+    if hybrid:
+        groups.append(
+            make_kv_cache_group(["full_layer"], _full_spec(num_kv_heads=local_heads))
+        )
+    config = _vllm_config(tp=tp, total_kv_heads=total_heads)
+    config.parallel_config.rank = rank
+    caches = {
+        name: _split_nhd_cache(spec)
+        for group in groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    mappings = derive_canonical_mappings(config, _kv_cache_config(groups), caches)
+    assert mappings.keys() == caches.keys()
+    assert all(mapping.parallelism_agnostic for mapping in mappings.values())
+    return mappings
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "writer_tp,reader_tp", [(1, 2), (2, 1)], ids=["tp1-to-tp2", "tp2-to-tp1"]
+)
+@pytest.mark.parametrize("hybrid", [False, True], ids=["swa-only", "full+swa"])
+def test_sliding_window_cross_tp_store_load(
+    writer_tp: int, reader_tp: int, hybrid: bool
+) -> None:
+    """Reconstruct SWA KV across TP sizes against independent head slices."""
+    total_heads = 8
+    layer_names = ["full_layer", "swa_layer"] if hybrid else ["swa_layer"]
+    generator = torch.Generator().manual_seed(0)
+    references = {
+        name: torch.randint(
+            -128,
+            128,
+            (2, 4, total_heads, 64),
+            dtype=torch.int8,
+            device="cpu",
+            generator=generator,
+        )
+        for name in layer_names
+    }
+    writer_mappings = [
+        _sliding_window_mappings(writer_tp, rank, total_heads, hybrid)
+        for rank in range(writer_tp)
+    ]
+    reader_mappings = [
+        _sliding_window_mappings(reader_tp, rank, total_heads, hybrid)
+        for rank in range(reader_tp)
+    ]
+    for layer_name, reference in references.items():
+        expected_full = reference.numpy().tobytes()
+        pages = [page.numpy().tobytes() for page in reference.chunk(writer_tp, dim=2)]
+        stored = _store_all(
+            mappings=[m[layer_name] for m in writer_mappings],
+            pages=pages,
+            size=len(expected_full),
+        )
+        assert stored == expected_full, (
+            f"Store mismatch: layer={layer_name}, TP{writer_tp}->TP{reader_tp}"
+        )
+
+        expected_pages = reference.chunk(reader_tp, dim=2)
+        for rank, mappings in enumerate(reader_mappings):
+            loaded = _load_one(mappings[layer_name], stored)
+            expected = expected_pages[rank].numpy().tobytes()
+            assert loaded == expected, (
+                f"Load mismatch: layer={layer_name}, "
+                f"rank={rank}, TP{writer_tp}->TP{reader_tp}"
+            )
+
+
 def _reference_page(form, tokens, heads, head_size) -> bytes:
     """Serialize logical K/V, token, head, and dimension coordinates."""
     if form.endswith("nhd"):
@@ -456,6 +541,60 @@ def test_fail_closed_cases():
     assert _try_mapping(spec, swapped, _ctx(0, tp=4)) is None
     # Non-attention specs
     assert _try_mapping(KVCacheSpec(block_size=4), None, _ctx(0, tp=4, total=8)) is None
+    # Split K/V head-slot layouts (e.g. B12x with num_head_slots=2) match
+    # packed HND's 4D shape (B, 2, N, 2*D) whenever num_kv_heads == 2, even
+    # though dim 1 indexes K vs V planes rather than KV heads.
+    split_slot_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+        state_content_bytes=2 * 64,
+    )
+    split_slot_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 64, dtype=torch.int8)
+    assert (
+        _try_mapping(split_slot_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    # Custom num_head_slots alone (with default state_content_bytes=None) must
+    # also fail closed.
+    slot_only_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+    )
+    assert (
+        _try_mapping(slot_only_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    # Custom packed state_content_bytes must also fail closed.
+    custom_content_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        state_content_bytes=2 * 64,
+    )
+    assert (
+        _try_mapping(custom_content_spec, _packed_hnd_cache(spec), _ctx(0, tp=4))
+        is None
+    )
+    # Asymmetric K/V head sizes (e.g. MiMo-V2-Flash with K=192, V=128) must
+    # also fail closed.
+    asym_kv_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=128,
+        dtype=torch.int8,
+    )
+    asym_kv_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
+    assert _try_mapping(asym_kv_spec, asym_kv_cache, _ctx(0, tp=4, total=8)) is None
+    asym_kv_packed_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 192, dtype=torch.int8)
+    assert (
+        _try_mapping(asym_kv_spec, asym_kv_packed_cache, _ctx(0, tp=4, total=8)) is None
+    )
 
 
 def test_opaque_fallback_places_page_whole():
@@ -475,7 +614,7 @@ def test_opaque_fallback_places_page_whole():
 def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config = MagicMock()
     config.parallel_config.tensor_parallel_size = tp
-    config.parallel_config.decode_context_parallel_size = dcp
+    config.parallel_config.max_dcp_size = dcp
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.cp_kv_cache_interleave_size = interleave
     config.parallel_config.world_size = pp * tp * pcp
@@ -532,3 +671,39 @@ def test_derive_refuses_foreign_worker_groups():
         )
         == {}
     )
+
+
+def test_mla_validates_tensor_view_shape_and_strides():
+    """Packed and kernel-block-split unpadded MLA views certify, while
+    non-contiguous or list views fail closed."""
+    spec = _mla_spec()
+    page = spec.real_page_size_bytes
+    packed_buf = torch.zeros(NUM_BLOCKS * 2 * page, dtype=torch.int8)
+    packed_view = packed_buf.as_strided(
+        (NUM_BLOCKS, 1, spec.block_size, spec.head_size),
+        (2 * page, page, spec.head_size, 1),
+    )
+    mapping = _try_mapping(spec, packed_view, _ctx(0, tp=2))
+    assert mapping is not None
+    assert mapping.parallelism_agnostic
+    assert mapping.canonical_page_size_bytes == page
+
+    # Contiguous kernel-block-split unpadded pages stay one contiguous span.
+    split_view = torch.zeros(
+        NUM_BLOCKS * 2, 1, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )
+    split_mapping = _try_mapping(spec, split_view, _ctx(0, tp=2))
+    assert split_mapping == mapping
+
+    # Non-contiguous split kernel blocks (stride gap between kernel blocks) fail closed.
+    split_gapped = torch.zeros(
+        NUM_BLOCKS * 2, 2, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )[:, :1]
+    assert _try_mapping(spec, split_gapped, _ctx(0, tp=2)) is None
+
+    # Non-contiguous inner token stride or list views fail closed.
+    gapped = torch.zeros(
+        NUM_BLOCKS, 1, spec.block_size, spec.head_size * 2, dtype=torch.int8
+    )[:, :, :, : spec.head_size]
+    assert _try_mapping(spec, gapped, _ctx(0, tp=2)) is None
+    assert _try_mapping(spec, [packed_view], _ctx(0, tp=2)) is None
