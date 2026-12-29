@@ -10,6 +10,7 @@ import anyio
 import numpy as np
 import pybase64
 import pytest
+import pytest_asyncio
 import torch
 from transformers import BertConfig, BertTokenizerFast
 
@@ -34,6 +35,7 @@ from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.exceptions import GenerationError
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.params import ChatParams
 from vllm.tokenizers.hf import get_cached_tokenizer
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -115,19 +117,26 @@ async def test_pooling_bytes_stream_without_worker_thread(
         assert "metadata" not in response.headers
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["cancel", "replace", "replace_and_cancel"])
-async def test_interrupted_byte_batch_releases_next_batch(tmp_path, action):
+@pytest_asyncio.fixture
+async def blocking_byte_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT", "0.5")
     loop = asyncio.get_running_loop()
     started, release = asyncio.Event(), Event()
     rendered = []
 
+    def block():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=15)
+
     class BlockingTokenizer(BertTokenizerFast):
+        def apply_chat_template(self, *args, **kwargs):
+            block()
+            return [0]
+
         def __call__(self, text, *args, **kwargs):
             rendered.append(text)
             if text == "blocked":
-                loop.call_soon_threadsafe(started.set)
-                assert release.wait(timeout=15)
+                block()
             return super().__call__(text, *args, **kwargs)
 
     BertConfig(architectures=["BertModel"]).save_pretrained(tmp_path)
@@ -143,31 +152,92 @@ async def test_interrupted_byte_batch_releases_next_batch(tmp_path, action):
         request_logger=None,
     )
 
-    def request(texts):
-        return EmbeddingCompletionRequest(
-            model="model", input=texts, encoding_format="bytes"
+    tasks = []
+
+    def start(coro):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    def batch(*texts):
+        request = EmbeddingCompletionRequest(
+            model="model", input=list(texts), encoding_format="bytes"
+        )
+        return start(serving(request))
+
+    def chat():
+        return start(
+            renderer.render_messages_async(
+                [{"role": "user", "content": "hello"}],
+                ChatParams(chat_template="{{ messages[0].content }}"),
+            )
         )
 
-    batch = asyncio.create_task(serving(request(["blocked", "skipped"])))
     try:
-        await asyncio.wait_for(started.wait(), timeout=5)
-        if action != "cancel":
-            renderer._replace_executor()
-        if action != "replace":
-            batch.cancel()
-        error = GenerationError if action == "replace" else asyncio.CancelledError
-        with pytest.raises(error):
-            await asyncio.wait_for(batch, timeout=5)
-        if action == "cancel":
-            release.set()
-        response = await asyncio.wait_for(serving(request(["one", "two"])), timeout=5)
-        assert response.status_code == 200
-        assert rendered == ["blocked", "one", "two"]
+        yield SimpleNamespace(
+            renderer=renderer,
+            batch=batch,
+            chat=chat,
+            started=started,
+            release=release,
+            rendered=rendered,
+        )
     finally:
         release.set()
-        batch.cancel()
-        await asyncio.gather(batch, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cancel", "replace", "replace_and_cancel"])
+async def test_interrupted_byte_batch_releases_next_batch(blocking_byte_server, action):
+    server = blocking_byte_server
+    batch = server.batch("blocked", "skipped")
+    await asyncio.wait_for(server.started.wait(), timeout=5)
+    if action != "cancel":
+        server.renderer._replace_executor()
+    if action != "replace":
+        batch.cancel()
+    error = GenerationError if action == "replace" else asyncio.CancelledError
+    with pytest.raises(error):
+        await asyncio.wait_for(batch, timeout=5)
+    if action == "cancel":
+        server.release.set()
+    response = await asyncio.wait_for(server.batch("one", "two"), timeout=5)
+    assert response.status_code == 200
+    assert server.rendered == ["blocked", "one", "two"]
+
+
+@pytest.mark.asyncio
+async def test_queued_chat_timeout_preserves_running_byte_batch(blocking_byte_server):
+    server = blocking_byte_server
+    batch = server.batch("blocked", "last")
+    await asyncio.wait_for(server.started.wait(), 5)
+    with pytest.raises(TimeoutError) as exc:
+        await server.chat()
+
+    # The worker could be stuck. Subsequent batches must not wait for it.
+    assert (await asyncio.wait_for(server.batch("one", "two"), 5)).status_code == 200
+    server.release.set()
+    assert (await asyncio.wait_for(batch, 5)).status_code == 200
+    assert server.rendered == ["blocked", "one", "two", "last"]
+    assert "queue" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_running_chat_timeout_releases_queued_byte_batch(blocking_byte_server):
+    server = blocking_byte_server
+    chat = server.chat()
+    await asyncio.wait_for(server.started.wait(), 5)
+    batch = server.batch("queued", "skipped")
+    with pytest.raises(TimeoutError, match="rendering timed out"):
+        await chat
+    with pytest.raises(GenerationError, match="pool replaced"):
+        await asyncio.wait_for(batch, 5)
+    assert (await asyncio.wait_for(server.batch("one", "two"), 5)).status_code == 200
+    assert server.rendered == ["one", "two"]
 
 
 @pytest.mark.parametrize("encoding_format", ["float", "base64"])

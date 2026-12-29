@@ -155,14 +155,17 @@ class PoolingBaseServing(ABC, BaseServing):
             # Limit outstanding byte batch submissions per serving instance.
             cancelled = Event()
 
-            async with self._byte_render_lock:
-                try:
-                    ctx.engine_inputs = await self._executor.run_until_replaced(
-                        io_processor.render_batch, requests, budgets, cancelled
-                    )
-                except (asyncio.CancelledError, GenerationError):
-                    cancelled.set()
-                    raise
+            try:
+                ctx.engine_inputs = await self._executor.run_batch(
+                    self._byte_render_lock,
+                    io_processor.render_batch,
+                    requests,
+                    budgets,
+                    cancelled,
+                )
+            except (asyncio.CancelledError, GenerationError):
+                cancelled.set()
+                raise
             return
 
         ctx.engine_inputs = await asyncio.gather(
