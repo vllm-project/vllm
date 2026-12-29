@@ -150,9 +150,6 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
         num_blocks = 1 if self.repeated_layer else self.num_mtp_layers
         share_indices = bool(getattr(config, "index_share_for_mtp_iteration", False))
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        self.mask_unread = num_blocks == 1 and _supports_expert_overlap(
-            vllm_config.parallel_config, draft_mask=True
-        )
         if share_indices and dcp_size > 1:
             raise ValueError(
                 "Nemotron Shortcut MTP index sharing requires "
@@ -187,6 +184,10 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 for i in range(num_blocks)
             }
         )
+        if num_blocks == 1 and _supports_expert_overlap(
+            vllm_config.parallel_config, draft_mask=True
+        ):
+            self.layers["0"].block.moe.mask_unread = True
         self._sparse_attentions = [
             module
             for module in self.layers.modules()
@@ -197,11 +198,6 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 raise ValueError("Nemotron Shortcut MTP index sharing requires SDSA")
             for attention in self._sparse_attentions:
                 attention.enable_mtp_index_sharing()
-
-    def set_draft_prefill(self, rows: torch.Tensor | None) -> None:
-        """Only draft prefill may skip expert work on unsampled rows."""
-        if self.mask_unread:
-            self.layers["0"].block.moe.prefill_rows = rows
 
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:

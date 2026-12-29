@@ -17,6 +17,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm import ir
 from vllm.config.parallel import ParallelConfig
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import (
@@ -112,7 +113,7 @@ class NemotronShortcutMoE(nn.Module):
     ) -> None:
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
-        self.prefill_rows: torch.Tensor | None = None
+        self.mask_unread = False
         self.top_k = config.num_experts_per_tok
         # route_logit_space as one kernel (bitwise equal); the batch-invariant
         # mode's sorted ids keep the torch ops.
@@ -209,7 +210,7 @@ class NemotronShortcutMoE(nn.Module):
         other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
         num_tokens = gating_output.shape[0]
         pad = get_moe_padding_mask(num_tokens)
-        rows = self.prefill_rows
+        rows = get_forward_context().draft_prefill_rows if self.mask_unread else None
         # Skip masking small prefills where padding can dominate the index list.
         if (
             rows is not None

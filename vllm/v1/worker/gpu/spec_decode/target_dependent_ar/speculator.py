@@ -278,6 +278,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        draft_prefill_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -295,7 +296,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
             is_padding=is_padding,
-        ):
+        ) as context:
+            if draft_prefill_rows is not None:
+                context.draft_prefill_rows = draft_prefill_rows
             inputs_embeds = None
             if self.supports_mm_inputs:
                 assert self.inputs_embeds is not None
@@ -362,6 +365,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            draft_prefill_rows=self.last_token_indices,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(

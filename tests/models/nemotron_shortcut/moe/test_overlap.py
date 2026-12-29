@@ -3,7 +3,6 @@
 """The staged MoE overlaps the DP all-gather and reduce-scatter with the mixer
 and the shared experts, without changing the results."""
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -22,10 +21,8 @@ from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoE,
     NemotronShortcutMoERunner,
 )
-from vllm.models.nemotron_shortcut.nvidia.mtp import NemotronShortcutMultiTokenPredictor
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 from ..utils import build as _build
 from ..utils import make_config as _config
@@ -175,26 +172,20 @@ def test_full_graph_replays_the_overlap(group, dtype, early):
 
 def test_mtp_routing_follows_rejections_on_replay(group):
     moe = _moe(torch.bfloat16)
+    moe.mask_unread = True
     logits = torch.randn(304, moe.n_routed_experts, device="cuda", dtype=torch.float32)
 
     def route(x):
         return moe.route_logit_space(x, x, moe.top_k, True)
 
     weights, ids = route(logits)
-    draft = object.__new__(NemotronShortcutMultiTokenPredictor)
-    torch.nn.Module.__init__(draft)
-    draft.mask_unread = True
-    draft.layers = {"0": SimpleNamespace(block=SimpleNamespace(moe=moe))}
-    speculator = object.__new__(MTPSpeculator)
-    speculator.model = SimpleNamespace(model=draft)
     rows = torch.zeros(300, device="cuda", dtype=torch.long)
-    speculator.last_token_indices = rows
-    speculator.on_prefill_begin(300)
-    route(logits)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        masked_weights, masked_ids = route(logits)
-    speculator.on_prefill_end(300)
+    with set_forward_context(None, get_current_vllm_config()) as context:
+        context.draft_prefill_rows = rows
+        route(logits)
+        with torch.cuda.graph(graph):
+            masked_weights, masked_ids = route(logits)
 
     # Decode pads 300 requests to 304 rows. No prefill mask may survive.
     decode = torch.cuda.CUDAGraph()

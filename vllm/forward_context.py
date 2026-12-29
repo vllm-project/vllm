@@ -195,6 +195,7 @@ class ForwardContext:
     moe_layer_index: int = 0
 
     additional_kwargs: dict[str, Any] = field(default_factory=dict)
+    draft_prefill_rows: torch.Tensor | None = None
 
     def __post_init__(self):
         assert self.cudagraph_runtime_mode.is_valid_runtime_mode(), (
@@ -361,7 +362,7 @@ def set_forward_context(
 
     try:
         with override_forward_context(forward_context):
-            yield
+            yield forward_context
     finally:
         global last_logging_time, batchsize_logging_interval
         if need_to_track_batchsize:
