@@ -2609,6 +2609,47 @@ class TestTieringOffloadingManager:
         self._lose_promotion_room(keys)
         assert self._promotes(keys) == (between != "primary_hit")
 
+    @pytest.mark.parametrize("between", ["other_promotion", "primary_hit"])
+    def test_second_loss_counts_while_promotions_overlap(
+        self, manager_setup, monkeypatch, between
+    ):
+        """Two promotions of a request are in flight and both lose their room, the
+        later one first. Or a commit of primary chunks becomes readable before the
+        retry loses. The request promotes no more in either case."""
+        keys, other = to_keys(range(3)), to_keys(range(3, 5))
+        for key in keys + other:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        stored = []
+        if between == "primary_hit":
+            stored = self._lose_promotion_room(keys)
+        loads: list[TransferJob] = []
+        submit_load = self.secondary_tier1.submit_load
+        with monkeypatch.context() as m:
+            m.setattr(self.secondary_tier1, "submit_load", loads.append)
+            for plan in [keys, other] if between == "other_promotion" else [keys]:
+                self._commit_promotion(plan)
+                self._simulate_on_schedule_end()
+        if between == "primary_hit":
+            committed = self.manager.commit_hits(stored[:1], [1], _CTX)
+            assert committed is not None and committed.readable
+
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        num_free = self.primary_tier.get_num_available_chunks()
+        assert self.primary_tier.prepare_write(
+            to_keys(range(90, 90 + num_free)), {}, writer
+        )
+        for job in reversed(loads):
+            submit_load(job)
+            self._simulate_on_schedule_end()
+            assert not job.is_materialized()
+        self.primary_tier.complete_write(
+            to_keys(range(90, 90 + num_free)), {}, writer, False
+        )
+        self.manager.commit_hits((), (), _CTX)
+        assert not self._promotes(keys)
+
     def test_refused_commit_leaves_the_extra_promotion(self, manager_setup):
         """A commit that is refused for room promotes nothing, so the request may
         still promote the part that fits."""

@@ -127,8 +127,8 @@ class RequestState:
     # tier) carry the same value and those of a later commit a higher one.
     promotion_seq: int = 0
     # The value on the jobs that found no room for the slots their commit was
-    # admitted for. Cleared once a later promoting commit is readable, and by a
-    # preemption or a cache reset.
+    # admitted for. Cleared once a later promotion lands, and by a preemption or
+    # a cache reset.
     lost_promotion_seq: int | None = None
 
 
@@ -833,8 +833,9 @@ class TieringOffloadingManager(OffloadingManager):
                     # The room its commit counted on went to someone else, so
                     # the next commit may promote once more.
                     state.lost_promotion_seq = transfer_job.promotion_seq
-                elif transfer_job.promotion_seq > lost_seq:
-                    # Lost again: don't doom the request into a retry loop.
+                elif transfer_job.promotion_seq != lost_seq:
+                    # Another commit lost its room too: don't doom the request
+                    # into a retry loop.
                     self._promotion_failed_requests.add(req_id)
             self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
@@ -864,6 +865,14 @@ class TieringOffloadingManager(OffloadingManager):
                 True,
             )
             self._pin_for_plans(successful_keys)
+            state = self._req_state.get(transfer_job.req_context.req_id)
+            if (
+                state is not None
+                and state.lost_promotion_seq is not None
+                and transfer_job.promotion_seq > state.lost_promotion_seq
+            ):
+                # A later promotion got its room.
+                state.lost_promotion_seq = None
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -1231,13 +1240,9 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
         if not to_promote:
             self._pin_readable(state, wanted)
-        readable = len(state.commit_pins) == len(wanted)
-        lost_seq = state.lost_promotion_seq
-        if readable and lost_seq is not None and state.promotion_seq > lost_seq:
-            # A later promoting commit got its room.
-            state.lost_promotion_seq = None
         return CommittedHits(
-            {key: state.plan_sources[key] for key in wanted}, readable=readable
+            {key: state.plan_sources[key] for key in wanted},
+            readable=len(state.commit_pins) == len(wanted),
         )
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
