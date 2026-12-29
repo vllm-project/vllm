@@ -2765,11 +2765,6 @@ class EngineCoreProc(EngineCore):
     ) -> None:
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ABORT)
 
-    def _send_error_outputs_to_client(
-        self, req_ids: list[str], client_index: int
-    ) -> None:
-        self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
-
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
         if self.vllm_config.aux_output_config.enabled:
             aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
