@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker-owned FlashInfer ReplaySSM state and request lifecycle."""
+"""Worker-owned ReplaySSM state and request lifecycle."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,59 +17,21 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
-    forward_context: Mapping[str, Any],
+    forward_context: Mapping[str, object],
 ) -> None:
-    """Pick, per cache group, the layer that plans each Triton decode step, and
-    bind the stochastic-rounding seed slots of the FlashInfer ReplaySSM layers.
-
-    The ring trackers live in each layer's Mamba page (the last state), so block copies,
-    the align pre-copy and KV cache accounting handle them like the rings.
-    """
-    seeded: list[str] = []
+    """Select the first ReplaySSM layer in each cache group as its planner."""
     for group in kv_cache_config.kv_cache_groups:
-        names = [
-            name
+        layers = {
+            name: layer
             for name in group.layer_names
             if isinstance(layer := forward_context.get(name), MambaBase)
             and layer.use_replayssm
-        ]
-        if not names:
+        }
+        if not layers:
             continue
-        layers = [forward_context[name] for name in names]
-        for layer in layers:
-            layer._plans_replayssm_decode = False
-        # Triton plans each decode step in the group's first executed layer.
-        planner = min(names, key=extract_layer_index)
-        forward_context[planner]._plans_replayssm_decode = True
-        seeded.extend(
-            name
-            for name, layer in zip(names, layers)
-            if layer.use_flashinfer_replayssm
-            and layer.mamba_config.enable_stochastic_rounding
-        )
-    _bind_replayssm_rand_seeds(forward_context, seeded)
-
-
-def _bind_replayssm_rand_seeds(
-    forward_context: Mapping[str, Any], names: list[str]
-) -> None:
-    """Give each layer one slot of a shared Philox seed buffer.
-
-    The first executed layer refreshes the whole buffer with one launch per
-    step instead of every layer drawing its own seed.
-    """
-    if not names:
-        return
-    layers = [forward_context[name] for name in sorted(names, key=extract_layer_index)]
-    device = layers[0].kv_cache[1].device
-    seeds = layers[0]._replayssm_rand_seeds
-    # Extensible caches rebind after capture. Keep the captured address.
-    if seeds is None or seeds.numel() != len(layers) or seeds.device != device:
-        seeds = torch.zeros(len(layers), dtype=torch.int64, device=device)
-    for slot, layer in enumerate(layers):
-        layer._replayssm_rand_seed = seeds[slot : slot + 1]
-        layer._replayssm_rand_seeds = None
-    layers[0]._replayssm_rand_seeds = seeds
+        planner = min(layers, key=extract_layer_index)
+        for name, layer in layers.items():
+            layer._plans_replayssm_decode = name == planner
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
