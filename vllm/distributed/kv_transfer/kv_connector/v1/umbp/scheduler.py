@@ -21,10 +21,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_coordinator import (
-    get_kv_cache_coordinator,
-    replay_boundaries,
-)
+from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import (
     BlockHashInfo,
     KVCacheBlocks,
@@ -54,6 +51,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     SparseCacheRole,
     prefix_lookup_groups,
+    replay_boundaries,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request

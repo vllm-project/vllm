@@ -41,7 +41,6 @@ class _PendingPublication:
     num_computed_tokens: int
     num_pages: int
     retention_interval: int | None
-    replay_boundaries: Sequence[int]
     deferred_free_host_blocks: list[KVCacheBlock] | None = None
     num_cached_blocks: int = 0
 
@@ -607,8 +606,6 @@ class HiSparseCoordinator:
         request: Request,
         num_computed_tokens: int,
         retention_interval: int | None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         """Publish host hashes of the pages that are already host-synced."""
         manager = self.host_manager
@@ -625,7 +622,6 @@ class HiSparseCoordinator:
             num_computed_tokens=num_computed_tokens,
             num_pages=num_computed_tokens // manager.block_size,
             retention_interval=retention_interval,
-            replay_boundaries=replay_boundaries,
         )
         self._publish_if_host_synced(request_id)
 
@@ -651,7 +647,6 @@ class HiSparseCoordinator:
             publication.request,
             num_tokens,
             retention_interval=publication.retention_interval,
-            replay_boundaries=publication.replay_boundaries,
         )
         self._record_gpu_copies(request_id, num_tokens)
         if state.num_host_synced_prefix_pages >= publication.num_pages:

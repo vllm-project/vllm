@@ -281,7 +281,6 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
             request,
             end,
             retention_interval=retention_interval,
-            replay_boundaries=(5 * block_size,),
         )
         assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
@@ -465,9 +464,7 @@ def test_sparse_swa_capped_admission_defers_same_step_hit():
         block_hasher=get_request_block_hasher(4, sha256),
     )
     manager.allocate_new_blocks("producer", 100, 100, reachable_boundaries=(99, 100, 0))
-    manager.cache_blocks(
-        producer, 100, retention_interval=0, replay_boundaries=(99, 100)
-    )
+    manager.cache_blocks(producer, 100, retention_interval=0)
 
     (hit_blocks,), hit_tokens = SparseSlidingWindowManager.find_longest_cache_hit(
         producer.block_hashes,
@@ -582,13 +579,13 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 
 
 @pytest.mark.parametrize(
-    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [8])]
+    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [8, 9])]
 )
 def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
     retention_interval, cached
 ):
-    """Sparse retention caches only the blocks a replay of the prompt reads,
-    not every chunk's tail, and the replay still hits."""
+    """Sparse retention caches only the blocks a replay or an extension of the
+    prompt reads, not every chunk's tail, and the replay still hits."""
     block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
     layer = new_dflash_window_layer()
     manager = get_sliding_window_manager(layer, block_pool)
@@ -603,9 +600,7 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
     for start, end in [(0, 20), (20, 40)]:
         manager.remove_skipped_blocks("r", start)
         manager.allocate_new_blocks("r", end, end)
-        manager.cache_blocks(
-            request, end, retention_interval=retention_interval, replay_boundaries=[39]
-        )
+        manager.cache_blocks(request, end, retention_interval=retention_interval)
 
     assert [
         i
@@ -751,7 +746,7 @@ def test_circular_buffer_allocates_one_block_for_the_request_lifetime():
         )
         assert manager.allocate_new_blocks(request_id, num_tokens, num_tokens) == []
 
-    manager.cache_blocks(request_id, 1024, replay_boundaries=(0,))
+    manager.cache_blocks(request_id, 1024)
     manager.remove_skipped_blocks(request_id, 1024)
     assert manager.get_num_skipped_tokens(1024) == 0
     assert manager.req_to_blocks[request_id] == blocks

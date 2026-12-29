@@ -730,6 +730,28 @@ def get_reusable_prefix_length(
     return token_limit // alignment_tokens * alignment_tokens
 
 
+def replay_boundaries(
+    num_prompt_tokens: int,
+    num_hash_lookahead_tokens: int,
+) -> tuple[int, int]:
+    """Prompt positions that sparse retention keeps reachable.
+
+    - Resend of the same prompt: `get_reusable_prefix_length`, which leaves
+      the last token for logits and the lookahead tokens for the hash.
+    - Request extending the prompt (e.g. the next turn): the full prompt. With
+      Mamba and L >= 2 this adds nothing: the state is freed before its
+      lookahead hash exists.
+
+    `reachable_block_mask` floors both to the hit alignment, so they keep
+    different tails only when a boundary falls in the prompt's last
+    `max(1, num_hash_lookahead_tokens)` tokens.
+    """
+    resend = get_reusable_prefix_length(
+        num_prompt_tokens, num_hash_lookahead_tokens=num_hash_lookahead_tokens
+    )
+    return resend, num_prompt_tokens
+
+
 def is_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,

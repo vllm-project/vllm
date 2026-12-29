@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -24,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     ManagerConfig,
     prefix_lookup_groups,
+    replay_boundaries,
 )
 
 if TYPE_CHECKING:
