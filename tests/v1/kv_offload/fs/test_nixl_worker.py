@@ -456,6 +456,16 @@ def test_none_backend_params_are_skipped(nixl, make_worker, kv_caches):
     assert nixl.backends == {"GDS_MT": {"b": "1"}}
 
 
+def test_backend_params_booleans_are_lowercase(nixl, make_worker, kv_caches):
+    make_worker(kv_caches, nixl_backend_params={"a": True, "b": False})
+    assert nixl.backends == {"GDS_MT": {"a": "true", "b": "false"}}
+
+
+def test_backend_params_must_be_a_mapping(nixl, make_worker, kv_caches):
+    with pytest.raises(ValueError, match="nixl_backend_params must be a mapping"):
+        make_worker(kv_caches, nixl_backend_params="thread_count=8")
+
+
 def test_missing_nixl_raises(monkeypatch, mapper, kv_caches, tmp_path):
     monkeypatch.setattr(nixl_utils, "NixlWrapper", None)
 

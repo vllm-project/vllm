@@ -169,7 +169,13 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         if backend == "GDS":
             _check_gds_batch_supported()
         params = extra_config.get("nixl_backend_params") or {}
-        params = {k: str(v) for k, v in params.items() if v is not None}
+        if not isinstance(params, Mapping):
+            raise ValueError("nixl_backend_params must be a mapping")
+        params = {
+            k: str(v).lower() if isinstance(v, bool) else str(v)
+            for k, v in params.items()
+            if v is not None
+        }
         self._max_files = int(extra_config.get("nixl_max_inflight_files", 128))
         if self._max_files < _FILES_PER_XFER:
             raise ValueError(
@@ -419,8 +425,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         return True
 
     def _abandon(self, x: _Xfer, msg: str, cause: Exception | None = None) -> bool:
-        """Keep a transfer that may still be in flight, with its handle and
-        files, and fail its future."""
+        """Fail the future of a transfer that may still be in flight and stop
+        the worker; the agent and registrations stay alive in `_KEPT_ALIVE`."""
         self._abandoned = True
         for tmp_path, _ in x.publish:
             remove_temp_file(tmp_path)
