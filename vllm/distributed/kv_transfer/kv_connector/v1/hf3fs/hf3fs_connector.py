@@ -228,7 +228,7 @@ class AsyncOperationManager:
         self._raise_if_unfenced()
 
         if completed_saves or completed_loads:
-            logger.info(
+            logger.debug(
                 "HF3FS Connector Completed: %d saves, %d loads operations",
                 len(completed_saves),
                 len(completed_loads),
@@ -513,7 +513,7 @@ class AsyncOperationManager:
     ) -> None:
         """Helper to succeed task with logging."""
         duration = time.perf_counter() - start_time
-        logger.info(
+        logger.debug(
             "%s %s: %d blocks in %.2fs",
             operation,
             request_id,
@@ -829,7 +829,7 @@ class HF3FSKVConnector(KVConnectorBase_V1):
                 need_fetch_block_ids=[],
             )
 
-            logger.info(
+            logger.debug(
                 (
                     "Token matching for %s: "
                     "%d matched (%d blocks), "
