@@ -211,17 +211,27 @@ class DeepSeekV31ToolParser(ToolParser):
                 if self.prev_tool_call_arr is None or len(self.prev_tool_call_arr) == 0:
                     logger.debug("attempting to close tool call, but no tool call")
                     return None
-                diff = self.prev_tool_call_arr[self.current_tool_id].get("arguments")
-                if diff:
-                    diff = (
-                        diff.encode("utf-8").decode("unicode_escape")
-                        if diff is str
-                        else diff
+                prev_args = self.prev_tool_call_arr[self.current_tool_id].get(
+                    "arguments"
+                )
+                if prev_args:
+                    # The closing delta can carry several tokens of arguments
+                    # together with the end token, so send whatever part of
+                    # the final arguments has not been streamed yet.
+                    final_match = (
+                        self.stream_tool_call_portion_regex.match(tool_call_portion)
+                        if tool_call_portion
+                        else None
                     )
-                    if '"}' not in delta_text:
+                    if final_match is None:
                         return None
-                    end_loc = delta_text.rindex('"}')
-                    diff = delta_text[:end_loc] + '"}'
+                    final_args = final_match.group("function_arguments")
+                    streamed = self.streamed_args_for_tool[self.current_tool_id]
+                    if not final_args.startswith(streamed):
+                        return None
+                    diff = final_args[len(streamed) :]
+                    if not diff:
+                        return None
                     logger.debug(
                         "Finishing tool and found diff that had not "
                         "been streamed yet: %s",
