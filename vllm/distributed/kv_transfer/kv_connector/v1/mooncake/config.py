@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -82,6 +83,11 @@ class MooncakeWorkerConfig(_Snapshot):
     connector_timeout: float
     abort_request_timeout: int
     transfer_timeout_s: float | None
+    config_report_dir: str | None
+
+    @property
+    def protocol_explicit(self) -> bool:
+        return self.sources["mooncake_protocol"][-1].source == _EXTRA
 
     def is_active(self, key: str) -> bool:
         # An omitted opaque input has neither a default nor a runtime field.
@@ -306,6 +312,23 @@ def resolve_worker_config(
     else:
         r.inactive("transfer_timeout_s")
     overrides = r.tent_overrides(active=engine == "tent")
+    key = "config_report_dir"
+    report_dir = extra.get(key, ConfigMarker.UNSET)
+    default = report_dir is ConfigMarker.UNSET
+    if default:
+        report_dir = get_typed("VLLM_CACHE_ROOT")
+    # An empty string disables output. None flags an invalid path if a report exists.
+    if not default and (report_dir is None or report_dir == ""):
+        report_dir = ""
+    elif (
+        not isinstance(report_dir, str)
+        or not os.path.isabs(report_dir)
+        or any(c in report_dir for c in "\x00\r\n")
+    ):
+        report_dir = None
+    elif default:
+        report_dir = os.path.join(report_dir, "mooncake", "config_reports")
+    r.record(key, ConfigSource(_DEFAULT if default else _EXTRA, report_dir))
     cfg = MooncakeWorkerConfig(
         connector=connector,
         transfer_engine=engine,
@@ -319,6 +342,7 @@ def resolve_worker_config(
             "abort_request_timeout", "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT"
         ),
         transfer_timeout_s=timeout,
+        config_report_dir=report_dir,
         sources=r.sources,
         inactive_keys=r.inactive_keys,
     )
