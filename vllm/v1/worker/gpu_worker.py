@@ -1996,9 +1996,6 @@ class Worker(WorkerBase):
                 draft_model or self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=False,
-                extra_bytes=getattr(
-                    self.weight_transfer_engine, "receive_buffer_bytes", 0
-                ),
             )
         )
         self._weight_update_active = True
@@ -2027,9 +2024,28 @@ class Worker(WorkerBase):
 
         with set_current_vllm_config(self.vllm_config):
             try:
-                self.weight_transfer_engine.update_weights(
-                    self._local_update_info(update_info)
-                )
+                info = self._local_update_info(update_info)
+                kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+                if (
+                    kv_cache is not None
+                    and kv_cache.physical_bytes
+                    and (
+                        extra := self.weight_transfer_engine.receive_buffer_bytes(info)
+                    )
+                ):
+                    model = (
+                        self.get_draft_model() if self._weight_update_is_draft else None
+                    ) or self.model_runner.get_model()
+                    self._weight_update_kv_cache_loan.enter_context(
+                        kv_cache_lent_for_weight_update(
+                            kv_cache,
+                            model,
+                            reclaimable=self._kv_cache_reclaimable,
+                            fail_if_short=False,
+                            extra_bytes=extra,
+                        )
+                    )
+                self.weight_transfer_engine.update_weights(info)
             except BaseException:
                 self._end_weight_update(refresh=False)
                 raise
