@@ -1187,9 +1187,9 @@ class TieringOffloadingManager(OffloadingManager):
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
         if not wanted or len(wanted) > self.primary_tier._num_chunks:
-            if wanted:
-                # Part of a set larger than the tier needs a promotion.
-                self._metrics.on_promotion_allocation_failure(req_context)
+            if LookupResult.MISS in self._lookup_primary(keys, req_context):
+                # The set needs a promotion of its own, besides any it waits on.
+                self._metrics.on_promotion_without_room(req_context)
             self._release_plan(req_id)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1449,7 +1449,7 @@ class TieringOffloadingManager(OffloadingManager):
         )
         has_room = num_needed <= self.primary_tier.get_num_available_chunks()
         if keys and not has_room:
-            self._metrics.on_promotion_allocation_failure(state.req_context)
+            self._metrics.on_promotion_without_room(state.req_context)
         return has_room
 
     def _queue_promotion(

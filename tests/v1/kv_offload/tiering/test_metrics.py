@@ -409,7 +409,7 @@ def test_tiering_metrics_tracker_records_promotion_latency_without_transfer_time
     assert len(observations[("1:p2p", "success")]) == 1
 
 
-def test_tiering_metrics_tracker_counts_promotion_allocation_failures_by_request():
+def test_tiering_metrics_tracker_counts_requests_without_promotion_room_once():
     tracker = TieringMetricsTracker(
         tier_types=["fs"],
         num_primary_chunks=1,
@@ -419,12 +419,14 @@ def test_tiering_metrics_tracker_counts_promotion_allocation_failures_by_request
     for ctx in (first, second):
         tracker.on_new_request(ctx)
 
-    for ctx in (first, first, second):
+    tracker.on_promotion_without_room(first)
+    for ctx in (first, second):
         tracker.on_promotion_allocation_failure(ctx)
 
     stats = tracker.take_stats()
     assert stats is not None
     values = stats.data["data"]
+    assert values[TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS][()] == 2
     assert values[TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES][()] == 2
 
 

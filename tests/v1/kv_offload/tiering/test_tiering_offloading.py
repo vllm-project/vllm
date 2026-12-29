@@ -1414,19 +1414,18 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(second, [16, 32, 48], other) is None
         assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
 
-    def test_refused_promotions_count_one_allocation_failure(self, manager_setup):
+    def test_request_without_promotion_room_counts_once(self, manager_setup):
         """A request whose promotions have no room counts once, however often it
         asks and also if admitted ones lose their room later. One that only waits
         on another request's promotions does not count."""
 
-        def take_failures() -> int:
+        def take_counters() -> tuple[float, float]:
+            """Requests without room and admitted promotions that lost theirs."""
             stats = self.manager.get_stats()
+            values = {} if stats is None else flatten_stats(stats)
             return (
-                flatten_stats(stats).get(
-                    TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0
-                )
-                if stats is not None
-                else 0
+                values.get(TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS, 0),
+                values.get(TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0),
             )
 
         resident, secondary = to_keys(range(3)), to_keys(range(3, 9))
@@ -1444,9 +1443,10 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(secondary[:3], positions[:3], _CTX) is not None
         # The three queued promotions leave room for two more.
         assert self.manager.commit_hits(secondary[3:], positions[3:], late) is None
-        plan = secondary[:2] + resident
-        assert self.manager.commit_hits(plan, positions_for(plan), waiting) is None
-        assert take_failures() == 2
+        # Neither a set that fits nor one that never does needs its own promotion.
+        for plan in (secondary[:2] + resident, secondary[:3] + resident):
+            assert self.manager.commit_hits(plan, positions_for(plan), waiting) is None
+        assert take_counters() == (2, 0)
 
         # Writes take the slots that _CTX's promotions were admitted for.
         writes = to_keys(range(9, 14))
@@ -1454,7 +1454,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
         assert _CTX.req_id in self.manager._promotion_failed_requests
-        assert take_failures() == 0
+        assert take_counters() == (0, 1)
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their

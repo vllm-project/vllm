@@ -36,7 +36,7 @@ class _RequestMetricsState:
     observed_lookups: dict[TierLabel, dict[OffloadKey, float | None]] | None = field(
         default_factory=dict
     )
-    has_promotion_allocation_failure: bool = False
+    has_promotion_without_room: bool = False
 
 
 @dataclass(slots=True)
@@ -200,17 +200,24 @@ class TieringMetricsTracker:
             self.tier_label(tier_idx),
         )
 
-    def on_promotion_allocation_failure(self, req_context: ReqContext) -> None:
+    def on_promotion_without_room(self, req_context: ReqContext) -> None:
         """Count a request whose promotion found no room, once: a caller may ask
         again for fewer keys, or on a later step."""
         state = self._request_states.get(req_context.req_id)
         if state is not None:
-            if state.has_promotion_allocation_failure:
+            if state.has_promotion_without_room:
                 return
-            state.has_promotion_allocation_failure = True
+            state.has_promotion_without_room = True
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS
+        )
+
+    def on_promotion_allocation_failure(self, req_context: ReqContext) -> None:
+        """Count an admitted promotion that lost its room."""
         self._stats.increase_counter(
             TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
         )
+        self.on_promotion_without_room(req_context)
 
     def on_promotion_allocated(self, tier_idx: int, chunk_count: int) -> None:
         """Record primary chunks allocated for a promotion's deferred write."""

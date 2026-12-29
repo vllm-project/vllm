@@ -214,25 +214,25 @@ def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
 
 
-def test_request_without_room_counts_one_allocation_failure():
+def test_request_without_promotion_room_counts_once():
     """A hit larger than the CPU tier is refused until the connector asks for
     what fits. The exported counter rises once for the request."""
     get_stats = OffloadingConnector.get_kv_connector_stats
-    failures = []
+    requests = []
 
-    def record_failures(self):
+    def record_requests(self):
         stats = get_stats(self)
         if stats is not None:
-            failures.append(
+            requests.append(
                 stats.reduce().get(
-                    TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0
+                    TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS, 0
                 )
             )
         return stats
 
-    with patch.object(OffloadingConnector, "get_kv_connector_stats", record_failures):
+    with patch.object(OffloadingConnector, "get_kv_connector_stats", record_requests):
         _run("full", 16, CAPACITY_CHUNKS * BS)
-    assert sum(failures) == 1
+    assert sum(requests) == 1
 
 
 @pytest.mark.parametrize("prompt_chunks", [16, 24])

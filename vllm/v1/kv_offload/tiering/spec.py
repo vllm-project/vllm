@@ -248,6 +248,17 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         metrics[TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES] = (
             OffloadingCounterMetadata(
                 documentation=(
+                    "Number of promotion attempts that failed because the "
+                    "primary tier could not allocate space. "
+                    "DEPRECATED in v0.37.0, hidden in v0.38.0 and removed in "
+                    "v0.39.0. Use "
+                    "vllm:kv_offload_tiering_promotion_no_room_requests instead."
+                ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS] = (
+            OffloadingCounterMetadata(
+                documentation=(
                     "Number of requests with a promotion that the primary tier "
                     "had no space for."
                 ),
