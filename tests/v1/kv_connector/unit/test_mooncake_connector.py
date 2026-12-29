@@ -4470,7 +4470,7 @@ def _far_mc_worker(remote_tp_size: int = 1):
             return w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
 
         async def wait_pull(meta: MooncakeXferMetadata) -> asyncio.Task[None]:
-            waiting, orig = asyncio.Event(), push_worker.SendBlockMeta
+            waiting, orig = asyncio.Event(), base_worker.SendBlockMeta
 
             class _WaitEvent(asyncio.Event):
                 async def wait(self):
@@ -4478,7 +4478,7 @@ def _far_mc_worker(remote_tp_size: int = 1):
                     return await super().wait()
 
             with patch.object(
-                push_worker,
+                base_worker,
                 "SendBlockMeta",
                 lambda *a, **kw: orig(*a, **{**kw, "ready": _WaitEvent()}),
             ):

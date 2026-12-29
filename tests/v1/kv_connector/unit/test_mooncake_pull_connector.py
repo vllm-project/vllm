@@ -1274,3 +1274,113 @@ def test_pull_connector_rejects_layerwise_mode(role):
             ValueError, match="does not support transfer_mode='layerwise'"
         ):
             MooncakePullConnectorWorker(cfg, "eng-0", kv_cfg, connector_config=conn_cfg)
+
+
+def test_read_leases_rejects_duplicate_grant_and_unsolicited_report():
+    """Duplicate hand_out to an active reader is rejected, and an unsolicited
+    report from a non-holder cannot advance reported count or evict holders."""
+    leases = ReadLeases()
+    reader_a = ("d0", 0, 0)
+    reader_b = ("d0", 1, 0)
+
+    assert leases.hand_out("xfer-1", reader_a, now=10.0)
+    assert not leases.hand_out("xfer-1", reader_a, now=10.1)
+    assert not leases.skip("xfer-1", reader_a)
+    assert leases.holders("xfer-1") == [reader_a]
+
+    assert not leases.report("xfer-1", reader_b, timeout=5.0, now=10.2)
+    assert leases.reported("xfer-1") == 0
+    assert leases.holders("xfer-1") == [reader_a]
+
+    assert leases.skip("xfer-1", reader_b)
+    assert leases.reported("xfer-1") == 1
+
+    assert leases.report("xfer-1", reader_a, timeout=5.0, now=10.3)
+    assert leases.reported("xfer-1") == 2
+    assert not leases.holders("xfer-1")
+
+
+def test_pull_does_not_cache_zero_layout_id():
+    """layout_id == 0 means the peer sends its layout on every pull."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+        MooncakeXferMetadata,
+        TransferRegion,
+    )
+
+    worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
+    worker._peer_layouts = {}
+    worker._prepare_pull_plan = MagicMock(return_value=MagicMock())  # type: ignore[method-assign]
+    meta = MooncakeXferMetadata(
+        remote_hostname="127.0.0.1",
+        remote_port=12345,
+        remote_tp_size=1,
+        remote_tp_rank=0,
+        req_blocks={},
+        regions=[TransferRegion("l0", 0x1000, 1024, 1024)],
+        layout_id=0,
+    )
+
+    layout, err = worker._resolve_peer_layout("tcp://p:1", meta, None)
+    assert err is None
+    assert layout is not None
+    assert "tcp://p:1" not in worker._peer_layouts
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_pull_connector_rejects_pcp(role):
+    """MooncakePullConnector must fail closed if prefill_context_parallel_size > 1."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+        resolve_connector_config,
+    )
+
+    cfg = create_vllm_config(
+        kv_connector="MooncakePullConnector",
+        kv_role="kv_producer",
+    )
+    cfg.parallel_config.prefill_context_parallel_size = 2
+    kv_cfg = make_kv_cache_config()
+    with pytest.raises(ValueError, match="prefill_context_parallel_size > 1"):
+        MooncakePullConnector(cfg, role, kv_cfg)
+    if role == KVConnectorRole.WORKER:
+        assert cfg.kv_transfer_config is not None
+        conn_cfg = resolve_connector_config(cfg.kv_transfer_config)
+        with pytest.raises(ValueError, match="prefill_context_parallel_size > 1"):
+            MooncakePullConnectorWorker(cfg, "eng-0", kv_cfg, connector_config=conn_cfg)
+
+
+def test_pull_does_not_complete_while_another_reader_holds_lease():
+    """A zero-byte skip from another reader must not release source blocks
+    while an active reader still holds a read lease on the same transfer."""
+    worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
+    worker._leases = ReadLeases()
+    worker.reqs_need_send = {}
+    worker.finished_sending_reqs = set()
+    worker._expired_transfer_ids = {}
+
+    send_meta = SendBlockMeta(
+        transfer_id="xfer-shared",
+        p_req_id="p-req-1",
+        local_block_ids=[[1]],
+        ready=asyncio.Event(),
+        need_send=1,
+    )
+    send_meta.ready.set()
+    worker.reqs_need_send["xfer-shared"] = send_meta
+
+    reader_active = ("d0", 0, 0)
+    reader_zero = ("d1", 0, 0)
+    assert worker._leases.hand_out("xfer-shared", reader_active, now=10.0)
+    assert worker._mark_reader_skipped(send_meta, reader_zero)
+
+    # Even though reported == need_send (1), reader_active still holds a lease.
+    assert "xfer-shared" in worker.reqs_need_send
+    assert "p-req-1" not in worker.finished_sending_reqs
+    assert worker._leases.holders("xfer-shared") == [reader_active]
+
+    # Once reader_active reports completion, the transfer can finish safely.
+    assert worker._leases.report("xfer-shared", reader_active, now=10.5)
+    worker._complete_transfer_if_read_by_all(send_meta)
+    assert "xfer-shared" not in worker.reqs_need_send
+    assert "p-req-1" in worker.finished_sending_reqs

@@ -59,6 +59,7 @@ class MooncakeConnectorScheduler:
         kv_cache_config: "KVCacheConfig",
         *,
         connector_config: MooncakeConnectorConfig,
+        enable_far: bool = True,
     ):
         self.connector_config = connector_config
         self.vllm_config = vllm_config
@@ -101,7 +102,8 @@ class MooncakeConnectorScheduler:
         self._reqs_to_commit: set[TransferId] = set()
         self.far = ForwardAnchoredSends(
             kv_cache_config,
-            enabled=self.is_kv_producer
+            enabled=enable_far
+            and self.is_kv_producer
             and not self._layerwise
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
@@ -149,6 +151,9 @@ class MooncakeConnectorScheduler:
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
+
+    def can_preempt(self, request_id: str) -> bool:
+        return self.far.can_preempt(request_id)
 
     def _prefill_backoff(self) -> int:
         """Trailing prompt tokens the prefiller must not compute; the decoder

@@ -214,3 +214,227 @@ def _connector_config(name: str):
     from vllm.config import KVTransferConfig
 
     return KVTransferConfig(kv_connector=name, kv_role="kv_producer")
+
+
+def test_connector_shutdown_forwards_to_worker_idempotently():
+    """MooncakeBaseConnector.shutdown() must forward to its worker (used by
+    ensure_kv_transfer_shutdown) and remain safe when called repeatedly."""
+    from unittest.mock import MagicMock
+
+    conn = connector.MooncakeConnector.__new__(connector.MooncakeConnector)
+    worker = MagicMock()
+    conn.connector_worker = worker
+
+    conn.shutdown()
+    worker.shutdown.assert_called_once_with()
+
+    # Scheduler-only connector (no worker) shuts down cleanly as a no-op.
+    sched_conn = connector.MooncakePullConnector.__new__(
+        connector.MooncakePullConnector
+    )
+    sched_conn.connector_worker = None
+    sched_conn.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_peer_directory_query_cancellation_releases_waiters(monkeypatch):
+    """Cancelling the initiator of a bootstrap query must not leave concurrent
+    waiters stuck on an unset Event."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import control
+
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def slow_query(_addr: str, *, timeout: float):
+        started.set()
+        await never.wait()
+        return {}
+
+    monkeypatch.setattr(control, "query_bootstrap_workers", slow_query)
+    directory = control.PeerDirectory(
+        local_engine_id="d0",
+        local_tp_size=1,
+        transfer_topo=MagicMock(),
+        connector_timeout=1.0,
+    )
+
+    t1 = asyncio.create_task(directory.query("http://bootstrap:9999"))
+    await started.wait()
+    t2 = asyncio.create_task(directory.query("http://bootstrap:9999"))
+    await asyncio.sleep(0)
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    await asyncio.wait_for(t2, timeout=2.0)
+    assert "http://bootstrap:9999" not in directory.pending_queries
+
+
+def test_registered_kv_layout_register_is_transactional():
+    """A failed registration must not pollute layout_id or block a retry."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.kv_layout import (
+        RegisteredKVLayout,
+    )
+
+    vllm_cfg = SimpleNamespace(speculative_config=None)
+    kv_cfg = SimpleNamespace(
+        transfer_group_ids=(),
+        transfer_groups=(),
+        transfer_group_index_by_layer={},
+        hisparse_shared_host_pool=False,
+    )
+    backend = MagicMock()
+    layout = RegisteredKVLayout(
+        vllm_cfg,  # type: ignore[arg-type]
+        kv_cfg,  # type: ignore[arg-type]
+        tp=(1, 0),
+        pp_size=1,
+        backend=backend,
+    )
+
+    class _EmptyViews:
+        memory = SimpleNamespace(segments=(), layer_spans={}, registration_tensors={})
+        kernel_block_sizes: dict[int, int] = {}
+
+        def __iter__(self):
+            return iter(())
+
+    with pytest.raises(RuntimeError, match="No KV cache tensors"):
+        layout.register(_EmptyViews())  # type: ignore[arg-type]
+
+    assert layout.layout_id == 0
+    assert not layout.seen_base_addresses
+    backend.register_regions.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_peer_directory_rejects_incomplete_pp_topology(monkeypatch):
+    """PeerDirectory must not publish an engine whose PP ranks have gaps."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import control
+
+    async def partial_query(_addr: str, *, timeout: float):
+        return {
+            "0": {
+                "engine_id": "p0",
+                "worker_addr": {"0": {"0": "tcp://h:1", "2": "tcp://h:3"}},
+            }
+        }
+
+    monkeypatch.setattr(control, "query_bootstrap_workers", partial_query)
+    directory = control.PeerDirectory(
+        local_engine_id="d0",
+        local_tp_size=1,
+        transfer_topo=MagicMock(),
+        connector_timeout=1.0,
+    )
+    await directory.query("http://bootstrap:9999")
+    assert not directory.has_engine("p0")
+
+
+def test_worker_shutdown_drains_sender_executor_before_loop_stop(monkeypatch):
+    """Regular Push shutdown must drain _sender_executor(wait=True) before
+    stopping sender_loop/ROUTER so peers never reuse target blocks mid-write."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        control,
+        push_worker,
+    )
+
+    events: list[str] = []
+
+    class _FakeExecutor:
+        def shutdown(self, wait: bool = True) -> None:
+            events.append(f"executor_shutdown(wait={wait})")
+
+    monkeypatch.setattr(
+        control,
+        "_stop_loop",
+        lambda _loop, _thread: events.append("stop_loop") or True,
+    )
+
+    worker = push_worker.MooncakeConnectorWorker.__new__(
+        push_worker.MooncakeConnectorWorker
+    )
+    worker._shutdown = False
+    worker.is_kv_consumer = False
+    worker.is_kv_producer = True
+    worker._sender_executor = _FakeExecutor()  # type: ignore[assignment]
+    worker._event_executor = MagicMock()
+    worker.sender_loop = MagicMock()
+    worker._sender_listener_t = MagicMock()
+    worker.async_zmq_ctx = MagicMock()
+    worker.transfer_backend = MagicMock()
+
+    worker.shutdown()
+    assert events == ["executor_shutdown(wait=True)", "stop_loop"]
+
+
+def test_layerwise_check_coverage_skips_empty_local_block_ids():
+    """An empty-block request (e.g. full prefix hit) must not raise IndexError
+    or drop coverage tracking for sibling requests in the same ACK."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.layerwise import (
+        LayerwiseWriteEngine,
+        _LayerMeta,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
+        PullReqMeta,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+        MooncakeXferResponse,
+        MooncakeXferResponseStatus,
+    )
+
+    engine = LayerwiseWriteEngine.__new__(LayerwiseWriteEngine)
+    engine.received_layers = {}
+    engine._layer_meta = {
+        "layer0": _LayerMeta(
+            group_index=0,
+            layer_index=0,
+            block_size=16,
+            kind="attention",
+            num_speculative_blocks=0,
+        ),
+        "layer1": _LayerMeta(
+            group_index=0,
+            layer_index=1,
+            block_size=16,
+            kind="attention",
+            num_speculative_blocks=0,
+        ),
+    }
+
+    response = MooncakeXferResponse(
+        status=MooncakeXferResponseStatus.FINISH,
+        ok_reqs=["empty-req", "active-req"],
+        covered_layers=["layer0"],
+    )
+    pull_metas = {
+        "empty-req": PullReqMeta(
+            d_req_id="empty-req",
+            transfer_id="t-empty",
+            local_block_ids=[],
+            remote_engine_id="p0",
+            remote_bootstrap_addr="http://p:8998",
+            pull_tasks_count=1,
+        ),
+        "active-req": PullReqMeta(
+            d_req_id="active-req",
+            transfer_id="t-active",
+            local_block_ids=[[1, 2]],
+            remote_engine_id="p0",
+            remote_bootstrap_addr="http://p:8998",
+            pull_tasks_count=1,
+        ),
+    }
+
+    assert engine.check_coverage(response, pull_metas) == ["active-req"]

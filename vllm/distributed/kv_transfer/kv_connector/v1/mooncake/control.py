@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ZMQ control-channel, bootstrap, and event-loop helpers for Mooncake P2P."""
+"""ZMQ control-channel, bootstrap discovery, and event-loop helpers."""
 
 import asyncio
 import contextlib
@@ -8,6 +8,7 @@ import resource
 import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from typing import Any, Final
 
 import zmq
@@ -16,6 +17,10 @@ from huggingface_hub.utils import httpx
 
 from vllm import envs
 from vllm.config import ParallelConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    EngineId,
+    TransferTopology,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     RegisterWorkerPayload,
 )
@@ -42,6 +47,143 @@ _PULL_HEARTBEAT_TIMEOUT_MS: Final[int] = 10000
 
 class _PeerLostError(RuntimeError):
     """The prefiller's connection disappeared before it finished answering."""
+
+
+@dataclass(frozen=True, slots=True)
+class ListenerPolicy:
+    """Lifecycle policy for a worker's ROUTER side-channel listener."""
+
+    close_socket_before_cancel: bool = False
+    reraise_errors: bool = False
+
+
+_DEFAULT_LISTENER_POLICY: Final[ListenerPolicy] = ListenerPolicy()
+
+
+class PeerDirectory:
+    """Receiver-loop-owned cache of remote prefiller worker endpoints.
+
+    Deduplicates concurrent bootstrap queries per address, validates snapshot
+    completeness before publishing an engine, and clears both endpoints and TP
+    topology together when a peer disappears.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_engine_id: EngineId,
+        local_tp_size: int,
+        transfer_topo: TransferTopology,
+        connector_timeout: float,
+    ) -> None:
+        self._transfer_topo = transfer_topo
+        self._connector_timeout = connector_timeout
+        self.agents: dict[EngineId, dict[int, dict[int, str]]] = {}
+        self.tp_sizes: dict[EngineId, int] = {local_engine_id: local_tp_size}
+        self.pending_queries: dict[str, asyncio.Event] = {}
+
+    def has_engine(self, engine_id: EngineId) -> bool:
+        return engine_id in self.agents
+
+    def forget_peer(self, worker_addr: str) -> None:
+        """Drop a lost peer's engine and TP size so the next request re-queries."""
+        for engine_id, agents in list(self.agents.items()):
+            if any(worker_addr in pp_addrs.values() for pp_addrs in agents.values()):
+                del self.agents[engine_id]
+                self.tp_sizes.pop(engine_id, None)
+
+    async def query(self, remote_bootstrap_addr: str) -> None:
+        """Query a bootstrap server once, sharing in-flight queries safely."""
+        if remote_bootstrap_addr in self.pending_queries:
+            await self.pending_queries[remote_bootstrap_addr].wait()
+            return
+        event = asyncio.Event()
+        self.pending_queries[remote_bootstrap_addr] = event
+        try:
+            data = await query_bootstrap_workers(
+                remote_bootstrap_addr, timeout=self._connector_timeout
+            )
+            for _, dp_entry in data.items():
+                remote_engine_id = dp_entry["engine_id"]
+                parsed = {
+                    int(tp_rank): {
+                        int(pp_rank): worker_addr
+                        for pp_rank, worker_addr in tp_entry.items()
+                    }
+                    for tp_rank, tp_entry in dp_entry["worker_addr"].items()
+                }
+                tp_size = len(parsed)
+                pp_sizes = {len(pp_map) for pp_map in parsed.values()}
+                pp_size = next(iter(pp_sizes), 0)
+                if (
+                    not parsed
+                    or any(rank not in parsed for rank in range(tp_size))
+                    or len(pp_sizes) != 1
+                    or pp_size == 0
+                    or any(
+                        pp_rank not in pp_map
+                        for pp_map in parsed.values()
+                        for pp_rank in range(pp_size)
+                    )
+                ):
+                    logger.warning(
+                        "Ignoring incomplete bootstrap topology for engine %s from "
+                        "%s (tp_ranks=%s, pp_ranks=%s).",
+                        remote_engine_id,
+                        remote_bootstrap_addr,
+                        sorted(parsed),
+                        {tp: sorted(pp_map) for tp, pp_map in parsed.items()},
+                    )
+                    continue
+                self.agents[remote_engine_id] = parsed
+                self.tp_sizes[remote_engine_id] = tp_size
+        except Exception as e:
+            logger.error(
+                "Failed to connect to bootstrap server %s (%s): %s",
+                remote_bootstrap_addr,
+                type(e).__name__,
+                e,
+            )
+        finally:
+            event.set()
+            if self.pending_queries.get(remote_bootstrap_addr) is event:
+                del self.pending_queries[remote_bootstrap_addr]
+
+    def select_workers(
+        self,
+        remote_engine_id: EngineId,
+        *,
+        local_pp_size: int,
+        local_pp_rank: int,
+        all_pp_stages: bool = False,
+    ) -> dict[int, list[int]]:
+        """Return the producer PP ranks to pull from, by producer TP rank."""
+        remote_tp_ranks = self._transfer_topo.handshake_target_ranks(
+            self.tp_sizes[remote_engine_id]
+        )
+        selected_remote_pp: dict[int, list[int]] = {}
+        agents = self.agents[remote_engine_id]
+        for remote_tp_rank in remote_tp_ranks:
+            pp_to_addr = agents[remote_tp_rank]
+            if (
+                not all_pp_stages
+                and local_pp_size == len(pp_to_addr)
+                and local_pp_rank in pp_to_addr
+            ):
+                selected_remote_pp[remote_tp_rank] = [local_pp_rank]
+            else:
+                selected_remote_pp[remote_tp_rank] = sorted(pp_to_addr)
+        return selected_remote_pp
+
+    def worker_addrs(
+        self, remote_engine_id: EngineId, selected_remote_pp: dict[int, list[int]]
+    ) -> list[str]:
+        agents = self.agents[remote_engine_id]
+        return [
+            agents[tp_rank][pp_rank]
+            for tp_rank, pp_ranks in selected_remote_pp.items()
+            for pp_rank in pp_ranks
+        ]
 
 
 def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:
@@ -320,11 +462,11 @@ async def run_sender_listener(
         [zmq.asyncio.Socket, bytes, bytes], Coroutine[Any, Any, None]
     ],
     expire_loop: Callable[[], Coroutine[Any, Any, None]] | None,
-    layerwise: bool,
+    policy: ListenerPolicy = _DEFAULT_LISTENER_POLICY,
 ) -> None:
     """Bind the ROUTER side channel, register with bootstrap, and dispatch."""
     sock = ctx.socket(zmq.ROUTER)
-    if layerwise:
+    if policy.close_socket_before_cancel:
         sock.setsockopt(zmq.LINGER, 0)
     # Per-request tasks avoid readiness HoL; transfer concurrency stays bounded.
     sender_tasks: set[asyncio.Task[None]] = set()
@@ -342,8 +484,16 @@ async def run_sender_listener(
         ready_event.set()
         while True:
             identity, metadata_bytes = await sock.recv_multipart()
-            # Handle lease control inline so it never queues behind transfers.
-            if await handle_control(identity, metadata_bytes, sock):
+            # Handle lease control inline so it never queues behind transfers,
+            # isolating malformed/failing control frames from the accept loop.
+            try:
+                handled = await handle_control(identity, metadata_bytes, sock)
+            except (asyncio.CancelledError, zmq.ContextTerminated):
+                raise
+            except Exception as e:
+                logger.error("Error handling Mooncake control message: %s", e)
+                continue
+            if handled:
                 continue
             task = asyncio.create_task(handle_request(sock, identity, metadata_bytes))
             sender_tasks.add(task)
@@ -352,21 +502,23 @@ async def run_sender_listener(
         logger.debug("ZMQ context terminated, exiting Mooncake sender thread.")
     except Exception as e:
         logger.error("Error in Mooncake sender thread: %s. Exiting thread.", str(e))
-        if layerwise:
+        if policy.reraise_errors:
             raise
     finally:
-        if layerwise:
+        if policy.close_socket_before_cancel:
             sock.close(linger=0)
         pending_tasks = list(sender_tasks)
         for task in pending_tasks:
             task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
-        if not layerwise:
+        if not policy.close_socket_before_cancel:
             sock.close(linger=0)
 
 
 __all__ = [
+    "ListenerPolicy",
+    "PeerDirectory",
     "_BOOTSTRAP_MAX_ATTEMPTS",
     "_PULL_HEARTBEAT_IVL_MS",
     "_PULL_HEARTBEAT_TIMEOUT_MS",

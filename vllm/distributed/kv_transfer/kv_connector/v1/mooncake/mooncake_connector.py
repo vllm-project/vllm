@@ -60,7 +60,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.push_worker import (
     MooncakeConnectorWorker,
-    MooncakePushWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.scheduler import (
     MooncakeConnectorScheduler,
@@ -97,7 +96,6 @@ __all__ = [
     "MooncakeConnectorWorker",
     "MooncakeLayerwiseRequestHandler",
     "MooncakeLeaseHeartbeat",
-    "MooncakePushWorker",
     "MooncakeXferMetadata",
     "MooncakeXferResponse",
     "MooncakeXferResponseStatus",

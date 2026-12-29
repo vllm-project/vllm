@@ -5,6 +5,7 @@
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Final, cast
 
@@ -16,7 +17,6 @@ import zmq.asyncio
 from numpy.typing import NDArray
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import control
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.base_worker import (
     MooncakeBaseWorker,
@@ -28,7 +28,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.layerwise import (
     LayerTransfer,
     LayerwiseWriteEngine,
-    MooncakeLayerwiseRequestHandler,
     RequestState,
     SendResult,
     SendTask,
@@ -36,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.layerwise import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     MooncakeConnectorMetadata,
+    PeerKey,
     PullReqMeta,
     ReqId,
     SendBlockMeta,
@@ -48,9 +48,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     TransferOp,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_registry import (  # noqa: E501
-    clear_shared_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     TransferLayout,
@@ -74,6 +71,25 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
     """Push-based (WRITE) Mooncake worker, optionally composing layerwise."""
 
     _layerwise_engine: LayerwiseWriteEngine | None = None
+
+    @property
+    def _use_periodic_send_expiry(self) -> bool:
+        return self._layerwise_engine is None
+
+    @property
+    def _select_all_remote_pp_stages(self) -> bool:
+        return self._layerwise_engine is not None
+
+    @property
+    def _allow_partial_layer_pairing(self) -> bool:
+        return self._layerwise_engine is not None
+
+    def _listener_policy(self) -> control.ListenerPolicy:
+        if self._layerwise_engine is not None:
+            return control.ListenerPolicy(
+                close_socket_before_cancel=True, reraise_errors=True
+            )
+        return control.ListenerPolicy()
 
     def __init__(
         self,
@@ -107,34 +123,38 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 initializer=self._bind_sender_thread_device,
             )
 
-        self._layerwise_engine: LayerwiseWriteEngine | None = None
-        if self._layerwise:
+        if connector_config.layerwise:
             self._layerwise_engine = LayerwiseWriteEngine(
                 self._kv_layout,
                 connector_config=connector_config,
                 worker_config=self.worker_config,
                 is_producer=self.is_kv_producer,
-                get_pcp_rank=lambda: self.pcp_rank,
                 logical_block_size=vllm_config.cache_config.block_size,
-                get_sender_loop=lambda: self.sender_loop,
-                get_sender_executor=lambda: self._sender_executor,
-                write_blocks=lambda session, src, dst, sizes: self._send_blocks(
-                    session, src, dst, sizes
-                ),
-                target_ranks=self.transfer_topo.handshake_target_ranks,
-                peer_layout_key=self._peer_layout_key,
-                encode=self._encoder.encode,
-                get_max_peer_layouts=lambda: _MAX_PEER_LAYOUTS,
-                record_expired=self.xfer_stats.record_kv_expired_req,
-                add_finished_sending=self.finished_sending_reqs.add,
+                host=self,
             )
+
+    # LayerwiseHost protocol methods.
+    def handshake_target_ranks(self, remote_tp_size: int) -> Collection[int]:
+        return self.transfer_topo.handshake_target_ranks(remote_tp_size)
+
+    def encode_response(self, response: MooncakeXferResponse) -> bytes:
+        return self._encoder.encode(response)
+
+    def max_peer_layouts(self) -> int:
+        return _MAX_PEER_LAYOUTS
+
+    def record_kv_expired(self) -> None:
+        self.xfer_stats.record_kv_expired_req()
+
+    def mark_finished_sending(self, req_id: ReqId) -> None:
+        self.finished_sending_reqs.add(req_id)
 
     def _require_layerwise_engine(self) -> LayerwiseWriteEngine:
         engine = self._layerwise_engine
         assert engine is not None, "Layerwise engine is only active in layerwise mode"
         return engine
 
-    # Thin compatibility properties/delegations for layerwise callers & tests.
+    # Minimal compatibility accessors used by layerwise unit tests.
     @property
     def logical_block_size(self) -> int:
         return self._require_layerwise_engine().logical_block_size
@@ -153,72 +173,22 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
     ) -> list[tuple[tuple[SendTask, ...], Future[SendResult]]]:
         return self._require_layerwise_engine().pending_sends
 
-    @_pending_sends.setter
-    def _pending_sends(
-        self,
-        value: list[tuple[tuple[SendTask, ...], Future[SendResult]]],
-    ) -> None:
-        self._require_layerwise_engine().pending_sends = value
-
-    @property
-    def _layerwise_request_handler(self) -> MooncakeLayerwiseRequestHandler:
-        return self._require_layerwise_engine().request_handler
-
-    def shutdown(self) -> None:
-        if self._layerwise:
-            self._shutdown_layerwise()
-            return
-        super().shutdown()
-
     def _shutdown_executors(self) -> None:
         super()._shutdown_executors()
         event_executor = getattr(self, "_event_executor", None)
         if event_executor is not None:
             event_executor.shutdown(wait=False)
 
-    def _shutdown_layerwise(self) -> None:
-        if getattr(self, "_shutdown", False):
-            return
-        self._shutdown = True
-        shared_engine = getattr(self, "_shared_engine", None)
-        if shared_engine is not None:
-            clear_shared_transfer_engine(shared_engine)
-        executor = getattr(self, "_sender_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=True)
-        event_executor = getattr(self, "_event_executor", None)
-        if event_executor is not None:
-            event_executor.shutdown(wait=False)
-        for loop_name, thread_name in (
-            ("sender_loop", "_sender_listener_t"),
-            ("receiver_loop", "_mooncake_receiver_t"),
-        ):
-            loop = getattr(self, loop_name, None)
-            if loop is not None and loop.is_running():
-                asyncio.run_coroutine_threadsafe(
-                    control._cancel_loop_tasks(), loop
-                ).result()
-                loop.call_soon_threadsafe(loop.stop)
-                getattr(self, thread_name).join()
-        context = getattr(self, "async_zmq_ctx", None)
-        if context is not None:
-            context.term()
-        bootstrap = getattr(self, "bootstrap_server", None)
-        if bootstrap is not None:
-            bootstrap.shutdown()
-        if hasattr(self, "transfer_backend"):
-            self.transfer_backend.shutdown()
-
     def _invalidate_peer_layouts(self) -> None:
         self._layout_by_peer.clear()
         self._acked_layout_peers.clear()
 
-    def _on_kv_layout_ready(self) -> None:
+    def _on_kv_layout_ready(self, candidate_layout: TransferLayout) -> None:
         if self._layerwise_engine is not None:
-            self._layerwise_engine.init_layout()
+            self._layerwise_engine.init_layout(candidate_layout)
 
     def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
-        if self._layerwise and self._kv_layout_id:
+        if self._layerwise_engine is not None and self._kv_layout_id:
             raise RuntimeError(
                 "Mooncake layerwise does not support replacing KV storage"
             )
@@ -246,10 +216,219 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
         metadata = self._xfer_meta_decoder.decode(metadata_bytes)
         await self.send_kv_to_decode(identity, sock, metadata)
 
+    def _resolve_send_plan(
+        self, meta: MooncakeXferMetadata
+    ) -> tuple[TransferPlan | None, MooncakeXferResponse | None]:
+        """Validate peer pairing and resolve (or build) the cached TransferPlan."""
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
+        if meta.remote_tp_rank not in remote_tp_ranks:
+            msg = (
+                "This D tp_rank "
+                f"{meta.remote_tp_rank} is not paired with P tp_rank "
+                f"{self.tp_rank}; expected one of {remote_tp_ranks}."
+            )
+            logger.error(msg)
+            return None, MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=msg
+            )
+        if meta.layout_id and not meta.regions:
+            stored = self._lookup_peer_layout(meta)
+            if stored is None:
+                return None, MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.LAYOUT_MISS,
+                    err_msg=(
+                        f"Mooncake KV layout {meta.layout_id:#x} from "
+                        f"{meta.remote_hostname}:{meta.remote_port} is not cached."
+                    ),
+                )
+            return stored, None
+        try:
+            return self._prepare_push_plan(meta), None
+        except (ValueError, RuntimeError, OverflowError) as exc:
+            return None, MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=str(exc)
+            )
+
+    def _register_pending_sends(
+        self, meta: MooncakeXferMetadata
+    ) -> tuple[dict[ReqId, SendBlockMeta], list[ReqId]]:
+        """Collect SendBlockMeta entries, creating bounded placeholders as needed."""
+        pending_reqs: dict[ReqId, SendBlockMeta] = {}
+        expired_reqs: list[ReqId] = []
+        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if send_meta is None:
+                if transfer_id in self._expired_transfer_ids:
+                    expired_reqs.append(d_req_id)
+                    continue
+                send_meta = self._make_send_placeholder(transfer_id)
+                self.reqs_need_send[transfer_id] = send_meta
+            pending_reqs[d_req_id] = send_meta
+        return pending_reqs, expired_reqs
+
+    def _admit_ready_wave(
+        self,
+        done_reqs: list[tuple[ReqId, SendBlockMeta]],
+        meta: MooncakeXferMetadata,
+        remote_tp_ranks: list[int],
+        peer: PeerKey,
+    ) -> tuple[list[tuple[ReqId, SendBlockMeta]], list[ReqId], str | None]:
+        """Claim ready transfers under the semaphore, rejecting stale/duplicate ones."""
+        ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+        rejected_reqs: list[ReqId] = []
+        rejected_msg: str | None = None
+        for d_req_id, send_meta in done_reqs:
+            live = self.reqs_need_send.get(send_meta.transfer_id) is send_meta
+            if (
+                live
+                and not send_meta.cancelled
+                and peer not in send_meta.claimed_peers
+                and not (
+                    send_meta.need_send
+                    and send_meta.sent + send_meta.sending >= send_meta.need_send
+                )
+            ):
+                send_meta.claimed_peers.add(peer)
+                send_meta.sending += 1
+                ready_reqs.append((d_req_id, send_meta))
+                if not send_meta.need_send:
+                    self.resolve_need_send(
+                        send_meta,
+                        remote_tp_ranks,
+                        meta.remote_pp_size,
+                        meta.remote_pcp_size,
+                    )
+            elif send_meta.cancelled:
+                rejected_reqs.append(d_req_id)
+                rejected_msg = rejected_msg or "Request cancelled on P side."
+                logger.warning(
+                    "Request %s cancelled before sending on P side.", d_req_id
+                )
+            elif live:
+                rejected_reqs.append(d_req_id)
+                reason = (
+                    "Duplicate pull from consumer worker on P side."
+                    if peer in send_meta.claimed_peers
+                    else "Transfer already satisfied on P side."
+                )
+                rejected_msg = rejected_msg or reason
+                logger.warning("Request %s rejected on P side: %s", d_req_id, reason)
+            else:
+                logger.warning("Request %s expired before sending on P side.", d_req_id)
+        return ready_reqs, rejected_reqs, rejected_msg
+
+    async def _execute_and_settle_wave(
+        self,
+        done_reqs: list[tuple[ReqId, SendBlockMeta]],
+        meta: MooncakeXferMetadata,
+        plan: TransferPlan,
+        remote_tp_ranks: list[int],
+        response_status: MooncakeXferResponseStatus,
+    ) -> MooncakeXferResponse:
+        """Plan, write, settle counters/claims, and build one wave response."""
+        peer: PeerKey = (
+            meta.remote_hostname,
+            meta.remote_port,
+            meta.remote_tp_rank,
+            meta.remote_pp_rank,
+            meta.remote_pcp_rank,
+        )
+        async with self._sender_transfer_semaphore:
+            ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            failed: set[ReqId] | None = None
+            try:
+                ready_reqs, rejected_reqs, rejected_msg = self._admit_ready_wave(
+                    done_reqs, meta, remote_tp_ranks, peer
+                )
+                src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = self._plan_writes(
+                    ready_reqs, meta, plan
+                )
+                if rejected_reqs:
+                    err_reqs = [*rejected_reqs, *err_reqs]
+                    err_msg = (
+                        rejected_msg
+                        if err_msg is None
+                        else f"{rejected_msg}; {err_msg}"
+                    )
+                err_req_set = set(err_reqs)
+                ok_ready_reqs = [
+                    (d_req_id, send_meta)
+                    for d_req_id, send_meta in ready_reqs
+                    if d_req_id not in err_req_set
+                ]
+                if len(src_ptrs):
+                    remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                    transfer_err_msg = await self.sender_loop.run_in_executor(
+                        self._sender_executor,
+                        self._send_blocks,
+                        remote_session,
+                        src_ptrs,
+                        dst_ptrs,
+                        lengths,
+                    )
+                    if transfer_err_msg is not None:
+                        err_msg = (
+                            transfer_err_msg
+                            if err_msg is None
+                            else f"{err_msg}; {transfer_err_msg}"
+                        )
+                        err_reqs = list(err_reqs)
+                        for d_req_id, _ in ok_ready_reqs:
+                            err_reqs.append(d_req_id)
+                            err_req_set.add(d_req_id)
+                        ok_ready_reqs = []
+                failed = err_req_set
+            finally:
+                self._settle_wave_claims(ready_reqs, failed, peer)
+
+        return MooncakeXferResponse(
+            status=response_status,
+            ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
+            err_reqs=err_reqs or None,
+            err_msg=err_msg,
+            layout_id=meta.layout_id,
+            kv_checksums={
+                d_req_id: send_meta.kv_checksums
+                for d_req_id, send_meta in ok_ready_reqs
+                if send_meta.kv_checksums is not None
+            }
+            or None,
+        )
+
+    def _settle_wave_claims(
+        self,
+        ready_reqs: list[tuple[ReqId, SendBlockMeta]],
+        failed: set[ReqId] | None,
+        peer: PeerKey,
+    ) -> None:
+        for d_req_id, send_meta in ready_reqs:
+            if (
+                failed is not None
+                and d_req_id not in failed
+                and not send_meta.cancelled
+            ):
+                send_meta.sent += 1
+            else:
+                send_meta.claimed_peers.discard(peer)
+            send_meta.sending -= 1
+            if send_meta.sending != 0:
+                continue
+            if send_meta.cancelled:
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
+                    self._drop_transfer(send_meta.transfer_id, abort=True)
+                self.finished_sending_reqs.add(send_meta.p_req_id)
+            elif (
+                not send_meta.awaiting_commit
+                and send_meta.need_send
+                and send_meta.sent >= send_meta.need_send
+                and self._drop_transfer(send_meta.transfer_id) is not None
+            ):
+                self.finished_sending_reqs.add(send_meta.p_req_id)
+
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ) -> None:
-        if meta.protocol_version != int(self._layerwise):
+        if meta.protocol_version != int(self._layerwise_engine is not None):
             raise ValueError("Mooncake peers must use the same transfer_mode")
         if self._layerwise_engine is not None:
             await self._layerwise_engine.request_handler.receive_decode_ready(
@@ -260,59 +439,15 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             0 <= meta.remote_pcp_rank < meta.remote_pcp_size
         ):
             raise ValueError("Invalid remote PCP topology: require 0 <= rank < size")
-        pending_reqs: dict[ReqId, SendBlockMeta] = {}
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
-        if meta.remote_tp_rank not in remote_tp_ranks:
-            msg = (
-                "This D tp_rank "
-                f"{meta.remote_tp_rank} is not paired with P tp_rank "
-                f"{self.tp_rank}; expected one of {remote_tp_ranks}."
-            )
-            logger.error(msg)
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=msg,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
-        if meta.layout_id and not meta.regions:
-            stored = self._lookup_peer_layout(meta)
-            if stored is None:
-                response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.LAYOUT_MISS,
-                    err_msg=(
-                        f"Mooncake KV layout {meta.layout_id:#x} from "
-                        f"{meta.remote_hostname}:{meta.remote_port} is not cached."
-                    ),
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
-                return
-            plan = stored
-        else:
-            try:
-                plan = self._prepare_push_plan(meta)
-            except (ValueError, RuntimeError, OverflowError) as exc:
-                response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.ERROR,
-                    err_msg=str(exc),
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
-                return
-        expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
-            if transfer_id not in self.reqs_need_send:
-                if transfer_id in self._expired_transfer_ids:
-                    expired_reqs.append(d_req_id)
-                    continue
-                self.reqs_need_send[transfer_id] = SendBlockMeta(
-                    p_req_id="",
-                    transfer_id=transfer_id,
-                    local_block_ids=[],
-                    ready=asyncio.Event(),
-                )
-            send_meta = self.reqs_need_send[transfer_id]
-            pending_reqs[d_req_id] = send_meta
 
+        plan, err_resp = self._resolve_send_plan(meta)
+        if err_resp is not None:
+            await sock.send_multipart((identity, self._encoder.encode(err_resp)))
+            return
+        assert plan is not None
+
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
+        pending_reqs, expired_reqs = self._register_pending_sends(meta)
         if expired_reqs:
             logger.warning(
                 "Requests %s were pulled after their KV expired on P side.",
@@ -338,7 +473,6 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             asyncio.create_task(wait_and_ret(d_req_id, send_meta))
             for d_req_id, send_meta in pending_reqs.items()
         ]
-
         try:
             while wait_tasks:
                 done, pending = await asyncio.wait(
@@ -346,19 +480,18 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                     timeout=self.worker_config.abort_request_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-
                 if not done:
                     logger.warning(
                         "Timeout waiting for P side ready: %s", list(pending_reqs)
                     )
-                    response = MooncakeXferResponse(
+                    timeout_resp = MooncakeXferResponse(
                         status=MooncakeXferResponseStatus.FINISH,
                         err_reqs=list(pending_reqs),
                         err_msg="Timeout waiting for P side ready.",
                         layout_id=meta.layout_id,
                     )
                     await sock.send_multipart(
-                        (identity, self._encoder.encode(response))
+                        (identity, self._encoder.encode(timeout_resp))
                     )
                     break
 
@@ -374,161 +507,8 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                     del pending_reqs[d_req_id]
                     done_reqs.append((d_req_id, send_meta))
 
-                async with self._sender_transfer_semaphore:
-                    ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-                    rejected_reqs: list[ReqId] = []
-                    rejected_msg: str | None = None
-                    failed: set[ReqId] | None = None
-                    peer = (
-                        meta.remote_hostname,
-                        meta.remote_port,
-                        meta.remote_tp_rank,
-                        meta.remote_pp_rank,
-                        meta.remote_pcp_rank,
-                    )
-                    try:
-                        for d_req_id, send_meta in done_reqs:
-                            live = (
-                                self.reqs_need_send.get(send_meta.transfer_id)
-                                is send_meta
-                            )
-                            if (
-                                live
-                                and not send_meta.cancelled
-                                and peer not in send_meta.claimed_peers
-                                and not (
-                                    send_meta.need_send
-                                    and send_meta.sent + send_meta.sending
-                                    >= send_meta.need_send
-                                )
-                            ):
-                                send_meta.claimed_peers.add(peer)
-                                send_meta.sending += 1
-                                ready_reqs.append((d_req_id, send_meta))
-                                if not send_meta.need_send:
-                                    self.resolve_need_send(
-                                        send_meta,
-                                        remote_tp_ranks,
-                                        meta.remote_pp_size,
-                                        meta.remote_pcp_size,
-                                    )
-                            elif send_meta.cancelled:
-                                rejected_reqs.append(d_req_id)
-                                rejected_msg = (
-                                    rejected_msg or "Request cancelled on P side."
-                                )
-                                logger.warning(
-                                    "Request %s cancelled before sending on P side.",
-                                    d_req_id,
-                                )
-                            elif live:
-                                rejected_reqs.append(d_req_id)
-                                reason = (
-                                    "Duplicate pull from consumer worker on P side."
-                                    if peer in send_meta.claimed_peers
-                                    else "Transfer already satisfied on P side."
-                                )
-                                rejected_msg = rejected_msg or reason
-                                logger.warning(
-                                    "Request %s rejected on P side: %s",
-                                    d_req_id,
-                                    reason,
-                                )
-                            else:
-                                logger.warning(
-                                    "Request %s expired before sending on P side.",
-                                    d_req_id,
-                                )
-
-                        (
-                            src_ptrs,
-                            dst_ptrs,
-                            lengths,
-                            err_reqs,
-                            err_msg,
-                        ) = self._plan_writes(ready_reqs, meta, plan)
-                        if rejected_reqs:
-                            err_reqs = [*rejected_reqs, *err_reqs]
-                            err_msg = (
-                                rejected_msg
-                                if err_msg is None
-                                else f"{rejected_msg}; {err_msg}"
-                            )
-                        err_req_set = set(err_reqs)
-                        ok_ready_reqs = [
-                            (d_req_id, send_meta)
-                            for d_req_id, send_meta in ready_reqs
-                            if d_req_id not in err_req_set
-                        ]
-
-                        if len(src_ptrs):
-                            remote_session = (
-                                f"{meta.remote_hostname}:{meta.remote_port}"
-                            )
-                            transfer_err_msg = await self.sender_loop.run_in_executor(
-                                self._sender_executor,
-                                self._send_blocks,
-                                remote_session,
-                                src_ptrs,
-                                dst_ptrs,
-                                lengths,
-                            )
-                            if transfer_err_msg is not None:
-                                err_msg = (
-                                    transfer_err_msg
-                                    if err_msg is None
-                                    else f"{err_msg}; {transfer_err_msg}"
-                                )
-                                err_reqs = list(err_reqs)
-                                for d_req_id, _ in ok_ready_reqs:
-                                    err_reqs.append(d_req_id)
-                                    err_req_set.add(d_req_id)
-                                ok_ready_reqs = []
-
-                        failed = err_req_set
-                    finally:
-                        for d_req_id, send_meta in ready_reqs:
-                            if (
-                                failed is not None
-                                and d_req_id not in failed
-                                and not send_meta.cancelled
-                            ):
-                                send_meta.sent += 1
-                            else:
-                                send_meta.claimed_peers.discard(peer)
-                            send_meta.sending -= 1
-                            if send_meta.sending != 0:
-                                continue
-                            if send_meta.cancelled:
-                                if (
-                                    self.reqs_need_send.get(send_meta.transfer_id)
-                                    is send_meta
-                                ):
-                                    self._drop_transfer(
-                                        send_meta.transfer_id, abort=True
-                                    )
-                                self.finished_sending_reqs.add(send_meta.p_req_id)
-                            elif (
-                                not send_meta.awaiting_commit
-                                and send_meta.need_send
-                                and send_meta.sent >= send_meta.need_send
-                                and self._drop_transfer(send_meta.transfer_id)
-                                is not None
-                            ):
-                                self.finished_sending_reqs.add(send_meta.p_req_id)
-
-                response = MooncakeXferResponse(
-                    status=response_status,
-                    ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
-                    err_reqs=err_reqs or None,
-                    err_msg=err_msg,
-                    layout_id=meta.layout_id,
-                    kv_checksums={
-                        d_req_id: send_meta.kv_checksums
-                        for d_req_id, send_meta in ok_ready_reqs
-                        if send_meta.kv_checksums is not None
-                    }
-                    or None,
+                response = await self._execute_and_settle_wave(
+                    done_reqs, meta, plan, remote_tp_ranks, response_status
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
         finally:
@@ -586,34 +566,10 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             )
         return super().get_finished()
 
-    def receive_kv(
-        self,
-        remote_engine_id: EngineId,
-        pull_metas: dict[ReqId, PullReqMeta],
-    ) -> None:
-        if self._layerwise_engine is None:
-            super().receive_kv(remote_engine_id, pull_metas)
-            return
-        selected_remote_pp = self._select_remote_workers(remote_engine_id)
-        worker_addrs = self._remote_worker_addrs(remote_engine_id, selected_remote_pp)
-        if not worker_addrs:
-            self._handle_failed_recv(pull_metas, list(pull_metas), "No source stages")
-            return
-        count = len(worker_addrs)
-        logger.debug(
-            "Receiving Mooncake KV for engine %s from producer TP ranks %s "
-            "and PP ranks %s",
-            remote_engine_id,
-            list(selected_remote_pp),
-            selected_remote_pp,
-        )
-        for pull_meta in pull_metas.values():
-            pull_meta.pull_tasks_count = count
-            self._layerwise_engine.received_layers[pull_meta.d_req_id] = set()
-        for worker_addr in worker_addrs:
-            asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
-            )
+    def _on_receive_kv_start(self, pull_metas: dict[ReqId, PullReqMeta]) -> None:
+        if self._layerwise_engine is not None:
+            for pull_meta in pull_metas.values():
+                self._layerwise_engine.received_layers[pull_meta.d_req_id] = set()
 
     async def receive_kv_from_single_worker(
         self,
@@ -625,21 +581,23 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
         include_layout = (
             not self._kv_layout_id or worker_addr not in self._acked_layout_peers
         )
-        while True:
-            metadata = self._build_pull_metadata(
-                pull_metas, include_layout=include_layout
-            )
-            encoded_data = self._encoder.encode(metadata)
-            logger.debug(
-                "MooncakeXferMetadata to %s is %d bytes (%s).",
-                worker_addr,
-                len(encoded_data),
-                "layout" if include_layout else "blocks",
-            )
-            logger.debug(
-                "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
-            )
-            try:
+        try:
+            while True:
+                metadata = self._build_pull_metadata(
+                    pull_metas, include_layout=include_layout
+                )
+                encoded_data = self._encoder.encode(metadata)
+                logger.debug(
+                    "MooncakeXferMetadata to %s is %d bytes (%s).",
+                    worker_addr,
+                    len(encoded_data),
+                    "layout" if include_layout else "blocks",
+                )
+                logger.debug(
+                    "Sending kv transfer request for %s on path: %s",
+                    req_ids,
+                    worker_addr,
+                )
                 with (
                     control.make_zmq_socket(
                         self.async_zmq_ctx,
@@ -660,6 +618,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                     while True:
                         ret_msg = await control._recv_unless_lost(sock, monitor)
                         if ret_msg is None:
+                            self._acked_layout_peers.discard(worker_addr)
                             self._forget_peer_agents(worker_addr)
                             self._handle_failed_recv(
                                 pull_metas,
@@ -702,14 +661,12 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                                 "peer finished without reporting a transfer result",
                             )
                             return
-            except zmq.ContextTerminated:
-                logger.debug(
-                    "ZMQ context terminated, exiting Mooncake receiver thread."
-                )
-                return
-            except Exception as e:
-                self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
-                return
+        except zmq.ContextTerminated:
+            logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
+            return
+        except Exception as e:
+            self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
+            return
 
     def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
         super()._complete_pull_task(pull_meta)
@@ -776,10 +733,10 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
     ) -> None:
         armed = []
         for p_req_id, (transfer_id, block_ids) in reqs_to_arm.items():
-            send_meta = self.reqs_need_send.setdefault(
-                transfer_id,
-                SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event()),
-            )
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if send_meta is None:
+                send_meta = SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event())
+                self.reqs_need_send[transfer_id] = send_meta
             send_meta.p_req_id = p_req_id
             send_meta.local_block_ids = block_ids
             send_meta.awaiting_commit = True
@@ -810,21 +767,11 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 if not send_meta.awaiting_commit:
                     send_meta.expire_time = time.perf_counter() + lease
 
-    def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
-        if not self.is_kv_producer and metadata.reqs_to_recv:
-            asyncio.run_coroutine_threadsafe(
-                self._start_load_kv(metadata.reqs_to_recv), self.receiver_loop
-            )
-        if not self.is_kv_producer and metadata.lease_heartbeats:
-            asyncio.run_coroutine_threadsafe(
-                self._send_lease_heartbeats(metadata.lease_heartbeats),
-                self.receiver_loop,
-            )
-        if self.is_kv_consumer:
-            return
+    def _handle_producer_step(self, metadata: MooncakeConnectorMetadata) -> None:
         if self._layerwise_engine is not None:
             self._layerwise_engine.start_step(metadata)
-        elif self.pcp_rank != 0:
+            return
+        if self.pcp_rank != 0:
             self.finished_sending_reqs.update(
                 req_id
                 for req_id, (_, block_ids) in metadata.reqs_to_send.items()
@@ -931,6 +878,3 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
 
     def _process_pending_transfers(self, wait: bool = False) -> None:
         self._require_layerwise_engine().process_pending_transfers(wait=wait)
-
-
-MooncakePushWorker = MooncakeConnectorWorker

@@ -138,9 +138,28 @@ class MooncakeBaseWorker:
 
     _uses_reader_pool_on_decode: ClassVar[bool] = False
 
+    # Direction/variant extension policies overridden by subclasses.
     @property
-    def _layerwise(self) -> bool:
-        return self.connector_config.layerwise
+    def _use_periodic_send_expiry(self) -> bool:
+        return True
+
+    @property
+    def _select_all_remote_pp_stages(self) -> bool:
+        return False
+
+    @property
+    def _allow_partial_layer_pairing(self) -> bool:
+        return False
+
+    def _drain_before_loop_stop(self) -> None:
+        """Drain in-flight RDMA writes while side-channel sockets are still open
+        so peers do not observe disconnect and reuse target blocks mid-write."""
+        executor = getattr(self, "_sender_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    def _listener_policy(self) -> control.ListenerPolicy:
+        return control.ListenerPolicy()
 
     @property
     def _kv_lease_duration(self) -> float | None:
@@ -152,71 +171,47 @@ class MooncakeBaseWorker:
             return 0
         return get_pcp_group().rank_in_group
 
-    # Layout compatibility properties delegating to RegisteredKVLayout while
-    # still tolerating tests that construct bare instances via __new__.
+    # Direct single-source-of-truth delegations to RegisteredKVLayout.
     @property
     def _layout(self) -> TransferLayout:
-        kv = self.__dict__.get("_kv_layout")
-        return kv.layout if kv is not None else self.__dict__["_layout_fallback"]
+        return self._kv_layout.layout
 
     @_layout.setter
     def _layout(self, value: TransferLayout) -> None:
-        kv = self.__dict__.get("_kv_layout")
-        if kv is not None:
-            kv.layout = value
-        else:
-            self.__dict__["_layout_fallback"] = value
+        self._kv_layout.layout = value
 
     @property
     def _kv_layout_id(self) -> int:
-        kv = self.__dict__.get("_kv_layout")
-        return kv.layout_id if kv is not None else self.__dict__.get("_layout_id_fb", 0)
+        return self._kv_layout.layout_id
 
     @_kv_layout_id.setter
     def _kv_layout_id(self, value: int) -> None:
-        kv = self.__dict__.get("_kv_layout")
-        if kv is not None:
-            kv.layout_id = value
-        else:
-            self.__dict__["_layout_id_fb"] = value
+        self._kv_layout.layout_id = value
 
     @property
     def registered_regions(self) -> list[TransferRegion]:
-        return list(self._layout.layers.values())
+        return self._kv_layout.regions
 
     @property
     def device_kv_caches(self) -> KVCacheViews | dict[str, torch.Tensor]:
-        kv = self.__dict__.get("_kv_layout")
-        return (
-            kv.device_kv_caches
-            if kv is not None
-            else self.__dict__.get("_device_kv_caches_fb", {})
-        )
-
-    @device_kv_caches.setter
-    def device_kv_caches(self, value: KVCacheViews | dict[str, torch.Tensor]) -> None:
-        kv = self.__dict__.get("_kv_layout")
-        if kv is not None:
-            kv.device_kv_caches = value
-        else:
-            self.__dict__["_device_kv_caches_fb"] = value
+        return self._kv_layout.device_kv_caches
 
     @property
     def _layer_specs(self) -> dict[str, KVCacheSpec]:
-        kv = self.__dict__.get("_kv_layout")
-        return (
-            kv.layer_specs
-            if kv is not None
-            else self.__dict__.get("_layer_specs_fb", {})
-        )
+        return self._kv_layout.layer_specs
 
-    @_layer_specs.setter
-    def _layer_specs(self, value: dict[str, KVCacheSpec]) -> None:
-        kv = self.__dict__.get("_kv_layout")
-        if kv is not None:
-            kv.layer_specs = value
-        else:
-            self.__dict__["_layer_specs_fb"] = value
+    # Direct delegations to PeerDirectory (single source of truth).
+    @property
+    def _remote_agents(self) -> dict[EngineId, dict[int, dict[int, str]]]:
+        return self._peers.agents
+
+    @_remote_agents.setter
+    def _remote_agents(self, value: dict[EngineId, dict[int, dict[int, str]]]) -> None:
+        self._peers.agents = value
+
+    @property
+    def _tp_size(self) -> dict[EngineId, int]:
+        return self._peers.tp_sizes
 
     def __init__(
         self,
@@ -227,6 +222,7 @@ class MooncakeBaseWorker:
         connector_config: MooncakeConnectorConfig,
     ):
         self.connector_config = connector_config
+        self._shutdown = False
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
 
         self.vllm_config = vllm_config
@@ -301,8 +297,19 @@ class MooncakeBaseWorker:
                 protocol=str(cfg.mooncake_protocol),
             )
 
-        self._remote_agents: dict[EngineId, dict[int, dict[int, str]]] = {}
-        self._pending_bootstrap_queries: dict[str, asyncio.Event] = {}
+        try:
+            self._init_runtime_state(vllm_config, engine_id, kv_cache_config)
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def _init_runtime_state(
+        self,
+        vllm_config: VllmConfig,
+        engine_id: str,
+        kv_cache_config: "KVCacheConfig",
+    ) -> None:
+        cfg = self.worker_config
         self.side_channel_port: int = 0
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
@@ -318,7 +325,6 @@ class MooncakeBaseWorker:
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
         self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
 
-        # For kv_both, act as both prefiller and decoder.
         if not self.is_kv_consumer:
             self._sender_executor = ThreadPoolExecutor(
                 max_workers=cfg.num_workers,
@@ -365,6 +371,7 @@ class MooncakeBaseWorker:
         self._invalid_block_ids: queue.Queue[set[int]] = queue.Queue()
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
+        self._inflight_heartbeats: set[EngineId] = set()
 
         self.xfer_stats = MooncakeKVConnectorStats()
         self.block_size = vllm_config.cache_config.block_size
@@ -385,7 +392,6 @@ class MooncakeBaseWorker:
             "Detected attention backends %s",
             [backend.get_name() for backend in self.attn_backends],
         )
-        self._tp_size: dict[EngineId, int] = {self.engine_id: self.tp_size}
         self.transfer_topo = TransferTopology(
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
@@ -395,6 +401,12 @@ class MooncakeBaseWorker:
             is_mamba=kv_cache_config.has_mamba_layers,
             total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
             attn_backends=self.attn_backends,
+        )
+        self._peers = control.PeerDirectory(
+            local_engine_id=self.engine_id,
+            local_tp_size=self.tp_size,
+            transfer_topo=self.transfer_topo,
+            connector_timeout=cfg.connector_timeout,
         )
 
         self.async_zmq_ctx = control._make_async_zmq_ctx()
@@ -406,37 +418,43 @@ class MooncakeBaseWorker:
         if getattr(self, "async_zmq_ctx", None) is not None:
             self.shutdown()
 
-    def shutdown(self):
-        """Cleanup background threads on destruction."""
+    def shutdown(self) -> None:
+        """Idempotently stop loops, executors, ZMQ context, and backend."""
+        if getattr(self, "_shutdown", False):
+            return
+        self._shutdown = True
         shared_engine = getattr(self, "_shared_engine", None)
         if shared_engine is not None:
             clear_shared_transfer_engine(shared_engine)
+        self._drain_before_loop_stop()
         loops_stopped = True
-        if not self.is_kv_consumer:
-            loops_stopped = (
-                control._stop_loop(self.sender_loop, self._sender_listener_t)
-                and loops_stopped
-            )
+        if not getattr(self, "is_kv_consumer", True):
+            sender_loop = getattr(self, "sender_loop", None)
+            sender_t = getattr(self, "_sender_listener_t", None)
+            if sender_loop is not None and sender_t is not None:
+                loops_stopped = (
+                    control._stop_loop(sender_loop, sender_t) and loops_stopped
+                )
             bootstrap = getattr(self, "bootstrap_server", None)
             if bootstrap is not None:
                 bootstrap.shutdown()
-        if not self.is_kv_producer:
-            loops_stopped = (
-                control._stop_loop(self.receiver_loop, self._mooncake_receiver_t)
-                and loops_stopped
-            )
+        if not getattr(self, "is_kv_producer", True):
+            recv_loop = getattr(self, "receiver_loop", None)
+            recv_t = getattr(self, "_mooncake_receiver_t", None)
+            if recv_loop is not None and recv_t is not None:
+                loops_stopped = control._stop_loop(recv_loop, recv_t) and loops_stopped
         self._shutdown_executors()
-        if loops_stopped:
-            self.async_zmq_ctx.term()
-        else:
-            self.async_zmq_ctx.destroy(linger=0)
+        ctx = getattr(self, "async_zmq_ctx", None)
+        if ctx is not None:
+            if loops_stopped:
+                ctx.term()
+            else:
+                ctx.destroy(linger=0)
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
 
     def _shutdown_executors(self) -> None:
-        executor = getattr(self, "_sender_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=False)
+        """Hook for subclasses to shut down additional executors after loops stop."""
 
     def _bind_sender_thread_device(self) -> None:
         """Bind each pool thread to this worker's CUDA device."""
@@ -487,7 +505,7 @@ class MooncakeBaseWorker:
     def _invalidate_peer_layouts(self) -> None:
         """Hook called before re-registering KV caches."""
 
-    def _on_kv_layout_ready(self) -> None:
+    def _on_kv_layout_ready(self, candidate_layout: TransferLayout) -> None:
         """Hook called after regions are built and before backend registration."""
 
     def register_kv_caches(self, kv_caches: KVCacheViews) -> None:
@@ -541,8 +559,12 @@ class MooncakeBaseWorker:
             register=self.register_worker_with_bootstrap,
             handle_control=self._handle_control_message,
             handle_request=self._handle_sender_request,
-            expire_loop=None if self._layerwise else self._expire_sends_periodically,
-            layerwise=self._layerwise,
+            expire_loop=(
+                self._expire_sends_periodically
+                if self._use_periodic_send_expiry
+                else None
+            ),
+            policy=self._listener_policy(),
         )
 
     def _decode_heartbeat(self, message: bytes) -> MooncakeLeaseHeartbeat | None:
@@ -615,6 +637,16 @@ class MooncakeBaseWorker:
         if remote_pp_size > 1 and remote_pp_size != self.pp_size:
             expected *= remote_pp_size
         return expected
+
+    def _make_send_placeholder(self, transfer_id: TransferId) -> SendBlockMeta:
+        """Create a bounded-lifetime placeholder when D arrives before P finishes."""
+        return SendBlockMeta(
+            p_req_id="",
+            transfer_id=transfer_id,
+            local_block_ids=[],
+            ready=asyncio.Event(),
+            expire_time=time.perf_counter() + self.worker_config.abort_request_timeout,
+        )
 
     def _drop_transfer(
         self, transfer_id: TransferId, *, abort: bool = False
@@ -711,8 +743,8 @@ class MooncakeBaseWorker:
                 break
 
         return KVConnectorTransferResults(
-            finished_sending=set(finished_sending_reqs or ()),
-            finished_recving=set(finished_recving_reqs or ()),
+            finished_sending=finished_sending_reqs or set(),
+            finished_recving=finished_recving_reqs or set(),
             failed_recving=failed_recving_reqs,
             kv_checksums=kv_checksums,
         )
@@ -723,9 +755,7 @@ class MooncakeBaseWorker:
         return self.xfer_stats.clone_and_reset()
 
     def _forget_peer_agents(self, worker_addr: str) -> None:
-        for engine_id, agents in list(self._remote_agents.items()):
-            if any(worker_addr in pp_addrs.values() for pp_addrs in agents.values()):
-                del self._remote_agents[engine_id]
+        self._peers.forget_peer(worker_addr)
 
     async def receive_kv_from_single_worker(
         self,
@@ -780,60 +810,23 @@ class MooncakeBaseWorker:
                 break
         return result
 
-    async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str) -> None:
-        try:
-            data = await control.query_bootstrap_workers(
-                remote_bootstrap_addr, timeout=self.worker_config.connector_timeout
-            )
-            for _, dp_entry in data.items():
-                remote_engine_id = dp_entry["engine_id"]
-                self._remote_agents[remote_engine_id] = {
-                    int(tp_rank): {
-                        int(pp_rank): worker_addr
-                        for pp_rank, worker_addr in tp_entry.items()
-                    }
-                    for tp_rank, tp_entry in dp_entry["worker_addr"].items()
-                }
-                self._tp_size[remote_engine_id] = len(dp_entry["worker_addr"])
-        except Exception as e:
-            logger.error(
-                "Failed to connect to bootstrap server %s (%s): %s",
-                remote_bootstrap_addr,
-                type(e).__name__,
-                e,
-            )
-
-        self._pending_bootstrap_queries[remote_bootstrap_addr].set()
-        del self._pending_bootstrap_queries[remote_bootstrap_addr]
-
     def _select_remote_workers(
         self, remote_engine_id: EngineId
     ) -> dict[int, list[int]]:
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
-            self._tp_size[remote_engine_id]
+        return self._peers.select_workers(
+            remote_engine_id,
+            local_pp_size=self.pp_size,
+            local_pp_rank=self.pp_rank,
+            all_pp_stages=self._select_all_remote_pp_stages,
         )
-        selected_remote_pp: dict[int, list[int]] = {}
-        for remote_tp_rank in remote_tp_ranks:
-            pp_to_addr = self._remote_agents[remote_engine_id][remote_tp_rank]
-            if (
-                not self._layerwise
-                and self.pp_size == len(pp_to_addr)
-                and self.pp_rank in pp_to_addr
-            ):
-                selected_remote_pp[remote_tp_rank] = [self.pp_rank]
-            else:
-                selected_remote_pp[remote_tp_rank] = sorted(pp_to_addr)
-        return selected_remote_pp
 
     def _remote_worker_addrs(
         self, remote_engine_id: EngineId, selected_remote_pp: dict[int, list[int]]
     ) -> list[str]:
-        agents = self._remote_agents[remote_engine_id]
-        return [
-            agents[tp_rank][pp_rank]
-            for tp_rank, pp_ranks in selected_remote_pp.items()
-            for pp_rank in pp_ranks
-        ]
+        return self._peers.worker_addrs(remote_engine_id, selected_remote_pp)
+
+    def _on_receive_kv_start(self, pull_metas: dict[ReqId, PullReqMeta]) -> None:
+        """Hook called right before spawning peer receive tasks."""
 
     def receive_kv(
         self,
@@ -842,6 +835,9 @@ class MooncakeBaseWorker:
     ) -> None:
         selected_remote_pp = self._select_remote_workers(remote_engine_id)
         worker_addrs = self._remote_worker_addrs(remote_engine_id, selected_remote_pp)
+        if not worker_addrs:
+            self._handle_failed_recv(pull_metas, list(pull_metas), "No source stages")
+            return
         count = len(worker_addrs)
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer TP ranks %s "
@@ -852,54 +848,59 @@ class MooncakeBaseWorker:
         )
         for pull_meta in pull_metas.values():
             pull_meta.pull_tasks_count = count
+        self._on_receive_kv_start(pull_metas)
         for worker_addr in worker_addrs:
             asyncio.create_task(
                 self.receive_kv_from_single_worker(worker_addr, pull_metas)
             )
 
     async def _query_bootstrap(self, remote_bootstrap_addr: str) -> None:
-        if remote_bootstrap_addr not in self._pending_bootstrap_queries:
-            self._pending_bootstrap_queries[remote_bootstrap_addr] = asyncio.Event()
-            await self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
-        else:
-            await self._pending_bootstrap_queries[remote_bootstrap_addr].wait()
+        await self._peers.query(remote_bootstrap_addr)
 
     async def _send_lease_heartbeat(
         self, remote_engine_id: EngineId, heartbeat: LeaseHeartbeat
     ) -> None:
-        if remote_engine_id not in self._remote_agents:
-            await self._query_bootstrap(heartbeat.remote_bootstrap_addr)
-            if remote_engine_id not in self._remote_agents:
-                logger.warning(
-                    "Skipping KV lease renewal for %d requests: remote "
-                    "engine_id %s not found from bootstrap server %s.",
-                    len(heartbeat.transfer_ids),
-                    remote_engine_id,
-                    heartbeat.remote_bootstrap_addr,
-                )
-                return
-        payload = self._encoder.encode(
-            MooncakeLeaseHeartbeat(lease_transfer_ids=heartbeat.transfer_ids)
-        )
-        selected_remote_pp = self._select_remote_workers(remote_engine_id)
-        await asyncio.gather(
-            *(
-                self._send_heartbeat_to_worker(addr, payload)
-                for addr in self._remote_worker_addrs(
-                    remote_engine_id, selected_remote_pp
+        if remote_engine_id in self._inflight_heartbeats:
+            return
+        self._inflight_heartbeats.add(remote_engine_id)
+        try:
+            if not self._peers.has_engine(remote_engine_id):
+                await self._query_bootstrap(heartbeat.remote_bootstrap_addr)
+                if not self._peers.has_engine(remote_engine_id):
+                    logger.warning(
+                        "Skipping KV lease renewal for %d requests: remote "
+                        "engine_id %s not found from bootstrap server %s.",
+                        len(heartbeat.transfer_ids),
+                        remote_engine_id,
+                        heartbeat.remote_bootstrap_addr,
+                    )
+                    return
+            payload = self._encoder.encode(
+                MooncakeLeaseHeartbeat(lease_transfer_ids=heartbeat.transfer_ids)
+            )
+            selected_remote_pp = self._select_remote_workers(remote_engine_id)
+            await asyncio.gather(
+                *(
+                    self._send_heartbeat_to_worker(addr, payload)
+                    for addr in self._remote_worker_addrs(
+                        remote_engine_id, selected_remote_pp
+                    )
                 )
             )
-        )
+        finally:
+            self._inflight_heartbeats.discard(remote_engine_id)
 
     async def _send_heartbeat_to_worker(self, worker_addr: str, payload: bytes) -> None:
         assert self._kv_lease_duration is not None
+        timeout_s = self._kv_lease_duration / 6
         try:
             with control.make_zmq_socket(
                 self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
             ) as sock:
-                sock.setsockopt(zmq.RCVTIMEO, int(self._kv_lease_duration / 6 * 1000))
+                sock.setsockopt(zmq.RCVTIMEO, int(timeout_s * 1000))
                 await sock.send(payload)
-                response = self._xfer_resp_decoder.decode(await sock.recv())
+                reply = await asyncio.wait_for(sock.recv(), timeout=timeout_s)
+                response = self._xfer_resp_decoder.decode(reply)
         except zmq.ContextTerminated:
             return
         except Exception as e:
@@ -921,7 +922,7 @@ class MooncakeBaseWorker:
     ) -> None:
         remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
         await self._query_bootstrap(remote_bootstrap_addr)
-        if remote_engine_id not in self._remote_agents:
+        if not self._peers.has_engine(remote_engine_id):
             self._handle_failed_recv(
                 pull_metas,
                 list(pull_metas),
@@ -935,7 +936,7 @@ class MooncakeBaseWorker:
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
     ) -> None:
         for remote_engine_id, pull_metas in reqs_to_recv.items():
-            if remote_engine_id not in self._remote_agents:
+            if not self._peers.has_engine(remote_engine_id):
                 asyncio.create_task(
                     self.handle_new_engine_id(remote_engine_id, pull_metas)
                 )
@@ -990,18 +991,8 @@ class MooncakeBaseWorker:
                 if not aborted_meta.sending and aborted_meta.awaiting_commit:
                     self.finished_sending_reqs.add(aborted_meta.p_req_id)
 
-    def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
-        if not self.is_kv_producer and metadata.reqs_to_recv:
-            asyncio.run_coroutine_threadsafe(
-                self._start_load_kv(metadata.reqs_to_recv), self.receiver_loop
-            )
-        if not self.is_kv_producer and metadata.lease_heartbeats:
-            asyncio.run_coroutine_threadsafe(
-                self._send_lease_heartbeats(metadata.lease_heartbeats),
-                self.receiver_loop,
-            )
-        if self.is_kv_consumer:
-            return
+    def _handle_producer_step(self, metadata: MooncakeConnectorMetadata) -> None:
+        """Process producer-side step metadata on the model thread."""
         if self.pcp_rank != 0:
             self.finished_sending_reqs.update(
                 req_id
@@ -1012,6 +1003,19 @@ class MooncakeBaseWorker:
             asyncio.run_coroutine_threadsafe(
                 self.record_send_reqs(metadata), self.sender_loop
             )
+
+    def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
+        if not self.is_kv_producer and metadata.reqs_to_recv:
+            asyncio.run_coroutine_threadsafe(
+                self._start_load_kv(metadata.reqs_to_recv), self.receiver_loop
+            )
+        if not self.is_kv_producer and metadata.lease_heartbeats:
+            asyncio.run_coroutine_threadsafe(
+                self._send_lease_heartbeats(metadata.lease_heartbeats),
+                self.receiver_loop,
+            )
+        if not self.is_kv_consumer:
+            self._handle_producer_step(metadata)
 
     def save_kv_layer(self, layer_name: str) -> None:
         pass
@@ -1030,7 +1034,7 @@ class MooncakeBaseWorker:
         return plan_layer_copies(
             producer,
             consumer,
-            allow_partial=self._layerwise,
+            allow_partial=self._allow_partial_layer_pairing,
             use_mla=self.use_mla,
             layer_specs=self._layer_specs,
             mamba_groups=mamba_groups,
@@ -1040,10 +1044,7 @@ class MooncakeBaseWorker:
         return self._plan_layer_copies(TransferLayout.from_peer(meta), self._layout)
 
     def _filter_host_block_ids(self, block_ids: list[list[int]]) -> list[list[int]]:
-        kv = self.__dict__.get("_kv_layout")
-        if kv is not None:
-            return kv.filter_host_block_ids(block_ids)
-        return block_ids
+        return self._kv_layout.filter_host_block_ids(block_ids)
 
     def _build_pull_metadata(
         self,
@@ -1073,18 +1074,20 @@ class MooncakeBaseWorker:
         include_regions: bool,
         read_lease_timeout_s: float | None = None,
     ) -> MooncakeXferMetadata:
+        kv_layout = self._kv_layout
+        layout = kv_layout.layout
         return MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
-            physical_blocks_per_group=(self._layout.splits if include_regions else []),
-            layout_id=self._kv_layout_id,
+            physical_blocks_per_group=(layout.splits if include_regions else []),
+            layout_id=kv_layout.layout_id,
             req_blocks=req_blocks,
-            regions=self.registered_regions if include_regions else [],
+            regions=kv_layout.regions if include_regions else [],
             requires_draft_context_kv=(
-                include_regions and self._layout.requires_draft_context_kv
+                include_regions and layout.requires_draft_context_kv
             ),
             read_lease_timeout_s=read_lease_timeout_s,
         )

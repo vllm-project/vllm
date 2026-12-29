@@ -79,7 +79,11 @@ def validate_vmm_registration(
 
 
 class RegisteredKVLayout:
-    """Encapsulates registered KV pools, per-layer regions, and layout id."""
+    """Encapsulates registered KV pools, per-layer regions, and layout id.
+
+    Registration is transactional: candidate regions, layout validation, and
+    backend registration must all succeed before mutating published layout state.
+    """
 
     def __init__(
         self,
@@ -155,14 +159,14 @@ class RegisteredKVLayout:
         self,
         kv_caches: KVCacheViews,
         *,
-        before_register: Callable[[], None] | None = None,
+        before_register: Callable[[TransferLayout], None] | None = None,
     ) -> None:
-        """Build TransferRegions, run optional layout validation, and register."""
+        """Build TransferRegions, validate, register with backend, then commit."""
         config = self.kv_cache_config
         memory = kv_caches.memory
         registered_pools: list[int] = []
         # Odd, so never 0 (the "layout on every pull" marker).
-        self.layout_id = secrets.randbits(63) | 1
+        candidate_layout_id = secrets.randbits(63) | 1
 
         splits = self.resolve_physical_blocks_per_group(kv_caches)
         layers: dict[str, TransferRegion] = {}
@@ -219,18 +223,26 @@ class RegisteredKVLayout:
             for pool in registered_pools
             for tensor in memory.registration_tensors[pool]
         }
-        self.seen_base_addresses = list(registered)
-        self._kv_data_lens = [tensor.nbytes for tensor in registered.values()]
+        candidate_addrs = list(registered)
+        candidate_lens = [tensor.nbytes for tensor in registered.values()]
 
         if not registered:
             raise RuntimeError("No KV cache tensors were registered with Mooncake.")
 
-        self.layout = replace(
+        candidate_layout = replace(
             self.layout, splits=splits, layers=layers, layer_views=layer_views
         )
+        candidate_regions = memory_regions(candidate_addrs, candidate_lens)
         if before_register is not None:
-            before_register()
-        self._backend.register_regions(self.memory_regions)
+            before_register(candidate_layout)
+        self._backend.register_regions(candidate_regions)
+
+        # Commit published state only after validation and backend registration.
+        self.layout_id = candidate_layout_id
+        self.seen_base_addresses = candidate_addrs
+        self._kv_data_lens = candidate_lens
+        self.layout = candidate_layout
+        self._kv_unregistered = False
         self.device_kv_caches = kv_caches
         logger.debug("Registered %d layer regions", len(layers))
 
@@ -248,9 +260,9 @@ class RegisteredKVLayout:
 
     def filter_host_block_ids(self, block_ids: list[list[int]]) -> list[list[int]]:
         """Empty the host-resident groups a non-leader rank does not own."""
-        if not self.kv_cache_config.hisparse_shared_host_pool or (
-            self.tp_rank == get_hisparse_host_leader_rank(self.vllm_config)
-        ):
+        if not self.kv_cache_config.hisparse_shared_host_pool:
+            return block_ids
+        if self.tp_rank == get_hisparse_host_leader_rank(self.vllm_config):
             return block_ids
         return [
             [] if group.host_resident else ids

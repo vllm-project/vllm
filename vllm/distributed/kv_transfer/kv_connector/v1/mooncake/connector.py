@@ -80,6 +80,8 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, Generic[WorkerT]):
 
     _cache_hit_source = CacheHitSource.P2P
     _supports_layerwise: ClassVar[bool] = False
+    _supports_pcp: ClassVar[bool] = False
+    _enable_far: ClassVar[bool] = True
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -114,6 +116,11 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, Generic[WorkerT]):
             _validate_layerwise_config(vllm_config, role, kv_cache_config)
         parallel = vllm_config.parallel_config
         if parallel.prefill_context_parallel_size > 1:
+            if not self._supports_pcp:
+                raise ValueError(
+                    f"{type(self).__name__} does not support PCP "
+                    "(prefill_context_parallel_size > 1)."
+                )
             if parallel.decode_context_parallel_size != 1:
                 raise ValueError("Mooncake PCP requires complete KV replicas (DCP=1).")
             if role == KVConnectorRole.WORKER:
@@ -145,6 +152,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, Generic[WorkerT]):
                 self.engine_id,
                 kv_cache_config,
                 connector_config=self.connector_config,
+                enable_far=self._enable_far,
             )
 
     @classmethod
@@ -277,10 +285,13 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, Generic[WorkerT]):
         self.connector_worker.save_kv_layer(layer_name)
 
     def can_preempt(self, request_id: str) -> bool:
-        return (
-            self.connector_scheduler is None
-            or self.connector_scheduler.far.can_preempt(request_id)
+        return self.connector_scheduler is None or self.connector_scheduler.can_preempt(
+            request_id
         )
+
+    def shutdown(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
 
     def wait_for_save(self) -> None:
         assert self.connector_worker is not None
@@ -316,6 +327,7 @@ class MooncakeConnector(MooncakeBaseConnector[MooncakeConnectorWorker]):
     """Push-based (WRITE) Mooncake KV transfer connector."""
 
     _supports_layerwise: ClassVar[bool] = True
+    _supports_pcp: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -336,6 +348,8 @@ class MooncakeConnector(MooncakeBaseConnector[MooncakeConnectorWorker]):
 class MooncakePullConnector(MooncakeBaseConnector[MooncakePullConnectorWorker]):
     """Pull-based (READ) Mooncake KV transfer connector."""
 
+    _enable_far: ClassVar[bool] = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -343,8 +357,6 @@ class MooncakePullConnector(MooncakeBaseConnector[MooncakePullConnectorWorker]):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.far.enabled = False
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakePullConnectorWorker(
                 vllm_config,

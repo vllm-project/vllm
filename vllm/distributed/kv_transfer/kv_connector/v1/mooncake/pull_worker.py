@@ -84,11 +84,24 @@ class ReadLeases:
         self, transfer_id: TransferId, reader: ReaderKey, now: float | None = None
     ) -> bool:
         """Record that `reader` was given `transfer_id`'s block ids."""
-        if reader in self._reported.get(transfer_id, ()):
+        if reader in self._reported.get(transfer_id, ()) or reader in self._held.get(
+            transfer_id, ()
+        ):
             return False
         self._held.setdefault(transfer_id, {})[reader] = (
             time.perf_counter() if now is None else now
         )
+        return True
+
+    def skip(self, transfer_id: TransferId, reader: ReaderKey) -> bool:
+        """Record a reader that legitimately needs no data (e.g. full prefix hit).
+
+        Refuses to overwrite an active read lease so duplicate zero-byte
+        requests cannot release blocks still being read.
+        """
+        if reader in self._held.get(transfer_id, ()):
+            return False
+        self._reported.setdefault(transfer_id, set()).add(reader)
         return True
 
     def renew(
@@ -116,12 +129,16 @@ class ReadLeases:
         timeout: float | None = None,
         now: float | None = None,
     ) -> bool:
-        """Record that `reader` is done; return whether its lease was still live."""
+        """Record that `reader` is done; return whether its lease was still live.
+
+        An unsolicited report from a reader that does not hold an active lease
+        is ignored so it cannot prematurely release another reader's blocks.
+        """
         readers = self._held.get(transfer_id)
         seen = readers.pop(reader, None) if readers is not None else None
-        self._reported.setdefault(transfer_id, set()).add(reader)
         if seen is None:
             return False
+        self._reported.setdefault(transfer_id, set()).add(reader)
         if timeout is not None:
             ts = time.perf_counter() if now is None else now
             if ts - seen > timeout:
@@ -135,11 +152,7 @@ class ReadLeases:
     def may_release(
         self, transfer_id: TransferId, timeout: float, now: float | None = None
     ) -> bool:
-        """Whether the blocks of this transfer are free to be released.
-
-        That is the case once no reader holds a live lease: all of them either
-        reported in or disappeared, which `timeout` decides.
-        """
+        """Whether the blocks of this transfer are free to be released."""
         readers = self._held.get(transfer_id)
         if not readers:
             return True
@@ -197,6 +210,11 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 "MooncakePullConnectorWorker does not support "
                 "transfer_mode='layerwise'."
             )
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "MooncakePullConnectorWorker does not support PCP "
+                "(prefill_context_parallel_size > 1)."
+            )
         super().__init__(
             vllm_config, engine_id, kv_cache_config, connector_config=connector_config
         )
@@ -250,6 +268,8 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
             return
         if not send_meta.need_send:
             return
+        if self._leases.holders(send_meta.transfer_id):
+            return
         if self._leases.reported(send_meta.transfer_id) < send_meta.need_send:
             return
         if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
@@ -266,6 +286,14 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         )
         self._complete_transfer_if_read_by_all(send_meta)
         return held
+
+    def _mark_reader_skipped(
+        self, send_meta: SendBlockMeta, readers_key: ReaderKey
+    ) -> bool:
+        if not self._leases.skip(send_meta.transfer_id, readers_key):
+            return False
+        self._complete_transfer_if_read_by_all(send_meta)
+        return True
 
     def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
         self._leases.forget(transfer_id)
@@ -342,8 +370,28 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 "The prefiller released this request before handing out its blocks.",
             )
         if not self._leases.hand_out(send_meta.transfer_id, readers_key):
-            return None, "This reader already reported the transfer."
+            return None, "This reader already holds or reported the transfer."
         return send_meta.local_block_ids, None
+
+    def _collect_admitted_entry(
+        self,
+        d_req_id: ReqId,
+        send_meta: SendBlockMeta,
+        readers_key: ReaderKey,
+        resolved: dict[ReqId, tuple[TransferId, list[list[int]]]],
+        kv_checksums: dict[ReqId, bytes],
+        err_reqs: list[ReqId],
+        err_msg: str | None,
+    ) -> str | None:
+        block_ids, admit_err = self._admit_pull_transfer(send_meta, readers_key)
+        if admit_err is not None:
+            err_reqs.append(d_req_id)
+            return err_msg or admit_err
+        assert block_ids is not None
+        resolved[d_req_id] = (send_meta.transfer_id, block_ids)
+        if send_meta.kv_checksums is not None:
+            kv_checksums[d_req_id] = send_meta.kv_checksums
+        return err_msg
 
     async def _handle_pull_request(
         self,
@@ -382,42 +430,38 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                             d_req_id,
                         )
                         err_reqs.append(d_req_id)
-                        if err_msg is None:
-                            err_msg = (
-                                "The prefiller released this request before handing "
-                                "out its blocks."
-                            )
+                        err_msg = (
+                            err_msg
+                            or "The prefiller released this request before handing "
+                            "out its blocks."
+                        )
                         continue
-                    send_meta = SendBlockMeta(
-                        p_req_id="",
-                        transfer_id=transfer_id,
-                        local_block_ids=[],
-                        ready=asyncio.Event(),
-                        expire_time=time.perf_counter()
-                        + self.worker_config.abort_request_timeout,
-                    )
+                    send_meta = self._make_send_placeholder(transfer_id)
                     self.reqs_need_send[transfer_id] = send_meta
                 self._resolve_expected_readers(
                     send_meta, request.tp_size, request.pp_size
                 )
 
                 if not needs_data:
+                    if not self._mark_reader_skipped(send_meta, readers_key):
+                        err_reqs.append(d_req_id)
+                        err_msg = (
+                            err_msg
+                            or "This reader already holds a lease on this transfer."
+                        )
+                        continue
                     resolved[d_req_id] = (transfer_id, [])
-                    self._mark_reader_done(send_meta, readers_key)
                     continue
                 if send_meta.ready.is_set() or send_meta.aborted.is_set():
-                    block_ids, admit_err = self._admit_pull_transfer(
-                        send_meta, readers_key
+                    err_msg = self._collect_admitted_entry(
+                        d_req_id,
+                        send_meta,
+                        readers_key,
+                        resolved,
+                        kv_checksums,
+                        err_reqs,
+                        err_msg,
                     )
-                    if admit_err is not None:
-                        err_reqs.append(d_req_id)
-                        if err_msg is None:
-                            err_msg = admit_err
-                        continue
-                    assert block_ids is not None
-                    resolved[d_req_id] = (transfer_id, block_ids)
-                    if send_meta.kv_checksums is not None:
-                        kv_checksums[d_req_id] = send_meta.kv_checksums
                     continue
                 waiters[
                     asyncio.create_task(self._wait_for_blocks(d_req_id, send_meta))
@@ -461,8 +505,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 )
                 if not done:
                     err_reqs.extend(d_req_id for d_req_id, _ in waiters.values())
-                    if err_msg is None:
-                        err_msg = "Timeout waiting for P side ready."
+                    err_msg = err_msg or "Timeout waiting for P side ready."
                     for task in waiters:
                         _, send_meta = waiters[task]
                         if send_meta.p_req_id == "" and not self._leases.holders(
@@ -470,25 +513,22 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                         ):
                             self._drop_transfer(send_meta.transfer_id, abort=True)
                         else:
-                            self._mark_reader_done(send_meta, readers_key)
+                            self._mark_reader_skipped(send_meta, readers_key)
                         task.cancel()
                     waiters.clear()
                     continue
 
                 for task in done:
                     d_req_id, send_meta = waiters.pop(task)
-                    block_ids, admit_err = self._admit_pull_transfer(
-                        send_meta, readers_key
+                    err_msg = self._collect_admitted_entry(
+                        d_req_id,
+                        send_meta,
+                        readers_key,
+                        resolved,
+                        kv_checksums,
+                        err_reqs,
+                        err_msg,
                     )
-                    if admit_err is not None:
-                        err_reqs.append(d_req_id)
-                        if err_msg is None:
-                            err_msg = admit_err
-                        continue
-                    assert block_ids is not None
-                    resolved[d_req_id] = (send_meta.transfer_id, block_ids)
-                    if send_meta.kv_checksums is not None:
-                        kv_checksums[d_req_id] = send_meta.kv_checksums
         finally:
             for task in waiters:
                 task.cancel()
@@ -549,6 +589,65 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
     def _settle_batch(self, pull_metas: dict[ReqId, PullReqMeta]) -> None:
         for pull_meta in pull_metas.values():
             self._finish_reader_task(pull_meta)
+
+    async def _execute_read_wave(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        sock: zmq.asyncio.Socket,
+        meta: MooncakeXferMetadata,
+        layout: _PeerLayout,
+        pull_metas: dict[ReqId, PullReqMeta],
+        resolved: dict[ReqId, tuple[TransferId, list[list[int]]]],
+        active: set[TransferId],
+        done_sent: set[TransferId],
+        awaiting_ack: dict[TransferId, set[ReqId]],
+    ) -> None:
+        wave_reqs = {
+            req_id: transfer_id for req_id, (transfer_id, _) in resolved.items()
+        }
+        try:
+            local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = self._plan_reads(
+                pull_metas, resolved, layout.plan
+            )
+            if err_reqs:
+                self._fail_requests(
+                    pull_metas, err_reqs, err_msg or "read planning failed"
+                )
+            if len(local_ptrs):
+                read_err = await loop.run_in_executor(
+                    self._reader_executor,
+                    partial(
+                        self._transfer_blocks,
+                        TransferOp.READ,
+                        f"{meta.remote_hostname}:{meta.remote_port}",
+                        local_ptrs,
+                        remote_ptrs,
+                        lengths,
+                    ),
+                )
+                if read_err is not None:
+                    self._fail_requests(pull_metas, list(wave_reqs), read_err)
+        except asyncio.CancelledError:
+            active.clear()
+            raise
+        except Exception as e:
+            self._fail_requests(pull_metas, list(wave_reqs), f"read failed: {e}")
+
+        active.difference_update(wave_reqs.values())
+        unconfirmed = {
+            req_id: transfer_id
+            for req_id, transfer_id in wave_reqs.items()
+            if not pull_metas[req_id].failed
+        }
+        try:
+            await self._report_done(sock, wave_reqs.values(), done_sent)
+        except Exception as e:
+            self._fail_requests(
+                pull_metas, list(unconfirmed), f"failed to confirm read lease: {e}"
+            )
+        else:
+            for req_id, transfer_id in unconfirmed.items():
+                awaiting_ack.setdefault(transfer_id, set()).add(req_id)
 
     async def _read_from_peer(
         self,
@@ -676,9 +775,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                             )
                         if layout_err is not None:
                             self._fail_requests(
-                                pull_metas,
-                                unsettled_reqs(),
-                                layout_err,
+                                pull_metas, unsettled_reqs(), layout_err
                             )
                             await self._report_done(sock, unfinished(), done_sent)
                             return
@@ -714,75 +811,17 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                                 if req_id in resolved:
                                     self._received_kv_checksums.put((req_id, checksums))
                         if resolved:
-                            wave_reqs = {
-                                req_id: transfer_id
-                                for req_id, (transfer_id, _) in resolved.items()
-                            }
-                            try:
-                                (
-                                    local_ptrs,
-                                    remote_ptrs,
-                                    lengths,
-                                    err_reqs,
-                                    err_msg,
-                                ) = self._plan_reads(
-                                    pull_metas,
-                                    resolved,
-                                    layout.plan,
-                                )
-                                if err_reqs:
-                                    self._fail_requests(
-                                        pull_metas,
-                                        err_reqs,
-                                        err_msg or "read planning failed",
-                                    )
-                                if len(local_ptrs):
-                                    read_err = await loop.run_in_executor(
-                                        self._reader_executor,
-                                        partial(
-                                            self._transfer_blocks,
-                                            TransferOp.READ,
-                                            f"{meta.remote_hostname}:"
-                                            f"{meta.remote_port}",
-                                            local_ptrs,
-                                            remote_ptrs,
-                                            lengths,
-                                        ),
-                                    )
-                                    if read_err is not None:
-                                        self._fail_requests(
-                                            pull_metas, list(wave_reqs), read_err
-                                        )
-                            except asyncio.CancelledError:
-                                active.clear()
-                                raise
-                            except Exception as e:
-                                self._fail_requests(
-                                    pull_metas,
-                                    list(wave_reqs),
-                                    f"read failed: {e}",
-                                )
-                            active.difference_update(wave_reqs.values())
-                            unconfirmed = {
-                                req_id: transfer_id
-                                for req_id, transfer_id in wave_reqs.items()
-                                if not pull_metas[req_id].failed
-                            }
-                            try:
-                                await self._report_done(
-                                    sock, wave_reqs.values(), done_sent
-                                )
-                            except Exception as e:
-                                self._fail_requests(
-                                    pull_metas,
-                                    list(unconfirmed),
-                                    f"failed to confirm read lease: {e}",
-                                )
-                            else:
-                                for req_id, transfer_id in unconfirmed.items():
-                                    awaiting_ack.setdefault(transfer_id, set()).add(
-                                        req_id
-                                    )
+                            await self._execute_read_wave(
+                                loop,
+                                sock,
+                                meta,
+                                layout,
+                                pull_metas,
+                                resolved,
+                                active,
+                                done_sent,
+                                awaiting_ack,
+                            )
                         if response.status == MooncakeXferResponseStatus.FINISH:
                             missing = req_ids - answered_reqs
                             if missing:
@@ -825,6 +864,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
             )
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
+            self._fail_requests(pull_metas, unsettled_reqs(), "ZMQ context terminated")
         except Exception as e:
             self._fail_requests(pull_metas, unsettled_reqs(), f"pull failed: {e}")
 
@@ -877,7 +917,9 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 plan,
                 meta.read_lease_timeout_s,
             )
-            self._peer_layouts[worker_addr] = layout
+            # layout_id == 0 means the peer sends its layout on every pull.
+            if meta.layout_id:
+                self._peer_layouts[worker_addr] = layout
         elif layout.layout_id != meta.layout_id:
             if self._peer_layouts.get(worker_addr) is layout:
                 self._peer_layouts.pop(worker_addr, None)

@@ -6,11 +6,11 @@ import asyncio
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Empty, SimpleQueue
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 import numpy as np
 import torch
@@ -58,6 +58,46 @@ from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 logger = init_logger(__name__)
 
 U64 = NDArray[np.uint64]
+
+
+class LayerwiseHost(Protocol):
+    """Minimal typed runtime contract injected by the push worker."""
+
+    @property
+    def sender_loop(self) -> asyncio.AbstractEventLoop: ...
+
+    @property
+    def _sender_executor(self) -> ThreadPoolExecutor: ...
+
+    @property
+    def pcp_rank(self) -> int: ...
+
+    def _send_blocks(
+        self, remote_session: str, src_ptrs: U64, dst_ptrs: U64, lengths: U64
+    ) -> str | None: ...
+
+    def _peer_layout_key(self, meta: MooncakeXferMetadata) -> tuple: ...
+
+    def handshake_target_ranks(self, remote_tp_size: int) -> Collection[int]: ...
+
+    def encode_response(self, response: MooncakeXferResponse) -> bytes: ...
+
+    def max_peer_layouts(self) -> int: ...
+
+    def record_kv_expired(self) -> None: ...
+
+    def mark_finished_sending(self, req_id: ReqId) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _LayerMeta:
+    """Precomputed static per-layer metadata used on the save_kv_layer hot path."""
+
+    group_index: int
+    layer_index: int
+    block_size: int
+    kind: str  # "state" | "window" | "attention"
+    num_speculative_blocks: int
 
 
 @dataclass(frozen=True)
@@ -147,12 +187,60 @@ def _build_state_block_slice(
     return _BlockSlice(src[-len(dst) :] if dst else (), dst, token_end)
 
 
+def _plan_layer_slice(
+    layer_meta: _LayerMeta,
+    src_blocks: Sequence[int],
+    dst_blocks: Sequence[int],
+    *,
+    num_prompt_tokens: int,
+    available_tokens: int,
+    sent_tokens: int | None,
+    final_layer_ready: bool,
+    token_start: int,
+) -> _BlockSlice | None:
+    """Pure block-slice computation for state, window, or attention layers."""
+    if layer_meta.kind == "state":
+        return _build_state_block_slice(
+            src_blocks,
+            dst_blocks,
+            token_end=num_prompt_tokens,
+            null_block=NULL_BLOCK_ID,
+            num_speculative_blocks=layer_meta.num_speculative_blocks,
+        )
+    if layer_meta.kind == "window":
+        return _build_window_block_slice(
+            src_blocks,
+            dst_blocks,
+            token_end=num_prompt_tokens,
+            block_size=layer_meta.block_size,
+            null_block=NULL_BLOCK_ID,
+        )
+    return _build_pending_block_slice(
+        src_blocks,
+        dst_blocks,
+        token_end=num_prompt_tokens,
+        available=available_tokens,
+        sent=sent_tokens,
+        block_size=layer_meta.block_size,
+        final=final_layer_ready,
+        token_start=token_start,
+    )
+
+
 @dataclass(frozen=True)
 class Destination:
     remote_req_id: str
     meta: MooncakeXferMetadata
     layout: "PeerLayout"
     required_layers: tuple[str, ...]
+    worker_key: WorkerKey = field(init=False)
+    session: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "worker_key", self.meta.worker_key)
+        object.__setattr__(
+            self, "session", f"{self.meta.remote_hostname}:{self.meta.remote_port}"
+        )
 
 
 @dataclass
@@ -168,7 +256,9 @@ class RequestState:
     transfer_finished: bool = False
     preempted: bool = False
     sent_tokens: dict[tuple[WorkerKey, str], int] = field(default_factory=dict)
+    submitted_tokens: dict[tuple[WorkerKey, str], int] = field(default_factory=dict)
     available_tokens: dict[int, int] = field(default_factory=dict)
+    dirty_layers: set[int] = field(default_factory=set)
     sealed: bool = False
     error: str | None = None
     ack_scheduled_workers: set[WorkerKey] = field(default_factory=set)
@@ -183,8 +273,16 @@ class RequestState:
     def mark_preempted(self) -> None:
         self.preempted = True
         self.sent_tokens.clear()
+        self.submitted_tokens.clear()
         self.available_tokens.clear()
+        self.dirty_layers.clear()
         self.sealed = False
+
+    def mark_layer_available(self, layer_index: int, end_tokens: int) -> None:
+        prev = self.available_tokens.get(layer_index)
+        if prev is None or end_tokens > prev:
+            self.available_tokens[layer_index] = end_tokens
+        self.dirty_layers.add(layer_index)
 
     def update_from_metadata(self, metadata: PushReqMeta) -> None:
         """Apply the current prefill step's request metadata."""
@@ -279,7 +377,7 @@ class MooncakeLayerwiseRequestHandler:
             self._complete_after_sends(
                 transfer_id, worker_key, error, sends, cancel_ack
             ),
-            self._engine.get_sender_loop(),
+            self._engine.host.sender_loop,
         )
         future.add_done_callback(self._log_ack_result)
 
@@ -315,19 +413,21 @@ class MooncakeLayerwiseRequestHandler:
     ) -> None:
         """Register D-ready and release the listener worker immediately."""
         engine = self._engine
+        host = engine.host
         if meta.logical_block_size != engine.logical_block_size:
             raise ValueError("Layerwise peers require equal logical block sizes")
-        target_tp_ranks = engine.target_ranks(meta.remote_tp_size)
+        target_tp_ranks = host.handshake_target_ranks(meta.remote_tp_size)
         if meta.remote_tp_rank not in target_tp_ranks:
             raise ValueError("D TP rank does not pair with this P worker")
-        key = (meta.worker_key, engine.peer_layout_key(meta), meta.remote_pcp_size)
+        worker_key = meta.worker_key
+        key = (worker_key, host._peer_layout_key(meta), meta.remote_pcp_size)
         layout = self._layouts.get(key) if meta.layout_id else None
         if layout is None:
             if not meta.regions:
                 response = MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.LAYOUT_MISS
                 )
-                await sock.send_multipart((identity, engine.encode(response)))
+                await sock.send_multipart((identity, host.encode_response(response)))
                 return
             layers = engine.prepare_regions(meta)
             remote_kv_cache_names: dict[int, list[str]] = {}
@@ -348,21 +448,22 @@ class MooncakeLayerwiseRequestHandler:
             )
             if meta.layout_id:
                 self._layouts[key] = layout
-                max_layouts = engine.get_max_peer_layouts()
+                max_layouts = host.max_peer_layouts()
                 while len(self._layouts) > max_layouts:
                     self._layouts.popitem(last=False)
         else:
             self._layouts.move_to_end(key)
         pending: dict[str, str] = {}
         for req_id, (transfer_id, _) in meta.req_blocks.items():
-            if (transfer_id, meta.worker_key) in self._ack_contexts:
+            if (transfer_id, worker_key) in self._ack_contexts:
                 raise ValueError("Duplicate D-ready for this transfer and worker")
             pending[transfer_id] = req_id
         if not pending:
             response = MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
-            await sock.send_multipart((identity, engine.encode(response)))
+            await sock.send_multipart((identity, host.encode_response(response)))
             return
         batch = DecodeBatch(identity, sock, pending, meta.layout_id, layout)
+        now = time.monotonic()
         for transfer_id, req_id in list(pending.items()):
             blocks = meta.req_blocks[req_id][1]
             required_layers = tuple(
@@ -370,10 +471,10 @@ class MooncakeLayerwiseRequestHandler:
                 for name, layer in layout.layers.items()
                 if blocks and blocks[layer.remote_group]
             )
-            self._ack_contexts[transfer_id, meta.worker_key] = batch
-            if self._retired.get(transfer_id, 0) > time.monotonic():
+            self._ack_contexts[transfer_id, worker_key] = batch
+            if self._retired.get(transfer_id, 0) > now:
                 await self._send_completion_ack(
-                    transfer_id, meta.worker_key, "P transfer already retired"
+                    transfer_id, worker_key, "P transfer already retired"
                 )
                 continue
             self.send_ready_queue.put(
@@ -401,7 +502,7 @@ class MooncakeLayerwiseRequestHandler:
                 layout_id=batch.layout_id,
             )
             await batch.sock.send_multipart(
-                (batch.identity, self._engine.encode(response))
+                (batch.identity, self._engine.host.encode_response(response))
             )
 
 
@@ -415,33 +516,15 @@ class LayerwiseWriteEngine:
         connector_config: MooncakeConnectorConfig,
         worker_config: MooncakeWorkerConfig,
         is_producer: bool,
-        get_pcp_rank: Callable[[], int],
         logical_block_size: int,
-        get_sender_loop: Callable[[], asyncio.AbstractEventLoop],
-        get_sender_executor: Callable[[], ThreadPoolExecutor],
-        write_blocks: Callable[[str, U64, U64, U64], str | None],
-        target_ranks: Callable[[int], Collection[int]],
-        peer_layout_key: Callable[[MooncakeXferMetadata], tuple],
-        encode: Callable[[MooncakeXferResponse], bytes],
-        get_max_peer_layouts: Callable[[], int],
-        record_expired: Callable[[], None],
-        add_finished_sending: Callable[[ReqId], None],
+        host: LayerwiseHost,
     ) -> None:
         self._kv_layout = kv_layout
         self._connector_config = connector_config
         self._worker_config = worker_config
         self._is_producer = is_producer
-        self._get_pcp_rank = get_pcp_rank
         self.logical_block_size = logical_block_size
-        self.get_sender_loop = get_sender_loop
-        self._get_sender_executor = get_sender_executor
-        self._write_blocks = write_blocks
-        self.target_ranks = target_ranks
-        self.peer_layout_key = peer_layout_key
-        self.encode = encode
-        self.get_max_peer_layouts = get_max_peer_layouts
-        self._record_expired = record_expired
-        self._add_finished_sending = add_finished_sending
+        self.host = host
 
         self._saved_layer_indices: set[int] = set()
         self.requests_to_send: dict[str, RequestState] = {}
@@ -449,15 +532,26 @@ class LayerwiseWriteEngine:
         self.prefilling_transfer_ids: tuple[str, ...] = ()
         self.received_layers: dict[str, set[str]] = {}
         self.request_handler = MooncakeLayerwiseRequestHandler(self)
-        self.pending_sends: list[tuple[tuple[SendTask, ...], Future[SendResult]]] = []
+        self._pending_batches: dict[Future[SendResult], tuple[SendTask, ...]] = {}
+        self._completed_sends: SimpleQueue[Future[SendResult]] = SimpleQueue()
+        self._transfer_futures: dict[str, set[Future[SendResult]]] = defaultdict(set)
+        self._in_flight_keys: set[tuple[str, WorkerKey, str]] = set()
+        self._dest_futures: dict[tuple[str, WorkerKey], set[Future[SendResult]]] = (
+            defaultdict(set)
+        )
         # Shared across layer submissions within one forward, then cleared.
         self.cached_block_slices: dict[tuple, _BlockSlice | None] = {}
         self._ready_event: torch.Event | None = None
         self.retired_transfer_expiry_times: dict[str, float] = {}
         self.layer_index_by_name: dict[str, int] = {}
+        self._layer_meta: dict[str, _LayerMeta] = {}
         self._prefix_layer_indices: set[int] = set()
         self.cache_specs: dict[str, str] = {}
         self._lease_renewals: SimpleQueue[tuple[TransferId, float]] = SimpleQueue()
+
+    @property
+    def pending_sends(self) -> list[tuple[tuple[SendTask, ...], Future[SendResult]]]:
+        return [(tasks, future) for future, tasks in self._pending_batches.items()]
 
     def queue_lease_renewals(
         self, transfer_ids: list[TransferId], lease_duration: float
@@ -466,9 +560,9 @@ class LayerwiseWriteEngine:
         for transfer_id in transfer_ids:
             self._lease_renewals.put((transfer_id, deadline))
 
-    def init_layout(self) -> None:
+    def init_layout(self, candidate_layout: TransferLayout) -> None:
         writers: dict[tuple[int, int, int, int], str] = {}
-        for region in self._kv_layout.layout.layers.values():
+        for region in candidate_layout.layers.values():
             key = (
                 region.group_index,
                 region.base_addr,
@@ -477,40 +571,62 @@ class LayerwiseWriteEngine:
             )
             if writers.setdefault(key, region.layer_name) != region.layer_name:
                 raise ValueError("Layerwise cannot distinguish aliased cache writers")
-        self.layer_index_by_name = {
-            name: extract_layer_index(name) for name in self._kv_layout.layout.layers
+        layer_index_by_name = {
+            name: extract_layer_index(name) for name in candidate_layout.layers
         }
         kv_cfg = self._kv_layout.kv_cache_config
         specs = self._kv_layout.layer_specs
-        self._prefix_layer_indices = {
+        if layer_index_by_name.keys() != specs.keys():
+            raise ValueError("Registration collapsed cache writer identities")
+        layer_meta: dict[str, _LayerMeta] = {}
+        for name, layer_index in layer_index_by_name.items():
+            group_index = kv_cfg.transfer_group_index_by_layer[name]
+            group = kv_cfg.transfer_groups[group_index]
+            if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
+                kind = "state"
+            elif issubclass(group.manager_cls, SlidingWindowManager):
+                kind = "window"
+            else:
+                kind = "attention"
+            params = group.manager_config.params
+            num_spec = (
+                params.num_speculative_blocks
+                if isinstance(params, MambaManager.Params)
+                else 0
+            )
+            layer_meta[name] = _LayerMeta(
+                group_index=group_index,
+                layer_index=layer_index,
+                block_size=specs[name].block_size,
+                kind=kind,
+                num_speculative_blocks=num_spec,
+            )
+        prefix_layer_indices = {
             index
-            for index in self.layer_index_by_name.values()
+            for index in layer_index_by_name.values()
             if all(
                 issubclass(
-                    kv_cfg.transfer_groups[
-                        self.get_group_from_layer_name(name)
-                    ].manager_cls,
+                    kv_cfg.transfer_groups[layer_meta[name].group_index].manager_cls,
                     FullAttentionManager,
                 )
                 and specs[name].tokens_per_state == 1
-                for name, layer_index in self.layer_index_by_name.items()
+                for name, layer_index in layer_index_by_name.items()
                 if layer_index == index
             )
         }
-        if self.layer_index_by_name.keys() != specs.keys():
-            raise ValueError("Registration collapsed cache writer identities")
-        self.cache_specs = {name: self._spec_signature(name) for name in specs}
+        cache_specs = {
+            name: self._spec_signature(name, layer_meta[name].group_index)
+            for name in specs
+        }
+        # Commit all derived layout metadata atomically after validation.
+        self.layer_index_by_name = layer_index_by_name
+        self._layer_meta = layer_meta
+        self._prefix_layer_indices = prefix_layer_indices
+        self.cache_specs = cache_specs
 
-    def get_group_from_layer_name(self, kv_cache_name: str) -> int:
-        return self._kv_layout.kv_cache_config.transfer_group_index_by_layer[
-            kv_cache_name
-        ]
-
-    def _spec_signature(self, kv_cache_name: str) -> str:
+    def _spec_signature(self, kv_cache_name: str, group_index: int) -> str:
         spec = self._kv_layout.layer_specs[kv_cache_name]
-        group = self._kv_layout.kv_cache_config.transfer_groups[
-            self.get_group_from_layer_name(kv_cache_name)
-        ]
+        group = self._kv_layout.kv_cache_config.transfer_groups[group_index]
         params = group.manager_config.params
         if isinstance(params, MambaManager.Params):
             # Scratch slots are local to each peer and never transferred.
@@ -583,21 +699,27 @@ class LayerwiseWriteEngine:
         self, response: MooncakeXferResponse, pull_metas: dict[ReqId, PullReqMeta]
     ) -> list[ReqId]:
         missing_layer_reqs: list[ReqId] = []
-        for req_id in response.ok_reqs or ():
+        if not response.ok_reqs:
+            return missing_layer_reqs
+        response_layers = response.covered_layers
+        for req_id in response.ok_reqs:
             pull = pull_metas.get(req_id)
-            if pull is None:
+            if pull is None or not pull.local_block_ids:
                 continue
-            covered = self.received_layers.setdefault(pull.d_req_id, set())
-            covered.update(response.covered_layers)
+            covered = self.received_layers.get(pull.d_req_id)
+            if covered is None:
+                covered = set()
+                self.received_layers[pull.d_req_id] = covered
+            covered.update(response_layers)
             if (
                 pull.pull_tasks_count == 1
                 and not pull.failed
-                and not {
-                    name
-                    for name in self.layer_index_by_name
-                    if pull.local_block_ids[self.get_group_from_layer_name(name)]
-                }
-                <= covered
+                and any(
+                    name not in covered
+                    for name, meta in self._layer_meta.items()
+                    if meta.group_index < len(pull.local_block_ids)
+                    and pull.local_block_ids[meta.group_index]
+                )
             ):
                 missing_layer_reqs.append(req_id)
         return missing_layer_reqs
@@ -611,7 +733,7 @@ class LayerwiseWriteEngine:
         if not self._is_producer:
             return None, finished_recving or None
         self._apply_lease_renewals()
-        if self._get_pcp_rank() != 0:
+        if self.host.pcp_rank != 0:
             replica_finished: set[str] = aborted_finished
             for transfer_id, state in list(self.requests_to_send.items()):
                 if (
@@ -627,17 +749,16 @@ class LayerwiseWriteEngine:
         # Sends may outlive the forward that submitted them. Only completed
         # transfers may publish progress or allow source blocks to be released.
         self.finish_pending_send()
-        pending_ids = {
-            task.transfer_id for tasks, _ in self.pending_sends for task in tasks
-        }
+        pending_ids = {tid for tid, _, _ in self._in_flight_keys}
         now = time.monotonic()
         finished: set[str] = aborted_finished
-        for transfer_id, state in list(self.requests_to_send.items()):
+        to_retire: list[str] = []
+        for transfer_id, state in self.requests_to_send.items():
             if transfer_id in pending_ids:
                 continue
             if now >= state.deadline and state.error is None:
                 state.error = "P transfer expired"
-                self._record_expired()
+                self.host.record_kv_expired()
             complete = self._finish_destinations(state)
             if not complete and state.error is None:
                 continue
@@ -651,19 +772,19 @@ class LayerwiseWriteEngine:
             if not state.inference_finished and (
                 state.req_id is not None or state.error is None
             ):
-                # Keep active P requests, and ready-only requests awaiting P.
                 continue
+            to_retire.append(transfer_id)
+        for transfer_id in to_retire:
             self._retire_request(transfer_id)
-        self.retired_transfer_expiry_times = {
-            transfer_id: deadline
-            for transfer_id, deadline in self.retired_transfer_expiry_times.items()
-            if deadline > now
-        }
+        if self.retired_transfer_expiry_times:
+            self.retired_transfer_expiry_times = {
+                transfer_id: deadline
+                for transfer_id, deadline in self.retired_transfer_expiry_times.items()
+                if deadline > now
+            }
         return finished or None, None
 
     def _aborted_transfer_ids(self, metadata: MooncakeConnectorMetadata) -> set[str]:
-        # Normal handoffs may arrive with finished_req_ids before worker state
-        # has inference_finished set. They retain their blocks and need no wait.
         aborted = metadata.reqs_not_processed | set(metadata.aborted_reqs.values())
         finished = metadata.finished_req_ids - metadata.reqs_to_send.keys()
         if not finished:
@@ -674,52 +795,9 @@ class LayerwiseWriteEngine:
             if state.req_id in finished and not state.inference_finished
         }
 
-    def start_step(self, metadata: MooncakeConnectorMetadata) -> None:
-        aborted = self._aborted_transfer_ids(metadata)
-        if aborted:
-            for transfer_id in aborted:
-                if (state := self.requests_to_send.get(transfer_id)) is not None:
-                    state.cancel_ack.set()
-            # The scheduler retains aborted sources until finished_sending.
-            # Drain before notifying D or allowing either side to release blocks.
-            self.finish_pending_send(aborted_transfer_ids=aborted)
-        # SendTask retains immutable block tables and its readiness event.
-        # Normal prefill can advance while those source blocks remain retained.
-        self.finish_pending_send()
-        self._saved_layer_indices.clear()
-        self.cached_block_slices.clear()
-        self.process_decode_ready_requests()
-        ids = tuple(request.transfer_id for request in metadata.requests)
-        cached_prefix_available = False
-        # Reset preempted progress before applying this step's prefill metadata.
-        for existing_state in self.requests_to_send.values():
-            if existing_state.req_id in metadata.preempted_req_ids:
-                existing_state.mark_preempted()
-        for request in metadata.requests:
-            state = self.requests_to_send.get(request.transfer_id)
-            if state is None:
-                state = RequestState(request.transfer_id)
-                self.requests_to_send[request.transfer_id] = state
-            state.update_from_metadata(request)
-            if request.num_computed_tokens:
-                for layer_index in self._prefix_layer_indices:
-                    state.available_tokens[layer_index] = max(
-                        state.available_tokens.get(layer_index, 0),
-                        request.num_computed_tokens,
-                    )
-                cached_prefix_available |= bool(self._prefix_layer_indices)
-        for transfer_id, blocks in metadata.reqs_to_send.values():
-            if not any(blocks):
-                continue
-            state = self.requests_to_send.get(transfer_id)
-            if state is None:
-                raise RuntimeError("Finished prefill has no transfer state")
-            state.block_ids = tuple(tuple(group) for group in blocks)
-            state.inference_finished = True
-            state.deadline = time.monotonic() + (
-                self._worker_config.kv_retention_timeout
-            )
-        # Finished requests without a normal handoff are treated as aborted.
+    def _apply_aborts(
+        self, metadata: MooncakeConnectorMetadata, aborted: set[str]
+    ) -> None:
         aborted_req_ids = {
             transfer_id: req_id for req_id, transfer_id in metadata.aborted_reqs.items()
         }
@@ -731,14 +809,59 @@ class LayerwiseWriteEngine:
             if (req_id := aborted_req_ids.get(transfer_id)) is not None and (
                 state is None or not state.transfer_finished
             ):
-                self._add_finished_sending(req_id)
-            # Retire only after drain; the scheduler releases on finished_sending.
+                self.host.mark_finished_sending(req_id)
             self._retire_request(transfer_id)
+
+    def _apply_prefill_requests(self, metadata: MooncakeConnectorMetadata) -> bool:
+        for existing_state in self.requests_to_send.values():
+            if existing_state.req_id in metadata.preempted_req_ids:
+                existing_state.mark_preempted()
+        cached_prefix_available = False
+        for request in metadata.requests:
+            state = self.requests_to_send.get(request.transfer_id)
+            if state is None:
+                state = RequestState(request.transfer_id)
+                self.requests_to_send[request.transfer_id] = state
+            state.update_from_metadata(request)
+            if request.num_computed_tokens:
+                for layer_index in self._prefix_layer_indices:
+                    state.mark_layer_available(layer_index, request.num_computed_tokens)
+                cached_prefix_available |= bool(self._prefix_layer_indices)
+        return cached_prefix_available
+
+    def _seal_finished_prefills(self, metadata: MooncakeConnectorMetadata) -> None:
+        retention = self._worker_config.kv_retention_timeout
+        for transfer_id, blocks in metadata.reqs_to_send.values():
+            if not any(blocks):
+                continue
+            state = self.requests_to_send.get(transfer_id)
+            if state is None:
+                raise RuntimeError("Finished prefill has no transfer state")
+            state.block_ids = tuple(tuple(group) for group in blocks)
+            state.inference_finished = True
+            state.deadline = time.monotonic() + retention
+
+    def start_step(self, metadata: MooncakeConnectorMetadata) -> None:
+        aborted = self._aborted_transfer_ids(metadata)
+        if aborted:
+            for transfer_id in aborted:
+                if (state := self.requests_to_send.get(transfer_id)) is not None:
+                    state.cancel_ack.set()
+            # Drain aborted sources before notifying D or releasing blocks.
+            self.finish_pending_send(aborted_transfer_ids=aborted)
+        self.finish_pending_send()
+        self._saved_layer_indices.clear()
+        self.cached_block_slices.clear()
+        self.process_decode_ready_requests()
+        ids = tuple(request.transfer_id for request in metadata.requests)
+        cached_prefix_available = self._apply_prefill_requests(metadata)
+        self._seal_finished_prefills(metadata)
+        if aborted:
+            self._apply_aborts(metadata, aborted)
         self.prefilling_transfer_ids = ids
         if cached_prefix_available:
             self._ready_event = self._record_event()
             self.process_pending_transfers()
-        # Empty steps must make progress without waiting on unrelated sends.
         if not ids:
             self.process_pending_transfers()
             self.cached_block_slices.clear()
@@ -746,16 +869,17 @@ class LayerwiseWriteEngine:
     def process_decode_ready_requests(self) -> None:
         for destination in self.request_handler.get_decode_ready_requests():
             meta = destination.meta
+            worker_key = destination.worker_key
             transfer_id, _ = meta.req_blocks[destination.remote_req_id]
             if transfer_id in self.retired_transfer_expiry_times:
                 self.request_handler.schedule_completion_ack(
-                    transfer_id, meta.worker_key, "P transfer already retired"
+                    transfer_id, worker_key, "P transfer already retired"
                 )
                 continue
             state = self.requests_to_send.get(transfer_id)
             if state is not None and state.transfer_finished:
                 self.request_handler.schedule_completion_ack(
-                    transfer_id, meta.worker_key, "P transfer already completed"
+                    transfer_id, worker_key, "P transfer already completed"
                 )
                 continue
             if state is None:
@@ -765,12 +889,15 @@ class LayerwiseWriteEngine:
                 state.deadline = (
                     time.monotonic() + self._worker_config.abort_request_timeout
                 )
-            if meta.worker_key in state.destinations:
+            if worker_key in state.destinations:
                 self.request_handler.schedule_completion_ack(
-                    transfer_id, meta.worker_key, "Duplicate D-ready"
+                    transfer_id, worker_key, "Duplicate D-ready"
                 )
                 continue
-            state.destinations[meta.worker_key] = destination
+            state.destinations[worker_key] = destination
+            # New destination needs every layer that already became available.
+            if state.available_tokens:
+                state.dirty_layers.update(state.available_tokens)
 
     def send_batch(
         self, session: str, tasks: tuple[SendTask, ...], event: torch.Event
@@ -786,12 +913,7 @@ class LayerwiseWriteEngine:
                 key = (layer.split, blocks.source, blocks.destination)
                 batches[key].extend(layer.copies)
             result.progress.append(
-                (
-                    task.transfer_id,
-                    task.destination.meta.worker_key,
-                    name,
-                    blocks.end_tokens,
-                )
+                (task.transfer_id, task.destination.worker_key, name, blocks.end_tokens)
             )
 
         sources, targets, sizes = plan_block_descriptors(
@@ -799,175 +921,217 @@ class LayerwiseWriteEngine:
         )
         event.synchronize()
         if len(sources):
-            error = self._write_blocks(session, sources, targets, sizes)
+            error = self.host._send_blocks(session, sources, targets, sizes)
             if error is not None:
                 raise RuntimeError(error)
         return result
 
+    def _index_pending_batch(
+        self, tasks: tuple[SendTask, ...], future: Future[SendResult]
+    ) -> None:
+        self._pending_batches[future] = tasks
+        dests: set[tuple[str, WorkerKey]] = set()
+        for task in tasks:
+            wk = task.destination.worker_key
+            self._in_flight_keys.add((task.transfer_id, wk, task.kv_cache_name))
+            self._transfer_futures[task.transfer_id].add(future)
+            dests.add((task.transfer_id, wk))
+            state = self.requests_to_send.get(task.transfer_id)
+            if state is not None:
+                prev = state.submitted_tokens.get((wk, task.kv_cache_name), -1)
+                if task.blocks.end_tokens > prev:
+                    state.submitted_tokens[wk, task.kv_cache_name] = (
+                        task.blocks.end_tokens
+                    )
+        for dest_key in dests:
+            self._dest_futures[dest_key].add(future)
+        future.add_done_callback(self._completed_sends.put)
+
+    def _unindex_pending_batch(
+        self, tasks: tuple[SendTask, ...], future: Future[SendResult]
+    ) -> None:
+        self._pending_batches.pop(future, None)
+        dests: set[tuple[str, WorkerKey]] = set()
+        transfers: set[str] = set()
+        for task in tasks:
+            wk = task.destination.worker_key
+            self._in_flight_keys.discard((task.transfer_id, wk, task.kv_cache_name))
+            dests.add((task.transfer_id, wk))
+            transfers.add(task.transfer_id)
+        for transfer_id in transfers:
+            tfuts = self._transfer_futures.get(transfer_id)
+            if tfuts is not None:
+                tfuts.discard(future)
+                if not tfuts:
+                    del self._transfer_futures[transfer_id]
+        for dest_key in dests:
+            futures = self._dest_futures.get(dest_key)
+            if futures is not None:
+                futures.discard(future)
+                if not futures:
+                    del self._dest_futures[dest_key]
+
+    def _settle_completed_future(self, future: Future[SendResult]) -> None:
+        tasks = self._pending_batches.get(future)
+        if tasks is None:
+            return
+        try:
+            result = future.result()
+        except Exception as exc:
+            # Keep failed future queued so repeated polls also fail closed.
+            self._completed_sends.put(future)
+            # A failed API call is not proof that every issued DMA has
+            # stopped. Do not ACK or release pages on that assumption.
+            raise RuntimeError(
+                "Layerwise send failed; DMA drain is unconfirmed"
+            ) from exc
+        self._unindex_pending_batch(tasks, future)
+        for transfer_id, worker_key, layer_name, end in result.progress:
+            state = self.requests_to_send[transfer_id]
+            state.sent_tokens[worker_key, layer_name] = end
+            layer_index = self.layer_index_by_name[layer_name]
+            if state.available_tokens.get(layer_index, 0) > end or state.sealed:
+                state.dirty_layers.add(layer_index)
+
     def finish_pending_send(
         self, *, wait: bool = False, aborted_transfer_ids: set[str] | None = None
     ) -> None:
-        pending = []
-        for tasks, future in self.pending_sends:
-            aborted = aborted_transfer_ids is not None and any(
-                task.transfer_id in aborted_transfer_ids for task in tasks
-            )
-            if not wait and not aborted and not future.done():
-                pending.append((tasks, future))
-                continue
+        # O(completed) fast path: drain only futures signaled by done callbacks.
+        while True:
             try:
-                result = future.result()
-            except Exception as exc:
-                # A failed API call is not proof that every issued DMA has
-                # stopped. Do not ACK or release pages on that assumption.
-                raise RuntimeError(
-                    "Layerwise send failed; DMA drain is unconfirmed"
-                ) from exc
-            else:
-                for transfer_id, worker_key, layer_name, end in result.progress:
-                    self.requests_to_send[transfer_id].sent_tokens[
-                        worker_key, layer_name
-                    ] = end
-        self.pending_sends = pending
+                future = self._completed_sends.get_nowait()
+            except Empty:
+                break
+            self._settle_completed_future(future)
+
+        if wait:
+            for future in list(self._pending_batches):
+                self._settle_completed_future(future)
+        elif aborted_transfer_ids:
+            targets: list[Future[SendResult]] = []
+            seen: set[Future[SendResult]] = set()
+            for transfer_id in aborted_transfer_ids:
+                for future in self._transfer_futures.get(transfer_id, ()):
+                    if future not in seen:
+                        seen.add(future)
+                        targets.append(future)
+            for future in targets:
+                self._settle_completed_future(future)
 
     def _build_layer_transfer_task(
-        self, state, destination, kv_cache_name, cached_block_slices
-    ):
+        self,
+        state: RequestState,
+        destination: Destination,
+        kv_cache_name: str,
+        cached_block_slices: dict[tuple, _BlockSlice | None],
+    ) -> SendTask | None:
         meta = destination.meta
-        local_group_index = self.get_group_from_layer_name(kv_cache_name)
+        layer_meta = self._layer_meta[kv_cache_name]
+        local_group_index = layer_meta.group_index
         remote_group_index = destination.layout.layers[kv_cache_name].remote_group
         _, remote_block_ids = meta.req_blocks[destination.remote_req_id]
         remote_group_block_ids = remote_block_ids[remote_group_index]
         if not remote_group_block_ids:
             return None
         num_external_tokens = meta.req_num_external_tokens[destination.remote_req_id]
-        # P's prompt already reflects any Mamba/bounded-replay truncation.
         token_start = state.num_prompt_tokens - num_external_tokens
-        spec = self._kv_layout.layer_specs[kv_cache_name]
-        group = self._kv_layout.kv_cache_config.transfer_groups[local_group_index]
-        block_size = spec.block_size
-        layer_index = self.layer_index_by_name[kv_cache_name]
-        available_tokens = state.available_tokens[layer_index]
+        available_tokens = state.available_tokens[layer_meta.layer_index]
         final_layer_ready = state.sealed or (
             state.is_final_chunk and available_tokens == state.scheduled_end_tokens
         )
-        sent_tokens = state.sent_tokens.get((meta.worker_key, kv_cache_name))
-        is_state = issubclass(group.manager_cls, (MambaManager, CircularBufferManager))
-        is_window = issubclass(group.manager_cls, SlidingWindowManager)
-        # State and window caches are sent once, when this layer's final KV is ready.
-        if (is_state or is_window) and (
+        worker_key = destination.worker_key
+        sent_tokens = state.sent_tokens.get((worker_key, kv_cache_name))
+        if layer_meta.kind != "attention" and (
             not final_layer_ready or sent_tokens is not None
         ):
             return None
         slice_key = (
             state.transfer_id,
-            meta.worker_key,
+            worker_key,
             local_group_index,
             remote_group_index,
-            "state" if is_state else "window" if is_window else "attention",
+            layer_meta.kind,
             available_tokens,
             sent_tokens,
             final_layer_ready,
         )
         if slice_key not in cached_block_slices:
-            block_mapping: _BlockSlice | None
-            if is_state:
-                block_mapping = _build_state_block_slice(
-                    state.block_ids[local_group_index],
-                    remote_group_block_ids,
-                    token_end=state.num_prompt_tokens,
-                    null_block=NULL_BLOCK_ID,
-                    num_speculative_blocks=(
-                        group.manager_config.params.num_speculative_blocks
-                        if isinstance(group.manager_config.params, MambaManager.Params)
-                        else 0
-                    ),
-                )
-            elif is_window:
-                block_mapping = _build_window_block_slice(
-                    state.block_ids[local_group_index],
-                    remote_group_block_ids,
-                    token_end=state.num_prompt_tokens,
-                    block_size=block_size,
-                    null_block=NULL_BLOCK_ID,
-                )
-            else:
-                block_mapping = _build_pending_block_slice(
-                    state.block_ids[local_group_index],
-                    remote_group_block_ids,
-                    token_end=state.num_prompt_tokens,
-                    available=available_tokens,
-                    sent=sent_tokens,
-                    block_size=block_size,
-                    final=final_layer_ready,
-                    token_start=token_start,
-                )
-            cached_block_slices[slice_key] = block_mapping
+            cached_block_slices[slice_key] = _plan_layer_slice(
+                layer_meta,
+                state.block_ids[local_group_index],
+                remote_group_block_ids,
+                num_prompt_tokens=state.num_prompt_tokens,
+                available_tokens=available_tokens,
+                sent_tokens=sent_tokens,
+                final_layer_ready=final_layer_ready,
+                token_start=token_start,
+            )
         block_mapping = cached_block_slices[slice_key]
         if block_mapping is None:
             return None
         return SendTask(state.transfer_id, destination, kv_cache_name, block_mapping)
 
     def _submit_available_layers(self) -> None:
-        """Model thread: snapshot block ranges and retain their destination layouts."""
-        # Serialize ranges only within one request/destination/cache region.
-        # sent_tokens advances on completion, never on submission.
-        in_flight = {
-            (task.transfer_id, task.destination.meta.worker_key, task.kv_cache_name)
-            for tasks, _ in self.pending_sends
-            for task in tasks
-        }
+        """Model thread: snapshot dirty layer ranges and submit per session."""
         session_tasks: dict[str, list[SendTask]] = {}
         now = time.monotonic()
+        in_flight = self._in_flight_keys
         for state in self.requests_to_send.values():
             if now >= state.deadline and state.error is None:
                 state.error = "Layerwise transfer expired before submission"
-                self._record_expired()
-            if state.preempted or state.error or not state.block_ids:
+                self.host.record_kv_expired()
+            if (
+                state.preempted
+                or state.error
+                or not state.block_ids
+                or not state.destinations
+                or not state.dirty_layers
+            ):
                 continue
+            layers_to_scan = state.dirty_layers
+            remaining_dirty: set[int] = set()
             for worker_key, destination in state.destinations.items():
-                meta = destination.meta
                 if (
                     worker_key in state.ack_scheduled_workers
                     or not destination.required_layers
                 ):
                     continue
                 remote_kv_cache_names = destination.layout.remote_kv_cache_names
-                session = f"{meta.remote_hostname}:{meta.remote_port}"
+                session = destination.session
                 try:
-                    for layer_index in state.available_tokens:
+                    for layer_index in layers_to_scan:
                         for kv_cache_name in remote_kv_cache_names.get(layer_index, ()):
-                            key = (state.transfer_id, worker_key, kv_cache_name)
-                            if key in in_flight:
+                            if (state.transfer_id, worker_key, kv_cache_name) in (
+                                in_flight
+                            ):
+                                remaining_dirty.add(layer_index)
                                 continue
-                            layer_transfer_task = self._build_layer_transfer_task(
+                            task = self._build_layer_transfer_task(
                                 state,
                                 destination,
                                 kv_cache_name,
                                 self.cached_block_slices,
                             )
-                            if layer_transfer_task is not None:
-                                session_tasks.setdefault(session, []).append(
-                                    layer_transfer_task
-                                )
+                            if task is not None:
+                                session_tasks.setdefault(session, []).append(task)
                 except ValueError as exc:
                     state.error = str(exc)
                     break
+            state.dirty_layers = remaining_dirty
         if session_tasks and self._ready_event is not None:
-            executor = self._get_sender_executor()
+            executor = self.host._sender_executor
             for session, tasks in session_tasks.items():
                 task_snapshot = tuple(
-                    layer_transfer_task
-                    for layer_transfer_task in tasks
-                    if self.requests_to_send[layer_transfer_task.transfer_id].error
-                    is None
+                    task
+                    for task in tasks
+                    if self.requests_to_send[task.transfer_id].error is None
                 )
                 if not task_snapshot:
                     continue
                 future = executor.submit(
                     self.send_batch, session, task_snapshot, self._ready_event
                 )
-                self.pending_sends.append((task_snapshot, future))
+                self._index_pending_batch(task_snapshot, future)
 
     def process_pending_transfers(self, wait: bool = False) -> None:
         self.process_decode_ready_requests()
@@ -975,13 +1139,11 @@ class LayerwiseWriteEngine:
         self.finish_pending_send(wait=wait)
         self._submit_available_layers()
         if wait:
-            # Finish all destination batches before advancing transfer state.
             self.finish_pending_send(wait=True)
         for state in self.requests_to_send.values():
             if state.error is None:
                 self._finish_destinations(state)
             else:
-                # Error replies still require the existing pending-send drain.
                 state.cancel_ack.set()
 
     def _apply_lease_renewals(self) -> None:
@@ -1002,38 +1164,27 @@ class LayerwiseWriteEngine:
             if worker_key in state.ack_scheduled_workers and state.error is None:
                 continue
             required_layers = destination.required_layers
-            sends: list[Future[SendResult]] = []
+            sends: tuple[Future[SendResult], ...] = ()
             if state.error is None and required_layers:
                 if not state.sealed:
                     continue
-                submitted = {
-                    name: state.sent_tokens.get((worker_key, name), -1)
-                    for name in required_layers
-                }
-                for tasks, future in self.pending_sends:
-                    relevant = False
-                    for task in tasks:
-                        if (
-                            task.transfer_id == state.transfer_id
-                            and task.destination.meta.worker_key == worker_key
-                        ):
-                            submitted[task.kv_cache_name] = max(
-                                submitted.get(task.kv_cache_name, -1),
-                                task.blocks.end_tokens,
-                            )
-                            relevant = True
-                    if relevant:
-                        sends.append(future)
                 if any(
-                    submitted[name] < state.num_prompt_tokens
+                    max(
+                        state.sent_tokens.get((worker_key, name), -1),
+                        state.submitted_tokens.get((worker_key, name), -1),
+                    )
+                    < state.num_prompt_tokens
                     for name in required_layers
                 ):
                     continue
+                sends = tuple(
+                    self._dest_futures.get((state.transfer_id, worker_key), ())
+                )
             self.request_handler.schedule_completion_ack(
                 state.transfer_id,
                 worker_key,
                 state.error,
-                tuple(sends),
+                sends,
                 state.cancel_ack if state.error is None else None,
             )
             state.ack_scheduled_workers.add(worker_key)
@@ -1043,15 +1194,17 @@ class LayerwiseWriteEngine:
         return layout.expected_workers <= state.ack_scheduled_workers
 
     def _retire_request(self, transfer_id: str) -> None:
-        self.requests_to_send.pop(transfer_id, None)
-        if self._get_pcp_rank() == 0:
-            self.retired_transfer_expiry_times[transfer_id] = (
-                time.monotonic() + self._worker_config.abort_request_timeout
-            )
-            self.get_sender_loop().call_soon_threadsafe(
+        state = self.requests_to_send.pop(transfer_id, None)
+        if state is not None:
+            for worker_key in state.destinations:
+                self._dest_futures.pop((transfer_id, worker_key), None)
+        if self.host.pcp_rank == 0:
+            deadline = time.monotonic() + self._worker_config.abort_request_timeout
+            self.retired_transfer_expiry_times[transfer_id] = deadline
+            self.host.sender_loop.call_soon_threadsafe(
                 self.request_handler.retire,
                 transfer_id,
-                self.retired_transfer_expiry_times[transfer_id],
+                deadline,
             )
 
     @staticmethod
@@ -1067,11 +1220,9 @@ class LayerwiseWriteEngine:
         layer_index = self.layer_index_by_name.get(layer_name)
         if layer_index is None:
             return
-        # The attention save hook must follow all KV writes for this transformer
-        # layer across groups, including an independent indexer.
         for transfer_id in self.prefilling_transfer_ids:
             state = self.requests_to_send[transfer_id]
-            state.available_tokens[layer_index] = state.scheduled_end_tokens
+            state.mark_layer_available(layer_index, state.scheduled_end_tokens)
         interval = self._connector_config.layerwise_transfer_interval
         assert interval is not None
         if interval > 1:
@@ -1080,23 +1231,20 @@ class LayerwiseWriteEngine:
             self._saved_layer_indices.add(layer_index)
             if len(self._saved_layer_indices) % interval:
                 return
-        # All KV writes use one stream; this event fences the entire batch.
         self._ready_event = self._record_event()
         self.process_pending_transfers()
 
     def wait_for_save(self) -> None:
         if not self._is_producer or not self.prefilling_transfer_ids:
             return
-        # Retain the final fence for D-ready arriving without another forward.
         self._ready_event = self._record_event()
         layer_indices = set(self.layer_index_by_name.values())
         for transfer_id in self.prefilling_transfer_ids:
             state = self.requests_to_send[transfer_id]
             if state.is_final_chunk:
                 state.sealed = True
-                # End-of-forward fallback for regions without a per-layer hook.
                 for layer_index in layer_indices:
-                    state.available_tokens[layer_index] = state.scheduled_end_tokens
+                    state.mark_layer_available(layer_index, state.scheduled_end_tokens)
         self.process_pending_transfers()
         self.cached_block_slices.clear()
         self.prefilling_transfer_ids = ()
