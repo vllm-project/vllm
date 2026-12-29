@@ -632,6 +632,27 @@ def test_padded_page_spreads_kernel_blocks():
     assert manager_view[0].numel() >= 3 * 12 + 8
 
 
+def test_padded_page_manager_blocks_stay_in_bounds():
+    """A padded page that is not whole rows maps back to manager blocks without
+    reaching past the last block."""
+    spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        tokens_per_state=4,
+        page_size_padded=4 * 52,
+    )
+    group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
+    storage = torch.arange(4 * 52.0).view(4, 52)
+    kernel_view = group.map_kv_cache_to_kernel_blocks(
+        storage.as_strided((4, 1, 4, 8), (52, 32, 8, 1))
+    )
+    manager_view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
+    assert manager_view[:, 0, 0, 0].tolist() == [0, 52, 104, 156]
+    assert manager_view[0].numel() >= 3 * 13 + 8
+
+
 def test_bench_speculative_mamba_blocks():
     """Verify requests own and restore every recurrent scratch state."""
     spec = MambaSpec(

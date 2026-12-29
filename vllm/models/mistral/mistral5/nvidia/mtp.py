@@ -41,7 +41,11 @@ from vllm.models.mistral.mistral5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_hisparse import (
+    build_hisparse_index_group_builder,
+)
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
 
@@ -124,6 +128,7 @@ class Mistral5MTPDecoderLayer(nn.Module):
         config: PreTrainedConfig,
         is_moe: bool,
         topk_indices_buffer: torch.Tensor,
+        index_group_builder: SparseMLAIndexGroupBuilder | None,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -138,6 +143,7 @@ class Mistral5MTPDecoderLayer(nn.Module):
             config=config,
             has_indexer=True,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
             prefix=f"{prefix}.self_attn",
         )
         self.has_shortcut = bool(getattr(config, "latent_moe_shortcut", False))
@@ -248,6 +254,9 @@ class Mistral5MTPModel(nn.Module):
             dtype=torch.int32,
             device=current_platform.device_type,
         )
+        index_group_builder = build_hisparse_index_group_builder(
+            vllm_config, self.topk_indices_buffer
+        )
 
         ffn_types = getattr(
             config, "ffn_layer_types", ["moe"] * config.num_hidden_layers
@@ -259,6 +268,7 @@ class Mistral5MTPModel(nn.Module):
                     config=config,
                     is_moe=(ffn_types[i] == "moe"),
                     topk_indices_buffer=self.topk_indices_buffer,
+                    index_group_builder=index_group_builder,
                     prefix=maybe_prefix(prefix, f"layers.{layer_offset + i}"),
                 )
                 for i in range(config.num_hidden_layers)

@@ -3,6 +3,7 @@
 """DSA lightning indexer and self-addressed FP8 key cache for Mistral 5."""
 
 import math
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -25,6 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_mi
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
+    KimiK3IndexerMetadataBuilder,
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
@@ -38,8 +40,11 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    DeepseekV32IndexerMetadata,
+)
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -519,6 +524,32 @@ def packed_hybrid_block_size(
     return max(block_size, user_block_size)
 
 
+class _UnmappedGroupIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
+    """Indexer metadata for a KV cache group that computes no slot mapping."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.written_slots = torch.zeros_like(self.slot_mapping_buffer)
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV32IndexerMetadata:
+        return super().build(
+            common_prefix_len,
+            replace(common_attn_metadata, slot_mapping=self.written_slots),
+            fast_build,
+        )
+
+
+class _UnmappedGroupIndexerBackend(KimiK3IndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[_UnmappedGroupIndexerMetadataBuilder]:
+        return _UnmappedGroupIndexerMetadataBuilder
+
+
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Self-addressed FP8/BF16 key cache of the Mistral 5 DSA indexer."""
 
@@ -532,6 +563,8 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
     ) -> None:
         super().__init__()
         self.self_addressed = self_addressed
+        attention_config = get_current_vllm_config().attention_config
+        self.own_kv_cache_group = attention_config.hisparse_config is not None
         self.kv_cache = torch.tensor([], dtype=dtype)
         self.head_dim = head_dim
         self.dtype = dtype
@@ -562,6 +595,8 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         return None
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.self_addressed and self.own_kv_cache_group:
+            return _UnmappedGroupIndexerBackend
         if self.self_addressed:
             return KimiK3IndexerBackend
         return DeepseekV32IndexerBackend
