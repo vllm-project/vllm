@@ -19,6 +19,7 @@ pub use client::{
     EngineCoreStreamDelivery, EngineCoreStreamOutput, NotReady, RequestObserver, TransportMode,
 };
 pub use error::{Error, Result};
+pub use metrics::EngineLoadReport;
 pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId};
 
 #[cfg(test)]

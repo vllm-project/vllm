@@ -6,8 +6,6 @@ from vllm.platforms.interface import Platform, PlatformEnum
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-    from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
 
@@ -19,14 +17,9 @@ class DummyPlatform(Platform):
     dispatch_key: str = "PrivateUse1"
 
     @classmethod
-    def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        vllm_config.compilation_config.custom_ops = ["all"]
+    def supports_non_gated_moe(cls) -> bool:
+        return True
 
     @classmethod
-    def get_attn_backend_cls(
-        cls,
-        selected_backend: "AttentionBackendEnum",
-        attn_selector_config: "AttentionSelectorConfig",
-        num_heads: int | None = None,
-    ) -> str:
-        return "vllm_add_dummy_platform.dummy_attention_backend.DummyAttentionBackend"  # noqa E501
+    def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        vllm_config.compilation_config.custom_ops = ["all"]

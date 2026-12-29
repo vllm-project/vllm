@@ -104,13 +104,14 @@ async fn main() -> Result<()> {
             engine_start_index: 0,
             engine_count: args.engine_count,
             data_parallel_size: args.engine_count,
-            ready_timeout: Duration::from_secs(args.ready_timeout_secs),
+            ready_timeout: Some(Duration::from_secs(args.ready_timeout_secs)),
             local_input_address: None,
             local_output_address: None,
         },
         coordinator_mode: CoordinatorMode::MaybeInProc,
         lora_modules: Vec::new(),
         default_mm_loras: Default::default(),
+        allow_runtime_lora_updating: false,
         stream_interval: NonZeroU32::MIN,
         admission_limits: Default::default(),
         disable_log_stats: false,
@@ -203,7 +204,7 @@ async fn stream_completion(
     let request: CreateChatCompletionRequest = CreateChatCompletionRequestArgs::default()
         .model(model)
         .stream(true)
-        .temperature(0.0)
+        .temperature(0.0_f32)
         .max_completion_tokens(128u32)
         .messages([ChatCompletionRequestUserMessageArgs::default()
             .content(prompt)
