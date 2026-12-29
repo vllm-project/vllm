@@ -12,6 +12,7 @@
 //! opaque tensor payloads before the request is handed to text generation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1634,7 +1635,7 @@ impl MultimodalModelInfo {
                     return Err(self.unsupported_modality(modality));
                 }
             }
-            apply_video_fps(part, video_sampling)?;
+            scope_media_uuid(part, video_sampling)?;
         }
         tracker
             .fetch_all(media_parts, |modality, key| {
@@ -1684,25 +1685,39 @@ fn verify_placeholder_tokens(
     Ok(expected)
 }
 
-/// Check a video part's requested sampling rate against the model's frame
-/// sampling, and scope a client uuid by the rate: as in Python, the uuid alone
-/// does not identify frames sampled at a per-request rate.
-fn apply_video_fps(part: &mut MediaContentPart, sampling: Option<FrameSampling>) -> Result<()> {
-    let MediaContentPart::VideoUrl {
-        uuid,
-        fps: Some(fps),
-        ..
-    } = part
-    else {
-        return Ok(());
+/// Scope a client UUID by the per-part options that change the decoded media.
+fn scope_media_uuid(part: &mut MediaContentPart, sampling: Option<FrameSampling>) -> Result<()> {
+    let (uuid, fps, limit) = match part {
+        MediaContentPart::ImageUrl {
+            uuid,
+            max_long_side_pixel,
+            ..
+        }
+        | MediaContentPart::ImageBase64 {
+            uuid,
+            max_long_side_pixel,
+            ..
+        } => (uuid, None, *max_long_side_pixel),
+        MediaContentPart::VideoUrl {
+            uuid,
+            fps,
+            max_long_side_pixel,
+            ..
+        } => (uuid, *fps, *max_long_side_pixel),
+        _ => return Ok(()),
     };
-    if let Some(FrameSampling::UpTo { .. }) = sampling {
+    if fps.is_some() && matches!(sampling, Some(FrameSampling::UpTo { .. })) {
         return Err(Error::UnsupportedMultimodalContent(
             "video fps for a model that samples a fixed number of frames",
         ));
     }
     if let Some(uuid) = uuid {
-        *uuid = format!("{uuid}@fps={fps}");
+        if let Some(fps) = fps {
+            write!(uuid, "@fps={fps}").unwrap();
+        }
+        if let Some(limit) = limit {
+            write!(uuid, "@max_long_side_pixel={limit}").unwrap();
+        }
     }
     Ok(())
 }
@@ -2110,7 +2125,7 @@ mod tests {
             ),
         ]
         .map(|(mut part, sampling)| {
-            apply_video_fps(&mut part, sampling)
+            scope_media_uuid(&mut part, sampling)
                 .map(|()| part)
                 .map_err(|error| error.to_report_string())
         });
@@ -2145,6 +2160,26 @@ mod tests {
                 ),
             ]
         "#]].assert_debug_eq(&results);
+    }
+
+    #[tokio::test]
+    async fn video_uuid_distinguishes_long_side_limits_with_and_without_fps() {
+        let video = |fps, max_long_side_pixel| MediaContentPart::VideoUrl {
+            url: "data:video/mp4;base64,YQ==".to_owned().into(),
+            detail: None,
+            uuid: Some("clip".to_owned()),
+            fps,
+            max_long_side_pixel,
+        };
+        let parts = vec![
+            video(None, None),
+            video(None, Some(280)),
+            video(Some(1.0), Some(280)),
+            video(Some(1.0), Some(420)),
+        ];
+        let media = qwen3_vl_info().fetch_raw_media(parts, None).await.unwrap();
+        let keys: HashSet<_> = media.videos.into_iter().map(|(_, key)| key).collect();
+        assert_eq!(keys.len(), 4);
     }
 
     #[test]
