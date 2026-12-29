@@ -121,7 +121,8 @@ def _qwen3_arg_converter(
 ) -> str:
     params, open_param = _qwen3_parse_params(raw_args, partial, closed)
     if open_param is not None and open_param.group(1):
-        params[open_param.group(1)] = _trim_wrapping_newlines(open_param.group(2))
+        value = _without_partial_end(open_param.group(2))
+        params[open_param.group(1)] = _trim_wrapping_newlines(value)
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -137,6 +138,12 @@ def _param_value_end_window(text: str) -> str:
         return ""
     tail = text[start:]
     return tail if _PARAM_VALUE_END_RE.fullmatch(tail, partial=True) else ""
+
+
+def _without_partial_end(value: str) -> str:
+    """Drop a value end that has only begun: it is markup if it completes, and
+    generation may stop right there (`</parameter`)."""
+    return value[: len(value) - len(_param_value_end_window(value))]
 
 
 def _param_value_extender(
@@ -157,6 +164,7 @@ def _param_value_extender(
         return None
 
     window = _param_value_end_window(value)
+    value = _without_partial_end(value)
     started = bool(value)
     held = "\n" if trim_newlines and value.endswith("\n") and value != "\n" else ""
 
@@ -166,15 +174,14 @@ def _param_value_extender(
         if _PARAM_VALUE_END_RE.search(text):
             return None
         window = _param_value_end_window(text)
+        text = text[: len(text) - len(window)]
         if trim_newlines:
-            text = held + delta
+            text = held + text
             if not started and text:
                 started = True
                 text = text.removeprefix("\n")
             held = "\n" if text.endswith("\n") else ""
             text = text[: len(text) - len(held)]
-        else:
-            text = delta
         return json.dumps(text, ensure_ascii=False)[1:-1]
 
     return extend
