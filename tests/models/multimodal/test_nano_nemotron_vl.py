@@ -1088,20 +1088,6 @@ def _vision_norm_model(use_layernorm=True):
     return model
 
 
-@pytest.mark.core_model
-def test_nemotron_tracks_connector_weights_without_language_model():
-    model = _vision_norm_model()
-    model.language_model = StageMissingLayer("language_model")
-    model.mlp1 = nn.Linear(4, 4, bias=False)
-    weights = [
-        ("language_model.layers.0.weight", torch.empty(0)),
-        ("mlp1.weight", torch.ones(4, 4)),
-        ("vision_projector.vision_final_layernorm.weight", torch.ones(4)),
-    ]
-    loaded = model.load_weights(iter(weights))
-    assert loaded == {"mlp1.weight", "vision_final_layernorm.weight"}
-
-
 @pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
 @pytest.mark.parametrize("use_layernorm", [True, False])
 def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
@@ -1342,6 +1328,38 @@ def _make_nemotron_checkpoint(tmp_path, *, quantized=False):
         tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
         expected_fp8[name] = q.float() * 2.0**-7
     return tensors, expected_fp8
+
+
+@pytest.mark.core_model
+def test_nemotron_tracks_connector_weights_without_language_model(tmp_path, dist_init):
+    tensors, _ = _make_nemotron_checkpoint(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        max_model_len=256,
+        enforce_eager=True,
+        hf_overrides={"vision_final_layernorm": True},
+    ).create_engine_config()
+    # Exercise encoder-only initialization without requiring an encoder-only runner.
+    config.model_config.get_multimodal_config().mm_encoder_only = True
+    with set_current_vllm_config(config):
+        model = initialize_model(config)
+        assert isinstance(model, NemotronH_Nano_VL_V2)
+        assert isinstance(model.language_model, StageMissingLayer)
+        norm = model.vision_final_layernorm
+        assert norm is not None
+        prefix = "vision_projector.vision_final_layernorm."
+        tensors[prefix + "weight"] = torch.ones_like(norm.weight)
+        tensors[prefix + "bias"] = torch.ones_like(norm.bias)
+
+        loaded = model.load_weights(iter(tensors.items()))
+        assert loaded == {name for name, _ in model.named_parameters()}
+        assert torch.equal(norm.bias, tensors[prefix + "bias"])
+
+        del tensors[prefix + "bias"]
+        save_file(tensors, tmp_path / "model.safetensors")
+        with pytest.raises(ValueError, match=r"\{'vision_final_layernorm\.bias'\}"):
+            DefaultModelLoader(LoadConfig()).load_weights(model, config.model_config)
 
 
 @pytest.mark.core_model
