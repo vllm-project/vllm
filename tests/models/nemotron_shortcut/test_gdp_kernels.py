@@ -12,7 +12,8 @@ import torch
 import torch.nn.functional as F
 
 from tests.utils import multi_gpu_only
-from vllm.config import get_current_vllm_config
+from vllm.config import SpeculativeConfig, get_current_vllm_config
+from vllm.config.mamba import MambaConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
@@ -23,6 +24,7 @@ from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gd
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
+    gdp_state_dtype,
     missing_gdp_kernels,
     plan_gdp_checkpoint_split,
 )
@@ -84,9 +86,11 @@ def _step(mixer, state, q, k, v, a, b, l2norm: bool = True):
 @pytest.mark.parametrize("heads", [4, 10, 24])
 @pytest.mark.parametrize("width", [1, 4, 8, 16])
 @pytest.mark.parametrize("batch", [1, 8])
-def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads, dtype):
     """Decode and verify keep every accepted token's state snapshot, skip
-    unallocated (-1) slots and leave the other slots alone, also in a graph."""
+    unallocated (-1) slots and leave the other slots alone, also in a graph.
+    An FP16 pool rounds each stored snapshot to nearest."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
     mixer = _mixer(heads)
@@ -99,14 +103,15 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     a = torch.randn(batch, width, heads, device=device, dtype=q.dtype)
     b = torch.randn(batch, width, n, heads, device=device, dtype=q.dtype)
     pool = torch.randn(batch * (width + 1) + 1, heads, VALUE, KEY, device=device)
+    pool = pool.to(dtype)
     original = pool.clone()
     read = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
     slots = torch.arange(
         batch + 1, batch * (width + 1) + 1, device=device, dtype=torch.int32
     ).reshape(batch, width)
     slots[-1, -1] = -1  # an unallocated snapshot, as in a ragged window
-    state = original[read.long()].clone()
-    expected_pool = original.clone()
+    state = original[read.long()].float()
+    expected_pool = original.to(torch.float32, copy=True)
     expected = torch.empty_like(v[:, :, 0], dtype=torch.float32)
     for t in range(width):
         expected[:, t] = _step(
@@ -136,8 +141,10 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     actual, returned_pool = run(out)
     assert actual.data_ptr() == out.data_ptr()
     assert returned_pool.data_ptr() == pool.data_ptr()
+    # FP16 adds the store's rounding, half a unit in the last place.
+    pool_tol = dict(atol=2e-4, rtol=2e-3 if dtype == torch.float32 else 3e-3)
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
+    torch.testing.assert_close(pool.float(), expected_pool, **pool_tol)
     torch.testing.assert_close(pool[0], original[0], atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -146,7 +153,7 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     graph.replay()
     torch.accelerator.synchronize()
     torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
+    torch.testing.assert_close(pool.float(), expected_pool, **pool_tol)
 
 
 @pytest.mark.parametrize("drafts", [(3, 1, 0, 3), (0, 0)])
@@ -211,12 +218,102 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     torch.testing.assert_close(ssm, eager_states[1], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("width", [1, 4])
+def test_fp16_decode_replay_skips_padded_rows(width):
+    """A real row becomes padding at replay, for decode and MTP verification."""
+    cfg = get_current_vllm_config()
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.cache_config.mamba_ssm_cache_dtype = "float16"
+    cfg.mamba_config = MambaConfig(
+        backend="flashinfer",
+        enable_stochastic_rounding=True,
+        stochastic_rounding_philox_rounds=5,
+    )
+    if width > 1:
+        cfg.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=width - 1
+        )
+    mixer = _mixer(4, num_householder=3).bfloat16()
+    assert mixer.get_cache_checkpoint_alignment() is None
+    tokens = 2 * width
+    with torch.device(mixer.A_log.device):
+        conv = torch.randn(
+            tokens + 1, mixer.conv_kernel_size + width - 2, mixer.conv_dim
+        ).bfloat16()
+        if is_conv_state_dim_first():
+            conv = conv.transpose(1, 2).contiguous()
+        state = torch.zeros(
+            tokens + 1, mixer.num_heads, VALUE, KEY, dtype=torch.float16
+        )
+        mixer.kv_cache = (conv, state)
+        slots = torch.arange(1, tokens + 1, dtype=torch.int32).view(2, width)
+        starts = torch.arange(3, dtype=torch.int32) * width
+        if width == 1:
+            meta = GDNAttentionMetadata(
+                0,
+                0,
+                2,
+                2,
+                0,
+                0,
+                tokens,
+                non_spec_query_start_loc=starts,
+                non_spec_state_indices_tensor=slots[:, 0],
+            )
+        else:
+            meta = GDNAttentionMetadata(
+                0,
+                0,
+                0,
+                0,
+                2,
+                tokens,
+                tokens,
+                spec_query_start_loc=starts,
+                spec_state_indices_tensor=slots,
+                spec_sequence_masks=torch.ones(2, dtype=torch.bool),
+                spec_token_indx=torch.arange(tokens, dtype=torch.int32),
+                num_accepted_tokens=torch.ones(2, dtype=torch.int32),
+            )
+        inputs = [
+            torch.randn(tokens, dim).bfloat16()
+            for dim in (
+                mixer.conv_dim,
+                mixer.num_householder * mixer.num_heads,
+                mixer.num_heads,
+            )
+        ]
+        out = torch.empty(tokens, mixer.num_heads, VALUE, dtype=torch.bfloat16)
+
+    with set_forward_context({"gdp": meta}, cfg):
+        torch.ops.vllm.nemotron_shortcut_gdp(*inputs, out, "gdp")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.ops.vllm.nemotron_shortcut_gdp(*inputs, out, "gdp")
+    slots[1].zero_()
+    state.zero_()
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.isfinite(out).all() and not out[width:].count_nonzero()
+    assert not state[0].count_nonzero() and not state[width + 1 :].count_nonzero()
+    assert state[width].count_nonzero()
+
+
 @pytest.mark.parametrize("heads", [4, 24])
-@pytest.mark.parametrize("lengths", [(1,), (7, 130), (64, 1, 200)])
-def test_prefill_kernel_matches_recurrence(lengths, heads):
+@pytest.mark.parametrize(
+    "lengths,fp16,philox_rounds",
+    [
+        ((1,), False, 0),
+        ((7, 130), False, 0),
+        ((64, 1, 200), False, 0),
+        ((1, 7, 0), True, 7),
+        ((1, 7, 0), True, 0),
+    ],
+)
+def test_prefill_kernel_matches_recurrence(lengths, heads, fp16, philox_rounds):
     """Prefill over packed sequences of different lengths, from initial
     states, with each token's Householder steps on dim 1."""
-    mixer = _mixer(heads)
+    mixer = _mixer(heads, num_householder=3 if fp16 else 2)
     device = mixer.A_log.device
     torch.manual_seed(7)
     heads, n, tokens = mixer.num_heads, mixer.num_householder, sum(lengths)
@@ -225,14 +322,58 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
     v = torch.randn(tokens, n, heads, VALUE, device=device, dtype=torch.bfloat16)
     a = torch.randn(tokens, heads, device=device, dtype=torch.bfloat16)
     b = torch.randn(tokens, n, heads, device=device, dtype=torch.bfloat16)
-    initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
-    starts = torch.tensor([0, *lengths], device=device).cumsum(0).to(torch.int32)
+    starts_cpu = torch.tensor([0, *lengths], device="cpu").cumsum(0, dtype=torch.int32)
+    starts = starts_cpu.to(device)
     decay = -mixer.A_log.float().exp() * F.softplus(a.float() + mixer.dt_bias)
-    out, last = gdp_prefill(
-        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts
-    )
+    inputs = q, k, v, decay, b.float().sigmoid()
+    if fp16:
+        # A cached row, a new row with dirty storage, and padding.
+        conv, dtype = gdp_state_dtype(q.dtype, "bfloat16", "float16")
+        assert conv == q.dtype and dtype == torch.float16
+        read = torch.tensor([3, -1, -1], device=device, dtype=torch.int32)
+        write = torch.tensor([3, 1, -1], device=device, dtype=torch.int32)
+        backing = torch.randn(5, heads + 1, VALUE, KEY, device=device, dtype=dtype)
+        backing.mul_(0.1)
+        pool = backing[:, :heads]
+        original = backing.clone()
+        initial = pool[write[:2]].float()
+        initial[1].zero_()
+
+        def run():
+            return gdp_prefill(
+                *inputs,
+                pool,
+                starts,
+                cu_seqlens_cpu=starts_cpu,
+                slots=(read, write),
+                philox_rounds=philox_rounds,
+            )
+
+        _, returned = run()
+        assert returned.data_ptr() == pool.data_ptr()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, _ = run()
+        backing.copy_(original)
+        graph.replay()
+        first = pool.clone()
+        backing.copy_(original)
+        graph.replay()
+        # Stochastic rounding draws a new seed per replay. 0 rounds to nearest.
+        for slot in (1, 3):
+            assert torch.equal(first[slot], pool[slot]) == (philox_rounds == 0)
+        assert torch.equal(backing[::2], original[::2])
+        assert torch.equal(backing[:, heads], original[:, heads])
+        last = pool[write[:2]].float()
+    else:
+        initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
+        out, last = gdp_prefill(
+            *inputs, initial.clone(), starts, cu_seqlens_cpu=starts_cpu
+        )
     expected = torch.empty(tokens, heads, VALUE, device=device)
-    for request, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):
+    for request, (start, stop) in enumerate(zip(starts_cpu[:-1], starts_cpu[1:])):
+        if start == stop:
+            continue
         state = initial[request : request + 1].clone()
         for t in range(int(start), int(stop)):
             row = slice(t, t + 1)
