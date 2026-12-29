@@ -5,7 +5,7 @@ meta:
   provider: "Mistral AI"
   description: "Mistral 5 Nano Preview: a 95B-total / 6.7B-active multimodal reasoning MoE with linear and sparse attention, a 1M-token context window and built-in MTP, in MXFP4 on a single GPU."
   date_added: 2026-12-17
-  date_updated: 2026-12-17
+  date_updated: 2026-12-18
   tasks:
     - multimodal
   related_recipes:
@@ -15,6 +15,8 @@ meta:
   hardware:
     h200: verified
     b300: verified
+    dgx_spark_gb10: verified
+    rtx_pro_6000: supported
 
 model:
   model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
@@ -70,10 +72,27 @@ variants:
       - arch:sm90
       - arch:sm100
       - arch:sm103
+      - arch:sm120
+      - dgx_spark_gb10
     description: "Official checkpoint: MXFP4 routed experts, MXFP8 dense layers and BF16 linear attention."
 
 compatible_strategies:
   - single_node_tp
+
+# Long prefills grow torch's cache by about 15 GiB, which on DGX Spark comes out
+# of the memory the CPU shares with the GPU.
+hardware_overrides:
+  dgx_spark_gb10:
+    extra_args:
+      - "--gpu-memory-utilization"
+      - "0.65"
+      - "--max-model-len"
+      - "262144"
+  # The default --max-num-seqs leaves no room for a 1M-token KV cache in 96 GB.
+  rtx_pro_6000:
+    extra_args:
+      - "--max-num-seqs"
+      - "32"
 
 # One 80 GB GPU leaves too little room for the 1M-token context.
 strategy_overrides:
@@ -81,6 +100,14 @@ strategy_overrides:
     tp:
       default: 1
       h100: 2
+
+troubleshooting:
+  - title: "CUDA error: the provided PTX was compiled with an unsupported toolchain"
+    when: { hardware: [dgx_spark_gb10, arch:sm120] }
+    body: |
+      vLLM's CUDA 13.2 wheels need an R595 or newer driver to load their MoE
+      kernels on GB10 and RTX Blackwell GPUs, and DGX OS ships R580. Update the
+      NVIDIA driver (tested with 620.73.04).
 
 guide: |
   ## Overview
@@ -100,7 +127,7 @@ guide: |
 
   - vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
     (nightly until it is in a release).
-  - One H200, B200 or B300, or two H100s.
+  - One H200, B200, B300 or RTX PRO 6000, two H100s, or a DGX Spark.
 
   ## Tested configurations
 
@@ -115,6 +142,21 @@ guide: |
   The H100 command uses TP2, which was checked the same way on two B300s: all checks
   passed, GSM8K scored 97.5%, and each GPU holds 31.3 GiB of weights, which leaves an
   80 GB GPU room for the full context.
+
+  On a DGX Spark (GB10, driver 620.73.04), the generated command was checked at
+  commit `ca8a384c54`: text, images, `high`/`max` reasoning, streaming, automatic
+  and required tool calls, JSON-schema output, and finding a fact in a 229K-token
+  prompt and in two concurrent 120K-token prompts. GSM8K scored 97.4%. The KV
+  cache holds about 2.2M tokens. The command caps the context at 262,144 tokens:
+  at this memory setting, the full 1M-token context leaves too little for the KV
+  cache.
+
+  On one RTX PRO 6000 Blackwell Max-Q (96 GB), [community
+  testing](https://github.com/vllm-project/vllm/pull/75326#issuecomment-7823604545)
+  of a pre-merge revision found text, images, reasoning, tool calls, JSON-schema
+  output and MTP working, and [recall in prompts up to 256K
+  tokens](https://github.com/vllm-project/vllm/pull/75326#issuecomment-7825685047)
+  at the full 1M-token context with `--max-num-seqs 32`, which the command adds.
 
   ## Client usage
 

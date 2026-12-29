@@ -201,6 +201,15 @@ P99 ITL (ms):                            8.39
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
 
+#### Failed Requests
+
+When a measured request fails, the Python `vllm bench serve` client reports
+failures by HTTP status. `--save-result` includes the same counts in
+`failed_by_status` (for example, `{"429": 2, "503": 1, "unknown": 1}`) without
+requiring `--save-detailed`. `unknown` means the client recorded no HTTP status,
+for example after a connection error or an invalid stream. Readiness checks,
+warmups, and probes are excluded. The field is omitted if all requests succeed.
+
 #### Understanding the Latency Metrics
 
 `vllm bench serve` measures latency at the benchmark client:
@@ -924,6 +933,14 @@ Throughput: 7.15 requests/s, 4647.50 total tokens/s, 1072.50 output tokens/s
 Total num prompt tokens:  5000
 Total num output tokens:  1500
 ```
+
+With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
+attention mask is passed to the model. If the tokenizer has no padding token,
+the benchmark uses its end-of-sequence token for padding.
+
+With `--backend hf`, output token counts include every sequence generated for
+each prompt with `--n`. The count includes the end-of-sequence token and excludes
+batch padding after it.
 
 #### VisionArena Benchmark for Vision Language Models
 

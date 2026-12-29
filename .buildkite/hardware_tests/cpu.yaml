@@ -48,8 +48,9 @@ steps:
   - tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py
   - vllm/model_executor/layers/mamba/ops/cpu/
   - vllm/model_executor/layers/mamba/checkpoint.py
-  - vllm/v1/sample/ops/topk_topp_triton.py
-  - vllm/v1/sample/ops/topk_topp_sampler.py
+  - vllm/v1/worker/gpu/sample/topk_topp_triton.py
+  - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
+  - vllm/v1/worker/cpu/topk_topp_sampler.py
   - tests/v1/sample/test_topk_topp_sampler.py
   - vllm/model_executor/warmup/kernel_warmup.py
   - vllm/v1/worker/cpu_worker.py
@@ -97,7 +98,7 @@ steps:
   no_plugin: true
   source_file_dependencies:
   - vllm/_cpu_ops.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/cpu/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/attention/backends/cpu_attn.py

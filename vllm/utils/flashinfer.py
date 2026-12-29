@@ -152,9 +152,8 @@ def warn_if_flashinfer_kernels_missing() -> None:
     logger.warning_once(
         "FlashInfer's precompiled kernels are missing or do not match "
         "flashinfer-python %s (%s). FlashInfer then downloads and compiles "
-        "kernels at startup, which can take several minutes, or fails to import "
-        "mismatched ones. Run `vllm download-kernels` in this Python environment "
-        "to install them.",
+        "kernels at startup, which can take several minutes. Run "
+        "`vllm download-kernels` in this Python environment to install them.",
         flashinfer_version,
         ", ".join(
             f"{name} {version or 'not installed'}"
@@ -839,6 +838,26 @@ def has_flashinfer_cutedsl_moe_bf16() -> bool:
         return False
     mod = _get_submodule("flashinfer")
     return mod is not None and hasattr(mod, "cute_dsl_fused_moe_bf16")
+
+
+@functools.cache
+def has_flashinfer_batch_invariant_moe_bf16() -> bool:
+    """Return `True` if FlashInfer's batch-invariant bf16 MoE backend of the
+    unified `MoELayer` (`BatchInvariantBf16Config`) is available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    # The experts also use these internal symbols of the backend.
+    required = {
+        "flashinfer.fused_moe": ("BatchInvariantBf16Config", "MoELayer"),
+        "flashinfer.fused_moe.batch_invariant.api": ("MAX_E", "MoEWeights"),
+        "flashinfer.fused_moe.batch_invariant.runner": ("BatchInvariantMoeRunner",),
+        "flashinfer.fused_moe.batch_invariant.spec": ("MAX_TOP_K", "activation_of"),
+    }
+    for module_name, names in required.items():
+        mod = _get_submodule(module_name)
+        if mod is None or not all(hasattr(mod, name) for name in names):
+            return False
+    return True
 
 
 @functools.cache
@@ -1561,6 +1580,7 @@ __all__ = [
     "has_flashinfer_fused_kda_decode",
     "has_flashinfer_cutedsl_moe_nvfp4",
     "has_flashinfer_cutedsl_moe_bf16",
+    "has_flashinfer_batch_invariant_moe_bf16",
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
