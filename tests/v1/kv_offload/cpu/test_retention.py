@@ -754,8 +754,25 @@ def test_refresh_keeps_the_keys_its_request_reports(clock: _FakeClock) -> None:
     _report(mgr, [k1, k2], _act("cpu.retain", lease_id="L1"))
     # The next request of the lease has k1 and k3, but not k2.
     _report(mgr, [k1, k3], _act("cpu.retain", lease_id="L1"))
-    _store(mgr, [k1, k2, k3])
-    assert mgr._retention._retained_resident == {k1, k3}
+    for key in (k1, k2, k3):
+        assert _store(mgr, [key]) == []
+    # k1 is older than k2, but L1 retains it.
+    assert _store(mgr, [_key(4)]) == [k2]
+
+
+def test_leases_track_missing_chunks_up_to_the_size_of_the_cache(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3, k4 = _key(1), _key(2), _key(3), _key(4)
+    # L1 has no room for k3, the end of its prompt, and L2 has none at all.
+    _report(mgr, [k1, k2, k3], _act("cpu.retain", lease_id="L1"))
+    _report(mgr, [k4], _act("cpu.retain", lease_id="L2"))
+    _store(mgr, [k1])
+    _store(mgr, [k3])
+    assert _store(mgr, [k4]) == [k3]
+    assert _store(mgr, [k2]) == [k4]
+    assert _retained(mgr) == 2
 
 
 def test_ended_lease_does_not_retain_a_late_chunk(clock: _FakeClock) -> None:
@@ -1233,8 +1250,8 @@ def test_retain_skips_unstored_keys_of_a_request_that_invalidates(
         _act("cpu.invalidate", scope="request"),
     )
     _store(mgr, [k2])
-    # L1 covers the cached prefix of the request, not the chunk it added.
-    assert mgr._retention._retained_resident == {k1}
+    # L1 covers the cached prefix of the request, not the newer chunk it added.
+    assert _store(mgr, [_key(3)]) == [k2]
 
 
 def test_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
