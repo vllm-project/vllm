@@ -294,8 +294,28 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         return True if return_success else None
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
-        """Local slots that logical expert `expert_id` occupies on this rank
-        under EPLB's initial placement."""
+        """Local slots that logical expert `expert_id` occupies on this rank."""
+        state = self.eplb_state
+        if (
+            state.logical_to_physical_map is not None
+            and state.logical_replica_count is not None
+        ):
+            cached = getattr(self, "_reload_log2local", None)
+            if cached is None:
+                mapping = state.logical_to_physical_map.cpu()
+                counts = state.logical_replica_count.cpu()
+                start = self.experts_start_idx
+                end = start + self.num_routed_local_experts
+                cached = [
+                    [
+                        p - start
+                        for p in mapping[e, : int(counts[e])].tolist()
+                        if start <= p < end
+                    ]
+                    for e in range(self.num_logical_experts)
+                ]
+                self._reload_log2local = cached
+            return cached[expert_id]
         start = self.experts_start_idx
         return [
             p - start
@@ -324,6 +344,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     def finalize_weights(self) -> None:
         """Shuffle the checkpoint-layout weights for the kernels; reruns after
         every weight update."""
+        self._reload_log2local = None
         n = self.num_local_experts
         for name, is_w13, k_dim in (
             ("w13_weight", True, self.hidden_size),
