@@ -480,9 +480,7 @@ def test_promotion_chunk_count_nets_to_zero_after_finish():
 def test_tiering_metrics_tracker_flush_into_merges_and_resets_counters():
     """flush_into merges accumulated lookup counters and gauges into an
     existing stats payload without clobbering prior metrics and resets them."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-        OffloadingConnectorStats,
-    )
+    from vllm.v1.kv_offload.stats import OffloadingStats
 
     tracker = TieringMetricsTracker(
         tier_types=["fs"],
@@ -496,7 +494,7 @@ def test_tiering_metrics_tracker_flush_into_merges_and_resets_counters():
     tracker.on_lookup_tier(_CTX.req_id, k1, 1, LookupResult.RETRY, 0.03, now=10.05)
     tracker.on_lookup_tier(_CTX.req_id, k1, 1, LookupResult.HIT, 0.04, now=10.25)
 
-    target = OffloadingConnectorStats()
+    target = OffloadingStats()
     target.set_gauge("existing_gauge", 0.5)
     tracker.flush_into(target)
 
@@ -515,7 +513,7 @@ def test_tiering_metrics_tracker_flush_into_merges_and_resets_counters():
     ] == pytest.approx([0.23])
 
     # Subsequent flush emits gauges only; lookup counters were reset.
-    next_stats = OffloadingConnectorStats()
+    next_stats = OffloadingStats()
     tracker.flush_into(next_stats)
     next_values = next_stats.data["data"]
     assert TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED not in next_values
@@ -529,7 +527,7 @@ def test_tiering_metrics_tracker_flush_into_merges_and_resets_counters():
     tracker.on_lookup_tier(
         _CTX.req_id, k2, 1, LookupResult.HIT, 0.05, now=11.0, record_sync=False
     )
-    refresh_stats = OffloadingConnectorStats()
+    refresh_stats = OffloadingStats()
     tracker.record_tier_ready([SimpleNamespace(is_ready=lambda: True)], refresh_stats)  # type: ignore[list-item]
     tracker.flush_into(refresh_stats)
     refresh_values = refresh_stats.data["data"]

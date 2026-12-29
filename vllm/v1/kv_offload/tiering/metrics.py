@@ -7,10 +7,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
@@ -80,7 +78,7 @@ class TieringMetricsTracker:
         self._has_lookup_counters = False
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
-        self._stats = OffloadingConnectorStats()
+        self._stats = OffloadingStats()
 
     def tier_label(self, tier_idx: int) -> TierLabel:
         return self._tier_labels[tier_idx]
@@ -266,7 +264,7 @@ class TieringMetricsTracker:
     def record_backpressure(
         self,
         tiers: list[SecondaryTierManager],
-        stats: OffloadingConnectorStats | None = None,
+        stats: OffloadingStats | None = None,
     ) -> None:
         target = self._stats if stats is None else stats
         for i, tier in enumerate(tiers):
@@ -295,7 +293,7 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
-    def _flush_lookup_counters(self, stats: OffloadingConnectorStats) -> None:
+    def _flush_lookup_counters(self, stats: OffloadingStats) -> None:
         if not self._has_lookup_counters:
             return
         self._has_lookup_counters = False
@@ -350,9 +348,7 @@ class TieringMetricsTracker:
                 )
                 counters.async_delays.clear()
 
-    def add_tier_label(
-        self, tier_idx: int, tier_stats: OffloadingConnectorStats
-    ) -> None:
+    def add_tier_label(self, tier_idx: int, tier_stats: OffloadingStats) -> None:
         tier_label = self.tier_label(tier_idx)
         _, values = tier_stats.metric_sections()
         for name, label_values in values.items():
@@ -364,7 +360,7 @@ class TieringMetricsTracker:
     def record_tier_ready(
         self,
         tiers: list[SecondaryTierManager],
-        stats: OffloadingConnectorStats | None = None,
+        stats: OffloadingStats | None = None,
     ) -> None:
         target = self._stats if stats is None else stats
         for i, tier in enumerate(tiers):
@@ -374,16 +370,16 @@ class TieringMetricsTracker:
                 labelvalues=self.tier_label(i),
             )
 
-    def flush_into(self, stats: OffloadingConnectorStats) -> None:
+    def flush_into(self, stats: OffloadingStats) -> None:
         """Write active gauges and accumulated stats directly into `stats`."""
         self._observe_active_transfer_stats(stats)
         self._flush_lookup_counters(stats)
         if not self._stats.is_empty():
             stats.aggregate(self._stats)
-            self._stats = OffloadingConnectorStats()
+            self._stats = OffloadingStats()
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
-        stats = OffloadingConnectorStats()
+    def take_stats(self) -> OffloadingStats | None:
+        stats = OffloadingStats()
         self.flush_into(stats)
         return None if stats.is_empty() else stats
 
@@ -455,7 +451,7 @@ class TieringMetricsTracker:
             ),
         )
 
-    def _observe_active_transfer_stats(self, stats: OffloadingConnectorStats) -> None:
+    def _observe_active_transfer_stats(self, stats: OffloadingStats) -> None:
         for tier_idx, state in enumerate(self._tier_states):
             labelvalues = self.tier_label(tier_idx)
             write_usage = (

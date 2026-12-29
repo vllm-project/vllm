@@ -9,7 +9,9 @@ state and uses a background thread to execute batch_lookup() calls.
 
 Locking design
 --------------
-There is no explicit lock.  Thread safety is achieved by ownership:
+There is no explicit lock.  During normal operation, the following ownership
+rules apply.  Once other manager callers have stopped, shutdown() can call
+reset() without holding the manager lock.
 
 * _lookup_state, _req_keys, and _lookup_batch are owned by whichever thread
   holds the OffloadingManager lock.  lookup(), flush(), cleanup(), and reset()
@@ -34,8 +36,10 @@ lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
-Results are drained on the first lookup after each flush, at flush(), and
-after worker shutdown. In-flight lookups with no remaining request references
+Results are drained on the first lookup after each flush and at flush().
+Shutdown clears cached verdicts and pending probes before joining the worker,
+then drains and discards any remaining results.
+In-flight lookups with no remaining request references
 are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
@@ -320,7 +324,8 @@ class AsyncLookupManager(ABC):
                 break
 
     def shutdown(self) -> None:
-        """Stop the worker thread and drain completed lookups."""
+        """Discard pending probes and wait for the active lookup to finish."""
+        self.reset()
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
         self._thread.join()
         self.drain_results()
