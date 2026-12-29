@@ -586,7 +586,7 @@ def test_recommit_batches_unpinned_resident_first_key(recording_tiers, second):
         assert disk.batches == [[b]]
 
 
-def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
+def test_commit_uses_first_secondary_hit_for_each_key(recording_tiers):
     manager, primary, first, second, peer = recording_tiers
     a, b, c = to_keys([1, 2, 3])
     first.answers = {a: LookupResult.RETRY, b: LookupResult.HIT}
@@ -602,7 +602,7 @@ def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
         c: CacheHitSource.DISK,
     }
     assert primary.batches == [[a, b, c]]
-    assert first.batches == [[a], [b, c]]
+    assert first.batches == [[a], [b], [c]]
     assert second.batches == [[a], [c]]
     assert not peer.batches
 
@@ -610,7 +610,7 @@ def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
 @pytest.mark.parametrize("recording_tiers", [10], indirect=True)
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
 @pytest.mark.parametrize("missing", [1, 2])
-def test_commit_stops_after_unavailable_batch(recording_tiers, answer, missing):
+def test_commit_stops_at_first_unavailable_key(recording_tiers, answer, missing):
     manager, primary, first, second, peer = recording_tiers
     keys = to_keys(range(10))
     manager.on_new_request(_CTX)
@@ -623,16 +623,16 @@ def test_commit_stops_after_unavailable_batch(recording_tiers, answer, missing):
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
     assert primary.batches == [keys]
-    assert first.batches == [misses[:1], misses[1:3]]
+    assert first.batches == [[key] for key in misses[: missing + 1]]
     assert second.batches == peer.batches == [[misses[missing]]]
 
-    # A refused commit must not leave the first batch queued for promotion.
+    # A refused commit must not leave earlier hits queued for promotion.
     first.answers.clear()
-    assert manager.lookup(misses[:1], _CTX) == [LookupResult.MISS]
+    assert manager.lookup(misses[:missing], _CTX) == [LookupResult.MISS] * missing
 
 
 @pytest.mark.parametrize("recording_tiers", [130], indirect=True)
-def test_commit_doubles_secondary_batches_after_one_primary_lookup(recording_tiers):
+def test_commit_probes_primary_once_for_secondary_hits(recording_tiers):
     manager, primary, first, _, _ = recording_tiers
     keys = to_keys(range(130))
     manager.on_new_request(_CTX)
@@ -643,7 +643,7 @@ def test_commit_doubles_secondary_batches_after_one_primary_lookup(recording_tie
     assert plan is not None and not plan.readable
     assert list(plan.sources) == keys
     assert primary.batches == [keys]
-    assert [len(batch) for batch in first.batches] == [1, 2, 4, 8, 16, 32, 64, 3]
+    assert first.batches == [[key] for key in keys]
 
 
 def test_commit_batches_residents_once(recording_tiers):

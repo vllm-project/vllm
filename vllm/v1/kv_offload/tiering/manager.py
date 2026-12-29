@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from itertools import chain, islice
+from itertools import chain
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -1615,10 +1615,9 @@ class TieringOffloadingManager(OffloadingManager):
             def probe(i: int, batch: Sequence[OffloadKey]) -> Sequence[LookupResult]:
                 return self.secondary_tiers[i].lookup(batch, req_context)
 
-            # Claims need all results. For a commit, probe the first miss alone
-            # and grow the batch only while every key can be served.
-            size = 1 if stop_on_miss else len(keys)
-            while batch := list(islice(misses, size)):
+            # A commit stops at the first unavailable key. Claims need every result.
+            batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
+            for batch in batches:
                 remaining = self._lookup_secondary(
                     keys,
                     req_context,
@@ -1629,9 +1628,8 @@ class TieringOffloadingManager(OffloadingManager):
                     hit_result=LookupResult.HIT_PENDING,
                     sources=sources,
                 )
-                if remaining or not stop_on_miss:
+                if remaining:
                     break
-                size *= 2
         return zip(keys, results, sources, strict=True)
 
     def _flush_pending_promotions(
