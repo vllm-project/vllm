@@ -12,7 +12,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     null_head_len,
-    partial_hash_hits_enabled,
+    resolve_partial_hash_hit_alignment,
     trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -98,6 +98,7 @@ class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
     enable_partial_hash_hits = False
+    enable_compressed_partial_hits = False
 
     def __init__(
         self,
@@ -373,16 +374,43 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+        self,
+        request: Request,
+        computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_computed_tokens: int | None = None,
     ) -> None:
         for group_idx, group_blocks in enumerate(computed_blocks):
-            if group_blocks:
-                manager = self.single_type_managers[group_idx]
+            if not group_blocks:
+                continue
+            manager = self.single_type_managers[group_idx]
+            if num_computed_tokens is None:
+                num_full_blocks = len(group_blocks)
+                partial_tokens = 0
+            else:
+                num_full_blocks = min(
+                    len(group_blocks), num_computed_tokens // manager.block_size
+                )
+                partial_tokens = (
+                    num_computed_tokens
+                    if num_computed_tokens % manager.block_size != 0
+                    and len(group_blocks) > num_full_blocks
+                    and not group_blocks[num_full_blocks].is_null
+                    else 0
+                )
+            if num_full_blocks > 0:
                 manager.block_pool.emit_cached_block_events(
                     request,
-                    len(group_blocks),
+                    num_full_blocks,
                     manager.block_size,
                     group_idx,
+                    blocks=group_blocks[:num_full_blocks],
+                )
+            if partial_tokens > 0:
+                manager.block_pool.emit_cached_partial_block_event(
+                    request,
+                    partial_tokens,
+                    group_idx,
+                    block=group_blocks[num_full_blocks],
                 )
 
     def reset_prefix_cache(self) -> bool:
@@ -645,6 +673,10 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     thus multiple kv cache groups.
     """
 
+    _partial_hash_hit_alignment: int | None = None
+    _cache_commit_alignment: int | None = None
+    _can_short_circuit_miss: bool = False
+
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
@@ -704,27 +736,62 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     f"{g.manager_cls.__name__}."
                 )
         # Fine-grained hash hits require compatible cache managers in every
-        # group. TP needs hashing finer than the Mamba block;
-        # DCP accepts equality because it scales the effective full-attention
-        # block instead.
-        self.enable_partial_hash_hits = (
-            allow_partial_hash_hits
-            and partial_hash_hits_enabled(
+        # group. Mamba TP needs hashing finer than the Mamba block (DCP accepts
+        # equality because it scales full-attention blocks); non-Mamba
+        # compressed hybrid layouts decouple hash_block_size (H), recovery
+        # alignment (A), and physical block size (B).
+        allow_compressed_partial_hits = (
+            kv_cache_config.cache_hit_alignment_tokens is None
+            or kv_cache_config.cache_hit_alignment_tokens < scheduler_block_size
+        )
+        self._partial_hash_hit_alignment = (
+            resolve_partial_hash_hit_alignment(
                 kv_cache_config.kv_cache_groups,
                 hash_block_size,
                 dcp_world_size,
                 [type(manager) for manager in self.single_type_managers],
+                allow_compressed_partial_hits=allow_compressed_partial_hits,
             )
+            if allow_partial_hash_hits
+            else None
         )
+        self.enable_partial_hash_hits = self._partial_hash_hit_alignment is not None
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
+        mamba_partial = self.enable_partial_hash_hits and any(
+            isinstance(m, MambaManager) for m in self.single_type_managers
+        )
+        if (
+            not mamba_partial
+            and self.enable_partial_hash_hits
+            and cache_hit_alignment_tokens >= scheduler_block_size
+        ):
+            self._partial_hash_hit_alignment = None
+            self.enable_partial_hash_hits = False
+            cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
+        self._cache_commit_alignment = (
+            1 if mamba_partial else cache_hit_alignment_tokens
+        )
+        self.enable_compressed_partial_hits = (
+            self.enable_partial_hash_hits and not mamba_partial
+        )
         for manager in self.single_type_managers:
+            manager.compressed_partial_hits = self.enable_compressed_partial_hits
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        # Only native compressed attention groups: a first-group miss bounds
+        # all later lookups by zero. Exclude managers with independent hits.
+        self._can_short_circuit_miss = self.enable_compressed_partial_hits and all(
+            type(m) in (FullAttentionManager, SlidingWindowManager)
+            for m in self.single_type_managers
+        )
         self.verify_and_split_kv_cache_groups()
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
-        # Fine-grained partial hits may return hash-block-aligned lengths;
-        # otherwise it must stay scheduler-block-aligned.
+        # Fine-grained partial hits return the resolved partial-hit alignment
+        # (`hash_block_size` for Mamba or compression-aligned recovery
+        # granularity); otherwise it must stay scheduler-block-aligned.
+        if self._partial_hash_hit_alignment is not None:
+            return self._partial_hash_hit_alignment
         return (
             self.hash_block_size
             if self.enable_partial_hash_hits
@@ -764,8 +831,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Largest finalized prefix a future cache hit could match."""
-        # Hits are scheduler-block aligned, except partial hits: their sub-block
-        # Mamba tails publish only at the exact chunk end, so keep it unrounded.
+        # Hits are scheduler-block aligned unless partial hits are enabled:
+        # Mamba sub-block tails publish at the exact chunk end (alignment=1),
+        # whereas compressed hybrid layouts only need recovery-aligned commits.
+        if self._cache_commit_alignment is not None:
+            return round_down(num_computed_tokens, self._cache_commit_alignment)
         if self.enable_partial_hash_hits:
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
@@ -873,6 +943,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     ].dcp_world_size,
                     num_request_tokens=num_request_tokens,
                 )
+                if (
+                    _new_hit_length == 0
+                    and longest_hit_length == 0
+                    and self._can_short_circuit_miss
+                ):
+                    return tuple([] for _ in range(num_groups)), 0, 0
                 curr_hit_length = _new_hit_length
                 for group_id, blocks in zip(group_ids, hit_blocks):
                     hit_blocks_by_group[group_id] = blocks

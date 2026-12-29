@@ -2934,6 +2934,323 @@ def test_schedule_concurrent_batches(
     scheduler.update_from_output(scheduler_output1, model_runner_output)
 
 
+def _make_six_group_mtp_scheduler(
+    tmp_path,
+    num_blocks: int,
+    *,
+    reserve: bool = True,
+    max_num_seqs: int = 1,
+    enable_kv_cache_events: bool = False,
+    scheduler_cls=Scheduler,
+):
+    from tests.v1.core.prefix_cache.test_compressed_hybrid_partial_hits import (
+        make_ascend_dsv4_kv_config,
+    )
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    OPTConfig(
+        architectures=["OPTForCausalLM"], max_position_embeddings=8192
+    ).save_pretrained(tmp_path)
+    # Exercise MTP lookahead without loading a draft model.
+    spec = SpeculativeConfig(model="ngram", num_speculative_tokens=3)
+    spec.method = "mtp"
+    base = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=8192,
+        max_num_batched_tokens=2048,
+        max_num_seqs=max_num_seqs,
+        enable_prefix_caching=True,
+        num_blocks=num_blocks,
+        block_size=32,
+        speculative_config=spec,
+    )
+    base.scheduler_config.scheduler_reserve_full_isl = reserve
+    if enable_kv_cache_events:
+        from vllm.config.kv_events import KVEventsConfig
+
+        base.vllm_config.kv_events_config = KVEventsConfig(
+            enable_kv_cache_events=True, publisher="null"
+        )
+    scheduler = scheduler_cls(
+        vllm_config=base.vllm_config,
+        structured_output_manager=base.structured_output_manager,
+        kv_cache_config=make_ascend_dsv4_kv_config(num_blocks=num_blocks),
+        block_size=4096,
+        hash_block_size=2,
+    )
+    assert len(scheduler.kv_cache_manager.coordinator.single_type_managers) == 6
+    assert scheduler.num_lookahead_tokens == 3
+    assert scheduler.num_hash_lookahead_tokens == 1
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    ("num_blocks", "reserve", "resumable", "expected_hit"),
+    [
+        (1780, True, False, 4096),
+        (1780, False, False, 4096),
+        (1780, True, True, 4096),
+        (1781, True, False, 6016),
+    ],
+)
+def test_idle_partial_hit_makes_progress(
+    tmp_path, num_blocks, reserve, resumable, expected_hit
+):
+    """A 6016-token hit needs 1780 usable blocks with CoW and MTP lookahead."""
+    scheduler = _make_six_group_mtp_scheduler(tmp_path, num_blocks, reserve=reserve)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(2, sha256, scheduler.num_hash_lookahead_tokens)
+    for rid, length, hit in [("seed", 6017, 0), ("extend", 8064, expected_hit)]:
+        params = SamplingParams(max_tokens=1)
+        is_resumable = resumable and rid == "extend"
+        req = Request(
+            rid,
+            list(range(length)),
+            params,
+            None,
+            block_hasher=hasher,
+            resumable=is_resumable,
+        )
+        scheduler.add_request(req)
+        for step in range(4):  # Even a cold prompt fits in four chunks.
+            out = scheduler.schedule()
+            assert out.num_scheduled_tokens.get(rid, 0) > 0
+            if step == 0:
+                assert out.scheduled_new_reqs[0].num_computed_tokens == hit
+            _model_output(scheduler, out, [[] if req.is_prefill_chunk else [42]])
+            if req.is_finished() or (is_resumable and len(req.output_token_ids) >= 1):
+                break
+        assert list(req.output_token_ids) == [42]
+        if is_resumable:
+            scheduler.finish_requests(rid, RequestStatus.FINISHED_STOPPED)
+        assert not scheduler.has_request(rid)
+        assert scheduler.kv_cache_manager.get_num_free_blocks() == num_blocks - 1
+
+
+def test_idle_partial_hit_temporary_pressure_and_full_report(tmp_path):
+    """Temporary contention preserves the 6016 hit; idle retry emits full
+    report events once for the adopted 4096 fallback."""
+    # 1) Temporary contention with 1781 blocks: 1 held block prevents 6016
+    # temporarily; once released, the request preserves 6016 instead of falling back.
+    sched_tmp = _make_six_group_mtp_scheduler(tmp_path / "tmp", 1781, reserve=True)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(2, sha256, sched_tmp.num_hash_lookahead_tokens)
+    seed = Request(
+        "seed",
+        list(range(6017)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sched_tmp.add_request(seed)
+    while not seed.is_finished():
+        out = sched_tmp.schedule()
+        _model_output(sched_tmp, out, [[] if seed.is_prefill_chunk else [42]])
+
+    held = sched_tmp.kv_cache_manager.block_pool.get_new_blocks(1)
+    ext = Request(
+        "ext",
+        list(range(8064)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sched_tmp.add_request(ext)
+    blocked = sched_tmp.schedule()
+    assert blocked.num_scheduled_tokens.get("ext", 0) == 0
+
+    sched_tmp.kv_cache_manager.block_pool.free_blocks(held)
+    admitted = sched_tmp.schedule()
+    assert admitted.num_scheduled_tokens.get("ext", 0) == 2048
+    assert admitted.scheduled_new_reqs[0].num_computed_tokens == 6016
+    _model_output(sched_tmp, admitted, [[42]])
+    assert ext.is_finished()
+
+    # 2) Idle retry with full KV-event reporting emits cached events once.
+    sched_evt = _make_six_group_mtp_scheduler(
+        tmp_path / "evt", 1780, reserve=True, enable_kv_cache_events=True
+    )
+    hasher_evt = get_request_block_hasher(
+        2, sha256, sched_evt.num_hash_lookahead_tokens
+    )
+    seed_e = Request(
+        "seed_e",
+        list(range(6017)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher_evt,
+    )
+    sched_evt.add_request(seed_e)
+    while not seed_e.is_finished():
+        out = sched_evt.schedule()
+        _model_output(sched_evt, out, [[] if seed_e.is_prefill_chunk else [42]])
+    sched_evt.kv_cache_manager.block_pool.take_events()
+
+    ext_e = Request(
+        "ext_e",
+        list(range(8064)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher_evt,
+    )
+    ext_e.kv_cache_report_mode = "full"
+    sched_evt.add_request(ext_e)
+    with patch.object(
+        sched_evt.kv_cache_manager.coordinator,
+        "emit_cached_block_events",
+        wraps=sched_evt.kv_cache_manager.coordinator.emit_cached_block_events,
+    ) as emit_spy:
+        out = sched_evt.schedule()
+        assert out.scheduled_new_reqs[0].num_computed_tokens == 4096
+        assert emit_spy.call_count == 1
+        assert emit_spy.call_args.args[2] == 4096
+
+
+def test_prefix_lm_scheduler_compatible_with_deferred_hit_events(tmp_path):
+    """PrefixLMScheduler overrides _get_local_prefix_cache_hit(request, max_len)
+    and must remain signature-compatible when deferred full-report events run."""
+    from vllm.v1.core.sched.prefix_lm_scheduler import PrefixLMScheduler
+
+    scheduler = _make_six_group_mtp_scheduler(
+        tmp_path,
+        1780,
+        reserve=True,
+        enable_kv_cache_events=True,
+        scheduler_cls=PrefixLMScheduler,
+    )
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(2, sha256, scheduler.num_hash_lookahead_tokens)
+    for rid, length, hit in [("seed", 6017, 0), ("extend", 8064, 4096)]:
+        req = Request(
+            rid,
+            list(range(length)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=hasher,
+        )
+        req.kv_cache_report_mode = "full"
+        scheduler.add_request(req)
+        for step in range(4):
+            out = scheduler.schedule()
+            assert out.num_scheduled_tokens.get(rid, 0) > 0
+            if step == 0:
+                assert out.scheduled_new_reqs[0].num_computed_tokens == hit
+            _model_output(scheduler, out, [[] if req.is_prefill_chunk else [42]])
+            if req.is_finished():
+                break
+        assert list(req.output_token_ids) == [42]
+
+
+def test_spec_decode_padded_partial_hit_survives_long_prefill_threshold(tmp_path):
+    """A 1-token tail padded for uniform spec decode must not be clipped by
+    long_prefill_token_threshold, while unpadded long prefills still are."""
+    from tests.v1.core.prefix_cache.test_compressed_hybrid_partial_hits import (
+        make_cuda_dsv4_kv_config,
+    )
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    OPTConfig(
+        architectures=["OPTForCausalLM"], max_position_embeddings=8192
+    ).save_pretrained(tmp_path)
+    spec = SpeculativeConfig(model="ngram", num_speculative_tokens=5)
+    spec.method = "mtp"
+    base = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=8192,
+        max_num_batched_tokens=2048,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        num_blocks=256,
+        block_size=256,
+        speculative_config=spec,
+        long_prefill_token_threshold=4,
+    )
+    base.scheduler_config.long_prefill_token_threshold_adaptive = False
+    scheduler = Scheduler(
+        vllm_config=base.vllm_config,
+        structured_output_manager=base.structured_output_manager,
+        kv_cache_config=make_cuda_dsv4_kv_config(num_blocks=256),
+        block_size=256,
+        hash_block_size=4,
+    )
+    assert scheduler.num_spec_tokens == 5
+    assert scheduler.dynamic_sd_lookup is None
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256, scheduler.num_hash_lookahead_tokens)
+
+    # 1) Warm a 129-token prompt so the 128-token partial alias is cached.
+    prompt = list(range(129))
+    seed = Request(
+        "seed",
+        prompt,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(seed)
+    while not seed.is_finished():
+        out = scheduler.schedule()
+        _model_output(scheduler, out, [[] if seed.is_prefill_chunk else [42]])
+
+    # 2) Resend the 129-token prompt alongside another waiting request so
+    # long_prefill_token_threshold=4 is active. The 1-token tail pads to 6
+    # uniform spec slots and must not be clipped to 4; the second request's
+    # uncached 20-token prefill is still clipped to 4 without spec padding.
+    resend = Request(
+        "resend",
+        prompt,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    other = Request(
+        "other",
+        [5000 + i for i in range(20)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(resend)
+    scheduler.add_request(other)
+    out = scheduler.schedule()
+    by_id = {r.req_id: r for r in out.scheduled_new_reqs}
+    assert by_id["resend"].num_computed_tokens == 128
+    assert out.num_scheduled_tokens["resend"] == 6
+    assert out.scheduled_spec_decode_tokens["resend"] == [-1] * 5
+    assert out.num_scheduled_tokens["other"] == 4
+    assert "other" not in out.scheduled_spec_decode_tokens
+
+    # 3) A threshold of 1 clipping a multi-token remainder past a 128-token hit
+    # (where num_computed_tokens > 0 would otherwise qualify for padding) must
+    # not add speculative padding.
+    scheduler.finish_requests(["resend", "other"], RequestStatus.FINISHED_ABORTED)
+    scheduler.scheduler_config.long_prefill_token_threshold = 1
+    long_a = Request(
+        "long_a",
+        prompt + [6000, 6001],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    long_b = Request(
+        "long_b",
+        [7000 + i for i in range(20)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(long_a)
+    scheduler.add_request(long_b)
+    out2 = scheduler.schedule()
+    by_id2 = {r.req_id: r for r in out2.scheduled_new_reqs}
+    assert by_id2["long_a"].num_computed_tokens == 128
+    assert out2.num_scheduled_tokens["long_a"] == 1
+    assert "long_a" not in out2.scheduled_spec_decode_tokens
+
+
 def test_full_sequence_admission_covers_the_first_decode_step():
     """Admission counts the first spec decode step, so a request whose step
     needs a block the pool lacks waits instead of being preempted after its

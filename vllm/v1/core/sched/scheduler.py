@@ -767,8 +767,25 @@ class Scheduler(SchedulerInterface):
                 request, max_cache_hit_length
             )
 
+        extra_tokens = (
+            max(
+                getattr(self, "num_lookahead_tokens", 0),
+                getattr(self, "_decode_step_tokens", 0)
+                if getattr(self, "scheduler_reserve_full_isl", False)
+                else 0,
+            )
+            if connector is None
+            and self.kv_cache_manager.enable_compressed_partial_hits
+            else 0
+        )
         blocks, num_local, shared_prefix_boundary = (
-            self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+            self.kv_cache_manager.get_computed_blocks(
+                request, max_cache_hit_length, num_extra_tokens=extra_tokens
+            )
+            if extra_tokens
+            else self.kv_cache_manager.get_computed_blocks(
+                request, max_cache_hit_length
+            )
         )
         return blocks, num_local, shared_prefix_boundary, False
 
@@ -1214,6 +1231,7 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            retry_hit: tuple[Request, int] | None = None
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1276,10 +1294,15 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                defer_hit_events = False
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
-                    if request.resumable and self.num_hash_lookahead_tokens:
+                    if (
+                        request.resumable
+                        and self.num_hash_lookahead_tokens
+                        and (retry_hit is None or retry_hit[0] is not request)
+                    ):
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
                         request.block_hashes.clear()
@@ -1296,12 +1319,42 @@ class Scheduler(SchedulerInterface):
                             max_cache_hit_length
                         )
                         max_cache_hit_length = max(0, max_cache_hit_length - 1)
-                    (
-                        new_computed_blocks,
-                        num_new_local_computed_tokens,
-                        request.shared_prefix_boundary,
-                        hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    if retry_hit is not None and retry_hit[0] is request:
+                        max_cache_hit_length = (
+                            retry_hit[1]
+                            if max_cache_hit_length is None
+                            else min(max_cache_hit_length, retry_hit[1])
+                        )
+                    defer_hit_events = (
+                        self.enable_kv_cache_events
+                        and self.connector is None
+                        and self.kv_cache_manager.enable_compressed_partial_hits
+                        and getattr(request, "kv_cache_report_mode", "incremental")
+                        == "full"
+                    )
+                    if defer_hit_events:
+                        prev_defer = self.kv_cache_manager._defer_local_hit_events
+                        self.kv_cache_manager._defer_local_hit_events = True
+                        try:
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                                hit_diverged,
+                            ) = self._get_local_prefix_cache_hit(
+                                request, max_cache_hit_length
+                            )
+                        finally:
+                            self.kv_cache_manager._defer_local_hit_events = prev_defer
+                    else:
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            request.shared_prefix_boundary,
+                            hit_diverged,
+                        ) = self._get_local_prefix_cache_hit(
+                            request, max_cache_hit_length
+                        )
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1542,7 +1595,10 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
-                    if 0 < long_prefill_token_threshold < num_new_tokens:
+                    if (
+                        not pad_spec_decode
+                        and 0 < long_prefill_token_threshold < num_new_tokens
+                    ):
                         num_new_tokens = long_prefill_token_threshold
 
                     # chunked prefill has to be enabled explicitly to allow
@@ -1689,9 +1745,40 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                     num_decode_step_tokens=self._decode_step_tokens,
+                    **({"report_local_hit": True} if defer_hit_events else {}),
                 )
 
                 if new_blocks is None:
+                    # A capped full-ISL estimate may pass while the first
+                    # step's padding or lookahead pushes CoW over an idle
+                    # pool. Retry this same queue head with a shorter whole-
+                    # block (or cold) cap and recompute all step budgets.
+                    if (
+                        self.kv_cache_manager.enable_compressed_partial_hits
+                        and did_prefix_cache_lookup
+                        and num_new_local_computed_tokens > 0
+                        and not self.running
+                        and not reserved_blocks
+                        and self.connector is None
+                        and self.ec_connector is None
+                        and self.aux_output_connector is None
+                        and not self.prefix_replay_tokens
+                        and not request.has_encoder_inputs
+                    ):
+                        prev_cap = (
+                            retry_hit[1]
+                            if retry_hit is not None and retry_hit[0] is request
+                            else None
+                        )
+                        next_cap = self.kv_cache_manager.get_idle_partial_hit_retry_cap(
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            prev_cap,
+                        )
+                        if isinstance(next_cap, int):
+                            retry_hit = (request, next_cap)
+                            continue
+
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache

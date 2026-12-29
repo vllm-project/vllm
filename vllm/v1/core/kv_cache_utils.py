@@ -858,6 +858,137 @@ def partial_hash_hits_enabled(
     return True
 
 
+def _supports_compressed_partial_lookup(
+    manager_cls: type["SingleTypeKVCacheManager"],
+) -> bool:
+    """Whether a manager implements append-only sub-block recovery at
+    compression-aligned boundaries.
+
+    Restricts sub-block recovery to `FullAttentionManager` subclasses that
+    keep `supports_fine_grained_hash_lookup = True` so recycling managers
+    (e.g. sliding window) retain their whole-block alignment in the recovery
+    LCM even if they opt into separate fine-grained lookup paths.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    return (
+        issubclass(manager_cls, FullAttentionManager)
+        and manager_cls.supports_fine_grained_hash_lookup
+    )
+
+
+def _compressed_partial_hit_alignment(
+    kv_cache_groups: Sequence[KVCacheGroup],
+    hash_block_size: int,
+    dcp_world_size: int = 1,
+    manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
+) -> int | None:
+    """Resolve the sub-block cache-hit alignment for non-Mamba compressed
+    hybrid KV layouts, or `None` if not applicable.
+
+    A compressed hybrid layout has at least one prefix-cacheable group whose
+    KV states span multiple raw tokens (`tokens_per_state > 1`) and at least
+    one append-only fine-grained-capable group whose physical block size
+    exceeds the minimum legal recovery alignment `A`:
+
+        A = lcm(
+            hash_block_size,
+            {tokens_per_state for cacheable compressed specs},
+            {block_size for cacheable non-compressed-partial groups},
+        )
+
+    Every prefix-cacheable group must either land on whole-block boundaries at
+    `A` (`A % block_size == 0`) or support fine-grained sub-block lookups
+    at `A`-token boundaries (`block_size % A == 0`).
+    """
+    if dcp_world_size != 1 or len(kv_cache_groups) <= 1:
+        return None
+    if any(is_mamba_group(group) for group in kv_cache_groups):
+        return None
+
+    classes = (
+        manager_classes
+        if manager_classes is not None
+        else [group.manager_cls for group in kv_cache_groups]
+    )
+
+    compression_alignments = [
+        spec.tokens_per_state
+        for group in kv_cache_groups
+        if group.prefix_cacheable
+        for spec in group.kv_cache_specs.values()
+        if isinstance(spec.tokens_per_state, int) and spec.tokens_per_state > 1
+    ]
+    if not compression_alignments:
+        return None
+
+    group_block_sizes = [
+        resolve_dcp_kv_block_size(group, dcp_world_size) for group in kv_cache_groups
+    ]
+    scheduler_block_size = math.lcm(*group_block_sizes)
+
+    non_fine_grained_sizes = [
+        block_size
+        for group, manager_cls, block_size in zip(
+            kv_cache_groups, classes, group_block_sizes
+        )
+        if group.prefix_cacheable
+        and not _supports_compressed_partial_lookup(manager_cls)
+    ]
+    alignment = math.lcm(
+        hash_block_size,
+        *compression_alignments,
+        *non_fine_grained_sizes,
+    )
+    if alignment >= scheduler_block_size or alignment % hash_block_size != 0:
+        return None
+
+    has_sub_block_group = False
+    for group, manager_cls, block_size in zip(
+        kv_cache_groups, classes, group_block_sizes
+    ):
+        if not group.prefix_cacheable:
+            continue
+        if alignment % block_size == 0:
+            continue
+        if (
+            _supports_compressed_partial_lookup(manager_cls)
+            and block_size > alignment
+            and block_size % alignment == 0
+        ):
+            has_sub_block_group = True
+            continue
+        return None
+
+    return alignment if has_sub_block_group else None
+
+
+def resolve_partial_hash_hit_alignment(
+    kv_cache_groups: Sequence[KVCacheGroup],
+    hash_block_size: int,
+    dcp_world_size: int = 1,
+    manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
+    *,
+    allow_compressed_partial_hits: bool = True,
+) -> int | None:
+    """Return the sub-block prefix-cache hit alignment if enabled, else None.
+
+    - Mamba hybrid layouts land on `hash_block_size` (existing behavior).
+    - Non-Mamba compressed hybrid layouts (e.g. compressed MLA with
+      `tokens_per_state > 1`) land on the smallest recovery alignment `A`
+      compatible with all compression ratios and non-fine-grained groups.
+    """
+    if partial_hash_hits_enabled(
+        kv_cache_groups, hash_block_size, dcp_world_size, manager_classes
+    ):
+        return hash_block_size
+    if allow_compressed_partial_hits:
+        return _compressed_partial_hit_alignment(
+            kv_cache_groups, hash_block_size, dcp_world_size, manager_classes
+        )
+    return None
+
+
 def resolve_kv_cache_block_sizes(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
@@ -946,11 +1077,17 @@ def resolve_kv_cache_block_sizes(
         if has_mamba_partial_hits
         else []
     )
-    cache_hit_alignment = (
-        hash_block_size
-        if has_mamba_partial_hits and not unsupported_managers
-        else scheduler_block_size
+    compressed_alignment = (
+        None
+        if has_mamba_partial_hits or connector_enabled
+        else _compressed_partial_hit_alignment(groups, hash_block_size, dcp)
     )
+    if has_mamba_partial_hits and not unsupported_managers:
+        cache_hit_alignment = hash_block_size
+    elif compressed_alignment is not None:
+        cache_hit_alignment = compressed_alignment
+    else:
+        cache_hit_alignment = scheduler_block_size
     if (
         cache_config.enable_prefix_caching
         and requested is not None
@@ -964,6 +1101,15 @@ def resolve_kv_cache_block_sizes(
                 f"Got group block sizes={group_block_sizes}."
             )
         if not connector_enabled:
+            if compressed_alignment is not None:
+                raise ValueError(
+                    f"Invalid prefix_match_unit={requested}; compressed hybrid "
+                    "prefix-cache hits for this layout land on "
+                    f"{compressed_alignment} tokens (group block "
+                    f"sizes={group_block_sizes}). Unset prefix_match_unit so "
+                    "vLLM derives the hash and recovery granularity "
+                    "automatically."
+                )
             raise ValueError(
                 f"Invalid prefix_match_unit={requested}; prefix-cache hits "
                 "for this layout land on the scheduler block size "
@@ -995,20 +1141,32 @@ def resolve_cache_hit_alignment_tokens(
     """Token granularity at which prefix-cache hits land.
 
     Mirrors the alignment the hybrid KV cache coordinator pushes to its
-    managers: fine-grained hits land on `hash_block_size`, all others on
-    `scheduler_block_size`.
+    managers: fine-grained hits land on the resolved partial-hit alignment
+    (`hash_block_size` for Mamba or compression-aligned recovery granularity
+    for compressed hybrid KV layouts), all others on `scheduler_block_size`.
     """
     groups = kv_cache_config.kv_cache_groups
     if not vllm_config.cache_config.enable_prefix_caching or len(groups) <= 1:
         return scheduler_block_size
+    connector_enabled = getattr(vllm_config, "kv_transfer_config", None) is not None
     manager_classes = [group.manager_cls for group in groups]
-    if partial_hash_hits_enabled(
+    partial_alignment = resolve_partial_hash_hit_alignment(
         groups,
         hash_block_size,
         vllm_config.parallel_config.max_dcp_size,
         manager_classes,
-    ):
-        return hash_block_size
+        allow_compressed_partial_hits=not connector_enabled,
+    )
+    if partial_alignment is not None:
+        if partial_alignment != hash_block_size:
+            logger.info_once(
+                "kv compressed prefix-cache alignment %d "
+                "(hash_block_size=%d, scheduler_block_size=%d)",
+                partial_alignment,
+                hash_block_size,
+                scheduler_block_size,
+            )
+        return partial_alignment
     return scheduler_block_size
 
 
