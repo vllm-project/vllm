@@ -40,20 +40,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class PassThroughAll2AllManager(All2AllManagerBase):
-    """Placeholder for `all2all_backend="passthrough"`.
-
-    The MoE backend dispatches and combines itself, so there is no all2all to
-    manage.
-    """
-
-    def get_handle(self, kwargs):
-        raise RuntimeError(
-            "passthrough has no all2all handle: dispatch and combine run "
-            "inside the MoE backend."
-        )
-
-
 class AgRsAll2AllManager(All2AllManagerBase):
     """An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
@@ -200,6 +186,21 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         pass
+
+
+class PassThroughAll2AllManager(AgRsAll2AllManager):
+    """Manager for `all2all_backend="passthrough"`.
+
+    The MoE backend dispatches and combines itself, so it takes no handle.
+    MoE layers on a regular backend in the same deployment, such as a
+    speculative draft, communicate by all-gather and reduce-scatter.
+    """
+
+    def get_handle(self, kwargs):
+        raise RuntimeError(
+            "passthrough has no all2all handle: dispatch and combine run "
+            "inside the MoE backend."
+        )
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):
@@ -521,6 +522,17 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         state.connected_ep_size = ep_size
         if make_active:
             state.active_ep_size = ep_size
+
+    def disconnect_failed_ranks(self, ranks: list[int]) -> None:
+        """Disconnect already-masked failed peers, preserving original EP slots.
+
+        EP sizes describe the original slot range, not the live rank count.
+        The caller must mask failed ranks before disconnecting them.
+        """
+        with NixlEPAll2AllManager._lock:
+            state = NixlEPAll2AllManager._buffer
+            assert state is not None
+            state.buffer.disconnect_ranks(ranks)
 
     def _disconnect_to_ep_size(self, ep_size: int) -> None:
         assert NixlEPAll2AllManager._buffer is not None

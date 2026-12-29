@@ -13,6 +13,7 @@ steps:
   - vllm/_custom_ops.py
   - vllm/_cpu_ops.py
   - tests/kernels/attention/test_cpu_attn.py
+  - tests/kernels/core/test_batched_weight_rms_norm.py
   - tests/v1/attention/test_group_head_counts.py
   - tests/kernels/attention/test_amx_mla.py
   - vllm/v1/attention/backends/mla/amx_mla.py
@@ -33,14 +34,23 @@ steps:
   - vllm/model_executor/kernels/linear/fp8/cpu.py
   - vllm/model_executor/kernels/linear/int8/cpu.py
   - tests/kernels/quantization/test_zen_da8w4.py
+  - tests/kernels/quantization/test_zen_mxfp4.py
   - vllm/model_executor/kernels/linear/mixed_precision/zentorch.py
+  - vllm/model_executor/kernels/linear/mxfp4/zentorch.py
+  - vllm/model_executor/kernels/linear/zentorch_utils.py
   - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
   - tests/kernels/mamba/cpu/test_cpu_gdn_ops.py
   - tests/kernels/mamba/test_cpu_short_conv.py
   - tests/kernels/mamba/test_causal_conv1d.py
   - tests/kernels/mamba/test_mamba_ssm.py
-  - vllm/v1/sample/ops/topk_topp_triton.py
-  - vllm/v1/sample/ops/topk_topp_sampler.py
+  - tests/kernels/core/test_cpu_pos_encoding.py
+  - tests/kernels/mamba/test_mamba2_checkpoint_state.py
+  - tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py
+  - vllm/model_executor/layers/mamba/ops/cpu/
+  - vllm/model_executor/layers/mamba/checkpoint.py
+  - vllm/v1/worker/gpu/sample/topk_topp_triton.py
+  - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
+  - vllm/v1/worker/cpu/topk_topp_sampler.py
   - tests/v1/sample/test_topk_topp_sampler.py
   - vllm/model_executor/warmup/kernel_warmup.py
   - vllm/v1/worker/cpu_worker.py
@@ -51,6 +61,7 @@ steps:
       bash .buildkite/scripts/hardware_ci/run-cpu-test.sh 30m "
       pytest -x -v -s --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB \
       tests/kernels/attention/test_cpu_attn.py \
+      tests/kernels/core/test_batched_weight_rms_norm.py \
       tests/v1/attention/test_group_head_counts.py \
       tests/kernels/attention/test_amx_mla.py \
       tests/kernels/test_deepseek_v4_cpu_kernels.py \
@@ -65,10 +76,14 @@ steps:
       tests/kernels/quantization/test_cpu_fp8_scaled_mm.py \
       tests/kernels/quantization/test_cpu_fp8_quant.py \
       tests/kernels/quantization/test_zen_da8w4.py \
+      tests/kernels/quantization/test_zen_mxfp4.py \
       tests/kernels/mamba/cpu/test_cpu_gdn_ops.py \
       tests/kernels/mamba/test_causal_conv1d.py \
       tests/kernels/mamba/test_mamba_ssm.py \
+      tests/kernels/core/test_cpu_pos_encoding.py \
       tests/v1/worker/test_cpu_sampling_warmup.py \
+      tests/kernels/mamba/test_mamba2_checkpoint_state.py \
+      tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py \
       tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp"
   parallelism: 2
 
@@ -83,7 +98,7 @@ steps:
   no_plugin: true
   source_file_dependencies:
   - vllm/_cpu_ops.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/cpu/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/attention/backends/cpu_attn.py
@@ -116,6 +131,29 @@ steps:
       tests/v1/spec_decode/test_draft_moe_backend_override.py
       unset VLLM_CPU_CI_ENV
       pytest -x -v -s tests/v1/e2e/test_cpu_spec_decode.py"
+
+- label: CPU-Qwen4Exp Model Tests
+  key: cpu-qwen4-exp-model-tests
+  depends_on: []
+  device: intel_cpu
+  no_plugin: true
+  source_file_dependencies:
+  - csrc/cpu/sgl-kernels/
+  - csrc/cpu/torch_bindings.cpp
+  - vllm/_cpu_ops.py
+  - vllm/config/vllm.py
+  - vllm/models/qwen4_exp/
+  - vllm/v1/attention/backends/short_conv_attn.py
+  - vllm/v1/worker/cpu/
+  - vllm/v1/worker/gpu/spec_decode/
+  - tests/kernels/test_qwen4_exp_cpu_kernels.py
+  - tests/models/qwen4_exp/test_model_cpu.py
+  commands:
+    - |
+      bash .buildkite/scripts/hardware_ci/run-cpu-test.sh 20m "
+      pytest -x -v -s \
+      tests/kernels/test_qwen4_exp_cpu_kernels.py \
+      tests/models/qwen4_exp/test_model_cpu.py"
 
 # Note: SDE can't be downloaded from CI host because of AWS WAF
 # - label: CPU-Compatibility Tests
@@ -258,6 +296,7 @@ steps:
   - pytest -x -v -s tests/v1/sample/test_topk_topp_sampler.py::TestCpuTopkTopp
   - pytest -x -v -s tests/kernels/attention/test_cpu_attn.py
   - pytest -x -v -s tests/kernels/core/test_cpu_activation.py
+  - pytest -x -v -s tests/kernels/core/test_cpu_pos_encoding.py
   - pytest -x -v -s tests/kernels/moe/test_cpu_fused_moe.py
   - pytest -x -v -s tests/kernels/mamba/cpu/test_cpu_gdn_ops.py
   - pytest -x -v -s tests/kernels/moe/test_cpu_int4_moe.py
@@ -301,6 +340,7 @@ steps:
     - vllm/model_executor/kernels/linear/zentorch_utils.py
     - vllm/model_executor/kernels/linear/int8/zentorch.py
     - vllm/model_executor/kernels/linear/mixed_precision/zentorch.py
+    - vllm/model_executor/kernels/linear/mxfp4/zentorch.py
     - vllm/platforms/cpu.py
     - vllm/platforms/zen_cpu.py
     - vllm/platforms/__init__.py
@@ -313,6 +353,7 @@ steps:
     - vllm/v1/attention/backends/mla/prefill/zen_cpu_sdpa.py
     - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
     - tests/kernels/quantization/test_zen_da8w4.py
+    - tests/kernels/quantization/test_zen_mxfp4.py
   commands:
     - .buildkite/image_build/image_build_zen_cpu.sh "$REGISTRY" "$REPO" "$BUILDKITE_COMMIT"
   env:
@@ -321,7 +362,7 @@ steps:
     # `uv pip install "vllm[zen]"`, which forces uv to re-resolve vLLM's full
     # dependency closure and chokes on its transitive triton-cpu URL dependency.
     # Keep this pin in sync with the `zen` extra in setup.py.
-    ZENTORCH_VERSION: "2.14.0.3"
+    ZENTORCH_VERSION: "2.14.0.4"
   retry:
     automatic:
       - exit_status: 1  # Transient Docker/BuildKit failure

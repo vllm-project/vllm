@@ -57,6 +57,9 @@ class AiterQuantType(IntEnum):
 
 
 aiter_topK_meta_data: tuple[torch.Tensor, torch.Tensor] | None = None
+# Trailing shared-expert columns of the meta buffers that mark, under EP, which
+# rank computes each row's shared experts (0 without EP).
+aiter_topK_ep_shared_cols: int = 0
 
 
 @lru_cache(maxsize=1)
@@ -70,7 +73,7 @@ def init_aiter_topK_meta_data(
     max_num_tokens: int = 32768,
     is_EP: bool = False,
 ):
-    global aiter_topK_meta_data
+    global aiter_topK_meta_data, aiter_topK_ep_shared_cols
     fake_expertid = n_routed_experts + n_shared_experts
 
     # all layers reuse same buffer
@@ -110,6 +113,33 @@ def init_aiter_topK_meta_data(
     s_topk_weights.fill_(shared_experts_score)
     assert aiter_topK_meta_data is None, "AITER topK meta data is already initialized"
     aiter_topK_meta_data = (total_topk_weights, total_topk_ids)
+    aiter_topK_ep_shared_cols = n_shared_experts + 1 if is_EP else 0
+
+
+def localize_fused_shared_expert_ids(topk_ids: torch.Tensor) -> torch.Tensor:
+    """Re-mark which dispatched rows this EP rank computes the shared experts
+    for.
+
+    Under EP the meta buffer gives the real shared-expert ids to one rank per
+    row (`row % ep_size`) and a masked sentinel to the others. A dispatch that
+    all-gathers the combined `topk_ids` brings each source rank's marking of its
+    own rows instead, so a gathered token's shared experts would run on every
+    rank or on none. Overwrite those columns with this rank's marking of the
+    gathered rows.
+    """
+    cols = aiter_topK_ep_shared_cols
+    if aiter_topK_meta_data is None or cols == 0:
+        return topk_ids
+    meta_ids = aiter_topK_meta_data[1]
+    if topk_ids.dim() != 2 or topk_ids.shape[1] != meta_ids.shape[1]:
+        return topk_ids
+    rows = topk_ids.shape[0]
+    assert rows <= meta_ids.shape[0], (
+        f"AITER topK meta data supports {meta_ids.shape[0]} rows, "
+        f"but the dispatch gathered {rows}."
+    )
+    topk_ids[:, -cols:] = meta_ids[:rows, -cols:]
+    return topk_ids
 
 
 def inject_shared_expert_weights(
@@ -281,6 +311,7 @@ _AITER_ACTIVATION_NAMES = {
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
+    MoEActivation.RELU2_NO_MUL: "relu2",
 }
 
 
@@ -459,6 +490,8 @@ def rocm_aiter_fused_experts(
             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             else GateMode.SEPARATED.value
         )
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
     elif activation_interleave is not None:
@@ -823,7 +856,134 @@ class AiterMxfp4Experts(AiterExperts):
     """MXFP4 weights with AITER's default activation policy, or separated
     MXFP4 activations. gfx950-only (not gfx1250)."""
 
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        assert activation_key != kMxfp4Dynamic, (
+            "W4A4 weights are converted by the gpt-oss converter"
+        )
+        # Initially introduced for DeepSeekV4
+        num_experts = w13_weight.shape[0]
+
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.float32)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+
+        if layer.moe_config.activation == MoEActivation.SITU:
+            from aiter.utility.fp4_utils import e8m0_shuffle
+
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            fp4_dtype = torch.float4_e2m1fn_x2
+            e8m0_dtype = torch.float8_e8m0fnu
+            guinterleave = rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w13_weight.data.view(fp4_dtype), 16, guinterleave
+            )
+            w2 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w2_weight.data.view(fp4_dtype), 16, False
+            )
+            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+            w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
+            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w13_scale_raw.view(-1, w13_scale_raw.shape[-1]),
+                num_experts,
+                guinterleave,
+            )
+            w2_scale = e8m0_shuffle(w2_scale_raw.view(-1, w2_scale_raw.shape[-1]))
+            w13.is_shuffled = True
+            w2.is_shuffled = True
+            return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
+        if layer.moe_config.activation == MoEActivation.RELU2_NO_MUL:
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            fp4_dtype = torch.float4_e2m1fn_x2
+            e8m0_dtype = torch.float8_e8m0fnu
+            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w13_weight.data.view(fp4_dtype), 16, False
+            )
+            w2 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w2_weight.data.view(fp4_dtype), 16, False
+            )
+            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+            w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
+            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w13_scale_raw.reshape(-1, w13_scale_raw.shape[-1]), num_experts, False
+            )
+            w2_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w2_scale_raw.reshape(-1, w2_scale_raw.shape[-1]), num_experts, False
+            )
+            w13.is_shuffled = True
+            w2.is_shuffled = True
+            return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
+        from aiter.ops.shuffle import shuffle_scale as _shuf_s
+        from aiter.ops.shuffle import shuffle_weight as _shuf_w
+
+        # DeepSeek V4.1 a4w4 uses ATOM's SEPARATED gate/up layout instead of
+        # the default INTERLEAVE shuffle (INTERLEAVE + fp4x2 has no tuned
+        # kernel and produces garbage output). Must match GateMode.SEPARATED
+        # in rocm_aiter_moe.py.
+        is_guinterleave = not layer.moe_config.use_mxfp4_w4a4_dsv4
+
+        w13_weight = torch.nn.Parameter(
+            _shuf_w(
+                w13_weight.data.view(torch.float4_e2m1fn_x2),
+                is_guinterleave=is_guinterleave,
+                gate_up=True,
+            ),
+            requires_grad=False,
+        )
+        shuffled_w13_scale = _shuf_s(
+            w13_weight_scale.reshape(-1, w13_weight_scale.shape[-1]),
+            num_experts,
+            is_guinterleave,
+            True,
+        )
+
+        w2_weight = torch.nn.Parameter(
+            _shuf_w(
+                w2_weight.data.view(torch.float4_e2m1fn_x2),
+                is_guinterleave=is_guinterleave,
+                gate_up=False,
+            ),
+            requires_grad=False,
+        )
+        # use_gu_interleave
+        shuffled_w2_scale = _shuf_s(
+            w2_weight_scale.reshape(-1, w2_weight_scale.shape[-1]),
+            num_experts,
+            is_guinterleave,
+            False,
+        )
+
+        w13_weight.is_shuffled = True
+        w2_weight.is_shuffled = True
+
+        return (
+            w13_weight,
+            w2_weight,
+            shuffled_w13_scale,
+            shuffled_w2_scale,
+            w13_bias,
+            w2_bias,
+        )
+
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -844,7 +1004,7 @@ class AiterMxfp4Experts(AiterExperts):
     def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
         """Whether this model defaults to MXFP8 activation."""
         if (
-            moe_config.activation == MoEActivation.SITU
+            moe_config.activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL)
             or moe_config.use_mxfp4_w4a4_dsv4
         ):
             return False
@@ -862,6 +1022,12 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        if moe_config.activation == MoEActivation.RELU2_NO_MUL and (
+            rocm_aiter_ops.get_aiter_activation_type("relu2") is None
+            or moe_config.in_dtype != torch.bfloat16
+            or moe_config.has_bias
+        ):
+            return False, "kernel supports ReLU² only with bf16 activations, no bias"
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -876,6 +1042,16 @@ class AiterMxfp4Experts(AiterExperts):
             if executed_key == kMxfp8Dynamic and not fixed_mxfp8:
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return AiterExperts._supports_activation(activation) or (
+            activation == MoEActivation.RELU2_NO_MUL
+        )
 
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)

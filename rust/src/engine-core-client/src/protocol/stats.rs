@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 // The parts of `SchedulerStats` that only metrics read are defined next to
 // the metric families they feed.
 pub use vllm_metrics::{
-    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, HiSparseStats,
-    KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage, MooncakeRecord, MooncakeStats,
-    MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats,
-    PerfStats, PrefixCacheStats, SimpleCpuOffloadData, SimpleCpuOffloadStats, SpecDecodingStats,
-    UmbpOperationCounts, UmbpStats,
+    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, Hf3fsStats,
+    HiSparseStats, KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage, MooncakeRecord,
+    MooncakeStats, MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample,
+    OffloadingStats, PerfStats, PrefixCacheStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,
+    SpecDecodingStats, UmbpOperationCounts, UmbpStats,
 };
 
 use super::OpaqueValue;
@@ -56,20 +56,6 @@ pub struct ScheduledWorkload {
     pub var_decode_kv_tokens: f64,
 }
 
-/// Requests in the waiting queues when the scheduler stats were made.
-///
-/// Original Python definition:
-/// <https://github.com/vllm-project/vllm/blob/a51307ae9ca2893add808d978c3c69a21a3c7c7d/vllm/v1/metrics/iteration_workload.py#L35-L54>
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QueuedWorkload {
-    pub num_prefill_requests: u64,
-    pub sum_prefill_tokens: u64,
-    pub var_prefill_length: f64,
-    pub num_decode_requests: u64,
-    pub sum_decode_kv_tokens: u64,
-    pub var_decode_kv_tokens: f64,
-}
-
 /// Scheduler-side details for one engine iteration, which the frontend logs
 /// one line each.
 ///
@@ -94,6 +80,23 @@ pub struct SchedulerIterationDetails {
     /// `None` for dummy iterations.
     #[serde(default)]
     pub scheduled_workload: Option<ScheduledWorkload>,
+}
+
+/// Requests in an engine's waiting queues when its scheduler stats were made,
+/// sent with `--enable-logging-iteration-details`.
+///
+/// Original Python definition:
+/// <https://github.com/vllm-project/vllm/blob/6b5f9435bee7b3a2ec187fb79251f28711980432/vllm/v1/metrics/iteration_workload.py#L35-L54>
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueuedWorkload {
+    pub num_prefill_requests: u64,
+    /// All tokens of the requests queued for prefill. Preempted requests and
+    /// requests waiting for remote KV count as queued decode work instead.
+    pub sum_prefill_tokens: u64,
+    pub var_prefill_length: f64,
+    pub num_decode_requests: u64,
+    pub sum_decode_kv_tokens: u64,
+    pub var_decode_kv_tokens: f64,
 }
 
 /// Stats associated with the scheduler.
@@ -139,9 +142,7 @@ pub struct SchedulerStats {
     /// the GPU by the output worker, or untimed from EngineCore.
     #[serde(default)]
     pub iteration_records: Vec<SchedulerIterationDetails>,
-    /// The waiting requests when these stats were made, which is later than
-    /// the iterations in `iteration_records` ran. Only with
-    /// `--enable-logging-iteration-details`.
+    /// The waiting queues, with `--enable-logging-iteration-details`.
     #[serde(default)]
     pub queued_workload: Option<QueuedWorkload>,
     /// `true` on the stats the engine sends when it stops stepping, `false`
@@ -149,7 +150,7 @@ pub struct SchedulerStats {
     /// `--enable-logging-iteration-details`.
     #[serde(default)]
     pub engine_idle: Option<bool>,
-    /// CUDA graph runtime stats when graph metrics are enabled.
+    /// CUDA graph mode and padding of the step's forward, when it ran one.
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
     pub perf_stats: Option<PerfStats>,
@@ -190,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_stats_decodes_iteration_records() {
+    fn scheduler_stats_decodes_iteration_records_and_queued_workload() {
         let payload = serde_json::json!({
             "num_running_reqs": 1, "num_waiting_reqs": 0,
             "step_counter": 0, "current_wave": 0, "kv_cache_usage": 0.25,
@@ -219,8 +220,9 @@ mod tests {
                 }
             ],
             "queued_workload": {
-                "num_prefill_requests": 1, "sum_prefill_tokens": 7, "var_prefill_length": 0.5,
-                "num_decode_requests": 2, "sum_decode_kv_tokens": 20, "var_decode_kv_tokens": 4.0
+                "num_prefill_requests": 2, "sum_prefill_tokens": 300,
+                "var_prefill_length": 2500.0, "num_decode_requests": 1,
+                "sum_decode_kv_tokens": 40, "var_decode_kv_tokens": 0.0
             },
             "engine_idle": false
         });
@@ -257,12 +259,12 @@ mod tests {
         assert_eq!(
             stats.queued_workload,
             Some(QueuedWorkload {
-                num_prefill_requests: 1,
-                sum_prefill_tokens: 7,
-                var_prefill_length: 0.5,
-                num_decode_requests: 2,
-                sum_decode_kv_tokens: 20,
-                var_decode_kv_tokens: 4.0,
+                num_prefill_requests: 2,
+                sum_prefill_tokens: 300,
+                var_prefill_length: 2500.0,
+                num_decode_requests: 1,
+                sum_decode_kv_tokens: 40,
+                var_decode_kv_tokens: 0.0,
             })
         );
         assert_eq!(stats.engine_idle, Some(false));

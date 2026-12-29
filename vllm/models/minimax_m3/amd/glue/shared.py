@@ -14,9 +14,7 @@ per-row [N, K / 32] E8M0 scales, as the Quark OCP-MX loader stores them):
   shared-expert prologue (routed + shared in the two MoE launches; no separate
   shared GEMMs). "mxfp8": the checkpoint's FP8 codes, (16, 16)-preshuffled, and
   their E8M0 scales in AITER's `shuffle_scale` layout; the kernels scale the codes
-  to bf16 in registers. "bf16" (an AITER that takes only bf16 there): the exact
-  bf16 upcast (e4m3 x 2^k fits bf16), (16, 16)-preshuffled, twice the bytes. Both
-  give the same bits."""
+  to bf16 in registers."""
 
 from __future__ import annotations
 
@@ -32,6 +30,10 @@ SWIGLU_BLOCK_M = 16  # rows a program of the fused swiglu + MXFP8 quant
 # these widths, vLLM's Triton dot_scaled one at the others
 AITER_DOWN_MAX_ROWS = 72
 AITER_DOWN_EXTRA_ROWS = (160,)
+# the dense shared expert's arguments of AITER's A16W4 stage wrappers, which drop
+# unknown keyword arguments: the probe and the weights share these names
+FUSED_STAGE1_ARGS = ("fused_shared_w1", "fused_shared_w1_scale")
+FUSED_STAGE2_ARGS = ("fused_shared_w2", "fused_shared_w2_scale")
 
 
 @dataclass
@@ -72,21 +74,14 @@ def swiglu_params(mlp) -> tuple[float, float, float | None]:
     return float(mlp.swiglu_alpha), beta, mlp.swiglu_limit
 
 
-def dequant_bf16(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """FP8 [N, K] x per-32 E8M0 [N, K / 32] -> bf16 [N, K], exact (a 3-bit-mantissa
-    value times a power of two is a bf16 value)."""
-    scale = torch.exp2(s.float() - 127.0).repeat_interleave(32, dim=1)
-    return (w.float() * scale).to(torch.bfloat16)
-
-
 # the a16w4 kernels' SwiGLU: clamp(gate) * sigmoid(1.702 clamp(gate)) * (clamp(up) + 1)
 FUSED_SWIGLU = (1.702, 1.0)
 
 
 def fused_shared_supported(mlp) -> str | None:
-    """The shared-weight format ("mxfp8" or "bf16") in which `mlp` runs inside
-    the a16w4 MoE kernels: their SwiGLU is `mlp`'s and the installed AITER takes
-    a dense shared expert there; else None."""
+    """The shared-weight format ("mxfp8") in which `mlp` runs inside the a16w4
+    MoE kernels: their SwiGLU is `mlp`'s and the installed AITER takes a dense
+    shared expert there; else None."""
     alpha, beta, limit = swiglu_params(mlp)
     if (alpha, beta) != FUSED_SWIGLU or limit is None:
         return None
@@ -96,9 +91,7 @@ def fused_shared_supported(mlp) -> str | None:
 @functools.cache
 def aiter_fused_shared_format() -> str | None:
     """The dense shared expert AITER's A16W4 MoE stages take: "mxfp8" (FP8 codes
-    + E8M0 scales: `shared_w1` / `shared_w1_scale`, `shared_w2` / `shared_w2_scale`),
-    "bf16" (`shared_w1_bf16` / `shared_w2_bf16`, ROCm/aiter#7773 as first
-    posted), or None."""
+    + E8M0 scales, `FUSED_STAGE1_ARGS` / `FUSED_STAGE2_ARGS`), or None."""
     try:
         from aiter import fused_moe as fm
 
@@ -106,13 +99,8 @@ def aiter_fused_shared_format() -> str | None:
         p2 = inspect.signature(fm._flydsl_stage2_wrapper).parameters
     except (ImportError, AttributeError, TypeError, ValueError):
         return None
-    if {"shared_w1", "shared_w1_scale"} <= p1.keys() and {
-        "shared_w2",
-        "shared_w2_scale",
-    } <= p2.keys():
+    if set(FUSED_STAGE1_ARGS) <= p1.keys() and set(FUSED_STAGE2_ARGS) <= p2.keys():
         return "mxfp8"
-    if "shared_w1_bf16" in p1 and "shared_w2_bf16" in p2:
-        return "bf16"
     return None
 
 
@@ -125,9 +113,9 @@ def _gather(t: torch.Tensor, dim: int, group) -> torch.Tensor:
 def build_shared_weights(
     mlp, decode: bool, sp: bool, group, fused: str | None = None
 ) -> SharedWeights:
-    """Collective when `sp` (every TP rank, same layer order). `fused` ("mxfp8" or
-    "bf16", from `fused_shared_supported`): decode runs the shared expert inside
-    the MoE kernels, on weights in that format (and not the separate GEMMs')."""
+    """Collective when `sp` (every TP rank, same layer order). `fused` ("mxfp8",
+    from `fused_shared_supported`): decode runs the shared expert inside the MoE
+    kernels, on weights in that format (and not the separate GEMMs')."""
     from aiter.ops.shuffle import shuffle_weight
 
     gu, gu_s = fp8_rows(mlp.gate_up_proj)
@@ -137,20 +125,15 @@ def build_shared_weights(
         from aiter.ops.shuffle import shuffle_scale
 
         e4m3 = torch.float8_e4m3fn  # OCP MXFP8 codes (the checkpoint's F8_E4M3)
+        w1, w1_scale = FUSED_STAGE1_ARGS
+        w2, w2_scale = FUSED_STAGE2_ARGS
         out.fused1 = {
-            "shared_w1": shuffle_weight(gu.view(e4m3), layout=(16, 16)),
-            "shared_w1_scale": shuffle_scale(gu_s),
+            w1: shuffle_weight(gu.view(e4m3), layout=(16, 16)),
+            w1_scale: shuffle_scale(gu_s),
         }
         out.fused2 = {
-            "shared_w2": shuffle_weight(dn.view(e4m3), layout=(16, 16)),
-            "shared_w2_scale": shuffle_scale(dn_s),
-        }
-    elif decode and fused == "bf16":
-        out.fused1 = {
-            "shared_w1_bf16": shuffle_weight(dequant_bf16(gu, gu_s), layout=(16, 16))
-        }
-        out.fused2 = {
-            "shared_w2_bf16": shuffle_weight(dequant_bf16(dn, dn_s), layout=(16, 16))
+            w2: shuffle_weight(dn.view(e4m3), layout=(16, 16)),
+            w2_scale: shuffle_scale(dn_s),
         }
     elif decode:
         from vllm.model_executor.kernels.linear.mxfp8.aiter import (

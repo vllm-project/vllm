@@ -26,7 +26,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import numpy as np
 import torch
@@ -53,7 +53,11 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import (
+    get_runtime_scratch_device,
+    is_weights_pre_processed,
+    set_weight_attrs,
+)
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -62,8 +66,12 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.host_memory import (
+    host_error_text,
+    register_host_range,
+    unregister_host_range,
+)
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
 
@@ -883,9 +891,10 @@ class DPSharedEngramStorage:
                 pointer = owner.ctypes.data
                 _allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
-                result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-                if result.value != 0:
-                    raise RuntimeError(f"cudaHostRegister failed: {result}")
+                if (err := register_host_range(pointer, num_bytes)) != 0:
+                    raise RuntimeError(
+                        f"cudaHostRegister failed: {host_error_text(err)}"
+                    )
                 finalizer = weakref.finalize(
                     owner, DPSharedEngramStorage._unregister, mapping, pointer
                 )
@@ -905,7 +914,7 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
+            gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
             stack.pop_all()
             return tensor, gpu_view, file
 
@@ -926,9 +935,8 @@ class DPSharedEngramStorage:
     def _unregister(mapping: mmap.mmap, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
-        result = torch.cuda.cudart().cudaHostUnregister(pointer)
-        if result.value != 0:
-            logger.warning("Engram cudaHostUnregister failed: %s", result)
+        if (err := unregister_host_range(pointer)) != 0:
+            logger.warning("Engram cudaHostUnregister failed: %s", host_error_text(err))
 
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
@@ -958,6 +966,8 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
             "storing the offloaded tables per rank instead of sharing them."
         )
         return False
+    if torch.get_default_device().type == "meta":
+        return True
     num_bytes = sum(layout.num_embeddings) * (
         layout.row_bytes + layout.head_dim // block_size
     )
@@ -992,10 +1002,10 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     owner[:: mmap.PAGESIZE] = 0
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-    if result.value != 0:
+    if (err := register_host_range(pointer, num_bytes)) != 0:
         logger.warning(
-            "Engram cudaHostRegister failed (%s); using pinned memory.", result
+            "Engram cudaHostRegister failed: %s; using pinned memory.",
+            host_error_text(err),
         )
         return None
     # Tensor views retain owner; its finalizer retains mapping until unregister.
@@ -1063,6 +1073,7 @@ class ParallelEngramEmbedding(nn.Module):
         # GPU tables split rows over the DP group and every rank reads its own
         # tokens' rows from the owning peer's HBM, so lookups need no collective.
         self._peer_group: GroupCoordinator | None = None
+        self._symm_handle: Any = None
         if (
             not cpu_offload
             and self.dp_size > 1
@@ -1238,6 +1249,11 @@ class ParallelEngramEmbedding(nn.Module):
         of the group has finished loading its own."""
         if not self.peer_rows:
             return
+        if self._symm_handle is None:
+            raise RuntimeError(
+                "Pre-processed weight loading cannot rebuild DeepSeek-V4.1 "
+                "symmetric-memory Engram peer tables; use disk loading"
+            )
         assert self._peer_group is not None
         torch.accelerator.synchronize()
         self._peer_group.barrier()
@@ -1270,8 +1286,10 @@ class ParallelEngramEmbedding(nn.Module):
         src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr())
         if self._view_src != src:
             self._views = (
-                get_accelerator_view_from_cpu_tensor(self.weight.data),
-                get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(self.weight.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    self.weight_scale_inv.data
+                ),
             )
             self._view_src = src
         assert self._views is not None
@@ -1611,20 +1629,29 @@ class EngramBatch:
             dtype=torch.uint8,
             device=device,
         )
-        max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
+        self._max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
         self.peer_exchange = None
-        if table.cpu_offload:
-            from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
-                EngramPeerExchange,
-            )
-
-            self.peer_exchange = EngramPeerExchange.create(layers, max_peer_slot)
+        self.init_peer_exchange()
         for layer in layers:
             layer._batch = self
             # The layers read this batch's staging instead of their BF16 rows.
             layer.staged_rows = layer.staged_rows.new_empty(
                 (0, *layer.staged_rows.shape[1:])
             )
+
+    def init_peer_exchange(self) -> None:
+        """Create the symmetric-memory peer exchange once weights are loaded."""
+        if (
+            not self.layers[0].embed_tokens.cpu_offload
+            or self.peer_exchange is not None
+            or self.layers[0].embed_tokens.weight.is_meta
+        ):
+            return
+        from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
+            EngramPeerExchange,
+        )
+
+        self.peer_exchange = EngramPeerExchange.create(self.layers, self._max_peer_slot)
 
     @classmethod
     def create(cls, layers: list["Engram"], max_tokens: int) -> "EngramBatch | None":
@@ -1798,6 +1825,7 @@ class Engram(nn.Module):
             self.embed_tokens.part_n_hash_cols,
             head_dim,
             dtype=torch.bfloat16,
+            device=get_runtime_scratch_device(),
         )
         if not self.embed_tokens.cpu_offload:
             self._prefetch_stream = None
@@ -1805,6 +1833,14 @@ class Engram(nn.Module):
         if self._prefetch_stream is None:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = torch.cuda.Event()
+
+    def process_weights_after_loading(self) -> None:
+        if (
+            is_weights_pre_processed()
+            and self._batch is not None
+            and self is self._batch.layers[0]
+        ):
+            self._batch.init_peer_exchange()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers

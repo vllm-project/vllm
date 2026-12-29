@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "MXFP8 checkpoint of Inkling 2 Small, the multimodal (text and image in, text out) MoE from Thinking Machines Lab with 594B total and 17B active parameters, up to 1M context, and a bundled DSpark speculator."
   date_added: 2026-11-20
-  date_updated: 2026-11-25
+  date_updated: 2026-12-29
   tasks:
     - multimodal
   related_recipes:
@@ -50,8 +50,7 @@ features:
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
 
-opt_in_features:
-  - tool_calling
+opt_in_features: []
 
 variants:
   default:
