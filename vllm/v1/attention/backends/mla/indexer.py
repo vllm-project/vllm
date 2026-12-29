@@ -746,6 +746,7 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    dcp_local_seq_lens: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
 
@@ -1212,8 +1213,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dtype=torch.int32,
                 device=self.device,
             )
-        # DCP not supported yet
-        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1 or (
+            not self.use_pcp and self.compress_ratio == 1
+        )
 
     def _dcp_localize_decode_seq_lens(
         self,
@@ -1930,6 +1932,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill=prefill_metadata,
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
+            dcp_local_seq_lens=common_attn_metadata.dcp_local_seq_lens,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 
@@ -1947,7 +1950,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert metadata.num_decodes == metadata.num_decode_tokens
         assert decode.seq_lens.numel() == metadata.num_decode_tokens
         assert metadata.block_table is not None
-        assert self.dcp_world_size == 1
+        assert self.dcp_world_size == 1 or (
+            not self.use_pcp and self.compress_ratio == 1
+        )
 
         # One query token per request, so the per-token decode block table is
         # the request block table (at the indexer kernel's page size). build()
@@ -1958,7 +1963,21 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if decode.per_req_decode_lens is not None:
             decode.per_req_decode_lens.fill_(1)
 
-        if self.compress_ratio > 1:
+        if self.dcp_world_size > 1:
+            # The runner refreshes dcp_local_seq_lens in place on GPU
+            # (prepare_dcp_local_seq_lens) before calling this hook.
+            assert metadata.dcp_local_seq_lens is not None
+            if (
+                decode.global_seq_lens is not None
+                and decode.global_seq_lens.data_ptr() != metadata.seq_lens.data_ptr()
+            ):
+                decode.global_seq_lens.copy_(
+                    metadata.seq_lens[: metadata.num_decode_tokens]
+                )
+            decode.seq_lens.view(-1).copy_(
+                metadata.dcp_local_seq_lens[: metadata.num_decode_tokens]
+            )
+        elif self.compress_ratio > 1:
             get_compressed_slot_mapping(
                 metadata.num_decode_tokens,
                 self.arange_buffer[: metadata.num_decode_tokens],
