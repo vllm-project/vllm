@@ -42,12 +42,19 @@ vllm-text.workspace = true
 vllm-tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 expect-test.workspace = true
+futures.workspace = true
 libc.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-llm.workspace = true
 zeromq.workspace = true
+
+[[example]]
+name = "provided_llm"
+test = true
 
 [lints]
 workspace = true
