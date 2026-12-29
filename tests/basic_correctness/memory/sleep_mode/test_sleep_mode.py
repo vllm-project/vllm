@@ -11,9 +11,11 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine.core_client import SyncMPClient
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -28,7 +30,7 @@ from ....utils import (
     "model",
     [
         # sleep mode with safetensors
-        "vllm-project/tiny-random-LlamaForCausalLM",
+        "vllm/tiny-random-LlamaForCausalLM",
         # sleep mode with pytorch checkpoint
         "facebook/opt-125m",
     ],
@@ -72,6 +74,12 @@ def test_end_to_end(model: str):
     # should just reallocate memory for weights (1B model, ~2GiB weights)
     assert used_bytes < 10 * GiB_bytes
 
+    # A resume between partial wakes (e.g. from send_weights) waits for wake_up.
+    engine_core = llm.llm_engine.engine_core
+    assert isinstance(engine_core, SyncMPClient)
+    engine_core.call_utility("resume_scheduler")
+    assert engine_core.call_utility("is_scheduler_paused")
+
     # now allocate kv cache memory
     llm.wake_up(tags=["kv_cache"])
     output3 = llm.generate(prompt, sampling_params)
@@ -89,9 +97,9 @@ def _model_state(worker) -> dict[str, list]:
 @pytest.mark.parametrize(
     "model",
     [
-        "vllm-project/tiny-random-LlamaForCausalLM",
+        "vllm/tiny-random-LlamaForCausalLM",
         # Its MRV2 model state holds device tensors.
-        "vllm-project/mamba2-codestral-v0.1-tiny-random",
+        "vllm/mamba2-codestral-v0.1-tiny-random",
     ],
 )
 def test_deep_sleep(model, monkeypatch, gpu_memory_cleared):
@@ -133,12 +141,79 @@ def _embed_tokens(worker) -> torch.Tensor:
     return weights["model.embed_tokens.weight"].detach().cpu().clone()
 
 
+def _allocator_tag_for_tensor(tensor: torch.Tensor) -> str | None:
+    allocator = get_mem_allocator_instance()
+    ptr = tensor.untyped_storage().data_ptr()
+    for base, data in allocator.pointer_to_data.items():
+        if base <= ptr < base + data.handle[1]:
+            return data.tag
+    return None
+
+
+def _runtime_and_weight_state(
+    worker,
+) -> tuple[dict[str, str | None], dict[str, tuple[int, list]], str | None]:
+    tb = worker.model_runner.sampler.thinking_budget_state
+    assert tb.enabled
+    tensors = {
+        name: value
+        for name, value in vars(tb).items()
+        if isinstance(value, torch.Tensor)
+    }
+    assert tensors
+    tags = {name: _allocator_tag_for_tensor(t) for name, t in tensors.items()}
+    snapshot = {
+        name: (t.untyped_storage().data_ptr(), t.detach().cpu().tolist())
+        for name, t in tensors.items()
+    }
+    embed = dict(worker.model_runner.get_model().named_parameters())[
+        "model.embed_tokens.weight"
+    ]
+    return tags, snapshot, _allocator_tag_for_tensor(embed)
+
+
+@create_new_process_for_each_test()
+def test_deep_sleep_isolates_runtime_state(monkeypatch, gpu_memory_cleared):
+    """Post-load runtime tensors live in the 'runtime' pool, not 'weights',
+    so level-2 sleep and weight discard never clear them."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = LLM(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enable_sleep_mode=True,
+        enforce_eager=True,
+        max_model_len=128,
+        reasoning_config={
+            "reasoning_start_str": "<think>",
+            "reasoning_end_str": "</think>",
+        },
+    )
+    prompt = "How are you?"
+    sampling_params = SamplingParams(
+        temperature=0, max_tokens=8, thinking_token_budget=4
+    )
+    output_before = llm.generate(prompt, sampling_params)
+
+    tags, before_snapshot, weight_tag = llm.collective_rpc(_runtime_and_weight_state)[0]
+    assert weight_tag == "weights"
+    assert all(tag == "runtime" for tag in tags.values()), tags
+
+    llm.sleep(level=2)
+    llm.wake_up(tags=["weights"])
+    llm.collective_rpc("reload_weights")
+    llm.wake_up(tags=["kv_cache"])
+
+    _, after_sleep_snapshot, _ = llm.collective_rpc(_runtime_and_weight_state)[0]
+    assert after_sleep_snapshot == before_snapshot
+    output_after = llm.generate(prompt, sampling_params)
+    assert output_after[0].outputs[0].text == output_before[0].outputs[0].text
+
+
 @create_new_process_for_each_test()
 def test_deep_sleep_keeps_preserved_parameters(monkeypatch, gpu_memory_cleared):
     """A preserved parameter comes back on wake, with no reload."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = LLM(
-        "vllm-project/tiny-random-LlamaForCausalLM",
+        "vllm/tiny-random-LlamaForCausalLM",
         enable_sleep_mode=True,
         enforce_eager=True,
         sleep_preserve_parameter_names=["model.embed_tokens.weight"],
@@ -158,7 +233,7 @@ def test_deep_sleep_lora(gpu_memory_cleared):
     reload machinery — reload must forward checkpoint weights through
     the wrappers and reset the LoRA state afterwards.
     """
-    model = "vllm-project/tiny-random-LlamaForCausalLM"
+    model = "vllm/tiny-random-LlamaForCausalLM"
     llm = LLM(
         model,
         enable_sleep_mode=True,
@@ -216,7 +291,7 @@ def test_deep_sleep_lora_tp2(monkeypatch):
     # Needed for apply_model to reach the multiproc TP workers below.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
-    model = "vllm-project/tiny-random-LlamaForCausalLM"
+    model = "vllm/tiny-random-LlamaForCausalLM"
     llm = LLM(
         model,
         enable_sleep_mode=True,
@@ -251,18 +326,22 @@ def _cudagraph_bytes(worker) -> int:
 
 
 def _custom_ar_active(worker) -> bool:
+    from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
     from vllm.distributed.parallel_state import get_tp_group
 
     comm = get_tp_group().device_communicator
+    assert isinstance(comm, CudaCommunicator)
     return any(
         c is not None and not c.disabled for c in (comm.ca_comm, comm.aiter_ar_comm)
     )
 
 
 def _capture_registers_buffers(worker) -> bool:
+    from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
     from vllm.distributed.parallel_state import get_tp_group
 
     comm = get_tp_group().device_communicator
+    assert isinstance(comm, CudaCommunicator)
     ca, aiter = comm.ca_comm, comm.aiter_ar_comm
     return (ca is not None and ca._capture_registered) or (
         aiter is not None and aiter.aiter_ca.enable_register_for_capturing
@@ -298,7 +377,7 @@ def test_sleep_cudagraph_pool(monkeypatch, mode, breakable, tp, offload):
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("NCCL_GRAPH_REGISTER", raising=False)
     llm = LLM(
-        "vllm-project/tiny-random-LlamaForCausalLM",
+        "vllm/tiny-random-LlamaForCausalLM",
         enable_sleep_mode=True,
         sleep_mode_offload_cudagraph=offload,
         tensor_parallel_size=tp,
@@ -365,7 +444,7 @@ def test_sleep_cudagraph_pool_aiter_fused_ar_group_quant(monkeypatch):
 @create_new_process_for_each_test()
 def test_deep_sleep_async(gpu_memory_cleared):
     async def test():
-        model = "vllm-project/tiny-random-LlamaForCausalLM"
+        model = "vllm/tiny-random-LlamaForCausalLM"
         free, total = torch.accelerator.get_memory_info()
         used_bytes_baseline = total - free  # in case other process is running
         engine_args = AsyncEngineArgs(
@@ -444,10 +523,14 @@ def test_deep_sleep_compressed_tensors_kv_scales(
     assert llm.apply_model(_attn_kv_scales)[0] == scales
     actual = llm.generate("How are you?", sampling_params)[0].outputs[0]
     assert actual.token_ids == expected.token_ids
-    logprobs = [
-        [lp[t].logprob for lp, t in zip(o.logprobs, o.token_ids)]
-        for o in (expected, actual)
-    ]
+    logprobs = []
+    for output in (expected, actual):
+        assert output.logprobs is not None
+        selected = []
+        for entries, token in zip(output.logprobs, output.token_ids):
+            assert entries is not None
+            selected.append(entries[token].logprob)
+        logprobs.append(selected)
     assert all(math.isfinite(x) for x in logprobs[1])
     assert logprobs[0] == logprobs[1]
 

@@ -101,7 +101,10 @@ def test_arch_in_model_registry():
 
 
 @pytest.mark.parametrize("flash_version", [None, 3])
-def test_attention_backend_supports_mixed_causality(flash_version):
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_attention_backend_supports_mixed_causality(
+    flash_version, pipeline_parallel_size
+):
     from types import SimpleNamespace
     from typing import cast
 
@@ -128,9 +131,17 @@ def test_attention_backend_supports_mixed_causality(flash_version):
             ),
             diffusion_config=None,
             scheduler_config=None,
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=pipeline_parallel_size
+            ),
         ),
     )
-    if flash_version is not None:
+    if pipeline_parallel_size != 1:
+        with pytest.raises(ValueError, match="PP=1"):
+            NemotronLabsDiffusionForBlockDiffusionConfig.verify_and_update_config(
+                config
+            )
+    elif flash_version is not None:
         with pytest.raises(ValueError, match="requires FA4"):
             NemotronLabsDiffusionForBlockDiffusionConfig.verify_and_update_config(
                 config
@@ -737,7 +748,6 @@ def _assert_ar_runner(obj):
 def test_ar_logits_and_generation(monkeypatch, hf_overrides, fp32_reference):
     """Both AR selectors use causal HF logits and ordinary cached generation."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     from vllm import LLM, SamplingParams
     from vllm.distributed import cleanup_dist_env_and_memory
     from vllm.inputs import TokensPrompt
@@ -810,7 +820,7 @@ def test_ar_logits_and_generation(monkeypatch, hf_overrides, fp32_reference):
 
 def test_temperature_precedes_top_p(monkeypatch):
     from vllm.model_executor.models import nemotron_dllm
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
 
     monkeypatch.setattr(nemotron_dllm, "apply_top_k_top_p", apply_top_k_top_p_pytorch)
     logits = torch.tensor([[0.6, 0.3, 0.1, 10.0]]).log().repeat(3, 1)

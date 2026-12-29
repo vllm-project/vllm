@@ -16,6 +16,9 @@ from typing import Any
 
 import torch
 
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
+)
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     DispatchSpec,
     TritonWarmupTensor,
@@ -71,6 +74,103 @@ def _hadamard128(x):
     x = _hadamard128_stage(x, 2, 32)
     x = _hadamard128_stage(x, 1, 64)
     return x * 0.08838834764831845  # 1/sqrt(128)
+
+
+# Fused Hadamard-128 rotation and FP8 quantization of the index query.
+
+
+@triton.jit
+def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
+    # One FWHT butterfly stage on a flat tensor of N = GROUPS*2*STRIDE elems.
+    x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
+    x3 = tl.trans(x3, 0, 2, 1)
+    a, b = tl.split(x3)
+    x3 = tl.join(a + b, a - b)
+    x3 = tl.trans(x3, 0, 2, 1)
+    return tl.reshape(x3, (N,))
+
+
+@triton.jit
+def _fwht_quant_kernel(
+    q_ptr,
+    qout_ptr,
+    sout_ptr,
+    n_rows,
+    BLOCK_R: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
+):
+    """Fused Hadamard-128 rotation + per-row absmax FP8 (ue8m0) quant.
+
+    Each row uses fp32 butterflies and scaling, rounds to bf16, then applies
+    absmax quantization with a power-of-two scale, in the platform's FP8.
+    """
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = rows < n_rows
+    offs = tl.arange(0, 128)
+    x = tl.load(
+        q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0
+    ).to(tl.float32)
+
+    # Flatten so each row's 128 lanes stay contiguous (2*STRIDE divides 128).
+    N: tl.constexpr = BLOCK_R * 128
+    x = tl.reshape(x, (N,))
+    x = _fwht_stage(x, N, BLOCK_R * 64, 1)
+    x = _fwht_stage(x, N, BLOCK_R * 32, 2)
+    x = _fwht_stage(x, N, BLOCK_R * 16, 4)
+    x = _fwht_stage(x, N, BLOCK_R * 8, 8)
+    x = _fwht_stage(x, N, BLOCK_R * 4, 16)
+    x = _fwht_stage(x, N, BLOCK_R * 2, 32)
+    x = _fwht_stage(x, N, BLOCK_R, 64)
+    x = x * 0.08838834764831845  # 1/sqrt(128), exact in fp32
+
+    # Match the unfused path's bf16 materialization before quantizing.
+    x = x.to(tl.bfloat16).to(tl.float32)
+    x = tl.reshape(x, (BLOCK_R, 128))
+
+    absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
+    scale = tl.exp2(tl.ceil(tl.log2(absmax * (1.0 / FP8_MAX))))
+    y = tl.minimum(tl.maximum(x / scale[:, None], -FP8_MAX), FP8_MAX)
+    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+    y = y.to(fp8_dtype)
+
+    tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
+    tl.store(sout_ptr + rows, scale, mask=rmask)
+
+
+def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate each 128-wide row by the Hadamard-128 transform, then FP8-quant.
+
+    Args:
+        q: `[rows, 128]` bf16 — one head vector per row.
+
+    Returns:
+        (q_fp8 `[rows, 128]` in the platform's FP8 dtype, scale `[rows, 1]`
+        float32).
+
+    """
+    assert q.ndim == 2 and q.shape[1] == 128, q.shape
+    assert q.dtype == torch.bfloat16
+    assert q.is_contiguous()
+    n_rows = q.shape[0]
+    q_fp8 = torch.empty((n_rows, 128), dtype=FP8_DTYPE, device=q.device)
+    q_scale = torch.empty((n_rows, 1), dtype=torch.float32, device=q.device)
+    if n_rows == 0:
+        return q_fp8, q_scale
+    BLOCK_R = 32
+    grid = (triton.cdiv(n_rows, BLOCK_R),)
+    _fwht_quant_kernel[grid](
+        q,
+        q_fp8,
+        q_scale,
+        n_rows,
+        BLOCK_R=BLOCK_R,
+        FP8_MAX=get_fp8_min_max()[1],
+        USE_FNUZ=current_platform.is_fp8_fnuz(),
+        num_warps=2,
+    )
+    return q_fp8, q_scale
 
 
 # Fused pool compression and cache write.
@@ -389,7 +489,8 @@ def kpool_compress_and_write_cache(
 
 
 @triton.jit(
-    do_not_specialize=["n_tokens"], do_not_specialize_on_alignment=["tslot_ptr"]
+    do_not_specialize=["n_tokens", "num_tail_blocks"],
+    do_not_specialize_on_alignment=["tslot_ptr"],
 )
 def _kpool_tail_seed_kernel(
     key_ptr,
@@ -397,6 +498,7 @@ def _kpool_tail_seed_kernel(
     tslot_ptr,
     tail_ptr,
     n_tokens,
+    num_tail_blocks,
     TAIL_BLOCK_ELEMS: tl.constexpr,
     KPOOL_HEAD: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -416,6 +518,9 @@ def _kpool_tail_seed_kernel(
     if t < 0:
         return
     blk = t // RING  # t >= 0 here, so trunc == floor
+    # Never store outside the tail cache, whatever the slot mapping holds.
+    if blk >= num_tail_blocks:
+        return
     ahead = tl.load(tslot_ptr + i + KPOOL, mask=i + KPOOL < n_tokens, other=-1).to(
         tl.int64
     )
@@ -452,6 +557,7 @@ def _kpool_tail_seed_warmup_inputs(
             torch.bfloat16, ptr_range_bytes=tail_ptr_range_bytes
         ),
         n_tokens=1,
+        num_tail_blocks=tail_kv_cache.shape[0],
         tail_block_elems=tail_block_elems,
         kpool_head=kpool_head,
         head_dim=head_dim,
@@ -470,6 +576,7 @@ def kpool_tail_seed_dispatch(
     tslot_ptr,
     tail_ptr,
     n_tokens: int,
+    num_tail_blocks: int,
     tail_block_elems: int,
     kpool_head: int,
     head_dim: int,
@@ -506,6 +613,7 @@ def kpool_seed_tail_cache(
         tslot,
         tail_kv_cache,
         n,
+        tail_kv_cache.shape[0],
         tail_kv_cache.stride(0),
         tail_kv_cache.stride(1),
         head_dim,
@@ -517,7 +625,7 @@ def kpool_seed_tail_cache(
 # Update each request's tail during decode and write completed pools.
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tail_blocks"])
 def _kpool_decode_update_batched_kernel(
     buf_fp8_ptr,
     buf_fp32_ptr,
@@ -534,6 +642,7 @@ def _kpool_decode_update_batched_kernel(
     slot_mapping_ptr,  # [B, NEXT_N] int32
     positions_ptr,  # [B, NEXT_N] int32 or int64
     NEXT_N,  # runtime token count per request (no .item() needed)
+    num_tail_blocks,
     PAGE_SIZE: tl.constexpr,
     BUF_NUMEL_PER_PAGE: tl.constexpr,
     POOL_SIZE: tl.constexpr,
@@ -575,9 +684,12 @@ def _kpool_decode_update_batched_kernel(
         # is constant across a pool, but a padded / invalid entry carries a
         # negative sentinel -- reading it from token 0 would poison every
         # token's base address). Clamp so an invalid entry can never form an
-        # out-of-bounds base; the accesses below are gated on pos_valid anyway.
+        # out-of-bounds base: a negative or too-large slot reads block 0 and
+        # skips the stash.
         tail_slot = tl.load(tail_slot_mapping_ptr + idx)
         block = tl.maximum(tail_slot, 0).to(tl.int64) // RING
+        tail_valid = (tail_slot >= 0) & (block < num_tail_blocks)
+        block = tl.where(tail_valid, block, 0)
         block_base = block * TAIL_BLOCK_ELEMS
 
         # The tail-ring stash must run for EVERY real token, so it is gated on
@@ -586,7 +698,7 @@ def _kpool_decode_update_batched_kernel(
         # last token. Gating the stash on pos_valid dropped every intra-pool
         # token, so a decode-built pool compressed 3 stale ring entries (the
         # prefill-seeded prompt tail, frozen forever) plus the current token.
-        stash_valid = (pos >= 0) & (tail_slot >= 0)
+        stash_valid = (pos >= 0) & tail_valid
 
         key = tl.load(
             key_ptr + req * key_stride_b + t * key_stride_t + offs,
@@ -782,6 +894,7 @@ def kpool_decode_update_and_maybe_write_cache_batched(
         slot_mapping,
         positions,
         next_n,
+        tail_kv_cache.shape[0],
         PAGE_SIZE=page_size,
         BUF_NUMEL_PER_PAGE=buf.stride(0),
         POOL_SIZE=pool_size,
@@ -911,7 +1024,8 @@ def append_tail_to_topk(
     return out
 
 
-@triton.jit
+# Prefill chunks pass `positions[token_start:]`, whose alignment varies.
+@triton.jit(do_not_specialize_on_alignment=["seq_lens_ptr"])
 def _expand_pools_and_append_tail_kernel(
     pool_ids_ptr,  # [rows, n_groups], int (any int dtype)
     seq_lens_ptr,  # [rows], int32 or int64 (seq_len - SEQ_LEN_OFFSET)

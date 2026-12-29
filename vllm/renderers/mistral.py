@@ -11,8 +11,6 @@ from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.utils.async_utils import make_async
@@ -84,6 +82,16 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
             safe_apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # Standalone derender skips Mistral Common's assistant prefix validation.
+        return (
+            params.continue_final_message
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
+
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         tokenizer = self.get_tokenizer()
         if not tokenizer.is_tekken and "prompt_special_tokens_mask" in prompt:
@@ -110,12 +118,8 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
 
         prompt_raw = safe_apply_chat_template(
@@ -136,12 +140,8 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
 
         prompt_raw = await self._apply_chat_template_async(

@@ -67,6 +67,7 @@ def _setup(*, mamba=False, empty=False):
         _pending_unmapped_acks=[],
         _consumer_notification_counts={},
         _completed_consumer_notifications=set(),
+        _completed_notification_owners={},
         get_engine_name_with_dp=lambda engine, dp: f"{engine}_dp{dp}",
         _is_mamba_layer=lambda layer: mamba,
         _get_built_session=lambda engine: ([SimpleNamespace(batch_write=submit)], None),
@@ -268,12 +269,12 @@ def test_abort_before_alloc_uses_configured_peer_pods(allocated, missing_peer_fi
     if missing_peer_fields:
         for key in ["remote_engine_id", "remote_block_ids"]:
             del request.kv_transfer_params[key]
-    pool = scheduler.kv_cache_manager.block_pool
-    free_before = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    free_before = manager.get_num_free_blocks()
     scheduler.add_request(request)
     if allocated:
         scheduler.schedule()
-        assert pool.get_num_free_blocks() < free_before
+        assert manager.get_num_free_blocks() < free_before
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     step = scheduler.schedule()
     h = _setup()
@@ -290,7 +291,7 @@ def test_abort_before_alloc_uses_configured_peer_pods(allocated, missing_peer_fi
         step, create_model_runner_output([], finished_sending=finished)
     )
     assert request.request_id not in scheduler.requests
-    assert pool.get_num_free_blocks() == free_before
+    assert manager.get_num_free_blocks() == free_before
     assert _acks(h) == []  # The one source ACK was consumed.
     assert h.worker.get_finished() == (set(), set())
 

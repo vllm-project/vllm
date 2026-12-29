@@ -43,6 +43,8 @@ _ACTIVATION_QUANT_DEQUANT_FUNCS: dict[
 class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
     """Software emulation fallback for OCP MXFP4/MXFP6 (dequant + F.linear)."""
 
+    backend = "emulation"
+
     def __init__(self, config: MxFp4LinearLayerConfig) -> None:
         super().__init__(config)
         if config.activation_quant_key is None:
@@ -83,6 +85,11 @@ class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
         if not has_quark():
             return False, "amd-quark package not available"
 
+        activations = (
+            "unquantized activations"
+            if config.activation_quant_key is None
+            else "activation QDQ (quantize and dequantize)"
+        )
         if (
             current_platform.is_rocm()
             and current_platform.supports_mx()
@@ -92,17 +99,16 @@ class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
                 "The current platform supports native MXFP4/MXFP6 computation, "
                 f"but kernels for activation_quant_key={config.activation_quant_key} "
                 f"are not yet integrated in vLLM. Using EmulationMxfp4LinearKernel, "
-                "with simulated weight dequantization and activation "
-                "QDQ (quantize and dequantize), with the linear "
-                "layers computed in high precision."
+                f"with simulated weight dequantization and {activations}, with "
+                "the linear layers computed in high precision."
             )
 
         if not current_platform.supports_mx():
             logger.warning_once(
                 "The current platform does not support native MXFP4 "
                 "computation. Using EmulationMxfp4LinearKernel, with simulated weight "
-                "dequantization and activation QDQ (quantize and dequantize), with "
-                "the linear layers computed in high precision."
+                f"dequantization and {activations}, with the linear layers "
+                "computed in high precision."
             )
 
         return True, None

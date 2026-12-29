@@ -2,7 +2,7 @@
 set -xe
 
 # Parse command line arguments
-KV_BUFFER_DEVICE="cuda"  # Default to cuda
+KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-}"
 ATTENTION_BACKEND=""  # Default to empty (use vllm default)
 CROSS_LAYERS_BLOCKS="False"
 
@@ -22,11 +22,22 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown option $1"
-      echo "Usage: $0 [--kv_buffer_device <cuda|cpu>] [--attention-backend <backend>]"
+      echo "Usage: $0 [--kv_buffer_device <cuda|xpu|cpu>] [--attention-backend <backend>]"
       exit 1
       ;;
   esac
 done
+
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || command -v xpu-smi || echo "")
+if [[ "$SMI_BIN" == *xpu-smi ]]; then
+  GPU_DEVICE_VAR="ZE_AFFINITY_MASK"
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-xpu}"
+else
+  GPU_DEVICE_VAR="CUDA_VISIBLE_DEVICES"
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-cuda}"
+fi
 
 echo "Running accuracy tests with kv_buffer_device=$KV_BUFFER_DEVICE"
 if [[ -n "$ATTENTION_BACKEND" ]]; then
@@ -105,8 +116,6 @@ INTERNAL_PORT_STRIDE=${INTERNAL_PORT_STRIDE:-100}
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
-SMI_BIN=$(which nvidia-smi || which rocm-smi || echo "")
-
 # Trap the SIGINT signal (triggered by Ctrl+C)
 trap 'kill $(jobs -pr) 2>/dev/null || true' SIGINT SIGTERM EXIT
 
@@ -149,7 +158,7 @@ wait_for_vllm_exit() {
 
 # Fails if a GPU still holds more than 10% of its memory after the timeout.
 wait_for_gpu_memory_release() {
-  if [[ "$SMI_BIN" == *"rocm"* ]]; then
+  if [[ "$SMI_BIN" == *rocm-smi || "$SMI_BIN" == *amd-smi ]]; then
     PYTHONPATH="${GIT_ROOT}" python3 -c "from tests.utils import wait_for_memory_to_settle; wait_for_memory_to_settle()"
   elif [[ "$SMI_BIN" == *"nvidia"* ]]; then
     local deadline=$((SECONDS + RELEASE_TIMEOUT_S))
@@ -189,16 +198,16 @@ cleanup_instances() {
 }
 
 get_num_gpus() {
-  if [[ "$SMI_BIN" == *"nvidia"* ]]; then
-    $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l
-  elif [[ "$SMI_BIN" == *"rocm"* ]]; then
-    $SMI_BIN -l | grep -c GPU
-  else
+  case "$(basename "$SMI_BIN")" in
+    nvidia-smi) $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l ;;
+    rocm-smi)   $SMI_BIN -l | grep -c GPU ;;
+    amd-smi)    $SMI_BIN list | grep -c "^GPU" ;;
+    xpu-smi)    $SMI_BIN discovery | grep -c "Device Name:" ;;
     # works for non-cuda platforms,
     # assuming at least 1 device and
     # let system to decide which card to use
-    echo "1"
-  fi
+    *)          echo 1 ;;
+  esac
 }
 
 # Function to run tests for a specific model
@@ -237,7 +246,7 @@ run_tests_for_model() {
     echo "Starting prefill instance $i on GPU $GPU_ID, port $PORT"
 
     # Build the command with or without model-specific args
-    BASE_CMD="CUDA_VISIBLE_DEVICES=$GPU_ID \
+    BASE_CMD="${GPU_DEVICE_VAR}=$GPU_ID \
     ${PREFILLER_KV_LAYOUT:+VLLM_KV_CACHE_LAYOUT=$PREFILLER_KV_LAYOUT} \
     VLLM_PORT=$INTERNAL_PORT \
     UCX_NET_DEVICES=all \
@@ -320,7 +329,7 @@ run_tests_for_model() {
     echo "Starting decode instance $i on GPU $GPU_ID, port $PORT"
 
     # Build the command with or without model-specific args
-    BASE_CMD="CUDA_VISIBLE_DEVICES=$GPU_ID \
+    BASE_CMD="${GPU_DEVICE_VAR}=$GPU_ID \
     ${DECODER_KV_LAYOUT:+VLLM_KV_CACHE_LAYOUT=$DECODER_KV_LAYOUT} \
     $DECODER_INTERNAL_PORT_ENV \
     $DECODER_CUDAGRAPH_ENV \

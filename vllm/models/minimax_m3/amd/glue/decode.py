@@ -520,7 +520,7 @@ class DecodeGlue:
                 self.post_ar,
                 gemma=True,
             )
-            return Mxfp8Carry(x_q, x_s, res, b.s), res
+            return Mxfp8Carry(x_q, x_s, res), res
         from vllm.distributed import tensor_model_parallel_all_reduce
 
         return tensor_model_parallel_all_reduce(moe_out), b.res_out

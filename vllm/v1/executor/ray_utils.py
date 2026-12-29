@@ -34,7 +34,7 @@ try:
     ray_import_err = None
 
 except ImportError as e:
-    ray = None  # type: ignore
+    ray = None
     # only capture string to avoid variable references in the traceback that can
     # prevent garbage collection in some cases
     ray_import_err = str(e)

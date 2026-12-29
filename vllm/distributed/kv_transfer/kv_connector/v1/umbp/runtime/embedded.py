@@ -309,6 +309,42 @@ class _BlockLoadLayout(NamedTuple):
     num_bytes: int
 
 
+def _coalesce_load_layout(
+    bases: Sequence[int],
+    strides: Sequence[int],
+    sizes: Sequence[int],
+    offsets: Sequence[int],
+    storage_ptrs: Sequence[int],
+) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Merge adjacent runs within one registered storage and one object.
+
+    Equal block strides keep adjacent runs contiguous for every block ID.
+    Object offsets are a running sum of `sizes` in input order, so merged
+    runs stay contiguous in the object as well.
+    """
+    out_bases: list[int] = []
+    out_strides: list[int] = []
+    out_sizes: list[int] = []
+    out_offsets: list[int] = []
+    last_storage: int | None = None
+    for base, stride, size, offset, storage in zip(
+        bases, strides, sizes, offsets, storage_ptrs, strict=True
+    ):
+        if (
+            storage == last_storage
+            and stride == out_strides[-1]
+            and out_bases[-1] + out_sizes[-1] == base
+        ):
+            out_sizes[-1] += size
+            continue
+        out_bases.append(base)
+        out_strides.append(stride)
+        out_sizes.append(size)
+        out_offsets.append(offset)
+        last_storage = storage
+    return out_bases, out_strides, out_sizes, out_offsets
+
+
 _LoadArgs = tuple[list[str], list[list[int]], list[list[int]], list[list[int]]]
 _StoreArgs = tuple[
     list[str], list[int], list[list[int]], list[list[int]], list[list[int]]
@@ -402,6 +438,8 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             sizes: list[int] = []
             offsets: list[int] = []
             counts: list[int] = []
+            storage_ptrs: list[int] = []
+            num_bytes = 0
             for region in self._layout.regions:
                 if region.group_id != group_id:
                     continue
@@ -412,33 +450,35 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                 if region.segments:
                     if stride != region.block_stride:
                         break
-                    for segment_offset, length in region.segments:
-                        bases.append(cache.data_ptr() + segment_offset)
-                        strides.append(stride)
-                        offsets.append(sum(sizes))
-                        sizes.append(length)
-                    counts.append(cache.shape[0])
-                    continue
-                if (
+                elif (
                     stride <= 0
                     or stride > region.block_stride
                     or region.block_stride % stride
                     or region.block_bytes > stride
                 ):
                     break
-                bases.append(cache.data_ptr())
-                strides.append(stride)
-                offsets.append(sum(sizes))
-                sizes.append(region.block_bytes)
+                base = cache.data_ptr()
+                storage = cache.untyped_storage().data_ptr()
+                segments = region.segments or ((0, region.block_bytes),)
+                for segment_offset, length in segments:
+                    bases.append(base + segment_offset)
+                    strides.append(stride)
+                    offsets.append(num_bytes)
+                    sizes.append(length)
+                    storage_ptrs.append(storage)
+                    num_bytes += length
                 counts.append(cache.shape[0])
             else:
+                bases, strides, sizes, offsets = _coalesce_load_layout(
+                    bases, strides, sizes, offsets, storage_ptrs
+                )
                 self._load_layouts[group_id] = _BlockLoadLayout(
                     np.asarray(bases, dtype=np.uint64),
                     np.asarray(strides, dtype=np.uint64),
                     sizes,
                     offsets,
                     min(counts),
-                    sum(sizes),
+                    num_bytes,
                 )
 
     def _bulk_load_args(
@@ -786,6 +826,11 @@ def _configure_dram(client_config: Any, options: dict[str, Any]) -> None:
     for option, field in option_fields.items():
         if option in options:
             setattr(dram, field, options[option])
+    if not dram.low_watermark < dram.high_watermark:
+        raise ValueError(
+            f"dram_low_watermark ({dram.low_watermark}) must be below "
+            f"dram_high_watermark ({dram.high_watermark}), or MORI never evicts"
+        )
 
 
 def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
@@ -806,8 +851,8 @@ def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
         ):
             raise ValueError(f"{name} must be in (0, 1]")
     low, high = options.get("dram_low_watermark"), options.get("dram_high_watermark")
-    if low is not None and high is not None and low > high:
-        raise ValueError("dram_low_watermark must not exceed dram_high_watermark")
+    if low is not None and high is not None and low >= high:
+        raise ValueError("dram_low_watermark must be below dram_high_watermark")
     if "dram_numa_node" in options and (
         type(options["dram_numa_node"]) is not int or options["dram_numa_node"] < -1
     ):
