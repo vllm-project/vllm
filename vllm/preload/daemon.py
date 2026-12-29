@@ -165,7 +165,16 @@ class WeightVault:
 
     def _memory(self, req: VaultRequest) -> int:
         entry = self.entries.get(req.slot)
-        return entry.memory_bytes if entry is not None else 0
+        if entry is None:
+            return 0
+        if (
+            req.evict_on_mismatch
+            and req.cache_key is not None
+            and entry.cache_key != req.cache_key
+        ):
+            self.entries.pop(req.slot).close()
+            return 0
+        return entry.memory_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +221,12 @@ def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
     views_by_storage: dict[int, list[tuple[str, dict]]] = {}
     for name, view in manifest["tensors"].items():
         views_by_storage.setdefault(view["storage"], []).append((name, view))
+    # Keep deferrable and non-deferrable weights in separate VMM allocations so
+    # downstream ModelShareEngine.share() preserves fill_async overlap.
+    storage_deferrable = [
+        all(view["deferrable"] for _, view in views_by_storage[idx])
+        for idx in range(len(source_storages))
+    ]
 
     def _rebind_pack(pack_indices: list[int], records: list[StorageRecord]) -> None:
         with torch.no_grad():
@@ -228,7 +243,11 @@ def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
     try:
         for idx in shared_entries:
             source_storages[idx] = torch.UntypedStorage(0)
-        records = backend.materialize(source_storages, on_pack=_rebind_pack)
+        records = backend.materialize(
+            source_storages,
+            group_keys=storage_deferrable,
+            on_pack=_rebind_pack,
+        )
         for idx, entry in shared_entries.items():
             records[idx] = StorageRecord(owner=entry, storage=torch.UntypedStorage(0))
     except BaseException:

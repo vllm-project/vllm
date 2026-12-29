@@ -837,8 +837,10 @@ def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
     not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
 )
 def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
-    """A reachable but incompatible vault entry must not reduce the disk-load budget."""
-    model = "Qwen/Qwen3-0.6B"
+    """Switching from a larger incompatible vault entry must evict it before
+    the worker snapshot so budget, KV cache sizing, and profiling stay exact."""
+    large_model = "Qwen/Qwen3-0.6B"
+    small_model = "facebook/opt-125m"
     common = dict(
         enforce_eager=True,
         gpu_memory_utilization=0.1,
@@ -847,12 +849,31 @@ def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
         max_num_seqs=1,
         kernel_config={"enable_flashinfer_autotune": False},
     )
-    budgets = []
-    outputs = []
-    with WeightVaultProcess() as vault:
-        # Deposit bfloat16 weights so the subsequent float16 run hits a mismatch.
+
+    def _run(model: str, load_format: str, extra: dict[str, Any]):
         with vllm_runner(
             model,
+            dtype="float16",
+            load_format=load_format,
+            model_loader_extra_config=extra,
+            **common,
+        ) as llm:
+            requested, kv_bytes = llm.collective_rpc(
+                lambda worker: (
+                    worker.requested_memory,
+                    worker.available_kv_cache_memory_bytes,
+                )
+            )[0]
+            out = llm.generate_greedy(["The capital of France is"], max_tokens=8)
+            return requested, kv_bytes, out
+
+    base_req, base_kv, base_out = _run(small_model, "auto", {})
+
+    with WeightVaultProcess() as vault:
+        # Deposit a larger model so switching to small_model exercises stale
+        # eviction before init_snapshot (W_new < W_old).
+        with vllm_runner(
+            large_model,
             dtype="bfloat16",
             load_format="ipc_cache",
             model_loader_extra_config={
@@ -863,28 +884,17 @@ def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
         ):
             pass
 
-        for load_format in ("auto", "ipc_cache"):
-            extra = (
-                {"socket_dir": vault.socket_dir, "fallback": True}
-                if load_format == "ipc_cache"
-                else {}
-            )
-            with vllm_runner(
-                model,
-                dtype="float16",
-                load_format=load_format,
-                model_loader_extra_config=extra,
-                **common,
-            ) as llm:
-                budgets.append(
-                    llm.collective_rpc(lambda worker: worker.requested_memory)[0]
-                )
-                outputs.append(
-                    llm.generate_greedy(["The capital of France is"], max_tokens=8)
-                )
+        fb_req, fb_kv, fb_out = _run(
+            small_model,
+            "ipc_cache",
+            {"socket_dir": vault.socket_dir, "fallback": True},
+        )
 
-    assert budgets[1] == budgets[0], "Disk fallback retained the external weight charge"
-    assert outputs[1] == outputs[0]
+    assert fb_req == base_req, "Disk fallback retained the external weight charge"
+    assert abs(fb_kv - base_kv) < 64 << 20, (
+        f"KV cache budget drifted after stale eviction: {fb_kv} vs {base_kv}"
+    )
+    assert fb_out == base_out
 
 
 def test_ipc_cache_rejects_daemon_without_vision_tower(vllm_runner):
@@ -1320,6 +1330,66 @@ def test_ipc_cache_key_tracks_skipped_mm_components(
 
     daemon_key = key(**daemon_mm_kwargs)
     assert daemon_key.mismatched_fields(key(**engine_mm_kwargs)) == mismatched_fields
+
+
+@create_new_process_for_each_test()
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="VMM backend requires CUDA or ROCm"
+)
+def test_vmm_materialize_separates_deferrable_groups():
+    """Deferrable weights pack separately from non-deferrable weights so
+    ModelShareEngine preserves fill_async overlap."""
+    from vllm.preload.ipc_backends.vmm_ipc import VmmAllocation, VmmIPCBackend
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.core import SYNC_STORAGE_MAX_BYTES, partition_storages
+    from vllm.preload.weight_seed.utils import build_manifest
+
+    model = torch.nn.Module()
+    # Non-deferrable buffer + deferrable parameter (> SYNC_STORAGE_MAX_BYTES).
+    model.register_buffer("norm", torch.ones(16, dtype=torch.float32, device="cuda:0"))
+    big = torch.nn.Parameter(
+        torch.ones(
+            SYNC_STORAGE_MAX_BYTES // 4 + 1024, dtype=torch.float32, device="cuda:0"
+        )
+    )
+    model.register_parameter("linear", big)
+
+    tensors, kinds, _ = collect_tensors(model)
+    kinds["linear"] = "deferrable_param"
+    manifest, source_storages = build_manifest(tensors, kinds)
+    views_by_storage: dict[int, list[dict]] = {}
+    for view in manifest["tensors"].values():
+        views_by_storage.setdefault(view["storage"], []).append(view)
+    group_keys = [
+        all(v["deferrable"] for v in views_by_storage[idx])
+        for idx in range(len(source_storages))
+    ]
+    backend = VmmIPCBackend()
+    records = backend.materialize(source_storages, group_keys=group_keys)
+    try:
+        norm_idx = manifest["tensors"]["norm"]["storage"]
+        linear_idx = manifest["tensors"]["linear"]["storage"]
+        assert records[norm_idx].owner is not records[linear_idx].owner
+
+        # Re-collecting after rebinding into the VMM slabs must keep linear async.
+        with torch.no_grad():
+            for name, view in manifest["tensors"].items():
+                rec = records[view["storage"]]
+                tensors[name].set_(
+                    rec.storage, view["offset"], view["shape"], view["stride"]
+                )
+        re_tensors, re_kinds, _ = collect_tensors(model)
+        re_kinds["linear"] = "deferrable_param"
+        re_manifest, _ = build_manifest(re_tensors, re_kinds)
+        sync_ids, async_ids = partition_storages(re_manifest, torch.device("cuda:0"))
+        assert re_manifest["tensors"]["norm"]["storage"] in sync_ids
+        assert re_manifest["tensors"]["linear"]["storage"] in async_ids
+    finally:
+        del model, tensors
+        for owner in {
+            id(r.owner): r.owner for r in records if isinstance(r.owner, VmmAllocation)
+        }.values():
+            owner.close()
 
 
 def _warmup_cache_request(config_hash: str = "a" * 64, **overrides) -> dict:

@@ -79,16 +79,17 @@ class IpcWeightCacheLoader(BaseModelLoader):
         )
 
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
-        total = self._query_memory()
-        if (
-            is_draft_model_cacheable(vllm_config.speculative_config)
-            and get_pp_group().is_last_rank
-        ):
+        total = self._query_memory(vllm_config, vllm_config.model_config)
+        spec = vllm_config.speculative_config
+        if is_draft_model_cacheable(spec) and get_pp_group().is_last_rank:
+            assert spec is not None and spec.draft_model_config is not None
             draft_cfg = get_draft_load_config(vllm_config)
             if draft_cfg is not None and draft_cfg.load_format == "ipc_cache":
                 draft_loader = IpcWeightCacheLoader(draft_cfg)
                 if draft_loader.is_draft:
-                    total += draft_loader._query_memory()
+                    total += draft_loader._query_memory(
+                        vllm_config, spec.draft_model_config
+                    )
         return total
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -143,11 +144,19 @@ class IpcWeightCacheLoader(BaseModelLoader):
         )
         return model
 
-    def _query_memory(self) -> int:
+    def _query_memory(self, vllm_config: VllmConfig, model_config: ModelConfig) -> int:
+        cache_key = build_weight_cache_key(
+            vllm_config, model_config, is_draft=self.is_draft
+        )
         try:
             resp = vault_rpc(
                 self.socket_path,
-                VaultRequest("memory", (get_current_device_uuid(), self.role)),
+                VaultRequest(
+                    "memory",
+                    (get_current_device_uuid(), self.role),
+                    cache_key=cache_key,
+                    evict_on_mismatch=self.fallback,
+                ),
                 timeout=self.connect_timeout_s,
                 strict_perms=self._strict_perms,
             )

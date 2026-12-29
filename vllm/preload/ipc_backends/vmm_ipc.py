@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from typing import cast
@@ -185,21 +185,24 @@ class VmmIPCBackend(IPCBackendBase):
     def materialize(
         self,
         storages: list[torch.UntypedStorage],
+        *,
+        group_keys: Sequence[Hashable] | None = None,
         on_pack: Callable[[list[int], list[StorageRecord]], None] | None = None,
     ) -> list[StorageRecord]:
         records = materialize_pinned_cpu_storages(storages)
-        groups: dict[int, list[int]] = {}
+        groups: dict[tuple[int, Hashable], list[int]] = {}
         for index, record in enumerate(records):
             storage = record.storage
             if not storage.is_cuda or not storage.nbytes():
                 continue
             assert storage.device.index is not None
-            groups.setdefault(storage.device.index, []).append(index)
+            key = group_keys[index] if group_keys is not None else None
+            groups.setdefault((storage.device.index, key), []).append(index)
 
         allocations: list[VmmAllocation] = []
         committed = 0
         try:
-            for device_index, indices in groups.items():
+            for (device_index, _), indices in groups.items():
                 sizes = [records[index].storage.nbytes() for index in indices]
                 position = 0
                 with torch.accelerator.device_index(device_index):

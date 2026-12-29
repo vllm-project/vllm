@@ -488,6 +488,7 @@ class VaultRequest:
     slot: VaultSlot
     entry: VaultEntry | None = None
     cache_key: WeightCacheKey | None = None
+    evict_on_mismatch: bool = False
 
 
 VaultResponse = VaultEntry | WeightCacheKey | int | None | Exception
