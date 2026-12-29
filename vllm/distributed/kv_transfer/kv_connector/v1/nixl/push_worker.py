@@ -37,6 +37,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -77,6 +78,12 @@ logger = init_logger(__name__)
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
+
+
+@dataclass(slots=True)
+class _PendingRegistration:
+    data: dict[str, Any]
+    missing_ranks: set[int]
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -130,7 +137,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # P-side: D registrations received via NIXL notification that have
         # not yet been matched with a finished P request. Keyed by transfer_id
         # since D request ids can repeat across D instances.
-        self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
+        self._pending_d_registrations: dict[TransferId, _PendingRegistration] = {}
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -341,7 +348,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._push_finished_blocks.pop(rid, None)
+                    finished = self._push_finished_blocks.pop(rid, None)
+                    if finished is not None:
+                        self._pending_d_registrations.pop(finished[1], None)
                     self._push_kv_checksums.pop(rid, None)
                     self._kv_ready_events.pop(rid, None)
 
@@ -386,19 +395,50 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
 
+        # One push writes to every destination. Each must have released its
+        # previous use of the blocks before the first WRITE can be submitted.
+        rank = reg_data.pop("decode_tp_rank", None)
+        decode_tp_size = reg_data.get("decode_tp_size")
+        if not isinstance(decode_tp_size, int) or decode_tp_size < 1:
+            logger.warning("Invalid PUSH_REG decode TP size for %s", rid)
+            return
+        pending = self._pending_d_registrations.get(transfer_id)
+        if pending is None:
+            assert self.transfer_topo is not None
+            missing: set[int] = set()
+            if decode_tp_size > self.transfer_topo.tp_size:
+                missing.update(
+                    self.transfer_topo.handshake_target_ranks(
+                        decode_tp_size, self.dcp_size
+                    )
+                )
+            pending = _PendingRegistration(reg_data, missing)
+        elif pending.data != reg_data:
+            logger.warning("Inconsistent PUSH_REG payload for %s", transfer_id)
+            return
+
+        if pending.missing_ranks:
+            if not isinstance(rank, int) or rank not in pending.missing_ranks:
+                return
+            pending.missing_ranks.remove(rank)
+            if pending.missing_ranks:
+                self._pending_d_registrations[transfer_id] = pending
+                return
         match = self._pop_matching_finished_blocks(transfer_id)
-        if match is not None:
-            fin_id, blocks = match
-            self._do_start_push_kv(fin_id, blocks, reg_data)
-        else:
-            self._pending_d_registrations[transfer_id] = reg_data
+        if match is None:
+            self._pending_d_registrations[transfer_id] = pending
+            return
+        self._pending_d_registrations.pop(transfer_id, None)
+        fin_id, blocks = match
+        self._do_start_push_kv(fin_id, blocks, reg_data)
 
     def _handle_finished_blocks(
         self, request_id: str, blocks: BlockIds, transfer_id: TransferId
     ) -> None:
-        matched = self._pending_d_registrations.pop(transfer_id, None)
-        if matched is not None:
-            self._do_start_push_kv(request_id, blocks, matched)
+        pending = self._pending_d_registrations.get(transfer_id)
+        if pending is not None and not pending.missing_ranks:
+            del self._pending_d_registrations[transfer_id]
+            self._do_start_push_kv(request_id, blocks, pending.data)
             return
         self._push_finished_blocks[request_id] = (blocks, transfer_id)
 
@@ -420,6 +460,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             reg_data["remote_host"],
             reg_data["remote_port"],
             reg_data["remote_tp_size"],
+            dcp_size=self.dcp_size,
             pp_size=remote_pp_size,
             # D only ever sends PUSH_REG notifs to P and never reads or writes
             # P's memory in push mode, so it never needs the transfer
@@ -453,7 +494,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
-        notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
+        notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            {**reg_data, "decode_tp_rank": self.tp_rank}
+        )
         # _remote_agents is mutated on other threads; snapshot under the lock.
         with self._handshake_lock:
             agents = dict(self._remote_agents.get(engine_id) or {})
