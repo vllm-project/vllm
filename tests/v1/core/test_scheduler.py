@@ -29,13 +29,18 @@ from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
     retained_objects,
 )
+from vllm.distributed.ec_transfer import (
+    ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
+    get_ec_transfer,
+)
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
-from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnector,
     ECExampleConnectorMetadata,
 )
@@ -108,6 +113,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputManager
+from vllm.v1.worker.gpu.ec_connector import ActiveECConnector
 
 from .utils import (
     EOS_TOKEN_ID,
@@ -2047,12 +2053,24 @@ def test_same_step_duplicate_encoder_input_stays_cached():
 
     output = scheduler.schedule()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+    first, duplicate, future = output.scheduled_new_reqs[0].mm_features
+    assert first.data is not None
+    assert duplicate.data is None
+    assert future.data is not None
     _model_output(scheduler, output, [[]])
 
     # The second occurrence is partially consumed; the third is not scheduled.
     cache = scheduler.encoder_cache_manager
     assert cache.get_cached_input_ids(request) == {1}
     assert "image" not in cache.freeable
+
+    # A reset drops the embedding, so the stripped duplicate is sent again.
+    scheduler.reset_encoder_cache()
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs == {request.request_id: [1]}
+    assert output.encoder_input_updates == {
+        request.request_id: {0: None, 1: request.mm_features[1].data}
+    }
 
 
 @pytest.mark.parametrize("warm_encoder_cache", [False, True])
@@ -10113,6 +10131,84 @@ def _make_eccpu_scheduler(ec_role, cpu_blocks, **scheduler_kwargs):
     return scheduler, connector
 
 
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize("reset", [False, True])
+def test_ec_cpu_pending_save_defers_encoder_input(
+    reset: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A GPU miss can reuse a pending CPU save unless the cache is reset."""
+    scheduler, connector = _make_eccpu_scheduler("ec_both", cpu_blocks=1)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=4, length=1)]],
+    )
+    try:
+        # A previous step dispatched a save. No GPU copy remains.
+        connector.update_state_after_alloc(request, 0)
+        save_step = SchedulerOutput.make_empty()
+        save = connector.build_connector_meta(save_step)
+        save_step.ec_connector_metadata = save
+        assert "image" in save.saves
+
+        scheduler.add_request(request)
+        prefix = scheduler.schedule()
+        assert prefix.num_scheduled_tokens == {request.request_id: 4}
+        assert not prefix.scheduled_encoder_inputs
+        assert isinstance(prefix.ec_connector_metadata, ECCPUConnectorMetadata)
+        assert not prefix.ec_connector_metadata.loads
+        idle = scheduler.schedule()
+        assert idle.total_num_scheduled_tokens == 0
+
+        if reset:
+            connector.reset()
+        else:
+            assert isinstance(idle.ec_connector_metadata, ECCPUConnectorMetadata)
+            config = scheduler.vllm_config
+            ensure_ec_transfer_initialized(config)
+            try:
+                worker_connector = get_ec_transfer()
+                assert isinstance(worker_connector, ECCPUConnector)
+                assert worker_connector.connector_worker is not None
+
+                event = Mock(spec=torch.Event)
+                event.query.return_value = False
+                event.elapsed_time.return_value = 0.0
+                monkeypatch.setattr(torch, "Event", Mock(return_value=event))
+                monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
+                monkeypatch.setattr(
+                    "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
+                    Mock(),
+                )
+                model = config.model_config
+                encoder_cache = {
+                    "image": torch.zeros(
+                        (1, model.get_inputs_embeds_size()), dtype=model.dtype
+                    )
+                }
+                worker = ActiveECConnector(config, encoder_cache)
+                assert worker.no_forward(save_step).ec_connector_output is None
+                encoder_cache.clear()
+                event.query.return_value = True
+                scheduler.update_from_output(idle, worker.no_forward(idle))
+            finally:
+                ensure_ec_transfer_shutdown()
+
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: 4}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        if reset:
+            assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+            assert not meta.loads
+        else:
+            assert not output.scheduled_encoder_inputs
+            assert meta.loads["image"][1] == save.saves["image"]
+    finally:
+        scheduler.shutdown()
+
+
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_both"])
 def test_ec_producer_republishes_runner_hit_after_cpu_eviction(ec_role):
     """A runner hit reserves a new CPU save without encoding or loading again."""
@@ -11339,19 +11435,21 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
     scheduler.update_from_output(second, model_output)
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
     resumed = scheduler.schedule()
-    assert resumed.scheduled_new_reqs[0].mm_features[0].data is not None
+    assert not resumed.scheduled_encoder_inputs
+    assert resumed.scheduled_new_reqs[0].mm_features[0].data is None
+    assert request.mm_features[0].data is not None
     assert resumed.encoder_input_updates == {}
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in scheduler.requests
     assert scheduler.schedule().encoder_input_updates == {}
 
 
-@pytest.mark.parametrize("prefix_hit", [False, True])
-def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
+@pytest.mark.parametrize("cache_hit", [None, "encoder", "prefix"])
+def test_cpu_encoder_input_updates_resend_after_kv_load_failure(cache_hit):
     """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
-        enable_prefix_caching=prefix_hit,
+        enable_prefix_caching=cache_hit == "prefix",
     )
     warmup, request = create_requests(
         num_requests=2,
@@ -11360,7 +11458,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         mm_hashes_list=[["image"], ["image"]],
         mm_positions=[[PlaceholderRange(offset=0, length=8)]] * 2,
     )
-    if prefix_hit:
+    if cache_hit:
         scheduler.add_request(warmup)
         warmup_output = scheduler.schedule()
         scheduler.update_from_output(
@@ -11376,7 +11474,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         scheduler.finish_requests(warmup.request_id, RequestStatus.FINISHED_ABORTED)
     scheduler.add_request(request)
     first = scheduler.schedule()
-    assert (first.scheduled_new_reqs[0].mm_features[0].data is None) == prefix_hit
+    assert (first.scheduled_new_reqs[0].mm_features[0].data is None) == bool(cache_hit)
     model_output = ModelRunnerOutput(
         req_ids=[request.request_id],
         sampled_token_ids=[[1]],
@@ -11387,7 +11485,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
     scheduler.update_from_output(first, model_output)
     second = scheduler.schedule()
     assert second.encoder_input_updates == (
-        {} if prefix_hit else {request.request_id: {0: None}}
+        {} if cache_hit else {request.request_id: {0: None}}
     )
     # Evict the GPU embedding so the replay must encode, not hit that cache.
     scheduler.reset_encoder_cache()

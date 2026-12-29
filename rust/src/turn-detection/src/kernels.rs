@@ -36,7 +36,7 @@ fn hsum(acc: &[f32; LANES]) -> f32 {
 
 #[inline(always)]
 fn lanes(s: &[f32]) -> impl Iterator<Item = &[f32; LANES]> {
-    s.chunks_exact(LANES).map(|c| <&[f32; LANES]>::try_from(c).unwrap())
+    s.as_chunks::<LANES>().0.iter()
 }
 
 /// Dot product of the first `min(w.len(), x.len())` elements.
@@ -627,7 +627,7 @@ mod tests {
     fn softmax_and_layer_norm_match_f64() {
         let x: Vec<f32> =
             (0..2 * 389).map(|i| ((i * 7919 % 1009) as f32 / 1009.0 - 0.5) * 9.0).collect();
-        for row in x.chunks_exact(389) {
+        for row in x.as_chunks::<389>().0 {
             let mut s = row.to_vec();
             softmax_inplace(&mut s);
             let m = row.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
@@ -640,7 +640,7 @@ mod tests {
         let b: Vec<f32> = (0..389).map(|i| i as f32 * -0.001).collect();
         let mut out = vec![0f32; x.len()];
         layer_norm(&x, &w, &b, 1e-5, &mut out);
-        for (row, o) in x.chunks_exact(389).zip(out.chunks_exact(389)) {
+        for (row, o) in x.as_chunks::<389>().0.iter().zip(out.as_chunks::<389>().0) {
             let mean = row.iter().map(|&v| v as f64).sum::<f64>() / 389.0;
             let var = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / 389.0;
             for i in 0..389 {

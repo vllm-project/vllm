@@ -237,9 +237,9 @@ fn tensor(buf: &[u8]) -> Result<(String, Tensor), String> {
                 }
             }
             (2, 0) => dtype = r.varint()?,
-            (4, 2) => floats.extend(
-                r.bytes()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-            ),
+            (4, 2) => {
+                floats.extend(r.bytes()?.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes))
+            }
             (5, 2) => {
                 let mut p = Reader::new(r.bytes()?);
                 while !p.done() {
@@ -260,25 +260,21 @@ fn tensor(buf: &[u8]) -> Result<(String, Tensor), String> {
     let n: usize = dims.iter().product();
     // TensorProto.DataType: 1 FLOAT, 2 UINT8, 3 INT8, 6 INT32, 7 INT64.
     let data = match (dtype, raw) {
-        (1, Some(b)) => TensorData::F32(
-            b.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ),
+        (1, Some(b)) => {
+            TensorData::F32(b.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect())
+        }
         (1, None) => TensorData::F32(floats),
         (2, Some(b)) => TensorData::U8(b.to_vec()),
         (2, None) => TensorData::U8(ints.iter().map(|&v| v as u8).collect()),
         (3, Some(b)) => TensorData::I8(b.iter().map(|&v| v as i8).collect()),
         (3, None) => TensorData::I8(ints.iter().map(|&v| v as i8).collect()),
-        (6, Some(b)) => TensorData::I32(
-            b.chunks_exact(4)
-                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ),
+        (6, Some(b)) => {
+            TensorData::I32(b.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect())
+        }
         (6, None) => TensorData::I32(ints.iter().map(|&v| v as i32).collect()),
-        (7, Some(b)) => TensorData::I64(
-            b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect(),
-        ),
+        (7, Some(b)) => {
+            TensorData::I64(b.as_chunks::<8>().0.iter().copied().map(i64::from_le_bytes).collect())
+        }
         (7, None) => TensorData::I64(int64s),
         (t, _) => return Err(format!("tensor {name}: unsupported data type {t}")),
     };

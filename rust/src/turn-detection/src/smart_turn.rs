@@ -310,7 +310,7 @@ impl SmartTurnModel {
                 let o = hd * HD;
                 // s = q_h . k_h^T: [400][64] . [64][400]
                 gemm(T, HD, T, &q[o..], D, 1, &k[o..], 1, D, &mut s, T, 0.0);
-                for row in s.chunks_exact_mut(T) {
+                for row in s.as_chunks_mut::<T>().0 {
                     kernels::softmax_inplace(row);
                 }
                 gemm(T, T, HD, &s, T, 1, &v[o..], D, 1, &mut att[o..], D, 0.0);
@@ -446,7 +446,9 @@ impl LogMel {
             }
         }
         let bands = mel
-            .chunks_exact(BINS)
+            .as_chunks::<BINS>()
+            .0
+            .iter()
             .map(|f| match f.iter().position(|&v| v != 0.0) {
                 Some(lo) => (lo, BINS - f.iter().rev().position(|&v| v != 0.0).unwrap()),
                 None => (0, 0),

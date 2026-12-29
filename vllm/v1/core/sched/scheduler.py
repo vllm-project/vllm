@@ -18,6 +18,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
     ECConnectorRole,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -242,7 +243,7 @@ class Scheduler(SchedulerInterface):
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
 
         self.block_size = block_size
-        self.dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_world_size = vllm_config.parallel_config.max_dcp_size
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
@@ -348,6 +349,9 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds
             )
+            self.ec_connector.bind_encoder_cache_reservation(
+                self.encoder_cache_manager.reserve_loads
+            )
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
@@ -426,7 +430,8 @@ class Scheduler(SchedulerInterface):
         )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
-        self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        # Pending input ID -> whether the worker has the full payload.
+        self._pending_encoder_input_ids: dict[str, dict[int, bool]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -1905,12 +1910,20 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
+        use_local_cache = not self.is_encoder_decoder and self.ec_connector is None
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                cached_encoder_input_ids=(
+                    self.encoder_cache_manager.get_cached_input_ids(req).difference(
+                        scheduled_encoder_inputs.get(req.request_id, ())
+                    )
+                    if req.mm_features and use_local_cache
+                    else None
+                ),
                 # Recomputing a failed KV load can roll a request back below them.
                 strip_computed_prompt_embeds=self.connector is None
                 or not self.recompute_kv_load_failures,
@@ -2389,6 +2402,7 @@ class Scheduler(SchedulerInterface):
         publication_inputs: list[int] | None = None,
         new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+        blocked_inputs: list[int] = []
         with self.encoder_cache_manager.plan_evictions() as evictions:
             inputs = self._try_schedule_encoder_inputs(
                 request,
@@ -2399,7 +2413,15 @@ class Scheduler(SchedulerInterface):
                 pending_evictions=evictions,
                 publication_inputs=publication_inputs,
                 new_cache_hits=new_cache_hits,
+                blocked_inputs=blocked_inputs,
             )
+        if (
+            self.ec_connector is not None
+            and not self.ec_connector.prepare_encoder_inputs(
+                request, inputs[0], blocked_inputs[0] if blocked_inputs else None
+            )
+        ):
+            return [], 0, encoder_compute_budget, [], [], []
         return (*inputs, evictions)
 
     def _try_schedule_encoder_inputs(
@@ -2413,6 +2435,7 @@ class Scheduler(SchedulerInterface):
         pending_evictions: list[tuple[str, int]] | None = None,
         publication_inputs: list[int] | None = None,
         new_cache_hits: list[int] | None = None,
+        blocked_inputs: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2540,7 +2563,9 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 cached_num_encoder_embeds = (
-                    self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
+                    self.encoder_cache_manager.get_cached_num_encoder_embeds(
+                        request, i, include_pending=True
+                    )
                 )
                 if cached_num_encoder_embeds is not None and (
                     self._reject_on_encoder_cache_embed_mismatch(
@@ -2593,25 +2618,28 @@ class Scheduler(SchedulerInterface):
 
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
-            needs_readmission = (
+            defer = (
                 i in cached_inputs
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
-            load_from_connector = (
-                not needs_readmission
-                and self.ec_connector is not None
-                and self.ec_connector.has_cache_item(item_identifier)
-            )
+            load_from_connector = False
+            if self.ec_connector is not None and not defer:
+                result = self.ec_connector.lookup_cache_item(item_identifier)
+                load_from_connector = result is ECLookupResult.HIT
+                defer = result is ECLookupResult.HIT_PENDING
+
             # External loads need cache space but consume no encoder compute.
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
-                # The encoder cache is full or the encoder budget is exhausted.
+                # The input is pending or there is insufficient cache or compute.
+                if blocked_inputs is not None:
+                    blocked_inputs.append(i)
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
@@ -3391,9 +3419,10 @@ class Scheduler(SchedulerInterface):
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
+            original = self.requests[new_request.req_id].mm_features
             self._pending_encoder_input_ids[new_request.req_id] = {
-                i
-                for i, feature in enumerate(new_request.mm_features)
+                i: feature.data is new_request.mm_features[i].data
+                for i, feature in enumerate(original)
                 if feature.data is not None
                 and "address" not in feature.data
                 and feature.shm_encoder_input_source is None
@@ -3414,13 +3443,20 @@ class Scheduler(SchedulerInterface):
             )
             for input_id in list(pending):
                 if input_id in encoding:
+                    # A cache reset can require pixels stripped on install.
+                    if not pending[input_id]:
+                        data = request.mm_features[input_id].data
+                        updates.setdefault(req_id, {})[input_id] = data
+                        pending[input_id] = True
                     continue
                 position = request.mm_features[input_id].mm_position
                 if position.offset + position.length <= computed or (
                     self.is_encoder_decoder and computed > 0
                 ):
-                    updates.setdefault(req_id, {})[input_id] = None
-                    pending.remove(input_id)
+                    # Stripped M-RoPE inputs still carry CPU metadata.
+                    full_payload = pending.pop(input_id)
+                    if full_payload or self.model_uses_mrope:
+                        updates.setdefault(req_id, {})[input_id] = None
         return updates
 
     def _free_encoder_inputs(self, request: Request) -> None:

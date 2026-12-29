@@ -43,6 +43,9 @@ class ECCPUConnectorMetadata(ECConnectorMetadata):
     )
     # Strictly increasing within each load, so endpoints suffice to detect runs.
     load_blocks_sorted: bool = False
+    # Propagated from Scheduler.collect_stats so workers can skip timing events
+    # and stats collection when metrics are disabled.
+    collect_stats: bool = True
 
 
 @dataclass
