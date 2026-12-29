@@ -5,9 +5,9 @@
 // per N_in (see skinny_gemms_int8_n<n>.cu); this unit only dispatches, so it
 // includes the declaration header rather than the kernel header.
 #include "skinny_gemms_int8.h"
-// ops_stable.h carries the public declaration of wvSplitK_int8(), so a mismatch
+// ops.h carries the public declaration of wvSplitK_int8(), so a mismatch
 // with VLLM_SKINNY_INT8_SIG fails to compile here instead of at link time.
-#include "ops_stable.h"
+#include "ops.h"
 
 #include <torch/headeronly/util/Exception.h>
 

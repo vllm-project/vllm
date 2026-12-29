@@ -47,6 +47,7 @@ NO_MUL_ACTIVATIONS = [
     MoEActivation.SILU_NO_MUL,
     MoEActivation.GELU_NO_MUL,
     MoEActivation.RELU2_NO_MUL,
+    MoEActivation.CLAMPED_RELU2_NO_MUL,
 ]
 
 
@@ -82,6 +83,10 @@ def test_supported_apply_moe_activation_executes(activation: MoEActivation):
         activation_config = ApplyMoEActivationConfig(activation_situ_beta=1.0)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         activation_config = ApplyMoEActivationConfig(clamp_limit=7.0)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        activation_config = ApplyMoEActivationConfig(
+            activation_clamped_relu2_limit=16.0
+        )
 
     apply_moe_activation(activation, output, input, activation_config=activation_config)
 
@@ -139,8 +144,10 @@ def test_triton_experts_no_mul_activation(
         m, n, k, NUM_EXPERTS, topk
     )
 
+    moe_config = make_dummy_moe_config()
+    moe_config.activation_clamped_relu2_limit = 16.0
     experts = TritonExperts(
-        moe_config=make_dummy_moe_config(),
+        moe_config=moe_config,
         quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
     )
 

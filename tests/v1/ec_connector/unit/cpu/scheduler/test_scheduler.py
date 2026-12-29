@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -10,7 +11,10 @@ import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
-from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.distributed.ec_transfer.ec_connector.base import (
+    ECConnectorRole,
+    ECLookupResult,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
@@ -42,6 +46,7 @@ class _Feature:
         self.identifier = identifier if identifier is not None else mm_hash
         self.mm_position = _Pos(0, length)
         self.modality = "image"
+        self.data: dict | None = None
 
 
 class _Request:
@@ -96,6 +101,7 @@ def _make_scheduler(
             tensor_parallel_size=tensor_parallel_size,
             prefill_context_parallel_size=1,
             distributed_executor_backend=executor_backend,
+            use_ray=executor_backend == "ray",
             data_parallel_index=0,
         )
     return ECCPUScheduler(vllm_config)
@@ -124,6 +130,7 @@ def test_offload_reuse_cycle(monkeypatch):
     req = _Request([_Feature("h1", length=2)])
 
     # Step A: first sight — allocate and save.
+    assert s.lookup_cache_item("h1") is ECLookupResult.MISS
     assert s.has_cache_item("h1") is False
     assert s.ensure_cache_available(req, 0) is True
     s.update_state_after_alloc(req, 0)
@@ -131,10 +138,12 @@ def test_offload_reuse_cycle(monkeypatch):
     assert "h1" in meta_a.saves
     assert meta_a.loads == {}
     # Not ready until the worker reports the save memcpy complete.
+    assert s.lookup_cache_item("h1") is ECLookupResult.HIT_PENDING
     assert s.has_cache_item("h1") is False
 
     # Worker reports the save copy finished → entry becomes ready.
     s.update_connector_output(_WorkerOutput(saves=["h1"]))
+    assert s.lookup_cache_item("h1") is ECLookupResult.HIT
     assert s.has_cache_item("h1") is True
 
     # Step C: reload now works — entry is ready at update_state_after_alloc time.
@@ -589,13 +598,15 @@ def test_request_shutdown_keeps_inflight_read_grant_pending(monkeypatch):
     s._producer_session = ProducerSession(
         transport=MagicMock(), data=data, cache=s._cache, compat_hash="hash"
     )
-    req = XferReq(mm_hash="h1", compatibility_hash="hash", session_id="sess")
+    req = XferReq(
+        mm_hash="h1", compatibility_hash="hash", session_id="sess", request_id=1
+    )
     assert s._producer_session._grant_or_nack(req).status == XferStatus.OK
 
     s.request_shutdown()
     assert s.has_pending_push_work() is True
 
-    data.get_new_notifs.return_value = {"agent": [b"sess:h1"]}
+    data.get_new_notifs.return_value = {"agent": [b"sess:1:h1"]}
     s.build_connector_meta(scheduler_output=None)
     assert s.has_pending_push_work() is False
 
@@ -718,6 +729,33 @@ def test_reset_save_in_flight_reports_no_store(monkeypatch):
 # ── shutdown ────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(("backend", "keeps_name"), [("ray", False), ("mp", True)])
+def test_scheduler_unlinks_the_region_at_startup_only_with_ray(
+    monkeypatch, backend, keeps_name
+):
+    """Ray kills workers without running their cleanup, so the name must be gone
+    while both sides still share the memory. A snapshot of a local engine needs
+    the name."""
+    engine_id = str(uuid.uuid4())
+    worker_region, scheduler_region = (
+        ECSharedRegion(engine_id=engine_id, num_blocks=2, block_size_bytes=_BS)
+        for _ in range(2)
+    )
+    monkeypatch.setattr(
+        sched_mod, "create_ec_shared_region", lambda cfg: scheduler_region
+    )
+    config = create_ec_vllm_config()
+    config.parallel_config.distributed_executor_backend = backend
+    s = ECCPUScheduler(config)
+    try:
+        assert os.path.exists(worker_region._mmap_path) == keeps_name
+        worker_region.blocks[1].fill_(7)
+        assert (scheduler_region.blocks[1] == 7).all()
+    finally:
+        s.shutdown()
+        worker_region.cleanup()
+
+
 def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
     """After shutdown the scheduler serves no items and the region is
     cleaned up."""
@@ -727,3 +765,28 @@ def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
 
     s.shutdown()
     assert s.has_cache_item("a") is False  # consumer role disabled
+
+
+# ── collect_stats ────────────────────────────────────────────────────────────
+
+
+def test_collect_stats_false_propagates_metadata_and_skips_stats(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=4)
+    req = _Request([_Feature("a", 2)])
+
+    # Default collect_stats=True records counters and propagates True.
+    s._record_fallback(req, "a")
+    assert s.build_connector_meta(MagicMock()).collect_stats is True
+    assert s.get_ec_connector_stats() is not None
+
+    # Disabling collect_stats clears queued stats, skips future counters,
+    # and propagates collect_stats=False in step metadata.
+    s._record_fallback(_Request([_Feature("b", 2)]), "b")
+    s.set_collect_stats(False)
+    assert s.get_ec_connector_stats() is None
+
+    s.prepare_local_save(_Request([_Feature("c", 2)]), 0)
+    s._record_fallback(_Request([_Feature("d", 2)]), "d")
+    meta = s.build_connector_meta(MagicMock())
+    assert meta.collect_stats is False
+    assert s.get_ec_connector_stats() is None
