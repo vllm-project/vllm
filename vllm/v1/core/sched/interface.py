@@ -223,6 +223,12 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def on_kv_epoch_change(self) -> None:
+        """Called after the KV epoch changes (see `KVEpoch`), so that requests
+        holding KV stop caching blocks before their next step."""
+        raise NotImplementedError
+
+    @abstractmethod
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
