@@ -86,6 +86,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -201,7 +202,7 @@ class _ManagerResults:
     # until the first one, so the engine steps once to ask the manager.
     pending: bool = True
     events: list[OffloadingEvent] = field(default_factory=list)
-    stats: OffloadingConnectorStats | None = None
+    stats: OffloadingStats | None = None
     # Whether the cached events / stats need a new StepResult: before the first
     # one, after take_events() / take_stats() consumes them, or after a
     # schedule() runs so what is cached predates it.
@@ -224,7 +225,7 @@ class _ManagerResults:
         self.events_stale = True
         return events
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
+    def take_stats(self) -> OffloadingStats | None:
         stats, self.stats = self.stats, None
         self.stats_stale = True
         return stats
@@ -2286,12 +2287,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 local_prefix_tokens = 0
                 if is_full_table:
                     local_prefix_tokens = req_status.num_locally_computed_tokens
-                    # Core can shorten or discard the hit after connector lookup.
-                    # Replay instead moves the execution start without dropping FA.
+                    # Core can refuse or shorten the hit after the lookup. Only
+                    # the adopted external tokens may advance the store cursor;
+                    # a bounded replay moves execution without dropping the hit.
                     if not req_status.req.replay_start:
+                        num_computed_tokens = req_status.req.num_computed_tokens
                         local_prefix_tokens = min(
-                            local_prefix_tokens, req_status.req.num_computed_tokens
+                            local_prefix_tokens, num_computed_tokens
                         )
+                        hit_tokens = req_status.num_offload_hit_tokens
+                        adopted_tokens = num_computed_tokens - local_prefix_tokens
+                        if adopted_tokens < hit_tokens:
+                            req_status.num_offload_hit_tokens = adopted_tokens
+                            req_status.update_num_hit_chunks(num_computed_tokens)
                 for group_idx, group_blocks in enumerate(block_id_groups):
                     if group_idx not in self._groups_sharing_offload_pool:
                         continue
@@ -2816,7 +2824,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         manager_stats = self._manager_results.take_stats()
         if manager_stats is not None:
             if stats is None:
-                stats = manager_stats
+                stats = OffloadingConnectorStats(data=manager_stats.data)
             else:
                 stats.aggregate(manager_stats)
 
