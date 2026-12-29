@@ -33,15 +33,21 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm._custom_ops as ops
-import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
@@ -65,7 +71,6 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    DCPGroupColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -729,6 +734,7 @@ class Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
+        self.k_cache.parallel_group = ParallelGroup.INDEXER
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
         from vllm.v1.attention.backends.mla.indexer import get_max_prefill_buffer_size
@@ -1003,36 +1009,27 @@ class DeepseekV2MLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
-        # The env var predates the config field and still wins if set explicitly.
-        qrep_requested = (
-            envs.VLLM_DCP_Q_REPLICATE
-            if envs.is_set("VLLM_DCP_Q_REPLICATE")
-            else bool(vllm_config.parallel_config.dcp_q_replicate)
-        )
-        qrep_enabled = (
-            qrep_requested
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
-        )
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
-        )
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
         if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = q_proj_cls(
+            self.q_b_proj = ColumnParallelLinear(
                 self.q_lora_rank,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_b_proj",
+                tp_rank=q_group.rank_in_group,
+                tp_size=q_group.world_size,
             )
         else:
-            self.q_proj = q_proj_cls(
+            self.q_proj = ColumnParallelLinear(
                 proj_input_size,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_proj",
+                tp_rank=q_group.rank_in_group,
+                tp_size=q_group.world_size,
             )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
@@ -1124,7 +1121,8 @@ class DeepseekV2MLAAttention(nn.Module):
                 cache_config,
                 topk_indices_buffer,
                 f"{prefix}.indexer",
-                is_inplace_rope=self.indexer_rope_emb.enabled(),
+                is_inplace_rope=self.indexer_rope_emb.enabled()
+                and self.indexer_rope_emb.rope_is_inplace,
             )
         else:
             self.indexer_rope_emb = None
@@ -1297,13 +1295,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         llama_4_scaling: torch.Tensor | None = None,
+        input_is_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         full_num_tokens = positions.shape[0]
-        input_is_sequence_parallel = (
-            self.use_sequence_parallel_moe
-            and residual is not None
-            and hidden_states.shape[0] != full_num_tokens
-        )
 
         # Self Attention
         if residual is None:
@@ -1428,8 +1422,15 @@ class DeepseekV2Model(nn.Module):
             self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        # With sequence-parallel MoE, PP stages exchange each TP rank's rows of
+        # the hidden states and residual.
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
 
         self.aux_hidden_state_layers = tuple[int, ...]()
@@ -1485,13 +1486,16 @@ class DeepseekV2Model(nn.Module):
             llama_4_scaling = None
 
         aux_hidden_states = []
+        hidden_states_are_sequence_parallel = (
+            not get_pp_group().is_first_rank and self.use_sequence_parallel_moe
+        )
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
             # all gather if we need to use the whole states
             if (
-                hidden_states.shape[0] != positions.shape[0]
+                hidden_states_are_sequence_parallel
                 and not layer.use_sequence_parallel_moe
             ):
                 combined_states = torch.cat([hidden_states, residual], dim=-1)
@@ -1500,32 +1504,36 @@ class DeepseekV2Model(nn.Module):
                 hidden_states, residual = combined_states.split(
                     [self.hidden_size, self.hidden_size], dim=-1
                 )
+                hidden_states_are_sequence_parallel = False
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_state = hidden_states + residual
-                if aux_hidden_state.shape[0] != positions.shape[0]:
+                if hidden_states_are_sequence_parallel:
                     aux_hidden_state = tensor_model_parallel_all_gather(
                         aux_hidden_state, 0
                     )
                     aux_hidden_state = aux_hidden_state[: positions.shape[0]]
                 aux_hidden_states.append(aux_hidden_state)
             hidden_states, residual = layer(
-                positions, hidden_states, residual, llama_4_scaling
+                positions,
+                hidden_states,
+                residual,
+                llama_4_scaling,
+                input_is_sequence_parallel=hidden_states_are_sequence_parallel,
             )
+            hidden_states_are_sequence_parallel = layer.use_sequence_parallel_moe
 
         if not get_pp_group().is_last_rank:
-            if self.layers[self.end_layer - 1].use_sequence_parallel_moe:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                combined_states = torch.cat([hidden_states, residual], dim=-1)
-                combined_states = tensor_model_parallel_all_gather(combined_states, 0)
-                combined_states = combined_states[: positions.shape[0]]
-                hidden_states, residual = combined_states.split(
-                    [self.hidden_size, self.hidden_size], dim=-1
-                )
+            if (
+                self.use_sequence_parallel_moe
+                and not hidden_states_are_sequence_parallel
+            ):
+                hidden_states = sequence_parallel_chunk(hidden_states)
+                residual = sequence_parallel_chunk(residual)
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        if hidden_states.shape[0] != positions.shape[0]:
+        if hidden_states_are_sequence_parallel:
             combined_states = torch.cat([hidden_states, residual], dim=-1)
             combined_states = tensor_model_parallel_all_gather(combined_states, 0)
             combined_states = combined_states[: positions.shape[0]]
@@ -1636,6 +1644,7 @@ class DeepseekV2Model(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 is_expert_weight = False
@@ -1720,10 +1729,7 @@ class DeepseekV2Model(nn.Module):
                             return_success=True,
                         )
                         if success:
-                            if not is_fusion_moe_shared_experts_layer:
-                                name = name_mapped
-                            else:
-                                loaded_params.add(name_mapped)
+                            loaded_params.add(name_mapped)
                             break
                     else:
                         if is_expert_weight:
@@ -1750,8 +1756,7 @@ class DeepseekV2Model(nn.Module):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
-            if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
+                        loaded_params.add(name)
 
         return loaded_params
 
@@ -1823,13 +1828,10 @@ class DeepseekV2ForCausalLM(
             dim == 0 for dim in (qk_nope_head_dim, qk_rope_head_dim)
         )
 
+        self.packed_modules_mapping = dict(self.packed_modules_mapping)
         if self.use_mha:
             self.packed_modules_mapping["qkv_proj"] = ["q_proj", "k_proj", "v_proj"]
 
-        # `packed_modules_mapping` needs to be modified before
-        # initializing DeepseekV2Model, as it is passed inplace to
-        # quantization config init and may be used to select the
-        # quant_method for relevant layers during initialization.
         self.fuse_qkv_a_proj = (
             hasattr(config, "q_lora_rank") and config.q_lora_rank is not None
         )
@@ -1838,6 +1840,14 @@ class DeepseekV2ForCausalLM(
                 "q_a_proj",
                 "kv_a_proj_with_mqa",
             ]
+
+        # The quant config selects each layer's quant method from this mapping
+        # while the backbone is built.
+        if quant_config is not None:
+            quant_config.packed_modules_mapping = {
+                **quant_config.packed_modules_mapping,
+                **self.packed_modules_mapping,
+            }
 
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
@@ -1882,10 +1892,6 @@ class DeepseekV2ForCausalLM(
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

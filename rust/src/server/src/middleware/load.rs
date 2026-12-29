@@ -23,6 +23,8 @@ const TRACKED_HANDLERS: &[&str] = &[
     "/v1/messages/count_tokens",
     "/v1/chat/completions",
     "/v1/completions",
+    "/v1/decisions",
+    "/v1/systemone",
     "/v1/audio/transcriptions",
     "/v1/audio/translations",
     "/v1/embeddings",
@@ -34,6 +36,7 @@ const TRACKED_HANDLERS: &[&str] = &[
     "/v1/rerank",
     "/v2/rerank",
     "/inference/v1/generate",
+    "/generative_scoring",
 ];
 
 /// Track frontend-local in-flight inference requests for the `/load` endpoint.

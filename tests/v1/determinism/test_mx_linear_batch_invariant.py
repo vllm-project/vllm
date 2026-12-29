@@ -5,13 +5,19 @@ number of rows."""
 
 import pytest
 import torch
+from torch.nn.parameter import Parameter
 from utils import requires_mx, skip_if_not_cuda
 
-from vllm.model_executor.kernels.linear import HummingMxfp8LinearKernel
+from vllm.model_executor.kernels.linear import (
+    AiterMxfp4LinearKernel,
+    HummingMxfp8LinearKernel,
+    MxFp4LinearLayerConfig,
+)
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.utils.import_utils import has_humming
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 
 SEED = 0
 
@@ -19,14 +25,14 @@ SEED = 0
 # partial sums are exact, so a reordering of them would be invisible.
 SCALE_SPREAD = 15
 
-# (N, K, use_asm_gemm)
+# AITER tunes its ASM GEMM for the N=8192 shapes.
 MXFP4_CASES = [
-    (4096, 2048, False),
-    (2048, 6144, False),
-    (4608, 7168, False),
-    (8192, 2048, True),
-    (8192, 1024, True),
-    (8192, 14336, True),
+    (4096, 2048),
+    (2048, 6144),
+    (4608, 7168),
+    (8192, 2048),
+    (8192, 1024),
+    (8192, 14336),
 ]
 
 MXFP8_CASES = [(4096, 2048), (2048, 6144), (1024, 768), (1536, 1024)]
@@ -78,8 +84,8 @@ def _variant_rows(probes: dict[int, torch.Tensor]) -> list[str]:
     return failures
 
 
-def _mxfp4_weights(n: int, k: int, use_asm_gemm: bool):
-    """Weights laid out as AiterMxfp4LinearKernel.process_weights_after_loading."""
+def _mxfp4_weights(n: int, k: int):
+    """Packed E2M1 weights with E8M0 block scales, as the MXFP4 layer loads them."""
     weight = torch.randint(0, 255, (n, k // 2), dtype=torch.uint8, device="cuda")
     weight_scale = torch.randint(
         127 - SCALE_SPREAD,
@@ -88,19 +94,7 @@ def _mxfp4_weights(n: int, k: int, use_asm_gemm: bool):
         dtype=torch.uint8,
         device="cuda",
     )
-    if not use_asm_gemm:
-        return weight, weight_scale.T.contiguous()
-
-    from aiter.ops.shuffle import shuffle_weight
-
-    sm, sn = weight_scale.shape
-    weight_scale = (
-        weight_scale.view(sm // 32, 2, 16, sn // 8, 2, 4, 1)
-        .permute(0, 3, 5, 2, 4, 1, 6)
-        .contiguous()
-        .view(sm, sn)
-    )
-    return shuffle_weight(weight, layout=(16, 16)), weight_scale
+    return weight, weight_scale
 
 
 def _mxfp8_weights(n: int, k: int):
@@ -117,30 +111,33 @@ def _mxfp8_weights(n: int, k: int):
 
 
 @requires_mx
-@pytest.mark.parametrize("n,k,use_asm_gemm", MXFP4_CASES)
-def test_mxfp4_linear_is_batch_invariant(n: int, k: int, use_asm_gemm: bool):
+@pytest.mark.parametrize("n,k", MXFP4_CASES)
+def test_mxfp4_linear_is_batch_invariant(n: int, k: int):
+    """The kernel picks its GEMM per layer while loading, so
+    VLLM_BATCH_INVARIANT (set by conftest) must be on before it is built."""
     pytest.importorskip("aiter")
 
-    # Importing the module registers torch.ops.vllm.gemm_with_dynamic_quant.
-    import vllm.model_executor.kernels.linear.mxfp4.aiter  # noqa: F401
-
     set_random_seed(SEED)
-    weight, weight_scale = _mxfp4_weights(n, k, use_asm_gemm)
+    with set_default_torch_dtype(torch.bfloat16):
+        kernel = AiterMxfp4LinearKernel(
+            MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+        )
+    weight, weight_scale = _mxfp4_weights(n, k)
+    layer = torch.nn.Module()
+    layer.weight = Parameter(weight, requires_grad=False)
+    layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+    kernel.process_weights_after_loading(layer)
     x = torch.randn(max(MXFP4_TOKEN_COUNTS), k, device="cuda", dtype=torch.bfloat16)
 
     probes = {
-        num_tokens: _probe(
-            torch.ops.vllm.gemm_with_dynamic_quant(
-                x[:num_tokens], weight, weight_scale, use_asm_gemm, torch.bfloat16
-            )
-        )
+        num_tokens: _probe(kernel.apply_weights(layer, x[:num_tokens]))
         for num_tokens in MXFP4_TOKEN_COUNTS
     }
 
     failures = _variant_rows(probes)
     assert not failures, (
-        f"MXFP4 linear depends on the row count "
-        f"(N={n}, K={k}, asm={use_asm_gemm}):\n  " + "\n  ".join(failures)
+        f"MXFP4 linear depends on the row count (N={n}, K={k}):\n  "
+        + "\n  ".join(failures)
     )
 
 

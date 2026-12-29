@@ -548,14 +548,13 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return self.forward_cuda(positions, query, key, offsets)
         if positions.ndim == 2:
             assert key is not None
             assert self.mrope_section is not None
             import vllm._xpu_ops  # noqa: F401
 
             cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-            torch.ops._xpu_C.multimodal_rotary_embedding(
+            torch.ops.vllm.xpu_multimodal_rotary_embedding(
                 positions,
                 query,
                 key,

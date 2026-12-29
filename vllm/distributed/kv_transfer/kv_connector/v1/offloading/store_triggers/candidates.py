@@ -1,17 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import NamedTuple
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+    OffloadingEventsTracker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
+    RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+    StoreJobSink,
+)
+from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_offload.base import OffloadKey
-from vllm.v1.request import RequestStatus
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    LoadStoreSpec,
+    OffloadKey,
+    PrepareStoreOutput,
+    SupportsChunkSelection,
+)
+from vllm.v1.request import Request, RequestStatus
+
+
+class KeyChunk(NamedTuple):
+    """The chunk that a candidate key identifies."""
+
+    # index into StoreCandidates.group_ranges
+    config_group_idx: int
+    chunk_idx: int
 
 
 class StoreCandidates(NamedTuple):
@@ -19,6 +43,9 @@ class StoreCandidates(NamedTuple):
 
     num_offloadable_tokens: int
     keys: list[OffloadKey]
+    positions: list[int]
+    # the chunk of each key
+    key_chunks: list[KeyChunk]
     # (start_chunk_idx, end_chunk_idx) of each group
     group_ranges: list[tuple[int, int]]
 
@@ -49,15 +76,7 @@ def select_store_candidates(
     if req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
     elif req.is_finished():
-        # Clamp to the GPU prefix cache's commit point. The final sampled
-        # token's slot is never committed (under spec decode it holds a
-        # rejected draft's KV), so a block ending there must not be stored.
-        # A request that finished before its prefill completed (e.g. an
-        # error) has computed only num_computed_tokens of its prompt.
-        num_tokens_after_batch = min(
-            req.num_computed_tokens,
-            max(req.num_prompt_tokens, req.num_tokens - 1),
-        )
+        num_tokens_after_batch = _committed_num_tokens(req)
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
@@ -68,22 +87,17 @@ def select_store_candidates(
     # Filter out chunks skipped due to sliding window attention / SSM
     # or unreachable by the load path's alignment constraints.
     new_offload_keys: list[OffloadKey] = []
+    positions: list[int] = []
+    new_offload_key_chunks: list[KeyChunk] = []
     group_store_ranges: list[tuple[int, int]] = []
 
-    apply_eagle_drop = not config.num_hash_lookahead_tokens
-    reachable_boundaries: tuple[int, ...] = ()
-    if config.retention_interval is not None:
-        reachable_boundaries = (
-            req.num_prompt_tokens - max(1, config.num_hash_lookahead_tokens),
-        )
-        if req.shared_prefix_boundary:
-            reachable_boundaries += (req.shared_prefix_boundary,)
+    reachable_boundaries = store_boundaries(config, req)
 
-    for group_config, group_state, stored_chunk_idx in zip(
-        config.kv_group_configs, req_status.group_states, start_chunk_idxs
+    for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
+        zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
     ):
         num_chunks = req_status.storable_chunks(
-            group_config, group_state, num_offloadable_tokens, apply_eagle_drop
+            group_config, group_state, num_offloadable_tokens
         )
 
         start_chunk_idx = stored_chunk_idx
@@ -97,7 +111,7 @@ def select_store_candidates(
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
         )
-        if config.retention_interval is not None or group_config.is_eagle_group:
+        if config.retention_interval is not None:
             store_horizon_chunks = None
         elif req.is_finished():
             store_horizon_chunks = num_chunks
@@ -109,45 +123,16 @@ def select_store_candidates(
             store_horizon_chunks = None
         if reconsider_final_swa_tail:
             assert final_swa_alignment_blocks is not None
-            horizon_blocks = num_chunks * blocks_per_chunk
-            partial_segment_start_block = (
-                horizon_blocks - horizon_blocks % final_swa_alignment_blocks
+            start_chunk_idx = min(
+                start_chunk_idx,
+                _segment_start_chunk(
+                    blocks_per_chunk, final_swa_alignment_blocks, num_chunks
+                ),
             )
-            partial_segment_start_chunk = (
-                partial_segment_start_block // blocks_per_chunk
-            )
-            start_chunk_idx = min(start_chunk_idx, partial_segment_start_chunk)
         group_store_ranges.append((start_chunk_idx, num_chunks))
 
-        if group_config.requires_cow_source:
+        if group_config.requires_cow_source or num_chunks <= start_chunk_idx:
             continue
-
-        if num_chunks <= start_chunk_idx:
-            continue
-        offload_keys = group_state.offload_keys[start_chunk_idx:num_chunks]
-        # For each chunk, take the last corresponding GPU block. For
-        # blocks_per_chunk=3 and GPU block IDs 1 5 6 7 2 4 9 3 8,
-        # this selects GPU blocks 6 4 8.
-        # A block_id of 0 means either a sliding window / SSM skip
-        # or a stale entry that was zeroed out — skip it either way.
-        offload_block_ids = group_state.block_ids[
-            start_chunk_idx * blocks_per_chunk + blocks_per_chunk - 1 : num_chunks
-            * blocks_per_chunk : blocks_per_chunk
-        ]
-        assert len(offload_keys) == len(offload_block_ids)
-
-        # Use reachable_block_mask to filter unreachable chunks
-        # (SWA/Mamba sparsity + retention interval).
-        # reachable_block_mask operates in KV-block coordinates,
-        # so convert chunk indices to block indices.
-        block_mask = _reachable_store_block_mask(
-            config=config,
-            group_config=group_config,
-            start_chunk_idx=start_chunk_idx,
-            end_chunk_idx=num_chunks,
-            final_segment_end_chunk_idx=store_horizon_chunks,
-            reachable_boundaries=reachable_boundaries,
-        )
 
         prompt_horizon_block_mask: list[bool] | None = None
         if reconsider_final_swa_tail:
@@ -160,44 +145,258 @@ def select_store_candidates(
                 reachable_boundaries=reachable_boundaries,
             )
 
-        for key_idx, (offload_key, block_id) in enumerate(
-            zip(offload_keys, offload_block_ids)
+        for abs_chunk_idx in iter_store_chunks(
+            config,
+            group_config,
+            group_state,
+            start_chunk_idx,
+            num_chunks,
+            final_segment_end_chunk_idx=store_horizon_chunks,
+            reachable_boundaries=reachable_boundaries,
         ):
-            if block_id == 0:
-                continue
-            abs_chunk_idx = start_chunk_idx + key_idx
-            if (
-                reconsider_final_swa_tail
-                and abs_chunk_idx < stored_chunk_idx
-                and (
-                    prompt_horizon_block_mask is None
-                    or any(
-                        prompt_horizon_block_mask[
-                            key_idx * blocks_per_chunk + block_idx
-                        ]
-                        for block_idx in range(blocks_per_chunk)
-                    )
-                )
-            ):
-                continue
-            # A chunk is reachable if any of its constituent
-            # blocks is reachable.
-            if block_mask is not None and not any(
-                block_mask[key_idx * blocks_per_chunk + b]
-                for b in range(blocks_per_chunk)
-            ):
-                continue
-            # A reachable null block would leave part of the chunk unwritten.
-            chunk_start = abs_chunk_idx * blocks_per_chunk
-            if any(
-                group_state.block_ids[chunk_start + b] == 0
-                and (block_mask is None or block_mask[key_idx * blocks_per_chunk + b])
-                for b in range(blocks_per_chunk)
-            ):
-                continue
-            new_offload_keys.append(offload_key)
+            if reconsider_final_swa_tail and abs_chunk_idx < stored_chunk_idx:
+                key_idx = abs_chunk_idx - start_chunk_idx
+                if prompt_horizon_block_mask is None or any(
+                    prompt_horizon_block_mask[key_idx * blocks_per_chunk + b]
+                    for b in range(blocks_per_chunk)
+                ):
+                    continue
+            new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
+            positions.append((abs_chunk_idx + 1) * group_config.tokens_per_chunk)
+            new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
-    return StoreCandidates(num_offloadable_tokens, new_offload_keys, group_store_ranges)
+    return StoreCandidates(
+        num_offloadable_tokens,
+        new_offload_keys,
+        positions,
+        new_offload_key_chunks,
+        group_store_ranges,
+    )
+
+
+@dataclass(slots=True)
+class _StoreBucket:
+    chunks: list[list[tuple[int, OffloadKey]]]
+    positions: dict[OffloadKey, int]
+    spec_indices: list[int]
+
+    @classmethod
+    def empty(cls, num_groups: int) -> "_StoreBucket":
+        return cls(
+            chunks=[[] for _ in range(num_groups)],
+            positions={},
+            spec_indices=[],
+        )
+
+
+def _emit_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    store_chunks: Sequence[Sequence[tuple[int, OffloadKey]]],
+    positions: Mapping[OffloadKey, int],
+    dst_spec: LoadStoreSpec,
+    sink: StoreJobSink,
+) -> None:
+    """Build the GPU spec and fencing lists for one job and add it to the sink."""
+    req = req_status.req
+    blocks_per_chunk = config.blocks_per_chunk
+    group_sizes: list[int] = []
+    block_indices: list[int] = []
+    src_block_ids: list[int] = []
+    fenced_block_ids: list[int] = []
+    deferred_fence_block_ids: list[int] = []
+
+    for group_config, group_state, chunks in zip(
+        config.kv_group_configs,
+        req_status.group_states,
+        store_chunks,
+    ):
+        fence_now = group_config.frees_running_blocks
+        block_ids = group_state.block_ids
+        num_group_blocks = 0
+        start_gpu_block_idx: int | None = None
+        for chunk_idx, offload_key in chunks:
+            gpu_block_idx = chunk_idx * blocks_per_chunk
+            if start_gpu_block_idx is None:
+                start_gpu_block_idx = gpu_block_idx
+            live_suffix_start = 0
+            for i in range(blocks_per_chunk):
+                block_id = block_ids[gpu_block_idx + i]
+                # Keep null pages inside the chunk as placeholders so
+                # later blocks retain their logical offsets in the CPU
+                # chunk. The null GPU block is zeroed and can be copied
+                # safely; it must not be fenced as a live allocation.
+                src_block_ids.append(block_id)
+                num_group_blocks += 1
+                if block_id == 0:
+                    live_suffix_start = i + 1
+                    continue
+                if fence_now:
+                    fenced_block_ids.append(block_id)
+                else:
+                    deferred_fence_block_ids.append(block_id)
+            events_tracker.record_store(
+                req, group_config, chunk_idx, offload_key, live_suffix_start
+            )
+
+        group_sizes.append(num_group_blocks)
+        block_indices.append(start_gpu_block_idx or 0)
+
+    sink.add_job(
+        req.request_id,
+        positions,
+        GPULoadStoreSpec(
+            src_block_ids,
+            group_sizes=group_sizes,
+            block_indices=block_indices,
+        ),
+        dst_spec,
+        fenced_block_ids=fenced_block_ids or None,
+        deferred_fence_block_ids=deferred_fence_block_ids or None,
+    )
+
+
+def add_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    offered_keys: Sequence[OffloadKey],
+    offered_positions: Sequence[int],
+    offered_chunks: Sequence[KeyChunk],
+    store_output: PrepareStoreOutput,
+    sink: StoreJobSink,
+    *,
+    write_candidate_block_ids: AbstractSet[int] = frozenset(),
+) -> None:
+    """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
+
+    When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
+    implements `SupportsChunkSelection`, accepted chunks whose source GPU
+    blocks intersect `write_candidate_block_ids` are emitted in a separate job
+    from untouched chunks so only conflicting chunks need an immediate flush.
+    """
+    # The manager can accept a subset. Keep its order and deduplicate keys.
+    offered = {
+        key: (pos, chunk)
+        for key, pos, chunk in zip(
+            offered_keys, offered_positions, offered_chunks, strict=True
+        )
+    }
+    can_split = bool(
+        write_candidate_block_ids
+        and isinstance(store_output.store_spec, SupportsChunkSelection)
+    )
+    num_groups = len(config.kv_group_configs)
+    blocks_per_chunk = config.blocks_per_chunk
+    bg = _StoreBucket.empty(num_groups)
+    urgent = _StoreBucket.empty(num_groups) if can_split else None
+
+    for spec_idx, key in enumerate(store_output.keys_to_store):
+        if key in bg.positions or (urgent is not None and key in urgent.positions):
+            continue
+        pos, (group_idx, chunk_idx) = offered[key]
+        bucket = bg
+        if urgent is not None:
+            block_ids = req_status.group_states[group_idx].block_ids
+            start = chunk_idx * blocks_per_chunk
+            if any(
+                bid != 0 and bid in write_candidate_block_ids
+                for bid in block_ids[start : start + blocks_per_chunk]
+            ):
+                bucket = urgent
+        bucket.chunks[group_idx].append((chunk_idx, key))
+        bucket.positions[key] = pos
+        bucket.spec_indices.append(spec_idx)
+
+    if urgent is not None and urgent.positions and bg.positions:
+        store_spec = store_output.store_spec
+        assert isinstance(store_spec, SupportsChunkSelection)
+        for bucket in (urgent, bg):
+            _emit_store_job(
+                config,
+                events_tracker,
+                req_status,
+                bucket.chunks,
+                bucket.positions,
+                store_spec.select_chunks(bucket.spec_indices),
+                sink,
+            )
+        return
+
+    only = urgent if urgent is not None and urgent.positions else bg
+    _emit_store_job(
+        config,
+        events_tracker,
+        req_status,
+        only.chunks,
+        only.positions,
+        store_output.store_spec,
+        sink,
+    )
+
+
+def store_boundaries(
+    config: SchedulerOffloadConfig,
+    req: Request,
+    *,
+    resume_tokens: int = 0,
+) -> tuple[int, ...]:
+    """Prompt replay and optional decode resume points for sparse retention."""
+    if config.retention_interval is None:
+        return ()
+    boundaries: tuple[int, ...] = replay_boundaries(
+        req.num_prompt_tokens,
+        num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
+    )
+    if req.shared_prefix_boundary:
+        boundaries += (req.shared_prefix_boundary,)
+    if resume_tokens > req.num_prompt_tokens:
+        boundaries += (resume_tokens,)
+    return boundaries
+
+
+def iter_store_chunks(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    group_state: RequestGroupState,
+    start_chunk_idx: int,
+    end_chunk_idx: int,
+    *,
+    final_segment_end_chunk_idx: int | None,
+    reachable_boundaries: tuple[int, ...],
+) -> Iterator[int]:
+    """Yield chunks with live blocks at every position the load path can read."""
+    blocks_per_chunk = config.blocks_per_chunk
+    block_ids = group_state.block_ids
+    assert end_chunk_idx * blocks_per_chunk <= len(block_ids)
+    block_mask = _reachable_store_block_mask(
+        config=config,
+        group_config=group_config,
+        start_chunk_idx=start_chunk_idx,
+        end_chunk_idx=end_chunk_idx,
+        final_segment_end_chunk_idx=final_segment_end_chunk_idx,
+        reachable_boundaries=reachable_boundaries,
+    )
+
+    # Leading nulls are safe only outside both the store mask and the reader's suffix.
+    required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
+    for chunk_idx in range(start_chunk_idx, end_chunk_idx):
+        start = chunk_idx * blocks_per_chunk
+        if block_ids[start + blocks_per_chunk - 1] == 0:
+            continue
+        offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
+        if block_mask is not None and not any(
+            block_mask[offset + b] for b in range(blocks_per_chunk)
+        ):
+            continue
+        if any(
+            block_ids[start + b] == 0
+            and (block_mask is None or b >= required_from or block_mask[offset + b])
+            for b in range(blocks_per_chunk)
+        ):
+            continue
+        yield chunk_idx
 
 
 def _reachable_store_block_mask(
@@ -230,9 +429,6 @@ def _reachable_store_block_mask(
         alignment_tokens=config.alignment_tokens,
         block_size=group_config.block_size,
         manager_config=manager_config,
-        use_eagle=(
-            group_config.is_eagle_group and config.num_hash_lookahead_tokens == 0
-        ),
         retention_interval=config.retention_interval,
         reachable_boundaries=reachable_boundaries,
         dcp_world_size=config.dcp_world_size,
@@ -244,14 +440,66 @@ def _reachable_store_block_mask(
     )
 
 
+def final_swa_tail_start_chunk(
+    config: SchedulerOffloadConfig,
+    req_status: RequestOffloadState,
+    config_group_idx: int,
+) -> int | None:
+    """The lowest chunk that a finish-time store of the final SWA tail can read.
+
+    The final tail starts at the aligned segment of the store horizon at
+    finish. This uses a lower bound of that horizon: the tokens of a request
+    only grow, and an abort stores up to its computed tokens.
+
+    Args:
+        config: the scheduler offloading config.
+        req_status: the request.
+        config_group_idx: the index of the group in the offloading config.
+
+    Returns:
+        The first chunk of the final tail, or None if the group has no final
+        SWA tail.
+
+    """
+    group_config = config.kv_group_configs[config_group_idx]
+    alignment_blocks = _final_swa_alignment_blocks(config, group_config)
+    if alignment_blocks is None or config.retention_interval is not None:
+        return None
+    num_chunks = req_status.storable_chunks(
+        group_config,
+        req_status.group_states[config_group_idx],
+        req_status.num_offloadable_tokens(_committed_num_tokens(req_status.req)),
+    )
+    return _segment_start_chunk(config.blocks_per_chunk, alignment_blocks, num_chunks)
+
+
+def _committed_num_tokens(req: Request) -> int:
+    """The tokens of a finished request that the GPU prefix cache commits.
+
+    For a running request, this is a lower bound of the value at finish.
+    """
+    # The final sampled token's slot is never committed (under spec decode it
+    # holds a rejected draft's KV), so a block ending there must not be
+    # stored. A request that finished before its prefill completed (e.g. an
+    # error) has computed only num_computed_tokens of its prompt.
+    return min(req.num_computed_tokens, max(req.num_prompt_tokens, req.num_tokens - 1))
+
+
+def _segment_start_chunk(
+    blocks_per_chunk: int, alignment_blocks: int, num_chunks: int
+) -> int:
+    """The first chunk of the aligned segment that holds chunk num_chunks."""
+    num_blocks = num_chunks * blocks_per_chunk
+    return (num_blocks - num_blocks % alignment_blocks) // blocks_per_chunk
+
+
 def _final_swa_alignment_blocks(
     config: SchedulerOffloadConfig, group_config: GroupOffloadConfig
 ) -> int | None:
-    """Return representable final-tail alignment for a non-EAGLE SWA group."""
+    """Return representable final-tail alignment for a SWA group."""
     alignment_tokens = config.alignment_tokens
     if (
         alignment_tokens is None
-        or group_config.is_eagle_group
         or not issubclass(group_config.manager_cls, SlidingWindowManager)
         or alignment_tokens % group_config.tokens_per_block != 0
     ):

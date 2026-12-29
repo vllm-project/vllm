@@ -10,16 +10,21 @@ from typing import TypedDict
 
 import numpy as np
 import pytest
+import torch
+from transformers.feature_extraction_utils import BatchFeature
 
 from vllm.config import ModelConfig, SchedulerConfig
 from vllm.config.multimodal import MultiModalConfig
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import PromptUpdateMismatchError, VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
+from vllm.multimodal.inputs import MultiModalFieldConfig, batched_tensors_equal
 from vllm.multimodal.parse import MultiModalDataParser
 from vllm.multimodal.processing.context import (
     BaseProcessingInfo,
     InputProcessingContext,
+    TimingContext,
     _resolve_mm_processor_kwargs,
 )
 from vllm.multimodal.processing.inputs import ProcessorInputs
@@ -36,6 +41,7 @@ from vllm.multimodal.processing.processor import (
     iter_token_matches,
     replace_token_matches,
 )
+from vllm.tokenizers import get_tokenizer
 from vllm.utils.collection_utils import flatten_2d_lists
 
 from ..models.utils import build_model_context
@@ -675,6 +681,30 @@ def test_apply_token_matches_with_placeholders(
             } == expected_placeholders
 
 
+def test_apply_token_matches_with_placeholders_out_of_order_items():
+    """Placeholders are indexed by item even if items appear out of order."""
+    mm_prompt_updates = {
+        "image": [
+            [PromptReplacement("image", [10], [-1]).resolve(0)],
+            [PromptReplacement("image", [20], [-2, -2]).resolve(1)],
+        ]
+    }
+
+    new_prompt, result, placeholders = _apply_token_matches_with_placeholders(
+        [1, 20, 2, 10, 3],
+        mm_prompt_updates,
+    )
+
+    assert new_prompt == [1, -2, -2, 2, -1, 3]
+    assert result == {"image": [0, 0]}
+    assert placeholders == {
+        "image": [
+            _placeholder("image", 0, 4, [-1]),
+            _placeholder("image", 1, 1, [-2, -2]),
+        ]
+    }
+
+
 @pytest.mark.parametrize(
     "repl_by_key",
     [
@@ -850,6 +880,35 @@ def test_limit_mm_per_prompt_apply(model_id, num_images, limit, is_valid):
             mm_items=processor.info.parse_mm_data(mm_data),
             hf_processor_mm_kwargs={},
         )
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+@pytest.mark.parametrize("mm_device_do_normalize", [None, True, False])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_device_normalize_rejects_non_uint8_pixels(
+    model_id, mm_device_do_normalize, dtype, modality
+):
+    model_config = ModelConfig(
+        model=model_id, mm_device_do_normalize=mm_device_do_normalize
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+
+    pixels = np.zeros((2, 28, 28, 3), dtype=dtype)
+    mm_data = (
+        {"video": (torch.from_numpy(pixels), {"fps": 1.0})}
+        if modality == "video"
+        else {"image": pixels[0]}
+    )
+
+    exc_ctx = (
+        pytest.raises(VLLMValidationError, match="--no-mm-device-do-normalize")
+        if mm_device_do_normalize is not False and dtype is np.float32
+        else nullcontext()
+    )
+
+    with exc_ctx:
+        processor.info.parse_mm_data(mm_data)
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-v1.6-mistral-7b-hf"])
@@ -1108,6 +1167,9 @@ class _FakeTokenizer:
                 pos += 1
         return token_ids
 
+    def get_added_vocab(self) -> dict[str, int]:
+        return {}
+
     def decode(self, token_ids: list[int], **kwargs) -> str:
         chars = list[str]()
         pos = 0
@@ -1215,6 +1277,210 @@ def test_apply_prompt_updates_falls_back_with_index_targets():
     assert [p.tokens for p in placeholders["image"]] == [[200, 201], [9]]
 
 
+def test_text_fallback_does_not_turn_text_into_special_tokens():
+    """A prompt missing its placeholder (e.g. after truncation) must not be
+    fixed up by re-encoding the text spelling of special tokens.
+    """
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    tokenizer = processor.info.get_tokenizer()
+    prompt = [
+        token_id
+        for char in "<|vision_start|><|image_pad|><|vision_end|><|im_end|>"
+        for token_id in tokenizer.encode(char, add_special_tokens=False)
+    ]
+    image = random_image(np.random.RandomState(0), min_wh=56, max_wh=57)
+    inputs = ProcessorInputs(
+        prompt=prompt,
+        mm_data_items=processor.info.parse_mm_data({"image": image}),
+    )
+
+    with pytest.raises(PromptUpdateMismatchError, match="prompt replacement"):
+        processor.apply(inputs, TimingContext(enabled=False))
+
+
+def test_text_fallback_keeps_prompt_with_lossy_decode():
+    """InternLM2's slow tokenizer pads special tokens with spaces when
+    decoding, which must not leak into the re-encoded prompt.
+    """
+    ctx = build_model_context(
+        "OpenGVLab/InternVL2-2B", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    tokenizer = processor.info.get_tokenizer()
+    text = "<|im_start|>user\n<image>\nDescribe this image.<|im_end|>\n"
+    image = random_image(np.random.RandomState(0), min_wh=448, max_wh=449)
+    inputs = ProcessorInputs(
+        prompt=tokenizer.encode(text, add_special_tokens=False),
+        mm_data_items=processor.info.parse_mm_data({"image": image}),
+    )
+
+    token_ids = processor.apply(inputs, TimingContext(enabled=False))[
+        "prompt_token_ids"
+    ]
+
+    num_patches = token_ids.count(tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>"))
+    image_text = "<img>" + "<IMG_CONTEXT>" * num_patches + "</img>"
+    expected = tokenizer.encode(
+        text.replace("<image>", image_text), add_special_tokens=False
+    )
+    assert token_ids == expected
+
+
+class _FakeSpecialTokenizer(_FakeTokenizer):
+    """Also has "<s>" as the added token 7."""
+
+    _MERGES = {**_FakeTokenizer._MERGES, "<s>": (7,)}
+    _INVERSE = {ids: text for text, ids in _MERGES.items()}
+
+    def get_added_vocab(self) -> dict[str, int]:
+        return {"<s>": 7}
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ([ord(c) for c in "<s>"], [7, 201, 100, 200]),
+        ([ord("<")], [7, 201, 100, 200, ord("s"), ord(">")]),
+    ],
+)
+def test_text_fallback_skips_occurrences_with_special_tokens(target, expected):
+    """A target spelled with regular tokens matches the later text spelling,
+    not the real `<s>` (or part of it) that decodes to the same text.
+    """
+    processor = _TextFallbackProcessor(_FakeSpecialTokenizer())
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [7, 1000, *map(ord, "<s>")],  # "<s>food<s>", only the first is special
+        {
+            "image": [
+                [PromptReplacement("image", target, [200]).resolve(0)],
+                [PromptReplacement("image", [101, 111, 111], [201]).resolve(1)],
+            ]
+        },
+    )
+
+    assert new_token_ids == expected
+
+
+def test_text_fallback_keeps_untouched_token_ids():
+    """Tokens outside the match keep their IDs, so a text spelling of `<s>`
+    elsewhere in the prompt stays plain text.
+    """
+    processor = _TextFallbackProcessor(_FakeSpecialTokenizer())
+    spelled = [ord(c) for c in "<s>"]
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [*spelled, 7, 1000],  # "<s><s>food", only the second is special
+        {"image": [[PromptReplacement("image", [101, 111, 111], [200]).resolve(0)]]},
+    )
+
+    assert new_token_ids == [*spelled, 7, 200, ord("d")]
+
+
+def test_text_fallback_keeps_whole_tokens_of_a_cut_run():
+    """Only the token a match cuts is encoded again, so a text spelling of
+    `<s>` in the same run stays plain text.
+    """
+    processor = _TextFallbackProcessor(_FakeSpecialTokenizer())
+    spelled = [ord(c) for c in "<s>"]
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [*spelled, 1000],  # "<s>food" without special tokens
+        {"image": [[PromptReplacement("image", [101, 111, 111], [200]).resolve(0)]]},
+    )
+
+    assert new_token_ids == [*spelled, 200, ord("d")]
+
+
+@pytest.mark.parametrize(
+    ("model", "before", "spelled", "after", "placeholder"),
+    [
+        (
+            "Qwen/Qwen2-VL-2B-Instruct",
+            "𝄞𝄞𝄞𝄞𝄞",
+            ["<", "|", "im", "_end", "|", ">"],
+            "",
+            "<|image_pad|>",
+        ),
+        ("llava-hf/llava-1.5-7b-hf", "", ["▁</", "s", ">"], " 𝄞𝄞𝄞", "<image>"),
+    ],
+)
+def test_text_fallback_keeps_whole_tokens_after_split_characters(
+    model, before, spelled, after, placeholder
+):
+    """Token boundaries inside a UTF-8 character must not stop the search for
+    the whole tokens of a cut run, which also has a text spelling of a special
+    token.
+    """
+    tokenizer = get_tokenizer(model)
+    processor = _TextFallbackProcessor(tokenizer)
+    kept = [
+        *tokenizer.encode(before, add_special_tokens=False),
+        *tokenizer.convert_tokens_to_ids(spelled),
+        *tokenizer.encode(after, add_special_tokens=False),
+    ]
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [*kept, *tokenizer.encode(" seafoods", add_special_tokens=False)],
+        {
+            "image": [
+                [
+                    PromptReplacement(
+                        "image",
+                        tokenizer.encode("food", add_special_tokens=False),
+                        [tokenizer.convert_tokens_to_ids(placeholder)],
+                    ).resolve(0)
+                ]
+            ]
+        },
+    )
+
+    assert new_token_ids[: len(kept)] == kept
+
+
+@pytest.mark.parametrize(
+    ("spelled", "text", "target", "content", "expected"),
+    [
+        ([], "seafoods", "od", "X", "seafoXs"),
+        ([], "seafoods", "od", "b", "seafobs"),
+        (["▁</", "s", ">"], " seafoods", "o", "X", "</s>  seafXods"),
+    ],
+)
+def test_text_fallback_does_not_add_space_to_cut_text(
+    spelled, text, target, content, expected
+):
+    """Text cut out of a token must not gain the leading space that
+    sentencepiece adds when encoding it alone, even if it merges with the token
+    before it, and a text spelling of `</s>` in the same run stays plain text.
+    """
+    tokenizer = get_tokenizer("llava-hf/llava-1.5-7b-hf")
+    processor = _TextFallbackProcessor(tokenizer)
+    kept = tokenizer.convert_tokens_to_ids(spelled)
+    content = tokenizer.convert_tokens_to_ids([content])
+
+    new_token_ids, placeholders = processor._apply_prompt_updates(
+        [*kept, *tokenizer.encode(text, add_special_tokens=False)],
+        {
+            "image": [
+                [
+                    PromptReplacement(
+                        "image",
+                        tokenizer.encode(target, add_special_tokens=False),
+                        content,
+                    ).resolve(0)
+                ]
+            ]
+        },
+    )
+
+    assert new_token_ids[: len(kept)] == kept
+    assert tokenizer.decode(new_token_ids) == expected
+    assert [p.tokens for p in placeholders["image"]] == [content]
+
+
 class _TextProcessorKwargs(TypedDict, total=False):
     padding: bool
 
@@ -1312,6 +1578,73 @@ def test_supported_mm_processor_kwargs_is_cached(
     assert first is expected
     assert second is first
     assert calls == 1
+
+
+def test_effective_mm_processor_kwargs_fill_in_processor_defaults():
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct",
+        mm_processor_kwargs={"videos_kwargs": {"fps": 1.0}},
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+    hf_processor = info.get_hf_processor()
+
+    effective = info._get_effective_mm_processor_kwargs({})
+    merged = info._merge_and_resolve_mm_processor_kwargs({})
+
+    assert effective["videos_kwargs"]["fps"] == 1.0
+    assert (
+        effective["videos_kwargs"]["temporal_patch_size"]
+        == hf_processor.video_processor.temporal_patch_size
+    )
+    assert (
+        effective["images_kwargs"]["merge_size"]
+        == hf_processor.image_processor.merge_size
+    )
+    assert "temporal_patch_size" not in merged["videos_kwargs"]
+
+
+def test_effective_mm_processor_kwargs_apply_processor_level_defaults():
+    ctx = build_model_context("OpenGVLab/InternVL3-1B-hf")
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+
+    effective = info._get_effective_mm_processor_kwargs({})
+
+    assert info.get_hf_processor().image_processor.crop_to_patches is False
+    assert effective["images_kwargs"]["crop_to_patches"] is True
+
+
+def test_video_frame_limits_read_the_hf_video_processor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = {"video": None}
+    monkeypatch.setattr(
+        info,
+        "get_hf_processor",
+        lambda **_: SimpleNamespace(
+            video_processor=SimpleNamespace(max_frames=384, min_frames=4)
+        ),
+    )
+
+    assert info.get_video_frame_limits() == {"max_frames": 384, "min_frames": 4}
+
+
+def test_video_frame_limits_skip_the_hf_processor_without_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = {"audio": None}
+    calls = 0
+
+    def get_hf_processor(**_):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace()
+
+    monkeypatch.setattr(info, "get_hf_processor", get_hf_processor)
+
+    assert info.get_video_frame_limits() == {}
+    assert calls == 0
 
 
 def test_resolve_mm_processor_kwargs_routes_supported_flat_kwargs():
@@ -1516,6 +1849,163 @@ def test_get_merged_mm_kwargs_merges_before_routing():
     }
 
 
+class _VisionChunkProcessor(BaseMultiModalProcessor):
+    """A processor whose media parser has already converted videos to chunks."""
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return BatchFeature({"chunk_values": torch.tensor([hf_kwargs["chunk_sizes"]])})
+
+    modality = "vision_chunk"
+
+    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
+        return {"chunk_values": MultiModalFieldConfig.batched(self.modality)}
+
+    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        return [PromptReplacement(self.modality, [1], [1, 2])]
+
+
+def test_epd_partition_passthrough_preserves_vision_chunk_processing():
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+    )
+    qwen_processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _VisionChunkProcessor(qwen_processor.info, qwen_processor.dummy_inputs)
+    items = MultiModalDataParser().parse_mm_data({"vision_chunk": [{"video": "chunk"}]})
+    kwargs = {
+        "chunk_sizes": [3, 5],
+        "images_kwargs": {"num_frames": [8, 16]},
+        "audio_kwargs": {"fps": [2.0, 4.0]},
+    }
+
+    def run(hf_kwargs):
+        return processor(
+            [1],
+            mm_items=items,
+            hf_processor_mm_kwargs=hf_kwargs,
+            cache=MultiModalProcessorOnlyCache(ctx.model_config),
+        )
+
+    direct = run(kwargs)
+    direct_kwargs = processor.received_kwargs
+    encoder = run({**kwargs, "_epd_video_partition": [1, 2]})
+    assert direct_kwargs == processor.received_kwargs == kwargs
+    for key in ("prompt_token_ids", "mm_hashes", "mm_placeholders"):
+        assert direct[key] == encoder[key]
+    assert batched_tensors_equal(
+        direct["mm_kwargs"].get_data(), encoder["mm_kwargs"].get_data()
+    )
+
+    with pytest.raises(VLLMValidationError, match="does not support.*fps"):
+        run({**kwargs, "fps": [2.0, 4.0], "_epd_video_partition": [1, 2]})
+    with pytest.raises(VLLMValidationError, match="Invalid EPD video position"):
+        run({**kwargs, "_epd_video_partition": [2, 2]})
+
+
+class _DeclaredVideoProcessor(_VisionChunkProcessor):
+    modality = "video"
+    per_video_kwargs = {"num_frames": "video_or_flat", "fps": "video_or_flat"}
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return self.info.ctx.call_hf_processor(
+            self._sample, {"videos": mm_items.get("video", [])}, hf_kwargs
+        )
+
+    @staticmethod
+    def _sample(videos, **kwargs):
+        options = kwargs.get("videos_kwargs", kwargs)
+        frames = options["num_frames"]
+        fps = options.get("fps", [1] * len(frames))
+        values = [frames[i] * fps[i] for i in range(len(videos))]
+        return BatchFeature({"chunk_values": torch.tensor(values).reshape(-1, 1)})
+
+
+@pytest.mark.parametrize(
+    ("scoped", "configured_video_kwargs"),
+    [
+        (False, None),
+        (True, None),
+        (False, {"num_frames": [8, 16]}),
+        (False, {"num_frames": [8, 16], "fps": [1, 2]}),
+    ],
+)
+def test_epd_video_declaration_enables_partition_and_cache_keys(
+    scoped, configured_video_kwargs
+):
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+        limit_mm_per_prompt={"video": 2},
+        mm_processor_kwargs=(
+            {"videos_kwargs": configured_video_kwargs}
+            if configured_video_kwargs
+            else None
+        ),
+    )
+    qwen = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _DeclaredVideoProcessor(qwen.info, qwen.dummy_inputs)
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+        "do_sample_frames": False,
+    }
+    video = (frames, metadata)
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+
+    def options(values):
+        kwargs = {"num_frames": values}
+        return {"videos_kwargs": kwargs} if scoped else kwargs
+
+    def run(indices, values, *, position=None, cache=None):
+        kwargs = options(values)
+        if position is not None:
+            kwargs["_epd_video_partition"] = position
+        return processor(
+            [1] * len(indices),
+            processor.info.parse_mm_data({"video": [video] * len(indices)}),
+            mm_uuid_items={"video": [f"video-{i}" for i in indices]},
+            hf_processor_mm_kwargs=kwargs,
+            cache=cache,
+        )
+
+    # A request's flat num_frames wins over configured scoped num_frames.
+    values = [32, 64] if configured_video_kwargs else [8, 16]
+    inherited_fps = (configured_video_kwargs or {}).get("fps", [1, 1])
+    expected = [[value * fps] for value, fps in zip(values, inherited_fps, strict=True)]
+    direct = run([0, 1], values)
+    assert direct["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+
+    child = run([1], values, position=[1, 2], cache=cache)
+    assert child["mm_kwargs"].get_data()["chunk_values"].tolist() == expected[1:]
+    assert child["mm_hashes"]["video"] == direct["mm_hashes"]["video"][1:]
+    parent = run([0, 1], values, cache=cache)
+    assert parent["mm_hashes"] == direct["mm_hashes"]
+    assert parent["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+    applied = ctx.get_merged_mm_kwargs(processor.received_kwargs)
+    applied_video = applied.get("videos_kwargs", applied)
+    assert applied_video["num_frames"] == values[:1]
+    if "fps" in (configured_video_kwargs or {}):
+        assert applied_video["fps"] == inherited_fps[:1]
+        algorithm = ctx.get_mm_config().mm_hasher_algorithm
+        expected_child_key = MultiModalHasher.hash_kwargs(
+            algorithm,
+            mm_hash="uuid:video-1",
+            num_frames=values[1],
+            fps=inherited_fps[1],
+        )
+        assert child["mm_hashes"]["video"] == [expected_child_key]
+
+    changed = run([0, 1], [values[0] + 8, values[1]])
+    assert changed["mm_hashes"]["video"][0] != parent["mm_hashes"]["video"][0]
+    assert changed["mm_hashes"]["video"][1] == parent["mm_hashes"]["video"][1]
+
+
 def test_processor_inputs_hashes_partial_uuids():
     rng = np.random.RandomState(0)
     images = [random_image(rng, min_wh=8, max_wh=9) for _ in range(2)]
@@ -1626,6 +2116,36 @@ def test_processor_inputs_hashes_ignore_unrelated_kwargs():
     assert inputs.get_mm_hashes("test-model", "blake3") == {
         "image": ["uuid:image-uuid"]
     }
+
+
+@pytest.mark.parametrize("video_uuid", [None, "video-uuid"], ids=["no-uuid", "uuid"])
+@pytest.mark.parametrize(
+    "video_media_io_kwargs",
+    [{}, {"num_frames": 16}],
+    ids=["no-video-kwargs", "video-kwargs"],
+)
+def test_processor_inputs_video_hashes_include_image_media_io_kwargs(
+    video_uuid, video_media_io_kwargs
+):
+    """`video/jpeg` frames are decoded with `media_io_kwargs["image"]`, so
+    those options must reach the video hash, also when a uuid is given."""
+    mm_data_items = MultiModalDataParser().parse_mm_data(
+        {"video": [np.zeros((2, 8, 8, 3), dtype=np.uint8)]}
+    )
+
+    def video_hash(background: list[int]) -> str:
+        media_io_kwargs = {"image": {"rgba_background_color": background}}
+        if video_media_io_kwargs:
+            media_io_kwargs["video"] = video_media_io_kwargs
+        return ProcessorInputs(
+            prompt=[],
+            mm_data_items=mm_data_items,
+            mm_uuid_items={"video": [video_uuid]},
+            media_io_kwargs=media_io_kwargs,
+        ).get_mm_hashes("test-model", "blake3")["video"][0]
+
+    white = video_hash([255, 255, 255])
+    assert white != video_hash([0, 0, 0])
 
 
 @pytest.mark.parametrize(

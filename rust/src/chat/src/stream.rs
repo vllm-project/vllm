@@ -10,13 +10,11 @@ use trait_set::trait_set;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{RequestTimestamps, WeightVersionSpan};
-use vllm_text::{
-    DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, EffectiveSampling,
-};
+use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, EffectiveSampling};
 
 use crate::FinishReason;
 use crate::error::{Error, Result};
-use crate::event::{AssistantContentBlock, AssistantMessage, ChatEvent, ChatTokenUsage};
+use crate::event::{AssistantMessage, ChatEvent, ChatTokenUsage};
 
 /// Final structured assistant message plus terminal stream metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,9 +76,9 @@ impl ChatEventStream {
     }
 
     /// Return the prompt text rendered from the chat template, when requested
-    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text)
-    /// and the renderer produced text rather than token IDs. With multimodal
-    /// content, placeholders are not expanded yet.
+    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text).
+    /// It is decoded from the token IDs when the renderer produced those. With
+    /// multimodal content, placeholders are not expanded yet.
     pub fn prompt_text(&self) -> Option<&str> {
         self.prompt_text.as_deref()
     }
@@ -102,28 +100,31 @@ impl ChatEventStream {
     pub async fn collect_message(mut self) -> Result<CollectedAssistantMessage> {
         use futures::StreamExt as _;
 
-        let mut message = AssistantMessage::default();
         let mut prompt_logprobs = None;
         let mut prompt_token_ids: Arc<[u32]> = Arc::from([]);
         let prompt_text = self.prompt_text.take();
-        let mut logprob_positions: Vec<DecodedPositionLogprobs> = Vec::new();
+        // Kept when empty: a beam can stop at EOS before returning any token.
+        let mut output_logprobs: Option<DecodedLogprobs> = None;
         let mut token_ids: Vec<u32> = Vec::new();
         while let Some(event) = self.next().await.transpose()? {
             match event {
                 ChatEvent::Start {
                     prompt_logprobs: start_prompt_logprobs,
                     prompt_token_ids: start_prompt_token_ids,
+                    ..
                 } => {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
                 }
-                ChatEvent::BlockEnd { block, .. } => message.push_block(block),
                 ChatEvent::LogprobsDelta {
                     logprobs,
                     token_ids: delta_ids,
                 } => {
                     if let Some(logprobs) = logprobs {
-                        logprob_positions.extend(logprobs.positions);
+                        output_logprobs
+                            .get_or_insert_with(|| DecodedLogprobs { positions: vec![] })
+                            .positions
+                            .extend(logprobs.positions);
                     }
                     token_ids.extend(delta_ids);
                 }
@@ -131,6 +132,7 @@ impl ChatEventStream {
                     message: done,
                     usage,
                     timestamps,
+                    first_content_token_ts: _,
                     spec_decode_metrics,
                     finish_reason,
                     kv_transfer_params,
@@ -143,9 +145,7 @@ impl ChatEventStream {
                         prompt_token_ids,
                         prompt_text,
                         prompt_logprobs,
-                        logprobs: (!logprob_positions.is_empty()).then_some(DecodedLogprobs {
-                            positions: logprob_positions,
-                        }),
+                        logprobs: output_logprobs,
                         token_ids,
                         usage,
                         timestamps,
@@ -157,13 +157,13 @@ impl ChatEventStream {
                         routed_experts: routed_experts.map(|rows| *rows),
                     });
                 }
-                ChatEvent::ToolCallEnd { call, .. } => {
-                    message.push_block(AssistantContentBlock::ToolCall(call));
-                }
+                // The final message arrives assembled in `Done`.
                 ChatEvent::BlockStart { .. }
                 | ChatEvent::BlockDelta { .. }
+                | ChatEvent::BlockEnd { .. }
                 | ChatEvent::ToolCallStart { .. }
-                | ChatEvent::ToolCallArgumentsDelta { .. } => {}
+                | ChatEvent::ToolCallArgumentsDelta { .. }
+                | ChatEvent::ToolCallEnd { .. } => {}
             }
         }
 
@@ -218,6 +218,7 @@ mod tests {
             test_sampling(),
             stream::iter([Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             })]),
         );
@@ -238,28 +239,20 @@ mod tests {
             stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![10, 11].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: Some(DecodedPromptLogprobs {
                         first_token_id: 0,
                         first_token: "o".to_string(),
+                        detokenized: true,
                         scored_positions: vec![DecodedPositionLogprobs {
-                            entries: vec![DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "p".to_string(),
-                                logprob: -0.1,
-                                rank: 1,
-                            }],
+                            entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                         }],
                     }),
                 }),
                 Ok(ChatEvent::LogprobsDelta {
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![DecodedPositionLogprobs {
-                            entries: vec![DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "a".to_string(),
-                                logprob: -0.2,
-                                rank: 1,
-                            }],
+                            entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                         }],
                     }),
                     token_ids: vec![],
@@ -272,6 +265,7 @@ mod tests {
                         prompt_cache_usage: Default::default(),
                     }),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: Some(Box::new(RequestSpecDecodeMetrics {
                         num_spec_tokens: 2,
                         histogram: vec![0, 1, 0],
@@ -298,23 +292,14 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "p".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],
                 }),
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "a".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                     }],
                 }),
                 token_ids: vec![],

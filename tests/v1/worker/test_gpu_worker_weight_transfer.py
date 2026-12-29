@@ -7,6 +7,7 @@ delegates to the configured weight transfer engine and tracks whether an update
 session is active. These tests verify that delegation and the session guard.
 """
 
+import threading
 from contextlib import ExitStack
 
 import pytest
@@ -14,7 +15,9 @@ import torch
 import torch.nn as nn
 
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu_worker import Worker
@@ -88,7 +91,82 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
+    worker.device = torch.device("cpu")
+    worker._staging_executor = None
+    worker._staging_future = None
     return worker
+
+
+class _StagingEngine(_RecordingEngine):
+    supports_staging = True
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.staged: list[dict] = []
+
+    def parse_update_info(self, update_info: dict) -> dict:
+        return update_info
+
+    def stage_weights(self, update_info: dict) -> None:
+        assert self.release.wait(10)
+        if update_info.get("fail"):
+            raise ValueError("stage failed")
+        if update_info.get("touch_live_model"):
+            start_reload(nn.Module())
+        self.staged.append(update_info)
+
+
+def test_start_waits_for_staging_and_drops_a_failed_stage():
+    engine = _StagingEngine()
+    worker = _make_worker(engine)
+
+    worker.stage_weights({"v": 1})
+    assert worker.staging_status() == (False, None)
+    engine.release.set()
+    worker.start_weight_update()
+    assert engine.staged == [{"v": 1}]
+    worker.finish_weight_update()
+
+    worker.stage_weights({"fail": True})
+    assert (future := worker._staging_future) is not None
+    future.exception(timeout=10)
+    assert "stage failed" in str(worker.staging_status()[1])
+    # Never raised at start: ranks whose stage succeeded would be left mid-update.
+    worker.start_weight_update()
+    assert worker._weight_update_active
+
+
+def test_start_raises_a_failed_stage_before_any_worker_starts():
+    calls = []
+
+    class _Engine:
+        def collective_rpc(self, method, kwargs=None):
+            calls.append(method)
+            return [(True, None), (True, "ValueError('stage failed')")]
+
+    llm = RLOfflineMixin.__new__(RLOfflineMixin)
+    llm.llm_engine = _Engine()
+    with pytest.raises(RuntimeError, match="stage failed"):
+        llm.start_weight_update()
+    # Raising inside the collective start would leave the other ranks mid-update.
+    assert calls == ["staging_status"]
+
+
+def test_staging_rejected_inside_update_and_on_live_model():
+    engine = _StagingEngine()
+    engine.release.set()
+    worker = _make_worker(engine)
+
+    worker.start_weight_update()
+    with pytest.raises(RuntimeError, match="during a weight update"):
+        worker.stage_weights({"v": 1})
+    worker.finish_weight_update()
+
+    worker.stage_weights({"touch_live_model": True})
+    assert (future := worker._staging_future) is not None
+    future.exception(timeout=10)
+    assert "cannot run in stage_weights" in str(worker.staging_status()[1])
 
 
 def test_reload_weights_sets_current_config():
@@ -304,9 +382,7 @@ def test_update_resets_active_on_error():
     assert worker._weight_update_active is False
 
 
-@pytest.mark.parametrize("mode", ["direct", "layerwise"])
-def test_failed_finish_ends_session_only_in_direct_mode(mode, monkeypatch):
-    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+def test_failed_finish_ends_session():
     engine = _RecordingEngine(raise_on_finish=True)
     worker = _make_worker(engine)
     Worker.start_weight_update(worker)
@@ -314,11 +390,9 @@ def test_failed_finish_ends_session_only_in_direct_mode(mode, monkeypatch):
     with pytest.raises(ValueError, match="boom"):
         Worker.finish_weight_update(worker)
 
-    # a failed direct finish cannot be retried, so the next start must work;
-    # a failed layerwise finish stays active and can be retried
-    direct = mode == "direct"
-    assert worker._weight_update_active is not direct
-    assert engine.reset_count == int(direct)
+    # a failed finish cannot be retried, so the next start must work
+    assert worker._weight_update_active is False
+    assert engine.reset_count == 1
 
 
 def test_missing_engine_raises():

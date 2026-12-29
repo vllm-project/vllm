@@ -61,6 +61,36 @@ def test_string_false_in_extra_config_leaves_nixl_off(monkeypatch):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("extra", "enabled"),
+    [
+        ({"ec_enable_p2p": True}, True),
+        ({"ec_enable_p2p": "true"}, True),
+        ({"ec_enable_nixl": True}, True),
+        ({"ec_enable_p2p": False, "ec_enable_nixl": True}, False),
+    ],
+)
+def test_p2p_switch_and_its_former_name(monkeypatch, extra, enabled):
+    """`ec_enable_p2p` turns P2P on; `ec_enable_nixl` is its former name."""
+    # Import before patching to avoid caching the missing-NIXL values.
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data import nixl  # noqa: F401
+
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: _region())
+    # Without NIXL, a scheduler with P2P on fails to build its data transport.
+    monkeypatch.setattr(nixl_utils, "NixlWrapper", None)
+    monkeypatch.setattr(nixl_utils, "nixl_agent_config", None)
+    cfg = create_ec_vllm_config(ec_role="ec_both")
+    cfg.ec_transfer_config.ec_connector_extra_config.update(extra)
+    if enabled:
+        with pytest.raises(RuntimeError, match="requires NIXL"):
+            ECCPUScheduler(cfg)
+    else:
+        s = ECCPUScheduler(cfg)
+        assert s._nixl_enabled is False
+        s.shutdown()
+
+
+@pytest.mark.cpu_test
 def test_missing_nixl_releases_shared_region(monkeypatch):
     """A failed constructor leaves no scheduler for the caller to shut down."""
     # Import before patching to avoid caching the missing-NIXL values.
@@ -74,7 +104,7 @@ def test_missing_nixl_releases_shared_region(monkeypatch):
     cfg.ec_transfer_config.ec_connector_extra_config["ec_enable_nixl"] = True
 
     try:
-        with pytest.raises(RuntimeError, match="ec_enable_nixl requires NIXL"):
+        with pytest.raises(RuntimeError, match="ec_transport='nixl'.*requires NIXL"):
             ECCPUScheduler(cfg)
 
         assert not Path(region._mmap_path).exists()
@@ -94,6 +124,9 @@ def test_control_transport_failure_releases_nixl_and_shared_region(monkeypatch):
 
         def deregister(self):
             self.registered = False
+
+        def region_in_use(self) -> bool:
+            return False
 
     data = RegisteredData()
     error = RuntimeError("control transport failed")
@@ -172,7 +205,7 @@ def test_producers_allocate_distinct_ports_and_agent_names(monkeypatch):
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: _region())
     engine_id = f"ec-test-{uuid.uuid4()}"
     schedulers = []
-    expected_names = []
+    name_prefixes = []
     try:
         for engine, dp_index in [(engine_id, 0), (engine_id, 1), (None, 0)]:
             cfg = create_ec_vllm_config(ec_role="ec_producer")
@@ -180,7 +213,7 @@ def test_producers_allocate_distinct_ports_and_agent_names(monkeypatch):
                 cfg.ec_transfer_config.engine_id = engine
             cfg.parallel_config.data_parallel_index = dp_index
             cfg.ec_transfer_config.ec_connector_extra_config["ec_enable_nixl"] = True
-            expected_names.append(f"{cfg.ec_transfer_config.engine_id}_dp{dp_index}")
+            name_prefixes.append(f"{cfg.ec_transfer_config.engine_id}_dp{dp_index}-")
             schedulers.append(ECCPUScheduler(cfg))
         ports = [s._peer_port for s in schedulers]
         assert all(port is not None and 0 < port <= 65535 for port in ports)
@@ -193,7 +226,7 @@ def test_producers_allocate_distinct_ports_and_agent_names(monkeypatch):
             )
             if isinstance(name, bytes):
                 name = name.decode()
-            assert name == expected_names[index]
+            assert name.startswith(name_prefixes[index])
     finally:
         for scheduler in reversed(schedulers):
             scheduler.shutdown()

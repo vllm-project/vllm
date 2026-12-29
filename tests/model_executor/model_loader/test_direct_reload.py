@@ -19,23 +19,29 @@ Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.linear import (
+    LinearMethodBase,
+    MergedColumnParallelLinear,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineLinearMethod,
 )
 from vllm.model_executor.layers.quantization.online.loading import quantize_on_load
-from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+from vllm.model_executor.model_loader.reload import direct, finish_reload, start_reload
 from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
+    direct_reload_enabled,
     finish_direct_reload,
     record_checkpoint_layout,
+    reloads_directly,
     track_loaded_params,
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -90,7 +96,7 @@ def test_output_padding_flagged_for_reload_fill(dist_init, bias):
     assert not any(hasattr(p, "fill_on_reload") for p in plain.parameters())
 
 
-class _Method(QuantizeMethodBase):
+class _Method(LinearMethodBase):
     """Post-load processing given as a function of the layer; counts runs."""
 
     def __init__(self, fn):
@@ -224,10 +230,12 @@ def _cold_start(weights: dict[str, torch.Tensor]) -> _ToyModel:
     return model
 
 
-def _reload(model: _ToyModel, weights: dict[str, torch.Tensor]) -> None:
+def _reload(
+    model: _ToyModel, weights: dict[str, torch.Tensor], allow_partial=False
+) -> None:
     begin_direct_reload(model)
     model.load_weights(weights.items())
-    finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
+    finish_direct_reload(model, _MODEL_CONFIG, _DEVICE, allow_partial)
 
 
 def _state(model: torch.nn.Module) -> dict[str, tuple]:
@@ -331,6 +339,23 @@ class TestReloadEqualsColdStart:
 
 
 class TestUnsent:
+    def test_draft_update_only_requires_its_own_parameters(self):
+        target = _cold_start(_checkpoint())
+        draft = _cold_start(_checkpoint())
+        # Sharing happens after both cold starts. This weight keeps its layout.
+        draft.attn.kv_b = target.attn.kv_b
+        before = _state(target)
+        updated = _checkpoint(1.01)
+        del updated["attn.kv_b.weight"]
+        _reload(draft, updated)
+        _assert_same(_state(target), before, addresses=True)
+        _assert_same(
+            _state(draft), _state(_cold_start(_checkpoint(1.01))), names=["proj.weight"]
+        )
+        del updated["proj.weight"]
+        with pytest.raises(RuntimeError, match=r"did not load 1 .*proj\.weight"):
+            _reload(draft, updated)
+
     def test_missing_parameter_raises_before_post_processing(self):
         model = _cold_start(_checkpoint())
         before = _state(model)
@@ -343,6 +368,33 @@ class TestUnsent:
         assert set(_runs(model).values()) == {1}  # post-load processing not rerun
         _reload(model, _checkpoint())  # a new full update repairs it
         _assert_same(_state(model), before)
+
+    def test_partial_update_keeps_weights_it_leaves_out(self):
+        model = _cold_start(_checkpoint())
+        updated = _checkpoint(1.01)
+        del updated["attn.kv_b.weight"]  # no post-load processing: left as is
+        _reload(model, updated, allow_partial=True)
+        expected = _checkpoint(1.01)
+        expected["attn.kv_b.weight"] = _checkpoint()["attn.kv_b.weight"]
+        _assert_same(_state(model), _state(_cold_start(expected)))
+        model.attn.kv_b.weight.fill_on_reload = True  # zero-filled at begin
+        with pytest.raises(RuntimeError, match=r"did not load 1 .*kv_b\.weight"):
+            _reload(model, updated, allow_partial=True)
+
+    def test_partial_update_skips_layers_it_leaves_out_whole(self):
+        model = _cold_start(_checkpoint())
+        updated = _checkpoint(1.01)
+        for name in ("engram.weight", "proj.weight"):  # processed in place
+            del updated[name]
+        _reload(model, updated, allow_partial=True)
+        expected = _checkpoint(1.01)
+        for name in ("engram.weight", "proj.weight"):
+            expected[name] = _checkpoint()[name]
+        _assert_same(_state(model), _state(_cold_start(expected)))
+        assert _runs(model)["engram"] == _runs(model)["proj"] == 1
+        del updated["nvfp4.weight"]  # its weight_scale_2 is still sent
+        with pytest.raises(NotImplementedError, match="nvfp4 got only some"):
+            _reload(model, updated, allow_partial=True)
 
     def test_first_update_after_dummy_start_sets_what_is_required(self):
         with _DEVICE:
@@ -389,10 +441,19 @@ class TestRefusals:
             begin_direct_reload(model)
         _assert_same(_state(model), before, addresses=True)
 
-    def test_online_quantization_refused(self, monkeypatch):
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_online_quantization_refused(self, monkeypatch, wrapped):
         # finish clears the guard that keeps online quantization from
         # quantizing its converted bytes again
+        from vllm.model_executor.layers.quantization.input_hadamard import (
+            InputHadamardLinearMethod,
+        )
+
         online = object.__new__(Fp8PerTensorOnlineLinearMethod)
+        if wrapped:
+            wrapper = object.__new__(InputHadamardLinearMethod)
+            wrapper.quant_method = online
+            online = wrapper
         init = _ToyModel.__init__
 
         def with_online_layer(self):
@@ -529,6 +590,17 @@ def test_shared_tensor_with_changed_layout_refused():
         begin_direct_reload(draft)
     assert "_direct_reload_begun" not in draft.__dict__
     _assert_same(_state(target), before, addresses=True)
+
+
+def test_modules_dropped_after_cold_start_are_freed():
+    # a drafter drops its own embed_tokens for the target's after cold start
+    draft = _cold_start(_checkpoint())
+    dropped = weakref.ref(draft.attn.kv_b)
+    draft.attn.kv_b = _cold_start(_checkpoint()).attn.kv_b
+    gc.collect()
+    assert dropped() is None
+    _reload(draft, _checkpoint(1.01))
+    assert set(_runs(draft).values()) == {2}
 
 
 @pytest.mark.parametrize(
@@ -721,7 +793,33 @@ def _config(**overrides) -> SimpleNamespace:
         (
             "direct",
             {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
+            None,
+        ),
+        (
+            "layerwise",
+            {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
             "sharded_rdt",
+        ),
+        (
+            "auto",
+            {
+                "weight_transfer_config": SimpleNamespace(backend="sharded_rdt"),
+                "lora_config": object(),
+            },
+            None,
+        ),
+        (
+            "layerwise",
+            {"weight_transfer_config": SimpleNamespace(backend="sharded_nixl")},
+            "sharded_nixl",
+        ),
+        (
+            "auto",
+            {
+                "weight_transfer_config": SimpleNamespace(backend="sharded_nixl"),
+                "lora_config": object(),
+            },
+            None,
         ),
     ],
     ids=[
@@ -733,6 +831,10 @@ def _config(**overrides) -> SimpleNamespace:
         "torchao",
         "draft-lm-head-quant",
         "sharded-rdt",
+        "layerwise-sharded-rdt",
+        "auto-lora-sharded-rdt",
+        "layerwise-sharded-nixl",
+        "auto-lora-sharded-nixl",
     ],
 )
 def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):
@@ -743,3 +845,45 @@ def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):
     else:
         with pytest.raises(ValueError, match=match):
             VllmConfig._verify_direct_reload_compat(config)
+
+
+_IPC = SimpleNamespace(backend="ipc")
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({"weight_transfer_config": _IPC}, True),
+        ({}, True),
+        ({"weight_transfer_config": _IPC, "lora_config": object()}, True),
+        ({"lora_config": object()}, True),
+    ],
+    ids=["updates", "no-weight-transfer-config", "lora-with-updates", "lora"],
+)
+def test_direct_reload_enabled(monkeypatch, overrides, expected):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    config = _config(**overrides)
+    monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
+    assert direct_reload_enabled() is expected
+
+
+def test_auto_refused_model_reloads_layerwise(monkeypatch):
+    from vllm.model_executor.model_loader.reload import lifecycle
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    config = _config(weight_transfer_config=_IPC)
+    monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
+    target = _ToyModel()
+    target.proj.shared_expert_online_loader = object()  # refused in direct mode
+    record_checkpoint_layout(target)
+    calls = []
+    monkeypatch.setattr(
+        lifecycle, "initialize_layerwise_reload", lambda m: calls.append("init")
+    )
+    monkeypatch.setattr(
+        lifecycle, "finalize_layerwise_reload", lambda m, c: calls.append("finalize")
+    )
+    start_reload(target)
+    finish_reload(target, _MODEL_CONFIG, _DEVICE)
+    assert calls == ["init", "finalize"]
+    assert reloads_directly(_cold_start(_checkpoint()))

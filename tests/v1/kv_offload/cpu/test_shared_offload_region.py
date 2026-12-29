@@ -17,17 +17,20 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from tests.utils import core_dumped_bytes
+from tests.v1.kv_offload.cpu.helpers import (
+    PAGE_SIZE,
+    _cleanup_file,
+    _make_region,
+    _region,
+)
 from vllm.utils.system_utils import get_mp_context
-from vllm.v1.kv_offload.cpu import gpu_worker
-from vllm.v1.kv_offload.cpu import host_register as host_register_module
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
+from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     SharedOffloadRegion,
     _wait_for_file_size,
 )
-
-PAGE_SIZE = mmap.PAGESIZE
-
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -40,37 +43,6 @@ def _set_spawn_method(monkeypatch):
     # multiprocessing start method to 'spawn' with a warning. Set it explicitly
     # here so the override is a no-op and the warning is suppressed.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
-
-def _make_region(
-    engine_id: str,
-    num_chunks: int = 4,
-    cpu_page_size: int = PAGE_SIZE,
-    num_workers: int = 1,
-    rank: int = 0,
-    barrier=None,
-    populate_shard: tuple[int, int] | None = None,
-    populate: bool = True,
-    mmap_path: str | None = None,
-) -> SharedOffloadRegion:
-    assert cpu_page_size % PAGE_SIZE == 0
-    return SharedOffloadRegion(
-        engine_id=engine_id,
-        num_chunks=num_chunks,
-        rank=rank,
-        kv_bytes_per_chunk=num_workers * cpu_page_size,
-        cpu_page_size=cpu_page_size,
-        barrier=barrier,
-        populate_shard=populate_shard,
-        populate=populate,
-        mmap_path=mmap_path,
-    )
-
-
-def _cleanup_file(path: str) -> None:
-    """Best-effort file removal for test teardown."""
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
 
 
 def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
@@ -97,17 +69,6 @@ def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
 
 
 @contextlib.contextmanager
-def _region(engine_id: str, **kwargs):
-    """Context manager: create one region, clean up on exit."""
-    r = _make_region(engine_id, **kwargs)
-    try:
-        yield r
-    finally:
-        r.cleanup()
-        _cleanup_file(r.mmap_path)
-
-
-@contextlib.contextmanager
 def _multi_region(
     engine_id: str,
     num_workers: int,
@@ -122,6 +83,9 @@ def _multi_region(
             rank=rank,
             kv_bytes_per_chunk=num_workers * cpu_page_size,
             cpu_page_size=cpu_page_size,
+            # These workers intentionally construct without a barrier.  The
+            # owner must therefore be assigned by the last opener, not rank 0.
+            unlink_owner=rank == num_workers - 1,
         )
         for rank in range(num_workers)
     ]
@@ -130,7 +94,6 @@ def _multi_region(
     finally:
         for r in regions:
             r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
 
 
 def _race_construct(
@@ -153,6 +116,7 @@ def _race_construct(
                 rank=rank,
                 kv_bytes_per_chunk=num_workers * cpu_page_size,
                 cpu_page_size=cpu_page_size,
+                unlink_owner=False,
             )
         except Exception as e:
             errors.append(e)
@@ -177,8 +141,8 @@ def _mp_race_construct_and_write(
     cleanup_queue,
 ) -> None:
     """Race to construct a SharedOffloadRegion, write fill_value, then wait
-    for the parent's cleanup signal before tearing down.  The wait gives the
-    parent a window to read the raw mmap before the creator removes the file."""
+    for the parent's cleanup signal before tearing down. The wait gives the
+    parent a window to read the raw mmap before the unlink owner removes it."""
     try:
         region = SharedOffloadRegion(
             engine_id=engine_id,
@@ -186,6 +150,7 @@ def _mp_race_construct_and_write(
             rank=rank,
             kv_bytes_per_chunk=num_workers * cpu_page_size,
             cpu_page_size=cpu_page_size,
+            unlink_owner=False,
         )
         t = region.create_next_worker_view(cpu_page_size)
         t[:, :] = fill_value
@@ -226,8 +191,9 @@ def _mp_barrier_construct_and_hold(
             cpu_page_size=PAGE_SIZE,
             barrier=lambda: barrier.wait(30),
             populate_shard=(rank, num_workers) if replicated else None,
+            unlink_owner=rank == 0,
         )
-        # The constructor's barrier precedes the creator's unlink.
+        # The constructor's barrier precedes the unlink owner's unlink.
         barrier.wait(30)
         t = region.create_next_worker_view(PAGE_SIZE)
         if not replicated or rank == 0:
@@ -248,6 +214,64 @@ def _mp_barrier_construct_and_hold(
         time.sleep(60)  # hold the mapping until killed
     except Exception as e:
         done_queue.put({"rank": rank, "error": repr(e)})
+
+
+def _mp_hisparse_allocate_and_hold(
+    instance_id: str, tp_rank: int, local_world_size: int, barrier, done_queue
+) -> None:
+    """Allocate a shared HiSparse host pool as one TP rank, let each node's
+    leader write it, then hold the mapping until the parent SIGKILLs us."""
+    try:
+        from vllm.v1.hisparse import runtime
+
+        populated: list[tuple[int, int]] = []
+        get_populate_write_fn = region_module._get_populate_write_fn
+
+        def track_population(mmap_obj):
+            populate = get_populate_write_fn(mmap_obj)
+
+            def tracked(mm, offset, length):
+                populated.append((offset, length))
+                populate(mm, offset, length)
+
+            return tracked
+
+        region_module._get_populate_write_fn = track_population
+        runtime.pin_tensor = lambda tensor: None
+        runtime.check_hisparse_host_memory = lambda size: None
+        tp_group = MagicMock(rank_in_group=tp_rank, world_size=4)
+        tp_group.barrier.side_effect = lambda: barrier.wait(30)
+        runtime.get_tp_group = lambda: tp_group
+        runtime.get_tensor_model_parallel_rank = lambda: tp_rank
+        config = SimpleNamespace(
+            instance_id=instance_id,
+            parallel_config=SimpleNamespace(
+                data_parallel_index=0, local_world_size=local_world_size
+            ),
+        )
+        _, region = runtime.allocate_hisparse_host_pools(
+            config, [PAGE_SIZE], 4, PAGE_SIZE
+        )
+        pool = region.base_tensor
+        leader = runtime.get_hisparse_host_leader_rank(config)
+        if tp_rank == leader:
+            pool.fill_(leader + 1)
+        barrier.wait(30)
+        done_queue.put(
+            {
+                "rank": tp_rank,
+                "error": None,
+                "leader": leader,
+                "inode": os.fstat(region.fd).st_ino,
+                "path_exists": os.path.exists(region.mmap_path),
+                "populated": populated,
+                "total_size": region.total_size_bytes,
+                "contents_match": bool((pool == leader + 1).all()),
+            }
+        )
+        time.sleep(60)  # hold the mapping until killed
+    except Exception as e:
+        done_queue.put({"rank": tp_rank, "error": repr(e)})
 
 
 @pytest.fixture
@@ -401,13 +425,14 @@ def test_create_next_worker_view_multiprocess_slots(iid):
     done_queue = ctx.Queue()
     cleanup_queue = ctx.Queue()
 
-    # Parent is rank 0 (creator); child is rank 1 (joiner).
+    # Parent is rank 0; child is rank 1.
     region = SharedOffloadRegion(
         engine_id=iid,
         num_chunks=num_chunks,
         rank=0,
         kv_bytes_per_chunk=num_workers * PAGE_SIZE,
         cpu_page_size=PAGE_SIZE,
+        unlink_owner=False,
     )
     try:
         child = ctx.Process(
@@ -471,32 +496,19 @@ def test_create_next_worker_view_worker_isolation(iid):
 
 
 # ---------------------------------------------------------------------------
-# Constructor — creator vs joiner semantics
+# Constructor — initialization and joiner semantics
 # ---------------------------------------------------------------------------
-
-
-def test_creator_flag_set_on_first_open(iid):
-    """The first worker to open the file must have _creator == True."""
-    with _region(iid) as r:
-        assert r._creator is True
-
-
-def test_joiner_flag_not_set(iid):
-    """A second worker opening the same file must have _creator == False."""
-    with _multi_region(iid, num_workers=2) as (r0, r1):
-        assert r0._creator is True
-        assert r1._creator is False
 
 
 def test_file_exists_after_construction(iid):
     """The mmap file must be present on disk after __init__ completes."""
-    with _region(iid) as r:
+    with _region(iid, unlink_owner=False) as r:
         assert os.path.exists(r.mmap_path)
 
 
 def test_file_has_correct_size(iid):
     """The mmap file size on disk must equal total_size_bytes."""
-    with _region(iid, num_chunks=4) as r:
+    with _region(iid, num_chunks=4, unlink_owner=False) as r:
         assert os.path.getsize(r.mmap_path) == 4 * PAGE_SIZE
 
 
@@ -525,6 +537,7 @@ def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
         cpu_page_size=PAGE_SIZE,
         num_segments=3,
         mmap_path=path,
+        unlink_owner=False,
     )
     segments = region._segments
     try:
@@ -532,8 +545,30 @@ def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
         assert all(os.path.exists(p) for p, _, _ in segments)
         assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
     finally:
+        region._unlink()
         region.cleanup()
     assert not any(os.path.exists(p) for p, _, _ in segments)
+
+
+@pytest.mark.parametrize(
+    "custom_path", [False, True], ids=["engine-path", "custom-path"]
+)
+def test_restart_with_orphaned_segment(iid, tmp_path, monkeypatch, custom_path):
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = str(tmp_path / "caller.mmap") if custom_path else None
+    with _region(iid, mmap_path=path, num_segments=2, unlink_owner=False) as old:
+        old.mmap_obj[-1] = 42
+        os.unlink(old.mmap_path)  # Interrupted cleanup left the suffix linked.
+        if custom_path:
+            with pytest.raises(FileExistsError):
+                _make_region(iid, mmap_path=path, num_segments=2)
+            assert (tmp_path / "caller.mmap.1").read_bytes()[-1] == 42
+        else:
+            with _region(iid, num_segments=2) as fresh:
+                assert fresh.mmap_obj[-1] == 0
+                fresh.mmap_obj[-1] = 7
+            assert old.mmap_obj[-1] == 42
 
 
 @pytest.mark.parametrize("relative", [False, True])
@@ -793,6 +828,7 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
             kv_bytes_per_chunk=2 * PAGE_SIZE,
             cpu_page_size=PAGE_SIZE,
             num_segments=3,
+            unlink_owner=rank == 1,
         )
         for rank in range(2)
     ]
@@ -816,6 +852,50 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     assert not any(os.path.exists(path) for path, _, _ in segments)
 
 
+def test_segment_creation_failure_removes_partial_segments(iid, monkeypatch):
+    """A failed segment truncate must close its fd and remove every pathname."""
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    real_ftruncate = os.ftruncate
+    real_open = os.open
+    opened_fds: list[int] = []
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def fail_first_ftruncate(fd, length):
+        if len(opened_fds) == 2 and fd == opened_fds[1]:
+            raise OSError(errno.EFBIG, "simulated segment size failure")
+        return real_ftruncate(fd, length)
+
+    monkeypatch.setattr(region_module.os, "open", track_open)
+    monkeypatch.setattr(region_module.os, "ftruncate", fail_first_ftruncate)
+
+    with pytest.raises(OSError, match="simulated segment size failure"):
+        SharedOffloadRegion(
+            engine_id=iid,
+            num_chunks=2,
+            rank=0,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            num_segments=2,
+            unlink_owner=True,
+        )
+
+    assert len(opened_fds) == 2
+    for fd in opened_fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert not any(
+        os.path.exists(path)
+        for path in (
+            f"/dev/shm/vllm_offload_{iid}.mmap",
+            f"/dev/shm/vllm_offload_{iid}.mmap.1",
+        )
+    )
+
+
 @pytest.mark.parametrize("num_segments", [1, 3])
 def test_region_is_left_out_of_core_dumps(iid, monkeypatch, num_segments):
     """Every mapping of the region, segment files included, is skipped by
@@ -828,6 +908,7 @@ def test_region_is_left_out_of_core_dumps(iid, monkeypatch, num_segments):
         kv_bytes_per_chunk=PAGE_SIZE,
         cpu_page_size=PAGE_SIZE,
         num_segments=num_segments,
+        unlink_owner=True,
     )
     try:
         assert len(region._segments) == num_segments
@@ -853,8 +934,9 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
             kv_bytes_per_chunk=pool_bytes,
             cpu_page_size=pool_bytes,
             num_segments=num_segments,
+            unlink_owner=rank == 1,
         )
-        for _ in range(2)
+        for rank in range(2)
     ]
     paths = [path for path, _, _ in regions[0]._segments]
     try:
@@ -886,47 +968,26 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
 # ---------------------------------------------------------------------------
 
 
-def test_multi_worker_race_exactly_one_creator(iid):
-    """When N threads race to create the same region, exactly one becomes creator."""
+def test_multi_worker_race_shared_memory_visible(iid):
+    """After a concurrent construction race, MAP_SHARED is intact across all workers."""
     num_workers = 8
     regions, errors = _race_construct(iid, num_workers=num_workers)
     try:
         assert not errors, f"Workers raised: {errors}"
         assert len(regions) == num_workers, "Some workers failed to construct"
 
-        creators = [r for r in regions if r._creator]
-        assert len(creators) == 1, f"Expected 1 creator, got {len(creators)}"
-        assert sum(1 for r in regions if not r._creator) == num_workers - 1, (
-            f"Expected {num_workers - 1} non-creators, got "
-            f"{sum(1 for r in regions if not r._creator)}"
-        )
-
-        for r in regions:
-            assert r.mmap_obj is not None
-            assert not r.mmap_obj.closed
-            assert r.total_size_bytes == 4 * num_workers * PAGE_SIZE
-    finally:
-        for r in regions:
-            r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
-
-
-def test_multi_worker_race_shared_memory_visible(iid):
-    """After a concurrent construction race, MAP_SHARED is intact across all workers."""
-    num_workers = 4
-    regions, errors = _race_construct(iid, num_workers=num_workers)
-    assert not errors
-    try:
         writer_mmap = regions[0].mmap_obj
         assert writer_mmap is not None
-        writer_mmap[0:1] = b"\xab"
-        for r in regions[1:]:
+        writer_mmap[0] = 0xAB
+        for r in regions:
+            assert r.total_size_bytes == 4 * num_workers * PAGE_SIZE
             assert r.mmap_obj is not None
-            assert memoryview(r.mmap_obj)[0:1] == b"\xab"
+            assert r.mmap_obj[0] == 0xAB
     finally:
         for r in regions:
             r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
+        if regions:
+            _cleanup_file(regions[0].mmap_path)
 
 
 def test_multiprocess_race_construct_and_write(iid):
@@ -986,6 +1047,7 @@ def test_multiprocess_race_construct_and_write(iid):
     for p in procs:
         p.join(timeout=10)
         assert p.exitcode == 0
+    _cleanup_file(mmap_path)
 
 
 # ---------------------------------------------------------------------------
@@ -995,8 +1057,9 @@ def test_multiprocess_race_construct_and_write(iid):
 
 def test_cleanup_creator_all_effects(iid):
     """cleanup() on the creator closes mmap, closes fd, and removes the file."""
-    r = _make_region(iid)
+    r = _make_region(iid, unlink_owner=False)
     path = r.mmap_path
+    assert os.path.exists(path)
     # captured before cleanup(), which clears both attributes on the region
     fd = r.fd
     mmap_obj = r.mmap_obj
@@ -1013,8 +1076,8 @@ def test_cleanup_creator_all_effects(iid):
 
 def test_cleanup_non_creator_all_effects(iid):
     """cleanup() on a non-creator closes mmap and fd, but leaves the file on disk."""
-    r0 = _make_region(iid)  # creator
-    r1 = _make_region(iid)  # joiner
+    r0 = _make_region(iid, unlink_owner=False)  # initializer
+    r1 = _make_region(iid, unlink_owner=False)  # joiner
     path = r0.mmap_path
     # captured before cleanup(), which clears both attributes on the region
     fd1 = r1.fd
@@ -1025,7 +1088,7 @@ def test_cleanup_non_creator_all_effects(iid):
         r1.cleanup()
 
         assert mmap_obj1.closed, "mmap should be closed after cleanup"
-        assert os.path.exists(path), "non-creator must not remove the file"
+        assert os.path.exists(path), "non-owner must not remove the file"
         with pytest.raises(OSError):
             os.fstat(fd1)  # fd should be closed
     finally:
@@ -1033,158 +1096,44 @@ def test_cleanup_non_creator_all_effects(iid):
         _cleanup_file(path)
 
 
-def test_cleanup_idempotent(iid):
-    """Calling cleanup() twice must not raise any exception."""
-    r = _make_region(iid)
-    r.cleanup()
-    r.cleanup()  # must be a no-op
+def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
+    """A failed non-owner preserves the caller's file for the terminal owner."""
+    initializer = _make_region(iid, unlink_owner=False)
+    path = initializer.mmap_path
+    monkeypatch.setattr(
+        region_module.mmap,
+        "mmap",
+        MagicMock(side_effect=OSError("scheduler mmap failed")),
+    )
+    try:
+        with pytest.raises(OSError, match="scheduler mmap failed"):
+            _make_region(iid, rank=None, mmap_path=path, unlink_owner=False)
+        assert os.path.exists(path)
+
+        with pytest.raises(OSError, match="scheduler mmap failed"):
+            _make_region(iid, rank=None, unlink_owner=True)
+
+        assert not os.path.exists(path)
+    finally:
+        initializer.cleanup()
+        _cleanup_file(path)
 
 
-def test_cleanup_unregisters_every_pinned_chunk(iid, monkeypatch):
+def test_cleanup_unregisters_every_pinned_chunk(iid):
     """cleanup() must release every chunk from a split host registration."""
     r = _make_region(iid)
-    unregister = MagicMock()
-    monkeypatch.setattr(region_module, "host_unregister", unregister)
+    registrar = MagicMock(spec=DeviceRuntime)
+    r._registrar = registrar
     r.pinned_addresses = [0x100000, 0x200000, 0x300000]
     r.is_pinned = True
 
     r.cleanup()
 
-    assert unregister.call_args_list == [
+    assert registrar.unregister_host.call_args_list == [
         call(0x300000),
         call(0x200000),
         call(0x100000),
     ]
-
-
-@pytest.fixture
-def host_register(monkeypatch):
-    """Mock the cross-platform host_register/host_unregister helpers with
-    registrations capped at seven pages. The same unregister mock backs both
-    pin_mmap_region's rollback path and the region's cleanup() on exit from
-    `_region`.
-    """
-    register = MagicMock(return_value=True)
-    unregister = MagicMock()
-    monkeypatch.setattr(gpu_worker, "MAX_HOST_REGISTER_CHUNK_BYTES", 7 * PAGE_SIZE)
-    monkeypatch.setattr(gpu_worker, "MIN_HOST_REGISTER_SAVED_BYTES", PAGE_SIZE)
-    monkeypatch.setattr(gpu_worker, "host_register", register)
-    monkeypatch.setattr(gpu_worker, "host_unregister", unregister)
-    monkeypatch.setattr(region_module, "host_unregister", unregister)
-    return register, unregister
-
-
-@pytest.mark.parametrize("worker_slot_only", [False, True])
-def test_pin_mmap_region_registers_row_aligned_chunks(
-    iid, host_register, worker_slot_only
-):
-    """Chunks end on row boundaries: 3-page rows under a 7-page cap register
-    as 6 + 6 + 3 pages, where a raw byte cap would give 7 + 7 + 1. A slot
-    spanning the whole row registers the same way."""
-    register, unregister = host_register
-    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        gpu_worker.pin_mmap_region(region, worker_slot_only=worker_slot_only)
-        base = region._base.data_ptr()
-        assert register.call_args_list == [
-            call(base, 6 * PAGE_SIZE),
-            call(base + 6 * PAGE_SIZE, 6 * PAGE_SIZE),
-            call(base + 12 * PAGE_SIZE, 3 * PAGE_SIZE),
-        ]
-        assert region.is_pinned
-
-    assert unregister.call_args_list == [
-        call(base + 12 * PAGE_SIZE),
-        call(base + 6 * PAGE_SIZE),
-        call(base),
-    ]
-
-
-def test_pin_mmap_region_paces_and_caps_chunks(iid, host_register, monkeypatch):
-    """Paced pinning sleeps after each registration for pace x its duration,
-    and max_chunk_bytes caps chunks at whole rows."""
-    register, _ = host_register
-    clock = iter(range(10**6))
-    sleeps: list[float] = []
-    fake_time = SimpleNamespace(
-        monotonic=lambda: next(clock) / 1000, sleep=sleeps.append
-    )
-    monkeypatch.setattr(gpu_worker, "time", fake_time)
-    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        gpu_worker.pin_mmap_region(region, max_chunk_bytes=4 * PAGE_SIZE, pace=2.0)
-        assert [c.args[1] for c in register.call_args_list] == [3 * PAGE_SIZE] * 5
-        assert sleeps == pytest.approx([0.002] * 5)
-
-
-def test_pin_mmap_region_worker_slot_only_registers_own_slots(
-    iid, host_register, monkeypatch
-):
-    """Rank 1's 1.5-page slot in 4-page rows registers pages [1, 3) of each row."""
-    register, _ = host_register
-    populate = MagicMock()
-    monkeypatch.setattr(region_module, "_get_populate_write_fn", lambda _: populate)
-    region = SharedOffloadRegion(
-        engine_id=iid,
-        num_chunks=3,
-        rank=1,
-        kv_bytes_per_chunk=4 * PAGE_SIZE,
-        cpu_page_size=PAGE_SIZE + PAGE_SIZE // 2,
-    )
-    try:
-        gpu_worker.pin_mmap_region(region, worker_slot_only=True)
-        base = region._base.data_ptr() + PAGE_SIZE
-        assert register.call_args_list == [
-            call(base + row * 4 * PAGE_SIZE, 2 * PAGE_SIZE) for row in range(3)
-        ]
-        assert populate.call_args_list == [
-            call(region.mmap_obj, (1 + row * 4) * PAGE_SIZE, 2 * PAGE_SIZE)
-            for row in range(3)
-        ]
-    finally:
-        region.cleanup()
-        _cleanup_file(region.mmap_path)
-
-
-def _unmapped_registration_region(num_chunks, slot_size, num_workers):
-    """Describe a large region without allocating it; registration is mocked."""
-    region = object.__new__(SharedOffloadRegion)
-    region.rank = 1
-    region.num_chunks = num_chunks
-    region.page_size = PAGE_SIZE
-    region.cpu_page_size = slot_size
-    region._row_stride = num_workers * slot_size
-    region.total_size_bytes = region.num_chunks * region._row_stride
-    region._segments = [("unused", 0, region.total_size_bytes)]
-    region._base = SimpleNamespace(data_ptr=lambda: 0x100000)
-    region.pinned_addresses = []
-    region.is_pinned = False
-    return region
-
-
-@pytest.mark.parametrize(
-    "num_rows,slot_mib,own_slots",
-    [(2, 2, False), (2, 3, True), ((1 << 16) + 1, 3, True)],
-)
-def test_pin_mmap_region_selects_by_savings_not_row_count(
-    monkeypatch, num_rows, slot_mib, own_slots
-):
-    """Small savings favor whole-region calls; large row counts do not disable slots."""
-    slot = slot_mib * 1024**2
-    region = _unmapped_registration_region(num_rows, slot, 2)
-    registrations = []
-
-    def register(ptr, size):
-        registrations.append((ptr, size))
-        return True
-
-    monkeypatch.setattr(gpu_worker, "host_register", register)
-    gpu_worker.pin_mmap_region(region, worker_slot_only=True)
-
-    assert region.is_pinned
-    assert registrations == (
-        [(0x100000 + (2 * row + 1) * slot, slot) for row in range(num_rows)]
-        if own_slots
-        else [(0x100000, region.total_size_bytes)]
-    )
 
 
 def test_host_registration_reuses_cudart(monkeypatch):
@@ -1193,97 +1142,18 @@ def test_host_registration_reuses_cudart(monkeypatch):
     cudart.cudaHostRegister.return_value = 0
     cudart.cudaHostUnregister.return_value = 0
     constructor = MagicMock(return_value=cudart)
-    monkeypatch.setattr(host_register_module, "CudaRTLibrary", constructor)
-    monkeypatch.setattr(
-        host_register_module.current_platform, "is_cuda_alike", lambda: True
-    )
-    host_register_module._get_cudart.cache_clear()
+    monkeypatch.setattr(cuda_module, "CudaRTLibrary", constructor)
+    cuda_module._get_cudart.cache_clear()
     try:
+        runtime = cuda_module.CudaRuntime()
         for ptr in (0x100000, 0x200000):
-            assert host_register_module.host_register(ptr, PAGE_SIZE)
-            host_register_module.host_unregister(ptr)
+            assert runtime.register_host(ptr, PAGE_SIZE)
+            runtime.unregister_host(ptr)
         constructor.assert_called_once_with()
         assert cudart.cudaHostRegister.call_count == 2
         assert cudart.cudaHostUnregister.call_count == 2
     finally:
-        host_register_module._get_cudart.cache_clear()
-
-
-@pytest.mark.parametrize("fail_at", [0, 1, 2])
-def test_pin_mmap_region_failure_leaves_region_pageable(iid, host_register, fail_at):
-    """A failed chunk unregisters the chunks before it on the same range, so
-    the region is pinned whole or not at all."""
-    register, unregister = host_register
-    register.side_effect = [True] * fail_at + [False]
-    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        gpu_worker.pin_mmap_region(region)
-        base = region._base.data_ptr()
-        assert not region.is_pinned
-        assert region.pinned_addresses == []
-
-    registered = [base + i * 6 * PAGE_SIZE for i in range(fail_at)]
-    failed_size = min(6, 15 - 6 * fail_at) * PAGE_SIZE
-    assert register.call_args_list == [
-        *(call(address, 6 * PAGE_SIZE) for address in registered),
-        call(base + fail_at * 6 * PAGE_SIZE, failed_size),
-    ]
-    assert unregister.call_args_list == [
-        call(address) for address in reversed(registered)
-    ]
-
-
-def test_pin_mmap_region_stop_leaves_region_pageable(iid, host_register):
-    register, unregister = host_register
-    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        gpu_worker.pin_mmap_region(region, should_stop=lambda: register.call_count == 2)
-        base = region._base.data_ptr()
-        assert not region.is_pinned
-    assert register.call_count == 2
-    assert unregister.call_args_list == [call(base + 6 * PAGE_SIZE), call(base)]
-
-
-@pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
-def test_deferred_host_setup(iid, host_register, monkeypatch, case):
-    """The worker turns ready only after its region is pre-faulted and pinned."""
-    register, _ = host_register
-    register.return_value = case != "pin_fails"
-    monkeypatch.setattr(gpu_worker, "_relax_stream_capture", lambda: None)
-    monkeypatch.setattr(
-        gpu_worker.torch.accelerator, "set_device_index", lambda _: None
-    )
-    with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
-        worker = gpu_worker.CPUOffloadingWorker.__new__(gpu_worker.CPUOffloadingWorker)
-        worker._mmap_region = region
-        worker._defer_host_setup = True
-        worker._device = 0
-        worker._prefault_shard = None
-        worker._pin_memory = True
-        worker._worker_slot_only = True
-        worker._pin_pace = 0.0
-        worker._setup_stop = threading.Event()
-        worker._ready = threading.Event()
-        if case == "stopped":
-            worker._setup_stop.set()
-
-        worker.start_deferred_setup()
-        assert worker._setup_thread is not None
-        worker._setup_thread.join()
-
-        assert worker.is_ready() == region.is_pinned == (case == "ready")
-        assert register.called == (case != "stopped")
-
-
-def test_pin_mmap_region_when_host_register_unsupported_stays_pageable(
-    iid, monkeypatch
-):
-    """A platform without host registration support (host_register()
-    returning False) leaves the region pageable instead of failing worker
-    startup."""
-    monkeypatch.setattr(gpu_worker, "host_register", lambda ptr, num_bytes: False)
-    with _region(iid) as region:
-        gpu_worker.pin_mmap_region(region)
-        assert not region.is_pinned
-        assert region.pinned_addresses == []
+        cuda_module._get_cudart.cache_clear()
 
 
 def test_cleanup_after_create_next_worker_view_releases_mmap(iid):
@@ -1374,6 +1244,7 @@ def test_creator_memory_check_runs_only_for_creator(iid):
         kv_bytes_per_chunk=PAGE_SIZE,
         cpu_page_size=PAGE_SIZE,
         creator_memory_check=checked_sizes.append,
+        unlink_owner=False,
     )
     joiner: SharedOffloadRegion | None = None
     try:
@@ -1384,6 +1255,7 @@ def test_creator_memory_check_runs_only_for_creator(iid):
             kv_bytes_per_chunk=PAGE_SIZE,
             cpu_page_size=PAGE_SIZE,
             creator_memory_check=checked_sizes.append,
+            unlink_owner=False,
         )
         assert checked_sizes == [4 * PAGE_SIZE]
     finally:
@@ -1399,7 +1271,10 @@ def test_insufficient_space_raises_clear_error(monkeypatch):
 
     engine_id = str(uuid.uuid4())
     mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
-    mock_open = MagicMock(return_value=9999)
+    # A real fd and a real file keep os.fstat/os.stat unpatched: patching those
+    # process-wide breaks unrelated machinery that runs during the test.
+    fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    mock_open = MagicMock(return_value=fd)
     mock_unlink = MagicMock()
     mock_close = MagicMock()
     monkeypatch.setattr(region.os, "open", mock_open)
@@ -1421,26 +1296,34 @@ def test_insufficient_space_raises_clear_error(monkeypatch):
             rank=0,
             kv_bytes_per_chunk=PAGE_SIZE,
             cpu_page_size=PAGE_SIZE,
+            unlink_owner=True,
         )
 
-    mock_unlink.assert_called_once_with(mmap_path)
-    mock_close.assert_called_once_with(9999)
-    mock_check.assert_called_once_with(
-        4 * PAGE_SIZE,
-        shm_path="/dev/shm",
-        allocation_name="CPU KV offload shared region in /dev/shm",
-    )
+    try:
+        mock_unlink.assert_called_once_with(mmap_path)
+        mock_close.assert_called_once_with(fd)
+        mock_check.assert_called_once_with(
+            4 * PAGE_SIZE,
+            shm_path="/dev/shm",
+            allocation_name="CPU KV offload shared region in /dev/shm",
+        )
+    finally:
+        # os.* are still patched on the real module; restore before real cleanup.
+        monkeypatch.undo()
+        os.close(fd)
+        _cleanup_file(mmap_path)
 
 
-def test_ftruncate_failure_cleans_up_creator(monkeypatch):
-    """A failed creator ftruncate must close and unlink before re-raising."""
+def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
+    """A failed initialization must close and unlink its newly created file."""
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
 
     engine_id = str(uuid.uuid4())
     mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
     mock_unlink = MagicMock()
     mock_close = MagicMock()
-    monkeypatch.setattr(region.os, "open", MagicMock(return_value=9999))
+    fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    monkeypatch.setattr(region.os, "open", MagicMock(return_value=fd))
     monkeypatch.setattr(region.os, "unlink", mock_unlink)
     monkeypatch.setattr(region.os, "close", mock_close)
     monkeypatch.setattr(region, "check_shm_free_space", MagicMock())
@@ -1457,10 +1340,17 @@ def test_ftruncate_failure_cleans_up_creator(monkeypatch):
             rank=0,
             kv_bytes_per_chunk=PAGE_SIZE,
             cpu_page_size=PAGE_SIZE,
+            unlink_owner=True,
         )
 
-    mock_unlink.assert_called_once_with(mmap_path)
-    mock_close.assert_called_once_with(9999)
+    try:
+        mock_unlink.assert_called_once_with(mmap_path)
+        mock_close.assert_called_once_with(fd)
+    finally:
+        # os.* are still patched on the real module; restore before real cleanup.
+        monkeypatch.undo()
+        os.close(fd)
+        _cleanup_file(mmap_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1484,6 +1374,25 @@ def test_cleanup_keeps_region_mapped_while_buffers_are_exported(iid):
         _cleanup_file(region.mmap_path)
 
 
+def test_cleanup_keeps_kv_memoryview_valid(iid):
+    """A borrowed KV memoryview remains usable after region cleanup."""
+    region = _make_region(iid)
+    view = region.create_kv_memoryview()
+    try:
+        view[0, 0] = 17
+        region.cleanup()
+
+        assert region.mmap_obj is not None and not region.mmap_obj.closed
+        assert view[0, 0] == 17
+        view[0, 0] = 29
+        assert region.mmap_obj[0:1] == b"\x1d"
+    finally:
+        view.release()
+        if region.mmap_obj is not None and not region.mmap_obj.closed:
+            region.mmap_obj.close()
+        _cleanup_file(region.mmap_path)
+
+
 def test_private_region_unlinked_once_mapped(iid):
     """A private region has no joiners, so its name is dropped without a
     barrier while the mapping stays valid."""
@@ -1495,11 +1404,11 @@ def test_private_region_unlinked_once_mapped(iid):
         rank=0,
         kv_bytes_per_chunk=PAGE_SIZE,
         cpu_page_size=PAGE_SIZE,
+        unlink_owner=True,
         private=True,
     )
     try:
         assert not os.path.exists(path)
-        assert region._creator is False, "nothing left for cleanup() to unlink"
         t = region.create_next_worker_view(PAGE_SIZE)
         t[:, :] = 7
         assert region.mmap_obj is not None
@@ -1522,20 +1431,66 @@ def test_backing_file_unlinked_after_barrier(iid):
     try:
         assert seen_at_barrier == [True], "file must exist during rendezvous"
         assert not os.path.exists(path), "name must be dropped after the barrier"
-        assert region._creator is False, "nothing left for cleanup() to unlink"
         t = region.create_next_worker_view(PAGE_SIZE)
         t[:, :] = 7
         assert region.mmap_obj is not None
         assert memoryview(region.mmap_obj)[0] == 7, "mapping must stay valid"
         del t
+        # A stale generation must not unlink the path of its replacement.
+        replacement = _make_region(iid, unlink_owner=False)
+        try:
+            region._unlink()
+            assert os.stat(path).st_ino == os.fstat(replacement.fd).st_ino
+        finally:
+            replacement.cleanup()
+    finally:
+        region.cleanup()
+        _cleanup_file(path)
+
+
+def test_base_tensor_failure_after_barrier_aborts_region(iid, monkeypatch):
+    """Post-barrier setup errors must release the mapping and shared path."""
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    real_mmap = mmap.mmap
+    mapped_fds: list[int] = []
+    mapped_objects: list[mmap.mmap] = []
+
+    def record_mmap(fd, *args, **kwargs):
+        mapped_fds.append(fd)
+        mapped_obj = real_mmap(fd, *args, **kwargs)
+        mapped_objects.append(mapped_obj)
+        return mapped_obj
+
+    def fail_frombuffer(*args, **kwargs):
+        raise RuntimeError("base tensor failed")
+
+    monkeypatch.setattr(region_module.mmap, "mmap", record_mmap)
+    monkeypatch.setattr(region_module.torch, "frombuffer", fail_frombuffer)
+
+    with pytest.raises(RuntimeError, match="base tensor failed"):
+        _make_region(iid, barrier=lambda: None, unlink_owner=False)
+
+    assert len(mapped_objects) == 1
+    assert mapped_objects[0].closed
+    with pytest.raises(OSError):
+        os.fstat(mapped_fds[0])
+    assert not os.path.exists(path)
+
+
+def test_unlink_owner_tolerates_path_removed_by_peer(iid):
+    """An already-unlinked path is a successful ownership handoff."""
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    region = _make_region(iid, barrier=lambda: os.unlink(path))
+    try:
+        assert not os.path.exists(path)
     finally:
         region.cleanup()
         _cleanup_file(path)
 
 
 @pytest.mark.parametrize("populate_shard", [None, (0, 1)])
-def test_barrier_failure_unlinks_creator_and_raises(iid, populate_shard):
-    """A failed rendezvous must remove the creator's file and re-raise, not
+def test_barrier_failure_unlinks_local_owner_and_raises(iid, populate_shard):
+    """A failed rendezvous must remove the local owner's file and re-raise, not
     leave a stub that wedges the next start in _wait_for_file_size."""
     path = f"/dev/shm/vllm_offload_{iid}.mmap"
     with pytest.raises(RuntimeError, match="peer died"):
@@ -1545,6 +1500,66 @@ def test_barrier_failure_unlinks_creator_and_raises(iid, populate_shard):
             populate_shard=populate_shard,
         )
     assert not os.path.exists(path)
+
+
+def test_join_only_refuses_to_create(iid):
+    """A join-only opener removes the empty file it won with O_EXCL."""
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    with pytest.raises(RuntimeError, match="must already exist"):
+        _make_region(iid, join_only=True, unlink_owner=True, populate=False)
+    assert not os.path.exists(path)
+
+
+def test_join_only_maps_an_existing_file(iid, tmp_path, monkeypatch):
+    """A join-only opener maps a file someone else already created."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = tmp_path / f"vllm_offload_{iid}.mmap"
+    with path.open("xb") as existing:
+        existing.truncate(4 * PAGE_SIZE)
+
+    with _region(iid, unlink_owner=False, join_only=True, populate=False):
+        assert path.exists()
+
+
+@pytest.mark.parametrize("barrier", [None, lambda: None], ids=["no-barrier", "barrier"])
+def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
+    """The designated owner must unlink even if the creator has already exited."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = tmp_path / f"vllm_offload_{iid}.mmap"
+    with path.open("xb") as stale:
+        stale.truncate(4 * PAGE_SIZE)
+
+    with _region(iid, barrier=barrier, unlink_owner=True):
+        assert not path.exists()
+
+
+def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
+    """Once the opened file is fully sized, a replacement at the same path
+    must survive the owner's unlink."""
+    path = tmp_path / "region.mmap"
+    path.write_bytes(bytes(4 * PAGE_SIZE))
+    original = path.stat()
+    real_fstat = os.fstat
+    replaced = False
+
+    def fstat_then_replace(fd):
+        nonlocal replaced
+        stat_result = real_fstat(fd)
+        if (
+            not replaced
+            and stat_result.st_dev == original.st_dev
+            and stat_result.st_ino == original.st_ino
+            and stat_result.st_size >= 4 * PAGE_SIZE
+        ):
+            replaced = True
+            path.unlink()
+            path.write_bytes(b"replacement")
+        return stat_result
+
+    monkeypatch.setattr(os, "fstat", fstat_then_replace)
+    with _region(iid, mmap_path=str(path), unlink_owner=True, populate=False):
+        assert replaced
+        assert path.read_bytes() == b"replacement"
 
 
 @pytest.mark.parametrize("replicated", [False, True])
@@ -1580,8 +1595,55 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
             p.join(timeout=10)
 
     assert not os.path.exists(path), "SIGKILL must not leak the file"
-    with _region(iid) as restarted:
-        assert restarted._creator is True, "restart must be able to create anew"
+    with _region(iid, unlink_owner=False) as restarted:
+        assert os.path.exists(restarted.mmap_path), "restart must create a new file"
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+@pytest.mark.parametrize("local_world_size", [4, 2])
+def test_mp_hisparse_host_pool_is_shared_per_node(iid, local_world_size):
+    """TP ranks map one HiSparse host pool per node, created, fully populated
+    by that node's ranks and written by its leader; SIGKILL leaks none."""
+    tp_size = 4
+    num_nodes = tp_size // local_world_size
+    ctx = get_mp_context()
+    barrier = ctx.Barrier(tp_size)
+    done_queue = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_mp_hisparse_allocate_and_hold,
+            args=(iid, rank, local_world_size, barrier, done_queue),
+        )
+        for rank in range(tp_size)
+    ]
+
+    def leaked_files() -> list[str]:
+        return [f for f in os.listdir("/dev/shm") if f"hisparse_{iid}_" in f]
+
+    try:
+        for p in procs:
+            p.start()
+        results = [done_queue.get(timeout=30) for _ in range(tp_size)]
+        for r in results:
+            assert r["error"] is None, f"rank {r['rank']}: {r['error']}"
+        nodes: dict[int, list[dict]] = {}
+        for r in results:
+            nodes.setdefault(r["leader"], []).append(r)
+        assert sorted(nodes) == list(range(0, tp_size, local_world_size))
+        assert len({r["inode"] for r in results}) == num_nodes
+        for node in nodes.values():
+            assert len({r["inode"] for r in node}) == 1
+            covered = sorted(span for r in node for span in r["populated"])
+            assert sum(length for _, length in covered) == node[0]["total_size"]
+            assert covered[0][0] == 0
+        assert all(r["contents_match"] for r in results)
+        assert not any(r["path_exists"] for r in results)
+    finally:
+        for p in procs:
+            p.kill()  # SIGKILL: no cleanup() runs
+            p.join(timeout=10)
+
+    assert leaked_files() == [], "SIGKILL must not leak the files"
 
 
 @pytest.mark.parametrize(
@@ -1627,6 +1689,7 @@ def test_setup_failure_before_barrier_releases_peers(
             barrier=barrier,
             creator_memory_check=memory_check,
             populate_shard=populate_shard,
+            unlink_owner=True,
         )
 
     assert barrier.call_count == (2 if populate_shard is not None else 1)
@@ -1637,8 +1700,8 @@ def test_setup_failure_before_barrier_releases_peers(
     )
 
 
-def test_mmap_failure_unlinks_creator_before_releasing_peers(iid, monkeypatch):
-    """A creator that fails after sizing the file must drop it before arriving
+def test_mmap_failure_unlinks_initialized_file_before_releasing_peers(iid, monkeypatch):
+    """A failed initialization must drop its file before arriving
     at the barrier, so the next start does not land on a stale file."""
     path = f"/dev/shm/vllm_offload_{iid}.mmap"
     monkeypatch.setattr("mmap.mmap", MagicMock(side_effect=OSError("mmap")))

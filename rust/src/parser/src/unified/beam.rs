@@ -42,15 +42,17 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::{EndBoundary, Format};
 use xgrammar_structural_tag::tool::{
-    BuilderToolChoice, NormalizedToolChoice, ToolChoiceValue, normalize_tool_choice,
+    AllowedToolsMode, BuilderToolChoice, NormalizedToolChoice, ToolChoiceValue,
+    normalize_tool_choice,
 };
 
 use super::{
-    HfPosition, HfUnifiedParser, ResponseTemplate, Result, UnifiedParser, UnifiedParserError,
+    HfPosition, HfUnifiedParser, ResponseTemplate, Result, UnifiedParser, UnifiedParserContext,
     UnifiedParserOutput,
 };
 use crate::output_grammar::arguments::{
-    self, ArgumentOptions, ArgumentSyntax, JsonType, ParameterKey, Parameters, ValueOption, one_of,
+    self, ArgumentOptions, ArgumentSyntax, ParameterKey, Parameters, ValueOption, one_of,
+    untyped_value,
 };
 use crate::output_grammar::{
     self, BuiltOutputGrammar, OutputGrammarContext, tool_grammar_applies, tool_params,
@@ -115,16 +117,17 @@ impl BeamUnifiedParser {
             inner: HfUnifiedParser::new(template, tools, tokenizer),
         }
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(
+            ctx.response_template.clone()?,
+            ctx.tools,
+            ctx.tokenizer,
+        )))
+    }
 }
 
 impl UnifiedParser for BeamUnifiedParser {
-    fn create(_tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>> {
-        Err(UnifiedParserError::NoNamedConstructor {
-            parser: "beam",
-            built_from: "the checkpoint's response_template",
-        })
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }
@@ -158,7 +161,7 @@ impl UnifiedParser for BeamUnifiedParser {
         self.inner.finish()
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -176,10 +179,14 @@ fn build_output_grammar(
     reasoning_ends: &[String],
 ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
     let forced = !ctx.tools.is_empty()
-        && matches!(
-            ctx.tool_choice,
-            ToolChoice::Value(ToolChoiceValue::Required) | ToolChoice::NamedFunction(_)
-        );
+        && match ctx.tool_choice {
+            ToolChoice::Value(ToolChoiceValue::Required) | ToolChoice::NamedFunction(_) => true,
+            ToolChoice::AllowedTools(choice) => {
+                choice.allowed_tools.mode == AllowedToolsMode::Required
+            }
+            ToolChoice::FlatAllowedTools(choice) => choice.mode == AllowedToolsMode::Required,
+            ToolChoice::Value(_) | ToolChoice::Builtin(_) => false,
+        };
     let answer_format = ctx.answer.filter(|_| !forced);
     // The prompt may still list the tools, so only the grammar keeps the model
     // from calling them.
@@ -244,7 +251,8 @@ fn build_output_grammar(
             Format::sequence(vec![header, arguments(&schema, lenient)])
         })
         .collect::<Vec<_>>();
-    if matches!(choice, BuilderToolChoice::Auto) {
+    // An allowed-tools choice admits only its tools, not undeclared ones.
+    if matches!(ctx.tool_choice, ToolChoice::Value(ToolChoiceValue::Auto)) {
         let names = ctx.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
         let header = Format::sequence(vec![
             Format::const_string(" to="),
@@ -516,28 +524,18 @@ impl ArgumentSyntax for BeamArguments {
             Self::Closed => &["</rfl:parameter>"],
             Self::Joined | Self::Last => &["</rfl:parameter>", NEXT_PARAMETER],
         };
-        let values = options
-            .iter()
-            .filter_map(|option| match option.ty {
-                JsonType::String => option.raw_string(terminators),
-                _ => Some(option.json()),
-            })
-            .collect::<Vec<_>>();
-        (!values.is_empty()).then(|| {
-            let value = one_of(values);
-            match self {
-                Self::Closed => Format::sequence(vec![
-                    separator(),
-                    key.tag(PARAMETER_OPEN, PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
-                ]),
-                Self::Joined => key.tag(
-                    "",
-                    PARAMETER_NAME_CLOSE,
-                    value,
-                    NEXT_PARAMETER_ENDS.to_vec(),
-                ),
-                Self::Last => key.tag("", PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
-            }
+        untyped_value(options, terminators).map(|value| match self {
+            Self::Closed => Format::sequence(vec![
+                separator(),
+                key.tag(PARAMETER_OPEN, PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
+            ]),
+            Self::Joined => key.tag(
+                "",
+                PARAMETER_NAME_CLOSE,
+                value,
+                NEXT_PARAMETER_ENDS.to_vec(),
+            ),
+            Self::Last => key.tag("", PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
         })
     }
 }

@@ -6,6 +6,15 @@ from prometheus_client import CollectorRegistry
 from vllm.config import SpeculativeConfig
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.metrics.iteration_workload import (
+    QueuedWorkload,
+    ScheduledWorkload,
+)
+from vllm.v1.metrics.spec_decode import (
+    SpecDecodingLogging,
+    SpecDecodingProm,
+    SpecDecodingStats,
+)
 from vllm.v1.metrics.stats import (
     IterationStats,
     LoRARequestStates,
@@ -17,11 +26,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-from vllm.v1.spec_decode.metrics import (
-    SpecDecodingLogging,
-    SpecDecodingProm,
-    SpecDecodingStats,
-)
 
 
 @pytest.mark.parametrize(
@@ -69,6 +73,48 @@ def test_verified_counters_differ_from_proposals(
         assert registry.get_sample_value(per_pos_name, labels) == expected
 
 
+@pytest.mark.parametrize(
+    "drafts, expected_rates, expected_draft_length",
+    [
+        # (num_draft_tokens, num_accepted_tokens) per request. Under dynamic SD
+        # drafts can be shorter than num_speculative_tokens, so later
+        # positions are drafted less often.
+        ([(3, 2), (1, 1)], "1.000, 1.000, 0.000", "2.00"),
+        ([(1, 1), (1, 0)], "0.500, nan, nan", "1.00"),
+    ],
+)
+def test_per_position_acceptance_rate_counts_drafted_positions(
+    drafts, expected_rates, expected_draft_length
+):
+    registry = CollectorRegistry()
+    prom = SpecDecodingProm(
+        speculative_config=SpeculativeConfig(method="ngram", num_speculative_tokens=3),
+        registry=registry,
+        labelnames=["engine"],
+        per_engine_labelvalues={0: ["0"]},
+    )
+    stats = SpecDecodingStats.new(num_spec_tokens=3)
+    for num_draft_tokens, num_accepted_tokens in drafts:
+        stats.observe_draft_stats_per_req(
+            num_draft_tokens=num_draft_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            num_verified_tokens=num_draft_tokens,
+        )
+    prom.observe(stats)
+    spec_logging = SpecDecodingLogging()
+    spec_logging.observe(stats)
+    messages: list[str] = []
+    spec_logging.log(log_fn=lambda fmt, *args: messages.append(fmt % args))
+
+    assert f"Per-position acceptance rate: {expected_rates}," in messages[0]
+    assert f"Mean draft length: {expected_draft_length}," in messages[0]
+    per_pos_name = "vllm:spec_decode_num_draft_tokens_per_pos_total"
+    for pos in range(3):
+        labels = {"engine": "0", "position": str(pos)}
+        expected = sum(1 for num_draft_tokens, _ in drafts if num_draft_tokens > pos)
+        assert registry.get_sample_value(per_pos_name, labels) == expected
+
+
 def test_adaptive_verified_budget_logging():
     stats = SpecDecodingStats.new(num_spec_tokens=5)
     stats.observe_draft_stats_per_req(
@@ -99,11 +145,16 @@ def test_scheduler_iteration_details_serialization():
         elapsed_ms=6.7,
         num_encoder_inputs=2,
         num_encoder_output_tokens=392,
+        scheduled_workload=ScheduledWorkload(
+            sum_decode_kv_tokens=9, var_decode_kv_tokens=0.5
+        ),
     )
+    queued_workload = QueuedWorkload(num_prefill_requests=1, sum_prefill_tokens=7)
     outputs = EngineCoreOutputs(
         scheduler_stats=SchedulerStats(
             kv_cache_usage=0.5,
-            iteration_details=iteration_details,
+            iteration_records=[iteration_details],
+            queued_workload=queued_workload,
         )
     )
 
@@ -112,7 +163,8 @@ def test_scheduler_iteration_details_serialization():
 
     assert decoded.scheduler_stats is not None
     assert decoded.scheduler_stats.kv_cache_usage == 0.5
-    assert decoded.scheduler_stats.iteration_details == iteration_details
+    assert decoded.scheduler_stats.iteration_records == [iteration_details]
+    assert decoded.scheduler_stats.queued_workload == queued_workload
 
 
 def test_prefix_cache_stats_hits_by_source_accumulate():
