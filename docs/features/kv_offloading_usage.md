@@ -936,8 +936,8 @@ loading it early.
 The capability is limited to configurations where one boundary chunk restores
 every group: a single chunk size across offloaded groups, no sliding window
 wider than one chunk, and no end-anchored (DFlash) loads. Other
-configurations keep the conservative reconcile to the boundary every group
-agrees on.
+configurations, and an offloading connector inside a `MultiConnector`, keep
+the conservative reconcile to the boundary every group agrees on.
 
 ## Core dumps
 
