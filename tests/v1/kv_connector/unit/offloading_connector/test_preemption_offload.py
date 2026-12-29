@@ -1073,6 +1073,18 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             24,
             id="chunked_local",
         ),
+        # The first spill has no full-attention chunk. If it also stored the
+        # block ending at 8, the second spill would evict the one ending at 16.
+        pytest.param(
+            [_attention(20), _sliding(8, 4), _sliding(4, 20)],
+            1,
+            16,
+            (16, 22),
+            7,
+            16,
+            16,
+            id="no_full_chunk_yet",
+        ),
         # The second spill completes the first spill's window at 24.
         # Dense retention also keeps the window ending at 32 live at 40.
         pytest.param(

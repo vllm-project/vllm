@@ -175,7 +175,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             if not group.requires_cow_source
         ]
         window_anchor = min(
-            (count * groups[i].tokens_per_chunk for i, count in storable_chunks),
+            (
+                count * groups[i].tokens_per_chunk
+                for i, count in storable_chunks
+                if count > 0
+            ),
             default=0,
         )
         boundaries = store_boundaries(
@@ -185,10 +189,15 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             # Only sparse retention needs this explicit resume point mid-prefill.
             boundaries += (window_anchor,)
 
-        # Fall back to the aligned tail only if a group masks the unaligned
-        # window. Otherwise older chunks can crowd out the hit at capacity.
+        # Fall back to an aligned tail, if any, only when a group masks the
+        # unaligned window. Otherwise older chunks can crowd out the hit at
+        # capacity.
         alignment = self._config.alignment_tokens
-        if alignment is not None and window_anchor % alignment:
+        if (
+            alignment is not None
+            and window_anchor > alignment
+            and window_anchor % alignment
+        ):
             for i, count in storable_chunks:
                 if window_is_masked(
                     self._config, groups[i], window_anchor, count, boundaries
