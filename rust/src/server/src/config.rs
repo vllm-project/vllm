@@ -58,6 +58,19 @@ pub enum HttpListenerMode {
     InheritedFd { fd: i32 },
 }
 
+impl fmt::Display for HttpListenerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BindTcp { host, port } if host.contains(':') && !host.starts_with('[') => {
+                write!(f, "[{host}]:{port}")
+            }
+            Self::BindTcp { host, port } => write!(f, "{host}:{port}"),
+            Self::BindUnix { path } => write!(f, "unix:{path}"),
+            Self::InheritedFd { fd } => write!(f, "fd {fd}"),
+        }
+    }
+}
+
 /// Which coordinator implementation should be active when one is present for a
 /// frontend client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -669,14 +682,14 @@ mod lora_module_path_tests {
 
     #[test]
     fn rejects_empty_name_or_path() {
-        assert!("=org/a".parse::<LoraModulePath>().is_err());
-        assert!("a=".parse::<LoraModulePath>().is_err());
+        "=org/a".parse::<LoraModulePath>().unwrap_err();
+        "a=".parse::<LoraModulePath>().unwrap_err();
     }
 
     #[test]
     fn rejects_bare_path_and_bad_json() {
-        assert!("org/a".parse::<LoraModulePath>().is_err());
-        assert!(r#"{"name": "a"}"#.parse::<LoraModulePath>().is_err());
-        assert!(r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().is_err());
+        "org/a".parse::<LoraModulePath>().unwrap_err();
+        r#"{"name": "a"}"#.parse::<LoraModulePath>().unwrap_err();
+        r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().unwrap_err();
     }
 }

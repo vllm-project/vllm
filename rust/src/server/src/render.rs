@@ -297,9 +297,7 @@ pub async fn serve_render(
         host: config.host.clone(),
         port: config.port,
     };
-    let listener = Listener::bind(&listener_mode)
-        .await
-        .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
+    let listener = Listener::bind("render server", &listener_mode).await?;
     let address = listener.local_addr_display()?;
     let scheme = if server_tls.is_some() {
         "https"
@@ -333,7 +331,7 @@ mod tests {
         let modules = |specs: &[&str]| -> Vec<LoraModulePath> {
             specs.iter().map(|spec| spec.parse().unwrap()).collect()
         };
-        assert!(validate_lora_modules(&served, &modules(&["a=org/a", "b=org/b"])).is_ok());
+        validate_lora_modules(&served, &modules(&["a=org/a", "b=org/b"])).unwrap();
         assert!(validate_lora_modules(&served, &modules(&["qwen=org/a"])).is_err());
         assert!(validate_lora_modules(&served, &modules(&["a=org/a", "a=org/b"])).is_err());
     }

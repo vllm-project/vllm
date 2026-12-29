@@ -2707,6 +2707,31 @@ def test_hisparse_dram_rank0_only_dram_only_read_completes(recv_worker):
     )
 
 
+def test_telemetry_error_does_not_fail_a_completed_transfer(recv_worker):
+    """A DONE transfer must survive a NIXL build whose telemetry raises.
+
+    `get_xfer_telemetry` is called in the `DONE` branch, so without the
+    guard the enclosing `except Exception` turns a transfer NIXL already
+    completed into a failure, and its KV blocks are invalidated.
+    """
+    worker = recv_worker
+    worker._recving_transfers["request"] = [101]
+    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    worker.nixl_wrapper.get_xfer_telemetry.side_effect = RuntimeError(
+        "nixlNoTelemetryError"
+    )
+
+    results = worker.get_transfer_results()
+
+    assert results.finished_recving == {"request"}
+    assert not results.failed_recving
+    assert worker.get_block_ids_with_load_errors() == set()
+    worker.nixl_wrapper.release_xfer_handle.assert_called_once_with(101)
+    assert worker.xfer_stats.data["num_failed_transfers"] == []
+    # The sample is skipped, not recorded with placeholder values.
+    assert worker.xfer_stats.data["transfer_duration"] == []
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("nnodes", [1, 2, 4])
 def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
@@ -4996,6 +5021,21 @@ def test_kv_cache_dtype_recipe_changes_compatibility_hash():
     assert recipe_hash == compute_nixl_compatibility_hash(
         create_vllm_config(cache_dtype="nvfp4_swa_fp8"), "FLASHINFER"
     )
+
+
+def test_kv_cache_dtype_per_layer_changes_compatibility_hash():
+    config = create_vllm_config()
+    default_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    hashes = []
+    for layers in ("0-1", "0,1", "2"):
+        config.cache_config = replace(
+            config.cache_config, kv_cache_dtype_per_layer={"fp8_ds_mla": layers}
+        )
+        hashes.append(compute_nixl_compatibility_hash(config, "FLASH_ATTN"))
+
+    assert hashes[0] == hashes[1]
+    assert len({default_hash, hashes[0], hashes[2]}) == 3
 
 
 @pytest.mark.skip_global_cleanup
