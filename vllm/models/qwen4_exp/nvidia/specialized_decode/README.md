@@ -1,71 +1,94 @@
 # NVIDIA SM90 Qwen4-35B-A3B Persistent Monokernel (`--monokernel`)
 
-A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent decode, MTP-verify, and **MTP-draft** monokernel for `Qwen4-35B-A3B` on NVIDIA SM90 (Hopper H20 / H100 / H200), supporting **BF16** and **FP8 (per-tensor/expert & block-128×128)** across **single-GPU (`TP=1`)** and **multi-GPU NVLink P2P (`TP=2, 4, 8`)** inside vLLM's FULL CUDA Graph.
+A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent decode, MTP-verify, and **MTP-draft** monokernel for `Qwen4-35B-A3B` on NVIDIA SM90 (Hopper H20 / H100 / H200), supporting **BF16** (including FlashInfer `FLASHINFER_CUTEDSL` / `FLASHINFER_CUTLASS` `w13_weight` layouts) and **FP8 (per-tensor/expert & block-128×128)** across **single-GPU (`TP=1`)** and **multi-GPU NVLink P2P (`TP=2, 4, 8`)** inside vLLM's FULL CUDA Graph.
 
 ## Architecture
 
-- **Target Model (`SM90MonoDecode`)**: Collapses all **30 Gated DeltaNet (GDN) layers**, **40 MoE blocks (256 routed experts top-8 + sigmoid-gated shared expert)**, **81 HyperConnection modules**, all **10 QSA `qkv_proj` (+ fused indexer Q/K) + `o_proj` projections**, **fused `Final HC Combine + Final GemmaRMSNorm + Final HC Mix + LM Head` (`M == 1`, `3.72–3.75 TB/s` across `TP=1/2/4/8`, BF16 & FP8)**, and (for `TP > 1`) **all 80/80 cross-GPU AllReduces** into **11 persistent SM90 launches** (`2 CTAs/SM × 512 threads`), leaving only Embedding, PLE, and the 10 QSA indexer + sparse-attention cores (`forward_core_only`) in stock vLLM inside the same FULL CUDA graph:
+- **Target Model (`SM90MonoDecode`)**: Collapses all **30 Gated DeltaNet (GDN) layers** (both `ssm_bf16=True` and FP32 SSM `mamba_ssm_dtype="float32"`), **40 MoE blocks (256 routed experts top-8 + sigmoid-gated shared expert)**, **81 HyperConnection modules**, all **10 QSA `qkv_proj` (+ fused indexer Q/K) + `o_proj` projections**, **fused `Final HC Combine + Final GemmaRMSNorm + Final HC Mix + LM Head` (`M == 1`, `3.72–3.75 TB/s` across `TP=1/2/4/8`, BF16 & FP8)**, and (for `TP > 1`) **all 80/80 cross-GPU AllReduces** into **11 persistent SM90 launches** (**12** when a Per-Layer Embedding layer is active, e.g. `ple_layer_ids=[2]` on production `Qwen4-35B-A3B`), leaving only Embedding, PLE, and the 10 QSA indexer + sparse-attention cores (`forward_core_only`) in stock vLLM inside the same FULL CUDA Graph:
 
 ```
-[0,1,2 | QSA3_hc+qkv] -> QSA3_core -> [QSA3_o+P2P+moe | 4,5,6 | QSA7_hc+qkv] -> ... -> [QSA39_o+P2P+moe | final_hc+norm+mix+lm_head]
+[0] -> PLE1 -> [1,2 | QSA3_hc+qkv] -> QSA3_core -> [QSA3_o+P2P+moe | 4,5,6 | QSA7_hc+qkv] -> ... -> [QSA39_o+P2P+moe | final_hc+norm+mix+lm_head]
 ```
 
-- **MTP Draft Model (`SM90MonoMTP`)**: Collapses each `Qwen4ExpMultiTokenPredictor` draft step (`fused_pre_fc_norms_split` + `fc_embedding`/`fc_hidden` + NVLink P2P AllGather + `attn_hc` unit-combine + `qsa.qkv_proj` → stock `QSA_core` → `qsa.o_proj` + `mlp_hc` + `MoE` + `final_hc+norm+mix+lm_head` + optional **in-kernel Local/NVLink-P2P Argmax**, plus both draft NVLink P2P AllReduces) into **2 persistent SM90 launches per draft step** (eliminating standalone `pre_fc_norms`, `fc_embedding`/`fc_hidden` FP8 GEMM/quant, draft `LM Head`, `greedy_argmax` Triton kernels, and **all** NCCL collectives during autoregressive MTP draft steps on `TP=2/4/8`).
+- **MTP Draft Model (`SM90MonoMTP`)**: Collapses each `Qwen4ExpMultiTokenPredictor` draft step (`fused_pre_fc_norms_split` + `fc_embedding`/`fc_hidden` + NVLink P2P AllGather + `attn_hc` unit-combine + `qsa.qkv_proj` -> stock `QSA_core` -> `qsa.o_proj` + `mlp_hc` + `MoE` + `final_hc+norm+mix+lm_head` + optional **in-kernel Local/NVLink-P2P Argmax**, plus both draft NVLink P2P AllReduces) into **2 persistent SM90 launches per draft step** (eliminating standalone `pre_fc_norms`, `fc_embedding`/`fc_hidden` FP8 GEMM/quant, draft `LM Head`, `greedy_argmax` Triton kernels, and **all** NCCL collectives during autoregressive MTP draft steps on `TP=2/4/8`).
 
 ### Key Innovations
 1. **Zero-Reset Monotonic Acquire/Release Grid Barrier (`mono/sync.py`)**:
    - CUDA-graph-safe 64-bit monotonic `atom.add.acq_rel.gpu` barrier (`1.40 µs/barrier` across 156 H20 CTAs) with a hardware `%globaltimer` deadline guard so a kernel bug can never hang a GPU.
-2. **In-Kernel SM90 NVLink P2P One-Shot AllReduce Fused into HC (`mono/p2p.py`, `mono/stages/hc.py`)**:
+2. **In-Kernel SM90 NVLink P2P One-Shot AllReduce Fused into HC & Pre-PLE MoE (`mono/p2p.py`, `mono/stages/{hc,moe}.py`)**:
    - Dedicated 524 KB symmetric `cudaMalloc` + CUDA IPC buffers (4-slot ring × 128 KB for up to `MAX_T=16`, race-free without extra release barriers) and system-scope `st.release.sys.global.u64` / `ld.acquire.sys.global.u64` (`4.46 µs/AllReduce` measured across 70 consecutive CUDA-graph AllReduces on 2× H20 NV18).
-   - Eliminates **all 80/80 target AllReduces** (30 GDN + 40 MoE + 10 QSA `o_proj`) and **both MTP draft AllReduces** per step by reading peer partial sums directly over NVLink inside `stage_hc_combine_norm`.
-3. **In-Register SM90 FP8 W8A16 Dequant (`mono/sync.py`, `mono/stages/{gdn,moe_fp8,qsa_proj}.py`)**:
-   - Reads vLLM's FP8 (`float8_e4m3fn`) GDN, QSA (`qkv_proj` + `o_proj`), and MoE weights strictly in-place (zero extra weight copies; ~34 GiB total for 40L Qwen4-35B-A3B, zero-copy view for column-major `[K, N]` per-tensor linears).
-   - Supports both **per-tensor/expert FP8** (`--quantization fp8_per_tensor` / serialized `fp8`) and **block-128×128 FP8** (`--quantization fp8_per_block` / serialized block `fp8`) via SM90 hardware `cvt.rn.f16x2.e4m3x2` with 16-FP8/thread 128-bit streaming loads (`thr_per_row <= 32` for MoE FC2 across all `TP=1/2/4/8` → zero SMEM, zero `sync_threads()`).
-   - Eliminates stock FP8's dynamic activation-quantization kernel launches and skinny W8A8 overhead, reversing the stock FP8 decode regression on H20.
+   - Eliminates **all 80/80 target AllReduces** (30 GDN + 40 MoE + 10 QSA `o_proj`, including standalone pre-PLE MoE launches via `stage_moe_p2p_acc_to_bf16`) and **both MTP draft AllReduces** per step.
+3. **In-Register SM90 FP8 W8A16 Dequant + FlashInfer BF16 Layout Compatibility (`mono/sync.py`, `mono/stages/{gdn,moe,moe_fp8,qsa_proj}.py`)**:
+   - Reads vLLM's FP8 (`float8_e4m3fn`) GDN, QSA (`qkv_proj` + `o_proj`), and MoE weights strictly in-place (zero extra weight copies; zero-copy view for column-major `[K, N]` per-tensor linears).
+   - Supports **per-tensor/expert FP8** (`--quantization fp8_per_tensor` / serialized `fp8`), **block-128×128 FP8** (`--quantization fp8_per_block` / serialized block `fp8`), and all BF16 `w13_weight` layouts (`[gate; up]`, FlashInfer CUTLASS `[up; gate]`, and FlashInfer CuTe-DSL SM90 32-row interleaved `[up 0:32 | gate 0:32 | ...]`) via compile-time `w13_layout`.
 4. **Fused QSA Projections (`mono/stages/qsa_proj.py`, `qsa.py:forward_core_only`)**:
    - Fuses all 10 QSA `qkv_proj` (+ fused indexer Q/K, `[9856/5248/3200/2176, 2048]` across `TP=1/2/4/8`) into the trailing `attn_hc` launch (`14.6 µs/layer` in FP8 `M=4`), and reuses `stage_gdn_out_proj` (`[2048, 4096/TP]`) for `qsa.o_proj` at the start of the next launch to fuse the final 10/80 NVLink P2P AllReduces.
 5. **Fused Tail LM Head + MTP Pre-FC + In-Kernel Local/P2P Argmax (`mono/stages/{lm_head,mtp_pre}.py`, `mtp.py:get_top_tokens`)**:
-   - **Fused Target & Draft LM Head (`M == 1`)**: Fuses `Final HC Combine + Final GemmaRMSNorm + Final HC Mix + LM Head` (`256-thr/row`, `16-row/CTA`, `3.72–3.75 TB/s` matching/beating cuBLAS across `TP=1/2/4/8`, BF16 & FP8) into Target Launch 10 (bypassing `index_select`) and MTP Launch 2.
+   - **Fused Target & Draft LM Head (`M == 1`)**: Fuses `Final HC Combine + Final GemmaRMSNorm + Final HC Mix + LM Head` (`256-thr/row`, `16-row/CTA`, `3.72–3.75 TB/s` matching/beating cuBLAS across `TP=1/2/4/8`, BF16 & FP8) into the final target launch (bypassing `index_select`) and MTP Launch 2.
    - **Fused MTP Pre-FC Prelude (`M = 1..16`)**: Fuses `fused_pre_fc_norms_split + fc_embedding + fc_hidden` (BF16 & FP8 per-tensor/block-128, zero-sync 2-row/warp GEMV at `M=1` and Tensor Core MMA at `M>=2`, plus NVLink P2P AllGather of both column-parallel shards on `TP=2/4/8`) directly into MTP Launch 1.
-   - **In-Kernel LM Head + Local/NVLink-P2P Argmax (`Qwen4ExpMTP.get_top_tokens`)**: When `use_local_argmax_reduction=True`, computes block-local + grid-level argmax in registers without writing 496 KB logits, then exchanges only 8 bytes `(max_val, global_idx)` per rank over NVLink P2P on `TP=2/4/8` (single shared `.o` binary across all TP ranks via packed `vocab_meta`), cutting `FP8 + MTP3` `c=1` GPU kernel count down to **`278` kernels/step** (**82.7%** of GPU time inside `qwen4_sm90_mono_kernel`).
-6. **Hybrid 2-Row/Warp Zero-Sync GEMV + Active-Token-Aware Dequant-Once MoE + Permuted-K Tensor Core MMA + Adaptive `MAX_T=16` (`mono/stages/{hc,gdn,moe,moe_fp8,qsa_proj}.py`)**:
-   - `M == 1` (`HC` 4-stream prefetched `up_gate_mix`, `GDN in_proj` & `out_proj` / `QSA o_proj` across all `TP=1/2/4/8`, `QSA qkv_proj`, `MoE FC1` & `FC2`, plus zero-sync `M=1` parallel warp `TopK`): **1–2 row/warp zero-SMEM, zero-`sync_threads()` 512B/warp streaming GEMVs** (`ld.global.nc.L1::no_allocate.v4.u32`), doubling memory-level parallelism and halving L1 activation loads (`MoE FC1`: `19.47 -> 8.77 µs` **2.22×**, `GDN in_proj`: `13.98 -> 11.61 µs` **1.20×**, `QSA qkv_proj`: `16.56 -> 8.85 µs` **1.87×**; `-0.577 ms` across 40L, single idle-H20 `M=1` FP8 persistent launch `0.302 -> 0.238 ms` **-21.2%**).
-   - `M >= 2` (`n_act <= 4` in both FP8 and BF16 MoE FC1/FC2 — covering **>85–94% of routed experts** and the shared expert at `M=2/4`): **1-warp-per-row zero-SMEM, zero-`sync_threads()` 512B/warp dequant-once GEMV** (converts E4M3FN -> BF16x2 losslessly once per tile for all active tokens, **~3× faster per expert** than strided MMA at `M=4`: `33.06 µs` FC1 + `22.82 µs` FC2 for **32 unique active experts**, and dead-code-eliminates MMA for `num_tokens <= 4`).
-   - `n_act >= 5` MoE (and `M >= 2` GDN/HC/QSA): 128-bit permuted-K `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, with dual-N-tile weight reuse supporting up to `MAX_T = 16` (`c=16` decode / `c=4` MTP3).
-   - `GDN recurrent_norm`: algebraically folds `q_scale`/`k_scale` and overlaps `ba` decay/beta computation with `q`/`k` loading, slashing intra-CTA `sync_threads()` from `7 -> 3` per decode step (`28 -> 15` per MTP3 4-token verify).
-   - **Pareto-Optimal Runtime Dispatch**: Automatically dispatches up to `M <= 8` on `TP <= 2` (seamlessly handing off larger batches to stock cuBLAS/W8A8 so `c >= 16` never regresses) and up to `M <= 16` on `TP >= 4` where 80+ fused NVLink P2P AllReduces dominate.
+   - **In-Kernel LM Head + Local/NVLink-P2P Argmax (`Qwen4ExpMTP.get_top_tokens`)**: When `use_local_argmax_reduction=True`, reduces argmax across CTAs in registers without writing 496 KB logits, exchanging only 8 bytes `(max_val, global_idx)` per rank over NVLink P2P on `TP=2/4/8` (single shared `.o` binary across all TP ranks via packed `vocab_meta`).
+6. **Hybrid Zero-Sync GEMV + Tensor Core MMA + Coalesced FP32/BF16 GDN SSM + Pareto Dispatch (`mono/stages/{hc,gdn,moe,moe_fp8,qsa_proj}.py`)**:
+   - `M == 1` (`HC` 4-stream prefetched `up_gate_mix`, `GDN in_proj` & `out_proj` / `QSA o_proj` across all `TP=1/2/4/8`, `QSA qkv_proj`, `MoE FC1` & `FC2`, plus zero-sync `M=1` parallel warp `TopK`): **1–2 row/warp zero-SMEM, zero-`sync_threads()` 512B/warp streaming GEMVs** (`ld.global.nc.L1::no_allocate.v4.u32`).
+   - `M >= 2` FP8 MoE (`n_act == 1` uses zero-sync 1-warp/row GEMV `41.9 µs/layer`; `n_act >= 2` routes directly to 128-bit permuted-K Tensor Core `mma_m16n8k16` `39.9 µs/layer` — **2.8× faster** than scalar dequant loops under real routing entropy on H20).
+   - `GDN recurrent_norm`: 100% coalesced 128-bit `v4` SSM loads/stores for both FP32 SSM (`ld_global_v4_f32`/`st_global_v4_f32`, saving `-0.79 ms` at `c=1` to `-3.31 ms` at `c=8` on real `Qwen4-35B-A3B`) and BF16 SSM, with folded `q_scale`/`k_scale` and overlapped `ba` decay/beta (`7 -> 3` `sync_threads()` per decode step).
+   - **Pareto-Optimal Runtime Dispatch**: Automatically dispatches `M <= 8` on `TP <= 4` (seamlessly handing off `c >= 16` decode to stock cuBLAS/W8A8 with `~0%` overhead) and up to `M <= 16` on `TP >= 8`.
 7. **Zero Extra Expert Memory & Persistent On-Disk Binary Cache (`mono/kernel.py`, `mono/runner.py`, `runtime.py`)**:
-   - Reads vLLM's FusedMoE `w13_weight` and `w2_weight` strictly in-place (0 GB additional GPU RAM), and fuses FP32 `moe_acc` directly into the next `stage_hc_combine_norm` (deleting 40 `acc_to_bf16` passes + 40 grid barriers).
-   - Compile-time `has_gdn: bool` dead-code elimination + process-wide `_COMPILE_CACHE` sharing + **atomic source-hashed on-disk CuTe-DSL `.o` binary cache** (`dump_to_object` + `cute.runtime.load_module` under `$VLLM_CACHE_ROOT/qwen4_sm90_mono/`, ~2.9 MB total for 20 variants, CUDA-graph-safe and multi-rank TP-safe): slashes 40L `FP8 + MTP3` CUDA Graph capture from **`113s -> 47s` (cold) -> `7s` (warm restart, 16× faster; all 11 decode graphs in `0.17s`)**, and full `init engine` from **`236.9s -> 33.9s` (`7.0×` faster)**!
+   - Reads vLLM's FusedMoE `w13_weight` and `w2_weight` strictly in-place (0 GB additional GPU RAM), and fuses FP32 `moe_acc` directly into the next `stage_hc_combine_norm`.
+   - Compile-time `has_gdn: bool` DCE + process-wide `_COMPILE_CACHE` + **atomic source-hashed on-disk CuTe-DSL `.o` binary cache** (`dump_to_object` + `cute.runtime.load_module` under `$VLLM_CACHE_ROOT/qwen4_sm90_mono/`, ~2.9 MB total): warm `TP=4` FP8 engine init takes **`18.96s`** (11–12 decode graphs captured in `< 1s`).
 
-## Verification & Benchmarks (NVIDIA H20 SM90, NV18 NVSwitch, 40L Qwen4-35B-A3B)
+## Verification & Real-Weight Benchmarks (Clean Dedicated NVIDIA H20 SM90, NV18 NVSwitch)
 
-- **Unit & Parity Tests**: `pytest tests/kernels/test_qwen4_sm90_monokernel.py` — **77/77 passed** (layout, split plan, HC `M=1,4,8,16`, BF16 + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16` `qkv_dim=9856,5248,3200,2176`, BF16 + FP8 per-tensor/block-128 `LM Head` & `LM Head + Argmax` with non-zero `vocab_start` and tail vocab padding, BF16 + FP8 `MTP pre-FC` `M=1,4` `TP=1,2,4,8`, plus on-disk binary cache + CUDA Graph replay roundtrip).
+- **Unit & Parity Tests**: `pytest -q tests/kernels/test_qwen4_sm90_monokernel.py` — **85/85 passed** (layout, split plan, HC `M=1,4,8,16`, BF16 + FlashInfer CUTLASS/CuTe-DSL `w13_layout=0/1/2` + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, `stage_moe_p2p_acc_to_bf16` `TP=2,4`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16`, BF16 + FP8 `LM Head` & `LM Head + Argmax` with non-zero `vocab_start` and tail padding, BF16 + FP8 `MTP pre-FC` `M=1,4` `TP=1,2,4,8`, plus on-disk binary cache + CUDA Graph replay roundtrip).
 - **2× H20 NV18 P2P AllReduce (70× in CUDA Graph)**: **`4.46 µs/AllReduce`**, `max_err = 1e-6`, `sync_err = 0`.
-- **End-to-End 40-Layer Parity** (`load_format="dummy"`, FULL CUDA Graph, `VLLM_GPU_SYNC_CHECK=error` clean): **100% bit-exact 32-token greedy match** vs stock vLLM across:
-  - BF16 decode: `TP=1`, `TP=2` (`c=1, 2, 4`)
-  - BF16 + MTP3 (`num_speculative_tokens=3`, fused target + fused `SM90MonoMTP` draft): `TP=1`, `TP=2` (`c=1, 2`, 82/82 P2P AllReduces fused)
-  - FP8 (`fp8_per_tensor` & `fp8_per_block`, fused QSA proj): `TP=1`, `TP=2`, **`TP=4` (4× H20 NVLink P2P)** (`c=1, 2, 4`)
-  - FP8 + MTP3 (fused target + fused `SM90MonoMTP` draft): `TP=1`, `TP=2` (`c=1, 2`, 82/82 P2P AllReduces fused)
-  - Long-context (`ctx=2048`) Agent FP8 decode (`c=1, 4, 8, 16`: `928/928` tokens exact) and FP8 + MTP3 (`c=1, 2, 4`: `224/224` tokens exact)
+- **Real-Weight E2E Parity & Benchmarks**:
+  - **Model**: Real production `Qwen4-35B-A3B` checkpoint (`Qwen4MoeForConditionalGeneration`, 40L, `ple_layer_ids=[2]`, `mamba_ssm_dtype="float32"`, real MTP-3 head).
+  - **Hardware**: Clean dedicated NVIDIA H20 GPUs (0% tenant load, NV18 NVSwitch, NUMA-pinned CPUs), FULL CUDA Graph (`--quantization fp8_per_tensor` and `bf16` vs FlashInfer CuTe-DSL SM90 MoE).
+  - **Workload**: Chat-template Agent prompts (~962 input tokens), steady-state pure decode TPOT measured as median of 3 runs of `(t(192) - t(64)) / 128` (`temp=0`, greedy; MTP3 runs use `--local-argmax` and report real mean accepted tokens/step `~2.18–2.42`).
+  - **Coherence & Prefix Match**: All 12 suites (`TP=1/2/4` × `{FP8, BF16}` × `{Decode, MTP3}`) produce coherent outputs matching Stock greedy prefixes verbatim (`16–92` consecutive leading tokens before normal 1-ULP tie-breaking; MTP3 acceptance rates match Stock within run noise).
 
-### Roofline Note
-Single-GPU BF16 `c=1` reads ~5.54 GB of weights/token and is largely HBM3-bandwidth-bound on H20 (`-2.8%` E2E / `-18.3%` GPU kernel time despite 8× fewer launches). Cross-layer persistent fusion shines brightest in the regimes typical of low-latency Agent serving: **FP8 decode (`-38.8%`)**, **FP8 + MTP3 (`-26.5%`)**, and **multi-GPU TP + MTP3 (`-19.7%` even in BF16 with 82/82 P2P AllReduces fused)**.
+### Real `Qwen4-35B-A3B` — FP8 (`fp8_per_tensor`) Decode & MTP-3
 
-| Precision / Mode | Concurrency | Stock Pure Decode TPOT | **SM90 `--monokernel` TPOT** | Delta | Kernels / Step (`c=1`) |
-|---|---|---:|---:|---:|---|
-| **FP8 (`fp8_per_tensor`) TP=1** | `c=1` | `5.663 ms/tok` (176.6 tok/s) | **`3.464 ms/tok`** (**288.7 tok/s**, best `3.352 ms`) | **-38.8% (1.63×)** (40L mono `2.739 ms`, beats stock BF16!) | `1,480` -> **`199` (7.4× fewer)** |
-| **FP8 (`fp8_per_tensor`) TP=1** | `c=2` | `6.542 ms/tok` (305.7 tok/s) | **`4.600 ms/tok`** (**434.7 tok/s**) | **-29.7% (1.42×)** | — |
-| **FP8 (`fp8_per_tensor`) TP=1** | `c=4` | `7.843 ms/tok` (510.0 tok/s) | **`5.900 ms/tok`** (**677.9 tok/s**) | **-24.8% (1.33×)** | — |
-| **FP8 (`fp8_per_tensor`) + MTP3 TP=1** | `c=1` (`M=4` + 3× draft) | `9.507 ms/step` | **`6.983 ms/step`** | **-26.5% (1.36×)** (target + 3× draft fused!) | `1,640` -> **`303` (5.4× fewer)** |
-| **FP8 (`fp8_per_tensor`) + MTP3 TP=1** | `c=2` (`M=8` + 3× draft) | `12.153 ms/step` | **`9.552 ms/step`** | **-21.4% (1.27×)** | — |
-| **BF16 + MTP3 TP=2 (2× H20 NV18)** | `c=1` (`M=4` + 3× draft) | `11.815 ms/step` | **`9.487 ms/step`** | **-19.7% (1.25×)** (82/82 AllReduces fused!) | — |
-| **BF16 + MTP3 TP=2 (2× H20 NV18)** | `c=2` (`M=8` + 3× draft) | `13.976 ms/step` | **`11.565 ms/step`** | **-17.3% (1.21×)** | — |
-| **FP8 (`fp8_per_tensor`) TP=2*** | `c=1` | `7.319 ms/tok` (136.6 tok/s) | **`6.025 ms/tok`** (**166.0 tok/s**) | **-17.7% (1.21×)** (80/80 AllReduces fused) | — |
-| **BF16 TP=1 (1× H20)** | `c=1` | `4.097 ms/tok` (244.1 tok/s) | **`3.983 ms/tok`** (**251.1 tok/s**) | **-2.8%** (GPU kernels **-18.3%**) | `1,010` -> **`~125` (8× fewer)** |
-| **BF16 TP=2 (2× H20 NV18)** | `c=1` | `3.700 ms/tok` (270.3 tok/s) | **`3.490 ms/tok`** (**286.5 tok/s**) | **-5.7%** (80/80 AllReduces fused) | `~1,090` -> **`~135` (8× fewer)** |
+| Config | Concurrency | Stock Pure Decode TPOT | **SM90 `--monokernel` TPOT** | Speedup / Delta | Notes (Real MTP3 Acc / Step Time) |
+|---|---:|---:|---:|---:|---|
+| **FP8 Decode `TP=1`** | `c=1` | `4.451 ms` (224.7 tok/s) | **`3.457 ms`** (**289.2 tok/s**) | **-22.3% (1.29×)** | Beats stock BF16 (`4.352 ms`) by **20.6%** |
+| **FP8 Decode `TP=1`** | `c=2` | `4.831 ms` (414.0 tok/s) | **`4.293 ms`** (**465.9 tok/s**) | **-11.1% (1.13×)** | — |
+| **FP8 Decode `TP=1`** | `c=4` | `5.965 ms` (670.6 tok/s) | **`5.263 ms`** (**760.0 tok/s**) | **-11.8% (1.13×)** | — |
+| **FP8 Decode `TP=1`** | `c=8` | `7.468 ms` (1,071.2 tok/s) | **`7.340 ms`** (**1,089.9 tok/s**) | **-1.7% (1.02×)** | — |
+| **FP8 Decode `TP=1`** | `c=16` | `8.908 ms` (1,796.2 tok/s) | **`8.917 ms`** (1,794.4 tok/s) | `+0.1%` (1.00×) | Auto handoff (`M > 8`) — zero regression |
+| **FP8 Decode `TP=2`** | `c=1` | `4.248 ms` (235.4 tok/s) | **`3.154 ms`** (**317.1 tok/s**) | **-25.8% (1.35×)** | 80/80 NVLink P2P AllReduces fused |
+| **FP8 Decode `TP=2`** | `c=2` | `4.716 ms` (424.1 tok/s) | **`3.666 ms`** (**545.5 tok/s**) | **-22.3% (1.29×)** | — |
+| **FP8 Decode `TP=2`** | `c=4` | `5.188 ms` (771.0 tok/s) | **`4.320 ms`** (**925.9 tok/s**) | **-16.7% (1.20×)** | — |
+| **FP8 Decode `TP=2`** | `c=8` | `6.423 ms` (1,245.5 tok/s) | **`5.542 ms`** (**1,443.6 tok/s**) | **-13.7% (1.16×)** | — |
+| **FP8 Decode `TP=2`** | `c=16` | `7.440 ms` (2,150.5 tok/s) | **`7.473 ms`** (2,141.0 tok/s) | `+0.4%` (1.00×) | Auto handoff (`M > 8`) — zero regression |
+| **FP8 + MTP3 `TP=2`** | `c=1` | `3.027 ms` (330.4 tok/s) | **`2.403 ms`** (**416.1 tok/s**) | **-20.6% (1.26×)** | Acc `2.35 -> 2.22`, step `7.11 -> 5.33 ms` (**-25.0%**) |
+| **FP8 + MTP3 `TP=2`** | `c=2` | `3.690 ms` (542.1 tok/s) | **`3.125 ms`** (**640.0 tok/s**) | **-15.3% (1.18×)** | Acc `2.20 -> 2.29`, step `8.13 -> 7.14 ms` (**-12.1%**) |
+| **FP8 Decode `TP=4`** | `c=1` | `3.897 ms` (256.6 tok/s) | **`3.082 ms`** (**324.4 tok/s**) | **-20.9% (1.26×)** | 80/80 NVLink P2P AllReduces fused |
+| **FP8 Decode `TP=4`** | `c=2` | `4.309 ms` (464.1 tok/s) | **`3.395 ms`** (**589.2 tok/s**) | **-21.2% (1.27×)** | — |
+| **FP8 Decode `TP=4`** | `c=4` | `4.672 ms` (856.2 tok/s) | **`3.897 ms`** (**1,026.3 tok/s**) | **-16.6% (1.20×)** | — |
+| **FP8 Decode `TP=4`** | `c=8` | `5.562 ms` (1,438.2 tok/s) | **`4.844 ms`** (**1,651.5 tok/s**) | **-12.9% (1.15×)** | — |
+| **FP8 Decode `TP=4`** | `c=16` | `6.426 ms` (2,489.9 tok/s) | **`6.386 ms`** (2,505.4 tok/s) | `-0.6%` (1.01×) | Auto handoff (`M > 8`) — zero regression |
+| **FP8 + MTP3 `TP=4`** | `c=1` | `2.950 ms` (339.0 tok/s) | **`2.395 ms`** (**417.5 tok/s**) | **-18.8% (1.23×)** | Acc `2.07 -> 2.18`, step `6.12 -> 5.23 ms` (**-14.5%**) |
+| **FP8 + MTP3 `TP=4`** | `c=2` | `3.225 ms` (620.2 tok/s) | **`2.658 ms`** (**752.4 tok/s**) | **-17.6% (1.21×)** | Acc `2.34 -> 2.34`, step `7.54 -> 6.21 ms` (**-17.6%**) |
+| **FP8 + MTP3 `TP=4`** | `c=4` | `3.516 ms` (1,137.7 tok/s) | **`3.161 ms`** (**1,265.5 tok/s**) | **-10.1% (1.11×)** | Acc `2.28 -> 2.39`, step `8.00 -> 7.56 ms` (**-5.6%**) |
 
-*\*TP=2 FP8 measured back-to-back on shared-tenant H20s (~30% background GPU load); TP=4 FP8 (4× H20 NVLink P2P) also verified 100% bit-exact (`c=1, 2, 4`, `19.129 -> 6.177 ms/tok` under shared-host contention). MTP3 step times use `load_format="dummy"` (1 accepted token/step); in real serving with ~3 accepted tokens/step, `6.983 ms/step` corresponds to ~`2.33 ms/tok` effective TPOT.*
+*Note on `FP8 + MTP3 TP=1`: Single-GPU `c=1` step time is at parity (`6.67 -> 6.72 ms`, `+0.7%`; TPOT `2.808 -> 2.921 ms` due to `2.374 -> 2.299` acceptance delta) and `c=2` improves `-2.2%` (`4.237 -> 4.145 ms`, step `-0.9%`), because without cross-GPU AllReduce overhead stock Triton W8A8 is already strong at `M=4/8`.*
+
+### Real `Qwen4-35B-A3B` — BF16 Decode & MTP-3 (vs. FlashInfer CuTe-DSL SM90 MoE)
+
+| Config | Concurrency | Stock (FlashInfer CuTe-DSL) | **SM90 `--monokernel` TPOT** | Speedup / Delta | Notes |
+|---|---:|---:|---:|---:|---|
+| **BF16 Decode `TP=1`** | `c=1` | `4.352 ms` (229.8 tok/s) | **`3.953 ms`** (**253.0 tok/s**) | **-9.2% (1.10×)** | Beats FlashInfer CuTe-DSL MoE |
+| **BF16 Decode `TP=1`** | `c=2` | `5.769 ms` (346.7 tok/s) | **`5.240 ms`** (**381.7 tok/s**) | **-9.2% (1.10×)** | — |
+| **BF16 Decode `TP=1`** | `c=4` | `7.196 ms` (555.8 tok/s) | **`6.589 ms`** (**607.1 tok/s**) | **-8.4% (1.09×)** | — |
+| **BF16 + MTP3 `TP=1`** | `c=1` | `3.493 ms` (286.3 tok/s) | **`3.335 ms`** (**299.9 tok/s**) | **-4.5% (1.05×)** | Acc `2.42 -> 2.42`, step **-4.3%** |
+| **BF16 + MTP3 `TP=1`** | `c=2` | `5.369 ms` (372.5 tok/s) | **`4.475 ms`** (**447.0 tok/s**) | **-16.7% (1.20×)** | Acc `2.28 -> 2.36`, step **-13.9%** |
+| **BF16 Decode `TP=2`** | `c=1` | `3.718 ms` (268.9 tok/s) | **`3.408 ms`** (**293.4 tok/s**) | **-8.3% (1.09×)** | 80/80 P2P AllReduces fused |
+| **BF16 Decode `TP=2`** | `c=2` | `4.483 ms` (446.1 tok/s) | **`4.098 ms`** (**488.0 tok/s**) | **-8.6% (1.09×)** | — |
+| **BF16 Decode `TP=2`** | `c=4` | `5.367 ms` (745.3 tok/s) | **`5.041 ms`** (**793.5 tok/s**) | **-6.1% (1.06×)** | — |
+| **BF16 Decode `TP=2`** | `c=8` | `7.260 ms` (1,101.9 tok/s) | **`6.414 ms`** (**1,247.3 tok/s**) | **-11.7% (1.13×)** | — |
+| **BF16 + MTP3 `TP=2`** | `c=1` | `2.862 ms` (349.4 tok/s) | **`2.724 ms`** (**367.1 tok/s**) | **-4.8% (1.05×)** | Acc `2.33 -> 2.30`, step **-6.1%** (`c=2`: `+8.9%`) |
+| **BF16 Decode `TP=4`** | `c=1` | `3.300 ms` (303.1 tok/s) | **`3.173 ms`** (**315.2 tok/s**) | **-3.8% (1.04×)** | `c=2..8` parity (`+0.3%` to `+1.9%`) |
+| **BF16 + MTP3 `TP=4`** | `c=1 / 2 / 4` | `2.258 / 2.802 / 3.493 ms` | **`2.348 / 2.588 / 3.280 ms`** | `+4.0%` / **-7.6%** / **-6.1%** | `c=1` `425.9 tok/s`, `c=4` `1,219.5 tok/s` |
 
 ## Usage
 
@@ -73,8 +96,8 @@ Single-GPU BF16 `c=1` reads ~5.54 GB of weights/token and is largely HBM3-bandwi
 # BF16 TP=2
 vllm serve <qwen4-35b-a3b-model> --tensor-parallel-size 2 --monokernel
 
-# FP8 (per-tensor or block-128x128) TP=1/2/4/8 (+ optional MTP3 with fused draft)
+# FP8 (per-tensor or block-128x128) TP=1/2/4/8 (+ optional MTP3 with fused draft & local argmax)
 vllm serve <qwen4-35b-a3b-model> --quantization fp8_per_tensor --tensor-parallel-size 2 --monokernel
-vllm serve <qwen4-35b-a3b-model> --quantization fp8_per_block --tensor-parallel-size 4 --monokernel \
+vllm serve <qwen4-35b-a3b-model> --quantization fp8_per_tensor --tensor-parallel-size 4 --monokernel \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
 ```

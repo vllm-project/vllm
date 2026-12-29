@@ -1942,3 +1942,70 @@ def test_sm90_moe_flashinfer_w13_layouts(w13_layout: int, num_tokens: int):
 
     assert sync[2].item() == 0
     torch.testing.assert_close(out.float(), ref_bf.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "tp_size,num_tokens",
+    [
+        (2, 1),
+        (4, 1),
+        (4, 4),
+    ],
+)
+def test_sm90_moe_p2p_acc_to_bf16(tp_size: int, num_tokens: int):
+    """Verify NVLink P2P FP32 AllReduce -> BF16 store used before external PLE."""
+    _require_sm90_cutedsl()
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.moe import (
+        stage_moe_p2p_acc_to_bf16,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(909 + tp_size * 17 + num_tokens)
+
+    slot_off = 256
+    peer_bufs = []
+    partials = []
+    for _ in range(tp_size):
+        buf = torch.zeros(
+            slot_off + num_tokens * C.HIDDEN * 4, dtype=torch.uint8, device=dev
+        )
+        part = torch.randn(num_tokens, C.HIDDEN, dtype=torch.float32, device=dev) * 0.5
+        buf[slot_off:].view(torch.float32).copy_(part.view(-1))
+        peer_bufs.append(buf)
+        partials.append(part)
+
+    peer_bases = torch.tensor(
+        [b.data_ptr() for b in peer_bufs], dtype=torch.int64, device=dev
+    )
+    out = torch.empty(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev)
+    ref = torch.stack(partials, dim=0).sum(dim=0).to(torch.bfloat16)
+
+    @cute.kernel
+    def k(pba: Int64, oa: Int64):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        stage_moe_p2p_acc_to_bf16(
+            pba, Int64(slot_off), oa, bidx, tidx, num_tokens, num_blocks, tp_size
+        )
+
+    @cute.jit
+    def ll(pba: Int64, oa: Int64, st: CUstream):
+        k(pba, oa).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (Int64(peer_bases.data_ptr()), Int64(out.data_ptr()), st)
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2)

@@ -30,6 +30,7 @@ from ..sync import (
     grid_barrier,
     ld_global_f32,
     ld_global_i32,
+    ld_global_i64,
     ld_global_u32,
     ld_global_v4,
     ld_global_v4_nc,
@@ -1955,6 +1956,40 @@ def stage_moe_acc_to_bf16(
         f1 = ld_global_f32(base_f32 + Int64(4))
         f2 = ld_global_f32(base_f32 + Int64(8))
         f3 = ld_global_f32(base_f32 + Int64(12))
+        base_bf = blk_out_addr + (Int64(t) * Int64(HIDDEN) + Int64(col)) * Int64(2)
+        st_global_u32(base_bf, f32x2_to_bf16x2(f0, f1))
+        st_global_u32(base_bf + Int64(4), f32x2_to_bf16x2(f2, f3))
+        t = t + Int32(num_blocks)
+
+
+@cute.jit
+def stage_moe_p2p_acc_to_bf16(
+    peer_bases_addr: Int64,
+    p2p_slot_off: Int64,
+    blk_out_addr: Int64,
+    bidx: Int32,
+    tidx: Int32,
+    num_tokens: cutlass.Constexpr[int],
+    num_blocks: cutlass.Constexpr[int],
+    tp_size: cutlass.Constexpr[int],
+) -> None:
+    """One-shot NVLink P2P AllReduce of FP32 `moe_acc` -> BF16 `blk_out[M, 2048]`."""
+    t = bidx
+    while t < Int32(num_tokens):
+        col = tidx * Int32(4)
+        elem_off = (Int64(t) * Int64(HIDDEN) + Int64(col)) * Int64(4)
+        f0 = Float32(0.0)
+        f1 = Float32(0.0)
+        f2 = Float32(0.0)
+        f3 = Float32(0.0)
+        for pr in cutlass.range_constexpr(tp_size):
+            peer_f32 = (
+                ld_global_i64(peer_bases_addr + Int64(pr * 8)) + p2p_slot_off + elem_off
+            )
+            f0 = f0 + ld_global_f32(peer_f32)
+            f1 = f1 + ld_global_f32(peer_f32 + Int64(4))
+            f2 = f2 + ld_global_f32(peer_f32 + Int64(8))
+            f3 = f3 + ld_global_f32(peer_f32 + Int64(12))
         base_bf = blk_out_addr + (Int64(t) * Int64(HIDDEN) + Int64(col)) * Int64(2)
         st_global_u32(base_bf, f32x2_to_bf16x2(f0, f1))
         st_global_u32(base_bf + Int64(4), f32x2_to_bf16x2(f2, f3))

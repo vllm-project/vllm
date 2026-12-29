@@ -625,9 +625,9 @@ class SM90MonoDecode:
         self.tp_size = tp_group.world_size
         self.tp_rank = tp_group.rank_in_group
         tp = self.tp_size
-        # Pareto crossover: on TP<=2 stock cuBLAS/W8A8 wins above M=8; on TP>=4
-        # 80+ fused NVLink P2P AllReduces keep the monokernel ahead up to M=16.
-        self.max_dispatch_t = C.MAX_T if tp >= 4 else min(8, C.MAX_T)
+        # Pareto crossover: on TP<=4 stock cuBLAS/W8A8 wins above M=8 (c=16 decode,
+        # c=4 MTP3); on TP>=8 80+ fused NVLink P2P AllReduces keep M=16 ahead.
+        self.max_dispatch_t = C.MAX_T if tp >= 8 else min(8, C.MAX_T)
         self.max_reqs = min(C.MAX_R, self.max_dispatch_t // self.L)
 
         self.runner = SM90MonoRunner(dev, ctas_per_sm=2)
@@ -1344,7 +1344,7 @@ class SM90MonoMTP:
         self.tp_size = tp_group.world_size
         self.tp_rank = tp_group.rank_in_group
         tp = self.tp_size
-        self.max_dispatch_t = C.MAX_T if tp >= 4 else min(8, C.MAX_T)
+        self.max_dispatch_t = C.MAX_T if tp >= 8 else min(8, C.MAX_T)
 
         self.runner = SM90MonoRunner(dev, ctas_per_sm=2)
         self.p2p = SM90P2PComm(tp_group.cpu_group, dev) if tp > 1 else None

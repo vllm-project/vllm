@@ -25,7 +25,7 @@ from .layout import compute_scratch_layout
 from .stages.gdn import run_gdn_stage, stage_gdn_out_proj
 from .stages.hc import run_hc_stage
 from .stages.lm_head import stage_lm_head, stage_lm_head_argmax
-from .stages.moe import run_moe_stage
+from .stages.moe import run_moe_stage, stage_moe_p2p_acc_to_bf16
 from .stages.mtp_pre import (
     stage_mtp_fc_gather_p2p,
     stage_mtp_fc_proj,
@@ -301,7 +301,7 @@ def build_mono_launcher(
                 tidx,
                 num_tokens,
                 num_blocks,
-                not fuse_moe_f32,
+                not fuse_moe_f32 and not use_p2p,
                 tp_size,
                 ld_global_i64(p + Int64(25 * 8)),
                 ld_global_i64(p + Int64(26 * 8)),
@@ -327,6 +327,28 @@ def build_mono_launcher(
                     )
                 else:
                     phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+            elif cutlass.const_expr(use_p2p):
+                phase, p2p_phase = p2p_sync_all_ranks(
+                    sync_addr,
+                    phase,
+                    peer_bases_addr,
+                    tp_rank,
+                    p2p_phase,
+                    tp_size,
+                    num_blocks,
+                    bidx,
+                    tidx,
+                )
+                stage_moe_p2p_acc_to_bf16(
+                    peer_bases_addr,
+                    last_slot_off,
+                    moe_dst,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    tp_size,
+                )
 
         # ------------------------------------------------------------------
         # 2. Consecutive GDN layers (dynamic loop: 0..n_gdn-1)
@@ -424,7 +446,7 @@ def build_mono_launcher(
                         True,
                         True,
                         True,
-                        fuse_moe_f32,
+                        fuse_moe_f32 or use_p2p,
                         tp_size,
                         use_p2p,
                         peer_bases_addr,
@@ -566,7 +588,7 @@ def build_mono_launcher(
                     tidx,
                     num_tokens,
                     num_blocks,
-                    not fuse_moe_f32,
+                    not fuse_moe_f32 and not use_p2p,
                     tp_size,
                     ld_global_i64(p + Int64(25 * 8)),
                     ld_global_i64(p + Int64(26 * 8)),
@@ -592,6 +614,28 @@ def build_mono_launcher(
                         )
                     else:
                         phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+                elif cutlass.const_expr(use_p2p):
+                    phase, p2p_phase = p2p_sync_all_ranks(
+                        sync_addr,
+                        phase,
+                        peer_bases_addr,
+                        tp_rank,
+                        p2p_phase,
+                        tp_size,
+                        num_blocks,
+                        bidx,
+                        tidx,
+                    )
+                    stage_moe_p2p_acc_to_bf16(
+                        peer_bases_addr,
+                        last_slot_off,
+                        moe_dst,
+                        bidx,
+                        tidx,
+                        num_tokens,
+                        num_blocks,
+                        tp_size,
+                    )
 
         # ------------------------------------------------------------------
         # 3. Optional trailing QSA attn_hc [+ qkv_proj] OR model final_mix
