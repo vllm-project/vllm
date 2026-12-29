@@ -35,6 +35,14 @@ def check_path_option(key: str, value: Any) -> str:
     return path
 
 
+def get_int_option(extra_config: Mapping[str, Any], key: str, default: int) -> int:
+    value = extra_config.get(key, default)
+    try:
+        return int(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{key} must be an integer, got {value!r}") from None
+
+
 class OffloadAccessMode(Enum):
     """Direction(s) in which an offloading connector may transfer data.
 
@@ -89,6 +97,9 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # This group's layer names on each pipeline stage, by PP rank. Empty with
+    # one stage.
+    stage_layer_names: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

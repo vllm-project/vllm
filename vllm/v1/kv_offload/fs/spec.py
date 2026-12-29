@@ -21,6 +21,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingConfig,
     check_path_option,
     get_bool_option,
+    get_int_option,
 )
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -66,6 +67,12 @@ class FSOffloadingSpec(OffloadingSpec):
         self.root_dir: str = check_path_option(
             "root_dir", self.extra_config.get("root_dir")
         )
+        if get_int_option(self.extra_config, "sync_load_budget_bytes", 0):
+            raise ValueError(
+                "sync_load_budget_bytes is not supported by FSOffloadingSpec. "
+                "Remove sync_load_budget_bytes from kv_connector_extra_config or use "
+                "a spec that supports it."
+            )
         index_size = self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         # bool is an int subclass, so compare the exact type.
         if type(index_size) is not int:

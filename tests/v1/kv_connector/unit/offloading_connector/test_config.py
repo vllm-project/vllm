@@ -61,7 +61,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
+from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -448,28 +448,84 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
     )
 
 
-@pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])
-def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
+def test_pipeline_stages_agree_on_cpu_chunks_and_file_names():
     """The scheduler and the workers of every stage reserve CPU space per block
     for the stage with the largest blocks, so they agree on the number of
-    chunks and the row layout."""
+    chunks and the row layout. They name files alike, and differently for
+    another layer split, whose files hold other layers."""
     config = _make_vllm_config(
         extra_config={"cpu_bytes_to_use": 1 << 30}, pipeline_parallel_size=2
     )
-    layers = [[f"stage{s}.{i}" for i in range(n)] for s, n in enumerate(stage_layers)]
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layers = [f"layer.{i}" for i in range(8)]
     spec = _full_attention_spec()
-    group = make_kv_cache_group(sum(layers, []), spec)
+    group = make_kv_cache_group(layers, spec)
+    largest = 5 * spec.page_size_bytes
+    base_paths = []
+    for split in (3, 5):
+        scheduler_config = as_pipeline_stage(
+            KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+            [group],
+            [layers[:split], layers[split:]],
+        )
+        worker_configs = make_stage_configs(scheduler_config)
+        for kv_cache_config in (scheduler_config, *worker_configs):
+            offloading_config = build_offloading_config(config, kv_cache_config)
+            assert offloading_config.worker_kv_bytes_per_block == largest
+            mapper = FileMapper.from_offloading_spec(
+                "", MockOffloadingSpec(offloading_config)
+            )
+            base_paths.append(mapper.base_path)
+    first, second = base_paths[0], base_paths[3]
+    assert first != second
+    assert base_paths == [first] * 3 + [second] * 3
+
+
+@pytest.mark.parametrize(
+    "tensor_parallel_size,pipeline_parallel_size", [(1, 1), (2, 1), (1, 2), (2, 2)]
+)
+def test_fs_ranks_write_the_files_the_scheduler_probes(
+    tmp_path, tensor_parallel_size: int, pipeline_parallel_size: int
+):
+    """A Direct FS disk hit needs every rank's file, so each rank, which sees
+    only its stage's layers, must name a chunk's file in every group as the
+    scheduler, which sees every layer, probes it."""
+    config = _make_vllm_config(
+        extra_config={"spec_name": "FSOffloadingSpec", "root_dir": str(tmp_path)},
+        tensor_parallel_size=tensor_parallel_size,
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layers = [
+        [f"stage{s}.full", f"stage{s}.swa"] for s in range(pipeline_parallel_size)
+    ]
+    spec = _full_attention_spec()
+    groups = [
+        make_kv_cache_group([full for full, _ in layers], spec),
+        _swa_group([swa for _, swa in layers], spec),
+    ]
     scheduler_config = as_pipeline_stage(
-        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
-        [group],
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups),
+        groups,
         layers,
     )
+    stage_configs = make_stage_configs(scheduler_config)
 
-    largest = max(stage_layers) * spec.page_size_bytes
-    worker_configs = make_stage_configs(scheduler_config)
-    for kv_cache_config in (scheduler_config, *worker_configs):
+    def file_mapper(kv_cache_config: KVCacheConfig, rank: int) -> FileMapper:
+        config.parallel_config.rank = rank
         offloading_config = build_offloading_config(config, kv_cache_config)
-        assert offloading_config.worker_kv_bytes_per_block == largest
+        return FSOffloadingSpec(offloading_config).file_mapper
+
+    scheduler_mapper = file_mapper(scheduler_config, rank=0)
+    rank_mappers = [
+        file_mapper(stage_configs[rank // tensor_parallel_size], rank)
+        for rank in range(tensor_parallel_size * pipeline_parallel_size)
+    ]
+    for key in [make_offload_key(h, g) for h in (b"a", b"b") for g in (0, 1)]:
+        assert [
+            scheduler_mapper.get_file_names([key], rank)[0]
+            for rank in scheduler_mapper.ranks
+        ] == [rank_mapper.get_file_name(key) for rank_mapper in rank_mappers]
 
 
 def test_offloading_skips_scratch_group():
@@ -521,12 +577,19 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
-def test_sync_load_budget_must_not_be_negative():
+@pytest.mark.parametrize(
+    "budget,match",
+    [
+        (-1, r"sync_load_budget_bytes \(-1\)"),
+        ("1GiB", "sync_load_budget_bytes must be an integer, got '1GiB'"),
+    ],
+)
+def test_invalid_sync_load_budget_is_rejected(budget, match):
     kv_cache_config = as_single_stage(_make_kv_cache_config())
-    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": budget})
     offloading_config = build_offloading_config(config, kv_cache_config)
 
-    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+    with pytest.raises(ValueError, match=match):
         SchedulerOffloadConfig.from_spec(
             MockOffloadingSpec(offloading_config), config, kv_cache_config
         )
@@ -1258,6 +1321,59 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
             [_uniform_group(_mla_spec(head_size=576), _mla_spec(tokens_per_state=2))],
             False,
             id="uniform-uncertifiable-inner",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                    state_content_bytes=4 * 128 * 4,
+                )
+            ),
+            False,
+            id="split-kv-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                )
+            ),
+            False,
+            id="custom-num-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    state_content_bytes=2 * 128 * 4,
+                )
+            ),
+            False,
+            id="custom-state-content-bytes",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=192,
+                    head_size_v=128,
+                    dtype=torch.float32,
+                )
+            ),
+            False,
+            id="asymmetric-kv-head-size",
         ),
     ],
 )
