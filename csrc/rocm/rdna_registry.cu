@@ -41,7 +41,7 @@ rdna::LaunchFn* rdna::decode_launchers(Arch arch) {
 
 rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeBatchConfigs)] = {};
-  static LaunchFn gfx1100[std::size(kGfx1151DecodeBatchConfigs)] = {};
+  static LaunchFn gfx1100[std::size(kGfx1100DecodeBatchConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeBatchConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeBatchConfigs)] = {};
   switch (arch) {
@@ -59,7 +59,7 @@ rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
 
 rdna::PrefillFn* rdna::prefill_launchers(Arch arch) {
   static PrefillFn gfx1151[std::size(kGfx1151PrefillConfigs)] = {};
-  static PrefillFn gfx1100[std::size(kGfx1151PrefillConfigs)] = {};
+  static PrefillFn gfx1100[std::size(kGfx1100PrefillConfigs)] = {};
   static PrefillFn gfx1150[std::size(kGfx1150PrefillConfigs)] = {};
   static PrefillFn gfx1201[std::size(kGfx1201PrefillConfigs)] = {};
   switch (arch) {

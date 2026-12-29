@@ -61,16 +61,16 @@ def _config_shapes(kind, shape_fields):
     [("decode", 7), ("decode_batch", 7), ("prefill", 6), ("prefill_batch", 5)],
 )
 def test_family_configs_cover_the_same_shapes(kind, shape_fields):
-    """gfx1150's and gfx1201's tables serve the shapes gfx1151's serve."""
+    """gfx1150's, gfx1201's and gfx1100's tables serve the shapes gfx1151's
+    serve."""
     shapes = _config_shapes(kind, shape_fields)
     assert shapes["Gfx1151"]
-    assert shapes["Gfx1151"] == shapes["Gfx1150"] == shapes["Gfx1201"]
-
-
-def test_gfx1100_decode_configs_cover_the_same_shapes():
-    """gfx1100's decode table serves the shapes gfx1151's serves."""
-    shapes = _config_shapes("decode", 7)
-    assert shapes["Gfx1151"] and shapes["Gfx1151"] == shapes["Gfx1100"]
+    assert (
+        shapes["Gfx1151"]
+        == shapes["Gfx1150"]
+        == shapes["Gfx1201"]
+        == shapes["Gfx1100"]
+    )
 
 
 def _built(dtype=torch.float16, batch=0, **want):
