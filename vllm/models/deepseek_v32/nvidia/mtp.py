@@ -35,12 +35,12 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
-from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import (
@@ -107,7 +107,7 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
         # Fused zero pos-0 + enorm(embeds) + hnorm(prev) + cat -> [N, 2H]. With a
         # replicated table the caller passes ``embed_table`` so the embedding
         # lookup is folded in too (fused_embed_eh_norm); otherwise the embeds are
-        # precomputed and go through the model-local fused_eh_norm.
+        # precomputed and go through fused_eh_norm.
         if embed_table is not None:
             eh_input = fused_embed_eh_norm(
                 positions,

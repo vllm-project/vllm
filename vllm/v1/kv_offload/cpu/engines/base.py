@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contract for a copy mechanism used by the CPU offload worker.
 
-A mechanism (torch, plus the NIXL prototype in `engines/nixl.py`) implements
+A mechanism (torch, plus the NIXL mechanism in `engines/nixl/`) implements
 `CopyEngine` and returns `CopyStream` objects. Neither type exposes
 stream/event primitives, so a thread- or RDMA-based mechanism fits the same
 contract. Platform details -- memory registration, capabilities, and the
@@ -14,6 +14,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+
+class CopyShutdownError(Exception):
+    """A copy mechanism could not quiesce; its memory must stay alive."""
 
 
 @dataclass(slots=True)
@@ -107,8 +111,8 @@ class CopyStream(ABC):
         """
 
     @abstractmethod
-    def elapsed_seconds(self) -> float:
-        """Duration of a completed transfer.
+    def elapsed_seconds(self) -> float | None:
+        """Duration of a completed transfer, or None if it is not timed.
 
         Raises:
             RuntimeError: The transfer failed.
@@ -133,3 +137,6 @@ class CopyEngine(ABC):
     @abstractmethod
     def new_batch(self, num_ops: int) -> CopyBatch:
         """Allocate descriptor storage for at least `num_ops` copies."""
+
+    def close(self) -> None:  # noqa: B027 (optional by design)
+        """Release this engine's transport resources."""

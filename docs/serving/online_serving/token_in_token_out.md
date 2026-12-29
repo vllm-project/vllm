@@ -150,7 +150,7 @@ The final output of every choice carries `weight_versions`, the label of the wei
 A request can carry media in two ways, and can use both at once:
 
 - `content_parts`: raw media (`image_url`, `audio_url` or `video_url`, each with an optional `uuid`). `token_ids` holds one placeholder token per item, and the server expands it.
-- `features`: items whose placeholders are already expanded in `token_ids`, at the ranges given in `mm_placeholders`. Pass the processed tensors in `kwargs_data`, or omit them to look the items up in the processor cache by `mm_hashes`.
+- `features`: items whose placeholders are already expanded in `token_ids`, at the ranges given in `mm_placeholders`. Pass the processed tensors in `kwargs_data`, or omit them to look the items up in the processor cache by `mm_hashes`. Each item in `mm_hashes` must have a nonempty string identifier.
 
 When both are set, every `content_parts` placeholder must come after the last `features` range. Only the tokens after that range are processed, so the expanded runs before it are left as they are. Models that insert media at the start of the prompt (such as PaliGemma, BLIP-2 and Molmo) would place a new item right after that range without an error, so don't combine the two fields for them.
 
@@ -283,4 +283,12 @@ Set `--remote-generation-url` to the worker’s gRPC address. This requires `--m
 vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
 ```
 
+Chat requests can include images. The frontend fetches each image and works out how many tokens it takes from its size, and the worker preprocesses it, so use the same `--mm-processor-kwargs` on both sides. Video, audio, and images of a model whose image tokens depend on more than the image size return a 400.
+
+The frontend passes [`X-data-parallel-rank`](#targeting-a-data-parallel-rank-x-data-parallel-rank) on to the worker, which routes by it and rejects a rank that none of its engines has.
+
 The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker matches stop strings with its own tokenizer and checks them against its own `VLLM_MAX_STOP_STRINGS`, so use the same tokenizer and the same `VLLM_MAX_STOP_STRINGS` on both sides. With a different tokenizer, the frontend may not find a match the worker stopped on, and the stop string stays in the text. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request. The frontend reads this from the worker's `vllm.Control` service whenever the worker turns serving, and matches stop strings itself if that read fails. Where that service is not reachable, for example behind a gateway that routes only `vllm.Inference`, the frontend assumes a tokenizer, so a worker without one returns an error for stop strings; route `vllm.Control` to such workers.
+
+An error that the worker's engine reports reaches the client as it would from a local engine. Any other worker error reaches the client with the worker's own message: a request the worker rejects as invalid gets a 400 with the message it would get locally, a request it cannot take now gets a 503, and any other failure, such as a lost connection, gets a 500 whose message reads `remote error: <gRPC code>: <worker message>` after the frontend's context. As with local errors, the frontend strips memory addresses, traceback frames and file paths from the message it sends, the same as the Python server. The frontend's log keeps the original message: it always logs a failure mid-stream, and logs other errors with `--log-error-stack`.
+
+For custom sampling arguments, send `vllm_xargs` in the OpenAI-compatible completion request, for example `"vllm_xargs": {"example_extension": "blue"}`. In a direct gRPC request, set `GenerateRequest.extra_args_json` to the JSON text `{"example_extension":"blue"}`.

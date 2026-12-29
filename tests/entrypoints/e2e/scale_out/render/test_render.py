@@ -3,6 +3,7 @@
 
 """Tests for the /render endpoints that expose prompt preprocessing."""
 
+import json
 from http import HTTPStatus
 
 import httpx
@@ -106,6 +107,47 @@ async def test_responses_render_basic(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", [None, "other", "search"])
+async def test_responses_render_references_only_template_tools(client, tool_name):
+    search = {
+        "type": "function",
+        "name": "search",
+        "defer_loading": True,
+        "parameters": {"type": "object", "properties": {}},
+    }
+    tools = [{"type": "function", "function": {"name": tool_name}}] if tool_name else []
+    template = (
+        "{% for message in messages if message.role == 'tool' %}"
+        "{% if message.content is string %}{{ message.content }}{% else %}"
+        "{% for part in message.content %}"
+        "{{ part.name if part.type == 'tool_reference' else part.text }}"
+        "{% endfor %}{% endif %}{% endfor %}"
+    )
+    response = await client.post(
+        "/v1/responses/render",
+        json={
+            "model": MODEL_NAME,
+            "input": [
+                {"type": "tool_search_call", "call_id": "c1", "arguments": {}},
+                {"type": "tool_search_output", "call_id": "c1", "tools": [search]},
+            ],
+            "tools": [{"type": "tool_search", "execution": "client"}, search],
+            "chat_template_kwargs": {"chat_template": template, "tools": tools},
+        },
+    )
+    assert response.status_code == 200
+    prompt = get_tokenizer(MODEL_NAME).decode(
+        response.json()["token_ids"], skip_special_tokens=True
+    )
+    if tool_name == "search":
+        assert prompt == "search"
+    else:
+        schema = json.loads(prompt)
+        assert schema["name"] == "search"
+        assert schema["parameters"] == search["parameters"]
+
+
+@pytest.mark.asyncio
 async def test_responses_render_input_list_reports_only_first_invalid_item(client):
     invalid_item = {"type": "message", "role": "user"}
     first = await client.post(
@@ -196,6 +238,21 @@ async def test_completion_render_basic(client):
     assert len(first_prompt["token_ids"]) > 0
     assert first_prompt["model"] == MODEL_NAME
     assert first_prompt["request_id"].startswith("cmpl-")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [[9999999], [1, 9999999]])
+async def test_completion_render_rejects_out_of_vocab_token_ids(client, prompt):
+    """User-visible /v1/completions/render must reject out-of-vocab token ids."""
+    response = await client.post(
+        "/v1/completions/render",
+        json={"model": MODEL_NAME, "prompt": prompt},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert "out of vocabulary" in error["message"]
 
 
 @pytest.mark.asyncio
@@ -489,16 +546,18 @@ async def test_completion_render_keeps_default_max_tokens(client, max_tokens):
 
 
 @pytest.mark.asyncio
-async def test_completion_render_emits_token_offsets(client):
-    """With return_token_offsets, /v1/completions/render returns per-token
-    (start, end) char offsets aligned with token_ids."""
-    prompt = "Hello, world."
+@pytest.mark.parametrize("return_token_offsets", [False, True])
+async def test_completion_render_emits_token_offsets(client, return_token_offsets):
+    """Echo source offsets are exposed only when explicitly requested."""
+    prompt = "É world."
     response = await client.post(
         "/v1/completions/render",
         json={
             "model": MODEL_NAME,
             "prompt": prompt,
-            "return_token_offsets": True,
+            "echo": True,
+            "logprobs": 0,
+            "return_token_offsets": return_token_offsets,
         },
     )
 
@@ -506,6 +565,9 @@ async def test_completion_render_emits_token_offsets(client):
     data = response.json()
     assert isinstance(data, list)
     offsets = data[0]["token_offsets"]
+    if not return_token_offsets:
+        assert offsets is None
+        return
     assert offsets is not None
     assert len(offsets) == len(data[0]["token_ids"])
     for start, end in offsets:

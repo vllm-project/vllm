@@ -63,8 +63,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import (
     LoaderFunction,
-    composed_weight_loader,
     default_weight_loader,
+    transformed_weight_loader,
 )
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MLAAttention
 from vllm.model_executor.utils import set_weight_attrs
@@ -82,7 +82,7 @@ from .utils import (
 
 
 def _scaled_weight_loader(scale: float) -> LoaderFunction:
-    return composed_weight_loader(default_weight_loader, lambda x: x * scale)
+    return transformed_weight_loader(default_weight_loader, lambda x: x * scale)
 
 
 def scale_mla_lora_norms_on_load(self_attn: nn.Module, config) -> None:

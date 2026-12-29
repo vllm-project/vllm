@@ -191,3 +191,20 @@ def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype):
     torch.testing.assert_close(
         output, _synchronous(moe, routed, shared), atol=0, rtol=0
     )
+
+
+def test_split_finish_never_returns_its_input(group):
+    """With TP 1 the shared output is not reduced, so the split finish must
+    copy it: a custom op may not return its input's memory."""
+    moe = _moe(torch.bfloat16)
+    routed, shared = _inputs(moe)
+    dispatch = moe.begin_staged(routed)
+    projection = shared * 0.5
+    dispatch = moe.receive_staged(dispatch, (projection,))
+    combine = moe.run_staged_experts(dispatch, projection)
+    shared_output = moe.shared_experts(shared)
+
+    outputs = moe.experts.finish_staged_split(combine, shared, shared_output)
+
+    memory = shared_output.untyped_storage().data_ptr()
+    assert all(out.untyped_storage().data_ptr() != memory for out in outputs)

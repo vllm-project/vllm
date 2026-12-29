@@ -920,11 +920,6 @@ def release_tmem(tmem, columns: cutlass.Constexpr[int], warp, owner):
 
 
 @asm()
-def require_zero_tmem(address):
-    return "{ .reg .pred p; setp.ne.u32 p,$0,0; @p trap; }", "r", (Uint32(address),)
-
-
-@asm()
 def load_tmem(address, count=1):
     """`count` FP32 TMEM columns of this lane, waiting for the load."""
     registers = ",".join(f"${i}" for i in range(count))

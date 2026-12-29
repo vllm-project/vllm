@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
+
 _RESERVED_BACKEND_PARAM_KEYS = frozenset(
     {
         "bucket",
@@ -23,14 +25,6 @@ _RESERVED_BACKEND_PARAM_KEYS = frozenset(
 _INFINIA_RESERVED_BACKEND_PARAM_KEYS = frozenset(
     {"cluster", "tenant", "subtenant", "dataset", "num_threads"}
 )
-
-
-def _to_nixl_param(value: Any) -> str:
-    if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, str) and value.lower() in ("true", "false"):
-        return value.lower()
-    return str(value)
 
 
 @dataclass(slots=True)
@@ -89,7 +83,7 @@ class ObjStoreConfig:
             )
 
         params.update(
-            {key: _to_nixl_param(value) for key, value in self.backend_params.items()}
+            {key: to_nixl_param(value) for key, value in self.backend_params.items()}
         )
         return params
 
@@ -175,6 +169,6 @@ class InfiniaStoreConfig:
             )
 
         params.update(
-            {key: _to_nixl_param(value) for key, value in self.backend_params.items()}
+            {key: to_nixl_param(value) for key, value in self.backend_params.items()}
         )
         return params
