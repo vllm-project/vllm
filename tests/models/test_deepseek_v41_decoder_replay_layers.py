@@ -101,6 +101,35 @@ def test_run_gathers_states():
     assert outputs[0][1:173].abs().sum() == 0
 
 
+def test_parts_run_in_order_under_their_contexts():
+    """A replay batch with parts: each part's rows run under its own forward
+    context, in order, and the outputs land on the batch's rows."""
+    seen = []
+
+    def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
+        seen.append((get_forward_context().attn_metadata, hidden_states.clone()))
+        return residual, pre_mix
+
+    layers = DecoderReplayLayers(WINDOW, run_layers, MagicMock(), set(), "swa")
+    states = _states(NUM_TOKENS)
+    hidden, residual = states[0], states[-1]
+    # the last part starts over rows that the part before it ran
+    spans = [(0, 100), (100, 200), (129, 229)]
+    _set_replay_batch(layers, REPLAY_ROWS, {})
+    layers.replay_batch.parts = lambda: (
+        (lo, hi, _context(i)) for i, (lo, hi) in enumerate(spans)
+    )
+    with override_forward_context(_context(object())):
+        outputs = layers(*states)
+
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    assert [metadata for metadata, _ in seen] == [0, 1, 2]
+    for (lo, hi), (_, part_hidden) in zip(spans, seen):
+        assert torch.equal(part_hidden, hidden[rows[lo:hi]])
+    assert torch.equal(outputs[0][rows], residual[rows])
+    assert outputs[0][1:173].abs().sum() == 0
+
+
 def test_no_replay_batch_runs_the_whole_batch():
     seen = {}
 
