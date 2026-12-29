@@ -57,6 +57,16 @@ class SpeculatorConfig:
     prefer_dense_token_history: ClassVar[bool] = False
     # Proposes draft tokens (unlike e.g. hidden state extraction).
     proposes_draft_tokens: ClassVar[bool] = True
+    supports_adaptive_verification: ClassVar[bool] = False
+    # Whether `propose(..., num_speculative_tokens=0)` genuinely bypasses
+    # drafting (or runs only lightweight context KV maintenance). Subclasses
+    # must opt in explicitly on their own class (`allow_skip_drafts`).
+    supports_skip_drafts: ClassVar[bool] = False
+
+    @classmethod
+    def allow_skip_drafts(cls) -> bool:
+        return bool(cls.__dict__.get("supports_skip_drafts", False))
+
     adaptive_verification_uses_draft_logits: ClassVar[bool] = True
     # Generates all draft tokens in one forward pass (e.g. DFlash).
     parallel_drafting: ClassVar[bool] = False

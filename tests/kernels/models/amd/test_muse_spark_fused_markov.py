@@ -115,6 +115,7 @@ def _speculator(temp, seed, greedy=False, fp64=False, exact=False):
     base = torch.randn(MAX_REQS * N_SPEC, VOCAB, generator=g, device=dev) * 16
     s = DSparkSpeculator.__new__(DSparkSpeculator)
     s.model = _Model(w1, w2, base.to(bf16))
+    s._output_logit_transform = s.model.apply_output_logit_transform
     s.num_speculative_steps = N_SPEC
     s._draft_topk = None
     s._fuse_markov_bias = False

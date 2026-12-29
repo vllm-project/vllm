@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import graph_capture
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import (
     build_attn_metadata,
@@ -17,6 +18,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     AttentionState,
     BatchExecutionDescriptor,
     CudaGraphManager,
+    capture_pool,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.utils import AttentionGroup
@@ -75,6 +77,81 @@ def _prepare_dflash_inputs_to_capture(
 class DFlashCudaGraphManager(CudaGraphManager):
     """DFlash CudaGraphManager for the parallel-drafting query forward,
     building its own attention metadata from scratch."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Optional lightweight head graphs owned alongside the shared backbone
+        # graphs so profiling teardown, elastic EP release, and shutdown drop
+        # every graph in the pool together.
+        self.tree_head_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.chain_head_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+
+    def clear_head_graphs(self) -> None:
+        self.tree_head_graphs.clear()
+        self.chain_head_graphs.clear()
+
+    def release_graphs(self) -> None:
+        self.clear_head_graphs()
+        super().release_graphs()
+
+    def _capture_single_head(
+        self,
+        fn: Callable[[int], None],
+        num_reqs: int,
+        cap_stream: torch.cuda.Stream,
+    ) -> torch.cuda.CUDAGraph:
+        graph = torch.cuda.CUDAGraph()
+        with (
+            capture_pool(self.pool, self.vllm_config) as pool,
+            torch.cuda.graph(graph, pool, stream=cap_stream),
+        ):
+            fn(num_reqs)
+        return graph
+
+    def capture_head_graphs(
+        self,
+        req_buckets: list[int],
+        run_tree_fn: Callable[[int], None],
+        run_chain_fn: Callable[[int], None],
+    ) -> None:
+        """Warm up and capture lightweight TREE and CHAIN head subgraphs on
+        this manager's stream and memory pool so graph-manager subclasses can
+        wrap both warmup and capture in their own graph/communicator context."""
+        self.clear_head_graphs()
+        if not req_buckets:
+            return
+        # Warm up both heads eagerly at the largest and smallest request
+        # buckets so kernels and GEMM workspaces initialize outside capture.
+        max_reqs = max(req_buckets)
+        min_reqs = min(req_buckets)
+        run_tree_fn(max_reqs)
+        run_chain_fn(max_reqs)
+        if min_reqs != max_reqs:
+            run_tree_fn(min_reqs)
+            run_chain_fn(min_reqs)
+        torch.accelerator.synchronize()
+
+        new_tree: dict[int, torch.cuda.CUDAGraph] = {}
+        new_chain: dict[int, torch.cuda.CUDAGraph] = {}
+        with graph_capture(self.device, self.capture_stream) as context:
+            cap_stream = context.stream
+            for num_reqs in req_buckets:
+                new_tree[num_reqs] = self._capture_single_head(
+                    run_tree_fn, num_reqs, cap_stream
+                )
+                new_chain[num_reqs] = self._capture_single_head(
+                    run_chain_fn, num_reqs, cap_stream
+                )
+        self.tree_head_graphs = new_tree
+        self.chain_head_graphs = new_chain
+
+    def replay_head_graph(self, is_chain: bool, num_graph_reqs: int) -> bool:
+        """Replay a captured head subgraph if present; return True if replayed."""
+        graphs = self.chain_head_graphs if is_chain else self.tree_head_graphs
+        if (g := graphs.get(num_graph_reqs)) is not None:
+            g.replay()
+            return True
+        return False
 
     def capture(
         self,

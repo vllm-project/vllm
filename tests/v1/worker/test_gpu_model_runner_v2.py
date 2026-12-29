@@ -68,6 +68,8 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        adaptive_verification=None,
+        spec_tree_inputs=None,
     )
     runner.gather_batch_req_state.return_value = (
         SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
@@ -96,6 +98,9 @@ def _build_dummy_batch(
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
+        adaptive_verification=None,
+        spec_tree_inputs=None,
+        _dummy_opts=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
         input_buffers=InputBuffers(
@@ -351,6 +356,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.cp_interleave = 1
     runner.cache_config = SimpleNamespace(enable_prefix_caching=True)
     parallel_config = SimpleNamespace(
+        data_parallel_size=1,
         decode_context_parallel_size=1,
         max_dcp_size=1,
         cp_kv_cache_interleave_size=1,
@@ -366,6 +372,8 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
         num_new_sampled_tokens_per_step=1,
     )
     runner.speculator = None
+    runner.spec_tree_inputs = None
+    runner.sampler = None
     runner.batch_sharder = None
     runner.req_states = []
     runner.input_buffers = SimpleNamespace(query_start_loc=None)
@@ -561,13 +569,15 @@ def _make_capture_runner(
     runner.lora_config = None
     monkeypatch.setattr(runner, "maybe_setup_dummy_loras", _no_dummy_loras)
     runner.speculator = None
+    runner.spec_tree_inputs = None
     runner.adaptive_verification = None
+    runner.extensible_kv_cache = None
     runner.model = None
     runner.input_buffers = object()
     runner.pcp_manager = None
     runner.intermediate_tensors = None
     runner.pp_handler = None
-    runner.block_tables = object()
+    runner.block_tables = SimpleNamespace(block_sizes=[16])
     runner.attn_groups = object()
     runner.kv_cache_config = object()
     runner.use_aux_hidden_state_outputs = False
@@ -652,14 +662,25 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     from the KV cache. The memory-profiling pass skips them entirely: it runs
     on a throwaway KV cache and the real capture recalibrates."""
     runner = _make_capture_runner(monkeypatch, captured=True)
+    runner.kv_cache_config = SimpleNamespace(num_blocks=16, kv_cache_groups=())
+    runner.max_model_len = 2048
+    runner.max_num_reqs = 8
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.speculative_config = None
     monkeypatch.setattr(
         runner.cudagraph_manager, "captured_token_counts", lambda: [1, 2], raising=False
     )
     runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
-        batches_to_profile=lambda sizes: [{"num_tokens": n} for n in sizes],
-        set_initial_cost_curves=curves.append,
+        num_speculative_steps=0,
+        num_bonus_tokens=1,
+        supports_skip_drafts=False,
+        batches_to_profile=lambda sizes, **kwargs: [
+            {"num_tokens": n, "num_reqs": n, "context_len": 0} for n in sizes
+        ],
+        set_initial_cost_curves=lambda timings, **kwargs: curves.append(timings),
     )
     total, cached = 16 << 30, [0]
 
@@ -1143,3 +1164,44 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             )
             assert cached_positions.tolist() == positions.tolist()
             assert torch.equal(cached, hidden)
+
+
+def test_kv_block_zeroer_scope_target_only_serving_vs_draft_probe_cleanup(monkeypatch):
+    """Serving-step zeroer stays target-only; AV probe cleanup also zeroes draft KV."""
+    captured: list[tuple[list[object], list[int]]] = []
+
+    class _FakeZeroer:
+        def __init__(self, device, *, attn_groups_iter, **kwargs):
+            self.groups = list(attn_groups_iter)
+            self.zeroed: list[int] = []
+            captured.append((self.groups, self.zeroed))
+
+        def zero_block_ids(self, block_ids):
+            self.zeroed.extend(block_ids)
+
+    monkeypatch.setattr(model_runner_module, "KVBlockZeroer", _FakeZeroer)
+
+    target_group = object()
+    draft_group = object()
+    runner = object.__new__(GPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.attn_groups = [[target_group]]
+    runner.kernel_block_sizes = [16]
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.kv_cache_config = SimpleNamespace(num_blocks=8)
+    runner.extensible_kv_cache = None
+    runner.kv_block_zeroer = None
+    spec = Mock(spec=model_runner_module.DraftModelSpeculator)
+    spec.attn_groups = [[draft_group]]
+    runner.speculator = spec
+
+    runner._init_kv_zero_meta()
+    assert len(captured) == 1
+    assert captured[0][0] == [target_group]
+    serving_zeroer = runner.kv_block_zeroer
+
+    runner._zero_probe_blocks(1, 3, ranges={1: 3})
+    assert len(captured) == 2
+    assert captured[1][0] == [target_group, draft_group]
+    assert captured[1][1] == [1, 2]
+    assert runner.kv_block_zeroer is serving_zeroer

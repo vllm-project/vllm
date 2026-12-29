@@ -114,6 +114,7 @@ def _speculator(
     base = torch.randn(MAX_REQS * N_SPEC, VOCAB, generator=g, device=device) * 3
     s = DSparkSpeculator.__new__(DSparkSpeculator)
     s.model = _DraftModel(w1, w2, base.to(bf16), quant_method, padding_size)
+    s._output_logit_transform = s.model.apply_output_logit_transform
     s.num_speculative_steps = N_SPEC
     s.max_num_reqs = MAX_REQS
     s._draft_topk = None
