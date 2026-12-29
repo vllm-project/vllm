@@ -449,6 +449,10 @@ class EngineCoreRequestType(enum.Enum):
     FT_PAUSE = b"\x06"
     # DP coordinator -> engines: drain shutdown of the whole DP group.
     DP_SHUTDOWN = b"\x07"
+    # DP coordinator -> engines: coordinator liveness.
+    DP_HEARTBEAT = b"\x08"
+    # DP coordinator -> engines: a DP rank stopped responding.
+    DP_PEER_LOST = b"\x09"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):
