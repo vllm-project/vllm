@@ -206,9 +206,11 @@ class CheckpointingMambaLayer(MambaBase):
         checkpoint_alignment: int | None,
         *,
         requires_grid: bool = False,
+        uses_flashinfer_kda_checkpoints: bool = False,
     ):
         self.checkpoint_alignment = checkpoint_alignment
         self.requires_grid_checkpoint_alignment = requires_grid
+        self.uses_flashinfer_kda_checkpoints = uses_flashinfer_kda_checkpoints
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return self.checkpoint_alignment
@@ -221,13 +223,20 @@ class CheckpointingMambaLayer(MambaBase):
 
 
 def register_mamba_layers(
-    vllm_config: VllmConfig, layer_names: list[str], checkpoint_alignment: int | None
+    vllm_config: VllmConfig,
+    layer_names: list[str],
+    checkpoint_alignment: int | None,
+    *,
+    uses_flashinfer_kda_checkpoints: bool = False,
 ) -> None:
     """Register stand-in Mamba layers for builders that read their prefill
     checkpoint alignment from their group's layers."""
     forward_context = vllm_config.compilation_config.static_forward_context
     for name in layer_names:
-        forward_context[name] = CheckpointingMambaLayer(checkpoint_alignment)
+        forward_context[name] = CheckpointingMambaLayer(
+            checkpoint_alignment,
+            uses_flashinfer_kda_checkpoints=uses_flashinfer_kda_checkpoints,
+        )
 
 
 def create_vllm_config(

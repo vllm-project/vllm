@@ -859,6 +859,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
         elif self.kda_prefill_backend == "flashinfer":
             assert self.gate_lower_bound is not None
+            self.uses_flashinfer_kda_checkpoints = True
             T = vllm_config.scheduler_config.max_num_batched_tokens
             N = vllm_config.scheduler_config.max_num_seqs
             H, D = self.local_num_heads, self.head_dim
