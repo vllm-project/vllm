@@ -134,11 +134,12 @@ not pin them for the request. A `cpu.retain` action carried by the request is
 granted only when that request finishes, so it does not protect chunks during
 the lead time. Only an already-live `cpu.retain` lease moves them to the back
 of the eviction order under the built-in LRU and ARC policies; retention is
-best-effort. As a practical starting point, keep the lead time at or below half
-of the 5th percentile of
-`vllm:kv_offload_cpu_chunk_lifetime_seconds{reason="eviction"}`, sampled before
-enabling hints. The right value is workload-dependent: a hint sent too far
-ahead can be evicted before its request arrives and then be read twice.
+best-effort. The
+`vllm:kv_offload_cpu_chunk_lifetime_seconds{reason="eviction"}` metric is a
+useful lower-tail reference: compare its 5th percentile with the lead time and
+validate the hit rate on the target workload. Sample it over your busiest hours
+before enabling hints. The right value is workload-dependent: a hint sent too
+far ahead can be evicted before its request arrives and then be read twice.
 
 !!! warning
     Prefetch hints are experimental and subject to change.
