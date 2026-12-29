@@ -141,6 +141,8 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
+    _frozen_encoder = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -172,6 +174,9 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
+        self._frozen_encoder = (
+            vllm_config.ec_manager_config.encoder_weight_version is not None
+        )
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -1014,7 +1019,11 @@ class EngineCore:
             raise RuntimeError("Failed to reset the KV connector cache.")
         if reset_mm_cache:
             self.reset_mm_cache()
-        self.reset_encoder_cache()
+        if (
+            not self._frozen_encoder
+            or self._checkpoint_state == CheckpointState.PREPARING
+        ):
+            self.reset_encoder_cache()
 
     def _finish_pause(
         self, clear_cache: bool, reset_connector: bool, reset_mm_cache: bool
@@ -1156,8 +1165,15 @@ class EngineCore:
 
         # Level 1+: Delegate to executor for GPU memory management
         model_executor = self.model_executor
+
+        def sleep_executor():
+            # Device allocations may be discarded even for a frozen encoder.
+            if self._frozen_encoder:
+                self.reset_encoder_cache()
+            return model_executor.sleep(level)
+
         if pause_future is None:
-            model_executor.sleep(level)
+            sleep_executor()
             return None
 
         future = Future[Any]()
@@ -1165,7 +1181,7 @@ class EngineCore:
         def pause_complete(f: Future):
             try:
                 f.result()  # propagate any exception
-                future.set_result(model_executor.sleep(level))
+                future.set_result(sleep_executor())
             except Exception as e:
                 future.set_exception(e)
 
@@ -1222,6 +1238,8 @@ class EngineCore:
                 "release_kv_cache_memory() requires all executor memory to be resident"
             )
         self._reset_caches(reset_connector=reset_connector)
+        if self._frozen_encoder:
+            self.reset_encoder_cache()
         self.model_executor.discard(("kv_cache",))
 
     def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
@@ -1285,13 +1303,21 @@ class EngineCore:
             "finish_weight_update",
         ):
             self._prepare_encoder_cache_update(None)
+            if (
+                method == "start_weight_update"
+                and self._frozen_encoder
+                and not self._kv_cache_reclaimable
+                and not self.reset_prefix_cache(reset_connector=True)
+            ):
+                raise RuntimeError("Failed to reset the KV cache before weight update.")
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def _prepare_encoder_cache_update(
         self, weight_version: str | None
     ) -> Callable[[str], None] | None:
         connector = self.scheduler.get_ec_connector()
-        if connector is None or connector.select_weight_version is None:
+        select = connector.select_weight_version if connector is not None else None
+        if select is None and not self._frozen_encoder:
             return None
         if weight_version is not None and (
             not isinstance(weight_version, str) or not weight_version.strip()
@@ -1311,11 +1337,13 @@ class EngineCore:
                 "Changing the encoder cache weight version requires all requests "
                 "to finish or be aborted first"
             )
+        if self._frozen_encoder:
+            return None
         self.reset_encoder_cache()
-        return connector.select_weight_version
+        return select
 
     def finish_weight_update(self, weight_version: str | None) -> None:
-        # Keep the cache private if workers fail or no version is supplied.
+        # Checkpoint-scoped files stay private until a version is committed.
         select = self._prepare_encoder_cache_update(weight_version)
         self.model_executor.collective_rpc("finish_weight_update")
         if weight_version is not None:

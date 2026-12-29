@@ -962,12 +962,17 @@ def test_weight_version_reuses_files_across_restart_and_reset(
     assert indexed_scheduler.select_weight_version is None
     indexed_scheduler.shutdown()
     tier = config.ec_transfer_config.ec_connector_extra_config["secondary_tiers"][0]
-    key = "encoder_weight_version" if frozen else "initial_weight_version"
-    tier[key] = "run-a/42" if frozen else "run-a/41"
+    if frozen:
+        config.ec_manager_config.encoder_weight_version = "run-a/42"
+    else:
+        tier["initial_weight_version"] = "run-a/41"
     writer = ECTieringScheduler(config)
-    writer.reset()
-    assert writer.select_weight_version is not None
-    writer.select_weight_version("run-a/42")
+    if frozen:
+        assert writer.select_weight_version is None
+    else:
+        writer.reset()
+        assert writer.select_weight_version is not None
+        writer.select_weight_version("run-a/42")
     entry = writer._primary.alloc("saved", 2, (2, 32))
     for view in writer._primary.block_views(entry.block_ids):
         view[:] = b"x" * len(view)
@@ -979,7 +984,8 @@ def test_weight_version_reuses_files_across_restart_and_reset(
     writer._tiering_manager.poll()
     writer.shutdown()
 
-    tier[key] = "run-a/42"
+    if not frozen:
+        tier["initial_weight_version"] = "run-a/42"
     reader = ECTieringScheduler(config)
 
     def check(expected_hit):
@@ -996,23 +1002,22 @@ def test_weight_version_reuses_files_across_restart_and_reset(
         check(True)
         reader.reset()
         check(False)
-        reader.reset()
-        assert reader.select_weight_version is not None
-        reader.select_weight_version("run-b/42")
-        check(frozen)
-        reader.reset()
-        reader.select_weight_version("run-a/42")
-        check(True)
+        if not frozen:
+            reader.reset()
+            assert reader.select_weight_version is not None
+            reader.select_weight_version("run-b/42")
+            check(False)
+            reader.reset()
+            reader.select_weight_version("run-a/42")
+            check(True)
     finally:
         reader.shutdown()
 
     if frozen:
-        for field, version in (
-            ("encoder_weight_version", "different"),
-            ("initial_weight_version", "run-a/42"),
-        ):
-            tier.pop(key, None)
-            tier[field] = version
+        for version in ("different", None):
+            config.ec_manager_config.encoder_weight_version = version
+            if version is None:
+                tier["initial_weight_version"] = "run-a/42"
             reader = ECTieringScheduler(config)
             try:
                 check(False)

@@ -243,43 +243,49 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 
-## Sharing filesystem encoder cache entries across weight updates
+## Reusing encoder outputs across weight updates
 
-With `ECTieringConnector` and a filesystem tier, set
-`initial_weight_version` in the `fs` entry of `ec_connector_extra_config.secondary_tiers`
-to the checkpoint ID loaded at startup, for example `"run-a/41"`. This opts into versioned
-sharing without changing the reported model version. Only enable this
-when each ID identifies immutable weights across all engines and restarts
-using the directory. A step number alone can collide across training runs.
+Pause generation with `mode="wait"` to drain requests or `mode="abort"` to
+abort them. Keep the engine paused until the update succeeds. On failure,
+recover the weights before resuming. vLLM does not roll back tensor updates.
 
-If training changes only the language model, you can set
-`encoder_weight_version` **instead of** `initial_weight_version`. Use an immutable
-ID for the entire frozen embedding path, including the encoder and projector.
-For example, with `encoder_weight_version="vision-a/3"`, committing model
-versions `run-a/41` and `run-a/42` selects the same filesystem entries. The
-model version still advances. Restart with a new encoder ID before changing
-any part of that path. vLLM does not verify the loaded tensors against the ID.
-The two modes use separate keys even for identical IDs.
+### Frozen encoder and projector
 
-Before changing weights on a serving engine, pause with `mode="wait"` to drain
-requests or `mode="abort"` to abort them. After loading the next checkpoint,
-call `finish_weight_update(weight_version="run-a/42")` before resuming.
-With sharing enabled, both this call and `update_weight_version("run-a/42")`
-clear local encoder state and select files for that version. Version IDs must
-contain a non-whitespace character. Cache selection requires an idle engine,
-including after `mode="keep"` if it retained requests. `update_weight_version()`
-does not load weights. Only select a version that matches the loaded weights.
+When only the language model changes, give the entire frozen embedding path
+an immutable ID at startup:
 
-For either mode, `finish_weight_update` checks for outstanding work and
-clears the local encoder cache before asking workers to finish. It selects
-shared files only after worker success with an explicit version. Omitting
-the version keeps the cache private and leaves the reported version unchanged.
-If a worker fails, keep generation paused and recover the weights before
-selecting a version. The operation does not roll back tensor updates.
+```bash
+--ec-manager-config '{"encoder_weight_version":"vision-a/3"}'
+```
 
-A manual reset switches this engine to private keys. Other engines can still
-read the previous files. Selecting the same checkpoint ID again can restore
-access until eviction. Use a new ID if those files must remain invalid.
+This works with the local GPU cache alone. With CPU or filesystem tiering,
+it also preserves the CPU entries and uses the encoder ID for shared files.
+A clearing pause still resets the KV cache. Resident encoder outputs survive
+the pause and LLM weight update, subject to normal eviction.
+
+Call `finish_weight_update()` after loading the new weights. Passing a model
+version is optional and only updates the reported model version. Omitting it
+leaves that version unchanged. Neither call changes the encoder ID.
+
+vLLM trusts the supplied ID. Restart with a new ID before changing the encoder,
+projector, or any other weights that affect embeddings. An explicit
+`reset_encoder_cache()` still invalidates local entries and switches the
+filesystem tier to private keys. LLM version updates cannot undo that reset.
+Sleep that discards device memory can also invalidate resident entries.
+
+### Encoder changes with the checkpoint
+
+Alternatively, with `ECTieringConnector`, set `initial_weight_version` in the
+`fs` entry of `ec_connector_extra_config.secondary_tiers` to the startup
+checkpoint ID, for example `"run-a/41"`. This option is mutually exclusive
+with `ec_manager_config.encoder_weight_version`. Use IDs that identify immutable
+checkpoints across all engines and restarts sharing the directory.
+
+After loading a checkpoint, `finish_weight_update(weight_version="run-a/42")`
+selects its files after worker success. Omitting the version leaves the cache
+private. Selecting a previously loaded checkpoint can restore access to its
+files until eviction. Only call `update_weight_version()` when the corresponding
+weights are already loaded. It changes cache selection without loading weights.
 
 ## Extending the System
 

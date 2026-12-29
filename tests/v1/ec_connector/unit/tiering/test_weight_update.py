@@ -76,3 +76,35 @@ def test_direct_worker_rpc_isolates_cache(core, method):
     engine, events = core
     engine.collective_rpc(method)
     assert events.mock_calls == [call.reset(), call.rpc(method, None, (), None)]
+
+
+@pytest.mark.parametrize("version", [None, "new"])
+@pytest.mark.parametrize("local_only", [True, False])
+def test_frozen_encoder_survives_llm_update(core, version, local_only):
+    engine, events = core
+    engine._frozen_encoder = True
+    engine._kv_cache_reclaimable = False
+    if local_only:
+        engine.scheduler.get_ec_connector.return_value = None
+    engine.collective_rpc("start_weight_update")
+    engine.scheduler.reset_prefix_cache.assert_called_once_with(False, True)
+    engine.finish_weight_update(version)
+    assert engine.get_weight_version() == (version or "old")
+    engine.set_weight_version("metadata")
+    assert engine.get_weight_version() == "metadata"
+    events.select.assert_not_called()
+    events.reset.assert_not_called()
+
+
+def test_frozen_encoder_requires_idle_engine_and_kv_reset(core):
+    engine, events = core
+    engine._frozen_encoder = True
+    engine._kv_cache_reclaimable = False
+    engine.scheduler.get_request_counts.return_value = (1, 0)
+    with pytest.raises(RuntimeError, match="requires all requests"):
+        engine.collective_rpc("start_weight_update")
+    engine.scheduler.get_request_counts.return_value = (0, 0)
+    engine.scheduler.reset_prefix_cache.return_value = False
+    with pytest.raises(RuntimeError, match="KV cache"):
+        engine.collective_rpc("start_weight_update")
+    events.rpc.assert_not_called()

@@ -249,21 +249,6 @@ def test_filesystem_tier_accepts_explicit_values(_vllm_config) -> None:
             r"initial_weight_version must be a non-empty string",
         ),
         (
-            [{"type": "fs", "root_dir": "/tmp/cache", "encoder_weight_version": " "}],
-            r"encoder_weight_version must be a non-empty string",
-        ),
-        (
-            [
-                {
-                    "type": "fs",
-                    "root_dir": "/tmp/cache",
-                    "initial_weight_version": "model",
-                    "encoder_weight_version": "encoder",
-                }
-            ],
-            r"mutually exclusive",
-        ),
-        (
             [
                 {
                     "type": "fs",
@@ -283,3 +268,17 @@ def test_invalid_secondary_tier_is_rejected(
         ECTieringConfig.from_vllm_config(
             _vllm_config({"secondary_tiers": secondary_tiers})
         )
+
+
+def test_frozen_encoder_version_config(_vllm_config):
+    from vllm.config.ec_manager_config import EncoderCacheManagerConfig
+
+    with pytest.raises(ValueError, match="encoder_weight_version"):
+        EncoderCacheManagerConfig(encoder_weight_version=" ")
+    tier = dict(
+        type="fs", root_dir="/tmp/cache", capacity_bytes=1, initial_weight_version="a"
+    )
+    config = _vllm_config({"secondary_tiers": [tier]})
+    config.ec_manager_config.encoder_weight_version = "vision"
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ECTieringConfig.from_vllm_config(config)

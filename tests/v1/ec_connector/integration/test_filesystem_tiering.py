@@ -397,3 +397,67 @@ def test_cache_reset_recomputes_after_weight_update(reset_case) -> None:
     [reference] = llm.generate(fresh, params, use_tqdm=False)
     assert reference.outputs[0].token_ids != first.outputs[0].token_ids
     assert repeated.outputs[0].token_ids == reference.outputs[0].token_ids
+
+
+@pytest.mark.parametrize("tiered", [False, True])
+def test_frozen_encoder_survives_unversioned_update(tmp_path, monkeypatch, tiered):
+    if not current_platform.is_cuda() or current_platform.device_count() < 1:
+        pytest.skip("Requires one CUDA GPU")
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    ec = ECTransferConfig(**json.loads(_ec_config(tmp_path))) if tiered else None
+    llm = LLM(
+        model=MODEL,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        distributed_executor_backend="uni",
+        ec_manager_config={"encoder_weight_version": "vision/1"},
+        ec_transfer_config=ec,
+        weight_transfer_config={"backend": "inproc", "allow_partial_updates": True},
+    )
+    prompt = {
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>Describe the image.",
+        "multi_modal_data": {"image": _image()},
+        "multi_modal_uuids": {"image": [_ITEM_UUID]},
+    }
+    params = SamplingParams(max_tokens=4, temperature=0)
+    llm.generate(prompt, params, use_tqdm=False)
+    engine = llm.llm_engine
+    client: Any = engine.engine_core
+    core = client.engine_core
+    deadline = time.monotonic() + 30
+    while core.scheduler.has_requests() or core.batch_queue or core.deferred_step:
+        if time.monotonic() >= deadline:
+            pytest.fail("Timed out draining encoder cache transfers")
+        engine.step()
+    cache = core.scheduler.encoder_cache_manager
+    keys = set(cache.cached)
+    assert keys
+    version = llm.get_weight_version()
+    llm.init_weight_transfer_engine({"init_info": {}})
+    try:
+        # Mirror the frontend half of AsyncLLM.pause_generation.
+        engine.renderer.clear_mm_cache()
+        core.pause_scheduler(mode="abort", clear_cache=True)
+        [weight] = llm.apply_model(
+            lambda m: (
+                m.language_model.model.layers[0].input_layernorm.weight.detach().clone()
+            )
+        )
+        llm.start_weight_update()
+        name = "model.language_model.layers.0.input_layernorm.weight"
+        llm.update_weights({"update_info": {"weights": [(name, weight * 1.015625)]}})
+        llm.finish_weight_update()
+        assert llm.get_weight_version() == version
+        assert set(cache.cached) == keys
+        llm.update_weight_version("llm/2")
+        assert set(cache.cached) == keys
+        core.resume_scheduler()
+        llm.generate(prompt, params, use_tqdm=False)
+        llm.reset_encoder_cache()
+        assert not cache.cached
+    finally:
+        llm.shutdown_weight_transfer_engine()
