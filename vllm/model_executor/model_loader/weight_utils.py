@@ -620,7 +620,7 @@ def get_safetensors_index_weights_by_file(
 
     A safetensors index assigns each tensor name to exactly one shard. Almost
     every checkpoint stores in each shard exactly the tensors the index assigns
-    to it, and for those this returns ``None`` so that all loader paths keep
+    to it, and for those this returns `None` so that all loader paths keep
     their current behavior, including the accelerated backends that cannot
     filter within a shard.
 

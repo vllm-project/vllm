@@ -112,8 +112,8 @@ def _write_index(tmp_path, weight_map: dict[str, str]) -> None:
 def _write_reused_shard_checkpoint(tmp_path) -> None:
     """A checkpoint whose second shard is reused from another model.
 
-    The index assigns ``main.weight`` to the first shard and ``ple.weight`` to
-    the second, but the second shard also stores a stale ``main.weight`` and an
+    The index assigns `main.weight` to the first shard and `ple.weight` to
+    the second, but the second shard also stores a stale `main.weight` and an
     entirely unindexed tensor.
     """
     main_shard = tmp_path / "model-00001-of-00002.safetensors"
