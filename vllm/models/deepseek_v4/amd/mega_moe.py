@@ -244,13 +244,18 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         self.swiglu_limit = swiglu_limit or 0.0
         from vllm.compilation.backends import model_tag
 
+        # The model tag is the only target/draft signal at construction: a
+        # speculative draft is built with the target's VllmConfig (its
+        # `quantization_config` included, and no field marks the draft) under
+        # its speculator's tag (`set_model_tag` in v1/worker/gpu/spec_decode),
+        # while the target keeps the default "backbone" tag.
+        is_target = model_tag == "backbone"
         # MXFP8 activations unless `--quantization-config.moe.activation` says
-        # otherwise for the target model; a speculative draft, built under its
-        # speculator's model tag, keeps them. MegaMoEV2 quantizes its BF16
-        # input itself.
+        # otherwise for the target model; a draft keeps them. MegaMoEV2
+        # quantizes its BF16 input itself.
         activation = (
             resolve_default_moe_activation_key(kMxfp8Dynamic)
-            if model_tag == "backbone"
+            if is_target
             else kMxfp8Dynamic
         )
         if activation not in _MEGA_MOE_QUANTS:
@@ -259,6 +264,11 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 f"mxfp8 (default) or mxfp4, got {quant_key_name(activation)}."
             )
         self.quant = _MEGA_MOE_QUANTS[activation]
+        logger.info_once(
+            "AITER MegaMoE runs %s for the %s.",
+            self.quant,
+            "target model" if is_target else f"draft model ({model_tag})",
+        )
         self.max_num_tokens = next_power_of_2(
             vllm_config.scheduler_config.max_num_batched_tokens
         )

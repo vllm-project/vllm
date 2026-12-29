@@ -448,6 +448,39 @@ def test_draft_keeps_a8w4_under_mxfp4_activation(monkeypatch):
 
 
 @pytest.mark.cpu_test
+def test_cli_moe_activation_reaches_target_but_not_draft(monkeypatch):
+    """`--quantization-config.moe.activation mxfp4` reaches MegaMoE through the
+    global `quantization_config.moe` (no per-layer `targets` spec): under that
+    config the target builds A4W4 layers, and a draft, built with the same
+    config under its speculator's model tag, keeps A8W4."""
+    from vllm.config import set_current_vllm_config
+    from vllm.config.quantization import resolve_quantization_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--quantization-config.moe.activation", "mxfp4"])
+    # What `EngineArgs.__post_init__` stores as `ModelConfig.quantization_config`.
+    quantization_config = resolve_quantization_config(
+        args.quantization, args.quantization_config
+    )
+    assert isinstance(quantization_config, QuantizationConfigArgs)
+
+    calls = _record_mega_moe_v2(monkeypatch)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization_config=quantization_config)
+    )
+    with set_current_vllm_config(vllm_config):
+        target = _make_experts(monkeypatch, max_num_batched_tokens=128)
+        with set_model_tag("dspark_head"):
+            draft = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    assert (target.quant, draft.quant) == ("a4w4", "a8w4")
+    target.get_runtime(128)
+    draft.get_runtime(128)
+    assert [c["quant"] for c in calls] == ["a4w4", "a8w4"]
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("activation", [None, "fp8_per_token"])
 def test_unsupported_moe_activation_rejected(monkeypatch, activation):
     """MegaMoE runs MXFP8 or MXFP4 activations only; BF16 (`null`) and other
