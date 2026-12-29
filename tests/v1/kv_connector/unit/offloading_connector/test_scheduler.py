@@ -49,6 +49,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    occupy_free_blocks,
     set_mtp_config,
 )
 from tests.v1.spec_decode.utils import attach_speculator_config
@@ -3222,7 +3223,7 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     commit_hits.reset_mock()
 
     # Core dropped the hit (for example the local partial tail won).
-    scheduler.update_state_after_alloc(request, KVCacheBlocks(()), 0)
+    scheduler.update_state_after_alloc(request, KVCacheBlocks(((), ())), 0)
 
     commit_hits.assert_called_once_with((), (), req_status.make_req_context())
     prepare_load.assert_not_called()
@@ -4143,8 +4144,8 @@ def test_tiering_on_preemption_cascades_to_secondary(tmp_path, monkeypatch):
         assert isinstance(meta, OffloadingConnectorMetadata) and not meta.store_jobs
         scheduler.update_from_output(out, create_model_runner_output([req]))
 
-        pool = scheduler.kv_cache_manager.block_pool
-        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        kv_cache_manager = scheduler.kv_cache_manager
+        held = occupy_free_blocks(kv_cache_manager)
         try:
             out = scheduler.schedule()
             assert out.preempted_req_ids == {req.request_id}
@@ -4153,7 +4154,7 @@ def test_tiering_on_preemption_cascades_to_secondary(tmp_path, monkeypatch):
             _report_jobs(scheduler, out, set(meta.store_jobs))
             assert len(secondary.chunks) == 2
         finally:
-            pool.free_blocks(held)
+            kv_cache_manager.free_block_ids(held)
     finally:
         scheduler.shutdown()
 
@@ -5970,8 +5971,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    kv_cache_manager = runner.scheduler.kv_cache_manager
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -5994,7 +5994,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
+    held = occupy_free_blocks(kv_cache_manager)
 
     # request should be preempted now
     runner.run(
@@ -6005,7 +6005,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    kv_cache_manager.free_block_ids(held)
     runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = (
@@ -7682,8 +7682,9 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
     assert jobs
     state = offloading._req_status[request_a.request_id]
     key = state.group_states[0].offload_keys[0]
-    block = scheduler.kv_cache_manager.get_blocks(request_a.request_id).blocks[0][0]
-    block_id, block_hash = block.block_id, block.block_hash
+    cache = scheduler.kv_cache_manager
+    block_id = cache.get_block_ids(request_a.request_id)[0][0]
+    block_hash = cache.get_block_hash_info(block_id).block_hash
     assert block_hash is not None
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
     assert (
@@ -7693,7 +7694,7 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
     scheduler.finish_requests(request_a.request_id, RequestStatus.FINISHED_STOPPED)
     output = scheduler.schedule()
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
-    assert block.ref_cnt == 0
+    assert cache.get_block_ref_count(block_id) == 0
     request_b = create_request(
         request_id=2,
         num_tokens=8 if shared_prefix else 4,
@@ -7707,10 +7708,10 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
     assert output.scheduled_new_reqs[0].num_computed_tokens == (
         4 if shared_prefix else 0
     )
-    b_block = scheduler.kv_cache_manager.get_blocks(request_b.request_id).blocks[0][0]
-    assert b_block.block_id == block_id
+    assert cache.get_block_ids(request_b.request_id)[0][0] == block_id
+    current_hash = cache.get_block_hash_info(block_id).block_hash
     if shared_prefix:
-        assert b_block.block_hash == block_hash and b_block.ref_cnt == 1
+        assert current_hash == block_hash and cache.get_block_ref_count(block_id) == 1
         assert not (metadata.jobs_to_flush or set()) & jobs
         scheduler.update_from_output(
             output,
@@ -7723,7 +7724,7 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
         )
         assert manager.lookup([key], state.make_req_context())[0] is LookupResult.HIT
     else:
-        assert b_block.block_hash != block_hash
+        assert current_hash != block_hash
         assert jobs <= (metadata.jobs_to_flush or set())
 
 
@@ -7777,12 +7778,9 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     assert isinstance(metadata, OffloadingConnectorMetadata)
     jobs = set(metadata.store_jobs)
     assert jobs
-    a_blocks = scheduler.kv_cache_manager.get_blocks(request_a.request_id).blocks
-    host_block_id = a_blocks[0][0].block_id
-    gpu_block_id = a_blocks[1][0].block_id
-    host_pool, gpu_pool = a_blocks[0][0].pool, a_blocks[1][0].pool
-    assert host_pool is not None and gpu_pool is not None
-    assert host_pool() is not gpu_pool()
+    a_blocks = scheduler.kv_cache_manager.get_block_ids(request_a.request_id)
+    host_block_id = a_blocks[0][0]
+    gpu_block_id = a_blocks[1][0]
     assert host_block_id == gpu_block_id
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
 
@@ -7798,9 +7796,9 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     output = scheduler.schedule()
     metadata = output.kv_connector_metadata
     assert isinstance(metadata, OffloadingConnectorMetadata)
-    b_blocks = scheduler.kv_cache_manager.get_blocks(request_b.request_id).blocks
-    assert b_blocks[0][0].block_id == gpu_block_id
-    assert b_blocks[1][0].block_id != gpu_block_id
+    b_blocks = scheduler.kv_cache_manager.get_block_ids(request_b.request_id)
+    assert b_blocks[0][0] == gpu_block_id
+    assert b_blocks[1][0] != gpu_block_id
     assert not (metadata.jobs_to_flush or set()) & jobs
 
 
@@ -9183,8 +9181,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    kv_cache_manager = runner.scheduler.kv_cache_manager
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -9206,7 +9203,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    free_block_queue.num_free_blocks = 0
+    held = occupy_free_blocks(kv_cache_manager)
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -9215,7 +9212,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    kv_cache_manager.free_block_ids(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 
@@ -9949,14 +9946,12 @@ def test_shared_sliding_window_block_survives_delayed_store(
     assert new_b.num_computed_tokens == status_b.num_locally_computed_tokens
     assert all(job.req_id != "1" for job in metadata.load_jobs.values())
 
-    blocks_a = runner.scheduler.kv_cache_manager.get_blocks("0").blocks[1]
-    blocks_b = runner.scheduler.kv_cache_manager.get_blocks("1").blocks[1]
+    blocks_a = runner.scheduler.kv_cache_manager.get_block_ids("0")[1]
+    blocks_b = runner.scheduler.kv_cache_manager.get_block_ids("1")[1]
     shared = [
-        (i, block.block_id)
-        for i, block in enumerate(blocks_a)
-        if not block.is_null
-        and i < len(blocks_b)
-        and block.block_id == blocks_b[i].block_id
+        (i, bid)
+        for i, bid in enumerate(blocks_a)
+        if bid and i < len(blocks_b) and bid == blocks_b[i]
     ]
     assert shared
     group_state = state.group_states[1]
@@ -12071,8 +12066,8 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
                 break
         assert producer.num_computed_tokens == 64
 
-        pool = engine.kv_cache_manager.block_pool
-        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        kv_cache_manager = engine.kv_cache_manager
+        held = occupy_free_blocks(kv_cache_manager)
         try:
             preempt = engine.schedule()
             assert preempt.preempted_req_ids == {producer.request_id}
@@ -12080,7 +12075,7 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
             assert isinstance(preempt_meta, OffloadingConnectorMetadata)
             _report_jobs(engine, preempt, set(preempt_meta.store_jobs))
         finally:
-            pool.free_blocks(held)
+            kv_cache_manager.free_block_ids(held)
 
         for _ in range(64):
             step = engine.schedule()
@@ -12105,16 +12100,17 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
         assert producer.num_preemptions == 1
         assert producer.num_computed_tokens == 107
 
-        sources = pool.get_cached_block(producer.block_hashes[5], [1])
-        assert sources is not None
-        [source] = sources
+        source_id = engine.kv_cache_manager.get_cached_block_id(
+            producer.block_hashes[5], 1
+        )
+        assert source_id is not None
         finish = engine.schedule()
         finish_meta = finish.kv_connector_metadata
         assert isinstance(finish_meta, OffloadingConnectorMetadata)
         jobs = finish_meta.store_jobs
         assert any(
             isinstance(job.src_spec, GPULoadStoreSpec)
-            and job.src_spec.block_ids.tolist() == [source.block_id]
+            and job.src_spec.block_ids.tolist() == [source_id]
             for job in jobs.values()
         )
         _report_jobs(engine, finish, set(jobs))
@@ -12134,13 +12130,11 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
     engine = _make_sparse_mamba_offload_engine(num_blocks=12)
     try:
         producer = _finish_sparse_mamba_producer(engine)
-        pool = engine.kv_cache_manager.block_pool
-        assert pool.get_num_free_blocks() == 11
+        assert engine.kv_cache_manager.get_num_free_blocks() == 11
         block_hash = producer.block_hashes[5]
-        sources = pool.get_cached_block(block_hash, [1])
-        assert sources is not None
-        [source] = sources
-        assert source.ref_cnt == 0
+        source_id = engine.kv_cache_manager.get_cached_block_id(block_hash, 1)
+        assert source_id is not None
+        assert engine.kv_cache_manager.get_block_ref_count(source_id) == 0
 
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)
@@ -12155,7 +12149,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
                 job_id
                 for job_id, job in store_meta.store_jobs.items()
                 if isinstance(job.src_spec, GPULoadStoreSpec)
-                and job.src_spec.block_ids.tolist() == [source.block_id]
+                and job.src_spec.block_ids.tolist() == [source_id]
             ]
             assert checkpoint_job not in (store_meta.jobs_to_flush or ())
             _report_jobs(engine, store_step, set())
@@ -12167,7 +12161,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
         reuse_step = engine.schedule()
         [scheduled] = reuse_step.scheduled_new_reqs
         assert scheduled.req_id == consumer.request_id
-        assert source.block_id in chain.from_iterable(scheduled.block_ids)
+        assert source_id in chain.from_iterable(scheduled.block_ids)
         meta = reuse_step.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
         if reuse_in_store_step:
@@ -12175,7 +12169,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
                 job_id
                 for job_id, job in meta.store_jobs.items()
                 if isinstance(job.src_spec, GPULoadStoreSpec)
-                and job.src_spec.block_ids.tolist() == [source.block_id]
+                and job.src_spec.block_ids.tolist() == [source_id]
                 and job.req_id == producer.request_id
             ]
         assert checkpoint_job in (meta.jobs_to_flush or ())
@@ -12196,10 +12190,8 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
     try:
         producer = _finish_sparse_mamba_producer(engine)
         block_hash = producer.block_hashes[5]
-        pool = engine.kv_cache_manager.block_pool
-        sources = pool.get_cached_block(block_hash, [1])
-        assert sources is not None
-        [source] = sources
+        source_id = engine.kv_cache_manager.get_cached_block_id(block_hash, 1)
+        assert source_id is not None
         assert engine.reset_prefix_cache(reset_connector=False)
 
         connector = engine.connector
@@ -12212,7 +12204,7 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
         [job_id] = [
             job_id
             for job_id, job in jobs.items()
-            if job.src_spec.block_ids.tolist() == [source.block_id]
+            if job.src_spec.block_ids.tolist() == [source_id]
         ]
         assert manager.lookup([key], context)[0] is LookupResult.HIT_PENDING
         _report_jobs(engine, output, set(jobs) - {job_id})
@@ -12611,8 +12603,8 @@ def test_local_gpu_prefix_hit_still_stores_prefix(request_runner, external_hit):
     scheduler = runner.connector_scheduler
     hit_tokens, _ = scheduler.get_num_new_matched_tokens(req, local_tokens)
     assert hit_tokens == (tokens_per_chunk if external_hit else 0)
-    blocks = runner.scheduler.kv_cache_manager.block_pool.blocks
-    scheduler.update_state_after_alloc(req, KVCacheBlocks((blocks[1:7],)), 0)
+    blocks = [KVCacheBlock(i) for i in range(1, 7)]
+    scheduler.update_state_after_alloc(req, KVCacheBlocks((blocks,)), 0)
 
     req.num_computed_tokens = 2 * tokens_per_chunk
     group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))

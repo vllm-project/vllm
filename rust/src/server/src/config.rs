@@ -115,9 +115,6 @@ pub struct ApiServerOptions {
     pub skip_model_name_validation: bool,
     /// When `true`, register the development routes (`VLLM_SERVER_DEV_MODE`).
     pub server_dev_mode: bool,
-    /// When `true`, register the LoRA load and unload routes
-    /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
-    pub allow_runtime_lora_updating: bool,
     /// Idle interval after which streaming SSE responses send a keep-alive
     /// comment. `None` disables keep-alive comments.
     pub sse_keep_alive_interval: Option<Duration>,
@@ -491,6 +488,9 @@ pub struct EngineCoreConfig {
     /// modality's name, and applied to chat requests that name no adapter
     /// but carry that modality.
     pub default_mm_loras: DefaultMmLoras,
+    /// When `true`, register the LoRA load and unload routes
+    /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
+    pub allow_runtime_lora_updating: bool,
     /// Minimum number of newly generated tokens batched into each streamed
     /// output after the first one. Requests can raise it with their own
     /// `stream_interval`.
