@@ -4,7 +4,7 @@ import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from math import lcm
 from typing import Any
 
@@ -53,6 +53,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.kv_load import KVLoad, KVLoadFailures
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -103,18 +104,6 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
-
-
-@dataclass(slots=True)
-class _KVLoad:
-    request: Request
-    start_token: int
-    fail_fast: bool
-    # Only retained until the synchronous load's own output arrives.
-    blocks: tuple[list[int], ...] = ()
-    # Physical block allocation generations snapshotted when blocks detach
-    # before the load's output arrives, so reallocated blocks are skipped.
-    detached_gens: tuple[list[int], ...] | None = None
 
 
 class Scheduler(SchedulerInterface):
@@ -310,10 +299,10 @@ class Scheduler(SchedulerInterface):
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
         # Include inherited policies to distinguish loaders from local readers.
-        self._kv_load_policies: dict[Request, _KVLoad] = {}
+        self._kv_load_policies: dict[Request, KVLoad] = {}
         # Only steps with actual synchronous loads need a record. The engine
         # returns the original SchedulerOutput in FIFO order.
-        self._sync_kv_loads: deque[tuple[SchedulerOutput, dict[str, _KVLoad]]] = deque()
+        self._sync_kv_loads: deque[tuple[SchedulerOutput, dict[str, KVLoad]]] = deque()
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -867,7 +856,7 @@ class Scheduler(SchedulerInterface):
         drafts_needed = not self.can_skip_drafts
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
-        sync_loads: dict[str, _KVLoad] | None = None
+        sync_loads: dict[str, KVLoad] | None = None
 
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -1742,7 +1731,7 @@ class Scheduler(SchedulerInterface):
                 # needed for this request.
                 if self.connector is not None:
                     if num_external_computed_tokens:
-                        self._kv_load_policies[request] = _KVLoad(
+                        self._kv_load_policies[request] = KVLoad(
                             request,
                             num_new_local_computed_tokens,
                             not self.recompute_kv_load_failures
@@ -2015,7 +2004,7 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
-                has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
+                has_inflight_sync_kv_loads=bool(sync_loads or self._sync_kv_loads),
             )
 
         kv_cache_block_copies, cow_retained_blocks = (
@@ -2809,53 +2798,32 @@ class Scheduler(SchedulerInterface):
                     "Scheduler outputs with synchronous KV loads must be "
                     "processed in FIFO order."
                 )
-        live_sync_blocks = (
-            {rid: self._live_load_blocks(load) for rid, load in sync_loads.items()}
-            if sync_loads
-            and kv_connector_output
-            and (
-                kv_connector_output.failed_sync_recving
-                or kv_connector_output.invalid_block_ids
-            )
-            else None
-        )
         failed_kv_load_req_ids: set[str] = set()
+        error_kv_load_req_ids: set[str] | None = None
         if kv_connector_output and self.kv_checksum is not None:
             # Adds the loads that fail verification to failed_recving.
             self.kv_checksum.update_from_output(kv_connector_output)
-        if kv_connector_output and kv_connector_output.failed_recving:
-            failed_kv_load_req_ids.update(
-                self._handle_failed_recving(kv_connector_output.failed_recving)
+        if kv_connector_output and (
+            kv_connector_output.failed_recving
+            or kv_connector_output.failed_sync_recving
+            or kv_connector_output.invalid_block_ids
+        ):
+            failures = KVLoadFailures(
+                self.kv_cache_manager, kv_connector_output, sync_loads
             )
-        if kv_connector_output and kv_connector_output.failed_sync_recving:
-            failed_kv_load_req_ids.update(
-                self._handle_failed_sync_recving(
-                    kv_connector_output.failed_sync_recving,
-                    sync_loads,
-                    live_sync_blocks,
+            if kv_connector_output.failed_recving:
+                failed_kv_load_req_ids.update(
+                    self._handle_failed_recving(kv_connector_output.failed_recving)
                 )
-            )
-        if kv_connector_output and kv_connector_output.invalid_block_ids:
-            # These blocks contain externally computed tokens that failed to
-            # load. Identify affected requests and adjust their computed token
-            # count to trigger recomputation of the invalid blocks.
-            failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(
-                    kv_connector_output.invalid_block_ids,
-                    sync_loads,
-                    live_sync_blocks,
+            if failures.failed_sync:
+                failed_kv_load_req_ids.update(
+                    self._handle_failed_sync_recving(failures)
                 )
+            if failures.reported:
+                failed_kv_load_req_ids.update(self._handle_invalid_blocks(failures))
+            error_kv_load_req_ids = self._recover_kv_load_failures(
+                failed_kv_load_req_ids, failures
             )
-        error_kv_load_req_ids = (
-            self._recover_kv_load_failures(
-                failed_kv_load_req_ids,
-                kv_connector_output,
-                sync_loads,
-                live_sync_blocks,
-            )
-            if failed_kv_load_req_ids and kv_connector_output
-            else None
-        )
         if sync_loads:
             for load in sync_loads.values():
                 load.blocks = ()
@@ -3832,47 +3800,10 @@ class Scheduler(SchedulerInterface):
         if load is None:
             return
         if load.blocks and load.detached_gens is None and request.num_computed_tokens:
-            # A later chunk can already be cached. Capture its blocks and
-            # allocation generations before detaching the block table, even
-            # when the connector defers the actual free.
-            load.blocks = self.kv_cache_manager.get_block_ids_from_token(
-                request.request_id, load.start_token
-            )
-            managers = self.kv_cache_manager.coordinator.single_type_managers
-            load.detached_gens = tuple(
-                [managers[group].block_pool.blocks[bid].alloc_gen for bid in ids]
-                for group, ids in enumerate(load.blocks)
-            )
+            load.detach(self.kv_cache_manager)
             if not request.is_finished() and not request.has_failed_kv_load:
                 return
         self._kv_load_policies.pop(request)
-
-    def _live_load_blocks(self, load: _KVLoad) -> tuple[list[int], ...]:
-        if load.detached_gens is None:
-            return load.blocks
-        managers = self.kv_cache_manager.coordinator.single_type_managers
-        return tuple(
-            [
-                bid
-                for bid, expected in zip(ids, gens)
-                if managers[group].block_pool.blocks[bid].alloc_gen == expected
-            ]
-            for group, (ids, gens) in enumerate(zip(load.blocks, load.detached_gens))
-        )
-
-    @staticmethod
-    def _dead_sync_blocks(
-        sync_loads: dict[str, _KVLoad] | None,
-        live_sync_blocks: dict[str, tuple[list[int], ...]] | None,
-    ) -> set[int]:
-        """Single-group detached sync block IDs already reallocated."""
-        if not sync_loads or not live_sync_blocks:
-            return set()
-        dead: set[int] = set()
-        for rid, load in sync_loads.items():
-            if load.detached_gens is not None and load.blocks:
-                dead.update(set(load.blocks[0]) - set(live_sync_blocks[rid][0]))
-        return dead
 
     def _free_request_blocks(self, request: Request):
         """Free the request's KV blocks, deferring the return to the block
@@ -4324,6 +4255,11 @@ class Scheduler(SchedulerInterface):
 
         load_failed = request.request_id in self.failed_recving_kv_req_ids
         if load_failed:
+            # A failed load may leave only the local prefix, even if nonempty.
+            if policies := getattr(self, "_kv_load_policies", None):
+                load = policies.get(request)
+                if load is not None and request.num_computed_tokens <= load.start_token:
+                    policies.pop(request)
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:
@@ -4342,8 +4278,6 @@ class Scheduler(SchedulerInterface):
                 # (Freed blocks are re-recorded for zeroing when
                 # reallocated, so the skipped blocks need no handling.)
                 self.kv_cache_manager.free(request)
-                if kv_load_policies := getattr(self, "_kv_load_policies", None):
-                    kv_load_policies.pop(request, None)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
         else:
@@ -4526,73 +4460,13 @@ class Scheduler(SchedulerInterface):
             return load.fail_fast
         return not self.recompute_kv_load_failures
 
-    def _recomputable_local_readers(
-        self,
-        affected: set[str],
-        output: KVConnectorOutput,
-        sync_loads: dict[str, _KVLoad] | None,
-        live_sync_blocks: dict[str, tuple[list[int], ...]] | None,
-    ) -> set[str]:
-        """Only local readers sharing exclusively optional failures may
-        override an engine-wide fail policy.
-        """
-        readers = {
-            rid
-            for rid in affected
-            if self.requests[rid].status == RequestStatus.RUNNING
-            and self.requests[rid] not in self._kv_load_policies
-        }
-        if not readers:
-            return readers
-
-        groups = self.kv_cache_config.kv_cache_groups
-        optional: list[set[int]] = [set() for _ in groups]
-        required: list[set[int]] = [set() for _ in groups]
-        invalid = output.invalid_block_ids
-        for rid, load in (sync_loads or {}).items():
-            blocks = live_sync_blocks[rid] if live_sync_blocks else load.blocks
-            if rid in (output.failed_sync_recving or ()):
-                failed = required if load.fail_fast else optional
-                for group, ids in zip(failed, blocks):
-                    group.update(ids)
-            elif invalid and not load.fail_fast:
-                optional[0].update(invalid.intersection(blocks[0]))
-
-        if invalid:
-            # Block reports can arrive in later chunks. Exclude the local
-            # prefix from each loader's contribution. Unknown blocks fail closed.
-            for rid in affected:
-                prior = self._kv_load_policies.get(self.requests[rid])
-                if prior is not None and not prior.fail_fast and not prior.blocks:
-                    (ids,) = self.kv_cache_manager.get_block_ids_from_token(
-                        rid, prior.start_token
-                    )
-                    optional[0].update(invalid.intersection(ids))
-            sync_invalid = invalid - self._dead_sync_blocks(
-                sync_loads, live_sync_blocks
-            )
-            required[0].update(sync_invalid - optional[0])
-
-        if not any(optional):
-            return set()
-        shares = self.kv_cache_manager.get_block_ids_from_first_of
-        return {
-            rid
-            for rid in readers
-            if shares(rid, optional) is not None and shares(rid, required) is None
-        }
-
     def _recover_kv_load_failures(
-        self,
-        affected: set[str],
-        output: KVConnectorOutput,
-        sync_loads: dict[str, _KVLoad] | None,
-        live_sync_blocks: dict[str, tuple[list[int], ...]] | None,
+        self, affected: set[str], failures: KVLoadFailures
     ) -> set[str]:
         """Recover optional loads once across all failure signals. Return errors."""
         local_retries = (
-            self._recomputable_local_readers(
-                affected, output, sync_loads, live_sync_blocks
+            failures.recomputable_local_readers(
+                affected, self.requests, self._kv_load_policies
             )
             if not self.recompute_kv_load_failures
             else set()
@@ -4639,12 +4513,7 @@ class Scheduler(SchedulerInterface):
                     self._refresh_queued_workload(request)
         return affected_req_ids
 
-    def _handle_failed_sync_recving(
-        self,
-        failed_req_ids: set[str],
-        sync_loads: dict[str, _KVLoad] | None,
-        live_sync_blocks: dict[str, tuple[list[int], ...]] | None = None,
-    ) -> set[str]:
+    def _handle_failed_sync_recving(self, failures: KVLoadFailures) -> set[str]:
         """Evict failed synchronous loads and identify affected requests.
 
         The step's forward already ran on incomplete KV, so every block the
@@ -4661,8 +4530,8 @@ class Scheduler(SchedulerInterface):
             set() for _ in self.kv_cache_config.kv_cache_groups
         ]
         affected: set[str] = set()
-        for req_id in failed_req_ids:
-            load = sync_loads.get(req_id) if sync_loads else None
+        for req_id in failures.failed_sync:
+            load = failures.sync_loads.get(req_id)
             if load is None:
                 logger.warning(
                     "Ignoring a synchronous KV load failure for request %s, "
@@ -4670,7 +4539,7 @@ class Scheduler(SchedulerInterface):
                     req_id,
                 )
                 continue
-            blocks = live_sync_blocks[req_id] if live_sync_blocks else load.blocks
+            blocks = failures.live_blocks[req_id]
             for group_bad, ids in zip(bad_block_ids, blocks):
                 group_bad.update(ids)
             request = load.request
@@ -4723,12 +4592,7 @@ class Scheduler(SchedulerInterface):
             request.has_failed_kv_load = True
             self._preempt_request(request, timestamp, drop_stale_output=True)
 
-    def _handle_invalid_blocks(
-        self,
-        invalid_block_ids: set[int],
-        sync_loads: dict[str, _KVLoad] | None = None,
-        live_sync_blocks: dict[str, tuple[list[int], ...]] | None = None,
-    ) -> set[str]:
+    def _handle_invalid_blocks(self, failures: KVLoadFailures) -> set[str]:
         """Handle requests affected by invalid KV cache blocks.
 
         Returns:
@@ -4747,6 +4611,7 @@ class Scheduler(SchedulerInterface):
                 "loads) or failed_sync_recving (synchronous loads) instead."
             )
 
+        live_invalid = failures.invalid_block_ids
         # handle async KV loads (not cached yet, evict_blocks=False)
         async_load_reqs = (
             req
@@ -4755,42 +4620,18 @@ class Scheduler(SchedulerInterface):
         )
         async_failed_req_ids, num_failed_tokens, _ = (
             self._update_requests_with_invalid_blocks(
-                async_load_reqs, invalid_block_ids, evict_blocks=False
+                async_load_reqs, live_invalid, evict_blocks=False
             )
         )
 
         # handle sync loads (may be cached, collect blocks for eviction)
-        sync_invalid = invalid_block_ids - self._dead_sync_blocks(
-            sync_loads, live_sync_blocks
-        )
         sync_failed_req_ids, sync_failed_tokens, sync_blocks_to_evict = (
             self._update_requests_with_invalid_blocks(
-                self.running, sync_invalid, evict_blocks=True
+                self.running, live_invalid, evict_blocks=True
             )
         )
 
-        # Aborted and preempted loaders no longer appear in self.running.
-        for req_id, load in (sync_loads or {}).items():
-            request = load.request
-            if request.status == RequestStatus.RUNNING or request.has_failed_kv_load:
-                continue
-            (blocks,) = load.blocks
-            live = (
-                set(live_sync_blocks[req_id][0])
-                if live_sync_blocks is not None
-                else None
-            )
-            for i, block_id in enumerate(blocks):
-                if block_id in invalid_block_ids:
-                    if live is None:
-                        sync_blocks_to_evict.update(blocks[i:])
-                    else:
-                        sync_blocks_to_evict.update(
-                            bid for bid in blocks[i:] if bid in live
-                        )
-                    if request.status == RequestStatus.PREEMPTED:
-                        sync_failed_req_ids.add(req_id)
-                    break
+        sync_failed_req_ids.update(failures.detached_failures(sync_blocks_to_evict))
 
         # Evict invalid blocks and downstream dependent blocks from the prefix cache
         # before failing or preempting so no request can hit stale KV.
