@@ -1385,11 +1385,12 @@ def test_lookahead_matched_tokens_forwarded_to_every_connector(
     mc: MultiConnector, known, expected
 ):
     request = MagicMock(request_id="request")
-    for connector, value in zip(mc._connectors, known):
+    connectors = cast(list[MagicMock], mc._connectors)
+    for connector, value in zip(connectors, known):
         connector.lookahead_num_new_matched_tokens.return_value = value
 
     assert mc.lookahead_num_new_matched_tokens(request, 16) == expected
-    for connector in mc._connectors:
+    for connector in connectors:
         connector.lookahead_num_new_matched_tokens.assert_called_once_with(request, 16)
 
 

@@ -913,11 +913,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # get_num_new_matched_tokens: unknown until every connector knows; the
         # first hit wins, or under range-aware loading the longest hit, which
         # admission may extend with ranges from several connectors.
-        known = [
+        results = [
             c.lookahead_num_new_matched_tokens(request, num_computed_tokens)
             for c in self._connectors
         ]
-        if any(k is None for k in known):
+        known = [k for k in results if k is not None]
+        if len(known) < len(results):
             return None
         if self._range_load:
             return max(known)

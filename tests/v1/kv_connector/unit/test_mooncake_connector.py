@@ -540,7 +540,8 @@ def test_lookahead_reports_the_admission_count():
             connector.lookahead_num_new_matched_tokens(request, num_computed_tokens)
             == expected
         )
-    assert connector.lookahead_num_new_matched_tokens(remote, 0) > 0
+    remote_hit = connector.lookahead_num_new_matched_tokens(remote, 0)
+    assert remote_hit is not None and remote_hit > 0
     assert connector.lookahead_num_new_matched_tokens(local, 0) == 0
 
 
