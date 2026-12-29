@@ -138,7 +138,9 @@ class CPUOffloadingManager(OffloadingManager):
         self._commit_pins: dict[str, set[OffloadKey]] = {}
         self._chunk_stats = OffloadingStats()
 
-        self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
+        self._retention = RetentionLeases(
+            self._policy, num_chunks, default_retention_ttl_s
+        )
 
         # Number of chunk references. It is ordered so can evict the LRU entry in O(1).
         self.counts: OrderedDict[OffloadKey, int] | None = (
@@ -208,10 +210,10 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         own_pins: Counter[OffloadKey] | None = None,
     ) -> set[OffloadKey]:
-        """Invalidate targets and return copies kept by a lease or another reader."""
-        kept: set[OffloadKey] = set()
+        """Return the keys whose original copies this call invalidated."""
+        dropped: set[OffloadKey] = set()
         removed_keys: list[OffloadKey] = []
-        applied = not_cached = retained = shared = 0
+        not_cached = retained = shared = 0
         for key, expected in targets:
             chunk = self._policy.get(key)
             if chunk is None or chunk.invalidated or chunk is not expected:
@@ -219,13 +221,11 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             if chunk.retained:
                 retained += 1
-                kept.add(key)
                 continue
             if own_pins is not None and chunk.ref_cnt > own_pins[key]:
                 shared += 1
-                kept.add(key)
                 continue
-            applied += 1
+            dropped.add(key)
             if chunk.ref_cnt == 0:
                 self._num_evictable_cache_chunks -= 1
                 assert self._num_evictable_cache_chunks >= 0
@@ -239,10 +239,13 @@ class CPUOffloadingManager(OffloadingManager):
         self._count_hint_keys(
             INVALIDATE_ACTION_TYPE,
             HintKeyOutcomes(
-                applied=applied, not_cached=not_cached, retained=retained, shared=shared
+                applied=len(dropped),
+                not_cached=not_cached,
+                retained=retained,
+                shared=shared,
             ),
         )
-        return kept
+        return dropped
 
     def _get_load_store_spec(
         self,
@@ -788,28 +791,39 @@ class CPUOffloadingManager(OffloadingManager):
         return removed_keys
 
     @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        self._retention.on_request_keys(req_context, keys, positions)
+
+    @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         # A commit that never reached prepare_load (an abort, say) is released
         # here.
         self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
-            self._retention.on_request_finished(req_context, ())
+            self._retention.on_request_finished(req_context, frozenset())
             return
         stored_chunks = state.stored_chunks
-        # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - (stored_chunks or {}).keys()
         promoted = state.promoted_chunks
         if stored_chunks or promoted:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
+        dropped_keys = (stored_chunks or {}).keys()
         if stored_chunks:
             self._invalidate(stored_chunks.items())
         if promoted:
-            # Grant this request's lease only after deciding which copies survive.
-            kept = self._invalidate(promoted.items(), own_pins=state.promotion_pins)
-            keys.difference_update(promoted.keys() - kept)
-        outcomes = self._retention.on_request_finished(req_context, keys)
+            # A replacement is still eligible for this request's lease.
+            dropped_keys = dropped_keys | self._invalidate(
+                promoted.items(), own_pins=state.promotion_pins
+            )
+        outcomes = self._retention.on_request_finished(
+            req_context, state.seen_keys, dropped_keys=dropped_keys
+        )
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
 
     def _finalize_request_access(

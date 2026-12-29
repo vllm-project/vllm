@@ -30,7 +30,7 @@ from tests.v1.kv_offload.conftest import (
     positions_for,
 )
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
@@ -1399,6 +1399,26 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits(keys, positions, _CTX) is not None
         assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
+
+    def test_a_key_report_reaches_the_leases_of_the_primary_tier(self, manager_setup):
+        """A lease retains a reported key that is stored after its request."""
+        early, *others = to_keys(range(6))
+        turn = ReqContext(
+            req_id="turn",
+            kv_hints=KvHintsEnvelope(
+                "0.1", "m", [KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "L"})]
+            ),
+        )
+        self._start_request(turn)
+        self.manager.on_request_keys([early], [16], turn)
+        self.manager.on_request_finished(turn)
+
+        self._start_request()
+        for key in (early, *others[:4]):
+            self._write_primary([key])
+        # early is the oldest of the five chunks that fill the primary.
+        result = self.primary_tier.prepare_write(others[4:], {}, _CTX)
+        assert result is not None and result.evicted_keys == others[:1]
 
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
@@ -5053,6 +5073,35 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     # k1 is now older than k4, but the promotion restored its lease.
     out = mgr.prepare_store(to_keys([5]), [16], evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == to_keys([4])
+
+
+def test_retain_covers_replacement_of_invalidated_promotion():
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=1, mmap_region=None)
+    actions = [
+        KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "promotions"}),
+        KvHintAction("b", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}),
+    ]
+    owner = ReqContext("owner", kv_hints=KvHintsEnvelope("0.1", "owner", actions))
+    primary.on_new_request(owner)
+    key, other = to_keys([1, 2])
+    assert primary.prepare_write([key], {key: 16}, owner) is not None
+    primary.complete_write([key], {key: 16}, owner)
+
+    for i, (new, old) in enumerate([(other, key), (key, other)]):
+        writer = ReqContext(f"writer-{i}")
+        primary.on_new_request(writer)
+        out = primary.prepare_store(
+            [new], [16], writer, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None and out.evicted_keys == [old]
+        primary.complete_store([new], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+        primary.on_request_finished(writer)
+    primary.on_request_finished(owner)
+
+    assert primary.lookup([key], ReqContext("reader"))[0] is LookupResult.HIT
+    stats = primary.get_stats()
+    assert stats is not None
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1.0
 
 
 def _make_hint_tiering(num_chunks: int):
