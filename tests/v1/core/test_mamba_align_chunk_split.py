@@ -1218,3 +1218,67 @@ def test_zero_aligned_split_does_not_block_shorter_waiting_requests(
     assert "blocked" not in out.num_scheduled_tokens
     # Fails on main: the waiting loop breaks at `blocked` instead of skipping it.
     assert out.num_scheduled_tokens.get("short", 0) > 0
+
+
+def _zero_split_scheduler(budget: int) -> Scheduler:
+    return create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=budget,
+        max_model_len=2048,
+        block_size=64,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+
+
+def _add_request(
+    scheduler: Scheduler, req_id: str, num_tokens: int, max_tokens: int = 1
+) -> None:
+    (request,) = create_requests(
+        1,
+        num_tokens=num_tokens,
+        max_tokens=max_tokens,
+        ignore_eos=True,
+        block_size=64,
+        req_ids=[req_id],
+    )
+    scheduler.add_request(request)
+
+
+def _run_step(scheduler: Scheduler, throttle_prefills: bool = False) -> dict[str, int]:
+    out = scheduler.schedule(throttle_prefills=throttle_prefills)
+    scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+    return out.num_scheduled_tokens
+
+
+def test_zero_aligned_split_keeps_the_saturation_guard() -> None:
+    """A request skipped for lack of budget still counts as waiting, so
+    throttled steps keep admitting prefills while the queue is saturated."""
+    scheduler = _zero_split_scheduler(budget=120)
+    _add_request(scheduler, "decode", 10, max_tokens=100)
+    _run_step(scheduler)
+    _add_request(scheduler, "a", 300)
+    _add_request(scheduler, "b", 200)
+    # 55 tokens are left, less than one block, so `b` still waits.
+    assert _run_step(scheduler) == {"decode": 1, "a": 64}
+    assert "a" in _run_step(scheduler, throttle_prefills=True)
+
+
+def test_zero_aligned_split_does_not_starve_the_long_request() -> None:
+    """While only decodes hold the budget, shorter requests must not keep
+    taking the place of a request that needs a whole block."""
+    # One block fits beside at most 8 decodes.
+    scheduler = _zero_split_scheduler(budget=72)
+    for i in range(12):
+        _add_request(scheduler, f"s{i}", 5, max_tokens=40)
+        _run_step(scheduler)
+    _add_request(scheduler, "long", 200)
+    for n in range(12, 1000):
+        if "long" in _run_step(scheduler):
+            return
+        if len(scheduler.requests) < 13:
+            _add_request(scheduler, f"s{n}", 5, max_tokens=40)
+    pytest.fail("`long` was never scheduled")
