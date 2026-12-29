@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
@@ -62,6 +62,13 @@ pub struct MultimodalRegistry {
     /// Config fields of the `(start, end)` tokens a video replacement takes the
     /// place of together with the placeholder, by checkpoint `model_type`.
     video_wrappers: HashMap<String, (String, String)>,
+    /// Checkpoint `model_type`s whose images are preprocessed one by one.
+    separate_images: HashSet<String>,
+    /// Names of the specs whose image placeholders expand by image size alone.
+    pub(super) image_expansion_by_size: HashSet<&'static str>,
+    /// Checkpoint `model_type`s whose prompts are split at the images before
+    /// they are tokenized.
+    split_prompts: HashSet<String>,
 }
 
 impl MultimodalRegistry {
@@ -117,6 +124,33 @@ impl MultimodalRegistry {
     pub fn replace_video_wrapper(&mut self, model_type: &str, start: &str, end: &str) -> &mut Self {
         self.video_wrappers
             .insert(model_type.to_string(), (start.to_string(), end.to_string()));
+        self
+    }
+
+    /// Preprocess the images of a request one by one for a checkpoint whose
+    /// config `model_type` is `model_type`: its processor pads a batch to the
+    /// largest image, and the model takes each image at its own size.
+    pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
+        self.separate_images.insert(model_type.to_string());
+        self
+    }
+
+    /// Declare that the spec named `spec_name` expands an image's placeholder
+    /// by the image's size alone: its replacements read nothing of a
+    /// preprocessed batch but `feature_token_counts` and `item_sizes`, and its
+    /// processor's token count does not depend on the request's token budget.
+    /// A frontend that leaves preprocessing to a remote worker serves the
+    /// images of only these specs.
+    pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
+        self.image_expansion_by_size.insert(spec_name);
+        self
+    }
+
+    /// Tokenize the text before, between and after the images as separate
+    /// prompts, each with its own special tokens, for a checkpoint whose config
+    /// `model_type` is `model_type`.
+    pub fn split_prompt_at_images(&mut self, model_type: &str) -> &mut Self {
+        self.split_prompts.insert(model_type.to_string());
         self
     }
 
@@ -189,6 +223,21 @@ impl MultimodalRegistry {
             metadata.config_u32(&[start.as_str()])?,
             metadata.config_u32(&[end.as_str()])?,
         ))
+    }
+
+    /// Whether a loaded model's images are preprocessed one by one.
+    pub(crate) fn preprocesses_images_separately(&self, metadata: &ModelMetadata<'_>) -> bool {
+        metadata
+            .config_model_type()
+            .is_some_and(|model_type| self.separate_images.contains(model_type))
+    }
+
+    /// Whether a loaded model's prompts are split at the images before they are
+    /// tokenized.
+    pub(crate) fn splits_prompt_at_images(&self, metadata: &ModelMetadata<'_>) -> bool {
+        metadata
+            .config_model_type()
+            .is_some_and(|model_type| self.split_prompts.contains(model_type))
     }
 }
 

@@ -528,11 +528,12 @@ fn matches_stop_string(stops: &[String], output: &str, new_bytes: usize) -> Opti
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
 
-    use futures::{Stream, StreamExt as _, stream};
+    use futures::{Stream, stream};
     use vllm_engine_core_client::AbortCause;
     use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
     use vllm_llm::GenerateOutput;
@@ -711,14 +712,14 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             crate::Error::Llm(vllm_llm::Error::SamplingMaskTokenCountMismatch {
                 token_count: 2,
                 row_count: 1,
                 ..
             })
-        ));
+        );
     }
 
     fn opts(stop: &[&str], min_tokens: u32) -> TextDecodeOptions {
