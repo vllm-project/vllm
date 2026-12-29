@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
@@ -15,6 +15,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
+    ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
@@ -267,9 +268,21 @@ class OnlineRenderer:
         request: _SupportsChatParams,
         tool_dicts: list[dict[str, Any]] | None = None,
     ) -> ChatParams:
-        return self.renderer.resolve_chat_params(
-            request.build_chat_params(tools=tool_dicts)
-        )
+        params = request.build_chat_params(tools=tool_dicts)
+        # Parsers receive request tools separately. Role selection still needs
+        # to distinguish [] (override server defaults) from None (inherit them).
+        if tool_dicts is None and isinstance(request, ChatCompletionRequest):
+            tools = self._chat_tools(request)
+            if tools is not None:
+                params = replace(params, request_has_tools=bool(tools))
+        return self.renderer.resolve_chat_params(params)
+
+    def _chat_tools(
+        self, request: ChatCompletionRequest
+    ) -> list[ChatCompletionToolsParam] | None:
+        if request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none:
+            return None
+        return request.tools
 
     def get_chat_response_role(
         self,
@@ -280,11 +293,16 @@ class OnlineRenderer:
         """Use the last message's role when continuing an existing message."""
         if request is None or not request.messages:
             return response_role
+
+        # Harmony bypasses the chat template and always starts a new assistant turn.
+        if self.use_harmony:
+            return response_role
+
         if chat_params is None:
             chat_params = self.effective_chat_params(request)
-        if chat_params.add_generation_prompt:
-            return response_role
-        return request.messages[-1]["role"]
+        if self.renderer.continues_chat_message(request.messages, chat_params):
+            return request.messages[-1]["role"]
+        return response_role
 
     def parser_kwargs(self, chat_params: ChatParams | None) -> dict[str, Any]:
         """Harmony renders messages without applying a chat template."""
@@ -374,13 +392,7 @@ class OnlineRenderer:
                     "--tool-call-parser to be set"
                 )
 
-        if request.tools is None or (
-            request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none
-        ):
-            tool_dicts = None
-        else:
-            tool_dicts = [tool.model_dump() for tool in request.tools]
-
+        tools = self._chat_tools(request)
         if not self.use_harmony:
             # Common case.
             error_check_ret = self.validate_chat_template(
@@ -390,6 +402,9 @@ class OnlineRenderer:
             if error_check_ret is not None:
                 return error_check_ret
 
+            tool_dicts = (
+                [tool.model_dump() for tool in tools] if tools is not None else None
+            )
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
@@ -401,10 +416,9 @@ class OnlineRenderer:
         else:
             # For GPT-OSS.
             self.adjust_harmony_request(request)
-            should_include_tools = tool_dicts is not None
             conversation, engine_inputs = self._make_request_with_harmony(
                 request,
-                should_include_tools,
+                should_include_tools=tools is not None,
                 tok_params=tok_params,
             )
 
