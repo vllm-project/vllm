@@ -118,6 +118,7 @@ async def test_serve_http_stops_ssl_refresher_when_server_exits(
         ssl_keyfile="key.pem",
         ssl_certfile="cert.pem",
         ssl_ca_certs="ca.pem",
+        timeout_keep_alive=0,
         load=MagicMock(),
     )
     server_error = RuntimeError("server failed") if failure_stage == "serve" else None

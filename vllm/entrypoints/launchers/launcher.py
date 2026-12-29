@@ -23,6 +23,7 @@ from vllm.entrypoints.common.startup import (
     log_version_and_model,
 )
 from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
+from vllm.entrypoints.serve.middleware.keep_alive import KeepAliveHeaderMiddleware
 from vllm.logger import init_logger
 from vllm.plugins.endpoint_plugins.interface import cancel_endpoint_plugin_startup
 from vllm.tracing import instrument
@@ -260,6 +261,8 @@ async def serve_http(
     # Set header limits
     config.h11_max_incomplete_event_size = h11_max_incomplete_event_size
     config.h11_max_header_count = h11_max_header_count
+    if config.timeout_keep_alive > 0:
+        config.app = KeepAliveHeaderMiddleware(app, config.timeout_keep_alive)
     config.load()
     server = NoSignalServer(config, peer_loads=peer_loads)
     server.cancel_startup = partial(cancel_endpoint_plugin_startup, app.state)

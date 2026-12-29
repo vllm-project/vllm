@@ -603,6 +603,43 @@ async fn keep_alive_timeout_closes_idle_connection() {
 }
 
 #[tokio::test]
+async fn only_persistent_responses_announce_the_keep_alive_timeout() {
+    const ANNOUNCED: [&str; 2] = ["connection: keep-alive", "keep-alive: timeout=1"];
+    let cases: [(bool, &str, &[&str]); 4] = [
+        (true, "GET /health HTTP/1.1\r\nHost: a\r\n\r\n", &ANNOUNCED),
+        (
+            true,
+            "GET /health HTTP/1.1\r\nHost: a\r\nConnection: Close\r\n\r\n",
+            &["connection: close"],
+        ),
+        (true, "GET /health HTTP/1.0\r\n\r\n", &[]),
+        (
+            false,
+            "GET /health HTTP/1.1\r\nHost: a\r\n\r\n",
+            &["connection: close"],
+        ),
+    ];
+    for (keep_alive_enabled, request, expected) in cases {
+        let timeouts = ConnectionTimeouts {
+            header_read: Duration::from_secs(1),
+            keep_alive_enabled,
+        };
+        let (addr, shutdown) = spawn_server_with_timeouts(None, timeouts).await;
+        let mut tcp = TcpStream::connect(&addr).await.expect("connect");
+        tcp.write_all(request.as_bytes()).await.expect("write request");
+        // The server closes each connection, at the latest after the timeout.
+        let mut response = String::new();
+        tcp.read_to_string(&mut response).await.expect("read response");
+        let announced: Vec<_> = response
+            .lines()
+            .filter(|line| line.starts_with("connection:") || line.starts_with("keep-alive:"))
+            .collect();
+        assert_eq!(announced, expected, "{request}{response}");
+        shutdown.cancel();
+    }
+}
+
+#[tokio::test]
 async fn keep_alive_timeout_closes_idle_tls_connection() {
     // The keep-alive idle bound lives in serve_connections, below TLS; assert it
     // still fires through tls-listener's post-handshake SslStream, not just plaintext.
