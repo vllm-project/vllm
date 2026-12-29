@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Autotuning of the Inkling2 XPU kernels.
 
-Marked `autotuned` (see `tests/models/inkling2/conftest.py`): each tuned
+Marked `autotuned` (see `tests/models/inkling2/xpu/conftest.py`): each tuned
 launch times its configs on a fresh key (no pick from memory or disk) and
 its pick passes the launch's reference test. The other tests run the first
 config of every tuned launch.
@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 import torch
 
-from tests.models.inkling2 import test_core_ops
 from tests.models.inkling2.test_attention import REL_EXTENT
 from tests.models.inkling2.xpu import test_attention, test_moe, test_ops
 from vllm.models.inkling2.xpu.ops import attention as attention_ops
@@ -81,8 +80,8 @@ TUNED_LAUNCHES: dict[str, tuple[Callable[[], Any], Callable[[], None]]] = {
     ),
     "short_conv": (
         lambda: sconv_ops._sconv_kernel_tuned(True),
-        lambda: test_core_ops.test_short_conv_chunked_matches_full_sequence(
-            False, test_core_ops.LONG_STEPS
+        lambda: test_ops.test_short_conv_chunked_matches_full_sequence(
+            False, test_ops.LONG_STEPS
         ),
     ),
     "select_experts": (
