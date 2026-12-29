@@ -7,8 +7,13 @@ import msgspec
 import pytest
 
 from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockReused,
+    BlockStored,
     EventBatch,
     EventPublisherFactory,
+    KVEventAggregator,
     KVEventBatch,
     NullEventPublisher,
     ZmqEventPublisher,
@@ -38,6 +43,28 @@ def create_test_events(count: int) -> SampleBatch:
     """Create a batch of test events."""
     events = [EventSample(id=i, value=f"test-{i}") for i in range(count)]
     return SampleBatch(ts=time.time(), events=events)
+
+
+def create_test_block_event(
+    event_type: type[BlockStored] | type[BlockReused],
+) -> BlockStored | BlockReused:
+    return event_type(
+        block_hashes=[b"\xab" * 32],
+        parent_block_hash=b"\xcd" * 32,
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        lora_id=7,
+        medium="GPU",
+        lora_name="adapter",
+        extra_keys=[("adapter", "cache-salt")],
+        group_idx=2,
+        kv_cache_spec_kind="sliding_window",
+        kv_cache_spec_sliding_window=128,
+        locality="LOCAL",
+        ownership="primary",
+        session_id="session-1",
+        lookahead_token_ids=[[5, 6]],
+    )
 
 
 def test_basic_publishing(publisher, subscriber):
@@ -427,6 +454,147 @@ def test_ec_event_batch_roundtrip():
 
     assert decoded.ts == 123.0
     assert decoded.events == events
+
+
+def test_kv_event_batch_roundtrip_with_reused_blocks():
+    """Mixed batches preserve reuse tags and the complete block payload."""
+    batch = KVEventBatch(
+        ts=123.0,
+        events=[
+            create_test_block_event(BlockStored),
+            create_test_block_event(BlockReused),
+            BlockRemoved(block_hashes=[b"\xab" * 32], medium="GPU", group_idx=2),
+            AllBlocksCleared(),
+        ],
+        data_parallel_rank=2,
+    )
+    payload = msgspec.msgpack.encode(batch)
+
+    assert msgspec.msgpack.decode(payload, type=KVEventBatch) == batch
+    assert msgspec.msgpack.decode(payload)[1][1]["type"] == "BlockReused"
+
+
+def test_kv_event_subscriber_decodes_reused_blocks():
+    """The standalone subscriber understands both block announcement types."""
+    from examples.features.kv_events import kv_events_subscriber
+
+    batch = KVEventBatch(
+        ts=123.0,
+        events=[
+            create_test_block_event(BlockStored),
+            create_test_block_event(BlockReused),
+        ],
+    )
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(batch), type=kv_events_subscriber.KVEventBatch
+    )
+
+    assert decoded.ts == batch.ts
+    assert msgspec.to_builtins(decoded.events) == msgspec.to_builtins(batch.events)
+    assert isinstance(decoded.events[1], kv_events_subscriber.BlockReused)
+    assert not isinstance(decoded.events[1], kv_events_subscriber.BlockStored)
+
+
+def test_legacy_kv_event_decoder_requires_upgrade_for_reuse():
+    """Adding a new tag does not make reuse transparent to older decoders."""
+
+    class LegacyKVEventBatch(EventBatch):
+        events: list[BlockStored | BlockRemoved | AllBlocksCleared]
+
+    batch = KVEventBatch(ts=123.0, events=[create_test_block_event(BlockStored)])
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(batch), type=LegacyKVEventBatch
+    )
+    assert decoded.events == batch.events
+
+    batch.events.append(create_test_block_event(BlockReused))
+    with pytest.raises(msgspec.ValidationError, match="BlockReused"):
+        msgspec.msgpack.decode(msgspec.msgpack.encode(batch), type=LegacyKVEventBatch)
+
+
+def test_kv_event_aggregator_keeps_store_and_reuse_separate():
+    """A store vote and a reuse vote must not form a false worker quorum."""
+    stored = create_test_block_event(BlockStored)
+    reused = create_test_block_event(BlockReused)
+    assert not isinstance(reused, BlockStored)
+    aggregator = KVEventAggregator(num_workers=2)
+    aggregator.add_events([stored])
+    aggregator.add_events([reused])
+    assert aggregator.get_common_events() == []
+
+    aggregator.add_events([stored, reused])
+    assert aggregator.get_common_events() == [stored, reused]
+
+
+@pytest.mark.parametrize("publisher_config", ["tcp"], indirect=True)
+def test_llm_full_report_publishes_reused_prefix(vllm_runner, publisher_config):
+    """Real inference publishes reuse, not another store, for an adopted prefix."""
+    from vllm import SamplingParams
+
+    from .conftest import MockSubscriber
+
+    assert publisher_config.replay_endpoint is not None
+    subscriber = MockSubscriber(
+        publisher_config.endpoint.replace("*", "127.0.0.1"),
+        publisher_config.replay_endpoint.replace("*", "127.0.0.1"),
+        publisher_config.topic,
+        decode_type=KVEventBatch,
+    )
+
+    def receive_batch(
+        event_type: type[BlockStored] | type[BlockReused], first_seq: int
+    ) -> tuple[int, KVEventBatch]:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            subscriber.request_replay(first_seq)
+            for seq, batch in subscriber.receive_replay():
+                if any(isinstance(event, event_type) for event in batch.events):
+                    return seq, batch
+        raise AssertionError(f"Timed out waiting for {event_type.__name__} over ZMQ")
+
+    try:
+        with vllm_runner(
+            "facebook/opt-125m",
+            max_model_len=64,
+            max_num_seqs=1,
+            max_num_batched_tokens=64,
+            block_size=16,
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=None,
+            kv_events_config=publisher_config,
+        ) as model:
+            llm = model.get_llm()
+            params = SamplingParams(
+                max_tokens=1,
+                temperature=0,
+                extra_args={"kv_cache_report_mode": "full"},
+            )
+            prompt = {"prompt_token_ids": list(range(32))}
+            llm.generate([prompt], params, use_tqdm=False)
+            prime_seq, prime_batch = receive_batch(BlockStored, 0)
+            stored = next(
+                event for event in prime_batch.events if isinstance(event, BlockStored)
+            )
+            assert len(stored.block_hashes) == 2
+
+            llm.generate([prompt], params, use_tqdm=False)
+            _, batch = receive_batch(BlockReused, prime_seq + 1)
+            reused = [event for event in batch.events if isinstance(event, BlockReused)]
+            assert len(reused) == 1
+            assert reused[0].block_hashes == stored.block_hashes[:1]
+            assert reused[0].token_ids == list(range(16))
+            assert reused[0].parent_block_hash is None
+            assert reused[0].group_idx == stored.group_idx
+            assert reused[0].kv_cache_spec_kind == stored.kv_cache_spec_kind
+            assert [
+                block_hash
+                for event in batch.events
+                if isinstance(event, BlockStored)
+                for block_hash in event.block_hashes
+            ] == stored.block_hashes[1:]
+    finally:
+        subscriber.close()
 
 
 def test_default_endpoints_do_not_collide_across_dp_ranks():
