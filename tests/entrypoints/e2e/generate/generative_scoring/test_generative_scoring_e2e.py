@@ -149,24 +149,6 @@ class TestGenerativeScoringAPI:
         )
         assert response.status_code == expected_status
 
-    @pytest.mark.parametrize("server", [["--skip-tokenizer-init"]], indirect=True)
-    def test_token_ids_without_tokenizer(self, server: RemoteOpenAIServer):
-        response = requests.post(
-            server.url_for("generative_scoring"),
-            json={
-                "model": MODEL_NAME,
-                "query": [100, 101],
-                "items": [[200], [300, 301]],
-                "label_token_ids": [13, 27],
-            },
-            timeout=60,
-        )
-        assert response.status_code == 200, response.text
-        data = response.json()
-        assert [item["index"] for item in data["data"]] == [0, 1]
-        assert all(0 <= item["score"] <= 1 for item in data["data"])
-        assert data["usage"]["prompt_tokens"] == 7
-
     @pytest.mark.asyncio
     async def test_score_consistency(self, server: RemoteOpenAIServer):
         """Test that scores are deterministic across identical requests."""
@@ -184,6 +166,37 @@ class TestGenerativeScoringAPI:
         r1_score = r1.json()["data"][0]["score"]
         r2_score = r2.json()["data"][0]["score"]
         assert abs(r1_score - r2_score) < 1e-6
+
+
+@pytest.mark.parametrize("server", [["--skip-tokenizer-init"]], indirect=True)
+class TestGenerativeScoringWithoutTokenizer:
+    def test_token_ids(self, server: RemoteOpenAIServer):
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": [100, 101],
+                "items": [[200], [300, 301]],
+                "label_token_ids": [13, 27],
+            },
+            timeout=60,
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert [item["index"] for item in data["data"]] == [0, 1]
+        assert all(0 <= item["score"] <= 1 for item in data["data"])
+        assert data["usage"]["prompt_tokens"] == 7
+
+    @pytest.mark.parametrize("query,items", [("query", [[200]]), ([100], ["item"])])
+    def test_rejects_text(self, server: RemoteOpenAIServer, query, items):
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={"query": query, "items": items, "label_token_ids": [13, 27]},
+            timeout=60,
+        )
+        assert response.status_code == 400, response.text
+        message = response.json()["error"]["message"]
+        assert "skip_tokenizer_init" in message or "--skip-tokenizer-init" in message
 
 
 if __name__ == "__main__":

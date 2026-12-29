@@ -27,7 +27,7 @@ from vllm.entrypoints.serve.engine.protocol import (
 )
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import GenerationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, tokens_input
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
@@ -217,15 +217,6 @@ class ServingGenerativeScoring(BaseServing):
             raise self.engine_client.dead_error
         self.engine_client.check_admission(len(request.items))
 
-        tokenizer = self.renderer.tokenizer
-        if tokenizer is None and (
-            isinstance(request.query, str)
-            or any(isinstance(item, str) for item in request.items)
-        ):
-            return self.create_error_response(
-                "Tokenizer not available. Cannot process generative scoring request."
-            )
-
         # Validate label_token_ids
         vocab_size = self.model_config.get_vocab_size()
         for token_id in request.label_token_ids:
@@ -260,7 +251,7 @@ class ServingGenerativeScoring(BaseServing):
         # Build prompts for each item
         try:
             engine_inputs, prompt_token_counts = await self._build_prompts(
-                request, tokenizer, self.model_config.max_model_len
+                request, self.renderer.tokenizer, self.model_config.max_model_len
             )
         except (ValueError, TypeError) as e:
             logger.exception("Error building prompts")
@@ -381,30 +372,25 @@ class ServingGenerativeScoring(BaseServing):
             Tuple of (list of EngineInput, list of prompt token counts).
 
         """
-        # Tokenize query if it's a string
-        if isinstance(request.query, str):
-            assert tokenizer is not None
-            query_token_ids = tokenizer.encode(
-                request.query,
-                add_special_tokens=request.add_special_tokens,
-            )
-        else:
-            query_token_ids = request.query
 
+        def tokenize(prompt: str | list[int], *, add_special_tokens: bool) -> list[int]:
+            if not isinstance(prompt, str):
+                return prompt
+            if tokenizer is None:
+                raise VLLMValidationError(
+                    "Unable to get tokenizer because `skip_tokenizer_init=True`"
+                )
+            return tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+
+        query_token_ids = tokenize(
+            request.query, add_special_tokens=request.add_special_tokens
+        )
         engine_inputs: list[EngineInput] = []
         prompt_token_counts: list[int] = []
 
         for item in request.items:
-            # Tokenize item if it's a string
-            if isinstance(item, str):
-                assert tokenizer is not None
-                # Don't add special tokens for items to avoid duplicate BOS/EOS
-                item_token_ids = tokenizer.encode(
-                    item,
-                    add_special_tokens=False,
-                )
-            else:
-                item_token_ids = item
+            # Don't add special tokens for items to avoid duplicate BOS/EOS.
+            item_token_ids = tokenize(item, add_special_tokens=False)
 
             # Concatenate based on item_first setting
             if request.item_first:
