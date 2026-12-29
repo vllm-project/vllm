@@ -369,8 +369,11 @@ def mamba_chunk_scan_fwd_cpu(
     D: torch.Tensor | None,
     z: torch.Tensor | None,
     cu_seqlens: torch.Tensor,
+    chunk_states: torch.Tensor | None = None,
+    cu_chunk_seqlens: torch.Tensor | None = None,
 ) -> None:
-    """Prefill SSM scan kernel. out and final_states are written in-place."""
+    """Prefill SSM scan kernel. out, final_states and the optional
+    chunk_states (state at each chunk end) are written in-place."""
     torch.ops._C.mamba_chunk_scan_fwd_cpu(
         out,
         final_states,
@@ -382,6 +385,52 @@ def mamba_chunk_scan_fwd_cpu(
         D,
         z,
         cu_seqlens,
+        chunk_states,
+        cu_chunk_seqlens,
+    )
+
+
+def mamba_chunk_scan_fwd_ssd_cpu(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+    cu_chunk_seqlens: torch.Tensor,
+    chunk_size: int,
+    chunk_states: torch.Tensor | None,
+    final_states: torch.Tensor,
+    final_state_indices: torch.Tensor,
+    dt_softplus: bool,
+    dt_min: float,
+    dt_max: float,
+) -> None:
+    """Chunked SSD prefill on AMX. out, chunk_states (the state after each
+    chunk) and final_states[final_state_indices] are written in-place."""
+    torch.ops._C.mamba_chunk_scan_fwd_ssd_cpu(
+        out,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        initial_states,
+        cu_seqlens,
+        cu_chunk_seqlens,
+        chunk_size,
+        chunk_states,
+        final_states,
+        final_state_indices,
+        dt_softplus,
+        dt_min,
+        dt_max,
     )
 
 
@@ -403,6 +452,7 @@ class CPUActMethod(IntEnum):
     SWIGLU = 1
     GELU_AND_MUL = 2
     GELU_TANH_AND_MUL = 3
+    RELU2_NO_MUL = 4
 
 
 class CPUQuantMethod(IntEnum):
@@ -786,6 +836,7 @@ def causal_conv1d_fwd_cpu(
     has_initial_state: torch.Tensor | None,
     silu_activation: bool,
     is_weight_packed: bool,
+    pad_slot_id: int = -1,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_fwd_cpu(
         x,
@@ -796,7 +847,7 @@ def causal_conv1d_fwd_cpu(
         cache_indices,
         has_initial_state,
         silu_activation,
-        -1,
+        pad_slot_id,
         is_weight_packed,
     )
 
@@ -810,6 +861,7 @@ def causal_conv1d_update_cpu(
     conv_state_indices: torch.Tensor | None,
     is_weight_packed: bool,
     num_accepted_tokens: torch.Tensor | None = None,
+    pad_slot_id: int = -1,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_update_cpu(
         x,
@@ -819,7 +871,7 @@ def causal_conv1d_update_cpu(
         silu_activation,
         num_accepted_tokens,
         conv_state_indices,
-        -1,
+        pad_slot_id,
         is_weight_packed,
     )
 
@@ -970,12 +1022,14 @@ def cpu_attn_get_scheduler_metadata(
     enable_kv_split: bool,
     dynamic_causal: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    head_dim_v: int | None = None,
 ) -> torch.Tensor:
     scheduler_metadata = torch.ops._C.get_scheduler_metadata(
         num_reqs,
         num_heads,
         num_kv_heads,
         head_dim,
+        head_dim_v or head_dim,
         seq_lens,
         dtype,
         query_start_loc,
@@ -1375,46 +1429,193 @@ def compress_norm_rope_store_indexer_cpu(
     )
 
 
-if hasattr(torch.ops._C, "fp8_paged_mqa_logits_cpu"):
+if hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"):
 
-    @register_fake("_C::fp8_paged_mqa_logits_cpu")
-    def fp8_paged_mqa_logits_cpu_fake(
-        q_fp8: torch.Tensor,
-        kvcache_fp8: torch.Tensor,
-        weight: torch.Tensor,
+    @register_fake("_C::hc_gated_residual_mix_cpu")
+    def hc_gated_residual_mix_cpu_fake(
+        hidden: torch.Tensor,
+        block_output: torch.Tensor | None,
+        injection: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        packed_down_weight: torch.Tensor,
+        packed_up_weight: torch.Tensor,
+        hc_count: int,
+        lowrank: int,
+        eps: float,
+        num_injection: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        rows = hidden.size(0)
+        combined = (
+            hidden.new_empty(hidden.shape)
+            if block_output is not None
+            else hidden.new_empty((0,))
+        )
+        block_input = hidden.new_empty((rows, hidden.size(1) // hc_count))
+        return combined, block_input, hidden.new_empty((rows, num_injection))
+
+
+def hc_gated_residual_mix_cpu(
+    hidden: torch.Tensor,
+    block_output: torch.Tensor | None,
+    injection: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    packed_down_weight: torch.Tensor,
+    packed_up_weight: torch.Tensor,
+    hc_count: int,
+    lowrank: int,
+    eps: float,
+    num_injection: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops._C.hc_gated_residual_mix_cpu(
+        hidden,
+        block_output,
+        injection,
+        norm_weight,
+        packed_down_weight,
+        packed_up_weight,
+        hc_count,
+        lowrank,
+        eps,
+        num_injection,
+    )
+
+
+if hasattr(torch.ops._C, "qwen_moe_cpu"):
+
+    @register_fake("_C::qwen_moe_cpu")
+    def qwen_moe_cpu_fake(
+        x: torch.Tensor,
+        router_weight: torch.Tensor,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        block_size: list[int],
+        top_k: int,
+        shared_gate_up: torch.Tensor | None,
+        shared_down: torch.Tensor | None,
+        shared_gate: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return torch.empty_like(x)
+
+
+if hasattr(torch.ops._C, "paged_mqa_logits_cpu"):
+
+    @register_fake("_C::paged_mqa_logits_cpu")
+    def paged_mqa_logits_cpu_fake(
+        q: torch.Tensor,
+        kvcache: torch.Tensor,
+        weight: torch.Tensor | None,
         seq_lens: torch.Tensor,
         page_table: torch.Tensor,
         block_size: int,
         max_seq_len: int,
+        has_k_scale: bool = True,
+        score_scale: float = 1.0,
+        token_to_req: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        batch_size = q_fp8.size(0)
-        return q_fp8.new_empty((batch_size, max_seq_len), dtype=torch.float32)
+        batch_size = q.size(0)
+        return q.new_empty((batch_size, max_seq_len), dtype=torch.float32)
 
 
-def fp8_paged_mqa_logits_cpu(
-    q_fp8: torch.Tensor,
-    kvcache_fp8: torch.Tensor,
-    weight: torch.Tensor,
+def paged_mqa_logits_cpu(
+    q: torch.Tensor,
+    kvcache: torch.Tensor,
+    weight: torch.Tensor | None,
     seq_lens: torch.Tensor,
     page_table: torch.Tensor,
     block_size: int,
     max_seq_len: int,
+    has_k_scale: bool = True,
+    score_scale: float = 1.0,
+    token_to_req: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.ops._C.fp8_paged_mqa_logits_cpu(
-        q_fp8, kvcache_fp8, weight, seq_lens, page_table, block_size, max_seq_len
+    return torch.ops._C.paged_mqa_logits_cpu(
+        q,
+        kvcache,
+        weight,
+        seq_lens,
+        page_table,
+        block_size,
+        max_seq_len,
+        has_k_scale,
+        score_scale,
+        token_to_req,
     )
 
 
 def topk_transform_512_cpu(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
-    page_tables: torch.Tensor,
-    out_page_indices: torch.Tensor,
+    page_tables: torch.Tensor | None,
+    out_page_indices: torch.Tensor | None,
     page_size: int,
     out_raw_indices: torch.Tensor | None = None,
 ) -> None:
     torch.ops._C.topk_transform_512_cpu(
         scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
+    )
+
+
+def qsa_sparse_attention_cpu(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    compress_ratio: int,
+    scale: float,
+    output: torch.Tensor,
+) -> None:
+    torch.ops._C.qsa_sparse_attention_cpu(
+        query,
+        key_cache,
+        value_cache,
+        block_indices,
+        block_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio,
+        scale,
+        output,
+    )
+
+
+def qsa_store_cache_rows_cpu(
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    rows: torch.Tensor,
+) -> None:
+    torch.ops._C.qsa_store_cache_rows_cpu(cache, slot_mapping, rows)
+
+
+def qsa_compress_groups_cpu(
+    raw_keys: torch.Tensor,
+    raw_positions: torch.Tensor | None,
+    compressor_state_cache: torch.Tensor,
+    compressor_state_block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    compress_ratio: int,
+    rope_cache: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops._C.qsa_compress_groups_cpu(
+        raw_keys,
+        raw_positions,
+        compressor_state_cache,
+        compressor_state_block_table,
+        token_to_req,
+        query_start_loc,
+        logical_positions,
+        compressed_slots,
+        compress_ratio,
+        rope_cache,
     )
 
 

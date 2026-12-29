@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +16,7 @@ use vllm_chat::{
     ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_llm::MmInputFormat;
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
@@ -22,10 +24,10 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
+use crate::tls::ServerTls;
 use crate::{
     HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
     listener::{Listener, MaybeTlsListener},
-    tls,
 };
 
 /// Configuration for the engine-free text rendering server.
@@ -74,6 +76,8 @@ pub struct RenderConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// How many requests may prepare media at once.
+    pub media_concurrency: NonZeroUsize,
     pub tls: Option<TlsConfig>,
 }
 
@@ -239,19 +243,16 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     .with_accept_any(config.skip_model_name_validation);
     validate_lora_modules(&served_model_names, &config.lora_modules)?;
     // Only multimodal preprocessing reads the dtype.
-    let model_dtype = (loaded.chat_backend.multimodal_model_info().is_some()).then(|| {
-        (config.dtype).unwrap_or_else(|| auto_model_dtype(loaded.text_backend.config_dtype()))
-    });
-    if let Some(model_dtype) = model_dtype {
-        info!(
-            dtype = model_dtype.as_str(),
-            "multimodal preprocessing enabled"
-        );
+    let dtype =
+        (config.dtype).unwrap_or_else(|| auto_model_dtype(loaded.text_backend.config_dtype()));
+    if loaded.chat_backend.multimodal_model_info().is_some() {
+        info!(dtype = dtype.as_str(), "multimodal preprocessing enabled");
     }
     let max_model_len = config.max_model_len.unwrap_or(u32::MAX);
     let text = TextRequestProcessor::new(loaded.text_backend, max_model_len)
         .with_max_logprobs(config.max_logprobs);
-    let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
+    let format = MmInputFormat::Features { dtype };
+    let chat = ChatRequestProcessor::new(loaded.chat_backend, format, config.max_model_len)
         .with_tool_strict_level(config.tool_strict_level)
         .with_reasoning_effort_map(
             config
@@ -260,7 +261,8 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
                 .map(|(effort, value)| (effort.as_str().to_owned(), value.clone()))
                 .collect(),
         )
-        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
+        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
+        .with_media_concurrency(config.media_concurrency);
     Ok(Arc::new(RenderState {
         model: config.model.clone(),
         served_model_names,
@@ -279,10 +281,10 @@ pub async fn serve_render(
     shutdown: CancellationToken,
 ) -> Result<()> {
     config.validate(&registry).context("invalid render server configuration")?;
-    let tls_config = config
+    let server_tls = config
         .tls
         .as_ref()
-        .map(tls::build_server_config)
+        .map(|tls| ServerTls::build(tls, false))
         .transpose()
         .context("invalid TLS configuration")?;
     let state = tokio::select! {
@@ -293,17 +295,15 @@ pub async fn serve_render(
         host: config.host.clone(),
         port: config.port,
     };
-    let listener = Listener::bind(&listener_mode)
-        .await
-        .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
+    let listener = Listener::bind("render server", &listener_mode).await?;
     let address = listener.local_addr_display()?;
-    let scheme = if tls_config.is_some() {
+    let scheme = if server_tls.is_some() {
         "https"
     } else {
         "http"
     };
-    let listener = match tls_config {
-        Some(context) => MaybeTlsListener::tls(listener, context),
+    let listener = match &server_tls {
+        Some(tls) => MaybeTlsListener::tls(listener, tls.http.clone()),
         None => MaybeTlsListener::plain(listener),
     };
     info!(
@@ -329,7 +329,7 @@ mod tests {
         let modules = |specs: &[&str]| -> Vec<LoraModulePath> {
             specs.iter().map(|spec| spec.parse().unwrap()).collect()
         };
-        assert!(validate_lora_modules(&served, &modules(&["a=org/a", "b=org/b"])).is_ok());
+        validate_lora_modules(&served, &modules(&["a=org/a", "b=org/b"])).unwrap();
         assert!(validate_lora_modules(&served, &modules(&["qwen=org/a"])).is_err());
         assert!(validate_lora_modules(&served, &modules(&["a=org/a", "a=org/b"])).is_err());
     }
@@ -377,6 +377,7 @@ mod tests {
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
+            media_concurrency: NonZeroUsize::MIN,
             tls: None,
         }
     }
