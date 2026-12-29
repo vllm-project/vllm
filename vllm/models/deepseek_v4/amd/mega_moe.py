@@ -12,21 +12,27 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
+from vllm.config.quantization import quant_key_name
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    resolve_default_moe_activation_key,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.base import (
     ONLINE_SHARED_EXPERT_QUANTIZERS,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_and_maybe_dequant_weights,
+    kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -128,6 +134,10 @@ def _eplb_place_experts_kernel(
             mask=row_mask,
         )
     tl.store(out_ids_ptr + rows[:, None] * out_k + ks[None, :], p, mask=mask)
+
+
+# MegaMoEV2 quant of each supported MoE activation key; weights are MXFP4.
+_MEGA_MOE_QUANTS = {kMxfp8Dynamic: "a8w4", kMxfp4Dynamic: "a4w4"}
 
 
 # AITER's tuned MegaMoE profile for DeepSeek-V4.1-Flash on EP8 is keyed on 48
@@ -232,6 +242,33 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.swiglu_limit = swiglu_limit or 0.0
+        from vllm.compilation.backends import model_tag
+
+        # The model tag is the only target/draft signal at construction: a
+        # speculative draft is built with the target's VllmConfig (its
+        # `quantization_config` included, and no field marks the draft) under
+        # its speculator's tag (`set_model_tag` in v1/worker/gpu/spec_decode),
+        # while the target keeps the default "backbone" tag.
+        is_target = model_tag == "backbone"
+        # MXFP8 activations unless `--quantization-config.moe.activation` says
+        # otherwise for the target model; a draft keeps them. MegaMoEV2
+        # quantizes its BF16 input itself.
+        activation = (
+            resolve_default_moe_activation_key(kMxfp8Dynamic)
+            if is_target
+            else kMxfp8Dynamic
+        )
+        if activation not in _MEGA_MOE_QUANTS:
+            raise ValueError(
+                "AITER MegaMoE supports quantization_config.moe.activation "
+                f"mxfp8 (default) or mxfp4, got {quant_key_name(activation)}."
+            )
+        self.quant = _MEGA_MOE_QUANTS[activation]
+        logger.info_once(
+            "AITER MegaMoE runs %s for the %s.",
+            self.quant,
+            "target model" if is_target else f"draft model ({model_tag})",
+        )
         self.max_num_tokens = next_power_of_2(
             vllm_config.scheduler_config.max_num_batched_tokens
         )
@@ -294,8 +331,28 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         return True if return_success else None
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
-        """Local slots that logical expert `expert_id` occupies on this rank
-        under EPLB's initial placement."""
+        """Local slots that logical expert `expert_id` occupies on this rank."""
+        state = self.eplb_state
+        if (
+            state.logical_to_physical_map is not None
+            and state.logical_replica_count is not None
+        ):
+            cached = getattr(self, "_reload_log2local", None)
+            if cached is None:
+                mapping = state.logical_to_physical_map.cpu()
+                counts = state.logical_replica_count.cpu()
+                start = self.experts_start_idx
+                end = start + self.num_routed_local_experts
+                cached = [
+                    [
+                        p - start
+                        for p in mapping[e, : int(counts[e])].tolist()
+                        if start <= p < end
+                    ]
+                    for e in range(self.num_logical_experts)
+                ]
+                self._reload_log2local = cached
+            return cached[expert_id]
         start = self.experts_start_idx
         return [
             p - start
@@ -322,21 +379,28 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             weight_scale.data[slot].copy_(scale.view(torch.uint8))
 
     def finalize_weights(self) -> None:
+        """Shuffle the checkpoint-layout weights for the kernels; reruns after
+        every weight update."""
+        self._reload_log2local = None
+        n = self.num_local_experts
+        for name, is_w13, k_dim in (
+            ("w13_weight", True, self.hidden_size),
+            ("w2_weight", False, self.intermediate_size),
+        ):
+            weight = getattr(self, name).data
+            replace_parameter(
+                self, name, rocm_aiter_ops.shuffle_weight_a16w4(weight, 16, is_w13)
+            )
+            scale = getattr(self, f"{name}_scale").data
+            replace_parameter(
+                self,
+                f"{name}_scale",
+                rocm_aiter_ops.shuffle_scale_a16w4(
+                    scale.view(-1, k_dim // 32), n, is_w13
+                ),
+            )
         if self._capacities:
             return
-        n = self.num_local_experts
-        self.w13_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
-            self.w13_weight.data, 16, True
-        )
-        self.w13_weight_scale.data = rocm_aiter_ops.shuffle_scale_a16w4(
-            self.w13_weight_scale.data.view(-1, self.hidden_size // 32), n, True
-        )
-        self.w2_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
-            self.w2_weight.data, 16, False
-        )
-        self.w2_weight_scale.data = rocm_aiter_ops.shuffle_scale_a16w4(
-            self.w2_weight_scale.data.view(-1, self.intermediate_size // 32), n, False
-        )
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             FIXED_SLOT_MAX_MTPR,
         )
@@ -359,6 +423,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
         return build_mega_moe_bundle_plan(
             max_tok_per_rank,
+            a_dtype="fp4" if self.quant == "a4w4" else "fp8",
             experts_per_rank=self.num_local_experts,
             model_dim=self.hidden_size,
             inter_dim=self.intermediate_size,
@@ -367,27 +432,24 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
     def _slot_group_key(self) -> tuple:
         """The runtime shape that layers sharing one `MegaMoEV2` have in common
-        (matches the shape part of `get_runtime`'s cache key). Used to count
-        slots per runtime, so a drafter's distinct shape does not inflate the
-        target's `large_m_state_slots`."""
+        (part of `get_runtime`'s cache key). Used to count slots per runtime,
+        so a drafter's distinct shape does not inflate the target's
+        `large_m_state_slots`."""
         return (
             self.num_experts,
             self.top_k,
             self.hidden_size,
             self.intermediate_size,
             self.swiglu_limit,
+            self.quant,
         )
 
     def get_runtime(self, max_tok_per_rank: int) -> Any:
         key = (
             id(get_ep_group().cpu_group),
             torch.accelerator.current_device_index(),
-            self.num_experts,
-            self.top_k,
-            self.hidden_size,
-            self.intermediate_size,
             max_tok_per_rank,
-            self.swiglu_limit,
+            *self._slot_group_key(),
         )
         runtime = self._runtime_cache.get(key)
         if runtime is None:
@@ -400,7 +462,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 inter_dim=self.intermediate_size,
                 experts=self.num_experts,
                 topk=self.top_k,
-                quant="a8w4",
+                quant=self.quant,
                 w1=self.w13_weight,
                 w1_scale=self.w13_weight_scale,
                 w2=self.w2_weight,
