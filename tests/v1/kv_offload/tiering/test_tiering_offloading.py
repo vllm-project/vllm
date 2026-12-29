@@ -491,13 +491,10 @@ def recording_tiers(manager_lock, request):
             self.eviction_checks.append(key)
             return super().is_evictable(key)
 
-        def lookup(self, keys, req_context, **kwargs):
+        def _lookup_chunks(self, keys, *, stop_on_miss):
+            # Record only the keys the CPU actually visits before it stops.
             self.batches.append([])
-            return super().lookup(keys, req_context, **kwargs)
-
-        def lookup_for_commit(self, keys):
-            self.batches.append([])
-            return super().lookup_for_commit(keys)
+            return super()._lookup_chunks(keys, stop_on_miss=stop_on_miss)
 
         def _get_hit_chunk(self, key):
             self.batches[-1].append(key)

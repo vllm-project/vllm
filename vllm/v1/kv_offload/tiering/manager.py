@@ -1575,17 +1575,18 @@ class TieringOffloadingManager(OffloadingManager):
         return has_pending([next(unpinned)]) or has_pending(list(unpinned))
 
     def _lookup_primary(
-        self, keys: Sequence[OffloadKey], req_context: ReqContext
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        *,
+        stop_on_miss: bool = False,
     ) -> list[LookupResult]:
-        results = list(self.primary_tier.lookup(keys, req_context))
-        self._mark_inflight(keys, results)
-        return results
-
-    def _mark_inflight(
-        self, keys: Sequence[OffloadKey], results: list[LookupResult]
-    ) -> None:
-        """Queued promotions count as pending before they take a primary slot."""
-        assert len(keys) == len(results)
+        """Count queued promotions as pending before they take a primary slot."""
+        if stop_on_miss:
+            results = self.primary_tier.lookup_for_commit(keys)
+        else:
+            results = list(self.primary_tier.lookup(keys, req_context))
+            assert len(keys) == len(results)
         if self._inflight_promotion_keys:
             for idx, result in enumerate(results):
                 if (
@@ -1593,6 +1594,7 @@ class TieringOffloadingManager(OffloadingManager):
                     and keys[idx] in self._inflight_promotion_keys
                 ):
                     results[idx] = LookupResult.HIT_PENDING
+        return results
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
@@ -1602,11 +1604,10 @@ class TieringOffloadingManager(OffloadingManager):
     def _locate_plan(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        results = self.primary_tier.lookup_for_commit(keys)
+        results = self._lookup_primary(keys, req_context, stop_on_miss=True)
         end = len(results)
         prefix = keys if end == len(keys) else keys[:end]
-        self._mark_inflight(prefix, results)
-        located = self._resolve(prefix, results, req_context)
+        located = self._locate(prefix, req_context, primary_results=results)
 
         # Only probe the suffix if the first CPU miss can be served.
         if end == len(keys) or results[-1] is not LookupResult.HIT_PENDING:
@@ -1620,28 +1621,14 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
         *,
         promote: bool = True,
+        primary_results: list[LookupResult] | None = None,
     ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        """Recheck a commit or claim in key order without counting discovery again.
-
-        A pending key needs a promotion only if a source tier is returned.
-        """
+        """Recheck keys in order, updating supplied primary results in place."""
         if not keys:
-            return zip((), (), (), strict=True)
-        results = self._lookup_primary(keys, req_context)
-        return self._resolve(
-            keys, results, req_context, exclude_tier_idx, promote=promote
-        )
-
-    def _resolve(
-        self,
-        keys: Sequence[OffloadKey],
-        results: list[LookupResult],
-        req_context: ReqContext,
-        exclude_tier_idx: int | None = None,
-        *,
-        promote: bool = True,
-    ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        """Resolve secondary hits in place and pair each result with its source."""
+            return ()
+        results = primary_results
+        if results is None:
+            results = self._lookup_primary(keys, req_context)
         sources: list[int | None] = [None] * len(keys)
         if promote and not self._promotions_held and LookupResult.MISS in results:
             unresolved = [
