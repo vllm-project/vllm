@@ -4,7 +4,7 @@
 its combine, gate/sink, the DSpark draft block attention) against the fp32
 reference of `tests/models/inkling2/test_attention.py`, on BF16 paged KV
 caches (pages 16, 64 (the XPU default) and 128). The prologue + decode graph
-replay runs there too."""
+replay is tested here too."""
 
 import pytest
 import torch
@@ -561,3 +561,115 @@ def test_plan_decode_attention_full_layers_never_fall_back_to_prefill(max_query_
     for num_reqs in range(1, 2049):
         splits = plan_decode_attention(False, num_reqs, max_query_len, 24, 8, 0)
         assert splits >= 1, (num_reqs, splits)
+
+
+@pytest.mark.parametrize("is_local", [False, True])
+@pytest.mark.parametrize("num_splits", [1, 9])
+@torch.inference_mode()
+def test_inkling2_decode_attention_after_prologue(is_local, num_splits):
+    """Graph replay of prologue and decode matches the serialized launches."""
+    from vllm.models.inkling2 import attention_prologue, shift_rel_proj
+
+    torch.manual_seed(0)
+    device = DEVICE
+    heads, kv_heads, d_rel, page = 12, 2, 16, 128
+    q_lens, kv_lens = [8, 1], [3000, 300]
+    num_reqs, num_tokens = len(q_lens), sum(q_lens)
+    max_blocks = -(-max(kv_lens) // page)
+    req = torch.arange(num_reqs, device=device).repeat_interleave(
+        torch.tensor(q_lens, device=device)
+    )
+    cu_seqlens_q = torch.tensor([0, *q_lens], device=device).cumsum(0).int()
+    seq_lens = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+    pos = seq_lens[req] - cu_seqlens_q[1:][req] + torch.arange(num_tokens).to(device)
+    kv = torch.randn(num_reqs * max_blocks + 1, page, kv_heads, 2 * HEAD_DIM)
+    kv = kv.to(device, torch.bfloat16)
+    key_cache, value_cache = kv.split(HEAD_DIM, dim=-1)
+    block_table = (torch.randperm(kv.shape[0] - 1, device=device) + 1).int()
+    block_table = block_table.view(num_reqs, max_blocks)
+    kv_slots = block_table[req, pos // page].long() * page + pos % page
+    conv_blocks = max(kv_lens) // 4 + 1
+    conv_cache = torch.randn(num_reqs * conv_blocks + 1, kv_heads, 4, 1024)
+    conv_cache = conv_cache.to(device, torch.bfloat16)
+    conv_table = torch.arange(1, num_reqs * conv_blocks + 1, device=device).int()
+    conv_table = conv_table.view(num_reqs, conv_blocks)
+    conv_slots = conv_table[req, pos // 4].long() * 4 + pos % 4
+    width = heads * (2 * HEAD_DIM + d_rel + 1)
+    proj = torch.randn(num_tokens, width, device=device).bfloat16()
+    q = proj[:, : heads * HEAD_DIM].view(num_tokens, heads, HEAD_DIM)
+    r = proj[:, heads * HEAD_DIM : heads * (HEAD_DIM + d_rel)]
+    gate = proj[:, heads * (HEAD_DIM + d_rel) : -heads]
+    k, v = gate[:, : kv_heads * HEAD_DIM], gate[:, -kv_heads * HEAD_DIM :]
+    sinks = proj[:, -heads:]
+    conv_weight = torch.randn(kv_heads * HEAD_DIM, 4, device=device).bfloat16()
+    rel_proj = torch.randn(d_rel, REL_EXTENT, device=device).bfloat16()
+    rel_proj = shift_rel_proj(rel_proj, is_local)
+    clipped_q = torch.empty_like(q)
+    rel = q.new_empty(num_tokens + 128, heads, REL_EXTENT + 256)
+    out = torch.empty(gate.shape, device=device, dtype=torch.bfloat16)
+    kv_init, conv_init = kv.clone(), conv_cache.clone()
+
+    def run():
+        attention_prologue(
+            q,
+            r.view(num_tokens, heads, d_rel),
+            k,
+            v,
+            q.new_ones(heads, HEAD_DIM),
+            q.new_ones(heads, d_rel),
+            None,
+            rel_proj,
+            conv_weight,
+            conv_weight,
+            None,
+            None,
+            conv_cache,
+            pos,
+            conv_table,
+            req.int(),
+            conv_slots,
+            cu_seqlens_q[req],
+            key_cache,
+            value_cache,
+            kv_slots,
+            clipped_q,
+            rel,
+            cu_seqlens_q,
+            seq_lens,
+            clip_threshold=22.6,
+            rel_threshold=8.0,
+            norm_eps=1e-6,
+        )
+        if sync:
+            torch.accelerator.synchronize()
+        rel_decode_attention(
+            clipped_q,
+            key_cache,
+            value_cache,
+            rel,
+            gate,
+            sinks,
+            out,
+            block_table=block_table,
+            cache_seqlens=seq_lens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_query_len=max(q_lens),
+            num_actual_tokens=num_tokens,
+            softmax_scale=HEAD_DIM**-0.5,
+            is_local=is_local,
+            num_splits=num_splits,
+        )
+
+    sync = True
+    run()
+    expected = out.clone()
+    sync = False
+    graph, capture = device_graph()
+    with capture:
+        run()
+    for _ in range(3):
+        kv.copy_(kv_init)
+        conv_cache.copy_(conv_init)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)

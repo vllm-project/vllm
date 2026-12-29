@@ -33,12 +33,6 @@ requires_rel_attention = pytest.mark.skipif(
     not (_sm90 or _rocm_supported),
     reason="Inkling2 attention requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
-_is_xpu = current_platform.is_xpu()
-requires_rel_attention_or_xpu = pytest.mark.skipif(
-    not (_sm90 or _rocm_supported or _is_xpu),
-    reason="Inkling2 attention requires Hopper, Blackwell, gfx942, gfx950 or an "
-    "Intel GPU",
-)
 
 HEAD_DIM = 128
 REL_EXTENT = 1024
@@ -435,15 +429,15 @@ def test_inkling2_rel_decode_attention(
     assert (out[num_tokens:] == 0).all()
 
 
-@requires_rel_attention_or_xpu
+@requires_rel_attention
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("num_splits", [1, 9])
 @torch.inference_mode()
 def test_inkling2_decode_attention_after_prologue(is_local, num_splits):
     """Back to back under PDL (CUDA graph replay), the decode kernel loads
     cached keys while the prologue still writes the new ones: it must match a
-    run with the two launches serialized. (ROCm and XPU have no PDL: this
-    checks the graph replay.)"""
+    run with the two launches serialized. (ROCm has no PDL: this checks the
+    graph replay.)"""
     from vllm.models.inkling2 import (
         attention_prologue,
         rel_decode_attention,
@@ -451,7 +445,7 @@ def test_inkling2_decode_attention_after_prologue(is_local, num_splits):
     )
 
     torch.manual_seed(0)
-    device = current_platform.device_type
+    device = "cuda"
     heads, kv_heads, d_rel, page = 12, 2, 16, 128
     q_lens, kv_lens = [8, 1], [3000, 300]
     num_reqs, num_tokens = len(q_lens), sum(q_lens)
@@ -545,9 +539,8 @@ def test_inkling2_decode_attention_after_prologue(is_local, num_splits):
     run()
     expected = out.clone()
     sync = False
-    graphs = torch.xpu if _is_xpu else torch.cuda
-    graph = torch.xpu.XPUGraph() if _is_xpu else torch.cuda.CUDAGraph()
-    with graphs.graph(graph):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
         run()
     for _ in range(3):
         kv.copy_(kv_init)

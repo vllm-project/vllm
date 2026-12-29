@@ -4,21 +4,21 @@
 isolation, the features XPU rejects (LoRA, FP8 KV, BF16 experts, FP16,
 pipeline parallelism), the vision tower wiring, the loop controllers, and
 tiny random-weight engines of both architectures (TP=1, BF16 KV) and the
-DSpark draft. The routed-experts capture runs in
-`tests/models/inkling2/test_model.py`."""
+DSpark draft, including routed-experts capture."""
 
 import json
 import logging
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 import torch
 
 from tests.models.inkling2.test_model import TINY_CONFIG, TINY_LOOP_CONFIG
 from tests.models.inkling2.xpu.utils import DEVICE, write_config
 from tests.models.utils import check_logprobs_close
-from vllm import SamplingParams
+from vllm import LLM, SamplingParams
 from vllm.config import (
     CacheConfig,
     LoRAConfig,
@@ -299,6 +299,129 @@ def _engine_kwargs(looped: bool, **kwargs):
         "limit_mm_per_prompt": {"image": 0},
         **kwargs,
     }
+
+
+def _record_moe_routing(model: torch.nn.Module) -> None:
+    from vllm.models.inkling2.xpu.loop import Inkling2LoopDecoderLayer
+    from vllm.models.inkling2.xpu.moe import Inkling2MoE
+    from vllm.models.inkling2.xpu.ops.linear import linear_k_groups
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+    calls: list[torch.Tensor] = []
+    model.routing_calls = calls
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+
+    def hook(moe: Inkling2MoE, args: tuple) -> None:
+        gate = moe.gate
+        logits = linear_k_groups(args[0].contiguous(), gate.weight)
+        ids = torch.topk(logits.sigmoid() + gate.bias, gate.topk).indices
+        with gpu_sync_allowed():
+            calls.append(ids.sort(-1).values.cpu())
+
+    for module in model.modules():
+        if isinstance(module, Inkling2LoopDecoderLayer):
+            down, gain_forget = module.controller_down, module.controller_gain_forget
+            down.normal_(std=down.shape[-1] ** -0.5, generator=generator)
+            gain_forget.normal_(std=gain_forget.shape[-1] ** -0.5, generator=generator)
+        if isinstance(module, Inkling2MoE):
+            module.gate.weight.normal_(generator=generator)
+            module.gate.bias.zero_()
+            module.register_forward_pre_hook(hook)
+
+
+def _routing_calls(model: torch.nn.Module) -> list[torch.Tensor]:
+    return model.routing_calls
+
+
+@pytest.mark.parametrize("looped", [False, True])
+def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
+    """Capture the experts for each layer visit and prompt token."""
+    config = TINY_LOOP_CONFIG if looped else TINY_CONFIG
+    llm = LLM(
+        model=write_config(tmp_path, config),
+        **_engine_kwargs(
+            looped,
+            enforce_eager=True,
+            enable_return_routed_experts=True,
+            enable_prefix_caching=True,
+        ),
+    )
+    num_visits = 8 if looped else 2
+    assert llm.llm_engine.model_config.hf_text_config.num_layer_visits == num_visits
+    llm.apply_model(_record_moe_routing)
+    prompt = list(range(2, 202))
+    output = llm.generate(
+        [{"prompt_token_ids": prompt}],
+        SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False),
+    )[0]
+    calls = llm.apply_model(_routing_calls)[0]
+    assert len(calls) == num_visits and all(len(c) == len(prompt) for c in calls)
+    experts = output.outputs[0].routed_experts
+    assert experts is not None and experts.shape[1:] == (num_visits, 8)
+    n = len(prompt) - 1
+    captured = torch.from_numpy(experts[:n].astype("int64")).sort(-1).values
+    for visit, call in enumerate(calls):
+        torch.testing.assert_close(captured[:, visit], call[:n], atol=0, rtol=0)
+    if looped:
+        assert not torch.equal(captured[:, 1], captured[:, 3])
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
+def test_tiny_loop_model_routed_experts_objects(
+    tmp_path, enable_pickle, monkeypatch, async_scheduling
+):
+    """Object-store rows preserve the experts for every loop-layer visit."""
+    from tests.distributed.aux_output_connector.utils import DictObjectStore
+    from vllm.distributed.aux_output_connector.object_store import (
+        aux_salt_prefix,
+        read_aux_rows,
+    )
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setattr(DictObjectStore, "created", [])
+    llm = LLM(
+        model=write_config(tmp_path, TINY_LOOP_CONFIG),
+        **_engine_kwargs(
+            True,
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            async_scheduling=async_scheduling,
+            aux_output_config={
+                "enable_return_routed_experts": True,
+                "object_key_prefix": "job",
+                "object_store": f"{DictObjectStore.__module__}.DictObjectStore",
+                "object_store_extra_config": {"bucket": "b"},
+            },
+        ),
+    )
+    [store] = DictObjectStore.created
+    assert store.extra_config == {"bucket": "b"}
+    num_visits = llm.llm_engine.model_config.hf_text_config.num_layer_visits
+    assert num_visits == 8
+    llm.apply_model(_record_moe_routing)
+    prompt = list(range(2, 202))
+    params = SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+    output = llm.generate([{"prompt_token_ids": prompt, "cache_salt": "g/1"}], params)[
+        0
+    ].outputs[0]
+    calls = list(llm.apply_model(_routing_calls)[0])
+    llm.generate([{"prompt_token_ids": [2, 3]}], params)
+    listing = output.aux_objects
+    assert output.routed_experts is None and listing
+    assert all(key.startswith(aux_salt_prefix("job", "g/1")) for key, _, _ in listing)
+    assert [start for _, start, _ in listing][0] == 0
+    assert all(a[2] == b[1] for a, b in zip(listing, listing[1:]))
+    rows = [
+        read_aux_rows(store, [key], "routed_experts", timeout_s=30)[: end - start]
+        for key, start, end in listing
+    ]
+    objects = np.concatenate(rows)
+    assert objects.shape == (len(prompt), num_visits, 8)
+    assert len(calls) == num_visits and all(len(c) == len(prompt) for c in calls)
+    n = len(prompt) - 1
+    captured = torch.from_numpy(objects[:n].astype("int64")).sort(-1).values
+    for visit, call in enumerate(calls):
+        torch.testing.assert_close(captured[:, visit], call[:n], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
