@@ -355,12 +355,23 @@ def test_dummy_run_requests_fit_in_budget(
         (2048, 512, 4, 1, (409, 4)),
     ],
 )
+@pytest.mark.parametrize("adaptive", [False, True])
 def test_dummy_sampler_run_profiles_verify_logits(
-    max_num_tokens, max_num_reqs, decode_query_len, draft_slots, expected
+    monkeypatch,
+    max_num_tokens,
+    max_num_reqs,
+    decode_query_len,
+    draft_slots,
+    expected,
+    adaptive,
 ):
     """With spec decoding, the profiled logits and sampler must cover a verify
     step's num_reqs * decode_query_len rows, which warmup_kernels runs after
-    the KV cache is sized; one row per request under-reserves and OOMs."""
+    the KV cache is sized with fixed draft counts; one row per request
+    under-reserves and OOMs."""
+    monkeypatch.setattr(
+        model_runner_module, "maybe_reserve_topk_topp_workspace", Mock()
+    )
     hidden_size = 16
     logits_rows = []
     sampled = []
@@ -374,6 +385,9 @@ def test_dummy_sampler_run_profiles_verify_logits(
         device=torch.device("cpu"),
     )
     runner.model_state = SimpleNamespace(dummy_sampler_run=lambda *args: False)
+    runner.vllm_config = None
+    adaptive_verification = object() if adaptive else None
+    runner.adaptive_verification = adaptive_verification
 
     def compute_logits(hidden_states):
         logits_rows.append(hidden_states.shape[0])
@@ -383,13 +397,18 @@ def test_dummy_sampler_run_profiles_verify_logits(
 
     def record(logits, input_batch, *args):
         assert logits.shape[0] == input_batch.cu_num_logits_np[-1]
+        assert runner.adaptive_verification is None
+        if runner.rejection_sampler is not None:
+            assert not runner.rejection_sampler.enable_adaptive_verification
         sampled.append((input_batch.num_reqs, logits.shape[0] // input_batch.num_reqs))
 
     runner.sampler = Mock(side_effect=record)
     runner.rejection_sampler = None
     runner.speculator = None
     if decode_query_len > 1:
-        runner.rejection_sampler = Mock(side_effect=record)
+        runner.rejection_sampler = Mock(
+            side_effect=record, enable_adaptive_verification=adaptive
+        )
         runner.speculator = SimpleNamespace(draft_logits=None)
         runner.speculative_config = SimpleNamespace(
             max_num_new_slots_for_drafting=draft_slots
@@ -401,6 +420,9 @@ def test_dummy_sampler_run_profiles_verify_logits(
     num_rows = expected[0] * expected[1]
     assert logits_rows == [num_rows]
     assert sampled and set(sampled) == {expected}
+    assert runner.adaptive_verification is adaptive_verification
+    if runner.rejection_sampler is not None:
+        assert runner.rejection_sampler.enable_adaptive_verification is adaptive
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
