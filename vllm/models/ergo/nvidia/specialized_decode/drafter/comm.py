@@ -98,6 +98,7 @@ class ArNorm:
         # overlap this all-reduce's NVLink round trip (its reads of our outputs wait
         # for our completion; every CTA here is resident once it triggers).
         cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.cluster_arrive_relaxed()
         cute.arch.griddepcontrol_wait()
         values = cute.make_rmem_tensor(8, Float32)
         if active:
@@ -139,6 +140,8 @@ class ArNorm:
         if lane == 0:
             sums[warp] = square
         cute.arch.sync_threads()
+        # All CTAs must have started before we write their shared memory.
+        cute.arch.cluster_wait()
         if tid == 0:
             block = add_rn(add_rn(sums[0], sums[1]), add_rn(sums[2], sums[3]))
             for peer in cutlass.range_constexpr(AR_CTAS):
@@ -294,7 +297,7 @@ def compile_ar_norm(tp, residual, cap, hidden, device):
 class DrafterComm:
     """The drafter's TP all-reduces and gathers over `group` (the TP device group):
     two parities of the [TP, ROWS_CAP, H] all-reduce mailbox, the context-
-    projection gather row [CONTEXT_ROWS_CAP, H] and the lm_head logits row
+    projection's two gather rows [CONTEXT_ROWS_CAP, H] and the lm_head logits row
     [ROWS_CAP, vocab_padded] (`logits_dtype`: the head's output dtype). Built at
     model load, before the KV-cache memory profile and every capture. Methods
     return None for a shape they do not serve (the caller runs the stock
@@ -314,8 +317,11 @@ class DrafterComm:
         self.hidden, self.logits_dtype = hidden, logits_dtype
         bf16_words = hidden // 2
         self.ar = LamportRows(group, device, (2, tp, ROWS_CAP, bf16_words), PAIR_SENT)
-        self.context = LamportRows(
-            group, device, (CONTEXT_ROWS_CAP, bf16_words), PAIR_SENT
+        # Separate mailboxes: at the end of a prompt, an eager gather runs right
+        # before the graph's, which could overwrite rows a slow rank hasn't read.
+        self.eager_context, self.graph_context = (
+            LamportRows(group, device, (CONTEXT_ROWS_CAP, bf16_words), PAIR_SENT)
+            for _ in range(2)
         )
         self.logits = None
         if vocab_shard and vocab_shard % 8 == 0:
@@ -385,8 +391,12 @@ class DrafterComm:
         """The column-parallel context projection's [M, H / TP] -> [M, H]."""
         if shard.dtype != torch.bfloat16 or shard.shape[1] * self.tp != self.hidden:
             return None
+        in_graph = torch.cuda.is_current_stream_capturing()
         return self._gather(
-            self.context, shard, CONTEXT_ROWS_CAP, (shard.shape[0], self.hidden)
+            self.graph_context if in_graph else self.eager_context,
+            shard,
+            CONTEXT_ROWS_CAP,
+            (shard.shape[0], self.hidden),
         )
 
     def gather_logits(self, shard):
