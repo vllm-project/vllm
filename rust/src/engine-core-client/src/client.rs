@@ -1113,15 +1113,20 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Finish the current weight update.
-    pub async fn finish_weight_update(&self) -> Result<()> {
-        self.collective_rpc(
-            "finish_weight_update",
-            None,
-            Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
-        )
-        .await?;
+    /// Finish the current weight update and optionally commit `weight_version`.
+    pub async fn finish_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
+        self.inner
+            .call_utility::<(), _>(
+                "finish_weight_update",
+                (weight_version,),
+                Some(self.inner.readiness().recheck_after_call()),
+            )
+            .await?;
+        if let Some(weight_version) = weight_version {
+            self.inner
+                .call_utility::<(), _>("set_weight_version", (weight_version, true), None)
+                .await?;
+        }
         Ok(())
     }
 

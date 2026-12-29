@@ -10,10 +10,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
@@ -66,7 +64,7 @@ class TieringMetricsTracker:
         # Load plans that pin each primary chunk. Requests with a common prefix
         # pin the same chunks, which take room only once.
         self._plan_pins: Counter[OffloadKey] = Counter()
-        self._stats = OffloadingConnectorStats()
+        self._stats = OffloadingStats()
 
     @functools.cache  # noqa: B019
     def tier_label(self, tier_idx: int) -> TierLabel:
@@ -255,9 +253,7 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
-    def add_tier_label(
-        self, tier_idx: int, tier_stats: OffloadingConnectorStats
-    ) -> None:
+    def add_tier_label(self, tier_idx: int, tier_stats: OffloadingStats) -> None:
         tier_label = self.tier_label(tier_idx)
         _, values = tier_stats.metric_sections()
         for name, label_values in values.items():
@@ -274,8 +270,8 @@ class TieringMetricsTracker:
                 labelvalues=self.tier_label(i),
             )
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
-        active_transfer_stats = OffloadingConnectorStats()
+    def take_stats(self) -> OffloadingStats | None:
+        active_transfer_stats = OffloadingStats()
         self._observe_active_transfer_stats(active_transfer_stats)
 
         stats = None
@@ -286,7 +282,7 @@ class TieringMetricsTracker:
                 stats = self._stats
             else:
                 stats.aggregate(self._stats)
-            self._stats = OffloadingConnectorStats()
+            self._stats = OffloadingStats()
         return stats
 
     def assert_idle(self) -> None:
@@ -357,7 +353,7 @@ class TieringMetricsTracker:
             ),
         )
 
-    def _observe_active_transfer_stats(self, stats: OffloadingConnectorStats) -> None:
+    def _observe_active_transfer_stats(self, stats: OffloadingStats) -> None:
         stats.set_gauge(
             TieringOffloadingMetrics.PLAN_PINNED_CHUNKS, len(self._plan_pins)
         )

@@ -160,6 +160,18 @@ def get_mrope_position_limit(
     )
 
 
+def reject_mixed_dcp_sizes(vllm_config: VllmConfig) -> None:
+    """Check for connectors that apply one DCP size to every KV cache."""
+    parallel_config = vllm_config.parallel_config
+    group_sizes = parallel_config.decode_context_parallel_group_sizes.values()
+    if {*group_sizes} - {parallel_config.decode_context_parallel_size}:
+        assert vllm_config.kv_transfer_config is not None
+        raise ValueError(
+            f"{vllm_config.kv_transfer_config.kv_connector} does not support "
+            "different DCP sizes per parallelism group."
+        )
+
+
 def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:
     """Parse the request's offload cap, preserving zero and rejecting booleans."""
     raw = kv_transfer_params.get("max_offload_tokens") if kv_transfer_params else None
@@ -944,11 +956,7 @@ class TransferTopology:
 
     @property
     def dcp_rank(self) -> int:
-        """This rank's DCP coverage rank.
-
-        with `dcp_size in (1, tp_size)` enforced at the connector boundary, a
-        rank's DCP identity is always exactly `tp_rank % dcp_size`.
-        """
+        """This rank's DCP rank: DCP groups are contiguous TP ranks."""
         return self.tp_rank % self.dcp_size
 
     # ============================================================

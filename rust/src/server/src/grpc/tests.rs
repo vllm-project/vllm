@@ -3797,7 +3797,9 @@ async fn control_profile_session_forwards_options() {
             default_ready_response(),
             Arc::new(FakeTextBackend::default()),
             None,
-            |state| state.with_profiler(Some("torch".to_string())),
+            |state| {
+                state.with_test_engine_core(|config| config.profiler = Some("torch".to_string()))
+            },
             |dealer, push| {
                 boxed_test_future(async move {
                     let start = reply_utility(dealer, push, "profile", Value::Nil).await;
