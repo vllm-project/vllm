@@ -27,7 +27,6 @@ from vllm.distributed.weight_transfer.base import (
 
 # Use a tiny model for fast testing
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
-# An update of only this parameter fails in the mock engine.
 FAILING_NAME = "fail.weight"
 
 
@@ -304,16 +303,10 @@ def test_full_weight_transfer_flow(vllm_runner):
         assert llm.get_weight_version() == "step-42"
         assert llm.get_weight_update_state() == "committed"
 
-        # Retrying the finish for the committed version is a no-op; another
-        # version still needs a session.
         llm.finish_weight_update("step-42")
         assert llm.get_weight_version() == "step-42"
         with pytest.raises(Exception, match="without a matching"):
             llm.finish_weight_update("step-43")
-        assert llm.get_weight_version() == "step-42"
-
-        llm.update_weight_version("manual-version")
-        assert llm.get_weight_version() == "manual-version"
 
         # Verify the full flow completed
         def check_flow(self):
@@ -336,124 +329,27 @@ def test_full_weight_transfer_flow(vllm_runner):
             assert result["init_param"] == "flow_test"
             assert result["update_names"] == ["test.weight"]
 
-
-@create_new_process_for_each_test()
-def test_finish_is_a_no_op_only_when_repeating_a_committed_finish(vllm_runner):
-    """Repeating a finish is a no-op only after a finish committed that
-    version, and while no update is open or has failed since."""
-    if torch.accelerator.device_count() < 1:
-        pytest.skip("Need at least 1 GPU for this test")
-
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
-    with (
-        patch(
-            "vllm.v1.worker.gpu_worker.WeightTransferEngineFactory.create_engine",
-            mock_create_engine,
-        ),
-        vllm_runner(
-            MODEL_NAME,
-            enforce_eager=True,
-            load_format="dummy",
-            tensor_parallel_size=1,
-            weight_transfer_config=WeightTransferConfig(backend="nccl"),
-        ) as runner,
-    ):
-        llm = weakref.proxy(runner.llm)
-        llm.init_weight_transfer_engine(
-            WeightTransferInitRequest(init_info={"test_param": "retry_test"})
-        )
-
-        def update(name: str) -> None:
+        llm.start_weight_update()
+        with pytest.raises(Exception, match="transfer failed"):
             llm.update_weights(
                 WeightTransferUpdateRequest(
                     update_info={
-                        "names": [name],
+                        "names": [FAILING_NAME],
                         "dtype_names": ["bfloat16"],
                         "shapes": [[100, 100]],
                     }
                 )
             )
-
-        def incomplete() -> bool:
-            return any(llm.collective_rpc("has_incomplete_weight_update"))
-
-        # versions no finish committed
         with pytest.raises(Exception, match="without a matching"):
-            llm.finish_weight_update("default")
-        llm.update_weight_version("manual")
-        with pytest.raises(Exception, match="without a matching"):
-            llm.finish_weight_update("manual")
-
-        llm.start_weight_update()
-        update("test.weight")
-        llm.finish_weight_update("step-1")
-        assert llm.get_weight_version() == "step-1"
-
-        # an update open under the committed version still finishes
-        llm.start_weight_update()
-        update("test.weight")
-        llm.finish_weight_update("step-1")
-        assert not incomplete()
-
-        # a failed one is still reported
-        llm.start_weight_update()
-        with pytest.raises(Exception, match="transfer failed"):
-            update(FAILING_NAME)
-        with pytest.raises(Exception, match="without a matching"):
-            llm.finish_weight_update("step-1")
-        assert incomplete()
-
-
-@create_new_process_for_each_test()
-def test_failed_update_poisons_the_engine(vllm_runner):
-    """A failed update reports `poisoned` and keeps the committed version,
-    until a full update finishes."""
-    if torch.accelerator.device_count() < 1:
-        pytest.skip("Need at least 1 GPU for this test")
-
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
-    with (
-        patch(
-            "vllm.v1.worker.gpu_worker.WeightTransferEngineFactory.create_engine",
-            mock_create_engine,
-        ),
-        vllm_runner(
-            MODEL_NAME,
-            enforce_eager=True,
-            load_format="dummy",
-            tensor_parallel_size=1,
-            weight_transfer_config=WeightTransferConfig(backend="nccl"),
-        ) as runner,
-    ):
-        llm = weakref.proxy(runner.llm)
-        llm.init_weight_transfer_engine(
-            WeightTransferInitRequest(init_info={"test_param": "fail_test"})
-        )
-
-        def update(name: str) -> None:
-            llm.update_weights(
-                WeightTransferUpdateRequest(
-                    update_info={
-                        "names": [name],
-                        "dtype_names": ["bfloat16"],
-                        "shapes": [[100, 100]],
-                    }
-                )
-            )
-
-        llm.start_weight_update()
-        with pytest.raises(Exception, match="transfer failed"):
-            update(FAILING_NAME)
+            llm.finish_weight_update("step-42")
+        assert any(llm.collective_rpc("has_incomplete_weight_update"))
         assert llm.get_weight_update_state() == "poisoned"
-        assert llm.get_weight_version() == "default"
+        assert llm.get_weight_version() == "step-42"
 
-        llm.start_weight_update()
-        update("test.weight")
-        llm.finish_weight_update("step-1")
-        assert llm.get_weight_update_state() == "committed"
-        assert llm.get_weight_version() == "step-1"
+        llm.update_weight_version("manual-version")
+        assert llm.get_weight_version() == "manual-version"
+        with pytest.raises(Exception, match="without a matching"):
+            llm.finish_weight_update("manual-version")
 
 
 @create_new_process_for_each_test()
@@ -473,3 +369,93 @@ def test_weight_transfer_config_backend(vllm_runner):
         config = runner.llm.llm_engine.vllm_config.weight_transfer_config
         assert config is not None
         assert config.backend == "nccl"
+
+
+def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
+    from vllm.distributed.weight_transfer.state import WeightVersionState
+    from vllm.v1.engine.core import EngineCore
+
+    engine = object.__new__(EngineCore)
+    engine._weight_version = WeightVersionState()
+    worker_calls: list[str] = []
+
+    def collective_rpc(method: str) -> list[bool]:
+        worker_calls.append(method)
+        return [False]
+
+    monkeypatch.setattr(engine, "collective_rpc", collective_rpc)
+
+    engine.finish_weight_update("step-1")
+    worker_calls.clear()
+    engine.finish_weight_update("step-1")
+    assert worker_calls == ["has_incomplete_weight_update"]
+    assert engine.get_weight_version() == "default"
+    engine.set_weight_version("step-1", from_finish=True)
+    assert engine.get_weight_version() == "step-1"
+
+    engine.set_weight_version("step-1")
+    engine.finish_weight_update("step-1")
+    assert worker_calls[-1] == "finish_weight_update"
+
+
+@pytest.mark.asyncio
+async def test_no_engine_commits_a_version_another_failed_to_finish(monkeypatch):
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    client = object.__new__(DPLBAsyncMPClient)
+    client.core_engines = [b"engine-0", b"engine-1"]
+    calls: list[tuple[bytes, str]] = []
+
+    async def call_engine(method: str, *args, engine: bytes):
+        calls.append((engine, method))
+        if method == "finish_weight_update" and engine == b"engine-1":
+            raise RuntimeError("weight reload failed")
+
+    monkeypatch.setattr(client, "_call_utility_async", call_engine)
+
+    with pytest.raises(RuntimeError, match="weight reload failed"):
+        await client.finish_weight_update_async("step-1")
+
+    assert sorted(calls) == [
+        (b"engine-0", "finish_weight_update"),
+        (b"engine-1", "finish_weight_update"),
+    ]
+
+
+def test_a_finished_update_is_incomplete_until_its_version_is_committed(monkeypatch):
+    from vllm.distributed.weight_transfer.state import WeightVersionState
+    from vllm.v1.engine.core import EngineCore
+
+    engine = object.__new__(EngineCore)
+    engine._weight_version = WeightVersionState()
+    worker_finish_fails = False
+
+    def collective_rpc(method: str) -> list:
+        if method == "get_weight_update_state":
+            return ["committed"]
+        if method == "finish_weight_update" and worker_finish_fails:
+            raise RuntimeError("finish_weight_update called without a matching")
+        return [False]
+
+    monkeypatch.setattr(engine, "collective_rpc", collective_rpc)
+
+    engine.finish_weight_update("step-1")
+    assert engine.get_weight_info() == ("default", "incomplete")
+    engine.set_weight_version("step-1", from_finish=True)
+    assert engine.get_weight_info() == ("step-1", "committed")
+
+    engine.finish_weight_update("step-2")
+    worker_finish_fails = True
+    engine.finish_weight_update("step-2")
+    assert engine.get_weight_info() == ("step-1", "incomplete")
+
+    with pytest.raises(RuntimeError, match="without a matching"):
+        engine.finish_weight_update("step-3")
+    assert engine.get_weight_info() == ("step-1", "incomplete")
+
+    engine.set_weight_version("manual")
+    assert engine.get_weight_info() == ("manual", "committed")
+
+    worker_finish_fails = False
+    engine.finish_weight_update(None)
+    assert engine.get_weight_info() == ("manual", "committed")

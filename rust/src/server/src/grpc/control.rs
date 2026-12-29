@@ -102,7 +102,7 @@ impl ControlServiceImpl {
     }
 
     fn require_profiler(&self) -> Result<(), Status> {
-        self.state.profiler.is_some().then_some(()).ok_or_else(|| {
+        self.state.profiler().is_some().then_some(()).ok_or_else(|| {
             Status::failed_precondition(
                 "the profiler is not configured; start vLLM with --profiler-config",
             )
@@ -288,7 +288,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             base_model_name: None,
             is_3d_lora_weight: false,
         };
-        let adapter = self.state.load_lora(module, false).await.map_err(load_lora_status)?;
+        let adapter = self.state.load_lora(module, false, None).await.map_err(load_lora_status)?;
         Ok(Response::new(pb::LoadLoraResponse {
             adapter: Some(lora_to_proto(&adapter)),
         }))
@@ -604,6 +604,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
+        snapshot_endpoint: config.snapshot_endpoint.clone().unwrap_or_default(),
     }];
     if config.frontend_endpoint.is_some() {
         sources.push(pb::KvEventSource {

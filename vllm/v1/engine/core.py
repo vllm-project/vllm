@@ -40,7 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     measure_mrope_position_limit,
     validate_transferred_mrope_position_delta,
 )
-from vllm.distributed.weight_transfer.state import WeightUpdateState
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -172,13 +172,7 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        self._weight_version = "default"
-        # The version of the last successful finish, cleared by any later
-        # finish or manual version change.
-        self._finished_weight_version: str | None = None
-        # The version a finished weight update waits to commit, while the old
-        # version still names the new weights.
-        self._uncommitted_weight_version: str | None = None
+        self._weight_version = WeightVersionState()
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -696,7 +690,7 @@ class EngineCore:
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
         for eco in outputs.values():
-            eco.weight_version = self._weight_version
+            eco.weight_version = self._weight_version.current
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
@@ -1254,8 +1248,8 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums")
+    def compute_weight_checksums(self, model: str = "target") -> list[dict[str, str]]:
+        return self.collective_rpc("compute_weight_checksums", args=(model,))
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)
@@ -1288,46 +1282,20 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def set_weight_version(self, weight_version: str) -> None:
-        self._weight_version = weight_version
-        self._finished_weight_version = None
-        self._uncommitted_weight_version = None
+    def set_weight_version(
+        self, weight_version: str, from_finish: bool = False
+    ) -> None:
+        self._weight_version.set(weight_version, from_finish=from_finish)
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the open weight update on every worker. Repeating a successful
-        finish of `weight_version` is a no-op while no update is open or failed."""
-        if (
-            weight_version is not None
-            and weight_version == self._finished_weight_version
-            and not any(self.collective_rpc("has_incomplete_weight_update"))
-        ):
-            return
-        self._finished_weight_version = None
-        self.collective_rpc("finish_weight_update")
-        self._finished_weight_version = weight_version
-        self._uncommitted_weight_version = weight_version
-
-    def commit_weight_version(self, weight_version: str) -> None:
-        """Commit the version of an update that every engine has finished."""
-        self._weight_version = weight_version
-        self._uncommitted_weight_version = None
+        self._weight_version.finish(weight_version, self.collective_rpc)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
-        return self._weight_version
-
-    def get_weight_update_state(self) -> str:
-        """Return the worst state weight updates left any worker in, or
-        INCOMPLETE while a finished update waits to commit its version."""
-        states = self.collective_rpc("get_weight_update_state")
-        if self._uncommitted_weight_version is not None:
-            states.append(WeightUpdateState.INCOMPLETE)
-        return WeightUpdateState.worst(states).value
+        return self._weight_version.current
 
     def get_weight_info(self) -> tuple[str, str]:
-        """Return the committed weight version and the weight update state,
-        read in one call so that no update can land between them."""
-        return self._weight_version, self.get_weight_update_state()
+        return self._weight_version.get_info(self.collective_rpc)
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
@@ -1377,8 +1345,7 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
-        if self.vllm_config.aux_output_config.object_key_prefix is not None:
-            prepare_object_request(self.vllm_config, request)
+        prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
@@ -1821,7 +1788,10 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: trigger received signal=%s",
                     signal_name,
                 )
-                if signum == signal.SIGTERM:
+                if (
+                    signum == signal.SIGTERM
+                    and vllm_config.watchdog_config.dump_on_termination
+                ):
                     get_watch_dog().handle_failure(signal_name)
                 # Record the request first so it survives the construction window.
                 shutdown_requested = True
@@ -3317,6 +3287,7 @@ class EngineCoreActorMixin:
                 ),
             )
             vllm_config.parallel_config.assigned_physical_gpu_ids = physical_gpu_ids
+            vllm_config.parallel_config.assigned_visible_device_ids = None
         except IndexError as e:
             raise Exception(
                 f"Error computing assigned_physical_gpu_ids: "

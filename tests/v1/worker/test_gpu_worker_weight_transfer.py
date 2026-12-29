@@ -355,8 +355,6 @@ def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
 
 @pytest.mark.parametrize("received_chunk", [False, True])
 def test_start_while_active_restarts_the_update(received_chunk):
-    """A start while a session is active ends that session, as a failed chunk
-    would, and starts again."""
     engine = _RecordingEngine()
     worker = _make_worker(engine)
     Worker.start_weight_update(worker)
@@ -385,8 +383,6 @@ def test_draft_start_abandons_an_open_target_update(monkeypatch):
     assert engine.start_count == 2
     assert worker._weight_update_is_draft is True
     Worker.finish_weight_update(worker)
-
-    # the target update ended unfinished, as if a chunk had failed
     assert Worker.get_weight_update_state(worker) == "poisoned"
 
 
@@ -448,9 +444,6 @@ def test_weight_update_state_follows_the_session():
 
 @pytest.mark.parametrize("fail_on", ["update", "finish"])
 def test_failed_update_poisons_the_worker_until_an_update_finishes(fail_on):
-    """Until failures a full update can repair are told apart, any failed
-    update poisons the worker. A new full update may still run, and finishing
-    it commits again."""
     engine = _RecordingEngine(
         raise_on_update=fail_on == "update", raise_on_finish=fail_on == "finish"
     )
