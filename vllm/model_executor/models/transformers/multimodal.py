@@ -723,6 +723,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         hf_inputs: "BatchFeature",
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
+        # A transported image is rebatched into a tensor before layout validation.
+        self._unpad_images(hf_inputs)
+
         # HF Processors always return a mask but vLLM doesn't need it
         hf_inputs.pop("attention_mask", None)
         num_audio_windows = hf_inputs.pop("num_audio_windows", None)
