@@ -38,6 +38,7 @@ import itertools
 import json
 import logging
 import os
+import secrets
 import sys
 import uuid
 from abc import ABC, abstractmethod
@@ -45,7 +46,15 @@ from collections.abc import Callable
 
 import aiohttp
 import uvicorn
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    status,
+)
 from fastapi.responses import JSONResponse, StreamingResponse
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=6 * 60 * 60)
@@ -138,7 +147,11 @@ class PushProxy:
             if self.custom_create_chat_completion
             else self.create_chat_completion
         )
-        self.router.get("/status", response_class=JSONResponse)(self.get_status)
+        self.router.get(
+            "/status",
+            response_class=JSONResponse,
+            dependencies=[Depends(self.api_key_authenticate)],
+        )(self.get_status)
 
     async def validate_json_request(self, raw_request: Request):
         content_type = raw_request.headers.get("content-type", "").lower()
@@ -146,6 +159,21 @@ class PushProxy:
             raise HTTPException(
                 status_code=415,
                 detail="Unsupported Media Type: Only 'application/json' is allowed",
+            )
+
+    def api_key_authenticate(self, x_api_key: str = Header(...)):
+        expected_api_key = os.environ.get("ADMIN_API_KEY")
+        if not expected_api_key:
+            logger.error("ADMIN_API_KEY is not set in the environment.")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Server configuration error.",
+            )
+        if not secrets.compare_digest(x_api_key, expected_api_key):
+            logger.warning("Unauthorized access attempt with an invalid API key.")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Invalid API Key.",
             )
 
     # ── HTTP forwarding ─────────────────────────────────────────────── #

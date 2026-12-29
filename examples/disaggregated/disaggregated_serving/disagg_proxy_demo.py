@@ -20,6 +20,7 @@ import itertools
 import json
 import logging
 import os
+import secrets
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -78,7 +79,11 @@ class Proxy:
             if self.custom_create_chat_completion
             else self.create_chat_completion
         )
-        self.router.get("/status", response_class=JSONResponse)(self.get_status)
+        self.router.get(
+            "/status",
+            response_class=JSONResponse,
+            dependencies=[Depends(self.api_key_authenticate)],
+        )(self.get_status)
         self.router.post(
             "/instances/add", dependencies=[Depends(self.api_key_authenticate)]
         )(self.add_instance_endpoint)
@@ -99,8 +104,8 @@ class Proxy:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Server configuration error.",
             )
-        if x_api_key != expected_api_key:
-            logger.warning("Unauthorized access attempt with API Key: %s", x_api_key)
+        if not secrets.compare_digest(x_api_key, expected_api_key):
+            logger.warning("Unauthorized access attempt with an invalid API key.")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Forbidden: Invalid API Key.",
