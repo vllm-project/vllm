@@ -16,7 +16,7 @@ from vllm.model_executor.layers.linear import LinearBase, ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     lm_head_padding_size,
-    lm_head_quant_method,
+    lm_head_quant_config,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
@@ -191,13 +191,12 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
             config.draft_vocab_size,
             config.markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
-            quant_config=self.quant_config,
             # The Markov head is a second vocabulary head; quantize it like the
             # lm_head.
-            quant_method=(
-                None
+            quant_config=(
+                self.quant_config
                 if head_quantization is None
-                else lm_head_quant_method(head_quantization)
+                else lm_head_quant_config(head_quantization)
             ),
         )
         self.confidence_head: DSparkConfidenceHead | None = None
@@ -363,10 +362,10 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
                 else lm_head_padding_size(get_tensor_model_parallel_world_size())
             ),
             prefix=maybe_prefix(prefix, "lm_head"),
-            quant_method=(
+            quant_config=(
                 None
                 if lm_head_quantization is None
-                else lm_head_quant_method(lm_head_quantization)
+                else lm_head_quant_config(lm_head_quantization)
             ),
         )
         self.logits_processor = LogitsProcessor(self.config.draft_vocab_size)

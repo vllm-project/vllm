@@ -72,7 +72,7 @@ class AudioSpec:
         target_channels: Number of output channels. None means passthrough
             (no normalization). 1 = mono, 2 = stereo, etc.
         channel_reduction: Method to reduce channels when input has more
-            channels than target. Only used when reducing channels.
+            channels than target. Only used when reducing to mono.
 
     """
 
@@ -120,8 +120,9 @@ def normalize_audio(
         For mono output (target_channels=1), returns 1D array/tensor.
 
     Raises:
-        ValueError: If audio has unsupported dimensions or channel expansion
-            is requested (e.g., mono to stereo).
+        ValueError: If audio has unsupported dimensions, channel expansion
+            is requested (e.g., mono to stereo), or multi-channel audio would
+            be reduced to more than one channel (e.g., 5.1 to stereo).
 
     """
     if not spec.needs_normalization:
@@ -172,9 +173,10 @@ def normalize_audio(
             raise ValueError(f"Unknown reduction method: {spec.channel_reduction}")
         return result
     else:
-        # Reduce to N channels (take first N and apply reduction if needed)
-        # For now, just take first N channels
-        return audio[: spec.target_channels]
+        raise ValueError(
+            f"Cannot reduce {num_channels} channels to {spec.target_channels}; "
+            "only reduction to mono (target_channels=1) is supported"
+        )
 
 
 # ============================================================
@@ -357,11 +359,10 @@ def resample_audio_torchaudio(
     # The kernel is float32; cast the input to match (same coercion as the
     # PyAV path).
     tensor = torch.as_tensor(audio, dtype=torch.float32)
-    # Resampling runs in the API/server parent process. Keep it from
-    # touching OpenMP or oneDNN thread state: both poison subsequently
-    # forked engine-core processes, which then segfault on their first
-    # parallel CPU op.
-    with set_default_torch_num_threads(1), torch.backends.mkldnn.flags(enabled=False):
+    # Resampling runs in the API/server parent process. Pin to 1 thread to
+    # avoid OpenMP oversubscription across concurrent request workers;
+    # get_mp_context() releases libgomp workers before fork().
+    with set_default_torch_num_threads(1):
         resampler = _get_torchaudio_resampler(orig_sr_int, target_sr_int)
         return resampler(tensor).numpy()
 

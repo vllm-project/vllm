@@ -3,7 +3,7 @@
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Hashable, Iterator
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -228,6 +228,12 @@ class QuantizationConfig(ABC):
         """
         raise NotImplementedError
 
+    def get_linear_format(self, prefix: str) -> Hashable:
+        """A key for the weight format of the linear layer `prefix`; layers with
+        equal keys can share one merged linear. Configs that do not override this
+        give every layer the same format."""
+        return None
+
     @staticmethod
     def get_cache_scale_mapper() -> "WeightsMapper":
         """Mapping from checkpoint KV-cache scale names to vLLM scale names.
@@ -336,9 +342,8 @@ def resolve_quant_method(
     from vllm.platforms import current_platform
 
     online_config = quant_config.online_quantization_config
-    # Online quantization supports LinearBase, RoutedExperts, and a
-    # ParallelLMHead selected by quantization_config.targets. Embeddings keep
-    # their checkpoint quantization method.
+    # Online quantization supports LinearBase, RoutedExperts and
+    # ParallelLMHead. Embeddings keep their checkpoint quantization method.
     is_online_supported_layer = isinstance(
         layer, (LinearBase, RoutedExperts, ParallelLMHead)
     )
@@ -400,7 +405,7 @@ def resolve_quant_method(
                 f"{prefix} is already quantized in the checkpoint "
                 f"({type(base_quant_method).__name__}); online re-quantization "
                 "of the lm_head is not supported, remove it from "
-                "quantization_config.targets."
+                "quantization_config.lm_head or targets."
             )
         from vllm.config import get_current_vllm_config
 
