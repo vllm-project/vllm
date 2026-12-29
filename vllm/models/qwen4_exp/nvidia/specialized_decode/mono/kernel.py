@@ -85,6 +85,7 @@ def build_mono_launcher(
     lm_head_argmax: bool = False,
     lead_mtp_pre: bool = False,
     mtp_fc_fp8_mode: int = 0,
+    w13_layout: int = 0,
 ):
     """Build and return a `@cute.jit` launcher for one specialized launch topology."""
     num_tokens = nreq * ntok
@@ -307,6 +308,7 @@ def build_mono_launcher(
                 ld_global_i64(p + Int64(27 * 8)),
                 ld_global_i64(p + Int64(28 * 8)),
                 fp8_mode,
+                w13_layout,
             )
             cur_h = h_out_addr
             row_idx = Int32(1)
@@ -571,6 +573,7 @@ def build_mono_launcher(
                     ld_global_i64(p + Int64(27 * 8)),
                     ld_global_i64(p + Int64(28 * 8)),
                     fp8_mode,
+                    w13_layout,
                 )
                 g = g + Int32(1)
                 row_idx = row_idx + Int32(1)

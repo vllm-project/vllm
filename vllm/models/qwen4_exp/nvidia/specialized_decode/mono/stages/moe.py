@@ -392,6 +392,34 @@ def stage_moe_topk_and_zero_acc(
 
 
 @cute.jit
+def _bf16_w13_gate_up_rows(
+    eid: Int32,
+    row: Int32,
+    moe_inter: cutlass.Constexpr[int],
+    w13_layout: cutlass.Constexpr[int],
+) -> tuple[Int32, Int32]:
+    """Map logical `(eid, row)` -> physical `(gate_row, up_row)` in `w13`.
+
+    - `w13_layout == 0`: standard `[gate; up]` (Triton / vLLM CUTLASS / shared).
+    - `w13_layout == 1`: swapped `[up; gate]` (FlashInfer CUTLASS).
+    - `w13_layout == 2`: 32-row interleaved `[up 0:32 | gate 0:32 | ...]`
+      (FlashInfer CuTe-DSL SM90 BF16 MoE).
+    Shared expert (`eid == SHARED_EID`) always uses standard `[gate; up]`.
+    """
+    g_row = row
+    u_row = row + Int32(moe_inter)
+    if cutlass.const_expr(w13_layout == 1):
+        if eid != Int32(SHARED_EID):
+            u_row = row
+            g_row = row + Int32(moe_inter)
+    elif cutlass.const_expr(w13_layout == 2):  # noqa: SIM102
+        if eid != Int32(SHARED_EID):
+            u_row = ((row >> Int32(5)) << Int32(6)) + (row & Int32(31))
+            g_row = u_row + Int32(32)
+    return g_row, u_row
+
+
+@cute.jit
 def stage_moe_fc1_silu(
     x_addr: Int64,
     w13_addr: Int64,
@@ -407,6 +435,7 @@ def stage_moe_fc1_silu(
     num_tokens: cutlass.Constexpr[int],
     num_blocks: cutlass.Constexpr[int],
     tp_size: cutlass.Constexpr[int] = 1,
+    w13_layout: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Fused MoE FC1 (gate + up + SiLU(gate)*up) for TP=1/2/4/8.
 
@@ -436,8 +465,9 @@ def stage_moe_fc1_silu(
             if eid == Int32(SHARED_EID):
                 w_exp = w_sh13_addr
 
-            wg_row = w_exp + Int64(row) * Int64(row_stride) + k_lane
-            wu_row = wg_row + Int64(moe_inter * row_stride)
+            g_row, u_row = _bf16_w13_gate_up_rows(eid, row, moe_inter, w13_layout)
+            wg_row = w_exp + Int64(g_row) * Int64(row_stride) + k_lane
+            wu_row = w_exp + Int64(u_row) * Int64(row_stride) + k_lane
             g_acc = Float32(0.0)
             u_acc = Float32(0.0)
             for kc in cutlass.range_constexpr(8):
@@ -487,8 +517,9 @@ def stage_moe_fc1_silu(
                 # Fast path (n_act == 1, ~90% of routed experts at M=2/4):
                 # 1 warp = 1 (gate, up) row, 8x512B/warp coalesced, ZERO SMEM/sync!
                 row = n_base + warp_id
-                wg_row = w_exp + Int64(row) * Int64(row_stride) + k_lane
-                wu_row = wg_row + Int64(moe_inter * row_stride)
+                g_row, u_row = _bf16_w13_gate_up_rows(eid, row, moe_inter, w13_layout)
+                wg_row = w_exp + Int64(g_row) * Int64(row_stride) + k_lane
+                wu_row = w_exp + Int64(u_row) * Int64(row_stride) + k_lane
                 x0_base = x_addr + Int64(t0) * Int64(row_stride) + k_lane
                 g_acc = Float32(0.0)
                 u_acc = Float32(0.0)
@@ -534,8 +565,11 @@ def stage_moe_fc1_silu(
                     # Fast path (2 <= n_act <= 4): 1 warp = 1 (gate, up) row,
                     # load weights ONCE at 512B/warp, ZERO SMEM, ZERO sync_threads()!
                     row = n_base + warp_id
-                    wg_row = w_exp + Int64(row) * Int64(row_stride) + k_lane
-                    wu_row = wg_row + Int64(moe_inter * row_stride)
+                    g_row, u_row = _bf16_w13_gate_up_rows(
+                        eid, row, moe_inter, w13_layout
+                    )
+                    wg_row = w_exp + Int64(g_row) * Int64(row_stride) + k_lane
+                    wu_row = w_exp + Int64(u_row) * Int64(row_stride) + k_lane
                     x0_base = x_addr + Int64(t0) * Int64(row_stride) + k_lane
                     x1_base = x_addr + Int64(t1) * Int64(row_stride) + k_lane
                     x2_base = x_addr + Int64(t2) * Int64(row_stride) + k_lane
@@ -634,10 +668,13 @@ def stage_moe_fc1_silu(
                         smem_i32[Int32(16)] = idx
                     has_hi_tok = idx > Int32(8)
 
+                    g_base_r, u_base_r = _bf16_w13_gate_up_rows(
+                        eid, n_base, moe_inter, w13_layout
+                    )
+                    phys_row0 = (g_base_r if sub == Int32(0) else u_base_r) + grp
                     w0_p = (
                         w_exp
-                        + Int64(sub * Int32(moe_inter) + n_base + grp)
-                        * Int64(row_stride)
+                        + Int64(phys_row0) * Int64(row_stride)
                         + Int64(k_base) * Int64(2)
                     )
                     w8_p = w0_p + Int64(8 * row_stride)
@@ -1957,6 +1994,7 @@ def run_moe_stage(
     s_sh13_addr: Int64 = _ZERO_I64,
     s_sh2_addr: Int64 = _ZERO_I64,
     fp8_mode: cutlass.Constexpr[int] = 0,
+    w13_layout: cutlass.Constexpr[int] = 0,
 ) -> Uint64:
     """Execute one complete fused MoE block (Router + Top8 + FC1 + FC2 + Shared)."""
     stage_moe_router(
@@ -2006,6 +2044,7 @@ def run_moe_stage(
             num_tokens,
             num_blocks,
             tp_size,
+            w13_layout,
         )
     else:
         stage_moe_fc1_silu_fp8(

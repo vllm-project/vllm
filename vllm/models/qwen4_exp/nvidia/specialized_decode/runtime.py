@@ -508,6 +508,34 @@ def _detect_fp8_mode(layer0) -> int:
     )
 
 
+def _detect_bf16_w13_layout(layer0, fp8_mode: int) -> int:
+    """Detect physical `w13_weight` row layout for unquantized BF16 MoE backends.
+
+    Returns:
+      0: standard `[gate; up]` (Triton / vLLM CUTLASS / CPU / OOT)
+      1: swapped `[up; gate]` (FlashInfer CUTLASS)
+      2: 32-row interleaved `[up 0:32 | gate 0:32 | ...]` (FlashInfer CuTe-DSL)
+
+    """
+    if fp8_mode != 0:
+        return 0
+    ex0 = _routed_experts(layer0.mlp.experts)
+    qm = getattr(ex0, "quant_method", None)
+    backend = getattr(qm, "unquantized_backend", None)
+    if backend is None:
+        return 0
+    bname = getattr(backend, "name", str(backend)).upper()
+    if bname in ("TRITON", "VLLM_CUTLASS", "CPU", "OOT"):
+        return 0
+    if bname == "FLASHINFER_CUTLASS":
+        return 1
+    if bname == "FLASHINFER_CUTEDSL":
+        return 2
+    raise ValueError(
+        f"SM90 monokernel unsupported BF16 MoE weight layout for backend={backend}"
+    )
+
+
 def _is_capture_warmup() -> bool:
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import get_forward_context
@@ -547,6 +575,7 @@ class SM90MonoDecode:
         self.tp_rank: int = 0
         self.max_dispatch_t: int = 8
         self.fp8_mode: int = 0  # 0=BF16, 1=per-tensor/expert FP8, 2=block-128x128 FP8
+        self.w13_layout: int = 0
         self.fuse_qsa_proj: bool = False
         self.qsa_qkv_dim: int = 0
         self.qsa_num_heads: int = 0
@@ -619,6 +648,7 @@ class SM90MonoDecode:
 
         # Detect BF16 vs FP8 (per-tensor/expert vs block-128x128) from layer 0 MoE
         self.fp8_mode = _detect_fp8_mode(layers[0])
+        self.w13_layout = _detect_bf16_w13_layout(layers[0], self.fp8_mode)
         fp8_mode = self.fp8_mode
         want_w_dtype = torch.float8_e4m3fn if fp8_mode != 0 else torch.bfloat16
         n_blks_shard = max(1, moe_inter_local // 128)
@@ -899,6 +929,7 @@ class SM90MonoDecode:
             gate_sigmoid=self.gate_sigmoid if has_gdn else False,
             tp_size=self.tp_size,
             fp8_mode=self.fp8_mode,
+            w13_layout=self.w13_layout,
             lead_qsa_o=self.fuse_qsa_proj and (spec.lead_qsa is not None),
             trail_qsa_qkv=self.fuse_qsa_proj and (spec.trail_qsa is not None),
             qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
@@ -1183,6 +1214,7 @@ class SM90MonoMTP:
         self.tp_rank: int = 0
         self.max_dispatch_t: int = 8
         self.fp8_mode: int = 0
+        self.w13_layout: int = 0
         self.fuse_qsa_proj: bool = False
         self.qsa_qkv_dim: int = 0
         self.qsa_num_heads: int = 0
@@ -1322,6 +1354,7 @@ class SM90MonoMTP:
         moe_inter_local = C.MOE_INTER // tp
         gdn_val_local = C.GDN_VAL_DIM // tp
         self.fp8_mode = _detect_fp8_mode(layers[0])
+        self.w13_layout = _detect_bf16_w13_layout(layers[0], self.fp8_mode)
         fp8_mode = self.fp8_mode
         want_w_dtype = torch.float8_e4m3fn if fp8_mode != 0 else torch.bfloat16
         n_blks_shard = max(1, moe_inter_local // 128)
@@ -1518,6 +1551,7 @@ class SM90MonoMTP:
             gate_sigmoid=False,
             tp_size=self.tp_size,
             fp8_mode=self.fp8_mode,
+            w13_layout=self.w13_layout,
             has_gdn=False,
         )
         k1 = LaunchKey(

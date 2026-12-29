@@ -18,7 +18,6 @@ from cutlass import Float32, Int32, Int64, Uint32
 from ..config import HIDDEN, MOE_INTER, N_EXPERTS
 from ..sync import (
     ctz_u32,
-    dot8_bf16,
     dot16_bf16_fp8,
     f32_round_bf16,
     f32_to_bf16_u32,
@@ -325,435 +324,239 @@ def stage_moe_fc1_silu_fp8(
                         f32_to_bf16_u32(mid),
                     )
             else:
-                t1 = ctz_u32(rem1)
-                rem2 = rem1 & (rem1 - Uint32(1))
-                t2 = t0
-                has_t2 = Int32(0)
-                rem3 = Uint32(0)
-                if rem2 != Uint32(0):
-                    t2 = ctz_u32(rem2)
-                    rem3 = rem2 & (rem2 - Uint32(1))
-                    has_t2 = Int32(1)
-                t3 = t0
-                has_t3 = Int32(0)
-                rem4 = Uint32(0)
-                if rem3 != Uint32(0):
-                    t3 = ctz_u32(rem3)
-                    rem4 = rem3 & (rem3 - Uint32(1))
-                    has_t3 = Int32(1)
-                if rem4 == Uint32(0):
-                    # Fast path (2 <= n_act <= 4): 1 warp = 1 (gate, up) row,
-                    # 512B/warp coalesced, dequant FP8 ONCE for all tokens,
-                    # ZERO SMEM, ZERO sync_threads()!
-                    row = n_base + warp_id
-                    wg_row = w_exp + Int64(row) * Int64(w_row_stride) + k_lane_w
-                    wu_row = wg_row + Int64(moe_inter * w_row_stride)
-                    x0_base = x_addr + Int64(t0) * Int64(x_row_stride) + k_lane_x
-                    x1_base = x_addr + Int64(t1) * Int64(x_row_stride) + k_lane_x
-                    x2_base = x_addr + Int64(t2) * Int64(x_row_stride) + k_lane_x
-                    x3_base = x_addr + Int64(t3) * Int64(x_row_stride) + k_lane_x
+                # General path (n_act >= 5): Tensor Core MMA (dequant W once!)
+                has_nt1: cutlass.Constexpr[bool] = num_tokens > 8
+                my_tok = Int32(-1)
+                my_tok1 = Int32(-1)
+                idx = Int32(0)
+                rem = mask
+                while rem != Uint32(0):
+                    t = ctz_u32(rem)
+                    rem = rem & (rem - Uint32(1))
+                    if idx == grp:
+                        my_tok = t
+                    if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                        if idx == (Int32(8) + grp):
+                            my_tok1 = t
+                    if tidx == Int32(0):
+                        smem_i32[idx] = t
+                    idx = idx + Int32(1)
+                if tidx == Int32(0):
+                    smem_i32[Int32(16)] = idx
+                has_hi_tok = idx > Int32(8)
 
-                    g_acc0 = Float32(0.0)
-                    u_acc0 = Float32(0.0)
-                    g_acc1 = Float32(0.0)
-                    u_acc1 = Float32(0.0)
-                    g_acc2 = Float32(0.0)
-                    u_acc2 = Float32(0.0)
-                    g_acc3 = Float32(0.0)
-                    u_acc3 = Float32(0.0)
+                w0_p = (
+                    w_exp
+                    + Int64(sub * Int32(moe_inter) + n_base + grp) * Int64(w_row_stride)
+                    + Int64(k_base)
+                )
+                w8_p = w0_p + Int64(8 * w_row_stride)
 
-                    n_blk_g = row >> Int32(7)
-                    n_blk_u = Int32(n_blks_shard) + n_blk_g
-                    for kc in cutlass.range_constexpr(4):
-                        kw = Int64(kc * 512)
-                        kx = Int64(kc * 1024)
-                        g0, g1, g2, g3 = ld_global_v4_nc(wg_row + kw)
-                        u0, u1, u2, u3 = ld_global_v4_nc(wu_row + kw)
-                        ga0, ga1 = fp8x4_to_bf16x4(g0)
-                        ga2, ga3 = fp8x4_to_bf16x4(g1)
-                        gb0, gb1 = fp8x4_to_bf16x4(g2)
-                        gb2, gb3 = fp8x4_to_bf16x4(g3)
-                        ua0, ua1 = fp8x4_to_bf16x4(u0)
-                        ua2, ua3 = fp8x4_to_bf16x4(u1)
-                        ub0, ub1 = fp8x4_to_bf16x4(u2)
-                        ub2, ub3 = fp8x4_to_bf16x4(u3)
+                c0 = Float32(0.0)
+                c1 = Float32(0.0)
+                c2 = Float32(0.0)
+                c3 = Float32(0.0)
+                d0 = Float32(0.0)
+                d1 = Float32(0.0)
+                d2 = Float32(0.0)
+                d3 = Float32(0.0)
+                xb_base = (
+                    x_addr
+                    + Int64(my_tok) * Int64(x_row_stride)
+                    + Int64(k_base) * Int64(2)
+                )
+                xb_base1 = (
+                    x_addr
+                    + Int64(my_tok1) * Int64(x_row_stride)
+                    + Int64(k_base) * Int64(2)
+                )
+                for kb in cutlass.range_constexpr(2):
+                    p0 = Float32(0.0)
+                    p1 = Float32(0.0)
+                    p2 = Float32(0.0)
+                    p3 = Float32(0.0)
+                    q0 = Float32(0.0)
+                    q1 = Float32(0.0)
+                    q2 = Float32(0.0)
+                    q3 = Float32(0.0)
+                    for sub_c in cutlass.range_constexpr(2):
+                        ch: cutlass.Constexpr[int] = kb * 2 + sub_c
+                        off_x = Int64(ch * 128)
+                        off_w = Int64(ch * 64)
+                        u0, u1 = ld_global_v2_nc(w0_p + off_w)
+                        a00, a01 = fp8x4_to_bf16x4(u0)
+                        a02, a03 = fp8x4_to_bf16x4(u1)
+                        v0, v1 = ld_global_v2_nc(w8_p + off_w)
+                        b00, b01 = fp8x4_to_bf16x4(v0)
+                        b02, b03 = fp8x4_to_bf16x4(v1)
+                        u2, u3 = ld_global_v2_nc(w0_p + off_w + Int64(32))
+                        a10, a11 = fp8x4_to_bf16x4(u2)
+                        a12, a13 = fp8x4_to_bf16x4(u3)
+                        v2, v3 = ld_global_v2_nc(w8_p + off_w + Int64(32))
+                        b10, b11 = fp8x4_to_bf16x4(v2)
+                        b12, b13 = fp8x4_to_bf16x4(v3)
 
-                        xa0, xa1, xa2, xa3 = ld_global_v4(x0_base + kx)
-                        xb0, xb1, xb2, xb3 = ld_global_v4(x0_base + kx + Int64(16))
-                        dg0 = dot8_bf16(
-                            xa0, xa1, xa2, xa3, ga0, ga1, ga2, ga3, Float32(0.0)
+                        x00 = Uint32(0)
+                        x01 = Uint32(0)
+                        x02 = Uint32(0)
+                        x03 = Uint32(0)
+                        if my_tok >= Int32(0):
+                            x00, x01, x02, x03 = ld_global_v4(xb_base + off_x)
+                        p0, p1, p2, p3 = mma_m16n8k16_bf16(
+                            a00, b00, a01, b01, x00, x01, p0, p1, p2, p3
                         )
-                        dg0 = dot8_bf16(xb0, xb1, xb2, xb3, gb0, gb1, gb2, gb3, dg0)
-                        du0 = dot8_bf16(
-                            xa0, xa1, xa2, xa3, ua0, ua1, ua2, ua3, Float32(0.0)
+                        p0, p1, p2, p3 = mma_m16n8k16_bf16(
+                            a02, b02, a03, b03, x02, x03, p0, p1, p2, p3
                         )
-                        du0 = dot8_bf16(xb0, xb1, xb2, xb3, ub0, ub1, ub2, ub3, du0)
+                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                            if has_hi_tok:
+                                y00 = Uint32(0)
+                                y01 = Uint32(0)
+                                y02 = Uint32(0)
+                                y03 = Uint32(0)
+                                if my_tok1 >= Int32(0):
+                                    y00, y01, y02, y03 = ld_global_v4(xb_base1 + off_x)
+                                q0, q1, q2, q3 = mma_m16n8k16_bf16(
+                                    a00, b00, a01, b01, y00, y01, q0, q1, q2, q3
+                                )
+                                q0, q1, q2, q3 = mma_m16n8k16_bf16(
+                                    a02, b02, a03, b03, y02, y03, q0, q1, q2, q3
+                                )
 
-                        xa0, xa1, xa2, xa3 = ld_global_v4(x1_base + kx)
-                        xb0, xb1, xb2, xb3 = ld_global_v4(x1_base + kx + Int64(16))
-                        dg1 = dot8_bf16(
-                            xa0, xa1, xa2, xa3, ga0, ga1, ga2, ga3, Float32(0.0)
+                        if my_tok >= Int32(0):
+                            x00, x01, x02, x03 = ld_global_v4(
+                                xb_base + off_x + Int64(64)
+                            )
+                        p0, p1, p2, p3 = mma_m16n8k16_bf16(
+                            a10, b10, a11, b11, x00, x01, p0, p1, p2, p3
                         )
-                        dg1 = dot8_bf16(xb0, xb1, xb2, xb3, gb0, gb1, gb2, gb3, dg1)
-                        du1 = dot8_bf16(
-                            xa0, xa1, xa2, xa3, ua0, ua1, ua2, ua3, Float32(0.0)
+                        p0, p1, p2, p3 = mma_m16n8k16_bf16(
+                            a12, b12, a13, b13, x02, x03, p0, p1, p2, p3
                         )
-                        du1 = dot8_bf16(xb0, xb1, xb2, xb3, ub0, ub1, ub2, ub3, du1)
-
-                        dg2 = Float32(0.0)
-                        du2 = Float32(0.0)
-                        if has_t2 != Int32(0):
-                            xa0, xa1, xa2, xa3 = ld_global_v4(x2_base + kx)
-                            xb0, xb1, xb2, xb3 = ld_global_v4(x2_base + kx + Int64(16))
-                            dg2 = dot8_bf16(
-                                xa0, xa1, xa2, xa3, ga0, ga1, ga2, ga3, Float32(0.0)
-                            )
-                            dg2 = dot8_bf16(xb0, xb1, xb2, xb3, gb0, gb1, gb2, gb3, dg2)
-                            du2 = dot8_bf16(
-                                xa0, xa1, xa2, xa3, ua0, ua1, ua2, ua3, Float32(0.0)
-                            )
-                            du2 = dot8_bf16(xb0, xb1, xb2, xb3, ub0, ub1, ub2, ub3, du2)
-
-                        dg3 = Float32(0.0)
-                        du3 = Float32(0.0)
-                        if has_t3 != Int32(0):
-                            xa0, xa1, xa2, xa3 = ld_global_v4(x3_base + kx)
-                            xb0, xb1, xb2, xb3 = ld_global_v4(x3_base + kx + Int64(16))
-                            dg3 = dot8_bf16(
-                                xa0, xa1, xa2, xa3, ga0, ga1, ga2, ga3, Float32(0.0)
-                            )
-                            dg3 = dot8_bf16(xb0, xb1, xb2, xb3, gb0, gb1, gb2, gb3, dg3)
-                            du3 = dot8_bf16(
-                                xa0, xa1, xa2, xa3, ua0, ua1, ua2, ua3, Float32(0.0)
-                            )
-                            du3 = dot8_bf16(xb0, xb1, xb2, xb3, ub0, ub1, ub2, ub3, du3)
-
-                        if cutlass.const_expr(fp8_mode == 1):
-                            g_acc0 = g_acc0 + dg0
-                            u_acc0 = u_acc0 + du0
-                            g_acc1 = g_acc1 + dg1
-                            u_acc1 = u_acc1 + du1
-                            g_acc2 = g_acc2 + dg2
-                            u_acc2 = u_acc2 + du2
-                            g_acc3 = g_acc3 + dg3
-                            u_acc3 = u_acc3 + du3
-                        else:
-                            k_blk = Int32(kc * 4) + k_blk_lane
-                            sg = ld_global_f32(
-                                s_exp + Int64(n_blk_g * Int32(16) + k_blk) * Int64(4)
-                            )
-                            su = ld_global_f32(
-                                s_exp + Int64(n_blk_u * Int32(16) + k_blk) * Int64(4)
-                            )
-                            g_acc0 = g_acc0 + dg0 * sg
-                            u_acc0 = u_acc0 + du0 * su
-                            g_acc1 = g_acc1 + dg1 * sg
-                            u_acc1 = u_acc1 + du1 * su
-                            g_acc2 = g_acc2 + dg2 * sg
-                            u_acc2 = u_acc2 + du2 * su
-                            g_acc3 = g_acc3 + dg3 * sg
-                            u_acc3 = u_acc3 + du3 * su
-
+                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                            if has_hi_tok:
+                                y00 = Uint32(0)
+                                y01 = Uint32(0)
+                                y02 = Uint32(0)
+                                y03 = Uint32(0)
+                                if my_tok1 >= Int32(0):
+                                    y00, y01, y02, y03 = ld_global_v4(
+                                        xb_base1 + off_x + Int64(64)
+                                    )
+                                q0, q1, q2, q3 = mma_m16n8k16_bf16(
+                                    a10, b10, a11, b11, y00, y01, q0, q1, q2, q3
+                                )
+                                q0, q1, q2, q3 = mma_m16n8k16_bf16(
+                                    a12, b12, a13, b13, y02, y03, q0, q1, q2, q3
+                                )
+                    sc = Float32(1.0)
                     if cutlass.const_expr(fp8_mode == 1):
                         sc = ld_global_f32(s_exp)
-                        g_acc0 = g_acc0 * sc
-                        u_acc0 = u_acc0 * sc
-                        g_acc1 = g_acc1 * sc
-                        u_acc1 = u_acc1 * sc
-                        g_acc2 = g_acc2 * sc
-                        u_acc2 = u_acc2 * sc
-                        g_acc3 = g_acc3 * sc
-                        u_acc3 = u_acc3 * sc
-
-                    gs0 = warp_reduce_sum_f32(g_acc0)
-                    us0 = warp_reduce_sum_f32(u_acc0)
-                    gs1 = warp_reduce_sum_f32(g_acc1)
-                    us1 = warp_reduce_sum_f32(u_acc1)
-                    gs2 = warp_reduce_sum_f32(g_acc2)
-                    us2 = warp_reduce_sum_f32(u_acc2)
-                    gs3 = warp_reduce_sum_f32(g_acc3)
-                    us3 = warp_reduce_sum_f32(u_acc3)
-                    if lane_id == Int32(0):
-                        m_slot = Int64(slot) * Int64(num_tokens)
-                        mid0 = silu_f32(f32_round_bf16(gs0)) * f32_round_bf16(us0)
-                        st_global_u16(
-                            moe_mid_addr
-                            + ((m_slot + Int64(t0)) * Int64(moe_inter) + Int64(row))
-                            * Int64(2),
-                            f32_to_bf16_u32(mid0),
+                    else:
+                        n_blk = sub * Int32(n_blks_shard) + (n_base >> Int32(7))
+                        sc = ld_global_f32(
+                            s_exp
+                            + Int64(n_blk * Int32(16) + sk * Int32(2) + Int32(kb))
+                            * Int64(4)
                         )
-                        mid1 = silu_f32(f32_round_bf16(gs1)) * f32_round_bf16(us1)
-                        st_global_u16(
-                            moe_mid_addr
-                            + ((m_slot + Int64(t1)) * Int64(moe_inter) + Int64(row))
-                            * Int64(2),
-                            f32_to_bf16_u32(mid1),
-                        )
-                        if has_t2 != Int32(0):
-                            mid2 = silu_f32(f32_round_bf16(gs2)) * f32_round_bf16(us2)
-                            st_global_u16(
-                                moe_mid_addr
-                                + ((m_slot + Int64(t2)) * Int64(moe_inter) + Int64(row))
-                                * Int64(2),
-                                f32_to_bf16_u32(mid2),
-                            )
-                        if has_t3 != Int32(0):
-                            mid3 = silu_f32(f32_round_bf16(gs3)) * f32_round_bf16(us3)
-                            st_global_u16(
-                                moe_mid_addr
-                                + ((m_slot + Int64(t3)) * Int64(moe_inter) + Int64(row))
-                                * Int64(2),
-                                f32_to_bf16_u32(mid3),
-                            )
-                elif cutlass.const_expr(num_tokens > 4):
-                    # General path (n_act >= 5): Tensor Core MMA (dequant W once!)
-                    has_nt1: cutlass.Constexpr[bool] = num_tokens > 8
-                    my_tok = Int32(-1)
-                    my_tok1 = Int32(-1)
-                    idx = Int32(0)
-                    rem = mask
-                    while rem != Uint32(0):
-                        t = ctz_u32(rem)
-                        rem = rem & (rem - Uint32(1))
-                        if idx == grp:
-                            my_tok = t
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            if idx == (Int32(8) + grp):
-                                my_tok1 = t
-                        if tidx == Int32(0):
-                            smem_i32[idx] = t
-                        idx = idx + Int32(1)
-                    if tidx == Int32(0):
-                        smem_i32[Int32(16)] = idx
-                    has_hi_tok = idx > Int32(8)
-
-                    w0_p = (
-                        w_exp
-                        + Int64(sub * Int32(moe_inter) + n_base + grp)
-                        * Int64(w_row_stride)
-                        + Int64(k_base)
-                    )
-                    w8_p = w0_p + Int64(8 * w_row_stride)
-
-                    c0 = Float32(0.0)
-                    c1 = Float32(0.0)
-                    c2 = Float32(0.0)
-                    c3 = Float32(0.0)
-                    d0 = Float32(0.0)
-                    d1 = Float32(0.0)
-                    d2 = Float32(0.0)
-                    d3 = Float32(0.0)
-                    xb_base = (
-                        x_addr
-                        + Int64(my_tok) * Int64(x_row_stride)
-                        + Int64(k_base) * Int64(2)
-                    )
-                    xb_base1 = (
-                        x_addr
-                        + Int64(my_tok1) * Int64(x_row_stride)
-                        + Int64(k_base) * Int64(2)
-                    )
-                    for kb in cutlass.range_constexpr(2):
-                        p0 = Float32(0.0)
-                        p1 = Float32(0.0)
-                        p2 = Float32(0.0)
-                        p3 = Float32(0.0)
-                        q0 = Float32(0.0)
-                        q1 = Float32(0.0)
-                        q2 = Float32(0.0)
-                        q3 = Float32(0.0)
-                        for sub_c in cutlass.range_constexpr(2):
-                            ch: cutlass.Constexpr[int] = kb * 2 + sub_c
-                            off_x = Int64(ch * 128)
-                            off_w = Int64(ch * 64)
-                            u0, u1 = ld_global_v2_nc(w0_p + off_w)
-                            a00, a01 = fp8x4_to_bf16x4(u0)
-                            a02, a03 = fp8x4_to_bf16x4(u1)
-                            v0, v1 = ld_global_v2_nc(w8_p + off_w)
-                            b00, b01 = fp8x4_to_bf16x4(v0)
-                            b02, b03 = fp8x4_to_bf16x4(v1)
-                            u2, u3 = ld_global_v2_nc(w0_p + off_w + Int64(32))
-                            a10, a11 = fp8x4_to_bf16x4(u2)
-                            a12, a13 = fp8x4_to_bf16x4(u3)
-                            v2, v3 = ld_global_v2_nc(w8_p + off_w + Int64(32))
-                            b10, b11 = fp8x4_to_bf16x4(v2)
-                            b12, b13 = fp8x4_to_bf16x4(v3)
-
-                            x00 = Uint32(0)
-                            x01 = Uint32(0)
-                            x02 = Uint32(0)
-                            x03 = Uint32(0)
-                            if my_tok >= Int32(0):
-                                x00, x01, x02, x03 = ld_global_v4(xb_base + off_x)
-                            p0, p1, p2, p3 = mma_m16n8k16_bf16(
-                                a00, b00, a01, b01, x00, x01, p0, p1, p2, p3
-                            )
-                            p0, p1, p2, p3 = mma_m16n8k16_bf16(
-                                a02, b02, a03, b03, x02, x03, p0, p1, p2, p3
-                            )
-                            if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                                if has_hi_tok:
-                                    y00 = Uint32(0)
-                                    y01 = Uint32(0)
-                                    y02 = Uint32(0)
-                                    y03 = Uint32(0)
-                                    if my_tok1 >= Int32(0):
-                                        y00, y01, y02, y03 = ld_global_v4(
-                                            xb_base1 + off_x
-                                        )
-                                    q0, q1, q2, q3 = mma_m16n8k16_bf16(
-                                        a00, b00, a01, b01, y00, y01, q0, q1, q2, q3
-                                    )
-                                    q0, q1, q2, q3 = mma_m16n8k16_bf16(
-                                        a02, b02, a03, b03, y02, y03, q0, q1, q2, q3
-                                    )
-
-                            if my_tok >= Int32(0):
-                                x00, x01, x02, x03 = ld_global_v4(
-                                    xb_base + off_x + Int64(64)
-                                )
-                            p0, p1, p2, p3 = mma_m16n8k16_bf16(
-                                a10, b10, a11, b11, x00, x01, p0, p1, p2, p3
-                            )
-                            p0, p1, p2, p3 = mma_m16n8k16_bf16(
-                                a12, b12, a13, b13, x02, x03, p0, p1, p2, p3
-                            )
-                            if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                                if has_hi_tok:
-                                    y00 = Uint32(0)
-                                    y01 = Uint32(0)
-                                    y02 = Uint32(0)
-                                    y03 = Uint32(0)
-                                    if my_tok1 >= Int32(0):
-                                        y00, y01, y02, y03 = ld_global_v4(
-                                            xb_base1 + off_x + Int64(64)
-                                        )
-                                    q0, q1, q2, q3 = mma_m16n8k16_bf16(
-                                        a10, b10, a11, b11, y00, y01, q0, q1, q2, q3
-                                    )
-                                    q0, q1, q2, q3 = mma_m16n8k16_bf16(
-                                        a12, b12, a13, b13, y02, y03, q0, q1, q2, q3
-                                    )
-                        sc = Float32(1.0)
-                        if cutlass.const_expr(fp8_mode == 1):
-                            sc = ld_global_f32(s_exp)
-                        else:
-                            n_blk = sub * Int32(n_blks_shard) + (n_base >> Int32(7))
-                            sc = ld_global_f32(
-                                s_exp
-                                + Int64(n_blk * Int32(16) + sk * Int32(2) + Int32(kb))
-                                * Int64(4)
-                            )
-                        c0 = c0 + p0 * sc
-                        c1 = c1 + p1 * sc
-                        c2 = c2 + p2 * sc
-                        c3 = c3 + p3 * sc
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            d0 = d0 + q0 * sc
-                            d1 = d1 + q1 * sc
-                            d2 = d2 + q2 * sc
-                            d3 = d3 + q3 * sc
-
-                    sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
-                    smem_f32[sbase] = c0
-                    smem_f32[sbase + Int32(1)] = c1
-                    smem_f32[sbase + Int32(2)] = c2
-                    smem_f32[sbase + Int32(3)] = c3
-                    cute.arch.sync_threads()
-
-                    if tidx < Int32(128):
-                        ln = tidx >> Int32(2)
-                        el = tidx & Int32(3)
-                        j = (ln & Int32(3)) * Int32(2) + (el & Int32(1))
-                        if j < smem_i32[Int32(16)]:
-                            real_t = smem_i32[j]
-                            g_sum = Float32(0.0)
-                            u_sum = Float32(0.0)
-                            for w in cutlass.range_constexpr(8):
-                                g_sum = (
-                                    g_sum
-                                    + smem_f32[
-                                        (Int32(w) * Int32(32) + ln) * Int32(4) + el
-                                    ]
-                                )
-                                u_sum = (
-                                    u_sum
-                                    + smem_f32[
-                                        (Int32(8 + w) * Int32(32) + ln) * Int32(4) + el
-                                    ]
-                                )
-                            mid = silu_f32(f32_round_bf16(g_sum)) * f32_round_bf16(
-                                u_sum
-                            )
-                            rr = (ln >> Int32(2)) + ((el >> Int32(1)) * Int32(8))
-                            st_global_u16(
-                                moe_mid_addr
-                                + (
-                                    (Int64(slot) * Int64(num_tokens) + Int64(real_t))
-                                    * Int64(moe_inter)
-                                    + Int64(n_base + rr)
-                                )
-                                * Int64(2),
-                                f32_to_bf16_u32(mid),
-                            )
-                    cute.arch.sync_threads()
-
+                    c0 = c0 + p0 * sc
+                    c1 = c1 + p1 * sc
+                    c2 = c2 + p2 * sc
+                    c3 = c3 + p3 * sc
                     if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                        if has_hi_tok:
-                            smem_f32[sbase] = d0
-                            smem_f32[sbase + Int32(1)] = d1
-                            smem_f32[sbase + Int32(2)] = d2
-                            smem_f32[sbase + Int32(3)] = d3
-                            cute.arch.sync_threads()
+                        d0 = d0 + q0 * sc
+                        d1 = d1 + q1 * sc
+                        d2 = d2 + q2 * sc
+                        d3 = d3 + q3 * sc
 
-                            if tidx < Int32(128):
-                                ln = tidx >> Int32(2)
-                                el = tidx & Int32(3)
-                                j = (
-                                    Int32(8)
-                                    + (ln & Int32(3)) * Int32(2)
-                                    + (el & Int32(1))
+                sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
+                smem_f32[sbase] = c0
+                smem_f32[sbase + Int32(1)] = c1
+                smem_f32[sbase + Int32(2)] = c2
+                smem_f32[sbase + Int32(3)] = c3
+                cute.arch.sync_threads()
+
+                if tidx < Int32(128):
+                    ln = tidx >> Int32(2)
+                    el = tidx & Int32(3)
+                    j = (ln & Int32(3)) * Int32(2) + (el & Int32(1))
+                    if j < smem_i32[Int32(16)]:
+                        real_t = smem_i32[j]
+                        g_sum = Float32(0.0)
+                        u_sum = Float32(0.0)
+                        for w in cutlass.range_constexpr(8):
+                            g_sum = (
+                                g_sum
+                                + smem_f32[(Int32(w) * Int32(32) + ln) * Int32(4) + el]
+                            )
+                            u_sum = (
+                                u_sum
+                                + smem_f32[
+                                    (Int32(8 + w) * Int32(32) + ln) * Int32(4) + el
+                                ]
+                            )
+                        mid = silu_f32(f32_round_bf16(g_sum)) * f32_round_bf16(u_sum)
+                        rr = (ln >> Int32(2)) + ((el >> Int32(1)) * Int32(8))
+                        st_global_u16(
+                            moe_mid_addr
+                            + (
+                                (Int64(slot) * Int64(num_tokens) + Int64(real_t))
+                                * Int64(moe_inter)
+                                + Int64(n_base + rr)
+                            )
+                            * Int64(2),
+                            f32_to_bf16_u32(mid),
+                        )
+                cute.arch.sync_threads()
+
+                if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                    if has_hi_tok:
+                        smem_f32[sbase] = d0
+                        smem_f32[sbase + Int32(1)] = d1
+                        smem_f32[sbase + Int32(2)] = d2
+                        smem_f32[sbase + Int32(3)] = d3
+                        cute.arch.sync_threads()
+
+                        if tidx < Int32(128):
+                            ln = tidx >> Int32(2)
+                            el = tidx & Int32(3)
+                            j = Int32(8) + (ln & Int32(3)) * Int32(2) + (el & Int32(1))
+                            if j < smem_i32[Int32(16)]:
+                                real_t = smem_i32[j]
+                                g_sum = Float32(0.0)
+                                u_sum = Float32(0.0)
+                                for w in cutlass.range_constexpr(8):
+                                    g_sum = (
+                                        g_sum
+                                        + smem_f32[
+                                            (Int32(w) * Int32(32) + ln) * Int32(4) + el
+                                        ]
+                                    )
+                                    u_sum = (
+                                        u_sum
+                                        + smem_f32[
+                                            (Int32(8 + w) * Int32(32) + ln) * Int32(4)
+                                            + el
+                                        ]
+                                    )
+                                mid = silu_f32(f32_round_bf16(g_sum)) * f32_round_bf16(
+                                    u_sum
                                 )
-                                if j < smem_i32[Int32(16)]:
-                                    real_t = smem_i32[j]
-                                    g_sum = Float32(0.0)
-                                    u_sum = Float32(0.0)
-                                    for w in cutlass.range_constexpr(8):
-                                        g_sum = (
-                                            g_sum
-                                            + smem_f32[
-                                                (Int32(w) * Int32(32) + ln) * Int32(4)
-                                                + el
-                                            ]
+                                rr = (ln >> Int32(2)) + ((el >> Int32(1)) * Int32(8))
+                                st_global_u16(
+                                    moe_mid_addr
+                                    + (
+                                        (
+                                            Int64(slot) * Int64(num_tokens)
+                                            + Int64(real_t)
                                         )
-                                        u_sum = (
-                                            u_sum
-                                            + smem_f32[
-                                                (Int32(8 + w) * Int32(32) + ln)
-                                                * Int32(4)
-                                                + el
-                                            ]
-                                        )
-                                    mid = silu_f32(
-                                        f32_round_bf16(g_sum)
-                                    ) * f32_round_bf16(u_sum)
-                                    rr = (ln >> Int32(2)) + (
-                                        (el >> Int32(1)) * Int32(8)
+                                        * Int64(moe_inter)
+                                        + Int64(n_base + rr)
                                     )
-                                    st_global_u16(
-                                        moe_mid_addr
-                                        + (
-                                            (
-                                                Int64(slot) * Int64(num_tokens)
-                                                + Int64(real_t)
-                                            )
-                                            * Int64(moe_inter)
-                                            + Int64(n_base + rr)
-                                        )
-                                        * Int64(2),
-                                        f32_to_bf16_u32(mid),
-                                    )
-                            cute.arch.sync_threads()
+                                    * Int64(2),
+                                    f32_to_bf16_u32(mid),
+                                )
+                        cute.arch.sync_threads()
             task = task + Int32(num_blocks)
 
 
@@ -1028,550 +831,324 @@ def stage_moe_fc2_reduce_fp8(
                             acc_row + Int64(c0_col + Int32(rr)) * Int64(4), w_tok * p
                         )
             else:
-                t1 = ctz_u32(rem1)
-                rem2 = rem1 & (rem1 - Uint32(1))
-                t2 = t0
-                has_t2 = Int32(0)
-                rem3 = Uint32(0)
-                if rem2 != Uint32(0):
-                    t2 = ctz_u32(rem2)
-                    rem3 = rem2 & (rem2 - Uint32(1))
-                    has_t2 = Int32(1)
-                t3 = t0
-                has_t3 = Int32(0)
-                rem4 = Uint32(0)
-                if rem3 != Uint32(0):
-                    t3 = ctz_u32(rem3)
-                    rem4 = rem3 & (rem3 - Uint32(1))
-                    has_t3 = Int32(1)
-                if rem4 == Uint32(0):
-                    # Fast path (2 <= n_act <= 4): 512B/warp coalesced,
-                    # dequant FP8 ONCE for all active tokens, ZERO SMEM/sync!
-                    c0_col = col_base + grp_g * Int32(rows_per_grp_g)
-                    sc = Float32(1.0)
-                    if cutlass.const_expr(fp8_mode == 1):
-                        sc = ld_global_f32(s_exp)
-                    else:
-                        sc = ld_global_f32(
-                            s_exp
-                            + Int64((c0_col >> Int32(7)) * Int32(k_blks) + k_blk_g)
-                            * Int64(4)
-                        )
-                    m_slot_base = Int64(slot) * Int64(num_tokens)
-                    m0_p = (
-                        moe_mid_addr
-                        + (m_slot_base + Int64(t0)) * Int64(m_row_stride)
-                        + k_byte_m
-                    )
-                    m0a0, m0a1, m0a2, m0a3 = ld_global_v4(m0_p)
-                    m0b0, m0b1, m0b2, m0b3 = ld_global_v4(m0_p + Int64(16))
-                    m1_p = (
-                        moe_mid_addr
-                        + (m_slot_base + Int64(t1)) * Int64(m_row_stride)
-                        + k_byte_m
-                    )
-                    m1a0, m1a1, m1a2, m1a3 = ld_global_v4(m1_p)
-                    m1b0, m1b1, m1b2, m1b3 = ld_global_v4(m1_p + Int64(16))
-
-                    m2a0 = Uint32(0)
-                    m2a1 = Uint32(0)
-                    m2a2 = Uint32(0)
-                    m2a3 = Uint32(0)
-                    m2b0 = Uint32(0)
-                    m2b1 = Uint32(0)
-                    m2b2 = Uint32(0)
-                    m2b3 = Uint32(0)
-                    if has_t2 != Int32(0):
-                        m2_p = (
-                            moe_mid_addr
-                            + (m_slot_base + Int64(t2)) * Int64(m_row_stride)
-                            + k_byte_m
-                        )
-                        m2a0, m2a1, m2a2, m2a3 = ld_global_v4(m2_p)
-                        m2b0, m2b1, m2b2, m2b3 = ld_global_v4(m2_p + Int64(16))
-
-                    m3a0 = Uint32(0)
-                    m3a1 = Uint32(0)
-                    m3a2 = Uint32(0)
-                    m3a3 = Uint32(0)
-                    m3b0 = Uint32(0)
-                    m3b1 = Uint32(0)
-                    m3b2 = Uint32(0)
-                    m3b3 = Uint32(0)
-                    if has_t3 != Int32(0):
-                        m3_p = (
-                            moe_mid_addr
-                            + (m_slot_base + Int64(t3)) * Int64(m_row_stride)
-                            + k_byte_m
-                        )
-                        m3a0, m3a1, m3a2, m3a3 = ld_global_v4(m3_p)
-                        m3b0, m3b1, m3b2, m3b3 = ld_global_v4(m3_p + Int64(16))
-
-                    wt0 = ld_global_f32(
-                        slot_row_weight_addr + (m_slot_base + Int64(t0)) * Int64(4)
-                    )
-                    wt1 = ld_global_f32(
-                        slot_row_weight_addr + (m_slot_base + Int64(t1)) * Int64(4)
-                    )
-                    wt2 = ld_global_f32(
-                        slot_row_weight_addr + (m_slot_base + Int64(t2)) * Int64(4)
-                    )
-                    wt3 = ld_global_f32(
-                        slot_row_weight_addr + (m_slot_base + Int64(t3)) * Int64(4)
-                    )
-                    acc0_row = moe_acc_addr + Int64(t0) * Int64(HIDDEN) * Int64(4)
-                    acc1_row = moe_acc_addr + Int64(t1) * Int64(HIDDEN) * Int64(4)
-                    acc2_row = moe_acc_addr + Int64(t2) * Int64(HIDDEN) * Int64(4)
-                    acc3_row = moe_acc_addr + Int64(t3) * Int64(HIDDEN) * Int64(4)
-                    w_row0 = w2_exp + Int64(c0_col) * Int64(w_row_stride) + k_byte_w
-
-                    for rr in cutlass.range_constexpr(rows_per_grp_g):
-                        w0, w1, w2, w3 = ld_global_v4_nc(
-                            w_row0 + Int64(rr * w_row_stride)
-                        )
-                        wa0, wa1 = fp8x4_to_bf16x4(w0)
-                        wa2, wa3 = fp8x4_to_bf16x4(w1)
-                        wb0, wb1 = fp8x4_to_bf16x4(w2)
-                        wb2, wb3 = fp8x4_to_bf16x4(w3)
-
-                        p0 = (
-                            dot8_bf16(
-                                m0b0,
-                                m0b1,
-                                m0b2,
-                                m0b3,
-                                wb0,
-                                wb1,
-                                wb2,
-                                wb3,
-                                dot8_bf16(
-                                    m0a0,
-                                    m0a1,
-                                    m0a2,
-                                    m0a3,
-                                    wa0,
-                                    wa1,
-                                    wa2,
-                                    wa3,
-                                    Float32(0.0),
-                                ),
-                            )
-                            * sc
-                        )
-                        p1 = (
-                            dot8_bf16(
-                                m1b0,
-                                m1b1,
-                                m1b2,
-                                m1b3,
-                                wb0,
-                                wb1,
-                                wb2,
-                                wb3,
-                                dot8_bf16(
-                                    m1a0,
-                                    m1a1,
-                                    m1a2,
-                                    m1a3,
-                                    wa0,
-                                    wa1,
-                                    wa2,
-                                    wa3,
-                                    Float32(0.0),
-                                ),
-                            )
-                            * sc
-                        )
-                        p2 = Float32(0.0)
-                        if has_t2 != Int32(0):
-                            p2 = (
-                                dot8_bf16(
-                                    m2b0,
-                                    m2b1,
-                                    m2b2,
-                                    m2b3,
-                                    wb0,
-                                    wb1,
-                                    wb2,
-                                    wb3,
-                                    dot8_bf16(
-                                        m2a0,
-                                        m2a1,
-                                        m2a2,
-                                        m2a3,
-                                        wa0,
-                                        wa1,
-                                        wa2,
-                                        wa3,
-                                        Float32(0.0),
-                                    ),
-                                )
-                                * sc
-                            )
-                        p3 = Float32(0.0)
-                        if has_t3 != Int32(0):
-                            p3 = (
-                                dot8_bf16(
-                                    m3b0,
-                                    m3b1,
-                                    m3b2,
-                                    m3b3,
-                                    wb0,
-                                    wb1,
-                                    wb2,
-                                    wb3,
-                                    dot8_bf16(
-                                        m3a0,
-                                        m3a1,
-                                        m3a2,
-                                        m3a3,
-                                        wa0,
-                                        wa1,
-                                        wa2,
-                                        wa3,
-                                        Float32(0.0),
-                                    ),
-                                )
-                                * sc
-                            )
-                        for s_i in cutlass.range_constexpr(shfl_steps_g):
-                            off_sh: cutlass.Constexpr[int] = (thr_per_row_g >> 1) >> s_i
-                            p0 = p0 + cute.arch.shuffle_sync_bfly(p0, offset=off_sh)
-                            p1 = p1 + cute.arch.shuffle_sync_bfly(p1, offset=off_sh)
-                            p2 = p2 + cute.arch.shuffle_sync_bfly(p2, offset=off_sh)
-                            p3 = p3 + cute.arch.shuffle_sync_bfly(p3, offset=off_sh)
-                        if gtid_g == Int32(0):
-                            col_byte = Int64(c0_col + Int32(rr)) * Int64(4)
-                            red_add_global_f32(acc0_row + col_byte, wt0 * p0)
-                            red_add_global_f32(acc1_row + col_byte, wt1 * p1)
-                            if has_t2 != Int32(0):
-                                red_add_global_f32(acc2_row + col_byte, wt2 * p2)
-                            if has_t3 != Int32(0):
-                                red_add_global_f32(acc3_row + col_byte, wt3 * p3)
-                elif cutlass.const_expr(num_tokens > 4):
-                    # General path (n_act >= 5): Tensor Core MMA (dequant W once!)
-                    has_nt1: cutlass.Constexpr[bool] = num_tokens > 8
-                    my_tok = Int32(-1)
-                    my_tok1 = Int32(-1)
-                    idx = Int32(0)
-                    rem = mask
-                    while rem != Uint32(0):
-                        t = ctz_u32(rem)
-                        rem = rem & (rem - Uint32(1))
-                        if idx == grp:
-                            my_tok = t
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            if idx == (Int32(8) + grp):
-                                my_tok1 = t
-                        if tidx == Int32(0):
-                            smem_i32[idx] = t
-                        idx = idx + Int32(1)
-                    if tidx == Int32(0):
-                        smem_i32[Int32(16)] = idx
-                    has_hi_tok = idx > Int32(8)
-
-                    col_tile_base = col_base + rt * Int32(16)
-                    col0 = col_tile_base + grp
-                    w0_p = w2_exp + Int64(col0) * Int64(w_row_stride) + Int64(k_base)
-                    w8_p = w0_p + Int64(8 * w_row_stride)
-
-                    mb_base = (
-                        moe_mid_addr
-                        + (Int64(slot) * Int64(num_tokens) + Int64(my_tok))
-                        * Int64(m_row_stride)
-                        + Int64(k_base) * Int64(2)
-                    )
-                    mb_base1 = (
-                        moe_mid_addr
-                        + (Int64(slot) * Int64(num_tokens) + Int64(my_tok1))
-                        * Int64(m_row_stride)
-                        + Int64(k_base) * Int64(2)
-                    )
-                    c0 = Float32(0.0)
-                    c1 = Float32(0.0)
-                    c2 = Float32(0.0)
-                    c3 = Float32(0.0)
-                    d0 = Float32(0.0)
-                    d1 = Float32(0.0)
-                    d2 = Float32(0.0)
-                    d3 = Float32(0.0)
-                    for k_it in cutlass.range_constexpr(k_chunks):
-                        off_x = Int64(k_it * 128)
-                        off_w = Int64(k_it * 64)
-                        u0, u1 = ld_global_v2_nc(w0_p + off_w)
-                        a00, a01 = fp8x4_to_bf16x4(u0)
-                        a02, a03 = fp8x4_to_bf16x4(u1)
-                        v0, v1 = ld_global_v2_nc(w8_p + off_w)
-                        b00, b01 = fp8x4_to_bf16x4(v0)
-                        b02, b03 = fp8x4_to_bf16x4(v1)
-                        u2, u3 = ld_global_v2_nc(w0_p + off_w + Int64(32))
-                        a10, a11 = fp8x4_to_bf16x4(u2)
-                        a12, a13 = fp8x4_to_bf16x4(u3)
-                        v2, v3 = ld_global_v2_nc(w8_p + off_w + Int64(32))
-                        b10, b11 = fp8x4_to_bf16x4(v2)
-                        b12, b13 = fp8x4_to_bf16x4(v3)
-
-                        x00 = Uint32(0)
-                        x01 = Uint32(0)
-                        x02 = Uint32(0)
-                        x03 = Uint32(0)
-                        if my_tok >= Int32(0):
-                            x00, x01, x02, x03 = ld_global_v4(mb_base + off_x)
-                        c0, c1, c2, c3 = mma_m16n8k16_bf16(
-                            a00, b00, a01, b01, x00, x01, c0, c1, c2, c3
-                        )
-                        c0, c1, c2, c3 = mma_m16n8k16_bf16(
-                            a02, b02, a03, b03, x02, x03, c0, c1, c2, c3
-                        )
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            if has_hi_tok:
-                                y00 = Uint32(0)
-                                y01 = Uint32(0)
-                                y02 = Uint32(0)
-                                y03 = Uint32(0)
-                                if my_tok1 >= Int32(0):
-                                    y00, y01, y02, y03 = ld_global_v4(mb_base1 + off_x)
-                                d0, d1, d2, d3 = mma_m16n8k16_bf16(
-                                    a00, b00, a01, b01, y00, y01, d0, d1, d2, d3
-                                )
-                                d0, d1, d2, d3 = mma_m16n8k16_bf16(
-                                    a02, b02, a03, b03, y02, y03, d0, d1, d2, d3
-                                )
-
-                        if my_tok >= Int32(0):
-                            x00, x01, x02, x03 = ld_global_v4(
-                                mb_base + off_x + Int64(64)
-                            )
-                        c0, c1, c2, c3 = mma_m16n8k16_bf16(
-                            a10, b10, a11, b11, x00, x01, c0, c1, c2, c3
-                        )
-                        c0, c1, c2, c3 = mma_m16n8k16_bf16(
-                            a12, b12, a13, b13, x02, x03, c0, c1, c2, c3
-                        )
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            if has_hi_tok:
-                                y00 = Uint32(0)
-                                y01 = Uint32(0)
-                                y02 = Uint32(0)
-                                y03 = Uint32(0)
-                                if my_tok1 >= Int32(0):
-                                    y00, y01, y02, y03 = ld_global_v4(
-                                        mb_base1 + off_x + Int64(64)
-                                    )
-                                d0, d1, d2, d3 = mma_m16n8k16_bf16(
-                                    a10, b10, a11, b11, y00, y01, d0, d1, d2, d3
-                                )
-                                d0, d1, d2, d3 = mma_m16n8k16_bf16(
-                                    a12, b12, a13, b13, y02, y03, d0, d1, d2, d3
-                                )
-
-                    sc = Float32(1.0)
-                    if cutlass.const_expr(fp8_mode == 1):
-                        sc = ld_global_f32(s_exp)
-                    else:
-                        sc = ld_global_f32(
-                            s_exp
-                            + Int64((col_tile_base >> Int32(7)) * Int32(k_blks) + sk)
-                            * Int64(4)
-                        )
-                    c0 = c0 * sc
-                    c1 = c1 * sc
-                    c2 = c2 * sc
-                    c3 = c3 * sc
+                # General path (n_act >= 5): Tensor Core MMA (dequant W once!)
+                has_nt1: cutlass.Constexpr[bool] = num_tokens > 8
+                my_tok = Int32(-1)
+                my_tok1 = Int32(-1)
+                idx = Int32(0)
+                rem = mask
+                while rem != Uint32(0):
+                    t = ctz_u32(rem)
+                    rem = rem & (rem - Uint32(1))
+                    if idx == grp:
+                        my_tok = t
                     if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                        d0 = d0 * sc
-                        d1 = d1 * sc
-                        d2 = d2 * sc
-                        d3 = d3 * sc
+                        if idx == (Int32(8) + grp):
+                            my_tok1 = t
+                    if tidx == Int32(0):
+                        smem_i32[idx] = t
+                    idx = idx + Int32(1)
+                if tidx == Int32(0):
+                    smem_i32[Int32(16)] = idx
+                has_hi_tok = idx > Int32(8)
 
-                    if cutlass.const_expr(sk_warps == 1):
-                        cute.arch.sync_threads()
-                        j0 = tid * Int32(2)
-                        j1 = j0 + Int32(1)
-                        n_act = smem_i32[Int32(16)]
-                        if j0 < n_act:
-                            rt0 = smem_i32[j0]
-                            wt0 = ld_global_f32(
-                                slot_row_weight_addr
-                                + (Int64(slot) * Int64(num_tokens) + Int64(rt0))
-                                * Int64(4)
-                            )
-                            red_add_global_f32(
-                                moe_acc_addr
-                                + (Int64(rt0) * Int64(HIDDEN) + Int64(col0)) * Int64(4),
-                                wt0 * c0,
-                            )
-                            red_add_global_f32(
-                                moe_acc_addr
-                                + (Int64(rt0) * Int64(HIDDEN) + Int64(col0 + Int32(8)))
-                                * Int64(4),
-                                wt0 * c2,
-                            )
-                        if j1 < n_act:
-                            rt1 = smem_i32[j1]
-                            wt1 = ld_global_f32(
-                                slot_row_weight_addr
-                                + (Int64(slot) * Int64(num_tokens) + Int64(rt1))
-                                * Int64(4)
-                            )
-                            red_add_global_f32(
-                                moe_acc_addr
-                                + (Int64(rt1) * Int64(HIDDEN) + Int64(col0)) * Int64(4),
-                                wt1 * c1,
-                            )
-                            red_add_global_f32(
-                                moe_acc_addr
-                                + (Int64(rt1) * Int64(HIDDEN) + Int64(col0 + Int32(8)))
-                                * Int64(4),
-                                wt1 * c3,
-                            )
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            if has_hi_tok:
-                                j2 = Int32(8) + j0
-                                j3 = Int32(8) + j1
-                                if j2 < n_act:
-                                    rt0 = smem_i32[j2]
-                                    wt0 = ld_global_f32(
-                                        slot_row_weight_addr
-                                        + (Int64(slot) * Int64(num_tokens) + Int64(rt0))
-                                        * Int64(4)
-                                    )
-                                    red_add_global_f32(
-                                        moe_acc_addr
-                                        + (Int64(rt0) * Int64(HIDDEN) + Int64(col0))
-                                        * Int64(4),
-                                        wt0 * d0,
-                                    )
-                                    red_add_global_f32(
-                                        moe_acc_addr
-                                        + (
-                                            Int64(rt0) * Int64(HIDDEN)
-                                            + Int64(col0 + Int32(8))
-                                        )
-                                        * Int64(4),
-                                        wt0 * d2,
-                                    )
-                                if j3 < n_act:
-                                    rt1 = smem_i32[j3]
-                                    wt1 = ld_global_f32(
-                                        slot_row_weight_addr
-                                        + (Int64(slot) * Int64(num_tokens) + Int64(rt1))
-                                        * Int64(4)
-                                    )
-                                    red_add_global_f32(
-                                        moe_acc_addr
-                                        + (Int64(rt1) * Int64(HIDDEN) + Int64(col0))
-                                        * Int64(4),
-                                        wt1 * d1,
-                                    )
-                                    red_add_global_f32(
-                                        moe_acc_addr
-                                        + (
-                                            Int64(rt1) * Int64(HIDDEN)
-                                            + Int64(col0 + Int32(8))
-                                        )
-                                        * Int64(4),
-                                        wt1 * d3,
-                                    )
-                        cute.arch.sync_threads()
-                    else:
-                        sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
-                        smem_f32[sbase] = c0
-                        smem_f32[sbase + Int32(1)] = c1
-                        smem_f32[sbase + Int32(2)] = c2
-                        smem_f32[sbase + Int32(3)] = c3
-                        cute.arch.sync_threads()
+                col_tile_base = col_base + rt * Int32(16)
+                col0 = col_tile_base + grp
+                w0_p = w2_exp + Int64(col0) * Int64(w_row_stride) + Int64(k_base)
+                w8_p = w0_p + Int64(8 * w_row_stride)
 
-                        passes: cutlass.Constexpr[int] = rt_per_cta // 4
-                        for p_i in cutlass.range_constexpr(passes):
-                            rt_out = Int32(p_i * 4) + (tidx >> Int32(7))
-                            ln = (tidx >> Int32(2)) & Int32(31)
-                            el = tidx & Int32(3)
-                            j = (ln & Int32(3)) * Int32(2) + (el & Int32(1))
-                            if j < smem_i32[Int32(16)]:
-                                real_t = smem_i32[j]
-                                w_tok = ld_global_f32(
-                                    slot_row_weight_addr
-                                    + (Int64(slot) * Int64(num_tokens) + Int64(real_t))
-                                    * Int64(4)
+                mb_base = (
+                    moe_mid_addr
+                    + (Int64(slot) * Int64(num_tokens) + Int64(my_tok))
+                    * Int64(m_row_stride)
+                    + Int64(k_base) * Int64(2)
+                )
+                mb_base1 = (
+                    moe_mid_addr
+                    + (Int64(slot) * Int64(num_tokens) + Int64(my_tok1))
+                    * Int64(m_row_stride)
+                    + Int64(k_base) * Int64(2)
+                )
+                c0 = Float32(0.0)
+                c1 = Float32(0.0)
+                c2 = Float32(0.0)
+                c3 = Float32(0.0)
+                d0 = Float32(0.0)
+                d1 = Float32(0.0)
+                d2 = Float32(0.0)
+                d3 = Float32(0.0)
+                for k_it in cutlass.range_constexpr(k_chunks):
+                    off_x = Int64(k_it * 128)
+                    off_w = Int64(k_it * 64)
+                    u0, u1 = ld_global_v2_nc(w0_p + off_w)
+                    a00, a01 = fp8x4_to_bf16x4(u0)
+                    a02, a03 = fp8x4_to_bf16x4(u1)
+                    v0, v1 = ld_global_v2_nc(w8_p + off_w)
+                    b00, b01 = fp8x4_to_bf16x4(v0)
+                    b02, b03 = fp8x4_to_bf16x4(v1)
+                    u2, u3 = ld_global_v2_nc(w0_p + off_w + Int64(32))
+                    a10, a11 = fp8x4_to_bf16x4(u2)
+                    a12, a13 = fp8x4_to_bf16x4(u3)
+                    v2, v3 = ld_global_v2_nc(w8_p + off_w + Int64(32))
+                    b10, b11 = fp8x4_to_bf16x4(v2)
+                    b12, b13 = fp8x4_to_bf16x4(v3)
+
+                    x00 = Uint32(0)
+                    x01 = Uint32(0)
+                    x02 = Uint32(0)
+                    x03 = Uint32(0)
+                    if my_tok >= Int32(0):
+                        x00, x01, x02, x03 = ld_global_v4(mb_base + off_x)
+                    c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                        a00, b00, a01, b01, x00, x01, c0, c1, c2, c3
+                    )
+                    c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                        a02, b02, a03, b03, x02, x03, c0, c1, c2, c3
+                    )
+                    if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                        if has_hi_tok:
+                            y00 = Uint32(0)
+                            y01 = Uint32(0)
+                            y02 = Uint32(0)
+                            y03 = Uint32(0)
+                            if my_tok1 >= Int32(0):
+                                y00, y01, y02, y03 = ld_global_v4(mb_base1 + off_x)
+                            d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                                a00, b00, a01, b01, y00, y01, d0, d1, d2, d3
+                            )
+                            d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                                a02, b02, a03, b03, y02, y03, d0, d1, d2, d3
+                            )
+
+                    if my_tok >= Int32(0):
+                        x00, x01, x02, x03 = ld_global_v4(mb_base + off_x + Int64(64))
+                    c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                        a10, b10, a11, b11, x00, x01, c0, c1, c2, c3
+                    )
+                    c0, c1, c2, c3 = mma_m16n8k16_bf16(
+                        a12, b12, a13, b13, x02, x03, c0, c1, c2, c3
+                    )
+                    if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                        if has_hi_tok:
+                            y00 = Uint32(0)
+                            y01 = Uint32(0)
+                            y02 = Uint32(0)
+                            y03 = Uint32(0)
+                            if my_tok1 >= Int32(0):
+                                y00, y01, y02, y03 = ld_global_v4(
+                                    mb_base1 + off_x + Int64(64)
                                 )
-                                w0_i = rt_out * Int32(sk_warps)
-                                v = Float32(0.0)
-                                for w in cutlass.range_constexpr(sk_warps):
-                                    v = (
-                                        v
-                                        + smem_f32[
-                                            ((w0_i + Int32(w)) * Int32(32) + ln)
-                                            * Int32(4)
-                                            + el
-                                        ]
-                                    )
-                                out_col = (
-                                    col_base
-                                    + rt_out * Int32(16)
-                                    + (ln >> Int32(2))
-                                    + ((el >> Int32(1)) * Int32(8))
+                            d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                                a10, b10, a11, b11, y00, y01, d0, d1, d2, d3
+                            )
+                            d0, d1, d2, d3 = mma_m16n8k16_bf16(
+                                a12, b12, a13, b13, y02, y03, d0, d1, d2, d3
+                            )
+
+                sc = Float32(1.0)
+                if cutlass.const_expr(fp8_mode == 1):
+                    sc = ld_global_f32(s_exp)
+                else:
+                    sc = ld_global_f32(
+                        s_exp
+                        + Int64((col_tile_base >> Int32(7)) * Int32(k_blks) + sk)
+                        * Int64(4)
+                    )
+                c0 = c0 * sc
+                c1 = c1 * sc
+                c2 = c2 * sc
+                c3 = c3 * sc
+                if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                    d0 = d0 * sc
+                    d1 = d1 * sc
+                    d2 = d2 * sc
+                    d3 = d3 * sc
+
+                if cutlass.const_expr(sk_warps == 1):
+                    cute.arch.sync_threads()
+                    j0 = tid * Int32(2)
+                    j1 = j0 + Int32(1)
+                    n_act = smem_i32[Int32(16)]
+                    if j0 < n_act:
+                        rt0 = smem_i32[j0]
+                        wt0 = ld_global_f32(
+                            slot_row_weight_addr
+                            + (Int64(slot) * Int64(num_tokens) + Int64(rt0)) * Int64(4)
+                        )
+                        red_add_global_f32(
+                            moe_acc_addr
+                            + (Int64(rt0) * Int64(HIDDEN) + Int64(col0)) * Int64(4),
+                            wt0 * c0,
+                        )
+                        red_add_global_f32(
+                            moe_acc_addr
+                            + (Int64(rt0) * Int64(HIDDEN) + Int64(col0 + Int32(8)))
+                            * Int64(4),
+                            wt0 * c2,
+                        )
+                    if j1 < n_act:
+                        rt1 = smem_i32[j1]
+                        wt1 = ld_global_f32(
+                            slot_row_weight_addr
+                            + (Int64(slot) * Int64(num_tokens) + Int64(rt1)) * Int64(4)
+                        )
+                        red_add_global_f32(
+                            moe_acc_addr
+                            + (Int64(rt1) * Int64(HIDDEN) + Int64(col0)) * Int64(4),
+                            wt1 * c1,
+                        )
+                        red_add_global_f32(
+                            moe_acc_addr
+                            + (Int64(rt1) * Int64(HIDDEN) + Int64(col0 + Int32(8)))
+                            * Int64(4),
+                            wt1 * c3,
+                        )
+                    if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                        if has_hi_tok:
+                            j2 = Int32(8) + j0
+                            j3 = Int32(8) + j1
+                            if j2 < n_act:
+                                rt0 = smem_i32[j2]
+                                wt0 = ld_global_f32(
+                                    slot_row_weight_addr
+                                    + (Int64(slot) * Int64(num_tokens) + Int64(rt0))
+                                    * Int64(4)
                                 )
                                 red_add_global_f32(
                                     moe_acc_addr
-                                    + (Int64(real_t) * Int64(HIDDEN) + Int64(out_col))
+                                    + (Int64(rt0) * Int64(HIDDEN) + Int64(col0))
                                     * Int64(4),
-                                    w_tok * v,
+                                    wt0 * d0,
                                 )
-                        cute.arch.sync_threads()
-
-                        if cutlass.const_expr(has_nt1):  # noqa: SIM102
-                            if has_hi_tok:
-                                smem_f32[sbase] = d0
-                                smem_f32[sbase + Int32(1)] = d1
-                                smem_f32[sbase + Int32(2)] = d2
-                                smem_f32[sbase + Int32(3)] = d3
-                                cute.arch.sync_threads()
-
-                                for p_i in cutlass.range_constexpr(passes):
-                                    rt_out = Int32(p_i * 4) + (tidx >> Int32(7))
-                                    ln = (tidx >> Int32(2)) & Int32(31)
-                                    el = tidx & Int32(3)
-                                    j = (
-                                        Int32(8)
-                                        + (ln & Int32(3)) * Int32(2)
-                                        + (el & Int32(1))
+                                red_add_global_f32(
+                                    moe_acc_addr
+                                    + (
+                                        Int64(rt0) * Int64(HIDDEN)
+                                        + Int64(col0 + Int32(8))
                                     )
-                                    if j < smem_i32[Int32(16)]:
-                                        real_t = smem_i32[j]
-                                        w_tok = ld_global_f32(
-                                            slot_row_weight_addr
-                                            + (
-                                                Int64(slot) * Int64(num_tokens)
-                                                + Int64(real_t)
-                                            )
-                                            * Int64(4)
+                                    * Int64(4),
+                                    wt0 * d2,
+                                )
+                            if j3 < n_act:
+                                rt1 = smem_i32[j3]
+                                wt1 = ld_global_f32(
+                                    slot_row_weight_addr
+                                    + (Int64(slot) * Int64(num_tokens) + Int64(rt1))
+                                    * Int64(4)
+                                )
+                                red_add_global_f32(
+                                    moe_acc_addr
+                                    + (Int64(rt1) * Int64(HIDDEN) + Int64(col0))
+                                    * Int64(4),
+                                    wt1 * d1,
+                                )
+                                red_add_global_f32(
+                                    moe_acc_addr
+                                    + (
+                                        Int64(rt1) * Int64(HIDDEN)
+                                        + Int64(col0 + Int32(8))
+                                    )
+                                    * Int64(4),
+                                    wt1 * d3,
+                                )
+                    cute.arch.sync_threads()
+                else:
+                    sbase = (warp_id * Int32(32) + lane_id) * Int32(4)
+                    smem_f32[sbase] = c0
+                    smem_f32[sbase + Int32(1)] = c1
+                    smem_f32[sbase + Int32(2)] = c2
+                    smem_f32[sbase + Int32(3)] = c3
+                    cute.arch.sync_threads()
+
+                    passes: cutlass.Constexpr[int] = rt_per_cta // 4
+                    for p_i in cutlass.range_constexpr(passes):
+                        rt_out = Int32(p_i * 4) + (tidx >> Int32(7))
+                        ln = (tidx >> Int32(2)) & Int32(31)
+                        el = tidx & Int32(3)
+                        j = (ln & Int32(3)) * Int32(2) + (el & Int32(1))
+                        if j < smem_i32[Int32(16)]:
+                            real_t = smem_i32[j]
+                            w_tok = ld_global_f32(
+                                slot_row_weight_addr
+                                + (Int64(slot) * Int64(num_tokens) + Int64(real_t))
+                                * Int64(4)
+                            )
+                            w0_i = rt_out * Int32(sk_warps)
+                            v = Float32(0.0)
+                            for w in cutlass.range_constexpr(sk_warps):
+                                v = (
+                                    v
+                                    + smem_f32[
+                                        ((w0_i + Int32(w)) * Int32(32) + ln) * Int32(4)
+                                        + el
+                                    ]
+                                )
+                            out_col = (
+                                col_base
+                                + rt_out * Int32(16)
+                                + (ln >> Int32(2))
+                                + ((el >> Int32(1)) * Int32(8))
+                            )
+                            red_add_global_f32(
+                                moe_acc_addr
+                                + (Int64(real_t) * Int64(HIDDEN) + Int64(out_col))
+                                * Int64(4),
+                                w_tok * v,
+                            )
+                    cute.arch.sync_threads()
+
+                    if cutlass.const_expr(has_nt1):  # noqa: SIM102
+                        if has_hi_tok:
+                            smem_f32[sbase] = d0
+                            smem_f32[sbase + Int32(1)] = d1
+                            smem_f32[sbase + Int32(2)] = d2
+                            smem_f32[sbase + Int32(3)] = d3
+                            cute.arch.sync_threads()
+
+                            for p_i in cutlass.range_constexpr(passes):
+                                rt_out = Int32(p_i * 4) + (tidx >> Int32(7))
+                                ln = (tidx >> Int32(2)) & Int32(31)
+                                el = tidx & Int32(3)
+                                j = (
+                                    Int32(8)
+                                    + (ln & Int32(3)) * Int32(2)
+                                    + (el & Int32(1))
+                                )
+                                if j < smem_i32[Int32(16)]:
+                                    real_t = smem_i32[j]
+                                    w_tok = ld_global_f32(
+                                        slot_row_weight_addr
+                                        + (
+                                            Int64(slot) * Int64(num_tokens)
+                                            + Int64(real_t)
                                         )
-                                        w0_i = rt_out * Int32(sk_warps)
-                                        v = Float32(0.0)
-                                        for w in cutlass.range_constexpr(sk_warps):
-                                            v = (
-                                                v
-                                                + smem_f32[
-                                                    ((w0_i + Int32(w)) * Int32(32) + ln)
-                                                    * Int32(4)
-                                                    + el
-                                                ]
-                                            )
-                                        out_col = (
-                                            col_base
-                                            + rt_out * Int32(16)
-                                            + (ln >> Int32(2))
-                                            + ((el >> Int32(1)) * Int32(8))
+                                        * Int64(4)
+                                    )
+                                    w0_i = rt_out * Int32(sk_warps)
+                                    v = Float32(0.0)
+                                    for w in cutlass.range_constexpr(sk_warps):
+                                        v = (
+                                            v
+                                            + smem_f32[
+                                                ((w0_i + Int32(w)) * Int32(32) + ln)
+                                                * Int32(4)
+                                                + el
+                                            ]
                                         )
-                                        red_add_global_f32(
-                                            moe_acc_addr
-                                            + (
-                                                Int64(real_t) * Int64(HIDDEN)
-                                                + Int64(out_col)
-                                            )
-                                            * Int64(4),
-                                            w_tok * v,
+                                    out_col = (
+                                        col_base
+                                        + rt_out * Int32(16)
+                                        + (ln >> Int32(2))
+                                        + ((el >> Int32(1)) * Int32(8))
+                                    )
+                                    red_add_global_f32(
+                                        moe_acc_addr
+                                        + (
+                                            Int64(real_t) * Int64(HIDDEN)
+                                            + Int64(out_col)
                                         )
-                                cute.arch.sync_threads()
+                                        * Int64(4),
+                                        w_tok * v,
+                                    )
+                            cute.arch.sync_threads()
             task = task + Int32(num_blocks)

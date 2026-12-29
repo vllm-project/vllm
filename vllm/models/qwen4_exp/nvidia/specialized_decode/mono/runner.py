@@ -55,6 +55,7 @@ class LaunchKey:
     lm_head_argmax: bool = False
     lead_mtp_pre: bool = False
     mtp_fc_fp8_mode: int = 0
+    w13_layout: int = 0
 
 
 # Keep strong refs to loaded ExternalBinaryModule objects alongside callables
@@ -209,6 +210,7 @@ class SM90MonoRunner:
             lm_head_argmax=key.lm_head_argmax,
             lead_mtp_pre=key.lead_mtp_pre,
             mtp_fc_fp8_mode=key.mtp_fc_fp8_mode,
+            w13_layout=key.w13_layout,
         )
         z = Int64(self._dummy.data_ptr())
         fn = cute.compile(

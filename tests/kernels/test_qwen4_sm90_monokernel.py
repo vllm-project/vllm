@@ -1751,3 +1751,194 @@ def test_sm90_mtp_pre_fc_parity(fp8_mode: int, num_tokens: int, tp_size: int):
     torch.testing.assert_close(
         hid_out.float(), hid_out_ref.float(), atol=2e-2, rtol=1e-2
     )
+
+
+@pytest.mark.parametrize(
+    "w13_layout,num_tokens",
+    [
+        (1, 1),
+        (1, 4),
+        (2, 1),
+        (2, 4),
+        (2, 8),
+    ],
+)
+def test_sm90_moe_flashinfer_w13_layouts(w13_layout: int, num_tokens: int):
+    """Verify BF16 MoE parity with swapped `[up; gate]` and FlashInfer CuTe-DSL
+    32-row interleaved `[up 0:32 | gate 0:32 | ...]` `w13_weight` layouts."""
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int32, Int64
+
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        interleave_w13_up_gate_for_flashinfer_cutedsl_sm90,
+        swap_w13_to_w31,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.layout import (
+        compute_scratch_layout,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.moe import (
+        run_moe_stage,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.sync import (
+        SYNC_STATE_U64S,
+        barrier_init,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(909 + w13_layout * 17 + num_tokens)
+
+    x = torch.randn(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.3
+    wg = torch.randn(C.N_EXPERTS, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.1
+    wsg = torch.randn(1, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.1
+    w13_std = (
+        torch.randn(
+            C.N_EXPERTS, 2 * C.MOE_INTER, C.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
+        * 0.02
+    )
+    w2 = (
+        torch.randn(
+            C.N_EXPERTS, C.HIDDEN, C.MOE_INTER, dtype=torch.bfloat16, device=dev
+        )
+        * 0.02
+    )
+    wsh13 = (
+        torch.randn(2 * C.MOE_INTER, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    )
+    wsh2 = torch.randn(C.HIDDEN, C.MOE_INTER, dtype=torch.bfloat16, device=dev) * 0.02
+
+    # PyTorch reference on standard `[gate; up]` weights
+    router = F.linear(x.float(), wg.float())
+    probs = torch.softmax(router, dim=-1)
+    topw, topi = torch.topk(probs, C.TOPK, dim=-1)
+    topw = topw / topw.sum(dim=-1, keepdim=True)
+    sh_g = torch.sigmoid(F.linear(x.float(), wsg.float()))
+    ref = torch.zeros(num_tokens, C.HIDDEN, dtype=torch.float32, device=dev)
+    for t in range(num_tokens):
+        xt = x[t : t + 1]
+        for k in range(C.TOPK):
+            eid = int(topi[t, k].item())
+            gu = F.linear(xt, w13_std[eid])
+            mid = (
+                F.silu(gu[:, : C.MOE_INTER].float()) * gu[:, C.MOE_INTER :].float()
+            ).to(torch.bfloat16)
+            ref[t] += topw[t, k] * F.linear(mid, w2[eid]).float().squeeze(0)
+        gu_s = F.linear(xt, wsh13)
+        mid_s = (
+            F.silu(gu_s[:, : C.MOE_INTER].float()) * gu_s[:, C.MOE_INTER :].float()
+        ).to(torch.bfloat16)
+        ref[t] += sh_g[t, 0] * F.linear(mid_s, wsh2).float().squeeze(0)
+    ref_bf = ref.to(torch.bfloat16)
+
+    if w13_layout == 1:
+        w13_in = swap_w13_to_w31(w13_std).contiguous()
+    else:
+        w13_in = interleave_w13_up_gate_for_flashinfer_cutedsl_sm90(
+            w13_std
+        ).contiguous()
+
+    lay = compute_scratch_layout(num_tokens)
+    scratch = torch.zeros(lay.total_bytes, dtype=torch.uint8, device=dev)
+    out = torch.empty(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev)
+    sync = torch.zeros(SYNC_STATE_U64S, dtype=torch.int64, device=dev)
+    sync[3] = C.DEFAULT_DEADLINE_NS
+
+    @cute.kernel
+    def k(
+        xa: Int64,
+        wga: Int64,
+        wsga: Int64,
+        w13a: Int64,
+        w2a: Int64,
+        ws13a: Int64,
+        ws2a: Int64,
+        sc: Int64,
+        oa: Int64,
+        sy: Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        si = al.allocate_tensor(Int32, cute.make_layout((512,)), byte_alignment=16)
+        phase = barrier_init(sy)
+        run_moe_stage(
+            xa,
+            wga,
+            wsga,
+            w13a,
+            w2a,
+            ws13a,
+            ws2a,
+            sc + Int64(lay.router_logits_off),
+            sc + Int64(lay.shared_gate_off),
+            sc + Int64(lay.unique_experts_off),
+            sc + Int64(lay.num_unique_off),
+            sc + Int64(lay.slot_row_mask_off),
+            sc + Int64(lay.slot_row_weight_off),
+            sc + Int64(lay.moe_mid_off),
+            sc + Int64(lay.moe_acc_off),
+            oa,
+            sy,
+            phase,
+            sf,
+            si,
+            bidx,
+            tidx,
+            num_tokens,
+            num_blocks,
+            True,
+            1,
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            0,
+            w13_layout,
+        )
+
+    @cute.jit
+    def ll(
+        xa: Int64,
+        wga: Int64,
+        wsga: Int64,
+        w13a: Int64,
+        w2a: Int64,
+        ws13a: Int64,
+        ws2a: Int64,
+        sc: Int64,
+        oa: Int64,
+        sy: Int64,
+        st: CUstream,
+    ):
+        k(xa, wga, wsga, w13a, w2a, ws13a, ws2a, sc, oa, sy).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(wg.data_ptr()),
+        Int64(wsg.data_ptr()),
+        Int64(w13_in.data_ptr()),
+        Int64(w2.data_ptr()),
+        Int64(wsh13.data_ptr()),
+        Int64(wsh2.data_ptr()),
+        Int64(scratch.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(sync.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    assert sync[2].item() == 0
+    torch.testing.assert_close(out.float(), ref_bf.float(), atol=2e-2, rtol=2e-2)
