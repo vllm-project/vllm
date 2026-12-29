@@ -941,6 +941,10 @@ class EngineArgs:
             self.compilation_config = CompilationConfig(**self.compilation_config)
         if isinstance(self.reasoning_config, dict):
             self.reasoning_config = ReasoningConfig(**self.reasoning_config)
+        if isinstance(self.structured_outputs_config, dict):
+            self.structured_outputs_config = StructuredOutputsConfig(
+                **self.structured_outputs_config
+            )
         if isinstance(self.attention_config, dict):
             self.attention_config = AttentionConfig(**self.attention_config)
         if isinstance(self.aux_output_config, dict):

@@ -17,6 +17,7 @@ from vllm.config import (
     LoggingConfig,
     ModelConfig,
     ReasoningConfig,
+    StructuredOutputsConfig,
     config,
 )
 from vllm.config.utils import is_runtime_default
@@ -1283,6 +1284,18 @@ def test_reasoning_config_dict_is_coerced(reasoning_parser):
 
     args._set_default_reasoning_config_args()
     assert args.reasoning_config.reasoning_parser == (reasoning_parser or "")
+
+
+@pytest.mark.parametrize("reasoning_parser", [None, "deepseek_r1"])
+def test_structured_outputs_config_dict_is_coerced(reasoning_parser):
+    args = EngineArgs(
+        structured_outputs_config={"enable_in_reasoning": True},
+        reasoning_parser=reasoning_parser,
+    )
+    config = args.create_structured_outputs_config()
+    assert isinstance(config, StructuredOutputsConfig)
+    assert config.enable_in_reasoning is True
+    assert config.reasoning_parser == (reasoning_parser or "")
 
 
 @pytest.mark.parametrize(
