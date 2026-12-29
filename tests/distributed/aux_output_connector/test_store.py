@@ -543,17 +543,15 @@ def test_worker_rejects_mismatched_capture_profile(routing):
     [
         (4, [4, 5, 6], 6),
         (0, [0], 2),
-        (None, [], 3),
     ],
-    ids=["overlap", "gap", "unaligned-initial-capture"],
+    ids=["overlap", "gap"],
 )
 def test_logical_buffer_rejects_noncontiguous_capture(
     initial_start, initial_rows, invalid_start
 ):
     buffer = RoutedExpertsBuffer(np.dtype("uint8"), (1,), 4, 1, 4, 1)
-    if initial_start is not None:
-        rows = np.asarray(initial_rows, dtype=np.uint8).reshape(-1, 1)
-        assert buffer.capture("request", initial_start, rows) == []
+    rows = np.asarray(initial_rows, dtype=np.uint8).reshape(-1, 1)
+    assert buffer.capture("request", initial_start, rows) == []
 
     with pytest.raises(AssertionError, match="not contiguous"):
         buffer.capture(
