@@ -27,10 +27,6 @@ struct EngineMetrics {
     generation_tokens: U64Counter,
     num_preemptions: U64Counter,
     request_success: RequestSuccessCounters,
-    spec_decode_num_drafts: U64Counter,
-    spec_decode_num_draft_tokens: U64Counter,
-    spec_decode_num_accepted_tokens: U64Counter,
-    spec_decode_num_verified_tokens: U64Counter,
     estimated_flops_per_gpu: U64Counter,
     estimated_read_bytes_per_gpu: U64Counter,
     estimated_write_bytes_per_gpu: U64Counter,
@@ -58,10 +54,6 @@ struct CounterSnapshot {
     generation_tokens: u64,
     num_preemptions: u64,
     num_finished_reqs: u64,
-    spec_decode_num_drafts: u64,
-    spec_decode_num_draft_tokens: u64,
-    spec_decode_num_accepted_tokens: u64,
-    spec_decode_num_verified_tokens: u64,
     estimated_flops_per_gpu: u64,
     estimated_read_bytes_per_gpu: u64,
     estimated_write_bytes_per_gpu: u64,
@@ -135,22 +127,6 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                 generation_tokens: m.request.generation_tokens.get_or_create_owned(&el),
                 num_preemptions: m.scheduler.state.num_preemptions.get_or_create_owned(&el),
                 request_success: RequestSuccessCounters::resolve(model_name, engine),
-                spec_decode_num_drafts: m.scheduler.spec_decode.num_drafts.get_or_create_owned(&el),
-                spec_decode_num_draft_tokens: m
-                    .scheduler
-                    .spec_decode
-                    .num_draft_tokens
-                    .get_or_create_owned(&el),
-                spec_decode_num_accepted_tokens: m
-                    .scheduler
-                    .spec_decode
-                    .num_accepted_tokens
-                    .get_or_create_owned(&el),
-                spec_decode_num_verified_tokens: m
-                    .scheduler
-                    .spec_decode
-                    .num_verified_tokens
-                    .get_or_create_owned(&el),
                 estimated_flops_per_gpu: m
                     .scheduler
                     .perf
@@ -206,6 +182,8 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
     interval.tick().await;
 
     let mut prev = read_counters(&engines);
+    // Exclude steps recorded before this logger started its first interval.
+    drain_scheduler_log_stats(&engines);
     let mut last_log_time = Instant::now();
     let mut last_prompt_throughput: f64 = 0.0;
     let mut last_generation_throughput: f64 = 0.0;
@@ -256,8 +234,7 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         let delta_preemptions = curr.num_preemptions.wrapping_sub(prev.num_preemptions);
         let delta_finished_reqs = curr.num_finished_reqs.wrapping_sub(prev.num_finished_reqs);
 
-        let spec_decoding_log_stats =
-            spec_decoding_log_stats(&curr, &prev, elapsed, &raw_log_stats);
+        let spec_decoding_log_stats = spec_decoding_log_stats(&raw_log_stats, elapsed);
         let mfu_log_stats = mfu_log_stats(&curr, &prev, elapsed, engines.len());
 
         // Build the log line.
@@ -383,10 +360,6 @@ fn read_counters(engines: &[EngineMetrics]) -> CounterSnapshot {
         snap.generation_tokens += e.generation_tokens.get();
         snap.num_preemptions += e.num_preemptions.get();
         snap.num_finished_reqs += e.request_success.total();
-        snap.spec_decode_num_drafts += e.spec_decode_num_drafts.get();
-        snap.spec_decode_num_draft_tokens += e.spec_decode_num_draft_tokens.get();
-        snap.spec_decode_num_accepted_tokens += e.spec_decode_num_accepted_tokens.get();
-        snap.spec_decode_num_verified_tokens += e.spec_decode_num_verified_tokens.get();
         snap.estimated_flops_per_gpu += e.estimated_flops_per_gpu.get();
         snap.estimated_read_bytes_per_gpu += e.estimated_read_bytes_per_gpu.get();
         snap.estimated_write_bytes_per_gpu += e.estimated_write_bytes_per_gpu.get();
@@ -434,25 +407,17 @@ fn read_kv_fetch_by_stage(engines: &[EngineMetrics]) -> [u64; 3] {
 
 /// Compute aggregate spec-decoding stats for one logging interval.
 fn spec_decoding_log_stats(
-    curr: &CounterSnapshot,
-    prev: &CounterSnapshot,
-    elapsed: f64,
     raw_log_stats: &SchedulerLogStatsInterval,
+    elapsed: f64,
 ) -> Option<SpecDecodingLogStats> {
-    let num_drafts = curr.spec_decode_num_drafts.wrapping_sub(prev.spec_decode_num_drafts);
+    let num_drafts = raw_log_stats.spec_num_drafts;
     if num_drafts == 0 {
         return None;
     }
 
-    let draft_tokens = curr
-        .spec_decode_num_draft_tokens
-        .wrapping_sub(prev.spec_decode_num_draft_tokens);
-    let accepted_tokens = curr
-        .spec_decode_num_accepted_tokens
-        .wrapping_sub(prev.spec_decode_num_accepted_tokens);
-    let verified_tokens = curr
-        .spec_decode_num_verified_tokens
-        .wrapping_sub(prev.spec_decode_num_verified_tokens);
+    let draft_tokens = raw_log_stats.spec_num_draft_tokens;
+    let accepted_tokens = raw_log_stats.spec_num_accepted_tokens;
+    let verified_tokens = raw_log_stats.spec_num_verified_tokens;
 
     let (accepted_throughput, draft_throughput) = if elapsed > 0.0 {
         (
@@ -691,38 +656,34 @@ mod tests {
     }
 
     #[test]
-    fn spec_decoding_log_stats_uses_interval_deltas() {
-        // Two of the four drafts stopped short of the last position.
-        let raw_log_stats = SchedulerLogStatsInterval {
-            spec_draft_tokens_per_pos: vec![4, 4, 2],
-            spec_accepted_tokens_per_pos: vec![4, 2, 1],
-        };
-        let prev = CounterSnapshot {
-            spec_decode_num_drafts: 10,
-            spec_decode_num_draft_tokens: 100,
-            spec_decode_num_accepted_tokens: 40,
-            spec_decode_num_verified_tokens: 90,
-            ..Default::default()
-        };
-        let curr = CounterSnapshot {
-            spec_decode_num_drafts: 14,
-            spec_decode_num_draft_tokens: 120,
-            spec_decode_num_accepted_tokens: 52,
-            spec_decode_num_verified_tokens: 105,
-            ..Default::default()
-        };
+    fn spec_decoding_log_stats_uses_one_interval_across_engines() {
+        let engines = resolve_engine_metrics("spec-interval", &[0, 1]);
+        for (engine, accepted) in engines.iter().zip([vec![0], vec![1, 1]]) {
+            let len = accepted.len();
+            engine.log_stats.observe_spec_decode(&vllm_metrics::SpecDecodingStats {
+                num_spec_tokens: len as u64,
+                num_drafts: 1,
+                num_draft_tokens: len as u64,
+                num_accepted_tokens: accepted.iter().sum(),
+                num_verified_tokens: len as u64,
+                num_draft_tokens_per_pos: vec![1; len],
+                num_accepted_tokens_per_pos: accepted,
+                num_verified_tokens_per_pos: vec![1; len],
+            });
+        }
 
-        let stats = spec_decoding_log_stats(&curr, &prev, 2.0, &raw_log_stats).unwrap();
-
-        assert_eq!(stats.mean_acceptance_length, 4.0);
-        assert_eq!(stats.mean_draft_length, 5.0);
-        assert_eq!(stats.accepted_throughput, 6.0);
-        assert_eq!(stats.draft_throughput, 10.0);
-        assert_eq!(stats.accepted_tokens, 12);
-        assert_eq!(stats.draft_tokens, 20);
-        assert_eq!(stats.verified_tokens, 15);
-        assert_eq!(stats.per_position_acceptance_rates, vec![1.0, 0.5, 0.5]);
-        assert_eq!(stats.draft_acceptance_rate, 60.0);
+        let interval = drain_scheduler_log_stats(&engines);
+        let stats = spec_decoding_log_stats(&interval, 2.0).unwrap();
+        assert_eq!(stats.mean_acceptance_length, 2.0);
+        assert_eq!(stats.mean_draft_length, 1.5);
+        assert_eq!(stats.accepted_throughput, 1.0);
+        assert_eq!(stats.draft_throughput, 1.5);
+        assert_eq!(stats.accepted_tokens, 2);
+        assert_eq!(stats.draft_tokens, 3);
+        assert_eq!(stats.verified_tokens, 3);
+        assert_eq!(stats.per_position_acceptance_rates, vec![0.5, 1.0]);
+        assert_eq!(stats.draft_acceptance_rate, 2.0 / 3.0 * 100.0);
+        assert!(spec_decoding_log_stats(&drain_scheduler_log_stats(&engines), 2.0).is_none());
     }
 
     #[test]
