@@ -3,6 +3,7 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.utils import get_cached_tcp_store_client
 from vllm.utils import random_uuid
 
 if TYPE_CHECKING:
@@ -21,6 +22,9 @@ def prepare(engine: "EngineCore", release_weights: bool) -> None:
         kv_connector.checkpoint_prepare()
     engine.collective_rpc("checkpoint_prepare")
     engine.collective_rpc("synchronize_device")
+    # The launcher's coordination store closes after startup, leaving this
+    # connection half closed. The next use of the store connects again.
+    get_cached_tcp_store_client.cache_clear()
 
 
 def restore(

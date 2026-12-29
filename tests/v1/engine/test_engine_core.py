@@ -10,8 +10,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
+import psutil
 import pytest
 import torch
+from torch.distributed import TCPStore
 from transformers import AutoTokenizer
 
 import vllm.envs as envs
@@ -25,6 +27,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.distributed.utils import get_cached_tcp_store_client
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -1117,6 +1120,26 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     next_engine_id = core.vllm_config.kv_transfer_config.engine_id
     assert next_engine_id.startswith("source_") and next_engine_id != engine_id
     assert len(next_engine_id) == len(engine_id)
+
+
+def _connections_to(port: int) -> int:
+    connections = psutil.Process().net_connections("tcp")
+    return sum(bool(c.raddr) and c.raddr.port == port for c in connections)
+
+
+def test_checkpoint_prepare_closes_the_startup_store_client():
+    """The launcher closes its store after startup. A process checkpoint cannot
+    hold the half closed connection that this leaves in the engine."""
+    core, _, _ = _checkpoint_engine_core_proc()
+    store = TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
+    get_cached_tcp_store_client("127.0.0.1", port).set("key", "value")
+    del store
+    assert _connections_to(port) == 1
+
+    assert core.checkpoint_prepare("wait") is None
+    assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
+    assert _connections_to(port) == 0
 
 
 def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
