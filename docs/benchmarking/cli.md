@@ -255,6 +255,13 @@ tokens per output. When chunk sizes vary, such as under speculative decoding,
 this estimate may overestimate or underestimate the peak calculated using exact
 per-output token counts.
 
+#### Speculative Decoding Acceptance Rates
+
+If no draft reaches a position during the benchmark, the console shows `nan`.
+Results saved with `--save-result` or `--append-result` use `null` at that index
+in `spec_decode_per_position_acceptance_rates`. A value of `0.0` means at least
+one draft reached that position and none was accepted there.
+
 #### Saving Server-Side Per-Request Metrics
 
 When the server is started with
