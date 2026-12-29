@@ -17,7 +17,6 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import json
 import os
 from collections.abc import Iterable, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -54,9 +53,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
 
 logger = init_logger(__name__)
-
-# How long a load worker waits on the manager lock between drain checks.
-_MANAGER_LOCK_POLL_S: float = 0.5
 
 
 @dataclass
@@ -181,8 +177,6 @@ class FileSystemTierManager(SecondaryTierManager):
         )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
-        # Set while drain_jobs() / shutdown waits on the pool
-        self._draining = False
 
     @override
     def lookup(
@@ -227,7 +221,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
         def load_task() -> None:
             try:
-                materialized = self._materialize_under_lock(job_metadata)
+                materialized = job_metadata.materialize()
             except Exception as exc:
                 # Allocation raised an error that must be propagated
                 # to the scheduler thread.
@@ -332,36 +326,10 @@ class FileSystemTierManager(SecondaryTierManager):
             )
         return results
 
-    @contextmanager
-    def _drain_scope(self):
-        """Mark the tier as draining when the block runs"""
-        self._draining = True
-        try:
-            yield
-        finally:
-            self._draining = False
-
-    def _materialize_under_lock(self, transfer_job: TransferJob) -> bool:
-        """Determine if the manager_lock can be acquired and materialize
-        job under the lock.
-        Returns True, if lock acquired and materialization successful.
-        Returns False, if lock can't be acquired or materialization failed.
-        Raise if materialize() raises.
-        """
-        while True:
-            if self._draining:
-                return False
-            if self.manager_lock.acquire(timeout=_MANAGER_LOCK_POLL_S):
-                try:
-                    return transfer_job.materialize()
-                finally:
-                    self.manager_lock.release()
-
     @override
     def drain_jobs(self) -> None:
         """Block until all in-flight transfers in the threadpool finish."""
-        with self._drain_scope():
-            self._pool.wait_idle()
+        self._pool.wait_idle()
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
@@ -378,5 +346,4 @@ class FileSystemTierManager(SecondaryTierManager):
         clearing pending tasks and waiting for active threads to complete.
         """
         self._lookup_manager.shutdown()
-        with self._drain_scope():
-            self._pool.shutdown(wait=True)
+        self._pool.shutdown(wait=True)

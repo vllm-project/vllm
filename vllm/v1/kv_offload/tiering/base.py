@@ -106,16 +106,17 @@ class TransferJob(ABC):
         """Materialize transfer keys and chunk-ids for this TransferJob.
 
         materialize() may only be called once and only by the tiers, when
-        they wish to access the keys and chunk_ids for this TransferJob.
-
-        Callers not running under the manager lock should take the manager lock.
-        (for an example look at fs/manager.py)
+        they wish to access the keys and chunk_ids for this TransferJob. It
+        may be called from submit_load() or from a tier worker thread; a
+        worker calling it must hold no lock that one of its tier's
+        SecondaryTierManager methods takes.
 
         Returns:
             True if the job is materialized after the call (acquisition
             succeeded, or the job was materialized at construction); False
-            if acquisition failed, in which case keys/chunk_ids stay
-            unavailable (they raise ValueError).
+            if acquisition failed or promotions are held (the manager is
+            resetting or shutting tiers down), in which case keys/chunk_ids
+            stay unavailable (they raise ValueError).
 
         """
 
@@ -186,9 +187,6 @@ class JobResult:
 class ParentContext:
     """Handles into the composing manager, shared by all its secondary tiers."""
 
-    # Held while calling back into the parent, e.g. when a tier worker thread
-    # materializes a promotion's deferred CPU allocation.
-    lock: threading.Lock
     # The primary tier's KV buffer.
     kv_view: memoryview
 
@@ -391,9 +389,6 @@ class SecondaryTierManager(ABC):
             self.events = []
         self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
-        # Held while calling back into the manager, e.g. when a tier worker
-        # thread materializes a promotion's deferred CPU allocation.
-        self.manager_lock: threading.Lock = parent_ctx.lock
 
     @property
     def block_size_bytes(self) -> int:
@@ -471,8 +466,8 @@ class SecondaryTierManager(ABC):
           - The job's chunk_ids are not allocated by the caller.
             Implementations must call job_metadata.materialize() to
             materialize the keys and chunk_ids. materialize() may fail
-            (primary allocation failure), in which case no transfer happens
-            and the tier must report success.
+            (primary allocation failure, or a reset or shutdown in progress),
+            in which case no transfer happens and the tier must report success.
 
         The implementation must copy data from this tier into the
         primary-tier slots identified by `chunk_ids`.

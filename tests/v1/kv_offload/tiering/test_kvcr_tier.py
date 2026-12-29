@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import mmap
-import threading
 from collections.abc import Collection, Iterable, Mapping
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +28,7 @@ from kvcr.types import (
 )
 
 from tests.v1.kv_offload.conftest import flatten_stats
+from tests.v1.kv_offload.tiering.conftest import always_allocate
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -56,7 +56,7 @@ from vllm.v1.kv_offload.tiering.manager import (
 
 
 def _parent_ctx(view):
-    return ParentContext(threading.Lock(), view)
+    return ParentContext(view)
 
 
 def _op_entries(
@@ -189,6 +189,7 @@ def _job(
         kind=JobKind.PROMOTION,
         req_context=req_context,
         alloc_fn=lambda keys, _positions, ctx: (list(keys), chunk_ids),
+        alloc_scope=always_allocate,
         positions={key: position} if position is not None else {},
     )
 
@@ -881,6 +882,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
                 list(keys),
                 np.array([0, 1], dtype=np.int64),
             ),
+            alloc_scope=always_allocate,
         )
     )
 

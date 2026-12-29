@@ -52,7 +52,6 @@ Example out-of-tree tier configuration:
 }
 """
 
-import threading
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -493,10 +492,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     **self._cpu_manager_kwargs(),
                 )
 
-                # Create secondary tiers. The lock is shared by the tiers and
-                # the tiering manager composed below.
+                # Create secondary tiers sharing the primary tier's KV view.
                 parent_ctx = ParentContext(
-                    lock=threading.Lock(),
                     kv_view=primary_tier.get_kv_memoryview(),
                 )
                 for i, tier_config in enumerate(self.secondary_tier_configs):
@@ -514,7 +511,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # get_worker(). Secondary tier transfers are handled by the
                 # secondary tier managers and need no additional workers here.
                 tiering_manager = TieringOffloadingManager(
-                    lock=parent_ctx.lock,
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,

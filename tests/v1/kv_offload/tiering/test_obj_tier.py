@@ -8,7 +8,6 @@ state machine: job submission, transfer completion polling, and lookup.
 """
 
 import ctypes
-import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -22,6 +21,7 @@ import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
+    always_allocate,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
 )
@@ -70,8 +70,8 @@ from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 # ---------------------------------------------------------------------------
 
 
-def _parent_ctx(view, lock=None):
-    return ParentContext(lock or threading.Lock(), view)
+def _parent_ctx(view):
+    return ParentContext(view)
 
 
 def _make_offloading_config(
@@ -322,7 +322,6 @@ def _make_tier(
     offloading_spec: SimpleNamespace | TieringOffloadingSpec = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
-    lock=None,
     client: str = "nixl-obj",
     shared_objects: dict[str, bytes] | None = None,
     **tier_kwargs,
@@ -349,7 +348,7 @@ def _make_tier(
     ):
         tier = ObjectStoreSecondaryTierManager(
             offloading_spec=offloading_spec,
-            parent_ctx=_parent_ctx(primary_kv_view, lock),
+            parent_ctx=_parent_ctx(primary_kv_view),
             tier_type="obj",
             store_config=store_config,
             client=client,
@@ -538,6 +537,7 @@ class TestMockObjTierBasic:
             req_context=_CTX,
             kind=JobKind.PROMOTION,
             alloc_fn=lambda keys, _positions, ctx: ([], np.empty(0, dtype=np.int32)),
+            alloc_scope=always_allocate,
         )
         register_memory = MagicMock(wraps=self.agent.register_memory)
         self.agent.register_memory = register_memory
@@ -824,7 +824,6 @@ class TestMockObjTierFailures:
     @pytest.fixture
     def tiering_manager(self, make_tier):
         num_blocks = 4
-        manager_lock = threading.Lock()
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
         mmap_region = MagicMock()
@@ -833,10 +832,9 @@ class TestMockObjTierFailures:
             num_chunks=num_blocks, mmap_region=mmap_region
         )
         obj_tier, agent = make_tier(
-            num_blocks=num_blocks, primary_kv_view=primary_kv_view, lock=manager_lock
+            num_blocks=num_blocks, primary_kv_view=primary_kv_view
         )
         manager = TieringOffloadingManager(
-            lock=manager_lock,
             primary_tier=primary_tier,
             secondary_tiers=[obj_tier],
         )
@@ -1645,7 +1643,7 @@ def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
     assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
 
 
-def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
+def test_obj_tier_eviction_and_cross_tp_restart_promotion():
     """Canonical blocks cascaded to object storage survive CPU eviction and a
     restart at another TP size, promoting exact bytes back into primary CPU."""
     tp1_spec = _gqa_obj_spec(1, canonical=True)
@@ -1658,11 +1656,10 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
     target_keys = [key(70), key(71)]
     tiers: list[ObjectStoreSecondaryTierManager] = []
 
-    def make_obj_tier(spec, view, lock):
+    def make_obj_tier(spec, view):
         tier, _ = _make_tier(
             offloading_spec=spec,
             primary_kv_view=view,
-            lock=lock,
             shared_objects=shared_objects,
         )
         tiers.append(tier)
@@ -1673,7 +1670,6 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
         alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
         tp1_spec=tp1_spec,
         tp2_spec=tp2_spec,
-        manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(72), key(73)],
         expected=expected,

@@ -35,12 +35,14 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
+    TieringOffloadingMetrics,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     PendingPromotion,
     TieringOffloadingManager,
+    TieringTransferJob,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -116,12 +118,11 @@ class _QuietTier(_FakeTier):
     tolerates_off_thread_polling: ClassVar[bool] = False
 
 
-def _parent_ctx(view, lock: threading.Lock):
-    return ParentContext(lock, view)
+def _parent_ctx(view):
+    return ParentContext(view)
 
 
 def _make_manager(
-    manager_lock: threading.Lock,
     tier_cls=_FakeTier,
     num_chunks: int = 8,
     **kwargs,
@@ -130,14 +131,13 @@ def _make_manager(
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview())
     tier = tier_cls(
         offloading_spec=MagicMock(),
         parent_ctx=parent_ctx,
         tier_type="fake",
     )
     manager = TieringOffloadingManager(
-        lock=parent_ctx.lock,
         primary_tier=primary,
         secondary_tiers=[tier],
         **kwargs,
@@ -146,9 +146,9 @@ def _make_manager(
 
 
 @pytest.fixture
-def manager_and_tier(request, manager_lock):
+def manager_and_tier(request):
     kwargs = getattr(request, "param", {})
-    manager, tier = _make_manager(manager_lock, **kwargs)
+    manager, tier = _make_manager(**kwargs)
     try:
         yield manager, tier
     finally:
@@ -242,16 +242,16 @@ def test_zero_interval_disables_the_thread(manager_and_tier):
     assert tier.serves == 1
 
 
-def test_no_thread_when_no_tier_asks_for_one(manager_lock):
+def test_no_thread_when_no_tier_asks_for_one():
     """A tier that does not opt in must not cost a thread."""
-    manager, tier = _make_manager(manager_lock, tier_cls=_QuietTier)
+    manager, tier = _make_manager(tier_cls=_QuietTier)
     try:
         assert not _live_control_threads()
     finally:
         manager.shutdown()
 
 
-def test_tier_that_did_not_opt_in_is_not_serviced_off_thread(manager_lock):
+def test_tier_that_did_not_opt_in_is_not_serviced_off_thread():
     """Only opted-in tiers are polled and served by the control thread.
 
     A tier that expects the scheduler thread must not be dragged onto another
@@ -264,7 +264,7 @@ def test_tier_that_did_not_opt_in_is_not_serviced_off_thread(manager_lock):
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview())
     common = {
         "offloading_spec": MagicMock(),
         "parent_ctx": parent_ctx,
@@ -272,7 +272,6 @@ def test_tier_that_did_not_opt_in_is_not_serviced_off_thread(manager_lock):
     opted_in = _FakeTier(tier_type="fake", **common)
     quiet = _QuietTier(tier_type="quiet", **common)
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=primary,
         secondary_tiers=[opted_in, quiet],
     )
@@ -332,7 +331,7 @@ class _LookingUpTier(_FakeTier):
         return super().get_finished_jobs()
 
 
-def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
+def test_parent_lookup_while_serving_keeps_the_round_contained():
     """A lookup issued while serving must not escape the control round.
 
     Before the fix it ran the step's once-per-step poll from the control
@@ -345,7 +344,7 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview())
     common = {
         "offloading_spec": MagicMock(),
         "parent_ctx": parent_ctx,
@@ -353,7 +352,6 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
     opted_in = _LookingUpTier(tier_type="fake", **common)
     quiet = _QuietTier(tier_type="quiet", **common)
     manager = TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=primary,
         secondary_tiers=[opted_in, quiet],
     )
@@ -415,14 +413,13 @@ class _PromotingTier(_FakeTier):
         self.promoted.set()
 
 
-def _multi_tier_manager(primary, tier_cls, second_cls, manager_lock, **kwargs):
-    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+def _multi_tier_manager(primary, tier_cls, second_cls, **kwargs):
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview())
     common = {
         "offloading_spec": MagicMock(),
         "parent_ctx": parent_ctx,
     }
     return TieringOffloadingManager(
-        lock=manager_lock,
         primary_tier=primary,
         secondary_tiers=[
             tier_cls(tier_type="first", **common),
@@ -432,7 +429,7 @@ def _multi_tier_manager(primary, tier_cls, second_cls, manager_lock, **kwargs):
     )
 
 
-def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
+def test_multi_tier_manager_keeps_the_engine_stepping_while_idle():
     """With more than one secondary tier, a polled tier must keep the engine
     stepping even when idle.
 
@@ -447,7 +444,7 @@ def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    manager = _multi_tier_manager(primary, _FakeTier, _HitTier, manager_lock)
+    manager = _multi_tier_manager(primary, _FakeTier, _HitTier)
     try:
         assert manager._tier_poll_thread is not None
         assert manager.has_pending_work() is True
@@ -455,7 +452,7 @@ def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
         manager.shutdown()
 
 
-def test_two_polled_tiers_keep_the_engine_stepping_while_idle(manager_lock):
+def test_two_polled_tiers_keep_the_engine_stepping_while_idle():
     """Two polled tiers strand the same way as one polled plus one unpolled.
 
     A serve on the first can promote out of the second, and poll_tiers() never
@@ -467,7 +464,7 @@ def test_two_polled_tiers_keep_the_engine_stepping_while_idle(manager_lock):
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    manager = _multi_tier_manager(primary, _FakeTier, _FakeTier, manager_lock)
+    manager = _multi_tier_manager(primary, _FakeTier, _FakeTier)
     try:
         assert manager._tier_poll_thread is not None
         assert manager.has_pending_work() is True
@@ -475,7 +472,7 @@ def test_two_polled_tiers_keep_the_engine_stepping_while_idle(manager_lock):
         manager.shutdown()
 
 
-def test_off_thread_promotion_is_flushed_by_the_next_step(manager_lock):
+def test_off_thread_promotion_is_flushed_by_the_next_step():
     """An off-thread serve queues a promotion that only a step submits.
 
     Shows the queue actually fills from the control thread, which is why a
@@ -487,7 +484,7 @@ def test_off_thread_promotion_is_flushed_by_the_next_step(manager_lock):
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    manager = _multi_tier_manager(primary, _PromotingTier, _HitTier, manager_lock)
+    manager = _multi_tier_manager(primary, _PromotingTier, _HitTier)
     tier = manager.secondary_tiers[0]
     try:
         assert tier.promoted.wait(_SETTLE_S), "control thread never served"
@@ -541,6 +538,20 @@ def test_shutdown_joins_the_control_thread_before_tier_teardown(manager_and_tier
     assert not _live_control_threads()
 
 
+def _lock_is_free(lock) -> bool:
+    got: list[bool] = []
+
+    def probe():
+        if lock.acquire(timeout=0.5):
+            lock.release()
+            got.append(True)
+
+    t = threading.Thread(target=probe)
+    t.start()
+    t.join(timeout=2)
+    return got == [True]
+
+
 def _wedge_control_thread(manager, monkeypatch) -> threading.Event:
     """Replace the control thread with one that ignores the stop request."""
     manager._stop_tier_poll_thread()
@@ -562,24 +573,49 @@ def test_shutdown_tears_down_under_the_lock_when_the_thread_is_stuck(
     finally:
         release.set()
     assert tier.shutdown_saw_live_thread is not None
-    assert manager.lock.acquire(timeout=0.5), "lock leaked by shutdown"
-    manager.lock.release()
+    assert _lock_is_free(manager.lock), "lock leaked by shutdown"
 
 
-def test_shutdown_raises_when_the_caller_holds_the_lock(manager_and_tier, monkeypatch):
-    """Skipping tier teardown must not be silent.
-
-    The lock is not reentrant, so a caller that wraps shutdown() in it can only
-    time out; that has to surface instead of leaking the tiers.
-    """
+def test_shutdown_proceeds_when_the_caller_holds_the_lock(
+    manager_and_tier, monkeypatch
+):
+    """The lock is reentrant, so a caller that owns it still tears tiers down."""
     manager, tier = manager_and_tier
     release = _wedge_control_thread(manager, monkeypatch)
     try:
-        with manager.lock, pytest.raises(RuntimeError, match="without holding"):
+        with manager.lock:
             manager.shutdown()
     finally:
         release.set()
-    assert tier.shutdown_saw_live_thread is None
+    assert tier.shutdown_saw_live_thread is not None
+    assert _lock_is_free(manager.lock), "lock leaked by shutdown"
+
+
+def test_shutdown_raises_when_another_thread_holds_the_lock(
+    manager_and_tier, monkeypatch
+):
+    """Skipping tier teardown must not be silent when the lock stays taken."""
+    manager, tier = manager_and_tier
+    release = _wedge_control_thread(manager, monkeypatch)
+    held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_lock():
+        with manager.lock:
+            held.set()
+            release_lock.wait()
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(timeout=5)
+        with pytest.raises(RuntimeError, match="manager lock is unavailable"):
+            manager.shutdown()
+        assert tier.shutdown_saw_live_thread is None
+    finally:
+        release_lock.set()
+        holder.join(timeout=5)
+        release.set()
 
 
 def test_failure_burst_does_not_stop_the_thread(manager_and_tier):
@@ -606,14 +642,14 @@ def test_failure_burst_does_not_stop_the_thread(manager_and_tier):
     assert _live_control_threads()
 
 
-def test_sustained_failure_backs_off_but_keeps_serving(monkeypatch, manager_lock):
+def test_sustained_failure_backs_off_but_keeps_serving(monkeypatch):
     """The backoff path is non-terminal: an idle engine parks, so a thread that
     exited after sustained failure would leave peers unserved with nothing to
     wake the engine. It must back off and keep retrying, then resume the normal
     interval once a round succeeds."""
     monkeypatch.setattr(tiering_manager, "_TIER_POLL_BACK_OFF_AFTER_S", 0.2)
     monkeypatch.setattr(tiering_manager, "_TIER_POLL_BACKOFF_S", 0.05)
-    manager, tier = _make_manager(manager_lock)
+    manager, tier = _make_manager()
     try:
         assert tier.served.wait(_SETTLE_S)
 
@@ -672,13 +708,13 @@ def _run_failing_rounds(manager, rounds: int, monkeypatch, **constants):
     return stop.waits
 
 
-def test_backoff_waits_at_least_the_configured_interval(monkeypatch, manager_lock):
+def test_backoff_waits_at_least_the_configured_interval(monkeypatch):
     """Backing off must never poll faster than tier_poll_interval_s.
 
     The wait is max(tier_poll_interval_s, 1 s), so a user who set a slow
     interval does not get a faster loop after a fault.
     """
-    manager, _ = _make_manager(manager_lock, tier_poll_interval_s=3.0)
+    manager, _ = _make_manager(tier_poll_interval_s=3.0)
     try:
         waits = _run_failing_rounds(
             manager, 4, monkeypatch, _TIER_POLL_BACK_OFF_AFTER_S=0.0
@@ -688,9 +724,9 @@ def test_backoff_waits_at_least_the_configured_interval(monkeypatch, manager_loc
     assert waits == [3.0, 3.0, 3.0, 3.0]
 
 
-def test_backoff_floors_at_one_second_for_a_fast_interval(monkeypatch, manager_lock):
+def test_backoff_floors_at_one_second_for_a_fast_interval(monkeypatch):
     """A sub-second interval still backs off to the 1 s floor."""
-    manager, _ = _make_manager(manager_lock, tier_poll_interval_s=0.001)
+    manager, _ = _make_manager(tier_poll_interval_s=0.001)
     try:
         waits = _run_failing_rounds(
             manager, 3, monkeypatch, _TIER_POLL_BACK_OFF_AFTER_S=0.0
@@ -700,13 +736,13 @@ def test_backoff_floors_at_one_second_for_a_fast_interval(monkeypatch, manager_l
     assert waits == [1.0, 1.0, 1.0]
 
 
-def test_sustained_failure_logs_one_traceback_then_summaries(monkeypatch, manager_lock):
+def test_sustained_failure_logs_one_traceback_then_summaries(monkeypatch):
     """A permanent fault must not emit a full traceback every round.
 
     The first failure of a run logs a traceback; later ones are one-line
     summaries, so an idle rank with a broken peer cannot flood the log.
     """
-    manager, _ = _make_manager(manager_lock)
+    manager, _ = _make_manager()
     fake_logger = MagicMock()
     monkeypatch.setattr(tiering_manager, "logger", fake_logger)
     try:
@@ -723,14 +759,14 @@ def test_sustained_failure_logs_one_traceback_then_summaries(monkeypatch, manage
     assert fake_logger.warning.call_count == 3
 
 
-def test_alternating_failure_logs_at_most_one_traceback(monkeypatch, manager_lock):
+def test_alternating_failure_logs_at_most_one_traceback(monkeypatch):
     """A fault that alternates with successes must not log a traceback per
     failure.
 
     The failure run restarts on every success, so keying the traceback off the
     run's first round would emit one per failing round at the default interval.
     """
-    manager, tier = _make_manager(manager_lock)
+    manager, tier = _make_manager()
     fake_logger = MagicMock()
     monkeypatch.setattr(tiering_manager, "logger", fake_logger)
     manager._stop_tier_poll_thread()
@@ -804,9 +840,7 @@ class _RecordingParent(OffloadingParent):
 def test_tier_request_lookup_reaches_offloading_parent():
     """A tier's signal is issued once and stays issued for later flushes."""
     parent = _RecordingParent()
-    manager, tier = _make_manager(
-        threading.Lock(), offloading_parent=parent, tier_poll_interval_s=0
-    )
+    manager, tier = _make_manager(offloading_parent=parent, tier_poll_interval_s=0)
     try:
         manager.on_new_request(ReqContext(req_id="req-1"))
         manager._tier_parents[tier].refresh_request("req-1")
@@ -834,7 +868,6 @@ def test_scheduler_drain_defers_flush_to_step_end():
     step-end flush, which runs after unscheduled pins are released."""
     parent = _RecordingParent()
     manager, tier = _make_manager(
-        threading.Lock(),
         tier_cls=_SubmitTier,
         offloading_parent=parent,
         tier_poll_interval_s=0,
@@ -859,7 +892,7 @@ def test_scheduler_drain_defers_flush_to_step_end():
 
 def test_commit_hits_pins_readable_keys():
     """A commit pins resident keys so its own promotions cannot evict them."""
-    manager, _ = _make_manager(threading.Lock(), tier_poll_interval_s=0)
+    manager, _ = _make_manager(tier_poll_interval_s=0)
     try:
         ctx = ReqContext(req_id="req-1")
         manager.on_new_request(ctx)
@@ -891,9 +924,7 @@ class _MaterializingFailingSubmitTier(_FakeTier):
 
 def test_failed_submit_drops_batch_and_marks_request():
     """A failing submit does not leave a phantom in-flight promotion."""
-    manager, _ = _make_manager(
-        threading.Lock(), tier_cls=_FailingSubmitTier, tier_poll_interval_s=0
-    )
+    manager, _ = _make_manager(tier_cls=_FailingSubmitTier, tier_poll_interval_s=0)
     try:
         ctx = ReqContext(req_id="req-1")
         manager.on_new_request(ctx)
@@ -914,7 +945,6 @@ def test_failed_submit_drops_batch_and_marks_request():
 def test_failed_submit_after_materialize_releases_primary_write():
     """A submit that raises after materializing fails its primary write."""
     manager, _ = _make_manager(
-        threading.Lock(),
         tier_cls=_MaterializingFailingSubmitTier,
         tier_poll_interval_s=0,
     )
@@ -938,7 +968,6 @@ def test_poll_tiers_flushes_refresh_batch_immediately():
     """The tier-poll path submits a refresh's promotions before the next step."""
     parent = _RecordingParent()
     manager, tier = _make_manager(
-        threading.Lock(),
         tier_cls=_SubmitTier,
         offloading_parent=parent,
         tier_poll_interval_s=0,
@@ -956,5 +985,219 @@ def test_poll_tiers_flushes_refresh_batch_immediately():
 
         assert parent.requests == ["req-1"]
         assert len(tier.submitted) == 1
+    finally:
+        manager.shutdown()
+
+
+class _WorkerMaterializingTier(_FakeTier):
+    """Materializes each load on a worker thread, as the fs tier does."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.jobs: list[TieringTransferJob] = []
+        self.results: dict[int, bool] = {}
+        self.entered = threading.Event()
+        self.done = threading.Event()
+        self._workers: list[threading.Thread] = []
+        self._finished: list[JobResult] = []
+
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        assert isinstance(job_metadata, TieringTransferJob)
+        self.jobs.append(job_metadata)
+
+        def run() -> None:
+            self.entered.set()
+            self.results[job_metadata.job_id] = job_metadata.materialize()
+            self._finished.append(JobResult(job_id=job_metadata.job_id, success=True))
+            self.done.set()
+
+        worker = threading.Thread(target=run, daemon=True)
+        self._workers.append(worker)
+        worker.start()
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        finished = self._finished
+        self._finished = []
+        return finished
+
+    def drain_jobs(self) -> None:
+        self._join_workers()
+
+    def shutdown(self) -> None:
+        self._join_workers()
+        super().shutdown()
+
+    def _join_workers(self, timeout: float = 5.0) -> None:
+        for worker in self._workers:
+            worker.join(timeout=timeout)
+            if worker.is_alive():
+                raise TimeoutError("tier worker did not finish materialize()")
+
+
+class _InlineMaterializingTier(_FakeTier):
+    """Materializes each load inside submit_load(), under the caller's lock."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.jobs: list[TieringTransferJob] = []
+        self.result: bool | None = None
+
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        assert isinstance(job_metadata, TieringTransferJob)
+        self.jobs.append(job_metadata)
+        self.result = job_metadata.materialize()
+
+
+def _start_promotion(manager, tier, key, ctx) -> TieringTransferJob:
+    manager.on_new_request(ctx)
+    manager._queue_promotion(0, key, 16, ctx)
+    manager._flush_pending_promotions()
+    return tier.jobs[-1]
+
+
+def test_worker_materialize_waits_for_the_manager_lock():
+    """materialize() from a tier worker takes the manager lock itself."""
+    manager, tier = _make_manager(
+        tier_cls=_WorkerMaterializingTier, tier_poll_interval_s=0
+    )
+    ctx = ReqContext(req_id="req-1")
+    key = OffloadKey(b"k")
+    try:
+        with manager.lock:
+            job = _start_promotion(manager, tier, key, ctx)
+            assert tier.entered.wait(timeout=5)
+            assert not tier.done.wait(timeout=0.2), (
+                "materialize() completed while another thread held the lock"
+            )
+        assert tier.done.wait(timeout=5)
+        assert tier.results[job.job_id] is True
+        assert job.is_materialized()
+    finally:
+        manager.shutdown()
+
+
+def test_materialize_inside_submit_load_is_reentrant():
+    """submit_load() runs under the caller's lock, so materialize() re-enters it."""
+    manager, tier = _make_manager(
+        tier_cls=_InlineMaterializingTier, tier_poll_interval_s=0
+    )
+    ctx = ReqContext(req_id="req-1")
+    key = OffloadKey(b"k")
+    error: list[BaseException] = []
+
+    def submit():
+        try:
+            with manager.lock:
+                manager._flush_pending_promotions()
+        except BaseException as exc:
+            error.append(exc)
+
+    try:
+        manager.on_new_request(ctx)
+        manager._queue_promotion(0, key, 16, ctx)
+        caller = threading.Thread(target=submit, daemon=True)
+        caller.start()
+        caller.join(timeout=5)
+        assert not caller.is_alive(), "materialize() deadlocked on a held lock"
+        assert not error, error
+        assert tier.result is True
+        assert tier.jobs[-1].is_materialized()
+    finally:
+        manager.shutdown()
+
+
+def test_reset_cache_refuses_a_waiting_worker_allocation():
+    """reset_cache() holds promotions first, so a waiting worker returns False."""
+    manager, tier = _make_manager(
+        tier_cls=_WorkerMaterializingTier, tier_poll_interval_s=0
+    )
+    ctx = ReqContext(req_id="req-1")
+    key = OffloadKey(b"k")
+    failure_key = TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
+
+    def allocation_failures() -> float:
+        stats = manager.get_stats()
+        assert stats is not None
+        return stats.data["data"].get(failure_key, {}).get((), 0)
+
+    failures_before = allocation_failures()
+    try:
+        with manager.lock:
+            job = _start_promotion(manager, tier, key, ctx)
+            assert tier.entered.wait(timeout=5)
+            manager.reset_cache()
+        assert tier.done.wait(timeout=5)
+        assert tier.results[job.job_id] is False
+        assert not job.is_materialized()
+        assert allocation_failures() == failures_before
+    finally:
+        manager.shutdown()
+
+
+def test_shutdown_refuses_a_waiting_worker_allocation():
+    """shutdown() holds promotions first, so a waiting worker returns False."""
+    manager, tier = _make_manager(
+        tier_cls=_WorkerMaterializingTier, tier_poll_interval_s=0
+    )
+    ctx = ReqContext(req_id="req-1")
+    key = OffloadKey(b"k")
+    try:
+        with manager.lock:
+            job = _start_promotion(manager, tier, key, ctx)
+            assert tier.entered.wait(timeout=5)
+            manager.shutdown()
+        assert tier.done.wait(timeout=5)
+        assert tier.results[job.job_id] is False
+        assert not job.is_materialized()
+    finally:
+        manager.shutdown()
+
+
+def test_materialize_is_refused_while_promotions_are_held():
+    """materialize() returns False from reset_cache() until on_reset_flushed()."""
+    manager, tier = _make_manager(tier_cls=_SubmitTier, tier_poll_interval_s=0)
+    ctx = ReqContext(req_id="req-1")
+    first_key, second_key = OffloadKey(b"k1"), OffloadKey(b"k2")
+    try:
+        manager.on_new_request(ctx)
+        manager.reset_cache()
+        manager._queue_promotion(0, first_key, 16, ctx)
+        manager._flush_pending_promotions()
+        first = tier.submitted[-1]
+        assert first.materialize() is False
+        assert not first.is_materialized()
+
+        manager.on_reset_flushed()
+        manager._queue_promotion(0, second_key, 16, ctx)
+        manager._flush_pending_promotions()
+        second = tier.submitted[-1]
+        assert second.materialize() is True
+        assert second.is_materialized()
+    finally:
+        manager.shutdown()
+
+
+class _FailingDrainTier(_SubmitTier):
+    def drain_jobs(self) -> None:
+        raise RuntimeError("drain failed")
+
+
+def test_failed_reset_cache_does_not_hold_promotions():
+    """A failed tier drain restores the hold, so the next promotion allocates."""
+    manager, tier = _make_manager(tier_cls=_FailingDrainTier, tier_poll_interval_s=0)
+    ctx = ReqContext(req_id="req-1")
+    key = OffloadKey(b"k")
+    try:
+        held_before = manager._promotions_held
+        with pytest.raises(RuntimeError, match="drain failed"):
+            manager.reset_cache()
+        assert manager._promotions_held == held_before
+
+        manager.on_new_request(ctx)
+        manager._queue_promotion(0, key, 16, ctx)
+        manager._flush_pending_promotions()
+        job = tier.submitted[-1]
+        assert job.materialize() is True
+        assert job.is_materialized()
     finally:
         manager.shutdown()

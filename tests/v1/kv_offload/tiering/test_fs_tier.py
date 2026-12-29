@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.tiering.conftest import (
+    always_allocate,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
 )
@@ -65,8 +66,8 @@ _DTYPE: torch.dtype = torch.float32
 _CTX = ReqContext(req_id="test")
 
 
-def _parent_ctx(view, lock=None):
-    return ParentContext(lock or threading.Lock(), view)
+def _parent_ctx(view):
+    return ParentContext(view)
 
 
 def _make_offloading_spec(
@@ -135,6 +136,7 @@ def make_job(
         chunk_ids_list = list(chunk_ids)
         return TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=job_id,
             req_context=req_context,
             keys=keys,
@@ -154,10 +156,7 @@ def make_job(
 
 
 def drain(tier: FileSystemTierManager) -> list:
-    """Block until all in-flight jobs finish, then collect results.
-    Waits on the pool directly: drain_jobs() may drop loads that have not
-    started yet.
-    """
+    """Block until all in-flight jobs finish, then collect results."""
     tier._pool.wait_idle()
     return list(tier.get_finished_jobs())
 
@@ -1303,7 +1302,7 @@ def test_events_disabled_by_default(fs_tier):
     assert list(tier.take_events()) == []
 
 
-def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_lock):
+def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path):
     """A GPU->CPU->fs cascade surfaces the tier-owned FS stored event via the
     TieringOffloadingManager's aggregated take_events()."""
     from vllm.v1.kv_offload.tiering.manager import (
@@ -1318,14 +1317,12 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
     primary = CPUPrimaryTierOffloadingManager(num_chunks=4, mmap_region=mock_region)
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
-        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview()),
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
     )
-    manager = TieringOffloadingManager(
-        primary_tier=primary, secondary_tiers=[tier], lock=manager_lock
-    )
+    manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
     try:
         keys = [key(1), key(2)]
         req_ctx = ReqContext(req_id="cascade")
@@ -1630,7 +1627,7 @@ def test_canonical_fs_isolates_incompatible_kv_layouts(
         other_reader.shutdown()
 
 
-def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_lock):
+def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path):
     """Canonical blocks cascaded to FS survive CPU eviction (promoted back on
     the same engine) and a restart under a different TP size."""
     tp1_spec = make_gqa_offloading_spec(1, canonical=True, total_kv_heads=4)
@@ -1640,9 +1637,9 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
     expected = ((expected % 241) + 5).to(torch.uint8)
 
     run_eviction_and_cross_tp_restart_promotion(
-        make_tier_fn=lambda spec, view, lock: FileSystemTierManager(
+        make_tier_fn=lambda spec, view: FileSystemTierManager(
             offloading_spec=spec,
-            parent_ctx=_parent_ctx(view, lock),
+            parent_ctx=_parent_ctx(view),
             tier_type="fs",
             root_dir=str(tmp_path),
             n_read_threads=2,
@@ -1651,7 +1648,6 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
         alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
         tp1_spec=tp1_spec,
         tp2_spec=tp2_spec,
-        manager_lock=manager_lock,
         target_keys=[key(30), key(31)],
         evict_keys=[key(32), key(33)],
         expected=expected,
@@ -1711,6 +1707,7 @@ def test_fs_finished_load_results(
         job_id=2,
         req_context=_CTX,
         kind=JobKind.PROMOTION,
+        alloc_scope=always_allocate,
         keys=[key(i) for i in (allocated_ids or [1, 2])],
         alloc_fn=lambda _keys, _positions, _ctx: allocation,
     )
@@ -1740,6 +1737,7 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
             job_id=7,
             req_context=_CTX,
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             keys=[key(1)],
             alloc_fn=alloc_fn,
         )
@@ -1839,6 +1837,7 @@ class TestFSPromotion:
 
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=2,
             req_context=_CTX,
             keys=[key(1)],
@@ -1859,6 +1858,7 @@ class TestFSPromotion:
         tier, _ = fs_tier
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=42,
             req_context=_CTX,
             keys=[key(1), key(2)],
@@ -1894,6 +1894,7 @@ class TestFSPromotion:
         # None cached
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=10,
             req_context=_CTX,
             keys=all_keys,
@@ -1912,6 +1913,7 @@ class TestFSPromotion:
         uncached = all_keys[2:]
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=11,
             req_context=_CTX,
             keys=all_keys,
@@ -1929,6 +1931,7 @@ class TestFSPromotion:
         # All cached
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=12,
             req_context=_CTX,
             keys=all_keys,
@@ -1961,6 +1964,7 @@ class TestFSPromotion:
 
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=20,
             req_context=_CTX,
             keys=all_keys,
@@ -1985,6 +1989,7 @@ class TestFSPromotion:
 
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=21,
             req_context=_CTX,
             keys=all_keys,
@@ -2011,6 +2016,7 @@ class TestFSPromotion:
 
         job = TieringTransferJob(
             kind=JobKind.PROMOTION,
+            alloc_scope=always_allocate,
             job_id=22,
             req_context=_CTX,
             keys=all_keys,
