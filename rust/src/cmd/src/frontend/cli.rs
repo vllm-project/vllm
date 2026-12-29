@@ -80,8 +80,6 @@ pub enum FrontendCommand {
     /// frontend.
     Serve(ServeArgs),
     /// Run engine-free request rendering and preprocessing.
-    // `--help` lists it after `bench`, which follows this group.
-    #[command(display_order = 4)]
     Render(RenderArgs),
 }
 
