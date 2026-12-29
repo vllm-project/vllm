@@ -476,14 +476,16 @@ class ECMooncakeScheduler:
         feature = request.mm_features[index]
         params = getattr(request, "ec_transfer_params", None) or {}
         items = params.get("ec_items") or []
-        return (
-            bool(items)
-            and all(
-                item.get("mm_hash") and item["mm_hash"] != feature.identifier
-                for item in items
-            )
-            and self._metadata_resolver.has_encoder_input(feature)
-        )
+        if not items:
+            return False
+        # An unknown hash may be a typo for this feature, not an omission.
+        media_hashes = {
+            request.mm_features[i].identifier for i, _ in self._media_indices(request)
+        }
+        media_hashes.discard(feature.identifier)
+        return all(
+            item.get("mm_hash") and item["mm_hash"] in media_hashes for item in items
+        ) and self._metadata_resolver.has_encoder_input(feature)
 
     def get_async_load_scheduler(self) -> StoreLoadScheduler | None:
         return self._store_loading

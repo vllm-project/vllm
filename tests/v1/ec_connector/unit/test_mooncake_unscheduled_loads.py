@@ -400,6 +400,26 @@ def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
         assert ec.sched._unresolved_transfer_ids == 0
 
 
+def test_mismatched_video_hash_keeps_wait_and_warning(ec):
+    req = _mixed_video_request(ec)
+    req.ec_transfer_params["ec_items"].append(
+        {"mm_hash": "wrong-video", "transfer_id": "v"}
+    )
+    ec.sched.on_new_request(req)
+    ec.push("t", "image")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert not ec.sched.ensure_cache_available(req, 0)
+    record = ec.sched._transfers.get("r:0")
+    assert record is not None
+    assert record.state is SchedulerTransferState.WAITING_EVENT
+
+    ec.sched.update_state_after_free(req, 0)
+    assert ec.sched._unresolved_transfer_ids == 1
+    ec.sched.request_finished(req)
+    assert ec.sched._unresolved_transfer_ids == 2
+
+
 def test_request_failing_before_scheduling_frees_its_slots(ec):
     # Two of three images arrive and fill the buffer; the third cannot.
     req = _request("r", ("h1", "t1"), ("h2", "t2"), ("h3", "t3"))
