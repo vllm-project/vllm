@@ -20,6 +20,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
     RSWAManager,
     SingleTypeKVCacheManager,
@@ -38,6 +39,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.config import get_int_option
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 
@@ -88,6 +90,16 @@ class GroupOffloadConfig(NamedTuple):
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
         config = self.manager_config
+        if isinstance(config.params, ChunkedLocalAttentionManager.Params):
+            # The next token attends only within its attention chunk, and the
+            # allocator nulls the blocks before that chunk.
+            chunk_size = config.params.attention_chunk_size
+            local_start = num_tokens // chunk_size * chunk_size
+            if local_start == num_tokens:
+                return 0
+            return cdiv(num_tokens, self.tokens_per_chunk) - (
+                local_start // self.tokens_per_chunk
+            )
         if isinstance(config.params, SlidingWindowManager.Params):
             assert window is not None
             # Lookup rounds the right edge up, but allocation retains the
@@ -243,7 +255,7 @@ class SchedulerOffloadConfig(NamedTuple):
             )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         cache_hit_alignment = kv_cache_config.cache_hit_alignment_tokens
         supports_partial_tail = (
             spec.blocks_per_chunk == 1
@@ -286,7 +298,9 @@ class SchedulerOffloadConfig(NamedTuple):
                     )
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
-        sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        sync_load_budget_bytes = get_int_option(
+            spec.extra_config, "sync_load_budget_bytes", 0
+        )
         if sync_load_budget_bytes < 0:
             raise ValueError(
                 f"sync_load_budget_bytes "
@@ -337,11 +351,15 @@ class _ChunkKeys(Sequence[OffloadKey]):
         group_idx: int,
         stride: int,
         indices: range | None = None,
+        built: dict[bytes, OffloadKey] | None = None,
     ):
         self.hashes = hashes
         self.group_idx = group_idx
         self.stride = stride
         self.indices = indices
+        # Keys built so far, shared by every slice of the sequence. Keyed by
+        # hash, since a streaming turn can rewrite a suffix in place.
+        self.built = {} if built is None else built
 
     def _range(self) -> range:
         if self.indices is not None:
@@ -351,8 +369,16 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __len__(self) -> int:
         return len(self._range())
 
+    def _key(self, i: int) -> OffloadKey:
+        block_hash = self.hashes[i]
+        key = self.built.get(block_hash)
+        if key is None:
+            key = make_offload_key(block_hash, self.group_idx)
+            self.built[block_hash] = key
+        return key
+
     def __iter__(self) -> Iterator[OffloadKey]:
-        return (make_offload_key(self.hashes[i], self.group_idx) for i in self._range())
+        return (self._key(i) for i in self._range())
 
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
@@ -362,8 +388,10 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
         index = self._range()[idx]
         if isinstance(index, range):
-            return _ChunkKeys(self.hashes, self.group_idx, self.stride, index)
-        return make_offload_key(self.hashes[index], self.group_idx)
+            return _ChunkKeys(
+                self.hashes, self.group_idx, self.stride, index, self.built
+            )
+        return self._key(index)
 
 
 class KeyBatch(NamedTuple):
@@ -397,8 +425,8 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # Number of offloaded chunks hit (including GPU prefix cache)
-    # when the request first started
+    # Chunks of the local prefix plus the offload hit adopted by Core at
+    # admission, used to start the store cursor
     num_hit_chunks: int = 0
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
@@ -474,8 +502,9 @@ class RequestOffloadState:
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
     # Offload tokens beyond the locally computed prefix that this admission's
-    # own lookup confirmed readable from the offload tiers. 0 when lookup
-    # missed (e.g. when this connector cannot read the producer's tier).
+    # own lookup confirmed readable from the offload tiers and Core adopted.
+    # 0 when lookup missed (e.g. when this connector cannot read the
+    # producer's tier) or Core refused the hit.
     num_offload_hit_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
@@ -494,6 +523,8 @@ class RequestOffloadState:
     # The last walk's full-attention hit boundary, so a refused commit can
     # still pin the junction for the recompute.
     junction_boundary: int | None = None
+    # An earlier connector may cover tokens between the GPU hit and this load.
+    load_start_token: int | None = None
     # Loaded attention keys cover their token positions. Recurrent state
     # supports the whole reused external prefix.
     load_key_ranges: list[tuple[int, int, OffloadKey]] = field(default_factory=list)

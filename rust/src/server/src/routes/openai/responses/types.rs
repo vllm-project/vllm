@@ -925,6 +925,8 @@ impl serde::Serialize for ResponseObject {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use serde_json::json;
     use thiserror_ext::AsReport as _;
@@ -938,7 +940,7 @@ mod tests {
             "input": "hello",
         }))
         .unwrap();
-        assert!(matches!(request.input, ResponsesInput::Text(text) if text == "hello"));
+        assert_matches!(request.input, ResponsesInput::Text(text) if text == "hello");
         assert!(request.include_reasoning);
         assert_eq!(request.watermarking, None);
         assert_eq!(request.model.as_deref(), Some("test-model"));
@@ -976,7 +978,7 @@ mod tests {
         let ResponsesInput::Items(items) = request.input else {
             panic!("expected item list");
         };
-        assert!(matches!(
+        assert_matches!(
             &items[..],
             [
                 ResponseInputItem::Message(ResponseInputMessage {
@@ -987,7 +989,7 @@ mod tests {
                 ResponseInputItem::FunctionCallOutput(_),
                 ResponseInputItem::Reasoning(_),
             ]
-        ));
+        );
     }
 
     #[test]
@@ -1080,10 +1082,8 @@ mod tests {
                 }),
             ]
         );
-        assert!(
-            serde_json::from_value::<ResponseInputItem>(json!({"type": "tool_search_call"}))
-                .is_err()
-        );
+        serde_json::from_value::<ResponseInputItem>(json!({"type": "tool_search_call"}))
+            .unwrap_err();
     }
 
     #[test]
