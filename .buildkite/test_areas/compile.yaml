@@ -4,6 +4,7 @@ depends_on:
 steps:
 - label: ":nvidia: (H100) Distributed Compile"
   key: distributed-compile-unit-tests-2xh100
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
@@ -14,6 +15,8 @@ steps:
   - vllm/model_executor/layers
   - tests/compile/passes/distributed/
   commands:
+  - |
+    echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
   - export VLLM_TEST_CLEAN_GPU_MEMORY=1
   - pytest -s -v tests/compile/passes/distributed
   mirror:
@@ -148,6 +151,7 @@ steps:
 # 6-layer DeepSeek-V3 FP8 requires ~37.5 GiB weights alone (exceeds 35GB MIG).
 - label: ":nvidia: (H100) Fusion E2E Quick (DeepSeek-V3)"
   key: fusion-e2e-quick-deepseek-v3-h100
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 20
   working_dir: "/vllm-workspace/"
@@ -271,6 +275,7 @@ steps:
 
 - label: ":nvidia: (H100) Fusion E2E TP2 Quick"
   key: fusion-e2e-tp2-quick-h100
+  gpu_memory_gib: 19
   automatic_shard: true
   timeout_in_minutes: 35
   working_dir: "/vllm-workspace/"
@@ -361,6 +366,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Fusion E2E TP2 AR-RMS Config Sweep"
   key: fusion-e2e-tp2-ar-rms-config-sweep-h100
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
