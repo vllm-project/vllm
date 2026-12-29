@@ -1518,6 +1518,65 @@ IGNORES_LAYER_SCOPE = {
 # fmt: on
 
 
+def _platform_rejection(
+    source: str,
+    activation: str | None,
+    moe_backend: str,
+) -> tuple[str | None, str | None]:
+    """Expected `ValueError` regexes when this platform/env lacks the pinned
+    backend: `(reference_match, override_match)`.
+
+    - `reference_match`: the untouched (no-override) layer itself cannot build
+      on this platform/env, so the test asserts `_build_moe_layer` raises it.
+    - `override_match`: the reference and untouched layers build normally, and
+      only the overridden layer is rejected by the oracle on this platform/env.
+    """
+    from vllm.utils.import_utils import has_quark
+
+    is_online = source in BF16_ONLINE_WEIGHTS
+
+    if "mxfp4" in source and moe_backend == "emulation" and not has_quark():
+        return "kernel requires amd-quark package", None
+
+    if "aiter" in moe_backend:
+        if not current_platform.is_rocm():
+            return "does not support current device", None
+        if "mxfp8" in source and not current_platform.supports_mx():
+            reason = "does not support current device"
+            return (None, reason) if is_online else (reason, None)
+        if "mxfp4" in source:
+            from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
+
+            if not (on_gfx942() or on_gfx950() or on_gfx1250()):
+                reason = "does not support current device"
+                return (None, reason) if is_online else (reason, None)
+            if (
+                moe_backend == "aiter"
+                and activation in ("mxfp4", "mxfp8")
+                and not current_platform.supports_mx()
+            ):
+                return None, _BACKEND_REJECTS
+        return None, None
+
+    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+        return "does not support current device", None
+
+    if "mxfp8" in source and not (
+        current_platform.is_rocm() and current_platform.supports_mx()
+    ):
+        reason = "does not support current device"
+        return (None, reason) if is_online else (reason, None)
+
+    if (
+        "fp8" in source
+        and "mxfp8" not in source
+        and not current_platform.supports_fp8()
+    ):
+        return (None, _BACKEND_REJECTS) if is_online else (_BACKEND_REJECTS, None)
+
+    return None, None
+
+
 @pytest.mark.parametrize("use_targets", [False, True], ids=["moe+ignore", "targets"])
 @pytest.mark.parametrize(
     ("source", "activation", "moe_backend", "error", "match"),
@@ -1535,14 +1594,18 @@ def test_moe_activation_override_reaches_the_kernel(
     it, or the layer is rejected, never run with another activation. The layer
     left alone is built exactly as without any `--quantization-config`."""
     case = (source, activation, moe_backend, use_targets)
-    if case in IGNORES_LAYER_SCOPE:
-        xfail = pytest.mark.xfail(reason=IGNORES_LAYER_SCOPE[case], strict=True)
-        request.applymarker(xfail)
-    if (reason := IGNORES_OVERRIDE.get(case[:3])) is not None:
-        request.applymarker(pytest.mark.xfail(reason=reason, strict=True))
-    if "aiter" in moe_backend:
-        if not current_platform.is_rocm():
-            pytest.skip("AITER MoE kernels are ROCm only.")
+    reference_match, override_match = _platform_rejection(
+        source, activation, moe_backend
+    )
+    if reference_match is None and override_match is None:
+        if case in IGNORES_LAYER_SCOPE:
+            xfail = pytest.mark.xfail(reason=IGNORES_LAYER_SCOPE[case], strict=True)
+            request.applymarker(xfail)
+        if (reason := IGNORES_OVERRIDE.get(case[:3])) is not None:
+            request.applymarker(pytest.mark.xfail(reason=reason, strict=True))
+    elif override_match is not None and error is None:
+        error, match = ValueError, override_match
+    if "aiter" in moe_backend and current_platform.is_rocm():
         request.getfixturevalue("aiter_moe_env")
 
     spec = {"activation": activation}
@@ -1577,6 +1640,10 @@ def test_moe_activation_override_reaches_the_kernel(
     with torch.device(current_platform.device_type):
         with set_current_vllm_config(reference_config := vllm_config(None)):
             reference = build_quantization_config(reference_config)
+            if reference_match is not None:
+                with pytest.raises(ValueError, match=reference_match):
+                    _build_moe_layer(reference, UNTOUCHED_LAYER)
+                return
             without_override = _describe(_build_moe_layer(reference, UNTOUCHED_LAYER))
 
         with set_current_vllm_config(config := vllm_config(args)):
