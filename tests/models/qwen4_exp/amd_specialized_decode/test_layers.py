@@ -34,10 +34,12 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("the wide kernels need ROCm", allow_module_level=True)
 
-from vllm.platforms.rocm import on_gfx950  # noqa: E402
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (  # noqa: E402
+    platform_reasons,
+)
 
-if not on_gfx950():
-    pytest.skip("the wide kernels need gfx950 (MI355X)", allow_module_level=True)
+if _why := platform_reasons(1):
+    pytest.skip("; ".join(_why), allow_module_level=True)
 
 fx = pytest.importorskip("flydsl.expr")
 pytest.importorskip("aiter")
@@ -727,9 +729,11 @@ def _ref_model_f64(
 # partial buffer, these (rows, workgroup) cases changed the output or left a wait
 # without its arrival, by grid. A wait that gives up spoils the following
 # launches, so its cases come last. All cases were found on MI350X, 128's with the
-# grid forced to 128. The delay must outlast the output units of the other
-# workgroups: if it is too short on another GPU, the test passes without the fix.
+# grid forced to 128. The delay must outlast the other workgroups' output units.
 LATE_US = 250
+# words of the health header no kernel uses: the late workgroup's fold arrivals,
+# and those after every other arrival of their fold
+LATE_WORDS = (1, 2)
 LATE_CASES = {
     128: ((5, 10), (5, 60), (5, 100), (16, 60), (16, 100), (1, 20), (5, 3), (16, 2)),
     256: ((1, 20), (5, 20), (16, 2)),
@@ -754,7 +758,12 @@ def _late_workgroup(bid: int, us: int):
             now = start
             while now - start < fx.Int64(us * 100):  # a 100 MHz clock
                 now = ops.memrealtime()
-        return fold_arrive(g, counter, arrivals)
+        last = fold_arrive(g, counter, arrivals)
+        if (g.bid == bid) & (g.tid == 0):
+            ops.atomic_add(g.health + fx.Int64(4 * LATE_WORDS[0]), 1)
+            if last:
+                ops.atomic_add(g.health + fx.Int64(4 * LATE_WORDS[1]), 1)
+        return last
 
     with (
         patch.object(tiled, "fold_arrive", late_arrive),
@@ -789,6 +798,7 @@ def _check_late_workgroups(model, cfg) -> None:
         assert torch.equal(run(rows), undelayed[rows]), f"{rows} rows: not repeatable"
     for rows, bid in cases:
         epoch = decode.launch.epoch[0].item()
+        decode.launch.health[list(LATE_WORDS)] = 0
         with _late_workgroup(bid, LATE_US):
             out = run(rows)
         # one step of the kernels, built with the delay: `_BUILDS` starts empty
@@ -797,10 +807,16 @@ def _check_late_workgroups(model, cfg) -> None:
         if int(decode.launch.health[0]):
             bad.append(f"{case}: a wait gave up")
             break
+        arrivals, last = decode.launch.health[list(LATE_WORDS)].tolist()
+        assert 0 < last == arrivals, f"{case}: last in {last} of {arrivals} folds"
         changed = (out != undelayed[rows]).any(dim=1).nonzero().flatten().tolist()
         if changed:
             bad.append(f"{case}: output rows {changed} changed")
-        print(f"[late {LATE_US} us] {case}: {changed or 'bit-identical'}", flush=True)
+        print(
+            f"[late {LATE_US} us] {case}: last in {last} of {arrivals} folds, "
+            f"{changed or 'bit-identical'}",
+            flush=True,
+        )
     assert not bad, "; ".join(bad)
 
 
@@ -1008,7 +1024,9 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
 
 
 def test_tp1_specialized_decode_layers():
-    """The 3-layer verification on one GPU."""
+    """Fails if a specialized step of a GDN, GDN, QSA model is less accurate than
+    vLLM's, does not run on the kernels, or runs where vLLM's forward must; if a
+    padded graph replay differs from the eager step; or if weights reload."""
     from vllm.utils.network_utils import get_open_port
 
     port = get_open_port()
@@ -1016,8 +1034,8 @@ def test_tp1_specialized_decode_layers():
 
 
 def test_tp1_late_workgroup():
-    """A workgroup that arrives late at the folds of a TP1 step changes no output
-    bit and stops no wait."""
+    """Fails if a workgroup that arrives last at its folds changes an output bit or
+    leaves a wait without its arrival."""
     from vllm.utils.network_utils import get_open_port
 
     port = get_open_port()

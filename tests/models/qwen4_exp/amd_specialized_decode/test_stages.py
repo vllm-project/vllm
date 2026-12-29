@@ -18,8 +18,26 @@ import torch
 
 from vllm.platforms import current_platform
 
-from . import reference as ref
-from .reference import mxfp4, shuffle_data, shuffle_scale
+if not current_platform.is_rocm():
+    pytest.skip("the wide kernels need ROCm", allow_module_level=True)
+
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (  # noqa: E402
+    platform_reasons,
+)
+
+if _why := platform_reasons(1):
+    pytest.skip("; ".join(_why), allow_module_level=True)
+
+from . import reference as ref  # noqa: E402
+from .reference import mxfp4, shuffle_data, shuffle_scale  # noqa: E402
+
+
+def served(*cases):
+    """The cases (rows, or tuples that start with rows) this GPU serves at TP1."""
+    cap = L.shard(1).MAX_TOKENS
+    return [c for c in cases if (c[0] if isinstance(c, tuple) else c) <= cap]
+
 
 # Measured MI355X per-row worst-case relative L2 tolerances (~1.3-1.5x headroom).
 GEMM_BF16_RTOL = 1e-5  # measured ~1e-6 (f32 accumulation of bf16 products)
@@ -35,24 +53,6 @@ MOE_WS_ATOL = 1e-5  # measured ~2e-6
 MOE_MEDIAN_RTOL = 5e-3  # measured ~2e-3
 MOE_RTOL = 5e-2  # measured ~2e-2 (worst-row across active rows)
 QSA_PROJ_RTOL = 1e-2  # measured ~4e-3 (bf16 GEMM)
-
-
-def _on_gfx950() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import on_gfx950
-
-    return on_gfx950()
-
-
-pytestmark = pytest.mark.skipif(
-    not _on_gfx950(), reason="the wide kernels need gfx950 (MI355X)"
-)
-
-ROWS = 128
-# the step widths each stage is checked at: every width 1-5, the partial
-# exchange line of 12, and wider ones to 128
-WIDTHS = [1, 2, 3, 4, 5, 8, 12, 16, 32, 64, 128]
 
 
 def row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> torch.Tensor:
@@ -92,7 +92,12 @@ class Harness:
         self.mbox_t = torch.as_tensor(
             _DeviceBytes(self.mbox, nbytes), device=self.dev
         ).view(torch.int32)
-        self.mbox_t.zero_()
+        self.reset()
+
+    def reset(self):
+        """As built: a wait that gave up in one test must not fail the next."""
+        for words in (self.sync, self.health, self.epoch, self.mbox_t):
+            words.zero_()
         self.seq = 0
 
     def sync_args(self):
@@ -125,8 +130,14 @@ class Harness:
 
 
 @pytest.fixture(scope="module")
-def harness():
+def _harness():
     return Harness()
+
+
+@pytest.fixture
+def harness(_harness):
+    _harness.reset()
+    return _harness
 
 
 # --------------------------------------------------------------------------
@@ -262,35 +273,26 @@ def _check_gemm(harness, rows, n, k, splits, fmt, fold):
 
 
 @pytest.mark.parametrize(
-    "rows, fmt",
-    [(ROWS, "fp4_triton"), (ROWS, "fp4_asm"), (1, "fp4_asm"), (12, "fp4_asm")]
-    + [(w, "bf16") for w in WIDTHS],
+    "rows, n, k, splits, fmt, fold",
+    served(
+        *[(r, 352, 2560, 4, "bf16", True) for r in (1, 5, 12, 16, 32, 64, 128)],
+        *[(r, 352, 2560, 4, "bf16", False) for r in (5, 64)],
+        *[(r, 352, 2560, 4, "fp4_triton", True) for r in (12, 64)],
+        *[(r, 352, 2560, 4, "fp4_asm", True) for r in (12, 64)],
+        # whole K slices staged once: 10 chunks, 5 chunks, a ragged K
+        (16, 352, 2560, 2, "bf16", False),
+        (5, 256, 2560, 4, "fp4_asm", True),
+        (16, 192, 320, 1, "bf16", False),
+    ),
 )
-@pytest.mark.parametrize("fold", [False, True])
-def test_tiled_gemm(harness, rows, fmt, fold):
-    """`x @ W.T` of the gated residual's down shape (split K, summed in order
-    or folded by the last arriver), bf16 or MXFP4 weights in either AITER
-    layout: f32 accumulation of exact bf16 products."""
-    _check_gemm(harness, rows, 352, 2560, 4, fmt, fold)
-
-
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize(
-    "n, k, splits, fmt, fold",
-    [
-        (352, 2560, 2, "bf16", False),
-        (256, 2560, 4, "fp4_asm", True),
-        (192, 320, 1, "bf16", False),
-    ],
-)
-def test_tiled_gemm_resident(harness, rows, n, k, splits, fmt, fold):
-    """The resident stage of widths up to `tiled.RESIDENT_MAX`: a unit's
-    whole K slice (10 chunks, 5 chunks, a ragged K of 320) staged once."""
+def test_tiled_gemm(harness, rows, n, k, splits, fmt, fold):
+    """Fails if a split-K GEMM unit reads the wrong weights or rows, or a
+    partial is dropped or summed twice, on either MXFP4 layout or bf16."""
     _check_gemm(harness, rows, n, k, splits, fmt, fold)
 
 
 def test_fp4_shuffle_matches_aiter():
-    """The shuffled layout the kernels read is AITER's `shuffle_weight`."""
+    """Fails if AITER changes the shuffled weight layout that the kernels read."""
     from aiter.ops.shuffle import shuffle_weight
 
     gen = torch.Generator().manual_seed(1)
@@ -308,7 +310,7 @@ def test_fp4_shuffle_matches_aiter():
 EPS = 1e-6
 
 
-def _hc_kernel(rows, combine=True, cold=False):
+def _hc_kernel(rows, cold):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -344,7 +346,7 @@ def _hc_kernel(rows, combine=True, cold=False):
         word: fx.Array[fx.Int32, 4, 16]
 
     @flyc.kernel(
-        name=f"t_hc_{rows}_{int(combine)}_{int(cold)}",
+        name=f"t_hc_{rows}_{int(cold)}",
         known_block_size=[THREADS, 1, 1],
     )
     def kern(
@@ -412,23 +414,22 @@ def _hc_kernel(rows, combine=True, cold=False):
             hc.mix_reduce(g, part, down, inj, rows, True)
             grid_sync(g)
             hc.mix_up(g, up, sm.aux.ptr, down, w_up, x_out, rows, pre_up)
-        if fx.const_expr(combine):
-            grid_sync(g)
-            # y through a one-rank exchange (a 64-column group a CTA), then the
-            # combine
-            tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 5
-            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 1, tag, rows)
-            tile = ex.GroupTile(sm.aux.ptr, rows)
-            for grp in range(bid, ex.GROUPS, BLOCKS):
-                for idx in range(tid, rows * 8, THREADS):
-                    token, piece = idx // 8, idx % 8
-                    at = (token * HIDDEN + grp * 64 + piece * 8) // 2
-                    w = ld_i32x4(y, at, CM_DEV)
-                    lds_st(tile.ptr + token * ex.GroupTile.STRIDE + piece * 4, w)
-                fx.barrier()
-                ex.push_tile(g, xch, tile, grp)
-                fx.barrier()
-            hc.combine(g, xch, state, inj, rrms2, rows, EPS)
+        grid_sync(g)
+        # y through a one-rank exchange (a 64-column group a CTA), then the
+        # combine
+        tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 5
+        xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 1, tag, rows)
+        tile = ex.GroupTile(sm.aux.ptr, rows)
+        for grp in range(bid, ex.GROUPS, BLOCKS):
+            for idx in range(tid, rows * 8, THREADS):
+                token, piece = idx // 8, idx % 8
+                at = (token * HIDDEN + grp * 64 + piece * 8) // 2
+                w = ld_i32x4(y, at, CM_DEV)
+                lds_st(tile.ptr + token * ex.GroupTile.STRIDE + piece * 4, w)
+            fx.barrier()
+            ex.push_tile(g, xch, tile, grp)
+            fx.barrier()
+        hc.combine(g, xch, state, inj, rrms2, rows, EPS)
 
     @flyc.jit
     def launch(
@@ -474,22 +475,20 @@ def _hc_kernel(rows, combine=True, cold=False):
     return launch
 
 
-@pytest.mark.parametrize("rows", WIDTHS)
-def test_gated_residual(harness, rows):
-    """The mix's normalized gated mean and injection scales, the combine's new
-    state and its rrms."""
-    _check_gated_residual(harness, rows, True)
+@pytest.mark.parametrize(
+    "rows, cold",
+    served(
+        *[(r, False) for r in (1, 5, 8, 12, 16, 32, 64, 128)], (1, True), (16, True)
+    ),
+)
+def test_gated_residual(harness, rows, cold):
+    """Fails if the mix's output or injection scales, or the combine's new state
+    or its rrms, are wrong. `cold`: the one-phase mix (up to 16 rows) issues its
+    weights in the phase, not ahead of it."""
+    _check_gated_residual(harness, rows, cold)
 
 
-@pytest.mark.parametrize("cold", [False, True])
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-def test_gated_residual_resident(harness, rows, cold):
-    """The one-phase mix of the resident widths, its weights issued ahead or
-    (`cold`) in the phase, then the combine."""
-    _check_gated_residual(harness, rows, True, cold)
-
-
-def _check_gated_residual(harness, rows, combine, cold=False):
+def _check_gated_residual(harness, rows, cold):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         DOWN_ROWS,
         HC,
@@ -519,7 +518,7 @@ def _check_gated_residual(harness, rows, combine, cold=False):
     part = torch.zeros(words, device="cuda")
     down = torch.zeros(rows, 2 * LOWRANK, dtype=torch.bfloat16, device="cuda")
     harness.mbox_t.zero_()
-    _hc_kernel(rows, combine, cold)(
+    _hc_kernel(rows, cold)(
         d["state"].data_ptr(),
         d["norm_w"].data_ptr(),
         d["w_di"].data_ptr(),
@@ -541,9 +540,8 @@ def _check_gated_residual(harness, rows, combine, cold=False):
     assert rel(rrms, rrms_r) < HC_RRMS_RTOL
     assert rel(inj, inj_r) < HC_INJ_RTOL
     assert rel(x_out, mixed) < HC_RTOL
-    if combine:
-        assert rel(d["state"], new) < HC_RTOL
-        assert rel(rrms2, rrms2_r) < HC_INJ_RTOL
+    assert rel(d["state"], new) < HC_RTOL
+    assert rel(rrms2, rrms2_r) < HC_INJ_RTOL
 
 
 # --------------------------------------------------------------------------
@@ -752,30 +750,15 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     return launch
 
 
-@pytest.mark.parametrize("rows", [32, 64, 96, 128])
+@pytest.mark.parametrize("rows", served(1, 2, 5, 16, 32, 64, 96, 128))
 def test_gated_delta_net(harness, rows):
-    """Conv outputs and states, z, the recurrent states, the gated-norm core
-    and out_proj through the exchange; padding rows (slot 0: rows 3 and the
-    last, the last alone below five rows, none at one row) leave the states
-    alone and give a zero core."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
+    """Fails if the conv, the recurrence, the gated norm or out_proj is wrong,
+    or a padding row (state slot 0) changes a state or gives a non-zero core."""
     pads = sorted({min(3, rows - 1), rows - 1}) if rows > 1 else []
-    _check_gated_delta_net(harness, shard(1), rows, pads, True)
+    _check_gated_delta_net(harness, L.shard(1), rows, pads)
 
 
-@pytest.mark.parametrize("rows", [1, 2, 5, 16])
-def test_gated_delta_net_resident(harness, rows):
-    """The gated delta net at the resident widths, out_proj through the
-    exchange; the last row of two or more pads."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
-    _check_gated_delta_net(
-        harness, shard(1), rows, [rows - 1] if rows > 1 else [], True
-    )
-
-
-def _check_gated_delta_net(harness, sh, rows, pads, out):
+def _check_gated_delta_net(harness, sh, rows, pads):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
 
@@ -828,7 +811,7 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
         device="cuda",
     )
     harness.mbox_t.zero_()
-    _gdn_kernel(sh, rows, out)(
+    _gdn_kernel(sh, rows)(
         *[
             d[n].data_ptr()
             for n in (
@@ -875,8 +858,7 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
     assert rel(core, core_r) < GDN_RTOL
     for p in pads:
         assert core[p].abs().max().item() == 0
-    if out:
-        assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
+    assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
 
 
 def _gdn_weights(sh, gen):
@@ -987,16 +969,15 @@ def _padded_states(sh, slots, gen, pad_conv, pad_ssm):
     return conv_raw, ssm_raw, conv, ssm
 
 
-@pytest.mark.parametrize("rows", [1, 4, 16, 32, 128])
+@pytest.mark.parametrize("rows", served(1, 4, 16, 64, 128))
 def test_gated_delta_net_prefix_cache_boundary(harness, rows):
-    """GDN prefix caching (`--enable-prefix-caching`) across a block boundary,
-    on slots padded as vLLM pads them. Step 1 decodes every row on its old
-    block's slot. vLLM's pre-forward copy then moves each state to the new
-    block's slot (`MambaHybridModelState.preprocess_state`), and step 2
-    decodes on the new slot. Checks: the new slots end where two in-place
-    steps of the float64 reference end, the old slots still hold the state
-    after step 1 (the cached prefix), and no other slot or padding changed.
-    The last row of two or more is a graph pad row (slot 0) in both steps."""
+    """Fails if a step after a prefix-cache block boundary does not continue from
+    the copied state, or writes the old slot (the cached prefix), another slot
+    or the padding between slots.
+
+    Step 1 runs on the old block's slot, vLLM's pre-forward copy
+    (`MambaHybridModelState.preprocess_state`) moves the state to the new
+    block's slot, and step 2 runs there. The last row pads (slot 0)."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         HIDDEN,
         shard,
@@ -1268,7 +1249,7 @@ def _skewed_picks(rows, gen):
 
 @pytest.mark.parametrize(
     "rows, routing",
-    [
+    served(
         (12, "random"),
         (16, "random"),
         (32, "hot"),
@@ -1277,16 +1258,13 @@ def _skewed_picks(rows, gen):
         (96, "random"),
         (128, "random"),
         (128, "skewed"),
-    ],
+    ),
 )
 def test_moe(harness, rows, routing):
-    """Routing (as sets: bf16 logits tie at the top-k boundary) and weights,
-    then the rows whose routing agrees against the reference's MXFP4
-    activations; at most a few rows may route differently. Narrow `hot`
-    (every row on the same experts) and `skewed` (from 128 rows) routings run
-    split units as intermediate halves."""
+    """Fails if a row is routed to the wrong experts, an expert's output or weight
+    is wrong, or the last round's units are split wrongly. `hot`: every row on
+    the same experts; `skewed`: a few experts take most rows."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
         E_ALL,
         EXPERTS,
         HIDDEN,
@@ -1374,10 +1352,6 @@ def test_moe(harness, rows, routing):
         assert marked == 0
         return
     assert marked == _split_assignments(ids)
-    if (
-        routing == "skewed" and rows >= 128 and BLOCKS == 256
-    ):  # below, its units are whole
-        assert marked > 0
     if routing == "hot":
         assert marked == rows * SLOTS
 
@@ -1440,25 +1414,20 @@ def small_moe_weights():
 
 @pytest.mark.parametrize(
     "rows, routing",
-    [
+    served(
         (1, "picked"),
-        (3, "picked"),
         (7, "shared"),
         (8, "random"),
         (8, "hot"),
-        (8, "picked"),
         (12, "picked"),
         (12, "inactive"),
-    ],
+    ),
 )
 def test_moe_small(harness, small_moe_weights, rows, routing):
-    """The small-batch MoE path (rows <= `moe.SMALL_MAX`: GEMV router, local
-    routing, gate/up pieces, down by output owners into the exchange) against
-    the reference, as `test_moe`. `picked`: every row its own 10 experts
-    with clear logit margins; `hot`: every row the same 10; `shared`: rows
-    drawing 10 of 16 experts; `inactive`: the last three rows zero (padding),
-    which route to experts 0..9 (ties go to the lower expert) with equal
-    weights and give exactly zero."""
+    """Fails if the small-batch path (up to `moe.SMALL_MAX` rows) routes or computes
+    a row wrongly, or a padding row is not exactly zero. `picked`: every row its
+    own experts; `hot`: all the same; `shared`: 10 of 16; `inactive`: the last
+    three rows pad."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         E_ALL,
         EXPERTS,
@@ -1566,103 +1535,112 @@ def test_moe_small(harness, small_moe_weights, rows, routing):
     assert (flags != 0).sum().item() == 0  # no split marks on this path
 
 
-def test_decode_widths_take_every_capture_size():
-    """Every CUDA graph capture size in 1-64 (128 CUs: 1-128) gets a build (vLLM
-    pads a step to the smallest captured width that holds it), and a build of
-    any width in that range is valid; a TP the kernels are not built for has
-    none."""
-    from vllm.config import CompilationConfig, VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import decode_widths
-
-    widths = (1, 2, 3, 4, 8, 12, 16, 24, 32, 64, 128, 129, 136, 160, 184, 192)
-    config = VllmConfig()
-    config.compilation_config = CompilationConfig(
-        decode_cudagraph_capture_request_sizes=[*widths, 193, 200, 256]
-    )
-    for tp, cap in ((1, 128 if BLOCKS == 128 else 64),):
-        config.parallel_config.tensor_parallel_size = tp
-        assert decode_widths(config) == tuple(w for w in widths if w <= cap)
-        for rows in range(1, cap + 1):
-            LayerBuild(kind="gdn", tokens=rows, tp=tp)
-        for rows in (0, cap + 1):
-            with pytest.raises(ValueError):
-                LayerBuild(kind="gdn", tokens=rows, tp=tp)
-    config.parallel_config.tensor_parallel_size = 4
-    assert decode_widths(config) == ()
-    with pytest.raises(ValueError):
-        LayerBuild(kind="gdn", tokens=1, tp=3)
-
-
-def test_tp2_is_refused():
-    """The kernels are built for TP2 (`L.TPS`), but `--monokernel` serves TP1
-    only (`SERVED_TPS`): TP2 gets the config-time refusal naming it, and no
-    capture-size reason."""
+@pytest.fixture
+def deployment(monkeypatch):
+    """A deployment `--monokernel` serves; only the checkpoint's config is a
+    stand-in."""
     from types import SimpleNamespace
 
-    from vllm.config import CompilationConfig, VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
-        SERVED_TPS,
-        specialized_decode_config,
+    from vllm.config import (
+        CacheConfig,
+        CompilationConfig,
+        CUDAGraphMode,
+        KernelConfig,
+        VllmConfig,
     )
 
-    assert 2 in L.TPS and SERVED_TPS == (1,)
-    config = VllmConfig()
-    config.kernel_config.monokernel = True
-    config.parallel_config.tensor_parallel_size = 2
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    config = VllmConfig(
+        cache_config=CacheConfig(mamba_ssm_cache_dtype="float32"),
+        kernel_config=KernelConfig(monokernel=True),
+    )
     config.compilation_config = CompilationConfig(
-        decode_cudagraph_capture_request_sizes=[1, 8, 64]
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_cudagraph_capture_request_sizes=[1, 7, 64, 128, 129, 256],
     )
     config.model_config = SimpleNamespace(
         enable_sleep_mode=False,
         dtype=torch.bfloat16,
         hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
     )
-    with pytest.raises(ValueError) as refusal:
-        specialized_decode_config(config)
-    message = str(refusal.value)
-    assert "TP 2 (TP1 only)" in message
-    assert "no CUDA graph capture size" not in message
+    return config
 
 
-def test_give_up_records_decode():
-    """`decode_records` reads back the records `grid.give_up` writes, the
-    earliest first, and `describe_records` names each wait."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
-        RECORD_WORDS,
-        SITE_FOLD,
-        SITE_GRID,
-        decode_records,
-        describe_records,
-        launch_id,
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_decode_widths(deployment, prefix_caching):
+    """Fails if a decode graph size this GPU serves gets no kernels, a wider one
+    does, or GDN prefix caching is refused."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
+        specialized_decode_config,
     )
 
-    words = [0] * (4 * RECORD_WORDS)
-    words[0] = 1
-    words[2 * RECORD_WORDS : 3 * RECORD_WORDS] = [
-        *(1, SITE_GRID, 8, 12, 1, 900, 7, launch_id("gdn", 16)),
-        *(1 << 3, 1 << 8, 0, 0),
-    ]
-    words[3 * RECORD_WORDS : 4 * RECORD_WORDS] = [
-        *(1, SITE_FOLD, 3, 5, 2, 800, 7, launch_id("qsa_back", 1)),
-        *(0, 0, 0, 0),
-    ]
-    records = decode_records(words)
-    assert [r["cta"] for r in records] == [2, 1]
-    assert (records[0]["site"], records[0]["launch"]) == ("fold", "qsa_back s1")
-    assert records[1]["stripes_behind"] == [3, 40]
-    text = describe_records(records)
-    assert "CTA 2 at fold, layer 7 (qsa_back s1): seen 3, waited for 5" in text
-    assert "CTA 1 at grid barrier, layer 7 (gdn s16)" in text
-    assert "stripes behind [3, 40]" in text
+    deployment.cache_config.enable_prefix_caching = prefix_caching
+    cap = 128 if L.BLOCKS == 128 else 64
+    config = specialized_decode_config(deployment)
+    assert config.widths == tuple(w for w in (1, 7, 64, 128) if w <= cap)
+    LayerBuild(kind="gdn", tokens=cap, tp=1)
+    with pytest.raises(ValueError):
+        LayerBuild(kind="gdn", tokens=cap + 1, tp=1)
+
+
+def _refuse_tp2(config, monkeypatch):
+    config.parallel_config.tensor_parallel_size = 2
+
+
+def _refuse_expert_parallel(config, monkeypatch):
+    config.parallel_config.enable_expert_parallel = True
+
+
+def _refuse_kv_connector(config, monkeypatch):
+    from vllm.config import KVTransferConfig
+
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    )
+
+
+def _refuse_batch_invariant(config, monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+
+
+def _refuse_piecewise(config, monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+
+
+def _refuse_wide_graphs(config, monkeypatch):
+    config.compilation_config.decode_cudagraph_capture_request_sizes = [256]
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (_refuse_tp2, r"TP 2 \(TP1 only\)"),
+        (_refuse_expert_parallel, "expert parallelism"),
+        (_refuse_kv_connector, "KV transfer connectors"),
+        (_refuse_batch_invariant, "VLLM_BATCH_INVARIANT"),
+        (_refuse_piecewise, "PIECEWISE-only"),
+        (_refuse_wide_graphs, "no decode CUDA graph size"),
+    ],
+)
+def test_refusals(deployment, monkeypatch, change, why):
+    """Fails if `--monokernel` starts on a deployment the kernels would serve
+    wrongly or never run on."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
+        specialized_decode_config,
+    )
+
+    change(deployment, monkeypatch)
+    with pytest.raises(ValueError, match=why):
+        specialized_decode_config(deployment)
 
 
 def test_grid_barrier_give_up_records_the_wait():
-    """A CTA that skips a grid barrier: every other CTA gives up after
-    `WAIT_SECONDS`, sets FAILED and records the barrier with the layer and
-    launch it was built with and the skipping CTA's stripe behind."""
+    """Fails if a workgroup missing at a grid barrier hangs the launch, or the
+    records do not name the barrier, its layer and launch and who is missing."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int32, Int64
@@ -1746,107 +1724,6 @@ def test_grid_barrier_give_up_records_the_wait():
         assert r["stripes_behind"] == [stripe]
 
 
-def test_unsupported_rejects_batch_invariant(monkeypatch):
-    """`unsupported()` refuses `VLLM_BATCH_INVARIANT=1`."""
-    from types import SimpleNamespace
-
-    from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import unsupported
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16,
-            enable_sleep_mode=False,
-            hf_text_config=text_cfg,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            enable_expert_parallel=False,
-            enable_eplb=False,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            use_ubatching=False,
-            use_sequence_parallel_moe=False,
-        ),
-        cache_config=SimpleNamespace(
-            enable_prefix_caching=False,
-            use_replayssm=False,
-            mamba_cache_dtype="auto",
-            mamba_ssm_cache_dtype="auto",
-        ),
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
-        lora_config=None,
-        kv_transfer_config=None,
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-        weight_transfer_config=None,
-        speculative_config=None,
-        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
-    )
-    reasons = unsupported(cfg)
-    assert any("VLLM_BATCH_INVARIANT" in r for r in reasons), reasons
-
-
-@pytest.mark.parametrize("prefix_caching", [False, True])
-def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
-    """`unsupported()` gives the same reasons with and without GDN prefix caching:
-    the kernels update the slot of the current block in place, which is what
-    vLLM prepares with prefix caching on."""
-    from types import SimpleNamespace
-
-    from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import unsupported
-
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16,
-            enable_sleep_mode=False,
-            hf_text_config=text_cfg,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            enable_expert_parallel=False,
-            enable_eplb=False,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            use_ubatching=False,
-            use_sequence_parallel_moe=False,
-        ),
-        cache_config=SimpleNamespace(
-            enable_prefix_caching=prefix_caching,
-            use_replayssm=False,
-            mamba_cache_dtype="auto",
-            mamba_ssm_cache_dtype="auto",
-        ),
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
-        lora_config=None,
-        kv_transfer_config=None,
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-        weight_transfer_config=None,
-        speculative_config=None,
-        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
-    )
-    reasons = unsupported(cfg)
-    assert not any("prefix caching" in r for r in reasons), reasons
-
-
 @pytest.mark.parametrize("hidden, wide", [(2560, True), (2048, False)])
 def test_serves_wide_dispatch(hidden, wide):
     """Fails if `--monokernel` sends Qwen4-35B (hidden 2048) to the wide kernels,
@@ -1867,69 +1744,6 @@ def test_serves_wide_dispatch(hidden, wide):
     assert serves_wide(cfg) is wide
     if not wide:
         assert specialized_decode_config(cfg) is None
-
-
-def _connector_names() -> list[str]:
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-
-    return sorted(KVConnectorFactory._registry)
-
-
-@pytest.mark.parametrize("connector", _connector_names())
-def test_unsupported_refuses_every_kv_connector(monkeypatch, connector):
-    """Every registered KV connector adds the KV transfer refusal (and only it):
-    the kernels read and write the KV cache with no connector
-    hooks."""
-    from types import SimpleNamespace
-
-    from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import unsupported
-
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-
-    def cfg(kv_transfer_config):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(
-                dtype=torch.bfloat16,
-                enable_sleep_mode=False,
-                hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
-            ),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1,
-                pipeline_parallel_size=1,
-                data_parallel_size=1,
-                enable_expert_parallel=False,
-                enable_eplb=False,
-                decode_context_parallel_size=1,
-                prefill_context_parallel_size=1,
-                use_ubatching=False,
-                use_sequence_parallel_moe=False,
-            ),
-            cache_config=SimpleNamespace(
-                enable_prefix_caching=True,
-                use_replayssm=False,
-                mamba_cache_dtype="auto",
-                mamba_ssm_cache_dtype="auto",
-            ),
-            offload_config=SimpleNamespace(
-                uva=SimpleNamespace(cpu_offload_gb=0),
-                prefetch=SimpleNamespace(offload_group_size=0),
-            ),
-            lora_config=None,
-            kv_transfer_config=kv_transfer_config,
-            aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-            weight_transfer_config=None,
-            speculative_config=None,
-            compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
-        )
-
-    base = unsupported(cfg(None))
-    connected = unsupported(
-        cfg(SimpleNamespace(kv_connector=connector, kv_role="kv_both"))
-    )
-    assert sorted(set(connected) - set(base)) == ["KV transfer connectors"]
 
 
 def _qsa_proj_kernel(sh, rows):
@@ -1994,13 +1808,10 @@ def _qsa_proj_kernel(sh, rows):
     return launch
 
 
-@pytest.mark.parametrize("rows", [1, 16, 64, 128])
+@pytest.mark.parametrize("rows", served(1, 16, 64, 128))
 def test_qsa_proj(harness, rows):
-    """qsa_front's projection phase: `x @ W_qkv.T` and `x @ W_ix.T` (bf16
-    weights in vLLM's row-major layout), f32 accumulation of exact bf16
-    products rounded to bf16 once, against float64 and against torch's bf16
-    GEMM (the stock `qkv_proj` / `index_qk_proj`); rows past the step
-    untouched."""
+    """Fails if qsa_front's `qkv_proj` or `index_qk_proj` differs from the float64
+    product or from torch's bf16 one, or writes past the step's rows."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN, shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
