@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 import torch
 from huggingface_hub import ResolvedRevision
+from huggingface_hub.constants import DEFAULT_REVISION
 
 from vllm.config import (
     VllmConfig,
@@ -60,7 +61,7 @@ def revision_compat_factor(revision: str | None) -> str | None:
     """Hash the resolved commit only when `--revision` was explicitly passed."""
     if isinstance(revision, ResolvedRevision):
         return revision.resolved if revision.initial is not None else None
-    return revision
+    return None if revision == DEFAULT_REVISION else revision
 
 
 def get_transferred_mrope_position_delta(
