@@ -19,6 +19,14 @@ Example: [examples/rl/batch_invariance/reproducibility_offline.py](../../example
     Even with the above settings, vLLM only provides reproducibility
     when it runs on the same hardware and the same vLLM version.
 
+## Prefix cache state
+
+With [prefix caching](../features/automatic_prefix_caching.md) enabled, which is the default for most models, the output of a request can also depend on what earlier requests left in the cache. This matters most when you compare two runs, for example in an evaluation or a regression test:
+
+- Enable [batch invariance](../features/batch_invariance.md) where your model and hardware support it, and confirm that repeated requests match.
+- Otherwise, use the same prefix caching setting in both runs, start each run from an empty cache (a freshly started server), and send the requests in the same order. This removes one source of variation, but does not make outputs reproducible under concurrent load.
+- Start the server with `--enable-prompt-tokens-details` and record `usage.prompt_tokens_details.cached_tokens` with each response. It shows how much of each prompt came from the cache. Treat a missing count as unknown, not as zero.
+
 ## Setting the global seed
 
 The `seed` parameter in vLLM is used to control the random states for various random number generators.

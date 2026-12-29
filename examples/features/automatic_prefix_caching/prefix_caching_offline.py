@@ -75,7 +75,7 @@ def main():
     print("Results with `enable_prefix_caching`")
 
     cached_generated_texts = []
-    # Print the outputs. You should see the same outputs as before.
+    # Print the outputs. They usually match the ones above, but a cache hit can change them.
     print("-" * 50)
     for output in outputs:
         prompt = output.prompt
