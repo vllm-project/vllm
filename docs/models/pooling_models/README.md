@@ -242,22 +242,9 @@ for output in response.json()["data"]:
 
 ### Chat template config
 
-For details on how request fields override template settings, see
-[Chat template config](../../serving/online_serving/README.md#chat-template-config).
-
-The following sections explain how pooling defaults compare with those for generative models.
-
-#### `add_generation_prompt`
-
-This flag defaults to `false` for pooling models and `true` for generative models.
-Set `add_generation_prompt=true` if the model expects a generation prompt
-at the end of the input being embedded or scored.
-
-#### `continue_final_message`
-
-This flag defaults to `false` for both pooling and generative models. Set
-`continue_final_message=true` to leave the final message open without an
-end-of-sequence (EOS) token.
+[`add_generation_prompt`](../../serving/online_serving/README.md#add_generation_prompt)
+defaults to `false` for pooling models and `true` for generative models.
+`continue_final_message` defaults to `false` for both.
 
 ### Multimodal options
 

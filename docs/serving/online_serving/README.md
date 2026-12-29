@@ -311,29 +311,22 @@ to override which format to use.
 
 ### Chat template config
 
-You can set default arguments for a chat template and override them for individual requests.
-
-- **Online serving:** `vllm serve` accepts a JSON object through `--default-chat-template-kwargs`.
-  For example, `--default-chat-template-kwargs '{"enable_thinking": false}'` disables thinking
-  by default for Qwen3. See [server configuration examples](../../features/reasoning_outputs.md#server-level-default-chat-template-kwargs).
-- **Offline inference:** Pass `default_chat_template_kwargs` to `ChatTemplateConfig` when
-  creating an `LLM`. See [Chat template defaults](../../models/generative_models.md#chat-template-defaults).
-
-For pooling defaults, see [Pooling models](../../models/pooling_models/README.md#chat-template-config).
+These rules apply to the [Python frontend](openai_compatible_server.md#frontend-selection)
+(`VLLM_USE_RUST_FRONTEND=0`) and [offline inference](../../models/generative_models.md#chat-template-defaults).
+The Rust frontend does not yet support these precedence rules.
 
 #### Argument precedence
 
-Chat template arguments are resolved in the following order, from highest to lowest priority:
+For each chat template argument, vLLM generally uses the first non-null value
+in the following order.
 
-1. An explicit top-level request field or `LLM.chat` argument, if its value is not `None`.
-2. The same key in the request's `chat_template_kwargs`.
-3. A startup default from `--default-chat-template-kwargs` or `ChatTemplateConfig.default_chat_template_kwargs`.
-4. A default supplied by the model's configuration, if the renderer loads it.
-5. The vLLM fallback for the argument and task.
+1. Top-level request field or offline chat argument, where supported
+2. Request `chat_template_kwargs`
+3. [`--default-chat-template-kwargs`](../../features/reasoning_outputs.md#server-level-default-chat-template-kwargs) or `ChatTemplateConfig.default_chat_template_kwargs`
+4. Model defaults, if loaded
+5. Task defaults
 
-For example, setting `add_generation_prompt=false` at the top level overrides
-`true` in `chat_template_kwargs`. Omitting the field or setting it to `null`
-keeps the value from `chat_template_kwargs`.
+See [Pooling models](../../models/pooling_models/README.md#chat-template-config) for pooling defaults.
 
 #### `add_generation_prompt`
 
@@ -343,6 +336,9 @@ For example, a ChatML template can append `<|im_start|>assistant` followed by a 
 The default is `true` for generative models.
 When `continue_final_message=true`, the default changes to `false`.
 
+The Responses API infers `continue_final_message` from the input and sets
+`add_generation_prompt` to its inverse.
+
 #### `continue_final_message`
 
 Setting `continue_final_message=true` leaves the final message open without an
@@ -350,24 +346,10 @@ end-of-sequence (EOS) token, allowing the model to continue a prefilled response
 The default is `false`.
 `add_generation_prompt` and `continue_final_message` cannot both be `true`.
 
-For example, to continue a partial answer, pass these fields in the request:
+If the server enables `add_generation_prompt`, explicitly set it to `false` to continue a message.
 
-```json
-{
-  "messages": [
-    {"role": "user", "content": "What is 2 + 2?"},
-    {"role": "assistant", "content": "The answer is "}
-  ],
-  "continue_final_message": true,
-  "add_generation_prompt": false
-}
-```
-
-Setting `add_generation_prompt` explicitly to `false` also overrides a server
-setting of `true`. Omitting it in that case would cause a conflict.
-
-The Responses API determines whether to continue the final message from the
-input and sets `add_generation_prompt` to the inverse of `continue_final_message`.
+The Responses API sets `continue_final_message` to `true` only when the last input
+item is a `message` or `reasoning` item with status `in_progress` or `incomplete`.
 
 ## Ray Serve LLM
 
