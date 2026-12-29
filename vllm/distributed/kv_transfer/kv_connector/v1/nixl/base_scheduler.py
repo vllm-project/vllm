@@ -513,7 +513,7 @@ class NixlBaseConnectorScheduler:
         a different Mamba checkpoint); that only costs a prefix-cache entry.
         Push mode registers D's blocks before P finishes, so it relies on the
         mirrored cut alone."""
-        num_prompt_tokens = len(request.prompt_token_ids or [])
+        num_prompt_tokens = request.num_prompt_tokens
         backoff = self._prefill_backoff()
         max_tokens = (
             num_prompt_tokens - backoff

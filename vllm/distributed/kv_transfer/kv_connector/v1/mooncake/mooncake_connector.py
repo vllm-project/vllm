@@ -1254,7 +1254,7 @@ class MooncakeConnectorScheduler:
         If `remote_num_tokens` is provided in `kv_transfer_params` and
         disagrees with the mirrored cut, follow it unless a recurrent state
         sits past what this decoder must recompute."""
-        num_prompt_tokens = len(request.prompt_token_ids or [])
+        num_prompt_tokens = request.num_prompt_tokens
         backoff = self._prefill_backoff()
         max_tokens = (
             num_prompt_tokens - backoff

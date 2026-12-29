@@ -17,6 +17,8 @@ import torch
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import SamplingParams
+from vllm.config import CacheConfig, DeviceConfig, KVTransferConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
 )
@@ -153,6 +155,40 @@ def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
 
     assert num_new_tokens == request.num_prompt_tokens - 1
     assert is_async is True
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "connector_name", ["NixlConnector", "NixlPushConnector", "MooncakeConnector"]
+)
+def test_remote_prefill_with_prompt_embeds(connector_name):
+    """An embeddings-only prompt can load remote KV past a local prefix hit."""
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16),
+        device_config=DeviceConfig("cpu"),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector_name, kv_role="kv_consumer"
+        ),
+    )
+    connector = KVConnectorFactory.create_connector(
+        config, KVConnectorRole.SCHEDULER, make_hybrid_gdn_kv_cache_config(16)
+    )
+    try:
+        request = Request(
+            request_id="decode",
+            prompt_token_ids=None,
+            prompt_embeds=torch.zeros(50, 8),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+        )
+        request.kv_transfer_params = {
+            "do_remote_prefill": True,
+            "transfer_id": "xfer-0",
+        }
+        # GDN recomputes the last token and the first 16 are cached locally.
+        assert connector.get_num_new_matched_tokens(request, 16) == (33, True)
+    finally:
+        connector.shutdown()
 
 
 @pytest.mark.cpu_test
