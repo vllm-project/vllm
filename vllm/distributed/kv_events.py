@@ -75,7 +75,7 @@ class KVEventOrigin(
     location: str
     """Identity of the cache, the same from every engine attached to it."""
     incarnation: int
-    """Differs after every restart of the cache, which comes back empty."""
+    """Grows with every restart of the cache, which comes back empty."""
     seq: int | None = None
     """Position of the change in the cache's log, within one incarnation."""
     withdrawn: bool = False
