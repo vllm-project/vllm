@@ -35,6 +35,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -225,13 +226,17 @@ class LoopCoderAttention(nn.Module):
             num_heads = self.num_heads
             head_dim = self.head_dim
 
-            q_reshaped = q.view(num_tokens, num_heads, head_dim).transpose(0, 1)
-
             global_attn_output = global_attn(q, None, None)
             local_attn_output = local_attn(q, k, v)
             assert gate_proj is not None, "gate_proj must be provided for loop_idx > 0"
-            gate = gate_proj(q_reshaped)
-            output = global_attn_output * gate + local_attn_output * (1 - gate)
+            gate = gate_proj.compute_per_head_gate(
+                q.view(num_tokens, num_heads, head_dim)
+            )
+            global_view = global_attn_output.view(num_tokens, num_heads, head_dim)
+            local_view = local_attn_output.view(num_tokens, num_heads, head_dim)
+            output = torch.lerp(local_view, global_view, gate).reshape(
+                num_tokens, self.q_size
+            )
             output, _ = self.o_proj(output)
             return output
 
@@ -335,6 +340,48 @@ class LoopGateProjection(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.gate_proj",
         )
+        if isinstance(self.gate_proj.quant_method, UnquantizedLinearMethod):
+            # Keep raw [num_heads, head_dim] weight on CPU so the O(H)
+            # per-head dot product stays active after weight loading.
+            self.gate_proj._cpu_skip_gemm_dispatch = True
+
+    def compute_per_head_gate(self, query: torch.Tensor) -> torch.Tensor:
+        """Compute per-head gate scalars without materializing O(H^2) pairs.
+
+        Args:
+            query: [num_tokens, num_heads, head_dim]
+
+        Returns:
+            gate: [num_tokens, num_heads, 1]
+        """
+        num_tokens, num_heads, head_dim = query.shape
+
+        assert num_heads == self.num_heads, (
+            f"Expected {self.num_heads} heads, got {num_heads}"
+        )
+
+        weight = getattr(self.gate_proj, "weight", None)
+        if (
+            isinstance(self.gate_proj.quant_method, UnquantizedLinearMethod)
+            and weight is not None
+            and weight.shape == (self.num_heads, self.head_dim)
+        ):
+            gate_logits = (query.float() * weight.float()).sum(dim=-1)
+            if self.gate_proj.bias is not None:
+                gate_logits = gate_logits + self.gate_proj.bias.float()
+            return torch.sigmoid(gate_logits).to(query.dtype).unsqueeze(-1)
+
+        # Fallback for quantized gate_proj weights.
+        query_flat = query.transpose(0, 1).reshape(-1, head_dim)
+        gate_logits_flat, _ = self.gate_proj(query_flat)
+        gate_logits = gate_logits_flat.reshape(
+            num_heads, num_tokens, self.num_heads
+        )  # [num_heads, num_tokens, num_heads]
+        # Extract diagonal: each head h's query uses output column h.
+        gate_logits = torch.diagonal(
+            gate_logits, dim1=0, dim2=2
+        )  # [num_tokens, num_heads]
+        return torch.sigmoid(gate_logits).unsqueeze(-1)
 
     def forward(self, query: torch.Tensor) -> torch.Tensor:
         """Compute gate values from query tensor.
@@ -349,38 +396,8 @@ class LoopGateProjection(nn.Module):
 
         """
         num_heads, num_tokens, head_dim = query.shape
-
-        assert num_heads == self.num_heads, (
-            f"Expected {self.num_heads} heads, got {num_heads}"
-        )
-
-        query_flat = query.reshape(-1, head_dim)
-
-        gate_logits_flat, _ = self.gate_proj(query_flat)
-
-        gate_logits = gate_logits_flat.reshape(
-            num_heads, num_tokens, self.num_heads
-        )  # [num_heads, num_tokens, num_heads]
-
-        # Extract diagonal: each head h's query should use output column h
-        # gate_logits[h, :, h] gives the output for head h at each token
-        gate_logits = torch.diagonal(
-            gate_logits, dim1=0, dim2=2
-        )  # [num_tokens, num_heads]
-        gate_logits = gate_logits.transpose(0, 1)  # [num_heads, num_tokens]
-        gate_logits = gate_logits.unsqueeze(-1)  # [num_heads, num_tokens, 1]
-
-        # Apply sigmoid
-        gate = torch.sigmoid(gate_logits)  # [num_heads, num_tokens, 1]
-
-        # Expand and reshape to match q shape: [num_tokens, num_heads * head_dim]
-        gate = gate.transpose(0, 1)  # [num_tokens, num_heads, 1]
-        gate = gate.expand(-1, -1, head_dim)  # [num_tokens, num_heads, head_dim]
-        gate = gate.reshape(
-            num_tokens, num_heads * head_dim
-        )  # [num_tokens, num_heads * head_dim]
-
-        return gate
+        gate = self.compute_per_head_gate(query.transpose(0, 1))
+        return gate.expand(-1, -1, head_dim).reshape(num_tokens, num_heads * head_dim)
 
 
 @support_torch_compile(
@@ -526,12 +543,11 @@ class IQuestLoopCoderModel(nn.Module):
                 break
             else:
                 if name.startswith("gate_projections."):
-                    if name.endswith(".weight"):
-                        vllm_name = name.replace(".weight", ".gate_proj.weight")
-                    elif name.endswith(".bias"):
-                        vllm_name = name.replace(".bias", ".gate_proj.bias")
+                    if name in params_dict:
+                        vllm_name = name
                     else:
-                        continue
+                        stem, _, suffix = name.rpartition(".")
+                        vllm_name = f"{stem}.gate_proj.{suffix}"
 
                     if vllm_name in params_dict:
                         param = params_dict[vllm_name]
