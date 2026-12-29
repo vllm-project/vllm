@@ -75,18 +75,9 @@ impl OpenAIChatBackend {
 fn build_text_payload(input: &RequestFuncInput) -> serde_json::Value {
     let model = input.model_name.as_deref().unwrap_or(&input.model);
 
-    let messages = if let Some(ref msgs) = input.messages {
-        msgs.clone()
-    } else {
-        let content = serde_json::json!([
-            {"type": "text", "text": input.prompt}
-        ]);
-        serde_json::json!([{"role": "user", "content": content}])
-    };
-
     let mut payload = serde_json::json!({
         "model": model,
-        "messages": messages,
+        "messages": input.messages,
         "max_completion_tokens": input.output_len,
         "stream": true,
         "stream_options": {
@@ -94,6 +85,12 @@ fn build_text_payload(input: &RequestFuncInput) -> serde_json::Value {
         },
     });
 
+    if input.messages.is_empty() {
+        payload["messages"] = serde_json::json!([{
+            "role": "user",
+            "content": [{"type": "text", "text": input.prompt}],
+        }]);
+    }
     if input.ignore_eos {
         payload["ignore_eos"] = serde_json::json!(true);
     }
@@ -221,6 +218,44 @@ mod tests {
     use super::*;
     use crate::backends::NO_VALID_CHUNK_ERROR;
     use crate::backends::tests::spawn_server;
+
+    #[test]
+    fn text_payload_uses_the_prompt_without_history() {
+        let input = RequestFuncInput {
+            prompt: Arc::from("hello \"world\"\nline2"),
+            ..Default::default()
+        };
+        let messages = &build_text_payload(&input)["messages"];
+        assert_eq!(
+            messages,
+            &serde_json::json!([{
+                "role": "user",
+                "content": [{"type": "text", "text": input.prompt}],
+            }])
+        );
+    }
+
+    #[test]
+    fn text_payload_keeps_history_across_turns_and_honors_overrides() {
+        let mut input = RequestFuncInput {
+            messages: vec![
+                serde_json::json!({"role": "user", "content": "first"}),
+                serde_json::json!({"role": "assistant", "content": "안녕"}),
+                serde_json::json!({"role": "user", "content": "second"}),
+            ],
+            ..Default::default()
+        };
+        let history = input.messages.clone();
+        assert_eq!(
+            build_text_payload(&input)["messages"],
+            serde_json::json!(history)
+        );
+
+        let replacement = serde_json::json!([{"role": "user", "content": "override"}]);
+        input.extra_body = Some(serde_json::json!({"messages": replacement}));
+        assert_eq!(build_text_payload(&input)["messages"], replacement);
+        assert_eq!(input.messages, history);
+    }
 
     fn mm_input() -> RequestFuncInput {
         let frag: Arc<str> =

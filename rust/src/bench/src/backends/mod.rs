@@ -176,9 +176,9 @@ pub struct RequestFuncInput {
     pub extra_body: Option<serde_json::Value>,
     pub ignore_eos: bool,
     pub request_id: Option<String>,
-    /// Pre-built messages array for multi-turn conversations.
-    /// When set, the chat backend uses this instead of building from `prompt`.
-    pub messages: Option<serde_json::Value>,
+    /// The conversation history, including the current user message.
+    /// An empty history makes the chat backend build a message from `prompt`.
+    pub messages: Vec<serde_json::Value>,
     /// Pre-computed token IDs for this prompt.
     /// When set, the completions backend sends these directly via `prompt_token_ids`
     /// instead of the text `prompt`, skipping server-side tokenization.
@@ -269,7 +269,7 @@ impl Default for RequestFuncInput {
             extra_body: None,
             ignore_eos: false,
             request_id: None,
-            messages: None,
+            messages: Vec::new(),
             prompt_token_ids: None,
             multi_modal_content: None,
             chat_messages_json: None,

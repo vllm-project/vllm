@@ -701,7 +701,7 @@ async fn run_conversation(
             extra_body: turn_extra_body,
             ignore_eos,
             request_id: Some(format!("{}-turn{}", conversation.conversation_id, turn_idx)),
-            messages: Some(serde_json::json!(messages)),
+            messages,
             ..Default::default()
         };
 
@@ -717,6 +717,7 @@ async fn run_conversation(
         let request_instant = Instant::now();
         let result = backend.send_request(&input, client).await;
         drop(_permit);
+        messages = input.messages;
 
         let output = match result {
             Ok(mut o) => {
