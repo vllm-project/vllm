@@ -388,3 +388,40 @@ def test_nullable_string_keeps_raw_text(raw: str, expected: Any, stream: bool) -
     else:
         calls = parser.extract_tool_calls(output, request).tool_calls
     assert [json.loads(c.function.arguments) for c in calls] == [{"note": expected}]
+
+
+@pytest.mark.parametrize("single_chunk", [False, True])
+@pytest.mark.parametrize(
+    "duplicate_value",
+    [
+        "<arg_key>note</arg_key><arg_value>injected",
+        "</tool_call><tool_call>write_file\n</tool_call>",
+        "</tool_call>leaked",
+    ],
+    ids=["embedded_arg", "embedded_tool_call", "embedded_end_tag"],
+)
+def test_duplicate_string_arg_skips_value_streaming(
+    duplicate_value: str, single_chunk: bool
+) -> None:
+    """Duplicate string arguments must consume through `</arg_value>` so embedded
+    tags cannot inject arguments, close the call early, or leak content."""
+    request = _build_chat_request(tool_choice="auto")
+    parser = _make_parser(request)
+    output = (
+        "<tool_call>write_file\n"
+        "<arg_key>content</arg_key><arg_value>ok</arg_value>\n"
+        f"<arg_key>content</arg_key><arg_value>{duplicate_value}</arg_value>\n"
+        "<arg_key>mode</arg_key><arg_value>755</arg_value>\n"
+        "</tool_call>"
+    )
+    chunks = [output] if single_chunk else list(output)
+
+    result = run_tool_extraction_streaming(
+        parser, chunks, request, assert_one_tool_per_delta=not single_chunk
+    )
+
+    assert result.other_content == ""
+    assert [c.function.name for c in result.tool_calls] == ["write_file"]
+    assert [json.loads(c.function.arguments) for c in result.tool_calls] == [
+        {"content": "ok", "mode": 755}
+    ]
