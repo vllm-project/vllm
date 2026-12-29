@@ -310,12 +310,12 @@ The `LHBNC` and `BHLNC` rows apply only with the extensible KV cache off.
 | --- | --- | --- | --- |
 | `LBHNC` (the default) | Reload validated | Reload validated | Reload validated ([#74558](https://github.com/vllm-project/vllm/pull/74558)) |
 | `LBNHC` | Registration test only | Registration test only | Mapping test only |
-| `LHBNC` | Reload validated ([#69883](https://github.com/vllm-project/vllm/pull/69883)) | Registration test only | Not supported, except for MLA with its single KV head |
+| `LHBNC` | Reload validated ([#69883](https://github.com/vllm-project/vllm/pull/69883)) | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8198847282)) | Not supported, except for MLA with its single KV head |
 | `BLHNC` | Reload validated with HiSparse; otherwise registration test only | Registration test only | Mapping test only |
 | `BLNHC` | Registration test only | Registration test only | Reload run without an output check ([#77424](https://github.com/vllm-project/vllm/pull/77424#discussion_r5052433355)) |
 | `BHLNC` | Registration test only | Registration test only | Not supported, except for MLA with its single KV head |
 
-The `LHBNC` CPU result is from [#69883](https://github.com/vllm-project/vllm/pull/69883): Qwen3-4B on one H100 with `VLLM_KV_CACHE_LAYOUT=LHBNC`, `--no-enable-extensible-kv-cache` and the `TRITON_ATTN` backend (the attention backend must accept `LHBNC`). Tiered reload with `LHBNC` is not yet validated.
+The `LHBNC` CPU result is from [#69883](https://github.com/vllm-project/vllm/pull/69883): Qwen3-4B on one H100 with `VLLM_KV_CACHE_LAYOUT=LHBNC`, `--no-enable-extensible-kv-cache` and the `TRITON_ATTN` backend (the attention backend must accept `LHBNC`). The `LHBNC` Tiered (direct) result is from [a run on one RTX 5090](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8198847282) with the same settings: Qwen3-0.6B, Gemma-3-1B-it and OPT-125M, stored in an `fs` tier and read by a fresh engine.
 
 Mamba/SSM and hybrid models with `BLHNC`, `BLNHC` or `BHLNC` are not yet validated. [#74055](https://github.com/vllm-project/vllm/pull/74055) fixed the wrong block addresses that earlier store and restore checks found; the reload tests have not been repeated since. Layout support is tracked in [#63718](https://github.com/vllm-project/vllm/issues/63718).
 
