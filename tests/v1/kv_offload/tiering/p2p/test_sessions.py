@@ -3970,7 +3970,7 @@ class TestDispatchErrorHandling:
 
     @pytest.mark.parametrize(
         ("success", "length"),
-        [(True, 1), (False, -1), (False, 0), (False, 2), (False, 3)],
+        [(True, 1), (True, 0), (False, -1), (False, 2), (False, 3)],
     )
     def test_invalid_fetch_prefix_fails_the_load(self, success, length):
         session, conn, _ = _make_session()
@@ -3988,6 +3988,23 @@ class TestDispatchErrorHandling:
         assert session.poll().loads == []
         assert not session.alive
         assert session.close().failed_jobs == [7]
+
+    def test_zero_fetch_prefix_is_a_full_failure(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: False,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: 0,
+            }
+        )
+        (load,) = session.poll().loads
+        assert (load.job_id, load.success, load.successful_keys) == (7, False, None)
+        assert session.alive
 
     def test_internal_error_does_not_disconnect_once(self, monkeypatch):
         """A non-ValueError raised by a handler is treated as an internal

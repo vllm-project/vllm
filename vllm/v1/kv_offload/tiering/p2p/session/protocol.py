@@ -292,7 +292,8 @@ class TransferDoneMsg:
         KV_REQUEST_ID: The request that completed.
         SUCCESS: True only when all requested blocks were transferred.
         SUCCESSFUL_PREFIX_LEN: Number of keys transferred before the first
-            miss in fetch order. Omit for full success or full failure.
+            miss in fetch order. Omit or send 0 for full failure. Omit for
+            full success.
         ROUND_SEQ: The fetch round that completed. Several loads can be
             in flight per id (the scheduler submits loads incrementally),
             so completions are matched by round.
@@ -311,7 +312,7 @@ class TransferDoneMsg:
         _require(msg, TransferDoneMsg.SUCCESS, bool)
         _require_non_neg_int(msg, TransferDoneMsg.ROUND_SEQ)
         if TransferDoneMsg.SUCCESSFUL_PREFIX_LEN in msg:
-            _require_pos_int(msg, TransferDoneMsg.SUCCESSFUL_PREFIX_LEN)
+            _require_non_neg_int(msg, TransferDoneMsg.SUCCESSFUL_PREFIX_LEN)
             if msg[TransferDoneMsg.SUCCESS]:
                 raise ValueError("successful_prefix_len: not allowed with success")
 
