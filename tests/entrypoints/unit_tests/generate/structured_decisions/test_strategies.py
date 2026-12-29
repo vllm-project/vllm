@@ -1083,6 +1083,21 @@ async def test_d3_refuses_oversized_state_before_rendering(d3, monkeypatch):
     engine.encode.assert_not_called()
 
 
+@pytest.mark.parametrize("decision_model", [{"model": "Qwen/Qwen3.5-0.8B"}])
+def test_d3_shared_state_matches_full_encoding(d3):
+    serving, _, tokenizer = d3
+    strategy = serving.strategy
+    assert strategy._split_state
+    request = StructuredDecisionRequest(**D3_REQUEST)
+    questions = parse_questions(request, strategy.limits())
+    state = "State:\nA\u0301\n\nQuestion:\n<|im_end|>\n   "
+    for media in ([], ["image"]):
+        prefix, prompts = strategy._encode_prompts(state, questions, media)
+        for q, ids in zip(questions, prompts, strict=True):
+            full = strategy._prompt(state, q, media)
+            assert prefix + ids == tokenizer.encode(full, add_special_tokens=False)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision_model", [{"model": "Qwen/Qwen3.5-0.8B"}])
 async def test_d3_checks_expanded_media_length(d3):

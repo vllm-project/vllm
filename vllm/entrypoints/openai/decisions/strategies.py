@@ -1371,6 +1371,47 @@ class D3Strategy(ReadStrategy):
                     self.max_model_len, {"image": 1}
                 )
         self._max_image_tokens = bounds.get("image") if bounds else None
+        self._split_state = self._can_split_state(self.tokenizer)
+
+    @staticmethod
+    def _can_split_state(tokenizer: TokenizerLike) -> bool:
+        from tokenizers.models import BPE
+        from tokenizers.normalizers import NFC
+        from tokenizers.processors import ByteLevel
+        from transformers import Qwen3_5Tokenizer
+
+        from vllm.tokenizers.hf import (
+            ThreadSafeHFTokenizerMixin,
+            get_tokenizer_component_config,
+        )
+
+        # Qwen3.5 starts a new pre-token at "Question" after a newline.
+        if not isinstance(tokenizer, Qwen3_5Tokenizer):
+            return False
+        cls = type(tokenizer)
+        if isinstance(tokenizer, ThreadSafeHFTokenizerMixin):
+            cls = cls.__bases__[0]
+        if any(
+            getattr(cls, name) is not getattr(Qwen3_5Tokenizer, name)
+            for name in ("encode", "__call__", "_encode_plus")
+        ):
+            return False
+        backend = tokenizer.backend_tokenizer
+        standard = get_tokenizer_component_config(
+            Qwen3_5Tokenizer().backend_tokenizer.pre_tokenizer
+        )
+        return (
+            isinstance(backend.model, BPE)
+            and not backend.model.dropout
+            and isinstance(backend.normalizer, NFC)
+            and isinstance(backend.post_processor, ByteLevel)
+            and standard is not None
+            and get_tokenizer_component_config(backend.pre_tokenizer) == standard
+            and not any(
+                t.lstrip or t.rstrip or "\n" in t.content
+                for t in tokenizer.added_tokens_decoder.values()
+            )
+        )
 
     def limits(self) -> DecisionLimits:
         return DecisionLimits(
@@ -1451,8 +1492,11 @@ class D3Strategy(ReadStrategy):
         _check_text_length(self.tokenizer, state, self.max_model_len, error)
         prefix = ""
         prefix_ids: list[int] = []
+        shared = ""
+        shared_ids: list[int] = []
+        heading = "Question:\n"
         prompts = []
-        for q in questions:
+        for i, q in enumerate(questions):
             prompt = self._prompt(state, q, placeholders)
             if placeholders and not prefix:
                 # All questions share the prefix up to the last media placeholder.
@@ -1467,7 +1511,26 @@ class D3Strategy(ReadStrategy):
             tail = prompt[len(prefix) :]
             limit = self.max_model_len - len(prefix_ids)
             detail = f"question {q.id[:64]!r}: {error}"
-            prompts.append(_encode_bounded(self.tokenizer, tail, limit, detail))
+            if i == 0 and len(questions) > 1 and self._split_state:
+                marker = f"State:\n{state}\n\n"
+                start = tail.find(marker + heading)
+                if start >= 0:
+                    shared = tail[: start + len(marker)]
+                    shared_ids = _encode_bounded(self.tokenizer, shared, limit, detail)
+            remaining = limit - len(shared_ids)
+            max_chars = remaining * self.tokenizer.max_chars_per_token
+            if (
+                shared
+                and tail.startswith(shared)
+                and tail.startswith(heading, len(shared))
+                and len(tail) - len(shared) <= max_chars
+            ):
+                ids = _encode_bounded(
+                    self.tokenizer, tail[len(shared) :], remaining, detail
+                )
+                prompts.append(shared_ids + ids)
+            else:
+                prompts.append(_encode_bounded(self.tokenizer, tail, limit, detail))
         return prefix_ids, prompts
 
     async def _render_media(
