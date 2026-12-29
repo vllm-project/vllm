@@ -7,9 +7,20 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.quantization.utils import (
+    CT_MXFP4,
+    CT_NVFP4,
+    MODELOPT_NVFP4,
+    SIZE,
+    build_moe_layer,
+    cold_start,
+    ct_config,
+    fill_weights,
+    kernel_tensors,
+    same_bytes,
+)
 from vllm.config.model import ModelConfig
 from vllm.distributed.localization import LocalizedResources
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -35,8 +46,6 @@ from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
     finish_direct_reload,
 )
-from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
-from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoEConfig,
@@ -49,24 +58,6 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="NVFP4/MXFP8 cases select the converted kernels on SM100.",
 )
-
-SIZE = 512
-
-
-def _load(layer: torch.nn.Module, names: list[str] | None = None) -> None:
-    """Stand in for the weight loader: materialize and fill with finite values."""
-    for name, param in list(layer.named_parameters(recurse=False)):
-        if names is not None and name not in names:
-            continue
-        if param.is_meta:
-            param = materialize_meta_tensor(param)
-            setattr(layer, name, param)
-        if param.dtype == torch.uint8:  # packed FP4 values or E8M0 scales
-            param.data.copy_(torch.randint(120, 130, param.shape))
-        elif param.dtype.is_floating_point:
-            param.data.copy_(torch.rand(param.shape) + 0.5)
-        elif param.dtype in (torch.int8, torch.int32):  # INT8 or packed INT4
-            param.data.copy_(torch.randint(-8, 8, param.shape))
 
 
 def _nbytes(param: torch.Tensor) -> int:
@@ -112,22 +103,8 @@ def _online_linear():
     return layer, method
 
 
-def _moe(quant_config: QuantizationConfig | None, **kwargs):
-    layer = FusedMoEFactory(
-        num_experts=8,
-        top_k=2,
-        hidden_size=SIZE,
-        intermediate_size=SIZE,
-        params_dtype=torch.bfloat16,
-        quant_config=quant_config,
-        prefix="model.layers.0.mlp.experts",
-        **kwargs,
-    ).routed_experts
-    return layer, layer.quant_method
-
-
 def _online_moe():
-    layer, _ = _moe(None)
+    layer, _ = build_moe_layer(None)
     method = Mxfp4OnlineMoEMethod(moe=layer.moe_config)
     method.create_weights(
         layer=layer,
@@ -139,20 +116,6 @@ def _online_moe():
     )
     return layer, method
 
-
-def _ct(fmt: str, group: str, group_size: int, input_activations: bool):
-    args = dict(num_bits=4, type="float", strategy=group, group_size=group_size)
-    args |= dict(symmetric=True, dynamic=False)
-    acts = args | dict(dynamic="local") if input_activations else None
-    group_0 = dict(targets=["Linear"], weights=args, input_activations=acts)
-    return CompressedTensorsConfig.from_config(
-        dict(format=fmt, config_groups=dict(group_0=group_0), ignore=[])
-    )
-
-
-NVFP4 = dict(is_checkpoint_nvfp4_serialized=True, kv_cache_quant_algo=None)
-CT_NVFP4 = ("nvfp4-pack-quantized", "tensor_group", 16, True)
-CT_MXFP4 = ("mxfp4-pack-quantized", "group", 32, False)
 
 CASES: list[Callable] = [
     lambda: _linear(Fp8Config(weight_block_size=[128, 128])),
@@ -168,18 +131,18 @@ CASES: list[Callable] = [
     ),
     lambda: _linear(ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})),
     # The consumed per-tensor scales stay registered with their data.
-    lambda: _linear(ModelOptNvFp4Config(**NVFP4, exclude_modules=[])),
+    lambda: _linear(ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[])),
     # The packed weights are also registered under their runtime names.
-    lambda: _linear(_ct(*CT_NVFP4)),
-    lambda: _linear(_ct(*CT_MXFP4)),
+    lambda: _linear(ct_config(*CT_NVFP4)),
+    lambda: _linear(ct_config(*CT_MXFP4)),
     _online_linear,
-    lambda: _moe(None),
-    lambda: _moe(Fp8Config(weight_block_size=[128, 128])),
-    lambda: _moe(ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})),
-    lambda: _moe(ModelOptNvFp4Config(**NVFP4, exclude_modules=[])),
-    lambda: _moe(_ct(*CT_NVFP4)),
-    lambda: _moe(_ct(*CT_MXFP4)),
-    lambda: _moe(Mxfp4Config()),
+    lambda: build_moe_layer(None),
+    lambda: build_moe_layer(Fp8Config(weight_block_size=[128, 128])),
+    lambda: build_moe_layer(ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})),
+    lambda: build_moe_layer(ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[])),
+    lambda: build_moe_layer(ct_config(*CT_NVFP4)),
+    lambda: build_moe_layer(ct_config(*CT_MXFP4)),
+    lambda: build_moe_layer(Mxfp4Config()),
     _online_moe,
 ]
 IDS = [
@@ -205,7 +168,7 @@ def _check_keeps_param_objects(build: Callable, vllm_config) -> None:
     vllm_config.model_config = ModelConfig()
     with torch.device("cuda"):
         layer, method = build()
-        _load(layer)
+        fill_weights(layer)
         before = {
             name: (param, set(param.__dict__), _dims(param), _nbytes(param))
             for name, param in layer.named_parameters(recurse=False)
@@ -239,11 +202,12 @@ def test_process_weights_after_loading_keeps_param_objects(
 
 FORCED_CASES: list[Callable] = [
     lambda: _linear(
-        ModelOptNvFp4Config(**NVFP4, exclude_modules=[]), params_dtype=torch.bfloat16
+        ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[]),
+        params_dtype=torch.bfloat16,
     ),
-    lambda: _linear(_ct(*CT_NVFP4), params_dtype=torch.bfloat16),
-    lambda: _moe(ModelOptNvFp4Config(**NVFP4, exclude_modules=[])),
-    lambda: _moe(_ct(*CT_NVFP4)),
+    lambda: _linear(ct_config(*CT_NVFP4), params_dtype=torch.bfloat16),
+    lambda: build_moe_layer(ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[])),
+    lambda: build_moe_layer(ct_config(*CT_NVFP4)),
 ]
 FORCED_IDS = [
     "modelopt-nvfp4-linear",
@@ -264,43 +228,6 @@ def test_forced_backend_keeps_param_objects(
     default_vllm_config.kernel_config.linear_backend = backend
     default_vllm_config.kernel_config.moe_backend = backend
     _check_keeps_param_objects(build, default_vllm_config)
-
-
-def _kernel_tensors(layer: torch.nn.Module, method) -> dict[str, torch.Tensor]:
-    """The tensors the kernel reads: the layer's and, for MoE, the experts
-    object's and the quant config's."""
-    holders: dict[str, object] = {"layer": layer}
-    if isinstance(layer, RoutedExperts):
-        config = method.moe_quant_config
-        holders["experts"] = method.moe_kernel.fused_experts
-        holders |= {
-            f"config.{q}": getattr(config, q) for q in ("_a1", "_a2", "_w1", "_w2")
-        }
-    tensors = {f"layer.{n}": p for n, p in layer.named_parameters()}
-    for holder_name, holder in holders.items():
-        for attr, value in vars(holder).items():
-            if isinstance(value, torch.Tensor) and value.numel():
-                tensors[f"{holder_name}.{attr}"] = value
-    return tensors
-
-
-def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a.shape == b.shape and torch.equal(
-        a.reshape(-1).contiguous().view(torch.uint8),
-        b.reshape(-1).contiguous().view(torch.uint8),
-    )
-
-
-def _cold_start(build: Callable, vllm_config, seed: int):
-    # a second layer under the same name replaces the first one's registration
-    vllm_config.compilation_config.static_forward_context.clear()
-    with torch.device("cuda"):
-        layer, method = build()
-    names = [n for n, _ in layer.named_parameters(recurse=False)]
-    torch.manual_seed(seed)
-    _load(layer)
-    process_weights_after_loading(layer, vllm_config.model_config, torch.device("cuda"))
-    return layer, method, names
 
 
 def _ct_int(
@@ -342,58 +269,65 @@ NEMOTRON_SHORTCUT = dict(
 )
 RELOAD_CASES = [
     pytest.param(
-        lambda: _moe(Mxfp4Config(), **CLAMPED_RELU2),
+        lambda: build_moe_layer(Mxfp4Config(), **CLAMPED_RELU2),
         "flashinfer_cutedsl",
         id="mxfp4-cutedsl",
     ),
     pytest.param(
-        lambda: _moe(
-            ModelOptNvFp4Config(**NVFP4, exclude_modules=[]), **NEMOTRON_SHORTCUT
+        lambda: build_moe_layer(
+            ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[]),
+            **NEMOTRON_SHORTCUT,
         ),
         "flashinfer_cutedsl",
         id="nemotron-shortcut-nvfp4-cutedsl",
     ),
     pytest.param(
-        lambda: _moe(Mxfp4Config(), **GPT_OSS_SWIGLU),
+        lambda: build_moe_layer(Mxfp4Config(), **GPT_OSS_SWIGLU),
         "flashinfer_trtllm",
         id="mxfp4-trtllm",
     ),
     pytest.param(
-        lambda: _moe(Mxfp4Config(), has_bias=True, **GPT_OSS_SWIGLU),
+        lambda: build_moe_layer(Mxfp4Config(), has_bias=True, **GPT_OSS_SWIGLU),
         "marlin",
         id="mxfp4-marlin",
     ),
     pytest.param(
-        lambda: _moe(_ct(*CT_NVFP4)),
+        lambda: build_moe_layer(ct_config(*CT_NVFP4)),
         "flashinfer_cutedsl",
         id="ct-nvfp4-cutedsl",
     ),
     pytest.param(
-        lambda: _moe(ModelOptNvFp4Config(**NVFP4, exclude_modules=[])),
+        lambda: build_moe_layer(
+            ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[])
+        ),
         "flashinfer_trtllm",
         id="modelopt-nvfp4-trtllm",
     ),
     pytest.param(
-        lambda: _moe(ModelOptNvFp4Config(**NVFP4, exclude_modules=[])),
+        lambda: build_moe_layer(
+            ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[])
+        ),
         "flashinfer_cutlass",
         id="modelopt-nvfp4-cutlass",
     ),
     pytest.param(
-        lambda: _moe(Fp8Config(activation_scheme="static")),
+        lambda: build_moe_layer(Fp8Config(activation_scheme="static")),
         "flashinfer_cutlass",
         id="fp8-static-cutlass",
     ),
     pytest.param(
-        lambda: _moe(Fp8Config(activation_scheme="static")),
+        lambda: build_moe_layer(Fp8Config(activation_scheme="static")),
         "flashinfer_trtllm",
         id="fp8-static-trtllm",
     ),
     pytest.param(
-        lambda: _moe(Fp8Config(weight_block_size=[128, 128])),
+        lambda: build_moe_layer(Fp8Config(weight_block_size=[128, 128])),
         "flashinfer_trtllm",
         id="fp8-block-trtllm",
     ),
-    pytest.param(lambda: _moe(_ct_int(W4_GROUP)), "marlin", id="ct-w4a16-marlin"),
+    pytest.param(
+        lambda: build_moe_layer(_ct_int(W4_GROUP)), "marlin", id="ct-w4a16-marlin"
+    ),
     pytest.param(
         lambda: _linear(GPTQ, params_dtype=torch.bfloat16),
         "marlin",
@@ -442,22 +376,22 @@ def test_direct_reload_keeps_kernel_tensor_addresses(
     default_vllm_config.model_config = ModelConfig()
     default_vllm_config.kernel_config.moe_backend = backend
     default_vllm_config.kernel_config.linear_backend = backend
-    layer, method, names = _cold_start(build, default_vllm_config, seed=0)
+    layer, method, names = cold_start(build, default_vllm_config, seed=0)
     # detached: a parameter rebound to new storage must not follow it
-    cold = {n: t.detach() for n, t in _kernel_tensors(layer, method).items()}
+    cold = {n: t.detach() for n, t in kernel_tensors(layer, method).items()}
 
     begin_direct_reload(layer)
     torch.manual_seed(1)
-    _load(layer, names)
+    fill_weights(layer, names)
     finish_direct_reload(layer, default_vllm_config.model_config, torch.device("cuda"))
-    reloaded = _kernel_tensors(layer, method)
+    reloaded = kernel_tensors(layer, method)
     assert {n: t.data_ptr() for n, t in reloaded.items()} == {
         n: t.data_ptr() for n, t in cold.items()
     }
 
-    fresh = _kernel_tensors(*_cold_start(build, default_vllm_config, seed=1)[:2])
+    fresh = kernel_tensors(*cold_start(build, default_vllm_config, seed=1)[:2])
     # bytes: random FP8/E8M0 payloads include NaN encodings
-    assert [n for n in reloaded if not _same_bytes(reloaded[n], fresh[n])] == []
+    assert [n for n in reloaded if not same_bytes(reloaded[n], fresh[n])] == []
 
 
 def test_localized_nvfp4_shards_refilled_in_place():
@@ -509,7 +443,7 @@ def test_marlin_bias_keeps_its_address(default_vllm_config, dist_init) -> None:
     )
     with torch.device("cuda"):
         layer = ReplicatedLinear(SIZE, SIZE, bias=True, quant_config=gptq)
-        _load(layer)
+        fill_weights(layer)
         ptr = layer.bias.data_ptr()
         layer.quant_method.process_weights_after_loading(layer)
     assert layer.bias.data_ptr() == ptr

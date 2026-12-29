@@ -1727,6 +1727,8 @@ steps:
   - vllm/model_executor/layers/mamba/
   - vllm/model_executor/models/gemma4.py
   - vllm/model_executor/models/gemma4_mm.py
+  - vllm/model_executor/models/qwen3_moe.py
+  - vllm/model_executor/warmup/deep_gemm_warmup.py
   - vllm/models/nemotron_h/
   - tests/evals/gsm8k/
   working_dir: "/vllm-workspace/"

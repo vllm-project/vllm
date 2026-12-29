@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import regex as re
@@ -20,8 +21,15 @@ from vllm.config.quantization import (
     QuantSpec,
     resolve_quantization_config,
 )
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.platforms import current_platform
 
 
@@ -185,3 +193,91 @@ def _test_online_quant_peak_mem_impl(
     assert peak_memory_gib < expected_peak_memory_gib, (
         f"{peak_memory_gib=} higher than {expected_peak_memory_gib}"
     )
+
+
+SIZE = 512  # of the layers below
+
+
+def fill_weights(layer: torch.nn.Module, names: list[str] | None = None) -> None:
+    """Stand in for the weight loader: materialize and fill with finite values."""
+    for name, param in list(layer.named_parameters(recurse=False)):
+        if names is not None and name not in names:
+            continue
+        if param.is_meta:
+            param = materialize_meta_tensor(param)
+            setattr(layer, name, param)
+        if param.dtype == torch.uint8:  # packed FP4 values or E8M0 scales
+            param.data.copy_(torch.randint(120, 130, param.shape))
+        elif param.dtype.is_floating_point:
+            param.data.copy_(torch.rand(param.shape) + 0.5)
+        elif param.dtype in (torch.int8, torch.int32):  # INT8 or packed INT4
+            param.data.copy_(torch.randint(-8, 8, param.shape))
+
+
+def build_moe_layer(quant_config: QuantizationConfig | None, **kwargs):
+    """A small MoE layer and its quant method, as a model builds them."""
+    layer = FusedMoEFactory(
+        num_experts=8,
+        top_k=2,
+        hidden_size=SIZE,
+        intermediate_size=SIZE,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_config,
+        prefix="model.layers.0.mlp.experts",
+        **kwargs,
+    ).routed_experts
+    return layer, layer.quant_method
+
+
+def ct_config(fmt: str, group: str, group_size: int, input_activations: bool):
+    """A compressed-tensors config for 4-bit float weights, and inputs if asked."""
+    args = dict(num_bits=4, type="float", strategy=group, group_size=group_size)
+    args |= dict(symmetric=True, dynamic=False)
+    acts = args | dict(dynamic="local") if input_activations else None
+    group_0 = dict(targets=["Linear"], weights=args, input_activations=acts)
+    return CompressedTensorsConfig.from_config(
+        dict(format=fmt, config_groups=dict(group_0=group_0), ignore=[])
+    )
+
+
+MODELOPT_NVFP4 = dict(is_checkpoint_nvfp4_serialized=True, kv_cache_quant_algo=None)
+CT_NVFP4 = ("nvfp4-pack-quantized", "tensor_group", 16, True)
+CT_MXFP4 = ("mxfp4-pack-quantized", "group", 32, False)
+
+
+def kernel_tensors(layer: torch.nn.Module, method) -> dict[str, torch.Tensor]:
+    """The tensors the kernel reads: the layer's and, for MoE, the experts
+    object's and the quant config's."""
+    holders: dict[str, object] = {"layer": layer}
+    if isinstance(layer, RoutedExperts):
+        config = method.moe_quant_config
+        holders["experts"] = method.moe_kernel.fused_experts
+        holders |= {
+            f"config.{q}": getattr(config, q) for q in ("_a1", "_a2", "_w1", "_w2")
+        }
+    tensors = {f"layer.{n}": p for n, p in layer.named_parameters()}
+    for holder_name, holder in holders.items():
+        for attr, value in vars(holder).items():
+            if isinstance(value, torch.Tensor) and value.numel():
+                tensors[f"{holder_name}.{attr}"] = value
+    return tensors
+
+
+def same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.shape == b.shape and torch.equal(
+        a.reshape(-1).contiguous().view(torch.uint8),
+        b.reshape(-1).contiguous().view(torch.uint8),
+    )
+
+
+def cold_start(build: Callable, vllm_config, seed: int):
+    """Build, fill and post-process a layer, as a server start does."""
+    # a second layer under the same name replaces the first one's registration
+    vllm_config.compilation_config.static_forward_context.clear()
+    with torch.device("cuda"):
+        layer, method = build()
+    names = [n for n, _ in layer.named_parameters(recurse=False)]
+    torch.manual_seed(seed)
+    fill_weights(layer)
+    process_weights_after_loading(layer, vllm_config.model_config, torch.device("cuda"))
+    return layer, method, names

@@ -32,7 +32,16 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.config_utils import create_test_model_config
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.kernels.utils import torch_moe
-from tests.utils import large_gpu_mark
+from tests.quantization.utils import (
+    CT_NVFP4,
+    MODELOPT_NVFP4,
+    build_moe_layer,
+    cold_start,
+    ct_config,
+    fill_weights,
+    kernel_tensors,
+    same_bytes,
+)
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -353,19 +362,6 @@ def test_flashinfer_b12x_moe_relu2(
         )
 
 
-def _rebuild_moe_quant_configs(worker) -> int:
-    """Build every MoE layer's quant config again, as the DeepGEMM warmup does
-    when DeepGEMM is usable."""
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
-
-    layers = [
-        m for m in worker.model_runner.model.modules() if isinstance(m, RoutedExperts)
-    ]
-    for layer in layers:
-        layer.quant_method.get_fused_moe_quant_config(layer)
-    return len(layers)
-
-
 @pytest.mark.parametrize(
     "checkpoint", ["modelopt", "compressed-tensors", "compressed-tensors-w4a16"]
 )
@@ -375,16 +371,6 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     """The FC2 input scale is 1.0, a quant config rebuild after loading changes
     no tensor the kernel reads, and the scale keeps its tensor when the experts
     object is rebuilt (#67914)."""
-    from tests.quantization.test_keep_param_objects import (
-        CT_NVFP4,
-        NVFP4,
-        _cold_start,
-        _ct,
-        _kernel_tensors,
-        _load,
-        _moe,
-        _same_bytes,
-    )
     from vllm.model_executor.model_loader.reload.direct import (
         begin_direct_reload,
         finish_direct_reload,
@@ -394,20 +380,20 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     default_vllm_config.model_config = create_test_model_config()
     default_vllm_config.kernel_config.moe_backend = "flashinfer_b12x"
     quant_config = {
-        "modelopt": lambda: ModelOptNvFp4Config(**NVFP4, exclude_modules=[]),
-        "compressed-tensors": lambda: _ct(*CT_NVFP4),
-        "compressed-tensors-w4a16": lambda: _ct(*CT_NVFP4[:3], False),
+        "modelopt": lambda: ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[]),
+        "compressed-tensors": lambda: ct_config(*CT_NVFP4),
+        "compressed-tensors-w4a16": lambda: ct_config(*CT_NVFP4[:3], False),
     }[checkpoint]
-    layer, method, names = _cold_start(
-        lambda: _moe(quant_config()), default_vllm_config, seed=0
+    layer, method, names = cold_start(
+        lambda: build_moe_layer(quant_config()), default_vllm_config, seed=0
     )
     experts = method.moe_kernel.fused_experts
     assert isinstance(experts, FlashInferB12xExperts)
 
-    read = {n: t.clone() for n, t in _kernel_tensors(layer, method).items()}
+    read = {n: t.clone() for n, t in kernel_tensors(layer, method).items()}
     method.get_fused_moe_quant_config(layer)  # as the DeepGEMM warmup does
-    rebuilt = _kernel_tensors(layer, method)
-    assert [n for n in read if not _same_bytes(rebuilt[n], read[n])] == []
+    rebuilt = kernel_tensors(layer, method)
+    assert [n for n in read if not same_bytes(rebuilt[n], read[n])] == []
 
     kept = {n: getattr(experts, n) for n in experts.kept_constants}
     ptrs = {n: t.data_ptr() for n, t in kept.items()}
@@ -415,7 +401,7 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
     begin_direct_reload(layer)
-    _load(layer, names)
+    fill_weights(layer, names)
     finish_direct_reload(layer, default_vllm_config.model_config, torch.device("cuda"))
     reloaded = method.moe_kernel.fused_experts
     assert reloaded is not experts
@@ -423,26 +409,6 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
         assert getattr(reloaded, n) is t, n
         assert t.data_ptr() == ptrs[n], n
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
-
-
-@large_gpu_mark(min_gb=40)
-def test_flashinfer_b12x_serves_static_nvfp4_checkpoint(
-    vllm_runner, monkeypatch
-) -> None:
-    """A static-quant NVFP4 checkpoint on b12x still completes a prompt after
-    its quant configs are built again (#67914)."""
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    with vllm_runner(
-        "nvidia/Qwen3-30B-A3B-NVFP4",
-        max_model_len=1024,
-        kv_cache_memory_bytes=512 << 20,
-        # Unified-memory GPUs cannot provide the default utilization at startup.
-        gpu_memory_utilization=0.5,
-        kernel_config={"enable_jit_warmup": False, "moe_backend": "flashinfer_b12x"},
-    ) as llm:
-        assert all(llm.collective_rpc(_rebuild_moe_quant_configs))
-        outputs = llm.generate_greedy(["The capital of France is"], max_tokens=8)
-    assert "Paris" in outputs[0][1]
 
 
 if __name__ == "__main__":

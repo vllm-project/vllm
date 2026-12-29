@@ -1,0 +1,14 @@
+# flashinfer_b12x with DeepGEMM usable: the DeepGEMM warmup rebuilds the MoE
+# quant configs after loading, and the kernel must still get an FC2 input scale
+# of 1.0 instead of the calibrated one.
+model_name: "nvidia/Qwen3-30B-A3B-NVFP4"
+accuracy_threshold: 0.89
+tolerance: 0.03
+num_questions: 1319
+num_fewshot: 5
+request_timeout_seconds: 1800
+server_args: >-
+  --enforce-eager
+  --max-model-len 4096
+  --gpu-memory-utilization 0.6
+  --moe-backend flashinfer_b12x
