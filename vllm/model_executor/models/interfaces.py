@@ -1494,6 +1494,12 @@ class SupportsTranscription(Protocol):
             )
 
     @classmethod
+    def get_default_language(cls, model_config: "ModelConfig") -> str | None:
+        """Return a fixed ISO 639-1 language code for single-language
+        checkpoints, or `None` for multilingual models."""
+        return None
+
+    @classmethod
     def validate_transcript_mode(
         cls, transcript_mode: str | None, model_config: "ModelConfig"
     ) -> str | None:

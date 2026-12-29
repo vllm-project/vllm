@@ -5,6 +5,7 @@ import enum
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
+from functools import lru_cache
 from typing import Annotated
 
 import numpy as np
@@ -64,6 +65,7 @@ from vllm.multimodal.processing import (
 from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.renderers import TokenizeParams
 from vllm.tokenizers import TokenizerLike
+from vllm.transformers_utils.config import try_get_generation_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.jsontree import json_map_leaves
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -808,6 +810,34 @@ class WhisperMultiModalProcessor(EncDecMultiModalProcessor[WhisperProcessingInfo
         ]
 
 
+# OpenAI Whisper uses 51,864 tokens for English-only checkpoints (*.en) and
+# >= 51,865 tokens for multilingual checkpoints (51,865 in v1/v2, 51,866 in v3).
+_WHISPER_MULTILINGUAL_MIN_VOCAB_SIZE = 51865
+
+
+@lru_cache(maxsize=16)
+def _get_generation_config_is_multilingual(
+    model: str,
+    trust_remote_code: bool,
+    revision: str | None,
+    code_revision: str | None,
+    config_format: str,
+    hf_token: bool | str | None,
+) -> bool | None:
+    gen_config = try_get_generation_config(
+        model,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
+        code_revision=code_revision,
+        config_format=config_format,
+        hf_token=hf_token,
+    )
+    if gen_config is None:
+        return None
+    is_multilingual = gen_config.to_diff_dict().get("is_multilingual")
+    return is_multilingual if isinstance(is_multilingual, bool) else None
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     WhisperMultiModalProcessor,
     info=WhisperProcessingInfo,
@@ -864,6 +894,39 @@ class WhisperForConditionalGeneration(
         return super().validate_language(language)
 
     @classmethod
+    def _is_english_only(cls, model_config: ModelConfig) -> bool:
+        sources: list[tuple[str, str | None]] = []
+        if model_config.generation_config not in {"auto", "vllm"}:
+            sources.append((model_config.generation_config, None))
+        sources.append(
+            (
+                model_config.hf_config_path or model_config.model,
+                model_config._hf_config_revision or model_config.revision,
+            )
+        )
+        for source, revision in sources:
+            is_multilingual = _get_generation_config_is_multilingual(
+                source,
+                trust_remote_code=model_config.trust_remote_code,
+                revision=revision,
+                code_revision=model_config.code_revision,
+                config_format=model_config.config_format,
+                hf_token=model_config.hf_token,
+            )
+            if is_multilingual is not None:
+                return not is_multilingual
+
+        vocab_size = getattr(model_config.hf_config, "vocab_size", None)
+        return (
+            isinstance(vocab_size, int)
+            and vocab_size < _WHISPER_MULTILINGUAL_MIN_VOCAB_SIZE
+        )
+
+    @classmethod
+    def get_default_language(cls, model_config: ModelConfig) -> str | None:
+        return "en" if cls._is_english_only(model_config) else None
+
+    @classmethod
     def get_generation_prompt(
         cls,
         stt_params: SpeechToTextParams,
@@ -873,15 +936,29 @@ class WhisperForConditionalGeneration(
         language = stt_params.language
         task_type = stt_params.task_type
         request_prompt = stt_params.request_prompt.strip()
+        prefix = f"<|startofprev|> {request_prompt}" if request_prompt else ""
 
-        if language is None:
-            raise ValueError(
-                "Language must be specified when creating the Whisper prompt"
+        if cls._is_english_only(stt_params.model_config):
+            if task_type != "transcribe":
+                raise ValueError(
+                    "English-only Whisper models only support transcription, "
+                    f"got task_type={task_type!r}."
+                )
+            if language is not None and language != "en":
+                raise ValueError(
+                    "English-only Whisper models only support language='en', "
+                    f"got language={language!r}."
+                )
+            decoder_text = f"{prefix}<|startoftranscript|><|notimestamps|>"
+        else:
+            if language is None:
+                raise ValueError(
+                    "Language must be specified when creating the Whisper prompt"
+                )
+            decoder_text = (
+                f"{prefix}<|startoftranscript|>"
+                f"<|{language}|><|{task_type}|><|notimestamps|>"
             )
-
-        decoder_text = (
-            f"<|startofprev|> {request_prompt}" if request_prompt else ""
-        ) + f"<|startoftranscript|><|{language}|><|{task_type}|><|notimestamps|>"
 
         return ExplicitEncoderDecoderPrompt(
             encoder_prompt=TextPrompt(
@@ -901,11 +978,15 @@ class WhisperForConditionalGeneration(
         Used with `SamplingParams.allowed_token_ids` to constrain
         language detection to only produce valid language tokens.
         """
+        unk_token_id = getattr(tokenizer, "unk_token_id", None)
         token_ids = [
-            tokenizer.convert_tokens_to_ids(f"<|{lang_code}|>")
+            token_id
             for lang_code in cls.supported_languages
+            if (token_id := tokenizer.convert_tokens_to_ids(f"<|{lang_code}|>"))
+            is not None
+            and token_id != unk_token_id
         ]
-        return token_ids
+        return list(dict.fromkeys(token_ids))
 
     @classmethod
     def get_language_detection_prompt(
@@ -937,14 +1018,27 @@ class WhisperForConditionalGeneration(
         Decodes the first token ID and extracts the language code from the
         `<|xx|>` format. Expects a valid language token from constrained generation.
         """
+        if not token_ids:
+            raise ValueError(
+                "Language detection returned no tokens; "
+                "expected a Whisper language token."
+            )
         decoded = tokenizer.decode(
             [token_ids[0]],
             skip_special_tokens=False,
         )
         # Whisper language tokens have the form <|xx|>
-        assert decoded.startswith("<|") and decoded.endswith("|>")
+        if not (decoded.startswith("<|") and decoded.endswith("|>")):
+            raise ValueError(
+                f"Unexpected token {decoded!r} from Whisper language detection; "
+                "expected a <|lang|> special token."
+            )
         lang_code = decoded[2:-2]
-        assert lang_code in cls.supported_languages
+        if lang_code not in cls.supported_languages:
+            raise ValueError(
+                f"Unsupported language code {lang_code!r} from Whisper "
+                "language detection."
+            )
         return lang_code
 
     @classmethod

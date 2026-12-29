@@ -241,6 +241,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         allowed_token_ids = self.model_cls.get_language_token_ids(
             self.tokenizer,
         )
+        if allowed_token_ids is not None and not allowed_token_ids:
+            raise ValueError(
+                "Model tokenizer does not define any supported language tokens "
+                "for automatic language detection. Pass `language` explicitly."
+            )
         sampling_params = SamplingParams(
             max_tokens=1,
             temperature=0.0,
@@ -307,16 +312,23 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 chunk_start_offsets[-1] + chunk.shape[-1] / self.asr_config.sample_rate
             )
 
-        if request.language is None and getattr(
-            self.model_cls, "supports_explicit_language_detection", False
-        ):
-            # Auto-detect language from the first chunk.
-            request.language = await self._detect_language(
-                chunks[0],
-                f"{request_id}-lang_detect",
-                data_parallel_rank=data_parallel_rank,
-                priority=priority,
+        if request.language is None:
+            get_default_language = getattr(self.model_cls, "get_default_language", None)
+            default_language = (
+                get_default_language(self.model_config)
+                if callable(get_default_language)
+                else None
             )
+            if isinstance(default_language, str):
+                request.language = default_language
+            elif getattr(self.model_cls, "supports_explicit_language_detection", False):
+                # Auto-detect language from the first chunk.
+                request.language = await self._detect_language(
+                    chunks[0],
+                    f"{request_id}-lang_detect",
+                    data_parallel_rank=data_parallel_rank,
+                    priority=priority,
+                )
 
         parsed_prompts: list[DictPrompt] = []
         for chunk in chunks:
