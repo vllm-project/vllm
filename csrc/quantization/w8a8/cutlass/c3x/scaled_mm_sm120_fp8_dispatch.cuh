@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+
+#include <cuda_runtime_api.h>
 #include <torch/headeronly/util/shim_utils.h>
 
 #include "scaled_mm.cuh"
@@ -179,6 +182,27 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
       out, a, b, std::forward<EpilogueArgs>(args)...);
 }
 
+inline int sm120_fp8_get_sm_count(int device) {
+  constexpr int kMaxDevices = 64;
+  static std::atomic<int> cache[kMaxDevices] = {};
+  if (device >= 0 && device < kMaxDevices) {
+    int sms = cache[device].load(std::memory_order_relaxed);
+    if (sms > 0) {
+      return sms;
+    }
+  }
+  int sms = 0;
+  cudaError_t const err =
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  STD_TORCH_CHECK(err == cudaSuccess,
+                  "Failed to query cudaDevAttrMultiProcessorCount: ",
+                  cudaGetErrorString(err));
+  if (device >= 0 && device < kMaxDevices) {
+    cache[device].store(sms, std::memory_order_relaxed);
+  }
+  return sms;
+}
+
 template <typename Config, typename RefConfig>
 consteval void assert_sm120_fp8_batch_invariant_config() {
   using GemmKernel = typename Config::Cutlass3xGemm::GemmKernel;
@@ -225,7 +249,6 @@ inline void cutlass_gemm_sm120_fp8_batch_invariant_dispatch(
   assert_sm120_fp8_batch_invariant_config<ConfigM16, ConfigDefault>();
 
   int const M = a.size(0);
-  int64_t const N = b.size(1);
   if (M <= 16) {
     return cutlass_gemm_caller<typename ConfigM16::Cutlass3xGemm>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
@@ -234,9 +257,18 @@ inline void cutlass_gemm_sm120_fp8_batch_invariant_dispatch(
     return cutlass_gemm_caller<typename ConfigM32::Cutlass3xGemm>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
+  if (M <= 256) {
+    return cutlass_gemm_caller<typename ConfigM64::Cutlass3xGemm>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  int const sms = sm120_fp8_get_sm_count(a.get_device());
+  int64_t const N = b.size(1);
+  int64_t const tiles_128 = ((int64_t{M} + 127) / 128) * ((N + 127) / 128);
   // 128x128 Cooperative fits only 2 mainloop stages in SM120 SMEM (vs 5 stages
-  // for 64x64 Pingpong), so keep M64 until M*N produces enough 128x128 tiles.
-  if (M <= 256 || int64_t{M} * N <= int64_t{1024} * 6144) {
+  // for 64x64 Pingpong). Keep M64 when 128x128 tiles fill < 2/3 of an SM wave,
+  // or for medium M*N shapes on <=40-SM GPUs (e.g. 36-SM GB206).
+  if (3 * tiles_128 < 2 * int64_t{sms} ||
+      (sms <= 40 && int64_t{M} * N <= int64_t{1024} * 6144)) {
     return cutlass_gemm_caller<typename ConfigM64::Cutlass3xGemm>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }

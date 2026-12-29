@@ -344,7 +344,7 @@ def test_cutlass_fp8_scaled_mm_cross_bucket_and_bias_batch_invariant(
     bias = torch.randn(n, device="cuda", dtype=out_dtype) if with_bias else None
 
     ref = ops.cutlass_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
-    for m in (1, 16, 17, 32, 33, 64, 128, 256, 512, 1024, 1536):
+    for m in (1, 16, 17, 32, 33, 64, 128, 256, 257, 512, 1024, 1536):
         sub = ops.cutlass_scaled_mm(a[:m], b, scale_a[:m], scale_b, out_dtype, bias)
         assert torch.equal(sub, ref[:m]), (
             f"FP8 scaled_mm row mismatch at M={m} vs M={max_m} "
