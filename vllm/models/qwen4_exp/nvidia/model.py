@@ -1107,8 +1107,8 @@ class Qwen4ExpForConditionalGeneration(
     Qwen4ExpMixtureOfExperts,
     SupportsReplaySSM,
 ):
-    supports_mm_device_do_normalize = True
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
+    supports_mm_device_do_normalize = True
 
     requires_raw_input_tokens = True
 
