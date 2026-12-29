@@ -1380,7 +1380,9 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             # else 512B for FlashInfer sparse (#44577).
             alignment=page_alignment,
             # DeepGEMM's paged sparse logits need a 256B-aligned block stride;
-            # V4 records keep their TMA stride (V4.1's is on the SWA spec).
+            # DeepKLOX's fp8_fp4_paged_sparse_mqa_logits requires a 512B page
+            # stride on XPU; V4 records keep their TMA stride (V4.1's is on
+            # the SWA spec).
             block_stride_alignment=(
                 math.lcm(512, page_alignment)
                 if current_platform.is_xpu()
