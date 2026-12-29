@@ -14,10 +14,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
+use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 
 use super::{
-    InklingChatRenderer, MAX_REASONING_EFFORT, compact_json, resolve_reasoning_effort,
+    InklingChatRenderer, MAX_REASONING_EFFORT, resolve_reasoning_effort,
     tool_call_arguments_or_empty,
 };
 use crate::error::{Error, Result};
@@ -361,6 +362,10 @@ fn tool_choice_instruction(
             ))
         }
     }
+}
+
+fn compact_json(value: &Value) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| Error::ChatTemplate(error.as_report().to_string()))
 }
 
 fn ascii_json_string(text: &str) -> String {

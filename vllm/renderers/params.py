@@ -135,6 +135,10 @@ class _BaseChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+    request_has_tools: bool | None = field(default=None, kw_only=True)
+    """Whether request tools omitted from parser kwargs are nonempty.
+    None defers to the template kwargs."""
+
 
 @dataclass(frozen=True, slots=True)
 class RawChatParams(_BaseChatParams):
@@ -160,6 +164,7 @@ class RawChatParams(_BaseChatParams):
         effort = config.resolve_reasoning_effort(self.reasoning_effort)
         if self.tools is not None:
             kwargs.setdefault("tools", self.tools)
+        request_has_tools = None if "tools" in kwargs else self.request_has_tools
         if effort is not None:
             kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
             kwargs.setdefault("enable_thinking", effort != "none")
@@ -171,6 +176,7 @@ class RawChatParams(_BaseChatParams):
             chat_template=template or config.chat_template,
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
+            request_has_tools=request_has_tools,
             media_io_kwargs=self.media_io_kwargs or None,
             mm_processor_kwargs=self.mm_processor_kwargs,
             tool_choice=self.tool_choice,
@@ -199,6 +205,12 @@ class ChatParams(_BaseChatParams):
         )
         kwargs["return_dict"] = False
         return kwargs
+
+    @property
+    def has_tools(self) -> bool:
+        if self.request_has_tools is not None:
+            return self.request_has_tools
+        return bool(self.chat_template_kwargs.get("tools"))
 
     @property
     def add_generation_prompt(self) -> bool:

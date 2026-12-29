@@ -126,7 +126,7 @@ class MooncakeStoreCoordinator:
         unset (a config the engine core did not resolve) keeps hits on the
         block.
         """
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         alignment = kv_cache_config.cache_hit_alignment_tokens
         return cls(
             [
