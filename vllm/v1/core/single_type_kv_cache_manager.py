@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -2422,6 +2423,56 @@ class MambaManager(SingleTypeKVCacheManager):
                 if blocks[last_state_block_idx] != self._null_block:
                     self.block_pool.free_blocks([blocks[last_state_block_idx]])
                     blocks[last_state_block_idx] = self._null_block
+
+    def _can_release_decode_state(self, request: Request) -> bool:
+        idx = self._decode_resume_blocks.get(request.request_id)
+        # The next block must have consumed this state, even with async decode.
+        processed = request.num_computed_tokens - request.num_in_flight_tokens
+        return (
+            idx is not None
+            and processed > (idx + 1) * self.block_size
+            and self.block_pool.is_block_writable(
+                self.req_to_blocks[request.request_id][idx]
+            )
+        )
+
+    @staticmethod
+    def reclaim_decode_states(
+        managers: Sequence["MambaManager"],
+        requests: dict[str, Request],
+        request_id: str,
+        deficit: int,
+        _available_blocks: int,
+    ) -> bool:
+        """Release optional checkpoints only if doing so avoids a preemption."""
+        if requests[request_id].status != RequestStatus.RUNNING:
+            return False
+
+        # A follow-up needs a state in every recurrent group. Keep the ones
+        # closest to their generation limit for a potential next turn.
+        needed = cdiv(deficit, len(managers))
+        candidates = (
+            req
+            for rid in managers[0]._decode_resume_blocks
+            if (req := requests.get(rid)) is not None
+            and req.status == RequestStatus.RUNNING
+            and all(m._can_release_decode_state(req) for m in managers)
+        )
+        victims = heapq.nlargest(
+            needed, candidates, key=lambda r: r.max_tokens - r.num_output_tokens
+        )
+        if len(victims) < needed:
+            return False
+
+        for manager in managers:
+            freed = []
+            for req in victims:
+                idx = manager._decode_resume_blocks.pop(req.request_id)
+                blocks = manager.req_to_blocks[req.request_id]
+                freed.append(blocks[idx])
+                blocks[idx] = manager._null_block
+            manager.block_pool.free_blocks(freed)
+        return True
 
     @staticmethod
     def _is_prefill_chunk(
