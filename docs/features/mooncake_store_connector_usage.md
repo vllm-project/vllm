@@ -498,12 +498,6 @@ reset waits at most 60 seconds.
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
-- `canonical_kv` (bool): Set to `true` to declare that every restored block is
-  a canonical KV block (`only_restores_canonical_kv`), so attention backends may
-  keep fast paths that assume no foreign bytes reach the KV cache (such as the
-  AITER sparse MLA kernel and `fp8_e4m3` KV cache for DeepSeek-V4/V4.1 on ROCm).
-  Only set it when all instances sharing the store run the same vLLM build, KV
-  cache dtype, block size, and attention configuration. Default: `false`.
 
 #### Automatic cache prefix
 
