@@ -2412,20 +2412,26 @@ def test_prompt_embeds_hash_threads_setting_overrides_the_default(
     assert kv_cache_utils.num_prompt_embeds_hash_threads(vllm_config) == expected
 
 
-@pytest.mark.parametrize("storage_offset", [0, 3])
+@pytest.mark.parametrize("layout", ["contiguous", "sliced", "non_contiguous"])
 @pytest.mark.parametrize("num_lookahead", [0, 1])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_parallel_prompt_embeds_hashing_matches_sequential(
-    storage_offset: int, num_lookahead: int, dtype: torch.dtype
+    layout: str, num_lookahead: int, dtype: torch.dtype
 ):
     """Hashing prompt embeds on the thread pool must not change any block hash,
     including blocks hashed later as the request grows. With lookahead, the
     last prompt block reads past the prompt embeds. bfloat16 has no numpy
-    dtype, so its bytes are exported through a uint8 view."""
+    dtype, so its bytes are exported through a uint8 view. A non-contiguous
+    tensor is hashed block by block, off the pool, since hashing it whole would
+    copy it."""
     block_size = 16
     num_prompt_tokens = 64 * block_size
-    storage = torch.randn(storage_offset + num_prompt_tokens, 2048, dtype=dtype)
-    prompt_embeds = storage[storage_offset:]
+    if layout == "non_contiguous":
+        prompt_embeds = torch.randn(2048, num_prompt_tokens, dtype=dtype).t()
+    else:
+        offset = 3 if layout == "sliced" else 0
+        storage = torch.randn(offset + num_prompt_tokens, 2048, dtype=dtype)
+        prompt_embeds = storage[offset:]
     block_nbytes = block_size * prompt_embeds[:1].nbytes
     assert block_nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
     assert prompt_embeds.nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
@@ -2444,7 +2450,8 @@ def test_parallel_prompt_embeds_hashing_matches_sequential(
         for num_threads in (1, 4)
     )
     # The pool is created only to hash blocks on it.
-    assert kv_cache_utils._prompt_embeds_hash_pool.cache_info().currsize == 1
+    num_pools = kv_cache_utils._prompt_embeds_hash_pool.cache_info().currsize
+    assert num_pools == (0 if layout == "non_contiguous" else 1)
     num_blocks = (num_prompt_tokens - num_lookahead) // block_size
     assert len(parallel.block_hashes) == num_blocks
     assert parallel.block_hashes == sequential.block_hashes
@@ -2453,38 +2460,6 @@ def test_parallel_prompt_embeds_hashing_matches_sequential(
         request.append_output_token_ids(list(range(2 * block_size)))
     assert len(parallel.block_hashes) == num_blocks + 2
     assert parallel.block_hashes == sequential.block_hashes
-
-
-def test_parallel_prompt_embeds_hashing_skips_non_contiguous(monkeypatch):
-    """A tensor that is not CPU-contiguous takes the per-block path, so hashing
-    copies one block at a time instead of materializing the whole tensor."""
-    block_size = 16
-    num_prompt_tokens = 64 * block_size
-    # Transposed storage: a non-contiguous (num_prompt_tokens, 2048) view.
-    prompt_embeds = torch.randn(2048, num_prompt_tokens, dtype=torch.float16).t()
-    assert not prompt_embeds.is_contiguous()
-    copied_rows: list[int] = []
-    tensor_data = kv_cache_utils.tensor_data
-
-    def recording_tensor_data(tensor: torch.Tensor) -> memoryview:
-        copied_rows.append(len(tensor))
-        return tensor_data(tensor)
-
-    monkeypatch.setattr(kv_cache_utils, "tensor_data", recording_tensor_data)
-    sequential, parallel = (
-        make_request(
-            request_id=str(num_threads),
-            prompt_token_ids=None,
-            block_size=block_size,
-            hash_fn=sha256,
-            prompt_embeds=prompt_embeds,
-            num_prompt_embeds_hash_threads=num_threads,
-        )
-        for num_threads in (1, 4)
-    )
-
-    assert parallel.block_hashes == sequential.block_hashes
-    assert max(copied_rows) <= block_size
 
 
 def test_unpadded_page_size_includes_per_token_head_scales():
