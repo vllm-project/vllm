@@ -17,7 +17,7 @@ from fastapi.exceptions import RequestValidationError
 
 from vllm.exceptions import VLLMError
 
-from .handlers.exception import exception_handler
+from .handlers.exception import exception_handler, unhandled_exception_handler
 from .handlers.http import http_exception_handler
 from .handlers.validation import validation_exception_handler
 from .handlers.vllm_error import vllm_error_handler
@@ -39,4 +39,4 @@ def init_exception_handler(app: FastAPI):
     app.exception_handler(NotImplementedError)(exception_handler)
 
     #   4. the raw ``Exception`` handler as a safety net
-    app.exception_handler(Exception)(exception_handler)
+    app.exception_handler(Exception)(unhandled_exception_handler)
