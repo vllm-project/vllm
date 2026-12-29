@@ -35,6 +35,8 @@ def _asm_fp4_scale_swizzle_supported(weight_scale: torch.Tensor) -> bool:
 class AiterMxfp4LinearKernel(MxFp4LinearKernel):
     """AITER-based native MXFP4 GEMM kernel for ROCm."""
 
+    backend = "aiter"
+
     def __init__(self, config: MxFp4LinearLayerConfig) -> None:
         super().__init__(config)
         self.asm_gemm_supported = rocm_aiter_ops.is_asm_fp4_gemm_supported()
