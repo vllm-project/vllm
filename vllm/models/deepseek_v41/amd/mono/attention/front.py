@@ -272,7 +272,7 @@ def stage_kt(c, t):
     if const_expr(ratio > 0):
         pos = ld_i32(a["pos"], 2 * t)
         ntopk = live.select(fx.min((pos + 1) // ratio, fx.Int32(TOPK)), fx.Int32(0))
-        req = ld_i32(a["t2r"], t)
+        req = live.select(ld_i32(a["t2r"], t), fx.Int32(0))
     else:
         ntopk = fx.Int32(0)
     kv_len = ntopk + nswa
@@ -283,7 +283,9 @@ def stage_kt(c, t):
         val = (k < kv_len).select(s_slot, fx.Int32(-1))
         if const_expr(ratio > 0):
             local = ld_i32(a["topk"], t * TOPK + fx.min(k, TOPK - 1))
-            lc = fx.max(local, 0)
+            # An entry past ntopk can hold anything, and its block table load
+            # is not skipped: it must not form an address.
+            lc = (k < ntopk).select(fx.max(local, 0), fx.Int32(0))
             e = a["comp_block"]
             blk = ld_i32(a["comp_bt"], req * a["bt_stride"] + lc // e)
             c_slot = (blk * e + lc % e) | fx.Int32(-2147483648)
