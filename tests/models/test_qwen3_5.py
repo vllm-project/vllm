@@ -77,13 +77,13 @@ def test_clef_flash_uses_checkpoint_ssm_dtype(tmp_path):
 
 def test_qwen3_5_text_model_uses_checkpoint_ssm_dtype(tmp_path):
     Qwen3_5TextConfig(
-        architectures=["Qwen3_5TextModel"], mamba_ssm_dtype="float32"
+        architectures=["Qwen3_5TextModel"], mamba_ssm_dtype="bfloat16"
     ).save_pretrained(tmp_path)
 
     config = EngineArgs(
         model=str(tmp_path), runner="pooling", skip_tokenizer_init=True
     ).create_engine_config()
-    assert config.cache_config.mamba_ssm_cache_dtype == "float32"
+    assert config.cache_config.mamba_ssm_cache_dtype == "bfloat16"
 
 
 @pytest.mark.parametrize(
