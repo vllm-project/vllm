@@ -344,7 +344,11 @@ class ServingTokens(GenerateBaseServing):
         # memory reservation lasts as long, through the end of a stream.
         reservations: list[MMTensorReservation] = []
         try:
-            response = await self._serve_tokens(request, raw_request, reservations)
+            response = await self._with_kv_transfer_rejection_cleanup(
+                self._serve_tokens(request, raw_request, reservations),
+                request,
+                raw_request,
+            )
         except BaseException:
             for reservation in reservations:
                 reservation.release()
@@ -718,7 +722,9 @@ class ServingTokens(GenerateBaseServing):
                 request.media_io_kwargs,
             )
             tracker = AsyncMultiModalItemTracker(
-                self.model_config, media_io_kwargs=media_io_kwargs
+                self.model_config,
+                media_io_kwargs=media_io_kwargs,
+                mm_processor=self.online_renderer.renderer.mm_processor,
             )
             mm_parser = tracker.create_parser(
                 mm_processor_kwargs=request.mm_processor_kwargs
