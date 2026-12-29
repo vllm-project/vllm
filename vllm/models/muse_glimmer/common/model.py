@@ -2095,6 +2095,12 @@ class MuseGlimmerForCausalLM(
                 getattr(config, "video_token_id", 200091),
             ],
         )
+        if current_platform.is_rocm():
+            from vllm.models.muse_glimmer.amd.last_layer_kv_only import (
+                maybe_install_last_layer_kv_only,
+            )
+
+            maybe_install_last_layer_kv_only(self, vllm_config)
 
     def _parse_and_validate_image_input(
         self,
