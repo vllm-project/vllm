@@ -188,7 +188,7 @@ class TestGetActFn:
             },
         )
         result = get_act_fn(cfg)
-        assert isinstance(result, PoolerClassify)
+        assert isinstance(result, LambdaPoolerActivation)
 
     def test_sbert_activation(self):
         cfg = self._make_config(
@@ -198,7 +198,7 @@ class TestGetActFn:
             ),
         )
         result = get_act_fn(cfg)
-        assert isinstance(result, PoolerClassify)
+        assert isinstance(result, LambdaPoolerActivation)
 
     def test_default_fallback(self):
         cfg = self._make_config(problem_type="")
