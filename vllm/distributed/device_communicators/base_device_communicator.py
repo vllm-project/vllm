@@ -3,7 +3,7 @@
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Protocol
 from weakref import WeakValueDictionary
 
 import torch
@@ -13,6 +13,14 @@ from torch.distributed import ProcessGroup
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class Handle(Protocol):
+    """Minimal async work handle used by P2P send/recv methods."""
+
+    def is_completed(self) -> bool: ...
+
+    def wait(self) -> None: ...
 
 
 class Cache:
@@ -512,6 +520,14 @@ class DeviceCommunicatorBase:
     ) -> torch.Tensor:
         output.copy_(self.combine(hidden_states, is_sequence_parallel))
         return output
+
+    def batch_p2p(self, p2p_ops: list[dist.P2POp]) -> list[Handle]:
+        """Submit device P2P ops and return handles covering the entire batch.
+
+        Override for device kernels. Handles provide wait() for stream ordering
+        and is_completed() for safe buffer release; one per batch is valid.
+        """
+        return dist.batch_isend_irecv(p2p_ops)
 
     def batch_isend_irecv(self, p2p_ops: list):
         raise NotImplementedError

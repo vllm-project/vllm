@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from math import gcd
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
@@ -47,6 +47,7 @@ from torch.distributed.constants import default_pg_timeout
 import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
+    Handle,
 )
 from vllm.distributed.utils import (
     StatelessProcessGroup,
@@ -74,14 +75,6 @@ class GraphCaptureContext:
 
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
-
-
-class Handle(Protocol):
-    """Minimal async work handle used by P2P send/recv methods."""
-
-    def is_completed(self) -> bool: ...
-
-    def wait(self) -> None: ...
 
 
 class _RetainedHandle:
@@ -1193,6 +1186,11 @@ class GroupCoordinator:
             handles[0].wait()
             pending.popleft()
 
+    def _batch_p2p(self, p2p_ops: list[P2POp]) -> list[Handle]:
+        if self.device_communicator is None:
+            return torch.distributed.batch_isend_irecv(p2p_ops)
+        return self.device_communicator.batch_p2p(p2p_ops)
+
     def isend_tensor_dict(
         self,
         tensor_dict: dict[str, torch.Tensor | Any],
@@ -1265,7 +1263,7 @@ class GroupCoordinator:
             sent_tensors.append(tensor)
 
         if send_ops:
-            handles.extend(torch.distributed.batch_isend_irecv(send_ops))
+            handles.extend(self._batch_p2p(send_ops))
 
         # Self-retain for fire-and-forget callers: keep the handles and
         # the source tensors alive until the sends complete (reaped
@@ -1405,7 +1403,7 @@ class GroupCoordinator:
                 tensor_dict[key] = value
 
         if recv_ops:
-            handles.extend(torch.distributed.batch_isend_irecv(recv_ops))
+            handles.extend(self._batch_p2p(recv_ops))
 
         return tensor_dict, handles, postprocess
 

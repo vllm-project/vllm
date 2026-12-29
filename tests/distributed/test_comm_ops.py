@@ -7,6 +7,7 @@ Run `pytest tests/distributed/test_comm_ops.py`.
 
 from collections import deque
 from collections.abc import Callable
+from itertools import product
 from typing import Any
 from unittest.mock import Mock
 
@@ -23,6 +24,10 @@ from vllm.distributed import (
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.distributed.device_communicators import flashinfer_all_reduce
+from vllm.distributed.device_communicators.base_device_communicator import (
+    DeviceCommunicatorBase,
+    Handle,
+)
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
@@ -218,6 +223,23 @@ def broadcast_tensor_dict_test_worker(
         torch.testing.assert_close(recv_dict["f"], test_dict["f"])
 
 
+class _BatchHandle:
+    def __init__(self, handles: list[Handle]):
+        self.handles = handles
+
+    def is_completed(self) -> bool:
+        return all(handle.is_completed() for handle in self.handles)
+
+    def wait(self) -> None:
+        for handle in self.handles:
+            handle.wait()
+
+
+class _BatchP2PCommunicator(DeviceCommunicatorBase):
+    def batch_p2p(self, p2p_ops: list[torch.distributed.P2POp]) -> list[Handle]:
+        return [_BatchHandle(super().batch_p2p(p2p_ops))]
+
+
 @ray.remote(num_gpus=1, max_calls=1)
 def send_recv_tensor_dict_test_worker(
     monkeypatch: pytest.MonkeyPatch,
@@ -249,40 +271,51 @@ def send_recv_tensor_dict_test_worker(
     }
 
     pp_group = get_pp_group()
-    for all_gather_group in (None, get_tp_group()):
+    default_communicator = pp_group.device_communicator
+    custom_communicator = _BatchP2PCommunicator(
+        pp_group.cpu_group, device=device, device_group=pp_group.device_group
+    )
+    for communicator, all_gather_group, async_op in product(
+        (default_communicator, custom_communicator),
+        (None, get_tp_group()),
+        (False, True),
+    ):
+        pp_group.device_communicator = communicator
         kwargs: dict[str, Any] = {
             "all_gather_group": all_gather_group,
             "all_gather_tensors": {"residual": False, "b": False},
         }
-        for async_op in (False, True):
-            for payload in (test_dict, {"empty": test_dict["f"]}, {"meta": 1}):
-                if not pp_group.is_first_rank:
-                    if async_op:
-                        received, handles, postprocess = pp_group.irecv_tensor_dict(
-                            **kwargs
-                        )
-                        for handle in handles:
-                            handle.wait()
-                        for fn in postprocess:
-                            fn()
+        for payload in (test_dict, {"empty": test_dict["f"]}, {"meta": 1}):
+            if not pp_group.is_first_rank:
+                if async_op:
+                    received, handles, postprocess = pp_group.irecv_tensor_dict(
+                        **kwargs
+                    )
+                    if communicator is custom_communicator and payload is test_dict:
+                        assert isinstance(handles[-1], _BatchHandle)
+                    for handle in handles:
+                        handle.wait()
+                    for fn in postprocess:
+                        fn()
+                else:
+                    received = pp_group.recv_tensor_dict(**kwargs)
+                assert received is not None
+                assert received.keys() == payload.keys()
+                for key, value in payload.items():
+                    if isinstance(value, torch.Tensor):
+                        torch.testing.assert_close(received[key], value, rtol=0, atol=0)
                     else:
-                        received = pp_group.recv_tensor_dict(**kwargs)
-                    assert received is not None
-                    assert received.keys() == payload.keys()
-                    for key, value in payload.items():
-                        if isinstance(value, torch.Tensor):
-                            torch.testing.assert_close(
-                                received[key], value, rtol=0, atol=0
-                            )
-                        else:
-                            assert received[key] == value
-                if not pp_group.is_last_rank:
-                    if async_op:
-                        handles = pp_group.isend_tensor_dict(payload, **kwargs)
-                        for handle in handles:
-                            handle.wait()
-                    else:
-                        pp_group.send_tensor_dict(payload, **kwargs)
+                        assert received[key] == value
+            if not pp_group.is_last_rank:
+                if async_op:
+                    handles = pp_group.isend_tensor_dict(payload, **kwargs)
+                    if communicator is custom_communicator and payload is test_dict:
+                        assert isinstance(handles[-1], _BatchHandle)
+                    for handle in handles:
+                        handle.wait()
+                else:
+                    pp_group.send_tensor_dict(payload, **kwargs)
+    pp_group.device_communicator = default_communicator
 
 
 @ray.remote(num_gpus=1, max_calls=1)
