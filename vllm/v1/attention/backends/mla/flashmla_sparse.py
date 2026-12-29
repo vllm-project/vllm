@@ -589,7 +589,7 @@ class FlashMLASparseMetadataBuilder(
 
             staged = metadata.hisparse_prefill
             if staged is not None:
-                prefill_block_table = staged.plan.block_table
+                prefill_block_table = staged.block_table
                 prefill_request_id = staged.req_ids
                 first_token = num_decode_tokens
             else:
@@ -1112,10 +1112,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     ) -> tuple[SparseMQAInput | None, Iterable[SparseMQAInput]]:
         prefill_inputs: Iterable[SparseMQAInput] = ()
         if workspace is not None:
-            prefill = fp8.prefill
-            assert prefill is not None and metadata.hisparse_prefill is not None
+            prefill, hisparse_prefill = fp8.prefill, metadata.hisparse_prefill
+            assert prefill is not None and hisparse_prefill is not None
             cache = group.cache(self.index_group_index)
-            sources = cache.prefill_sources(metadata.hisparse_prefill)
+            device_cache = cache.device_pages().view.cache
+            device_row_ids, _ = hisparse_prefill.resolve_rows(cache)
             stream = self.prefill_stream
             ready = self.prefill_ready
 
@@ -1126,14 +1127,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 stream.wait_stream(torch.accelerator.current_stream())
                 with stream:
                     ops.cp_gather_and_upconvert_fp8_kv_cache(
-                        sources.device_cache,
+                        device_cache,
                         kv,
                         chunk.block_table,
                         chunk.workspace_starts,
                         len(chunk.block_table),
-                        host_cache=sources.host_cache,
-                        host_row_ids=sources.host_row_ids,
-                        device_row_ids=sources.device_row_ids,
+                        host_cache=cache.runtime.host_cache,
+                        host_row_ids=hisparse_prefill.host_row_ids,
+                        device_row_ids=device_row_ids,
                     )
                     ready.record(stream)
                 return kv

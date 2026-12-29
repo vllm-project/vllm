@@ -162,17 +162,13 @@ def relabel_qsa_decode_rows(
 
 
 @dataclass(kw_only=True)
-class QSAStagedInput(QSAPagedInput):
-    prefill: HiSparsePrefill
-
-
-@dataclass(kw_only=True)
 class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     num_reqs: int
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
     decode_rows: QSADecodeRows
-    staged_input: QSAStagedInput | None
+    hisparse_prefill: HiSparsePrefill
+    staged_input: QSAPagedInput | None
     decode_nvfp4_primts: QSAPrimTSMetadata | None = None
 
 
@@ -197,6 +193,7 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
         )
         max_rows = max_decode_tokens(vllm_config)
         self.decode_rows = QSADecodeRows.empty(max_rows, self.block_topk, device)
+        self.hisparse_prefill = HiSparsePrefill(kv_cache_spec.block_size, device)
         if not self.use_primts:
             return
         # Every relabeled decode row is its own one-row request.
@@ -233,7 +230,6 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
         cm = common_attn_metadata
         num_decodes, num_decode_tokens, flashinfer = self._plan_batch(cm, fast_build)
         spec = cast(AttentionSpec, self.kv_cache_spec)
-        block_size = spec.block_size
         decode_primts = None
         if self.use_primts and num_decode_tokens:
             decode_primts = build_qsa_nvfp4_primts_metadata(
@@ -256,15 +252,12 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
         seq_lens = cm.seq_lens[: cm.num_reqs]
         staged_input = primts = None
         if num_decodes < cm.num_reqs:
-            prefill = HiSparsePrefill.build(
-                cm, block_size, num_decodes, req_ids[num_decode_tokens:]
-            )
+            self.hisparse_prefill.prepare(cm, num_decodes, req_ids[num_decode_tokens:])
             # Resident and staged pages share a query layout for pure prefill.
             primts = self._build_primts(cm)
-            staged_input = QSAStagedInput(
-                prefill=prefill,
-                page_size=block_size,
-                block_table=prefill.plan.block_table,
+            staged_input = QSAPagedInput(
+                page_size=spec.block_size,
+                block_table=self.hisparse_prefill.block_table,
                 seq_lens=seq_lens[num_decodes:],
                 num_decodes=0,
                 num_decode_tokens=0,
@@ -288,6 +281,7 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             num_reqs=cm.num_reqs,
             req_id_per_token=req_ids,
             query_start_loc=cm.query_start_loc,
+            hisparse_prefill=self.hisparse_prefill,
             staged_input=staged_input,
             decode_rows=self.decode_rows,
             decode_nvfp4_primts=decode_primts,
@@ -312,12 +306,12 @@ def hisparse_qsa_inputs(
         rows.query.shape[0], metadata.num_decode_tokens
     ):
         if source is KVSource.STAGED:
-            staged = metadata.staged_input
-            assert staged is not None
+            prefill = metadata.hisparse_prefill
+            assert metadata.staged_input is not None
             yield (
-                replace(rows[span], token_to_req=staged.prefill.req_ids),
-                cache.stage_prefill_rows(staged.prefill),
-                staged,
+                replace(rows[span], token_to_req=prefill.req_ids),
+                prefill.gather(cache),
+                metadata.staged_input,
             )
         elif source is KVSource.DEVICE:
             resident = cache.device_pages()

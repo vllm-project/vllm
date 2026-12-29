@@ -286,10 +286,10 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             else:
                 prefill = attn_metadata.hisparse_prefill
                 assert prefill is not None
-                kv_cache = cache.stage_prefill_rows(prefill)
+                kv_cache = prefill.gather(cache)
                 physical = triton_convert_req_index_to_global_index(
                     prefill.req_ids,
-                    prefill.plan.block_table,
+                    prefill.block_table,
                     indices,
                     BLOCK_SIZE=attn_metadata.block_size,
                     NUM_TOPK_TOKENS=topk.shape[1],

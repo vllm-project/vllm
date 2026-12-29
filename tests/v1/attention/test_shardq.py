@@ -687,9 +687,9 @@ def _check_builder_shardq_route(rank, world, rendezvous, hisparse=False):
                 assert local.hisparse_prefill is not None
                 assert mixed_metadata.hisparse_prefill is not None
                 assert (
-                    local.hisparse_prefill.plan is mixed_metadata.hisparse_prefill.plan
+                    local.hisparse_prefill.block_table
+                    is mixed_metadata.hisparse_prefill.block_table
                 )
-                assert local.hisparse_prefill.plan.first_request == 1
 
                 ids = mixed_metadata.shardq.local_token_ids
                 expected_ids = mixed_metadata.req_id_per_token[

@@ -207,7 +207,7 @@ def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
     builder.use_shardq = False
     builder.dcp_shardq = None
     builder._prefill_backend = None
-    builder._has_hisparse_cache = False
+    builder._hisparse_prefill = None
     builder.kv_cache_spec = SimpleNamespace(block_size=BLOCK_SIZE)
     builder.topk_tokens = 128
     builder.cp_kv_cache_interleave_size = 1

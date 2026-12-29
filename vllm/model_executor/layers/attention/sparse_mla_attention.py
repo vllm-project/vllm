@@ -336,8 +336,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         context = vllm_config.compilation_config.static_forward_context
         layers = [context[name] for name in layer_names]
         attention_layer = layers[0]
-        self._has_hisparse_cache = (
-            getattr(attention_layer, "hisparse_cache", None) is not None
+        self._hisparse_prefill = (
+            HiSparsePrefill(kv_cache_spec.block_size, device)
+            if getattr(attention_layer, "hisparse_cache", None) is not None
+            else None
         )
         layer_prefill_backend = (
             None if self.use_hisparse else attention_layer.prefill_backend
@@ -553,10 +555,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
         hisparse_prefill = None
-        if num_prefills and self._has_hisparse_cache:
-            hisparse_prefill = HiSparsePrefill.build(
+        if num_prefills and self._hisparse_prefill is not None:
+            hisparse_prefill = self._hisparse_prefill
+            hisparse_prefill.prepare(
                 common_attn_metadata,
-                self.kv_cache_spec.block_size,
                 num_decodes,
                 req_id_per_token[num_decode_tokens:],
             )
@@ -626,9 +628,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             start = shardq_split.num_decode_tokens
             local_ids = shardq_split.local_token_ids
             if hisparse_prefill is not None:
-                hisparse_prefill = replace(
-                    hisparse_prefill, req_ids=hisparse_prefill.req_ids[local_ids]
-                )
+                hisparse_prefill = hisparse_prefill.narrow(local_ids)
             shardq_split.attn_metadata = replace(
                 metadata,
                 hisparse_prefill=hisparse_prefill,
