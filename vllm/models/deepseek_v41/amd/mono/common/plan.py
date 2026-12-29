@@ -22,14 +22,15 @@ from pathlib import Path
 
 
 def _grid_ctas() -> int:
-    """CTAs of a launch, one a CU: 256 (MI355X, MI300X), or 128 on a 128-CU
-    gfx950 (MI350P), where K2's registers and LDS leave room for one CTA a CU."""
+    """CTAs of a launch, one a CU: 256 (MI355X, MI300X), or 128 on an MI350P,
+    where K2's registers and LDS leave room for one CTA a CU. By name too: a
+    128-CU partition of an MI355X has xGMI peers, and stays turned down."""
     try:
         import torch
 
         if torch.cuda.is_available():
-            cus = torch.cuda.get_device_properties(0).multi_processor_count
-            if cus == 128:
+            props = torch.cuda.get_device_properties(0)
+            if props.multi_processor_count == 128 and "MI350P" in props.name:
                 return 128
     except Exception:  # noqa: BLE001
         pass

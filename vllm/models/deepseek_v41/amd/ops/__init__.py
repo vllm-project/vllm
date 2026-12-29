@@ -61,7 +61,7 @@ def monokernel_cdna3_or_4() -> bool:
 
 @functools.cache
 def mono_on_128_ctas() -> bool:
-    """True with --monokernel on a 128-CU gfx950 (MI350P), whose TP peers are
+    """True with --monokernel on an MI350P (`plan.BLOCKS`), whose TP peers are
     across PCIe. Reads the GPU: call it in a worker only."""
     if not monokernel_cdna3_or_4():
         return False
