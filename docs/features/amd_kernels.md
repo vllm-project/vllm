@@ -78,8 +78,9 @@ which by rows are 1-79 and 257-287. `wq_b`'s rows 769-1024 lie inside
 `wq_b_rope`'s, so `wq_b` runs only where `wq_b_rope` declines for another
 reason, such as a KV cache that is not plain fp8.
 
-`fused_ep8` needs EP size 8 and the unfused shared expert; above 1024 rows per
-rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
+`fused_ep8` needs EP size 8, the unfused shared expert and MXFP8 activations
+(it is off with `--quantization-config.moe.activation mxfp4`); above 1024 rows
+per rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
 
 ## Configuration keys

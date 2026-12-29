@@ -9,7 +9,6 @@ from vllm.v1.core.kv_cache_metrics import (
     BlockMetricsState,
     KVCacheMetricsCollector,
 )
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
 
 class TestBlockMetricsState:
@@ -103,24 +102,23 @@ class TestKVCacheMetricsCollector:
     def test_alloc(self):
         c = KVCacheMetricsCollector(sample_rate=1.0)
 
-        blocks = [KVCacheBlock(block_id=i) for i in range(5)]
         with patch("time.monotonic_ns", return_value=1000000000):
-            for block in blocks:
-                c.on_block_allocated(block)
+            for block_id in range(5):
+                c.on_block_allocated(block_id)
 
         assert len(c.block_metrics) == 5
 
     def test_access(self):
         c = KVCacheMetricsCollector(sample_rate=1.0)
-        block = KVCacheBlock(block_id=0)
+        block_id = 0
 
         with patch("time.monotonic_ns", return_value=1000000000):
-            c.on_block_allocated(block)
+            c.on_block_allocated(block_id)
 
         for i in range(3):
             t = 1000000000 + (i + 1) * 1000000000
             with patch("time.monotonic_ns", return_value=t):
-                c.on_block_accessed(block)
+                c.on_block_accessed(block_id)
 
         assert len(c.block_metrics[0].access_history) == 3
 
@@ -128,12 +126,12 @@ class TestKVCacheMetricsCollector:
         # lifetime should equal idle if never accessed
         c = KVCacheMetricsCollector(sample_rate=1.0)
 
-        block = KVCacheBlock(block_id=0)
+        block_id = 0
         with patch("time.monotonic_ns", return_value=1000000000):
-            c.on_block_allocated(block)
+            c.on_block_allocated(block_id)
 
         with patch("time.monotonic_ns", return_value=6000000000):
-            c.on_block_evicted(block)
+            c.on_block_evicted(block_id)
 
         events = c.drain_events()
         assert len(events) == 1
@@ -143,17 +141,17 @@ class TestKVCacheMetricsCollector:
     def test_evict(self):
         c = KVCacheMetricsCollector(sample_rate=1.0)
 
-        block = KVCacheBlock(block_id=0)
+        block_id = 0
         with patch("time.monotonic_ns", return_value=1000000000):
-            c.on_block_allocated(block)
+            c.on_block_allocated(block_id)
 
         with patch("time.monotonic_ns", return_value=2000000000):
-            c.on_block_accessed(block)
+            c.on_block_accessed(block_id)
         with patch("time.monotonic_ns", return_value=3000000000):
-            c.on_block_accessed(block)
+            c.on_block_accessed(block_id)
 
         with patch("time.monotonic_ns", return_value=4000000000):
-            c.on_block_evicted(block)
+            c.on_block_evicted(block_id)
 
         events = c.drain_events()
         assert len(events) == 1
@@ -168,25 +166,25 @@ class TestKVCacheMetricsCollector:
 
         with patch("time.monotonic_ns", return_value=1000000000):
             for i in range(5):
-                c.on_block_allocated(KVCacheBlock(block_id=i))
+                c.on_block_allocated(i)
 
         assert len(c.block_metrics) == 5
         c.reset()
         assert len(c.block_metrics) == 0
 
         with patch("time.monotonic_ns", return_value=2000000000):
-            c.on_block_allocated(KVCacheBlock(block_id=10))
+            c.on_block_allocated(10)
         assert 10 in c.block_metrics
 
     def test_huge_time_jump(self):
         c = KVCacheMetricsCollector(sample_rate=1.0)
 
-        block = KVCacheBlock(block_id=0)
+        block_id = 0
         with patch("time.monotonic_ns", return_value=1000000000):
-            c.on_block_allocated(block)
+            c.on_block_allocated(block_id)
 
         with patch("time.monotonic_ns", return_value=9999999999999999):
-            c.on_block_evicted(block)
+            c.on_block_evicted(block_id)
 
         events = c.drain_events()
         assert len(events) == 1
@@ -196,21 +194,21 @@ class TestKVCacheMetricsCollector:
 def test_kv_cache_metrics_collector_smoke() -> None:
     """Simple smoke test for KVCacheMetricsCollector on CPU."""
     collector = KVCacheMetricsCollector(sample_rate=1.0)
-    block = KVCacheBlock(block_id=123)
+    block_id = 123
 
     # Allocate at t = 1.0s.
     with patch("time.monotonic_ns", return_value=1_000_000_000):
-        collector.on_block_allocated(block)
+        collector.on_block_allocated(block_id)
 
     # Access at t = 2.0s and t = 3.0s.
     with patch("time.monotonic_ns", return_value=2_000_000_000):
-        collector.on_block_accessed(block)
+        collector.on_block_accessed(block_id)
     with patch("time.monotonic_ns", return_value=3_000_000_000):
-        collector.on_block_accessed(block)
+        collector.on_block_accessed(block_id)
 
     # Evict at t = 4.0s.
     with patch("time.monotonic_ns", return_value=4_000_000_000):
-        collector.on_block_evicted(block)
+        collector.on_block_evicted(block_id)
 
     events = collector.drain_events()
     assert len(events) == 1
