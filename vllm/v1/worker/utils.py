@@ -37,7 +37,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheMemory,
     KVCacheSpec,
     KVCacheViews,
-    MambaSpec,
+    MultiComponentSpec,
     create_kv_cache_views,
     get_block_table_width,
 )
@@ -730,8 +730,8 @@ def prepare_kernel_block_sizes(
                 )
             )
             kernel_block_sizes.append(selected_kernel_size)
-        elif isinstance(kv_cache_spec, MambaSpec):
-            # This is likely Mamba or other non-attention cache, no splitting.
+        elif isinstance(kv_cache_spec, MultiComponentSpec):
+            # State pages (Mamba, replay rings) never split into kernel blocks.
             kernel_block_sizes.append(kv_cache_spec.block_size)
         else:
             raise NotImplementedError(f"unknown kv cache spec {kv_cache_spec}")

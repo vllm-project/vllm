@@ -993,3 +993,60 @@ class TestSWABoundedReplayGrouping:
             assert cached == (
                 2 if single.prefix_cacheable(single.manager_config) else 0
             )
+
+
+@pytest.mark.parametrize("layout", ["BLHNC", "BLNHC"])
+def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import DeviceConfig
+    from vllm.model_executor.layers.mamba.replay_ring import (
+        ReplayRing,
+        append_replay_groups,
+    )
+    from vllm.v1.core.block_pool import BlockPool
+
+    config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
+    config.cache_config.kv_cache_layout = layout
+    groups = [_uniform_group({"attn": _full()})]
+    before = get_kv_cache_config_from_groups(config, groups.copy(), NUM_BLOCKS)
+    width = before.kv_cache_tensors[0].block_stride
+    rings = [
+        ReplayRing(
+            config,
+            f"layers.{i}",
+            "dkg",
+            ((2, 20, 8), (1, 20, 8), (2, 20)),
+            (torch.float32,) * 3,
+        )
+        for i in range(5)
+    ]
+    layers = {r.prefix: r.get_kv_cache_config(config) for r in rings}
+    append_replay_groups(groups, layers, width)
+    after = get_kv_cache_config_from_groups(config, groups, NUM_BLOCKS)
+    assert after.kv_cache_tensors[0] == before.kv_cache_tensors[0]
+    assert after.transfer_group_ids == after.prefix_cacheable_group_ids == (0,)
+    assert [len(g.layer_names) for g in groups[1:]] == [3, 2]
+    pages = _bind(after, layout)
+    for ring in rings:
+        ring.bind_kv_cache(pages[ring.prefix])
+        for part, shape in zip(ring.kv_cache, ring.shapes, strict=True):
+            assert part.shape == (NUM_BLOCKS, *shape)
+            assert part.stride(0) * part.element_size() == width
+            assert part.data_ptr() % 16 == 0
+    pool = BlockPool(5, True, 16)
+    managers = [
+        g.manager_cls(g, pool, True, i, 16) for i, g in enumerate(groups[1:], 1)
+    ]
+    ids = set()
+    for req in ("first", "second"):
+        for manager in managers:
+            (block,) = manager.allocate_new_blocks(req, 1, 1)
+            ids.add(block.block_id)
+            assert not manager.allocate_new_blocks(req, 8192, 8192)
+    assert len(ids) == 4 and pool.get_num_free_blocks() == 0
+    for req in ("first", "second"):
+        for manager in managers:
+            pool.free_blocks(manager.pop_blocks_for_free(req))
+    assert pool.get_num_free_blocks() == 4
+    with pytest.raises(ValueError, match="requires 2080 bytes, available 2064 bytes"):
+        append_replay_groups([], layers, 2064)

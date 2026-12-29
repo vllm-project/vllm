@@ -72,14 +72,14 @@ def _step_ref(S, q, k, v, g, beta):
     return S, torch.einsum("hvk,hk->hv", S, q)
 
 
-def _ring_state(state, d_cache, k_cache, g_cache, slot, start, committed):
+def _ring_state(state, d_cache, k_cache, g_cache, slot, ring, start, committed):
     """The checkpoint of `slot` advanced by its committed ring rows, in fp64."""
     S = state[slot].double()
     if committed:
         rows = [(start + j) % d_cache.shape[2] for j in range(committed)]
-        G = g_cache[slot][:, rows].double()
-        d = d_cache[slot][:, rows].double()
-        k = k_cache[slot][:, rows].double().repeat_interleave(HV // H, 0)
+        G = g_cache[ring][:, rows].double()
+        d = d_cache[ring][:, rows].double()
+        k = k_cache[ring][:, rows].double().repeat_interleave(HV // H, 0)
         S = S * torch.exp(G[:, -1])[:, None, None] + torch.einsum(
             "hc,hcv,hck->hvk", torch.exp(G[:, -1:] - G), d, k
         )
@@ -90,7 +90,7 @@ def _rel(x, ref):
     return ((x.double() - ref).norm() / ref.norm()).item()
 
 
-def _run_spec_decode(state_dtype, T, v_scale):
+def _run_spec_decode(state_dtype, T, v_scale, packed=False):
     """Worst relative errors of the outputs, the ring states and the
     materialized states over a run."""
     set_random_seed(0)
@@ -106,12 +106,14 @@ def _run_spec_decode(state_dtype, T, v_scale):
     d_cache = torch.randn(num_slots, HV, ring_len, V, device=device).to(state_dtype)
     k_cache = torch.randn(num_slots, H, ring_len, K, device=device).to(state_dtype)
     g_cache = torch.randn(num_slots, HV, ring_len, device=device)
-    # The in-page ring trackers: one buffer with a non-unit slot stride.
-    trackers = torch.zeros(num_slots, 6, device=device, dtype=torch.int32)
-    trackers[:, 0] = torch.randint(0, ring_len, (num_slots,), device=device)
+    num_trackers = batch if packed else num_slots
+    trackers = torch.zeros(num_trackers, 6, device=device, dtype=torch.int32)
+    trackers[:, 0] = torch.randint(0, ring_len, (num_trackers,), device=device)
     ring_start, num_committed = trackers[:, 0], trackers[:, 1]
     # Rows 1, 3, 4 and 6 hold requests; the last row is CUDA-graph padding.
     slots = torch.tensor([3, 1, 6, 4, NULL_BLOCK_ID], device=device, dtype=torch.int32)
+    requests = slots.new_tensor([2, 0, 3, 1, -1]) if packed else slots
+    rings = slots.new_tensor([7, 5, 9, 8, NULL_BLOCK_ID]) if packed else slots
     true_state = {s: state[s].double() for s in slots[:batch].tolist()}
     out_err = state_err = 0.0
 
@@ -145,6 +147,8 @@ def _run_spec_decode(state_dtype, T, v_scale):
             slots,
             cu_seqlens,
             out,
+            request_indices=requests if packed else None,
+            ring_block_indices=rings if packed else None,
             max_query_len=T,
             logical_window=WINDOW,
             scale=scale,
@@ -162,19 +166,21 @@ def _run_spec_decode(state_dtype, T, v_scale):
                 if t == bos + accepted - 1:
                     true_state[slot] = S
             # Tracker transition of _postprocess_replayssm_kernel.
-            if int(prev_committed[slot]) + seqlen > WINDOW:
-                ring_start[slot] = (prev_start[slot] + prev_committed[slot]) % ring_len
-                num_committed[slot] = accepted
+            req = int(requests[row])
+            if int(prev_committed[req]) + seqlen > WINDOW:
+                ring_start[req] = (prev_start[req] + prev_committed[req]) % ring_len
+                num_committed[req] = accepted
             else:
-                num_committed[slot] = prev_committed[slot] + accepted
+                num_committed[req] = prev_committed[req] + accepted
             S = _ring_state(
                 state,
                 d_cache,
                 k_cache,
                 g_cache,
                 slot,
-                int(ring_start[slot]),
-                int(num_committed[slot]),
+                int(rings[row]),
+                int(ring_start[req]),
+                int(num_committed[req]),
             )
             state_err = max(state_err, _rel(S, true_state[slot]))
 
@@ -200,9 +206,10 @@ def _run_spec_decode(state_dtype, T, v_scale):
         *tables[3],
         src,
         dst,
-        ring_start[live].contiguous(),
-        num_committed[live].contiguous(),
+        ring_start[requests[:batch]],
+        num_committed[requests[:batch]],
         active,
+        ring_tables=_cuda_i64_ptrs([slots, rings]) if packed else None,
         num_reqs=batch,
         state_dtype=state_dtype,
         ring_dtype=state_dtype,
@@ -223,16 +230,70 @@ def _run_spec_decode(state_dtype, T, v_scale):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
-@pytest.mark.parametrize("T", [2, 4, 8])
+@pytest.mark.parametrize(
+    ("T", "packed"), [(2, False), (4, False), (8, False), (4, True)]
+)
 @pytest.mark.parametrize(("state_dtype", "variant", "v_scale"), CASES)
 def test_gdn_replayssm_spec_decode_matches_recurrence(
-    monkeypatch, state_dtype, variant, v_scale, T
+    monkeypatch, state_dtype, variant, v_scale, T, packed
 ):
     monkeypatch.setattr(
         gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
     )
-    out_err, state_err, materialize_err = _run_spec_decode(state_dtype, T, v_scale)
+    out_err, state_err, materialize_err = _run_spec_decode(
+        state_dtype, T, v_scale, packed
+    )
     state_tol, out_tol = TOL[state_dtype]
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graphs")
+def test_replay_indices_follow_batch_order_on_graph_replay():
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.worker.replayssm_utils import prepare_replay_indices
+
+    opts = dict(device="cuda", dtype=torch.int32)
+    mapping = torch.tensor([5, 2, 7, 3], **opts)
+    indices = torch.zeros(2, 3, 8, **opts)
+    mask = torch.tensor([True, False, True, False], device="cuda")
+    state = GDNAttentionMetadata(
+        num_prefills=2,
+        num_prefill_tokens=16,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=2,
+        num_spec_decode_tokens=8,
+        num_actual_tokens=24,
+        spec_sequence_masks=mask,
+    )
+    leaders = ("a.replay_ring", "b.replay_ring")
+    blocks = torch.tensor([[13, 9, 4, 1], [3, 8, 2, 6]], **opts)
+    metadata = {"a": state, "b": state, leaders[0]: blocks[0], leaders[1]: blocks[1]}
+
+    def stage():
+        prepare_replay_indices(leaders, metadata, mapping, indices, 4)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        stage()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stage()
+    mapping.copy_(torch.tensor([7, 3, 5, 2], **opts))
+    mask.logical_not_()
+    blocks.copy_(blocks.roll(1, 1))
+    graph.replay()
+    assert indices[:, 0, :2].tolist() == [[3, 2], [3, 2]]
+    assert indices[:, 1, :2].tolist() == [[13, 4], [3, 2]]
+    torch.testing.assert_close(indices[:, 2, :4], blocks)
+
+    # The next graph replay has a padded verify row and a recycled request slot.
+    mapping.copy_(torch.tensor([1, -1, 2, 0], **opts))
+    graph.replay()
+    assert indices[:, 0, :2].tolist() == [[-1, 0], [-1, 0]]
+    assert indices[:, 1, :2].tolist() == [[0, 4], [0, 2]]
+    assert indices[:, 2, 1].tolist() == [0, 0]

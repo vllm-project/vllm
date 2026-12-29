@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -34,7 +35,10 @@ from vllm.v1.worker.mamba_utils import (
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+from vllm.v1.worker.replayssm_utils import (
+    assign_replayssm_decode_planners,
+    prepare_replay_indices,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -83,6 +87,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    _request_replay_trackers: torch.Tensor | None = None
+    _ring_leaders: tuple[str, ...] = ()
+    _replay_indices: torch.Tensor | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -129,28 +137,73 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
 
+    def _has_local_prefix_checkpoint(self, req: NewRequestData, state_idx: int) -> bool:
+        alignment = self.cache_config.cache_hit_alignment_tokens
+        if state_idx < 0 or alignment is None or req.num_computed_tokens % alignment:
+            return False
+
+        # Earlier columns may be evicted. Only the last matched column
+        # must hold a checkpoint in every Mamba group.
+        blocks = req.block_ids
+        return self._mamba_ctx is not None and all(
+            gid < len(blocks)
+            and state_idx < len(blocks[gid])
+            and blocks[gid][state_idx] > NULL_BLOCK_ID
+            for gid in self._mamba_ctx.mamba_group_ids
+        )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        # A drafter can lower cache_config.block_size below the Mamba block size.
+        state_idx = -1
+        if self.prefix_caching:
+            block_size = self.cache_config.mamba_block_size
+            assert block_size is not None
+            state_idx = (new_req_data.num_computed_tokens - 1) // block_size
+
+        if self._request_replay_trackers is not None:
+            if (
+                new_req_data.num_computed_tokens
+                and not self._has_local_prefix_checkpoint(new_req_data, state_idx)
+            ):
+                raise ValueError("ReplaySSM requires a local prefix checkpoint")
+            self._request_replay_trackers[req_index].zero_()
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
         if self.prefix_caching:
-            # Seed the running state block from the resumed/prefilled position.
-            # The column is in mamba blocks. cache_config.block_size is the
-            # min over prefix-cacheable groups, so a drafter group with its own
-            # smaller block (e.g. DFlash) pulls it below mamba_block_size.
-            mamba_block_size = self.cache_config.mamba_block_size
-            assert mamba_block_size is not None
-            self._mamba_state_idx_gpu[req_index].fill_(
-                (new_req_data.num_computed_tokens - 1) // mamba_block_size
-            )
+            self._mamba_state_idx_gpu[req_index].fill_(state_idx)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        if self.vllm_config.use_request_replay and self._replay_indices is None:
+            from vllm.model_executor.layers.mamba.replay_ring import ReplayRingSpec
+
+            context = self.vllm_config.compilation_config.static_forward_context
+            groups = kv_cache_config.kv_cache_groups
+            states = sum(
+                any(
+                    getattr(context[n], "use_replayssm_trackers", False)
+                    for n in g.layer_names
+                )
+                for g in groups
+            )
+            rings = sum(
+                isinstance(next(iter(g.kv_cache_specs.values())), ReplayRingSpec)
+                for g in groups
+            )
+            self._request_replay_trackers = torch.zeros(
+                (self.max_num_reqs, states, 2), dtype=torch.int32, device=self.device
+            )
+            self._replay_indices = torch.zeros(
+                (rings, 3, self.max_num_reqs), dtype=torch.int32, device=self.device
+            )
         if self.cache_config.use_replayssm:
-            assign_replayssm_decode_planners(
+            self._ring_leaders = assign_replayssm_decode_planners(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
+                self._request_replay_trackers,
+                self._replay_indices,
             )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
@@ -367,6 +420,15 @@ class MambaHybridModelState(DefaultModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             pcp_partitioned=input_batch.pcp is not None,
         )
+        if self._ring_leaders:
+            assert self._replay_indices is not None
+            prepare_replay_indices(
+                self._ring_leaders,
+                attn_metadata,
+                input_batch.idx_mapping,
+                self._replay_indices,
+                num_reqs,
+            )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
             ctx = self._mamba_ctx

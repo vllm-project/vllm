@@ -979,7 +979,8 @@ class Qwen4ExpForCausalLM(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm,
+            vllm_config.cache_config.use_replayssm
+            and not vllm_config.use_request_replay,
         )
 
     @classmethod
@@ -1003,7 +1004,9 @@ class Qwen4ExpForCausalLM(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            cache_config.replayssm_buffer_len
+            if cache_config.use_replayssm and not vllm_config.use_request_replay
+            else None,
         )
 
     @classmethod

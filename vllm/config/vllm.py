@@ -722,6 +722,26 @@ class VllmConfig:
         )
 
     @property
+    def use_request_replay(self) -> bool:
+        return (
+            self.use_replayssm_trackers
+            and self.model_config is not None
+            and self.model_config.architecture
+            in (
+                "Qwen4ExpForCausalLM",
+                "Qwen4ExpForConditionalGeneration",
+            )
+            and current_platform.is_cuda()
+            and self.mamba_config.backend == MambaBackendEnum.TRITON
+            and not self.scheduler_config.disable_hybrid_kv_cache_manager
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.max_dcp_size == 1
+            and self.parallel_config.prefill_context_parallel_size == 1
+            and not self.parallel_config.use_ubatching
+            and self.kv_transfer_config is None
+        )
+
+    @property
     def use_replayssm_trackers(self) -> bool:
         """Mamba2 ReplaySSM whose rings follow the runner-committed trackers."""
         return (

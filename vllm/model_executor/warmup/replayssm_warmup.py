@@ -77,12 +77,16 @@ def _temporary_replayssm_autotune_state(
         if not isinstance(module, MambaBase) or not module.use_replayssm:
             continue
         assert module.replayssm_buffer_len is not None
-        # The ring trackers are the last page state: cleared with the other states.
-        for tensor in module.kv_cache:
+        pages = module.kv_cache
+        if module.request_replay_tracker is not None:
+            # Dummy requests use zero-based indices, unlike physical pages.
+            reset_tensors.append(module.request_replay_tracker[:max_num_reqs])
+            pages = (*pages, *module.replayssm_buffers[:3])
+        for tensor in pages:
             if tensor.numel():
                 # Overlaid groups may start at the same address with different
                 # widths. Preserve each bounded view; clearing twice is harmless.
-                reset_tensors.append(tensor)
+                reset_tensors.append(tensor[1 : max_num_reqs + 1])
         # Only Mamba2 keeps 8-bit SSM state, with an FP32 scale page.
         if (
             isinstance(module, MambaMixer2)
@@ -93,7 +97,7 @@ def _temporary_replayssm_autotune_state(
             quantized_modules.append(module)
     # Warm kernels from zero state; 8-bit zero checkpoints decode with scale 1.
     for tensor in reset_tensors:
-        tensor[1 : max_num_reqs + 1].zero_()
+        tensor.zero_()
     for tensor in scale_tensors:
         tensor[1 : max_num_reqs + 1].fill_(1.0)
     # Compile the 8-bit load, store and detached-store variants here, on one
@@ -117,7 +121,7 @@ def _temporary_replayssm_autotune_state(
         if prepare_dummy_block_tables:
             runner.block_tables.get_dummy_block_tables(max_num_reqs)
         for tensor in reset_tensors:
-            tensor[1 : max_num_reqs + 1].zero_()
+            tensor.zero_()
 
 
 def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
@@ -130,7 +134,9 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
         num_committable_kv_blocks,
     )
 
-    num_slots = min(num_committable_kv_blocks(runner) - 1, 2)
+    # Use a separate scratch block for the rings during materialization.
+    ring_slots = int(config.use_request_replay)
+    num_slots = min(num_committable_kv_blocks(runner) - 1 - ring_slots, 2)
     if num_slots <= 0:
         return
 
@@ -174,9 +180,9 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
     if not grouped:
         return
 
-    ensure_kv_cache_blocks(runner, 1 + num_slots)
+    ensure_kv_cache_blocks(runner, 1 + num_slots + ring_slots)
     with _temporary_replayssm_autotune_state(
-        runner, num_slots, prepare_dummy_block_tables=False
+        runner, num_slots + ring_slots, prepare_dummy_block_tables=False
     ):
         context = ReplaySSMModelContext.create(
             grouped, runner.max_num_reqs, materialize_prefixes=prefix_caching
@@ -195,6 +201,9 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
                 dst_cols=live_cols,
                 num_reqs=1,
             )
+        if context.request_slots:
+            for layer in context.mixers:
+                layer.replay_ring.indices[2, :1].fill_(num_slots + 1)
         context.postprocess(
             idx_mapping=idx_mapping,
             query_metadata=torch.tensor(
