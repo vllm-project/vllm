@@ -490,6 +490,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             enable_prompt_tokens_details: false,
                             enable_per_request_metrics: false,
                             enable_force_include_usage: false,
+                            response_role: "assistant",
                             enable_request_id_headers: false,
                             log_error_stack: None,
                             enable_scale_out: None,
@@ -579,7 +580,6 @@ fn serve_args_forward_python_flags_with_separator() {
                             server: ServerUnsupportedArgs {
                                 trust_request_mm_kwargs: None,
                                 enable_prompt_token_ids: None,
-                                response_role: None,
                                 enable_auto_tool_choice: None,
                                 tool_parser_plugin: None,
                                 tool_server: None,
@@ -2028,6 +2028,23 @@ fn serve_passes_return_tokens_as_token_ids_into_config() {
 }
 
 #[test]
+fn serve_passes_response_role_into_config() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--response-role",
+        "bot",
+    ])
+    .unwrap();
+
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    assert_eq!(args.to_server_config().response_role, "bot");
+}
+
+#[test]
 fn serve_passes_enable_force_include_usage_into_config() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -3397,6 +3414,28 @@ fn frontend_args_json_sets_force_include_usage_flag() {
 }
 
 #[test]
+fn frontend_args_json_sets_response_role() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","response_role":"bot"}"#,
+    ])
+    .unwrap();
+
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert_eq!(args.read_args_json().unwrap().server.response_role, "bot");
+}
+
+#[test]
 fn serve_args_parse_cors_flags() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -4633,6 +4672,7 @@ fn serve_args_accept_handshake_aliases() {
                             enable_prompt_tokens_details: false,
                             enable_per_request_metrics: false,
                             enable_force_include_usage: false,
+                            response_role: "assistant",
                             enable_request_id_headers: false,
                             log_error_stack: None,
                             enable_scale_out: None,
@@ -4722,7 +4762,6 @@ fn serve_args_accept_handshake_aliases() {
                             server: ServerUnsupportedArgs {
                                 trust_request_mm_kwargs: None,
                                 enable_prompt_token_ids: None,
-                                response_role: None,
                                 enable_auto_tool_choice: None,
                                 tool_parser_plugin: None,
                                 tool_server: None,
@@ -5097,6 +5136,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     ),
                 },
                 fingerprint_mode: Full,
+                response_role: "assistant",
                 cors: CorsConfig {
                     allow_origins: [],
                     allow_methods: [
@@ -5265,6 +5305,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     ),
                 },
                 fingerprint_mode: Full,
+                response_role: "assistant",
                 cors: CorsConfig {
                     allow_origins: [],
                     allow_methods: [
@@ -5539,6 +5580,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     ),
                 },
                 fingerprint_mode: Full,
+                response_role: "assistant",
                 cors: CorsConfig {
                     allow_origins: [],
                     allow_methods: [
