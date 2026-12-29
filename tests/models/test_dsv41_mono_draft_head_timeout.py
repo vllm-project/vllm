@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU regression test for the DSpark sharded Markov draft-head poll timeout.
+"""GPU regression test for the DSpark sharded Markov draft-head poll timeout.
 
-Runs the real Triton `_markov_head_kernel` with the Triton interpreter and a
-mailbox that never receives the peer words. A timed-out row must report the
-named timeout error and write token 0, never an out-of-range payload token.
+Runs the real Triton `_markov_head_kernel` with a mailbox that never receives the
+peer words. A timed-out row must report the named timeout error and write token 0,
+never an out-of-range payload token.
 """
-
-import os
 
 import pytest
 import torch
@@ -24,8 +22,8 @@ from vllm.models.deepseek_v41.amd.mono import draft_head as D
     ids=["zero_mailbox", "stale_token_42"],
 )
 def test_draft_head_timeout_index_range(word: int) -> None:
-    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
-        pytest.skip("run with TRITON_INTERPRET=1 on CPU or on a GPU node")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
     vocab = 16
     rows = 1
     steps = 1
@@ -38,7 +36,8 @@ def test_draft_head_timeout_index_range(word: int) -> None:
     rs = 1  # next_power_of_2(rows)
     lane_block = 16  # max(16, next_power_of_2(rows))
     mail_words = steps * tp * rs
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda")
+
     base = torch.zeros((lane_block * steps, vocab), dtype=torch.bfloat16, device=device)
     w1 = torch.zeros((vocab, rank_width), dtype=torch.bfloat16, device=device)
     w2 = torch.zeros((vocab, rank_width), dtype=torch.bfloat16, device=device)
@@ -89,8 +88,8 @@ def test_draft_head_timeout_index_range(word: int) -> None:
         num_warps=4,
         num_stages=1,
     )
-    if torch.cuda.is_available():
-        torch.accelerator.synchronize()
+    torch.accelerator.synchronize()
+
     assert int(error.item()) == D.WAIT_ERR_DRAFT_HEAD_POLL
     assert int(tokens[0, 0].item()) == 0, (
         f"timed-out row emitted token {int(tokens[0, 0].item())}, "

@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU regression test for the DeepSeek-V4.1 mono merged-head poll timeout.
+"""GPU regression test for the DeepSeek-V4.1 mono merged-head poll timeout.
 
-Runs the real Triton final kernel with the Triton interpreter on CPU (or a GPU
-when available) and checks that a timed-out row cannot emit an out-of-range
-token or write outside the vocabulary in bin_counts."""
-
-import os
+Runs the real Triton final kernel and checks that a timed-out row cannot emit an
+out-of-range token or write outside the vocabulary in bin_counts, and that the
+words it read are cleared."""
 
 import pytest
 import torch
@@ -23,12 +21,13 @@ from vllm.models.deepseek_v41.amd.mono.lm_head import merged as M
     ids=["zero_mailbox", "stale_token_42"],
 )
 def test_final_kernel_timeout_index_range(word: int) -> None:
-    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
-        pytest.skip("run with TRITON_INTERPRET=1 on CPU or on a GPU node")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
     vocab = 129280
     guard_len = 131072
     sentinel = 12345
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda")
+
     bin_counts = torch.zeros(guard_len, dtype=torch.int32, device=device)
     bin_counts[vocab:] = sentinel
     mail = torch.full((1,), word, dtype=torch.int64, device=device)
@@ -100,8 +99,8 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
         ERR_CODE=M.WAIT_ERR_LM_HEAD_POLL,
         num_warps=1,
     )
-    if torch.cuda.is_available():
-        torch.accelerator.synchronize()
+    torch.accelerator.synchronize()
+
     changed = [
         vocab + i for i in (bin_counts[vocab:] != sentinel).nonzero().flatten().tolist()
     ]
@@ -111,5 +110,6 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
     assert int(sampled[0, 0].item()) == 0, (
         f"timed-out row emitted token {int(sampled[0, 0].item())}"
     )
+    assert int(mail[0].item()) == 0, "the word the row read must be cleared"
     assert int(bin_counts[0].item()) == 1, "timed-out row must count token 0 once"
     assert not changed, f"wrote outside vocab 0..{vocab - 1}: {changed[:3]}"

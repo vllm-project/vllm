@@ -33,6 +33,7 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
+  - vllm/platforms/rocm.py
   - vllm/v1/attention/ops/metadata.py
   - vllm/v1/worker/gpu/input_batch.py
   - vllm/v1/worker/gpu/spec_decode/dflash/
@@ -69,7 +70,7 @@ steps:
     pytest -v -s
     "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[4]"
     "tests/models/test_dsv41_mono_k1_extras.py::test_each_runner_asserts_its_sticky_word[4]"
-  # CPU timeout paths (Triton interpreter or GPU) and the low-CU route guard.
+  # The heads' poll timeouts (1 GPU) and the low-CU route guard.
   - >-
     pytest -v -s
     tests/models/test_dsv41_mono_draft_head_timeout.py

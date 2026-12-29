@@ -322,7 +322,9 @@ def _final_kernel(
     # cannot leave an old word with the next period's tag in the mailbox.
     tl.store(at, 0, mask=mk)
     # A row whose words never arrived must not use stale or zero payloads as a
-    # token id: return token 0 for that row so verify/POST stay in range.
+    # token id: return token 0 for that row so verify/POST stay in range. Token 0
+    # is a real token: only the caller's assert on the error word keeps it from
+    # being served.
     bad_row = (~qm) | (
         tl.sum((((got >> 49) & 0x7FFF) != tag64).to(tl.int32), axis=1) > 0
     )

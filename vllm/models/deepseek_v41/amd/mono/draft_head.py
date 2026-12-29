@@ -273,6 +273,8 @@ def _markov_head_kernel(
             )
             > 0
         )
+        # token 0 is a real token: the caller's assert on the error word fails
+        # the step before a timed-out draft is used
         prev = tl.where(live & ~bad, 0x1FFFF - (win & 0x1FFFF), 0)
         if t == 0:
             tl.store(tokens_ptr + lane * tokens_stride + j, prev, mask=live)
