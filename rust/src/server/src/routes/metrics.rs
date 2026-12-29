@@ -37,6 +37,7 @@ pub async fn scrape(headers: HeaderMap) -> Response {
 /// OpenMetrics is returned only when the header ranks it above plain text, as
 /// the Prometheus server's does.
 fn negotiate_format(headers: &HeaderMap) -> ExpositionFormat {
+    // TODO: use `prometheus_client::encoding::negotiate` once a release after 0.26.0 has it.
     let (mut openmetrics, mut text) = (0.0_f32, 0.0_f32);
     let values = headers.get_all(ACCEPT).iter().filter_map(|value| value.to_str().ok());
     for range in values.flat_map(|value| value.split(',')) {
