@@ -5,7 +5,7 @@ meta:
   provider: "Mistral AI"
   description: "Mistral 5 Flash Preview: a 422B-total / 24B-active multimodal reasoning MoE for agentic and coding work, with linear and sparse attention, a 1M-token context window and built-in MTP, in MXFP4."
   date_added: 2026-12-17
-  date_updated: 2026-12-17
+  date_updated: 2026-12-29
   tasks:
     - multimodal
   related_recipes:
@@ -102,6 +102,8 @@ guide: |
     (nightly until it is in a release).
   - At least 2× B200 or B300, 4× H200 or 8× H100. The default command uses
     TP4 on Blackwell; on two B300s, TP2 also holds the full 1M-token context.
+  - **Frontend:** keep the default frontend selection, which picks Python here.
+    The Rust frontend has no `mistral` chat renderer and refuses to start.
 
   ## Tested configurations
 

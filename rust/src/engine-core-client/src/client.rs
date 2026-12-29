@@ -25,7 +25,9 @@ use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;
-use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel, StagingStatus};
+use crate::protocol::utility::{
+    CheckpointState, PauseMode, SleepLevel, StagingStatus, WeightUpdateState,
+};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
@@ -1113,15 +1115,20 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Finish the current weight update.
-    pub async fn finish_weight_update(&self) -> Result<()> {
-        self.collective_rpc(
-            "finish_weight_update",
-            None,
-            Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
-        )
-        .await?;
+    /// Finish the current weight update and optionally commit `weight_version`.
+    pub async fn finish_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
+        self.inner
+            .call_utility::<(), _>(
+                "finish_weight_update",
+                (weight_version,),
+                Some(self.inner.readiness().recheck_after_call()),
+            )
+            .await?;
+        if let Some(weight_version) = weight_version {
+            self.inner
+                .call_utility::<(), _>("set_weight_version", (weight_version, true), None)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1134,6 +1141,21 @@ impl EngineCoreClient {
     /// Return the committed weight version agreed on by every connected engine.
     pub async fn get_weight_version(&self) -> Result<String> {
         self.call_utility_consensus("get_weight_version", ()).await
+    }
+
+    /// Return the committed weight version and worst weight update state across engines.
+    pub async fn get_weight_info(&self) -> Result<(String, WeightUpdateState)> {
+        let infos: Vec<(String, WeightUpdateState)> =
+            self.call_utility("get_weight_info", ()).await?;
+        if !infos.iter().map(|(version, _)| version).all_equal() {
+            return Err(Error::InconsistentUtilityResults {
+                method: "get_weight_info".to_string(),
+                values: format!("{infos:?}"),
+            });
+        }
+        let state = infos.iter().map(|(_, state)| *state).max().unwrap();
+        let (version, _) = infos.into_iter().next().unwrap();
+        Ok((version, state))
     }
 
     /// Check that every engine can run the model now, as Python's

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::path::PathBuf;
 
 use expect_test::{ExpectFile, expect, expect_file};
@@ -267,6 +268,23 @@ fn tool_results_after_last_user_resume_thinking() {
         "<｜User｜>Check the weather.<｜Assistant｜><think></think>\n\n<｜DSML｜function_calls>"
     ));
     assert!(rendered.ends_with("</function_results>\n\n<think>"));
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let rendered = render_request(&thinking_request(vec![
+        ChatMessage::user("Tune it."),
+        ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: "call-tune".to_string(),
+            name: "tune".to_string(),
+            arguments: r#"{"rate": 1e-05}"#.to_string(),
+        })]),
+        ChatMessage::tool_response("ok", "call-tune"),
+    ]));
+    assert!(
+        rendered.contains("name=\"rate\" string=\"false\">1e-05</｜DSML｜parameter>"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -543,10 +561,7 @@ fn render_rejects_multimodal_input() {
 
     let error = DeepSeekV32ChatRenderer::default().render(&request).unwrap_err();
 
-    assert!(matches!(
-        error,
-        Error::UnsupportedMultimodalContent("image_url")
-    ));
+    assert_matches!(error, Error::UnsupportedMultimodalContent("image_url"));
 }
 
 /// V3.2 has no form of a tool reference: a tool search result is written as
