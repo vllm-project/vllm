@@ -58,6 +58,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BlobBlockHashes,
     ChunkedTokenDatabase,
+    LocalPrefixBlockHashes,
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
@@ -78,6 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
+    LOOKUP_SUFFIX_MSG,
     RESET_MSG,
     RESP_ERR,
     RESP_OK,
@@ -2734,19 +2736,36 @@ class MooncakeStoreWorker:
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        skip_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """Check how many prefix tokens exist in the store.
 
         Checks across all rank-specific key namespaces that may be loaded. A
         hit covering all `num_tokens` is re-derived below the request end so
         the last token is recomputed for sampling.
+
+        When `skip_tokens > 0`, blocks at or below the lcm-aligned local prefix
+        are treated as already present in local HBM and skipped during store
+        probing.
         """
         if self._capacity_only:
             return MooncakeLookupResult(0)
 
         token_len = self.coord.align_lookup_length(num_tokens)
         if not block_hashes or token_len <= 0:
+            return MooncakeLookupResult(0)
+
+        skip_tokens = (
+            max(0, min(skip_tokens, token_len))
+            // self.coord.lcm_block_size
+            * self.coord.lcm_block_size
+        )
+        if skip_tokens > 0 and skip_tokens >= self.coord.align_lookup_length(
+            num_tokens - 1
+        ):
             return MooncakeLookupResult(0)
 
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
@@ -2762,10 +2781,11 @@ class MooncakeStoreWorker:
             key_prefixes = self._lookup_key_prefixes[g_idx]
             lookup_mask = None if lookup_masks is None else lookup_masks[g_idx]
             unit_size = self.hash_block_size if fine_grained else db.chunk_size
+            start_unit = skip_tokens // unit_size
             max_units = (
                 min(token_len, len(block_hashes) * self.hash_block_size) // unit_size
             )
-            for unit_id in range(max_units):
+            for unit_id in range(start_unit, max_units):
                 block_id = unit_id * unit_size // spec_block_size
                 if lookup_mask is not None and (
                     block_id >= len(lookup_mask) or not lookup_mask[block_id]
@@ -2840,17 +2860,35 @@ class MooncakeStoreWorker:
                 preceding_chunks_present &= present
             pos += count
 
+        if not exists_set:
+            return MooncakeLookupResult(0)
+
+        lookup_hashes = block_hashes
+        if skip_tokens > 0:
+            skip_hashes = skip_tokens // self.hash_block_size
+            if not (
+                isinstance(block_hashes, BlobBlockHashes)
+                and block_hashes.skip_hashes >= skip_hashes
+            ):
+                lookup_hashes = LocalPrefixBlockHashes(block_hashes, skip_hashes)
+
         hit, load_masks = self._longest_hit(
-            num_tokens, token_len, block_hashes, exists_set
+            num_tokens, token_len, lookup_hashes, exists_set, skip_tokens
         )
         if self._selective_lease is None:
             return hit
         return self._selective_lease.lease_hit(
-            block_hashes,
+            lookup_hashes,
             hit,
             load_masks,
             exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
+            functools.partial(
+                self._longest_hit,
+                num_tokens,
+                token_len,
+                lookup_hashes,
+                skip_tokens=skip_tokens,
+            ),
         )
 
     def _longest_hit(
@@ -2859,6 +2897,7 @@ class MooncakeStoreWorker:
         token_len: int,
         block_hashes: Sequence[BlockHash],
         exists_set: set[tuple[int, bytes]],
+        skip_tokens: int = 0,
     ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
         """Longest prefix hit and its load masks over the stored group/hash pairs."""
         cached_block_pool = ExternalCachedBlockPool(
@@ -2879,6 +2918,18 @@ class MooncakeStoreWorker:
                 usable_length,
                 cached_block_pool,
             )
+        if skip_tokens and hit_length <= skip_tokens:
+            return MooncakeLookupResult(0), ()
+        if skip_tokens:
+            # Exclude locally cached blocks across every group so selective
+            # leasing only leases blocks the receiver will actually load.
+            for g_idx, g in enumerate(self._kv_cache_groups):
+                mask = load_masks[g_idx]
+                if not mask:
+                    continue
+                local_blocks = min(skip_tokens // g.block_size, len(mask))
+                for b in range(local_blocks):
+                    mask[b] = False
         return (
             MooncakeLookupResult(
                 hit_length,
@@ -3020,13 +3071,38 @@ class LookupKeyServer:
                 all_frames = self.socket.recv_multipart(copy=False)
                 msg_type = bytes(all_frames[0])
 
-                if msg_type == LOOKUP_MSG:
+                if msg_type in (LOOKUP_MSG, LOOKUP_SUFFIX_MSG):
+                    expected_frames = 5 if msg_type == LOOKUP_SUFFIX_MSG else 4
+                    if len(all_frames) != expected_frames:
+                        self.socket.send(RESP_ERR)
+                        continue
                     num_tokens = int.from_bytes(all_frames[1], byteorder="big")
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
                     blob = all_frames[3].buffer
-                    block_hashes = BlobBlockHashes(blob, hash_len)
+                    skip_tokens = 0
+                    skip_hashes = 0
+                    if msg_type == LOOKUP_SUFFIX_MSG:
+                        if len(all_frames[4]) != 4:
+                            self.socket.send(RESP_ERR)
+                            continue
+                        skip_tokens = int.from_bytes(all_frames[4], byteorder="big")
+                        if (
+                            skip_tokens % self.store_worker.coord.lcm_block_size != 0
+                            or skip_tokens % self.store_worker.hash_block_size != 0
+                        ):
+                            self.socket.send(RESP_ERR)
+                            continue
+                        skip_hashes = skip_tokens // self.store_worker.hash_block_size
+                    block_hashes = BlobBlockHashes(
+                        blob, hash_len, skip_hashes=skip_hashes
+                    )
                     try:
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
+                        if skip_tokens > 0:
+                            result = self.store_worker.lookup(
+                                num_tokens, block_hashes, skip_tokens=skip_tokens
+                            )
+                        else:
+                            result = self.store_worker.lookup(num_tokens, block_hashes)
                         self.socket.send(
                             RESP_ERR
                             if result is None
@@ -3082,7 +3158,7 @@ RESET_TIMEOUT_S = 60.0
 @dataclasses.dataclass(slots=True)
 class LookupState:
     future: Future[MooncakeLookupResult]
-    signature: tuple[int, int, bytes]
+    signature: tuple[int, int, bytes, int]
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
@@ -3097,13 +3173,14 @@ class LookupState:
 
 
 def _lookup_signature(
-    num_tokens: int, block_hashes: list[BlockHash]
-) -> tuple[int, int, bytes]:
+    num_tokens: int, block_hashes: list[BlockHash], skip_tokens: int = 0
+) -> tuple[int, int, bytes, int]:
     # Block hashes form a cumulative chain; its last hash identifies it.
     return (
         num_tokens,
         len(block_hashes),
         bytes(block_hashes[-1]) if block_hashes else b"",
+        skip_tokens,
     )
 
 
@@ -3171,53 +3248,38 @@ class LookupKeyClient:
                 continue
 
     def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        deadline: float,
+        skip_tokens: int = 0,
     ) -> MooncakeLookupResult:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
         hash_len = len(block_hashes[0]) if block_hashes else 0
-        all_frames = (
-            LOOKUP_MSG,
-            num_tokens.to_bytes(4, byteorder="big"),
-            hash_len.to_bytes(2, byteorder="big"),
-            b"".join(block_hashes),
-        )
+        if skip_tokens > 0:
+            all_frames: tuple[bytes, ...] = (
+                LOOKUP_SUFFIX_MSG,
+                num_tokens.to_bytes(4, byteorder="big"),
+                hash_len.to_bytes(2, byteorder="big"),
+                b"".join(block_hashes),
+                skip_tokens.to_bytes(4, byteorder="big"),
+            )
+        else:
+            all_frames = (
+                LOOKUP_MSG,
+                num_tokens.to_bytes(4, byteorder="big"),
+                hash_len.to_bytes(2, byteorder="big"),
+                b"".join(block_hashes),
+            )
         return decode_lookup_response(self._request(all_frames, deadline))
 
-    def lookup(
+    def _resolve_state(
         self,
         req_id: str,
-        num_tokens: int,
-        block_hashes: list[BlockHash],
-        non_block: bool = False,
+        state: LookupState,
+        non_block: bool,
     ) -> MooncakeLookupResult | None:
-        """If non_block is True, will return None until the result is ready,
-        then cache it until expiry or discard()."""
-        now = time.monotonic()
-        signature = _lookup_signature(num_tokens, block_hashes)
-        state = self._lookups.get(req_id)
-        if state is not None and (
-            state.signature != signature
-            or (
-                state.completed_at is not None
-                and now - state.completed_at > self._lookup_ttl_s
-            )
-        ):
-            self.discard(req_id)
-            state = None
-        if state is None:
-            # Only new lookups are gated; pending ones are bounded by deadline.
-            if not self.circuit_breaker.allow():
-                return MooncakeLookupResult(0)
-            deadline = now + self._lookup_timeout_s
-            state = LookupState(
-                future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
-                ),
-                signature=signature,
-                deadline=deadline,
-            )
-            self._lookups[req_id] = state
         if state.result is None:
             remaining_s = state.deadline - time.monotonic()
             if non_block and not state.future.done() and remaining_s > 0:
@@ -3234,7 +3296,70 @@ class LookupKeyClient:
                     self.circuit_breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
                 state.result = MooncakeLookupResult(0)
-        result = state.result
+        return state.result
+
+    def lookup(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        non_block: bool = False,
+        *,
+        skip_tokens: int = 0,
+        skip_hashes: int = 0,
+    ) -> MooncakeLookupResult | None:
+        """If non_block is True, will return None until the result is ready,
+        then cache it until expiry or discard()."""
+        if skip_tokens < 0 or skip_hashes < 0 or (skip_tokens > 0) != (skip_hashes > 0):
+            raise ValueError(
+                "skip_tokens and skip_hashes must both be positive or both be zero "
+                f"(got skip_tokens={skip_tokens}, skip_hashes={skip_hashes})"
+            )
+        now = time.monotonic()
+        signature = _lookup_signature(num_tokens, block_hashes, skip_tokens)
+        state = self._lookups.get(req_id)
+        if state is not None:
+            expired = (
+                state.completed_at is not None
+                and now - state.completed_at > self._lookup_ttl_s
+            )
+            if expired:
+                self.discard(req_id)
+                state = None
+            elif state.signature != signature:
+                # Reuse an earlier full-prompt prefetch when it already hit past
+                # skip_tokens; only fall back to suffix lookup otherwise.
+                if skip_tokens > 0 and state.signature == (*signature[:3], 0):
+                    prefetched = self._resolve_state(req_id, state, non_block)
+                    if prefetched is None:
+                        return None
+                    if prefetched.hit_length > skip_tokens:
+                        if not non_block:
+                            self.discard(req_id)
+                        return prefetched
+                self.discard(req_id)
+                state = None
+        if state is None:
+            if skip_tokens > 0 and skip_hashes >= len(block_hashes):
+                return MooncakeLookupResult(0)
+            # Only new lookups are gated; pending ones are bounded by deadline.
+            if not self.circuit_breaker.allow():
+                return MooncakeLookupResult(0)
+            deadline = now + self._lookup_timeout_s
+            wire_hashes = (
+                block_hashes[skip_hashes:] if skip_tokens > 0 else list(block_hashes)
+            )
+            state = LookupState(
+                future=self.executor.submit(
+                    self._lookup, num_tokens, wire_hashes, deadline, skip_tokens
+                ),
+                signature=signature,
+                deadline=deadline,
+            )
+            self._lookups[req_id] = state
+        result = self._resolve_state(req_id, state, non_block)
+        if result is None:
+            return None
         if not non_block:
             self.discard(req_id)
         return result

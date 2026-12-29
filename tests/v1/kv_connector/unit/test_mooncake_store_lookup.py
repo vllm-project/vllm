@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import tempfile
 import threading
 import time
@@ -14,10 +15,22 @@ from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
+    LOCAL_CACHED_HASH,
+    BlobBlockHashes,
+    ChunkedTokenDatabase,
     MooncakeLookupResult,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import PoolKey
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LOOKUP_MSG,
+    LOOKUP_SUFFIX_MSG,
     encode_lookup_response,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease import (  # noqa: E501
+    SelectiveLookupLease,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (  # noqa: E501
+    MooncakeStoreService,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -246,3 +259,241 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+def test_suffix_lookup_wire_sends_only_suffix_hashes(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    """Suffix lookup must send LOOKUP_SUFFIX_MSG with only the uncached tail."""
+    client, peer = lookup_service
+    hashes = [i.to_bytes(4, "big") for i in range(10)]
+    received: list[list[bytes]] = []
+
+    def serve() -> None:
+        frames = peer.recv_multipart()
+        received.append(frames)
+        peer.send(encode_lookup_response(MooncakeLookupResult(144)))
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        res = client.lookup(
+            "suffix-req",
+            161,
+            hashes,
+            skip_tokens=112,
+            skip_hashes=7,
+        )
+        assert res is not None and res.hit_length == 144
+    finally:
+        server.join(10)
+
+    assert len(received) == 1
+    frames = received[0]
+    assert len(frames) == 5
+    assert frames[0] == LOOKUP_SUFFIX_MSG
+    assert int.from_bytes(frames[1], "big") == 161
+    assert int.from_bytes(frames[2], "big") == 4
+    # Only the 3 suffix hashes (indices 7, 8, 9) are sent over ZMQ.
+    assert frames[3] == b"".join(hashes[7:])
+    assert int.from_bytes(frames[4], "big") == 112
+
+
+def test_suffix_lookup_reuses_matching_prefetch_and_rescues_l1_hole(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    """Reuse a prefetch that already hit past skip_tokens; re-query on miss."""
+    client, peer = lookup_service
+    hashes = [i.to_bytes(4, "big") for i in range(8)]
+    seen_tags: list[bytes] = []
+
+    def serve() -> None:
+        # Req 1: prefetch returns hit=96 (> skip_tokens=64) -> reused, 1 RPC.
+        f1 = peer.recv_multipart()
+        seen_tags.append(f1[0])
+        peer.send(encode_lookup_response(MooncakeLookupResult(96)))
+        # Req 2: prefetch returns 0 (L1 hole) -> suffix fallback rescues 96.
+        f2 = peer.recv_multipart()
+        seen_tags.append(f2[0])
+        peer.send(encode_lookup_response(MooncakeLookupResult(0)))
+        f3 = peer.recv_multipart()
+        seen_tags.append(f3[0])
+        peer.send(encode_lookup_response(MooncakeLookupResult(96)))
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        assert client.prefetch("hit-req", 129, hashes)
+        res1 = client.lookup("hit-req", 129, hashes, skip_tokens=64, skip_hashes=4)
+        assert res1 is not None and res1.hit_length == 96
+
+        assert client.prefetch("hole-req", 129, hashes)
+        res2 = client.lookup("hole-req", 129, hashes, skip_tokens=64, skip_hashes=4)
+        assert res2 is not None and res2.hit_length == 96
+    finally:
+        server.join(10)
+
+    assert seen_tags == [LOOKUP_MSG, LOOKUP_MSG, LOOKUP_SUFFIX_MSG]
+
+
+def test_blob_block_hashes_skip_hashes_returns_local_sentinel() -> None:
+    suffix = [b"h3", b"h4"]
+    view = BlobBlockHashes(memoryview(b"".join(suffix)), hash_len=2, skip_hashes=3)
+    assert len(view) == 5
+    assert view[0] is LOCAL_CACHED_HASH
+    assert view[2] is LOCAL_CACHED_HASH
+    assert bytes(view[3]) == b"h3"
+    assert bytes(view[4]) == b"h4"
+    assert bytes(view[-1]) == b"h4"
+
+
+def test_suffix_lookup_hybrid_swa_mamba_and_selective_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Suffix lookup handles SWA crossing skip_tokens, Mamba tail, and lease."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheGroup,
+        MambaSpec,
+        ManagerConfig,
+    )
+
+    bs = 16
+    groups = [
+        KVCacheGroup(
+            kv_cache_specs={
+                "fa": AttentionSpec(
+                    block_size=bs, num_kv_heads=4, head_size=32, dtype=torch.bfloat16
+                ),
+            },
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=bs,
+        ),
+        KVCacheGroup(
+            kv_cache_specs={
+                "swa": AttentionSpec(
+                    block_size=bs, num_kv_heads=4, head_size=32, dtype=torch.bfloat16
+                ),
+            },
+            manager_config=ManagerConfig(
+                SlidingWindowManager,
+                SlidingWindowManager.Params(sliding_window=64),
+            ),
+            block_size=bs,
+        ),
+        KVCacheGroup(
+            kv_cache_specs={
+                "mamba": MambaSpec(
+                    block_size=bs, shapes=((4, 32),), dtypes=(torch.bfloat16,)
+                ),
+            },
+            manager_config=ManagerConfig(
+                MambaManager, MambaManager.Params(enable_prefix_caching=True)
+            ),
+            block_size=bs,
+        ),
+    ]
+    hashes = [BlockHash(f"blk{i:05d}".encode()) for i in range(8)]
+    # Local HBM covers blocks 0..3 (skip_tokens=64). Store lacks blocks 0..3
+    # (L1 hole!) and only holds suffix blocks 4, 5 for FA & SWA plus Mamba
+    # checkpoint at block 5 -> hit_length = 96, SWA window [32, 96) crosses 64.
+    probed: list[list[str]] = []
+    leased: list[list[str]] = []
+    present: set[str] = {
+        PoolKey.build_key_string("g0_r0", hashes[4].hex()),
+        PoolKey.build_key_string("g0_r0", hashes[5].hex()),
+        PoolKey.build_key_string("g1_r0", hashes[4].hex()),
+        PoolKey.build_key_string("g1_r0", hashes[5].hex()),
+        PoolKey.build_key_string("g2_r0", hashes[5].hex()),
+    }
+
+    class _FakeStore:
+        def batch_probe_key(self, keys: list[str]) -> list[int]:
+            probed.append(list(keys))
+            return [1 if k in present else 0 for k in keys]
+
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            leased.append(list(keys))
+            return [1 if k in present else 0 for k in keys]
+
+    store = _FakeStore()
+    w = object.__new__(worker.MooncakeStoreWorker)
+    w._capacity_only = False
+    w.store = store
+    w.store_service = MooncakeStoreService(store)
+    w.hash_block_size = bs
+    w._kv_cache_groups = groups
+    w.coord = worker.MooncakeStoreCoordinator(
+        groups, scheduler_block_size=bs, hash_block_size=bs
+    )
+    w.token_dbs = [
+        ChunkedTokenDatabase(
+            metadata=None,  # type: ignore[arg-type]
+            chunk_size=bs,
+            store_layout=SimpleNamespace(block_size=bs, hash_block_size=bs),  # type: ignore[arg-type]
+        )
+        for _ in groups
+    ]
+    w._lookup_key_prefixes = [[f"g{i}_r0"] for i in range(len(groups))]
+    w._record_kv_connector_operation = lambda *a, **kw: None
+    w.kv_send_thread = None
+    w._selective_lease = SelectiveLookupLease(
+        store, w.token_dbs, groups, w._lookup_key_prefixes, lambda *a, **kw: None
+    )
+
+    with tempfile.TemporaryDirectory(prefix="mc-suf-", dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        cfg = VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"lookup_timeout_s": 5.0},
+            ),
+        )
+        srv = worker.LookupKeyServer(w, cfg)
+        cli = worker.LookupKeyClient(cfg)
+        try:
+            res = cli.lookup("hyb", 129, hashes, skip_tokens=64, skip_hashes=4)
+            assert res is not None and res.hit_length == 96
+        finally:
+            srv.running = False
+            with contextlib.suppress(Exception):
+                cli.executor.submit(
+                    cli._request, (b"__stop__",), time.monotonic() + 2.0
+                ).result(timeout=2.5)
+            srv.thread.join(timeout=2.0)
+            cli.executor.shutdown(wait=True, cancel_futures=True)
+            cli.close()
+            cli.ctx.term()
+            srv.close()
+            srv.ctx.term()
+
+    # None of blocks 0..3 were probed or leased for any group (FA, SWA, Mamba).
+    local_hexes = {h.hex() for h in hashes[:4]}
+    assert probed and all(k.rsplit("@", 1)[-1] not in local_hexes for k in probed[0])
+    assert len(leased) == 1
+    assert set(leased[0]) == present
+
+
+def test_suffix_lookup_rejects_mismatched_skip_args(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, _ = lookup_service
+    hashes = [b"h0", b"h1"]
+    with pytest.raises(ValueError, match="skip_tokens and skip_hashes"):
+        client.lookup("bad-1", 33, hashes, skip_tokens=16)
+    with pytest.raises(ValueError, match="skip_tokens and skip_hashes"):
+        client.lookup("bad-2", 33, hashes, skip_hashes=1)

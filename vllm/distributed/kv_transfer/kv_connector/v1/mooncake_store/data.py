@@ -29,15 +29,25 @@ from vllm.v1.core.kv_cache_utils import (
 logger = init_logger(__name__)
 
 
+# Sentinel returned for omitted locally cached prefix positions; checked by
+# object identity in ExternalCachedBlockPool so it cannot collide with hashes.
+LOCAL_CACHED_HASH = BlockHash(b"")
+
+
 class BlobBlockHashes(Sequence[BlockHash]):
     """Lazy view over a flat buffer of fixed-size block hashes to avoid the overhead
     of materializing all hashes upfront.
+
+    When `skip_hashes > 0`, indices `[0, skip_hashes)` represent a locally cached
+    prefix omitted from the wire buffer and resolve to `LOCAL_CACHED_HASH`.
     """
 
-    def __init__(self, blob: memoryview, hash_len: int):
+    def __init__(self, blob: memoryview, hash_len: int, skip_hashes: int = 0):
         self._blob = blob
         self._hash_len = hash_len
-        self._n = len(blob) // hash_len if hash_len else 0
+        self.skip_hashes = skip_hashes
+        self._suffix_n = len(blob) // hash_len if hash_len else 0
+        self._n = skip_hashes + self._suffix_n
 
     def __len__(self) -> int:
         return self._n
@@ -49,8 +59,33 @@ class BlobBlockHashes(Sequence[BlockHash]):
             idx += self._n
         if not 0 <= idx < self._n:
             raise IndexError(idx)
-        off = idx * self._hash_len
+        if idx < self.skip_hashes:
+            return LOCAL_CACHED_HASH
+        off = (idx - self.skip_hashes) * self._hash_len
         return BlockHash(self._blob[off : off + self._hash_len])
+
+
+class LocalPrefixBlockHashes(Sequence[BlockHash]):
+    """Lazy view that masks indices `[0, skip_hashes)` with `LOCAL_CACHED_HASH`."""
+
+    def __init__(self, block_hashes: Sequence[BlockHash], skip_hashes: int):
+        self._block_hashes = block_hashes
+        self.skip_hashes = skip_hashes
+
+    def __len__(self) -> int:
+        return len(self._block_hashes)
+
+    def __getitem__(self, idx):
+        n = len(self._block_hashes)
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(n))]
+        if idx < 0:
+            idx += n
+        if not 0 <= idx < n:
+            raise IndexError(idx)
+        if idx < self.skip_hashes:
+            return LOCAL_CACHED_HASH
+        return self._block_hashes[idx]
 
 
 class _CompactChunkHashList(BlockHashListWithBlockSize):

@@ -6,6 +6,9 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+    LOCAL_CACHED_HASH,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
@@ -53,7 +56,7 @@ class ExternalCachedBlockPool:
     ) -> list[KVCacheBlock] | None:
         # Mirrors BlockPool.get_cached_block: hit only when every group_id
         # (groups sharing a spec) has the hash cached.
-        if self._exists is None:
+        if self._exists is None or block_hash is LOCAL_CACHED_HASH:
             return [self._present_block] * len(group_ids)
         h = bytes(block_hash)
         if all((g, h) in self._exists for g in group_ids):
@@ -62,6 +65,8 @@ class ExternalCachedBlockPool:
 
     def contains(self, group_id: int, block_hash: BlockHash) -> bool:
         """Return whether a group has a loadable key for this hash."""
+        if block_hash is LOCAL_CACHED_HASH:
+            return True
         return (
             self._exists is not None and (group_id, bytes(block_hash)) in self._exists
         )

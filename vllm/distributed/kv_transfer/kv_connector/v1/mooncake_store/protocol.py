@@ -20,6 +20,15 @@ Wire format (REQ/REP over IPC):
                   or more 8-byte tail-key boundaries. Each entry is group_id
                   (u32), then boundary_tokens (u32).
 
+      msg_type == LOOKUP_SUFFIX_MSG:
+          frame 1: num_tokens (u32 big-endian, 4 bytes)
+          frame 2: hash_len (u16 big-endian, 2 bytes)
+          frame 3: raw suffix block hashes starting at skip_tokens concatenated
+                   back-to-back (omitting the locally cached prefix)
+          frame 4: skip_tokens (u32 big-endian, 4 bytes); locally cached prefix
+                   length aligned to `lcm_block_size`
+        Response: same as LOOKUP_MSG.
+
       msg_type == RESET_MSG:
           (no payload frames)
         Response: [RESP_OK] or [RESP_ERR]
@@ -40,6 +49,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 
 # Request message-type tags. Frame 0 of every request.
 LOOKUP_MSG: bytes = b"lookup"
+LOOKUP_SUFFIX_MSG: bytes = b"lookup_suffix_v1"
 RESET_MSG: bytes = b"reset"
 
 # Single-byte response status codes for admin commands.
