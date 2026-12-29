@@ -547,6 +547,50 @@ def test_invalid_sync_load_budget_is_rejected(budget, match):
         )
 
 
+def test_sync_load_budget_defaults_to_eighth_of_local_tier():
+    kv_cache_config = _make_kv_cache_config()
+    config = _make_vllm_config(
+        tensor_parallel_size=2,
+        extra_config={"cpu_bytes_to_use": 8 << 20},
+    )
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    scheduler_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(offloading_config), config, kv_cache_config
+    )
+
+    assert scheduler_config.sync_load_budget_bytes == (8 << 20) // 2 // 8
+
+
+def test_explicit_zero_sync_load_budget_disables_default():
+    kv_cache_config = _make_kv_cache_config()
+    config = _make_vllm_config(
+        extra_config={
+            "cpu_bytes_to_use": 8 << 20,
+            "sync_load_budget_bytes": 0,
+        }
+    )
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    scheduler_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(offloading_config), config, kv_cache_config
+    )
+
+    assert scheduler_config.sync_load_budget_bytes == 0
+
+
+@pytest.mark.parametrize("mamba", [False, True])
+def test_sync_load_budget_default_is_disabled_for_mamba_models(mamba: bool):
+    kv_cache_config = (
+        _make_mamba_hybrid_kv_cache_config() if mamba else _make_kv_cache_config()
+    )
+    config = _make_vllm_config(extra_config={"cpu_bytes_to_use": 8 << 20})
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    scheduler_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(offloading_config), config, kv_cache_config
+    )
+
+    assert scheduler_config.sync_load_budget_bytes == (0 if mamba else (8 << 20) // 8)
+
+
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
 def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     auto_total_host_mem_gib, expected

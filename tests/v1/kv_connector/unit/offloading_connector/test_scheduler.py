@@ -472,6 +472,7 @@ def _chunked_local_tier(
             "blocks_per_chunk": blocks_per_chunk,
             # A chunk of these one-head layers fits in one aligned page.
             "cpu_bytes_to_use": num_cpu_chunks * CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
         },
     )
     kv_config = as_single_stage(
@@ -1970,7 +1971,10 @@ def _make_pending_attention_scheduler(pending_chunk: int = 2):
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 24,
+            "sync_load_budget_bytes": 0,
+        },
     )
     config.cache_config.prefix_cache_retention_interval = 0
     attention = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -2071,7 +2075,10 @@ def test_unconfirmed_attention_does_not_register_junction():
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 24,
+            "sync_load_budget_bytes": 0,
+        },
     )
     config.cache_config.prefix_cache_retention_interval = 0
     kv_config = _make_mamba_hybrid_kv_cache_config()
@@ -2701,7 +2708,10 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 24,
+            "sync_load_budget_bytes": 0,
+        },
     )
     attention = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     kv_config = as_single_stage(
@@ -3464,7 +3474,10 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "sync_load_budget_bytes": 0,
+        },
     )
     config.cache_config.prefix_match_unit = 4
     kv_config = _make_mamba_hybrid_kv_cache_config()
@@ -3662,6 +3675,7 @@ def _make_tiering_engine_scheduler(
         kv_connector_extra_config={
             "spec_name": "TieringOffloadingSpec",
             "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
             "secondary_tiers": secondary_tiers,
             **extra_config,
         },
@@ -3927,8 +3941,8 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
                     "kv_role": "kv_both",
                     "kv_connector_extra_config": {
                         "spec_name": "TieringOffloadingSpec",
-                        "cpu_bytes_to_use": 16
-                        * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+                        "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+                        "sync_load_budget_bytes": 0,
                         "secondary_tiers": [],
                         "eviction_policy": "RecordingLRUCachePolicy",
                         "cache_policy_module_path": __name__,
@@ -4839,7 +4853,8 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
-            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
         },
     )
     config.scheduler_config.async_scheduling = async_scheduling
@@ -4904,7 +4919,8 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
-            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
         },
     )
     config.scheduler_config.async_scheduling = async_scheduling
@@ -6619,7 +6635,11 @@ def test_swa_store_with_different_chunk_sizes(chunk: list[int], stored_blocks: i
         block_size=4,
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"blocks_per_chunk": 4, "cpu_bytes_to_use": 1 << 24},
+        kv_connector_extra_config={
+            "blocks_per_chunk": 4,
+            "cpu_bytes_to_use": 1 << 24,
+            "sync_load_budget_bytes": 0,
+        },
     )
     kv_cache_config = as_single_stage(
         KVCacheConfig(
@@ -7660,6 +7680,7 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
         kv_role="kv_both",
         kv_connector_extra_config={
             "cpu_bytes_to_use": 4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
             "offload_prompt_only": False,
         },
     )
@@ -7737,6 +7758,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
         kv_role="kv_both",
         kv_connector_extra_config={
             "cpu_bytes_to_use": 4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
             "offload_prompt_only": False,
         },
     )
@@ -7814,6 +7836,7 @@ def test_full_attention_pending_store_with_bounded_replay(prefix_tokens):
         kv_role="kv_both",
         kv_connector_extra_config={
             "cpu_bytes_to_use": 8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "sync_load_budget_bytes": 0,
             "offload_prompt_only": False,
         },
     )
@@ -7899,6 +7922,7 @@ def test_async_load_fences_block_writes(
     """
     extra_config: dict = {
         "cpu_bytes_to_use": 8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        "sync_load_budget_bytes": 0,
         "offload_prompt_only": False,
     }
     config = create_vllm_config(
@@ -11675,7 +11699,10 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "sync_load_budget_bytes": 0,
+        },
     )
     config.cache_config.prefix_match_unit = hash_size
     # Simulate two ranks without launching workers or probing the local GPU count.
@@ -11861,6 +11888,7 @@ def _make_sparse_mamba_offload_engine(
         num_speculative_tokens=num_speculative_tokens or None,
         kv_connector_extra_config={
             "cpu_bytes_to_use": 1 << 20,
+            "sync_load_budget_bytes": 0,
             "offload_prompt_only": offload_prompt_only,
         },
     )

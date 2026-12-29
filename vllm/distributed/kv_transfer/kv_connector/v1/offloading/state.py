@@ -298,9 +298,23 @@ class SchedulerOffloadConfig(NamedTuple):
                     )
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
-        sync_load_budget_bytes = get_int_option(
-            spec.extra_config, "sync_load_budget_bytes", 0
-        )
+        num_workers = max(1, vllm_config.parallel_config.world_size)
+        if "sync_load_budget_bytes" in spec.extra_config:
+            sync_load_budget_bytes = get_int_option(
+                spec.extra_config, "sync_load_budget_bytes", 0
+            )
+            explicit_sync_load_budget = True
+        else:
+            explicit_sync_load_budget = False
+            cpu_bytes_to_use = spec.extra_config.get("cpu_bytes_to_use")
+            # Local CPU tiers benefit from loading a hit within the step: the
+            # DMA is fast compared with recomputing the prefix. Give each
+            # worker 1/8 of its local tier capacity as the per-step budget.
+            sync_load_budget_bytes = (
+                max(0, int(cpu_bytes_to_use) // num_workers // 8)
+                if cpu_bytes_to_use is not None
+                else 0
+            )
         if sync_load_budget_bytes < 0:
             raise ValueError(
                 f"sync_load_budget_bytes "
@@ -308,15 +322,16 @@ class SchedulerOffloadConfig(NamedTuple):
             )
         if sync_load_budget_bytes and has_partial_recurrent_group:
             # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
-            logger.warning_once(
-                "sync_load_budget_bytes=%d is not supported for models with "
-                "Mamba layers yet; loading CPU hits asynchronously instead.",
-                sync_load_budget_bytes,
-            )
+            if explicit_sync_load_budget:
+                logger.warning_once(
+                    "sync_load_budget_bytes=%d is not supported for models with "
+                    "Mamba layers yet; loading CPU hits asynchronously instead.",
+                    sync_load_budget_bytes,
+                )
             sync_load_budget_bytes = 0
 
         return cls(
-            num_workers=vllm_config.parallel_config.world_size,
+            num_workers=num_workers,
             kv_group_configs=kv_group_configs,
             blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
