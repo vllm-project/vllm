@@ -270,7 +270,7 @@ mod tests {
             serde_json::json!({"type": "UnknownEvent"}),
         ] {
             let payload = rmp_serde::to_vec_named(&invalid).unwrap();
-            assert!(rmp_serde::from_slice::<KvCacheEvent>(&payload).is_err());
+            rmp_serde::from_slice::<KvCacheEvent>(&payload).unwrap_err();
         }
     }
 }
