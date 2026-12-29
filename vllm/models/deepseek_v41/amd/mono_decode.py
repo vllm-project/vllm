@@ -525,31 +525,6 @@ def _ixp_weights(
     return w_kv, w_w
 
 
-def _check_adaptive_verification(vllm_config) -> None:
-    """Reject adaptive verification at TP4 on MI350P, where its startup
-    profiling crashes with an illegal memory access."""
-    spec = getattr(vllm_config, "speculative_config", None)
-    parallel = getattr(vllm_config, "parallel_config", None)
-    kernel = getattr(vllm_config, "kernel_config", None)
-    if spec is None or parallel is None or kernel is None:
-        return
-    if not getattr(kernel, "monokernel", False):
-        return
-    if getattr(parallel, "tensor_parallel_size", None) != 4:
-        return
-    if getattr(spec, "method", None) != "dspark":
-        return
-    if not mono_on_128_ctas():
-        return
-    if getattr(spec, "enable_adaptive_verification", False):
-        raise ValueError(
-            "Adaptive verification is not supported for DeepSeek-V4.1 with "
-            "DSpark on the MI350P (gfx950, 128 CUs) TP4 --monokernel "
-            "configuration: it crashes during startup with an HSA illegal "
-            "memory access. Set enable_adaptive_verification=false."
-        )
-
-
 class MonoDecodeLayer:
     """One decoder layer's mono path (`create`: None when the layer is not
     eligible): the whole layer (`__call__`) or, with `ffn_only`, the FFN
@@ -589,8 +564,6 @@ class MonoDecodeLayer:
         # current config is not set, so they read the flag recorded here.
         ops.record_monokernel(vllm_config)
         mono = MonoDecodeLayer._create(layer, vllm_config)
-        if mono is not None:
-            _check_adaptive_verification(vllm_config)
         if mono is not None and _on_gfx942():
             _copy_942_at_load(layer, mono.ffn_only)
         elif mono is not None:
