@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
 )
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -294,8 +294,28 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         return True if return_success else None
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
-        """Local slots that logical expert `expert_id` occupies on this rank
-        under EPLB's initial placement."""
+        """Local slots that logical expert `expert_id` occupies on this rank."""
+        state = self.eplb_state
+        if (
+            state.logical_to_physical_map is not None
+            and state.logical_replica_count is not None
+        ):
+            cached = getattr(self, "_reload_log2local", None)
+            if cached is None:
+                mapping = state.logical_to_physical_map.cpu()
+                counts = state.logical_replica_count.cpu()
+                start = self.experts_start_idx
+                end = start + self.num_routed_local_experts
+                cached = [
+                    [
+                        p - start
+                        for p in mapping[e, : int(counts[e])].tolist()
+                        if start <= p < end
+                    ]
+                    for e in range(self.num_logical_experts)
+                ]
+                self._reload_log2local = cached
+            return cached[expert_id]
         start = self.experts_start_idx
         return [
             p - start
@@ -322,21 +342,28 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             weight_scale.data[slot].copy_(scale.view(torch.uint8))
 
     def finalize_weights(self) -> None:
+        """Shuffle the checkpoint-layout weights for the kernels; reruns after
+        every weight update."""
+        self._reload_log2local = None
+        n = self.num_local_experts
+        for name, is_w13, k_dim in (
+            ("w13_weight", True, self.hidden_size),
+            ("w2_weight", False, self.intermediate_size),
+        ):
+            weight = getattr(self, name).data
+            replace_parameter(
+                self, name, rocm_aiter_ops.shuffle_weight_a16w4(weight, 16, is_w13)
+            )
+            scale = getattr(self, f"{name}_scale").data
+            replace_parameter(
+                self,
+                f"{name}_scale",
+                rocm_aiter_ops.shuffle_scale_a16w4(
+                    scale.view(-1, k_dim // 32), n, is_w13
+                ),
+            )
         if self._capacities:
             return
-        n = self.num_local_experts
-        self.w13_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
-            self.w13_weight.data, 16, True
-        )
-        self.w13_weight_scale.data = rocm_aiter_ops.shuffle_scale_a16w4(
-            self.w13_weight_scale.data.view(-1, self.hidden_size // 32), n, True
-        )
-        self.w2_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
-            self.w2_weight.data, 16, False
-        )
-        self.w2_weight_scale.data = rocm_aiter_ops.shuffle_scale_a16w4(
-            self.w2_weight_scale.data.view(-1, self.intermediate_size // 32), n, False
-        )
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             FIXED_SLOT_MAX_MTPR,
         )
