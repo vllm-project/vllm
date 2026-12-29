@@ -200,13 +200,14 @@ def test_selects_cprr_for_k3_gathered_heads(on_gfx950, monkeypatch):
 
 
 def _fake_shape_support(monkeypatch, native_max_qlen=6, supported=True):
-    """AITER's planner as v0.1.27+ answers for 96 fp8 heads, and the qlens asked."""
-    asked: list[int] = []
+    """AITER's planner as v0.1.27+ answers cprr queries, and the queries asked.
+    The builder's other planner queries get the same answer as in _build."""
+    asked: list[tuple] = []
 
     def planner(num_heads, qlen, q_dtype, kv_dtype, **kwargs):
-        assert (num_heads, q_dtype, kv_dtype) == (96, "fp8", "fp8")
-        assert kwargs == dict(return_lse=True, cp_world_size=DCP, cp_round_robin=True)
-        asked.append(qlen)
+        if not kwargs.get("cp_round_robin"):
+            return SimpleNamespace(native=False, supported=None)
+        asked.append((num_heads, qlen, q_dtype, kv_dtype, kwargs))
         return SimpleNamespace(native=qlen <= native_max_qlen, supported=supported)
 
     monkeypatch.setitem(
@@ -233,7 +234,8 @@ def test_selects_native_96_when_aiter_reports_it(on_gfx950, monkeypatch, support
 def test_native_96_asks_every_cprr_qlen(monkeypatch):
     _, asked = _fake_shape_support(monkeypatch)
     assert rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 6, DCP)
-    assert asked == list(range(MIN_QLEN, 7))
+    cprr = dict(return_lse=True, cp_world_size=DCP, cp_round_robin=True)
+    assert asked == [(96, q, "fp8", "fp8", cprr) for q in range(MIN_QLEN, 7)]
 
 
 @pytest.mark.parametrize(
