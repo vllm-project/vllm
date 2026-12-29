@@ -128,11 +128,6 @@ class TokenizeChatRequest(ChatGenerationFlagsMixin):
     def _normalize_messages_before(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        if data.get("continue_final_message") and data.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True.",
-            )
         messages = data.get("messages")
         if not isinstance(messages, list):
             return data
