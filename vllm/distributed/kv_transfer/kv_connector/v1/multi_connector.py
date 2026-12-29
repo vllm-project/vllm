@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.config.kv_transfer import (
+    KVCacheAccess,
+    KVLoadFailurePolicy,
+    KVTransferConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -23,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     KVLoadRange,
     SupportsHMA,
+    resolve_kv_load_failure_policy,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -655,6 +660,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return child.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
         return self._resolve_plan_for_prefix(request, end_token).loaded_group_ids
 
+    def get_kv_load_failure_policy(
+        self, request: "Request", end_token: int
+    ) -> KVLoadFailurePolicy | None:
+        if not self._range_load:
+            chosen = self._requests_to_connector.get(request.request_id)
+            if chosen is None:
+                return None
+            child = self._connectors[chosen]
+            return resolve_kv_load_failure_policy(child, request, end_token)
+
+        plan = self._load_plans.get(request.request_id)
+        if plan is None or end_token <= plan.assignments[0].load_range.start_token:
+            return None
+        plan = self._resolve_plan_for_prefix(request, end_token)
+        can_recompute = bool(plan.assignments)
+        for assignment in plan.assignments:
+            child = self._connectors[assignment.connector_index]
+            child_end = (
+                assignment.load_range.window_end_token
+                or assignment.load_range.end_token
+            )
+            policy = resolve_kv_load_failure_policy(child, request, child_end)
+            if policy == "fail":
+                return "fail"
+            if policy != "recompute":
+                can_recompute = False
+        return "recompute" if can_recompute else None
+
     def _resolve_plan_for_prefix(
         self, request: "Request", end_token: int
     ) -> RequestLoadPlan:
@@ -796,20 +829,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        req_id = request.request_id
         if not self._range_load:
-            to_return = (0, False)
+            to_return: tuple[int | None, bool] = (0, False)
             for i, c in enumerate(self._connectors):
                 toks, load_async = c.get_num_new_matched_tokens(
                     request, num_computed_tokens
                 )
                 if toks is None:
-                    return (None, False)
+                    to_return = (None, False)
+                    break
                 if to_return[0] == 0 and toks > 0:
-                    self._requests_to_connector[request.request_id] = i
+                    self._requests_to_connector[req_id] = i
                     to_return = (toks, load_async)
+            if not to_return[0]:
+                self._requests_to_connector.pop(req_id, None)
             return to_return
 
-        req_id = request.request_id
         self._load_plans.pop(req_id, None)
         raw_matches = [
             c.get_num_new_matched_tokens(request, num_computed_tokens)
