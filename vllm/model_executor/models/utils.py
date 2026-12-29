@@ -26,6 +26,7 @@ from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     supports_any_eagle,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import NestedTensors
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -975,10 +976,10 @@ def no_init_weights(
     else:
 
         def hook(module_: nn.Module, name: str, submodule: nn.Module):
-            if isinstance(module_, targets):
+            if isinstance(module_, targets) or isinstance(submodule, targets):
+                get_offloader().discard(submodule)
                 submodule.to("meta")  # Free memory
             if isinstance(submodule, targets):
-                submodule.to("meta")  # Free memory
                 return placeholder(submodule)
 
             return submodule
@@ -1083,19 +1084,21 @@ def make_layers(
     """
     from vllm.distributed.parallel_state import get_pp_group
     from vllm.distributed.utils import get_pp_indices
-    from vllm.model_executor.offloader import get_offloader
+    from vllm.model_executor.offloader.uva import defer_module_list_offload
 
     start_layer, end_layer = get_pp_indices(
         num_hidden_layers, get_pp_group().rank_in_group, get_pp_group().world_size
     )
 
-    modules = torch.nn.ModuleList(
-        [PPMissingLayer() for _ in range(start_layer)]
-        + get_offloader().wrap_modules(
-            layer_fn(prefix=f"{prefix}.{idx}") for idx in range(start_layer, end_layer)
+    with defer_module_list_offload():
+        modules = torch.nn.ModuleList(
+            [PPMissingLayer() for _ in range(start_layer)]
+            + get_offloader().wrap_modules(
+                layer_fn(prefix=f"{prefix}.{idx}")
+                for idx in range(start_layer, end_layer)
+            )
+            + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
         )
-        + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
-    )
 
     return start_layer, end_layer, modules
 

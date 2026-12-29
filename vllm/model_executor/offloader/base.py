@@ -91,6 +91,11 @@ class BaseOffloader(ABC):
         """
         return
 
+    def discard(self, module: nn.Module) -> None:  # noqa: B027
+        """Release the budget held by `module`'s offloaded parameters, which the
+        caller is about to drop."""
+        pass
+
     def sync_prev_onload(self) -> None:  # noqa: B027
         """Sync previous onload operations. Override in subclasses."""
         pass
