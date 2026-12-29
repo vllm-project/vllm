@@ -988,13 +988,24 @@ def _capture_aiter_mxfp4_dispatch(kernel, config, num_tokens):
     class _DispatchCaptured(Exception):
         pass
 
+    def _lookup_and_stop(*args, **kwargs):
+        if config.swiglu_limit is not None:
+            from aiter.fused_moe import ck_moe_stage1, cktile_moe_stage1
+
+            meta = get_2stage_cfgs(*args, **kwargs)
+            stage1 = getattr(meta.stage1, "func", meta.stage1)
+            assert stage1 not in (ck_moe_stage1, cktile_moe_stage1), (
+                f"stage1 {stage1} cannot apply swiglu_limit={config.swiglu_limit}"
+            )
+        raise _DispatchCaptured
+
     lookup_signature = inspect.signature(get_2stage_cfgs)
     with (
         mock.patch(
             "aiter.fused_moe.fused_moe", autospec=True, side_effect=fused_moe
         ) as fused_moe_spy,
         mock.patch(
-            "aiter.fused_moe.get_2stage_cfgs", side_effect=_DispatchCaptured
+            "aiter.fused_moe.get_2stage_cfgs", side_effect=_lookup_and_stop
         ) as lookup,
         pytest.raises(_DispatchCaptured),
     ):
@@ -1031,6 +1042,7 @@ class _AiterMxfp4PolicyCase(NamedTuple):
     situ_mode: str | None = None
     gfx: str = "gfx950"
     force_a8w4: bool = False
+    swiglu_limit: float | None = None
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="Requires gfx950 for the dispatch probe")
@@ -1096,11 +1108,23 @@ class _AiterMxfp4PolicyCase(NamedTuple):
         pytest.param(
             _AiterMxfp4PolicyCase(
                 "SILU",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+                ("fp8", "fp8"),
+                backend="auto",
+                pin="fp8",
+                swiglu_limit=10.0,
+            ),
+            id="silu-clamped-mxfp8",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SILU",
                 Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
                 ("fp4", "fp4"),
                 backend="auto",
                 pin="fp4",
                 dsv4_a4w4=True,
+                swiglu_limit=10.0,
             ),
             id="deepseek-a4w4",
         ),
@@ -1207,6 +1231,7 @@ def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
         intermediate_size=256,
         activation=MoEActivation[case.activation],
     )
+    config.swiglu_limit = case.swiglu_limit
     config.moe_backend = case.backend or case.expected_backend.value.lower()
     config.use_mxfp4_w4a4_dsv4 = case.dsv4_a4w4
 

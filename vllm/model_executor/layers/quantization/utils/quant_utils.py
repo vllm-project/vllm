@@ -289,7 +289,7 @@ class _MixedActivationQuantKey(QuantKey):
 
 
 # Temporary keys until we agree on how to describe mixed-precision backends.
-# See https://github.com/vllm-project/vllm/pull/68472.
+# See https://github.com/vllm-project/vllm/pull/68472 that is related.
 kMxfp4DynamicMixed = _MixedActivationQuantKey(FP4_DTYPE, kMxfp4DynamicGroupScale)
 kMxfp8DynamicMixed = _MixedActivationQuantKey(FP8_DTYPE, kMxfp8DynamicGroupScale)
 

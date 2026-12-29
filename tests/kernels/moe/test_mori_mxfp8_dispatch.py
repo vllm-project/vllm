@@ -41,7 +41,6 @@ from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
     mxfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (  # noqa: E402
-    AiterMxfp4Experts,
     aiter_mxfp4_extra_kwargs,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend  # noqa: E402
@@ -197,13 +196,6 @@ def _dsv41_flash_experts_quant_config(
         "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config_or_none",
         lambda: vllm_config,
     )
-    if not a4w4 and expected_backend is None:
-        # Isolate the interleaved quant-config tests from backend capability.
-        monkeypatch.setattr(
-            "vllm.model_executor.layers.quantization.mxfp4."
-            "select_deepseek_v4_mxfp4_moe_backend",
-            lambda moe: (Mxfp4MoeBackend.AITER_MXFP4_MXFP8, AiterMxfp4Experts),
-        )
 
     quant_config = DeepseekV4FP8Config.from_config(dict(DSV41_FLASH_QUANT_CONFIG))
     # get_quant_method() reads nothing from the layer but its moe_config.
@@ -302,24 +294,43 @@ def test_dsv41_flash_a4w4_dispatch_stays_bf16(aiter_moe_env, monkeypatch, moe_sp
 
 @requires_aiter_on_gfx950
 @pytest.mark.parametrize(
-    "moe_spec,a4w4",
+    "moe_spec,a4w4,moe_backend,match",
     [
-        # The interleaved w4a16 experts compute with MXFP8, not MXFP4.
-        pytest.param({"activation": "mxfp4"}, False, id="interleaved-mxfp4"),
+        # The interleaved MXFP8 backend computes with MXFP8, not MXFP4.
+        pytest.param(
+            {"activation": "mxfp4"},
+            False,
+            "aiter_mxfp4_mxfp8",
+            "moe_backend='aiter_mxfp4_mxfp8' does not support activation=",
+            id="interleaved-mxfp4",
+        ),
         # The a4w4 opt-in computes with MXFP4, not MXFP8.
-        pytest.param({"activation": "mxfp8"}, True, id="a4w4-mxfp8"),
+        pytest.param(
+            {"activation": "mxfp8"},
+            True,
+            "auto",
+            "cannot run on AITER_MXFP4_MXFP4",
+            id="a4w4-mxfp8",
+        ),
         # The a4w4 opt-in does not compute with BF16.
-        pytest.param({"activation": None}, True, id="a4w4-null"),
+        pytest.param(
+            {"activation": None},
+            True,
+            "auto",
+            "cannot run on AITER_MXFP4_MXFP4",
+            id="a4w4-null",
+        ),
     ],
 )
 def test_dsv41_flash_rejects_unrunnable_user_activation(
-    aiter_moe_env, monkeypatch, moe_spec, a4w4
+    aiter_moe_env, monkeypatch, moe_spec, a4w4, moe_backend, match
 ):
     """A user activation the experts cannot run raises instead of being
     ignored."""
-    backend = "AITER_MXFP4_MXFP4" if a4w4 else "AITER_MXFP4_MXFP8"
-    with pytest.raises(ValueError, match=f"cannot run on {backend}"):
-        _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=a4w4)
+    moe = _mori_moe()
+    moe.moe_backend = moe_backend
+    with pytest.raises(ValueError, match=match):
+        _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=a4w4, moe=moe)
 
 
 @requires_aiter_on_gfx950

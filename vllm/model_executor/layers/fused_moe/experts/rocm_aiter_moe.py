@@ -1067,6 +1067,18 @@ class AiterMxfp4Experts(AiterExperts):
             return False, "AITER ReLU² MXFP4 MoE supports only BF16 activations"
         if moe_config.use_mxfp4_w4a4_dsv4 and activation_key != kMxfp4Dynamic:
             return False, "DeepSeek separated A4W4 requires fixed MXFP4 activation"
+        if (
+            moe_config.activation == MoEActivation.SILU
+            and moe_config.swiglu_limit is not None
+            and activation_key in (None, kMxfp8DynamicMixed)
+        ):
+            return (
+                False,
+                (
+                    "AITER MXFP4 SiLU with swiglu_limit requires MXFP8 or "
+                    "separated MXFP4 activations"
+                ),
+            )
         if activation_key == kMxfp4DynamicMixed and moe_config.activation not in (
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,

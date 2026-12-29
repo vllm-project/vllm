@@ -1022,6 +1022,7 @@ def select_mxfp4_moe_backend(
                 f"VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 requires {backend.value}, "
                 f"not moe_backend={runner_backend!r}."
             )
+        # Validate explicit override against separated A4W4.
         _aiter_deferred_activation_key(backend, config, requested_activation_key)
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, kMxfp4Dynamic)
         return oracle.return_or_raise(backend)

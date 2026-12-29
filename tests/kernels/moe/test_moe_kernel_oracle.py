@@ -25,6 +25,7 @@ from vllm.config.model import ModelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -1085,9 +1086,14 @@ def test_fp8_weights_without_prepare_hook_are_unchanged():
 
 @pytest.fixture
 def _aiter_enabled(monkeypatch):
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-    rocm_aiter_ops.refresh_env_variables()
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("VLLM_ROCM_USE_AITER", "1")
+            m.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+            rocm_aiter_ops.refresh_env_variables()
+            yield
+    finally:
+        rocm_aiter_ops.refresh_env_variables()
 
 
 def _aiter_on_gfx950() -> bool:
@@ -1098,32 +1104,60 @@ def _aiter_on_gfx950() -> bool:
     not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
 )
 @pytest.mark.parametrize(
-    "moe_spec, model_type, expected",
+    "moe_spec, model_type, swiglu_limit, expected",
     [
         # The requested activation decides.
-        pytest.param({"activation": None}, None, "AITER_MXFP4_BF16", id="null"),
-        pytest.param({"activation": "mxfp8"}, None, "AITER_MXFP4_MXFP8", id="mxfp8"),
+        pytest.param({"activation": None}, None, None, "AITER_MXFP4_BF16", id="null"),
+        pytest.param(
+            {"activation": "mxfp8"}, None, None, "AITER_MXFP4_MXFP8", id="mxfp8"
+        ),
         pytest.param(
             {"activation": None},
             "gpt_oss",
+            None,
             "AITER_MXFP4_BF16",
             id="null-gpt-oss",
         ),
         pytest.param(
             {"activation": "mxfp8"},
             "gpt_oss",
+            None,
             "AITER_MXFP4_MXFP8",
             id="mxfp8-gpt-oss",
         ),
+        # Clamped SiLU (e.g. DeepSeek-V4.1) has no BF16 CK clamp, so BF16 falls
+        # back while MXFP8 stays on FlyDSL.
+        pytest.param(
+            {"activation": None},
+            None,
+            10.0,
+            "AITER_TRITON_MXFP4_BF16",
+            id="null-clamped-silu",
+        ),
+        pytest.param(
+            {"activation": "mxfp8"},
+            None,
+            10.0,
+            "AITER_MXFP4_MXFP8",
+            id="mxfp8-clamped-silu",
+        ),
         # Without one, the model default: AITER's token-count policy for gpt-oss,
         # MXFP8 otherwise.
-        pytest.param({}, "gpt_oss", "AITER_MXFP4_A_MIXED_MXFP8", id="unset-gpt-oss"),
-        pytest.param({}, None, "AITER_MXFP4_MXFP8", id="unset"),
+        pytest.param(
+            {}, "gpt_oss", None, "AITER_MXFP4_A_MIXED_MXFP8", id="unset-gpt-oss"
+        ),
+        pytest.param({}, None, None, "AITER_MXFP4_MXFP8", id="unset"),
     ],
 )
 @pytest.mark.skip_global_cleanup
 def test_aiter_mxfp4_activation_selects_the_backend(
-    moe_spec, model_type, expected, default_vllm_config, monkeypatch, _aiter_enabled
+    moe_spec,
+    model_type,
+    swiglu_limit,
+    expected,
+    default_vllm_config,
+    monkeypatch,
+    _aiter_enabled,
 ) -> None:
     """`--quantization-config.moe.activation` reaches the AITER MXFP4 kernels."""
     default_vllm_config.model_config = ModelConfig()
@@ -1142,8 +1176,21 @@ def test_aiter_mxfp4_activation_selects_the_backend(
             MoEActivation.SWIGLUOAI if model_type == "gpt_oss" else MoEActivation.SILU
         ),
     )
+    config.swiglu_limit = swiglu_limit
+    if swiglu_limit is not None:
+        config.routing_method = RoutingMethodType.DeepseekV4
     backend, _ = select_mxfp4_moe_backend(config)
     assert backend is Mxfp4MoeBackend[expected]
+    if swiglu_limit is not None and moe_spec == {"activation": None}:
+        dsv4_backend, _ = select_deepseek_v4_mxfp4_moe_backend(config)
+        assert dsv4_backend is Mxfp4MoeBackend.TRITON_UNFUSED
+        config.moe_backend = "aiter_mxfp4_bf16"
+        with pytest.raises(ValueError, match="swiglu_limit"):
+            select_mxfp4_moe_backend(config)
+        default_vllm_config.model_config.quantization_config = quant_config_args(moe={})
+        config.moe_backend = "aiter_mxfp4_a_mixed_mxfp8"
+        with pytest.raises(ValueError, match="swiglu_limit"):
+            select_mxfp4_moe_backend(config)
 
 
 @pytest.mark.skipif(
