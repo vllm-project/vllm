@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -378,7 +378,7 @@ def test_action_outcomes_reach_the_manager_stats(clock: _FakeClock) -> None:
 
     stats = mgr.get_stats()
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert (
         reduced[f"{CPUOffloadingMetrics.HINT_ACTIONS}:{('cpu.retain', 'applied')}"] == 1
     )
@@ -392,7 +392,7 @@ def test_action_outcomes_reach_the_manager_stats(clock: _FakeClock) -> None:
     assert stats is not None
     assert not [
         key
-        for key in stats.reduce()
+        for key in flatten_stats(stats)
         if key.startswith(CPUOffloadingMetrics.HINT_ACTIONS)
     ]
 
@@ -816,7 +816,7 @@ def _retained(mgr: CPUOffloadingManager) -> int:
 def _gauges(mgr: CPUOffloadingManager) -> dict[str, int | float]:
     stats = mgr.get_stats()
     assert stats is not None
-    return stats.reduce()
+    return flatten_stats(stats)
 
 
 def _resident_perc(mgr: CPUOffloadingManager) -> float:
@@ -958,7 +958,7 @@ def test_quarantine_store_clears_retained_and_excludes_from_stats() -> None:
     )
     result = mgr.on_step_end(StepEndContext([transfer]))
     assert result.stats is not None
-    gauges = result.stats.reduce()
+    gauges = flatten_stats(result.stats)
     assert _retained(mgr) == 0
     assert gauges[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0.0
     assert gauges[CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC] == 0.0

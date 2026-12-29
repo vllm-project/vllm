@@ -20,8 +20,8 @@ from vllm.distributed.aux_output_connector.store import (
 @dataclass(slots=True)
 class _RequestTail:
     slot: int
-    block_start: int
-    length: int = 0
+    start: int
+    end: int
 
 
 class RoutedExpertsBuffer:
@@ -42,8 +42,9 @@ class RoutedExpertsBuffer:
         max_step_blocks = (
             max_num_batched_tokens + block_size - 1
         ) // block_size + max_num_seqs
-        # In-flight full blocks plus one incomplete tail per active request.
-        max_blocks = max_concurrent_batches * max_step_blocks + max_num_seqs
+        # In-flight full blocks plus the partial first block and the incomplete
+        # tail of each active request.
+        max_blocks = max_concurrent_batches * max_step_blocks + 2 * max_num_seqs
         self._rows: np.ndarray = np.empty(
             (max_blocks, block_size, *shape_per_token), dtype=dtype
         )
@@ -51,24 +52,28 @@ class RoutedExpertsBuffer:
         self._owned_slots: dict[int, int] = {}
         self._requests: dict[Hashable, _RequestTail] = {}
 
-    def _tail(self, request_id: Hashable, block_start: int) -> _RequestTail:
+    def _tail(self, request_id: Hashable, position: int) -> _RequestTail:
         tail = self._requests.get(request_id)
-        if tail is not None:
-            assert tail.block_start == block_start, (
-                "auxiliary output capture skipped an incomplete block: "
-                f"request={request_id}, expected={tail.block_start}, "
-                f"actual={block_start}"
-            )
-            return tail
-        assert self._free_slots, "auxiliary output block pool is exhausted"
-        tail = _RequestTail(self._free_slots.pop(), block_start)
-        self._requests[request_id] = tail
+        if tail is None:
+            assert self._free_slots, "auxiliary output block pool is exhausted"
+            tail = _RequestTail(self._free_slots.pop(), position, position)
+            self._requests[request_id] = tail
+        assert position == tail.end, (
+            "auxiliary output capture is not contiguous: "
+            f"request={request_id}, expected={tail.end}, actual={position}"
+        )
         return tail
+
+    def _tail_rows(self, tail: _RequestTail) -> np.ndarray:
+        first = tail.start % self.block_size
+        return self._rows[tail.slot, first : first + tail.end - tail.start]
 
     def capture(
         self, request_id: Hashable, token_start: int, rows: np.ndarray
     ) -> list[tuple[int, np.ndarray]]:
-        """Stage rows and return completed blocks without retaining them."""
+        """Stage rows and return completed blocks without retaining them.
+
+        The first block holds only the rows from the first capture on."""
         rows = np.asarray(rows)
         assert rows.shape[1:] == self.shape_per_token and rows.dtype == self.dtype, (
             "routed-experts capture profile changed"
@@ -80,8 +85,7 @@ class RoutedExpertsBuffer:
         offset = 0
         while offset < len(rows):
             position = token_start + offset
-            block_start = position // self.block_size * self.block_size
-            local_start = position - block_start
+            local_start = position % self.block_size
 
             # Full aligned input blocks do not need tail staging.
             if (
@@ -89,16 +93,11 @@ class RoutedExpertsBuffer:
                 and local_start == 0
                 and len(rows) - offset >= self.block_size
             ):
-                completed.append((block_start, rows[offset : offset + self.block_size]))
+                completed.append((position, rows[offset : offset + self.block_size]))
                 offset += self.block_size
                 continue
 
-            tail = self._tail(request_id, block_start)
-            assert local_start == tail.length, (
-                "auxiliary output capture is not contiguous: "
-                f"request={request_id}, expected={block_start + tail.length}, "
-                f"actual={position}"
-            )
+            tail = self._tail(request_id, position)
             count = min(self.block_size - local_start, len(rows) - offset)
             if count == 1:
                 self._rows[tail.slot, local_start] = rows[offset]
@@ -106,37 +105,20 @@ class RoutedExpertsBuffer:
                 self._rows[tail.slot, local_start : local_start + count] = rows[
                     offset : offset + count
                 ]
-            tail.length += count
+            tail.end += count
             offset += count
-            if tail.length == self.block_size:
-                block = self._rows[tail.slot]
+            if tail.end % self.block_size == 0:
+                block = self._tail_rows(tail)
                 del self._requests[request_id]
                 self._owned_slots[id(block)] = tail.slot
-                completed.append((block_start, block))
+                completed.append((tail.start, block))
 
         return completed
 
-    def read(
-        self,
-        request_id: Hashable,
-        token_start: int,
-        token_end: int,
-        pending_blocks: Sequence[tuple[int, np.ndarray]],
-    ) -> np.ndarray:
-        """Copy rows from unkeyed full blocks and the incomplete tail."""
-        blocks = list(pending_blocks)
+    def tail(self, request_id: Hashable) -> list[tuple[int, np.ndarray]]:
+        """The incomplete block of a request, if it has one."""
         tail = self._requests.get(request_id)
-        if tail is not None:
-            blocks.append((tail.block_start, self._rows[tail.slot, : tail.length]))
-        first = blocks[0][0] if blocks else token_start
-        available = sum(len(block) for _, block in blocks)
-        assert first <= token_start and token_end <= first + available, (
-            "auxiliary output range is unavailable: "
-            f"request={request_id}, range=[{token_start}, {token_end}), "
-            f"available={[(start, start + len(block)) for start, block in blocks]}"
-        )
-        rows = np.concatenate([block for _, block in blocks])
-        return rows[token_start - first : token_end - first]
+        return [] if tail is None else [(tail.start, self._tail_rows(tail))]
 
     def retain_block(self, rows: np.ndarray) -> np.ndarray:
         """Retain one unkeyed block after the current capture call."""
