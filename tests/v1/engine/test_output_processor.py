@@ -1791,6 +1791,45 @@ async def test_streaming_input_collector_preserves_chunk_boundary():
     assert not collector.ready.is_set()
 
 
+def test_group_abort_discards_pending_and_buffered_deltas():
+    processor = OutputProcessor(None, collect_stats=False, stream_interval=3)
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, "r")
+    request = EngineCoreRequest(
+        request_id="r",
+        external_req_id="external",
+        prompt_token_ids=[1],
+        mm_features=None,
+        sampling_params=SamplingParams(
+            detokenize=False, output_kind=RequestOutputKind.DELTA
+        ),
+        pooling_params=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    processor.add_request(request, None, queue=queue)
+    # One unread token, one held by stream_interval, one late worker result.
+    processor.process_outputs([EngineCoreOutput("r", [2])])
+    processor.process_outputs([EngineCoreOutput("r", [3])])
+    abort = EngineCoreOutput(
+        "r",
+        [],
+        finish_reason=FinishReason.ABORT,
+        stop_reason="superseded",
+        superseded_by_epoch=2,
+    )
+    processor.process_outputs([abort, EngineCoreOutput("r", [4])])
+    processor.finish_group_request("r", "superseded", 2)
+    result = queue.get_nowait()
+    assert isinstance(result, RequestOutput) and result.finished
+    assert result.request_id == "external"
+    (completion,) = result.outputs
+    assert completion.superseded_by_epoch == 2
+    assert not completion.token_ids and not completion.text
+    assert queue.get_nowait() is None and not processor.has_unfinished_requests()
+
+
 def _make_streaming_input_request(
     request_id: str, prompt_token_ids: list[int]
 ) -> EngineCoreRequest:

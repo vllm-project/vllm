@@ -25,6 +25,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
+from vllm.v1.request_groups import RequestGroup
 from vllm.v1.serial_utils import UtilityResult
 
 # Type for pause_generation mode parameter.
@@ -279,6 +280,7 @@ class EngineCoreRequest(
     # Prompt block hashes computed by the frontend with the engine's
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
+    request_group: RequestGroup | None = None
 
     @property
     def params(self) -> SamplingParams | PoolingParams:
@@ -370,6 +372,7 @@ class EngineCoreOutput(
     # Prefill work still to compute for this request, while it prefills.
     # Appended last for `array_like` compatibility.
     remaining_prefill_tokens: int | None = None
+    superseded_by_epoch: int | None = None
 
     @property
     def finished(self) -> bool:

@@ -264,6 +264,8 @@ class LLMEngine:
 
         # Process raw inputs into the request.
         if isinstance(prompt, EngineCoreRequest):
+            if prompt.request_group is not None:
+                raise VLLMValidationError("request groups require AsyncLLM")
             logger.warning_once(
                 "Passing EngineCoreRequest to LLMEngine.generate() and .add_requests() "
                 "is deprecated and will be removed in the future. You should "

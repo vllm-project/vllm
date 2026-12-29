@@ -1090,6 +1090,54 @@ async def test_abort_final_output(output_kind: RequestOutputKind):
         assert not engine.output_processor.has_unfinished_requests()
 
 
+@pytest.mark.asyncio
+async def test_request_group_interrupts_running_and_queued_requests():
+    """An interrupt ends both streams without flushing any buffered deltas."""
+    with ExitStack() as after:
+        with set_default_torch_num_threads(1):
+            engine = AsyncLLM.from_engine_args(TEXT_ENGINE_ARGS)
+        after.callback(engine.shutdown)
+
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=3000,
+            ignore_eos=True,
+            output_kind=RequestOutputKind.DELTA,
+        )
+        async with asyncio.timeout(60):
+            group = await engine.advance_epoch(0, max_inflight=2)
+            running = await engine.add_request(
+                "a", TEXT_PROMPT, params, request_group=group
+            )
+            first = await running.get()
+            assert isinstance(first, RequestOutput)
+            assert not first.finished and first.outputs[0].token_ids
+            await engine.pause_generation(mode="keep", clear_cache=False)
+            queued = await engine.add_request(
+                "b", TEXT_PROMPT, params, request_group=group
+            )
+            current = await engine.advance_epoch(1, group_id=group.id)
+
+            # The control reply can arrive before the output handler catches up.
+            for output in (running.get_nowait(), queued.get_nowait()):
+                assert isinstance(output, RequestOutput) and output.finished
+                completion = output.outputs[0]
+                assert completion.finish_reason == "abort"
+                assert completion.stop_reason == "superseded"
+                assert completion.superseded_by_epoch == 1
+                assert completion.text == "" and not completion.token_ids
+
+            await engine.resume_generation()
+            params.max_tokens = 1
+            stale = engine.generate(TEXT_PROMPT, params, "c", request_group=group)
+            with pytest.raises(VLLMValidationError, match="stale"):
+                await anext(stale)
+            fresh = engine.generate(TEXT_PROMPT, params, "d", request_group=current)
+            (result,) = [out async for out in fresh]
+            assert result.finished and len(result.outputs[0].token_ids) == 1
+            assert not engine.get_num_unfinished_requests()
+
+
 async def collect_outputs(
     engine: AsyncLLM,
     request_id: str,

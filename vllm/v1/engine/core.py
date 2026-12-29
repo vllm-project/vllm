@@ -126,6 +126,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request_groups import RequestGroupTable
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
@@ -1408,6 +1409,7 @@ class EngineCoreProc(EngineCore):
         # Inputs taken from input_queue while waiting for a step's output that
         # must not be handled until the step completes (see _wait_for_output).
         self._deferred_inputs = deque[tuple[EngineCoreRequestType, Any]]()
+        self.request_groups = RequestGroupTable()
 
         executor_fail_callback = lambda: self.input_queue.put_nowait(
             (EngineCoreRequestType.EXECUTOR_FAILED, b"")
@@ -2090,7 +2092,24 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add(req):
                 return
-            self.add_request(req, request_wave)
+            if req.request_group is None:
+                self.add_request(req, request_wave)
+            else:
+                try:
+                    req.group_state, victims = self.request_groups.admit(
+                        req.request_group,
+                        req.request_id,
+                        lambda: self.add_request(req, request_wave),
+                    )
+                except VLLMValidationError as exc:
+                    self._send_finish_outputs_to_client(
+                        [req.request_id],
+                        req.client_index,
+                        FinishReason.ERROR,
+                        RequestError(code="validation_error", message=str(exc)),
+                    )
+                    return
+                self._abort_group_members(victims, req.request_group.epoch)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2120,6 +2139,42 @@ class EngineCoreProc(EngineCore):
         else:
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
+            )
+
+    def advance_epoch(
+        self, epoch: int, group_id: str | None, max_inflight: int | None, close: bool
+    ) -> tuple[str, int, list[str]] | str:
+        try:
+            group, victims = self.request_groups.advance(
+                epoch, group_id, max_inflight, close
+            )
+        except VLLMValidationError as exc:
+            return str(exc)
+        self._abort_group_members(victims, group.epoch, close)
+        return group.id, group.epoch, victims
+
+    def _abort_group_members(
+        self, victims: list[str], epoch: int, close: bool = False
+    ) -> None:
+        if not victims:
+            return
+        for req in self.scheduler.finish_requests(
+            victims, RequestStatus.FINISHED_ABORTED
+        ):
+            output = EngineCoreOutput(
+                req.request_id,
+                [],
+                finish_reason=FinishReason.ABORT,
+                stop_reason="group_closed" if close else "superseded",
+                superseded_by_epoch=epoch,
+            )
+            self.output_queue.put_nowait(
+                (
+                    req.client_index,
+                    EngineCoreOutputs(
+                        outputs=[output], finished_requests={req.request_id}
+                    ),
+                )
             )
 
     def _reject_add(self, request: Request) -> bool:

@@ -89,6 +89,7 @@ from vllm.v1.metrics.loggers import (
 )
 from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
+from vllm.v1.request_groups import RequestGroup, validate_group_control
 
 logger = init_logger(__name__)
 
@@ -443,6 +444,48 @@ class AsyncLLM(EngineClient):
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self.engine_core.get_kv_cache_group_metadata()
 
+    def _check_request_group_support(self) -> None:
+        config = self.vllm_config
+        mm = config.model_config.multimodal_config
+        if mm and mm.mm_processor_cache_type == "shm" and mm.mm_processor_cache_gb:
+            raise VLLMValidationError("request groups do not support the shm MM cache")
+        if (
+            config.parallel_config.data_parallel_size != 1
+            or config.parallel_config.enable_fault_tolerance
+            or config.kv_transfer_config is not None
+            or config.ec_transfer_config is not None
+            or config.aux_output_config.enabled
+            or envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION
+        ):
+            raise VLLMValidationError(
+                "request groups require one DP rank, randomized request IDs, "
+                "and no fault tolerance, transfer or auxiliary output connectors"
+            )
+
+    async def advance_epoch(
+        self,
+        epoch: int,
+        *,
+        group_id: str | None = None,
+        max_inflight: int | None = None,
+        close: bool = False,
+    ) -> RequestGroup:
+        """Create a group or interrupt earlier epochs without a new prompt."""
+        self._check_request_group_support()
+        validate_group_control(epoch, group_id, max_inflight, close)
+        result = await self.engine_core.call_utility_async(
+            "advance_epoch", epoch, group_id, max_inflight, close
+        )
+        if isinstance(result, str):
+            raise VLLMValidationError(result)
+        group_id, current, victims = result
+        # Utility replies can overtake the local output handler.
+        for request_id in victims:
+            self.output_processor.finish_group_request(
+                request_id, "group_closed" if close else "superseded", current
+            )
+        return RequestGroup(group_id, current)
+
     async def add_request(
         self,
         request_id: str,
@@ -462,6 +505,7 @@ class AsyncLLM(EngineClient):
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        request_group: RequestGroup | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
         if self.errored:
@@ -472,6 +516,18 @@ class AsyncLLM(EngineClient):
             trace_headers = None
 
         is_pooling = isinstance(params, PoolingParams)
+
+        if request_group is not None:
+            self._check_request_group_support()
+            if (
+                not isinstance(request_group, RequestGroup)
+                or not isinstance(params, SamplingParams)
+                or params.n != 1
+                or isinstance(prompt, (AsyncGenerator, EngineCoreRequest))
+            ):
+                raise VLLMValidationError(
+                    "request_group requires a single non-streaming prompt and n=1"
+                )
 
         if (
             self.vllm_config.cache_config.kv_sharing_fast_prefill
@@ -505,6 +561,8 @@ class AsyncLLM(EngineClient):
 
         # Convert Input --> Request.
         if isinstance(prompt, EngineCoreRequest):
+            if prompt.request_group is not None:
+                raise VLLMValidationError("pass request_group with a regular prompt")
             logger.warning_once(
                 "Passing EngineCoreRequest to AsyncLLM.generate() and .add_requests() "
                 "is deprecated and will be removed in the future. You should "
@@ -562,6 +620,7 @@ class AsyncLLM(EngineClient):
                 )
             prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
 
+        request.request_group = request_group
         if reasoning_ended is not None:
             request.reasoning_ended = reasoning_ended
         if reasoning_parser_kwargs is not None:
@@ -793,6 +852,7 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        request_group: RequestGroup | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -835,6 +895,7 @@ class AsyncLLM(EngineClient):
                 prompt_text=prompt_text,
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                request_group=request_group,
             )
 
             # The output_handler task pushes items into the queue.

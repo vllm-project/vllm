@@ -24,6 +24,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
+from vllm.v1.request_groups import GroupState, RequestGroup
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList
@@ -61,6 +62,8 @@ class StreamingUpdate:
 
 
 class Request:
+    group_state: GroupState | None = None
+
     def __init__(
         self,
         request_id: str,
@@ -84,8 +87,10 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        request_group: RequestGroup | None = None,
     ) -> None:
         self.request_id = request_id
+        self.request_group = request_group
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -287,6 +292,7 @@ class Request:
             block_hasher=block_hasher,
             resumable=request.resumable,
             session_id=request.session_id,
+            request_group=request.request_group,
             kv_hints=request.kv_hints,
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,

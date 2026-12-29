@@ -1,5 +1,9 @@
 # Features
 
+## Asynchronous generation
+
+- [Interruptible request groups](request_groups.md)
+
 ## KV Cache Offloading
 
 - [UMBPStoreConnector](umbp_store_connector_usage.md)

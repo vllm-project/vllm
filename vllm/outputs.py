@@ -73,6 +73,7 @@ class CompletionOutput:
         stop_reason: The stop string or token id that caused the completion
             to stop, None if the completion finished for some other reason
             including encountering the EOS token.
+        superseded_by_epoch: Group epoch that interrupted this generation.
         lora_request: The LoRA request that was used to generate the output.
         spec_decode_metrics: Per-sequence speculative-decoding acceptance metrics,
             populated on finish when speculative decoding ran and
@@ -100,6 +101,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    superseded_by_epoch: int | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -253,6 +255,9 @@ class RequestOutput:
                         completion.aux_objects = next_completion.aux_objects
                         completion.finish_reason = next_completion.finish_reason
                         completion.stop_reason = next_completion.stop_reason
+                        completion.superseded_by_epoch = (
+                            next_completion.superseded_by_epoch
+                        )
                     else:
                         # Replace the output with the new one
                         self.outputs[i] = next_completion

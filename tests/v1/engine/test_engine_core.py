@@ -962,6 +962,7 @@ def test_pause_or_shutdown_rejects_new_requests(mode, user_pause, kind, rejected
         request_id="r",
         client_index=1,
         abort_immediately=kind == "cleanup",
+        request_group=None,
         kv_transfer_params={"do_remote_prefill": True} if kind == "pd" else None,
     )
 
