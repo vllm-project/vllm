@@ -4021,6 +4021,7 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
         publisher: "null".to_string(),
         endpoint: "tcp://*:5559".to_string(),
         replay_endpoint: Some("tcp://*:5560".to_string()),
+        snapshot_endpoint: None,
         buffer_steps: 10_000,
         hwm: 100_000,
         max_queue_size: 100_000,
@@ -4046,6 +4047,7 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     assert_eq!(source.hwm, 100_000);
     assert_eq!(source.max_queue_size, 100_000);
     assert!(!source.enable_kv_event_metadata);
+    assert_eq!(source.snapshot_endpoint, "");
 
     let config = ready.kv_events_config.as_mut().unwrap();
     config.enable_kv_event_metadata = true;
@@ -4062,6 +4064,13 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
             schema_version: 1,
             ..Default::default()
         }
+    );
+
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.snapshot_endpoint = Some("tcp://10.0.0.2:5561".to_string());
+    assert_eq!(
+        kv_event_sources(&ready)[0].snapshot_endpoint,
+        "tcp://10.0.0.2:5561"
     );
 }
 

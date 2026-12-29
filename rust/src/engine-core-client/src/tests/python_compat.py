@@ -76,6 +76,7 @@ class LoRARequest(
     base_model_name: str | None = None
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    lora_version: str | None = None
 
 
 class EngineCoreRequest(
@@ -240,6 +241,7 @@ lora_request = EngineCoreRequest(
         base_model_name="base-model",
         load_inplace=True,
         is_3d_lora_weight=True,
+        lora_version="step-1",
     ),
 )
 inplace_lora_request = LoRARequest(
@@ -550,6 +552,9 @@ class KVEventsConfig:
     max_queue_size: int
     topic: str
     enable_kv_event_metadata: bool = False
+    snapshot_endpoint: str | None = None
+    snapshot_max_blocks: int = 1_000_000
+    snapshot_max_response_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -643,6 +648,7 @@ ready_response = EngineCoreReadyResponse(
         max_queue_size=100_000,
         topic="kv",
         enable_kv_event_metadata=True,
+        snapshot_endpoint="tcp://127.0.0.1:5559",
     ),
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},
