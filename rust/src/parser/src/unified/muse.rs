@@ -786,6 +786,7 @@ fn muse_error(label: &'static str) -> ErrMode<ContextError> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -963,10 +964,10 @@ mod tests {
             Err(error) => error,
         };
 
-        assert!(matches!(
+        assert_matches!(
             error,
             UnifiedParserError::MissingToken { token } if token == START
-        ));
+        );
     }
 
     #[test]
