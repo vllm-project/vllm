@@ -34,12 +34,12 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
-from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
-from vllm.models.muse_spark.common.ops.fused_finalize import (
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
+from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
 
-from .muse_moe_runner import MuseSparkAiterExperts, MuseSparkQuarkOCPMXFusedMoE
+from .muse_moe_runner import MuseSparkAiterMxfp4Experts, MuseSparkQuarkOCPMXFusedMoE
 from .ops.compact_moe import compact_moe_experts, supports_compact_moe
 from .ops.decode_moe import (
     decode_moe_prep,
@@ -140,7 +140,7 @@ class MuseSparkDecodeMoE:
         routed = moe.experts.routed_experts
         kernel = routed.quant_method.moe_kernel
         if kernel is None or not isinstance(
-            kernel.fused_experts, MuseSparkAiterExperts
+            kernel.fused_experts, MuseSparkAiterMxfp4Experts
         ):
             return None
         local, inter2 = routed.w13_weight.shape[:2]
@@ -154,17 +154,20 @@ class MuseSparkDecodeMoE:
         hidden_states: torch.Tensor,
         kernels: StageKernels,
         shard: "TokenShard | None" = None,
+        fp8_act: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """`fp8_act`: the per-token FP8 rows and scales of `hidden_states` for an
+        FP8 pooler."""
         router, pooler, unpooler = moe.moe_router, moe.pooler, moe.unpooler
         norm, post_norm = moe.pre_expert_norm, moe.post_expert_norm
         assert pooler is not None and unpooler is not None
         assert norm is not None and post_norm is not None
+        pooled = moe.pool_projection(hidden_states, fp8_act)
         if shard is not None:
             router_logits = shard.gather(moe._router_logits(hidden_states))
-            pooled = shard.gather(pooler(hidden_states)[0])
+            pooled = shard.gather(pooled)
         else:
             router_logits = moe._router_logits(hidden_states, reduce_splits=False)
-            pooled = pooler(hidden_states)[0]
         topk_weights, topk_ids, normed = decode_moe_prep(
             router_logits.contiguous(),
             router.expert_bias,
@@ -407,7 +410,9 @@ def native_routes_token_counts(moe: "MuseSparkMoE", first: int, last: int) -> li
     ):
         return []
     kernel = routed.quant_method.moe_kernel
-    if kernel is None or not isinstance(kernel.fused_experts, MuseSparkAiterExperts):
+    if kernel is None or not isinstance(
+        kernel.fused_experts, MuseSparkAiterMxfp4Experts
+    ):
         return []
     local, inter2 = routed.w13_weight.shape[:2]
     return stage_kernel_token_counts(

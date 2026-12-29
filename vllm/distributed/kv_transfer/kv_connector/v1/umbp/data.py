@@ -78,20 +78,19 @@ def tp_replicated_group_ids(
 ) -> frozenset[int]:
     """Groups whose blocks are byte-identical on every TP rank.
 
-    Every layer must declare a single TP shard (`max_tp_shards=1`, e.g. MLA
-    latents and sparse indexers); context parallelism shards them, so it opts
-    out.
+    Every layer across PP stages must declare a single TP shard
+    (`max_tp_shards=1`, e.g. MLA latents and sparse indexers); context
+    parallelism shards them, so it opts out.
     """
     if topology.tp_size == 1 or topology.pcp_size > 1 or topology.dcp_size > 1:
         return frozenset()
     return frozenset(
         group_id
-        for group_id, group in enumerate(config.kv_cache_groups)
-        if group.enable_kv_transfer
-        and group.layer_names
+        for group_id in config.prefix_cacheable_group_ids
+        if (specs := config.global_kv_cache_groups[group_id].kv_cache_specs)
         and all(
             isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
-            for spec in group.kv_cache_specs.values()
+            for spec in specs.values()
         )
     )
 
@@ -159,7 +158,7 @@ class RankTopology:
         # (initialize_model_parallel).
         rank = getattr(parallel, "rank", 0)
         tp_rank = rank % tp_size
-        dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
+        dcp_size = getattr(parallel, "max_dcp_size", 1)
         return cls(
             tp_rank=tp_rank,
             tp_size=tp_size,
@@ -287,7 +286,7 @@ class UMBPNamespace:
             "tp": parallel_config.tensor_parallel_size,
             "pp": parallel_config.pipeline_parallel_size,
             "pcp": getattr(parallel_config, "prefill_context_parallel_size", 1),
-            "dcp": getattr(parallel_config, "decode_context_parallel_size", 1),
+            "dcp": getattr(parallel_config, "max_dcp_size", 1),
             "layout_version": 2,
         }
         if speculative is not None:
@@ -302,6 +301,17 @@ class UMBPNamespace:
             fields, sort_keys=True, separators=(",", ":"), default=str
         ).encode()
         return cls(hashlib.sha256(payload).hexdigest()[:32])
+
+    @classmethod
+    def for_pipeline(cls, stage_namespaces: Sequence[str]) -> UMBPNamespace:
+        """Combine the namespaces derived by each pipeline stage, in stage order.
+
+        A stage derives its namespace from its own layers, so stages disagree.
+        Keys already carry the PP rank; the engine-wide namespace fingerprints
+        every stage's layers and is identical on all stages.
+        """
+        payload = "pp:" + ",".join(stage_namespaces)
+        return cls(hashlib.sha256(payload.encode()).hexdigest()[:32])
 
 
 @dataclass(frozen=True)

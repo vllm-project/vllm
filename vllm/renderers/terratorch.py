@@ -1,20 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 
 from .base import BaseRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
-
-logger = init_logger(__name__)
 
 
 class TerratorchRenderer(BaseRenderer):
@@ -23,14 +18,8 @@ class TerratorchRenderer(BaseRenderer):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        model_config = self.model_config
-
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
 
         prompt = parse_dec_only_prompt([1])  # Dummy token IDs
@@ -46,14 +35,8 @@ class TerratorchRenderer(BaseRenderer):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        model_config = self.model_config
-
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
 
         prompt = parse_dec_only_prompt([1])  # Dummy token IDs

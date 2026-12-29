@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 import torch
-from transformers import SiglipModel
+from transformers import AutoModel
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ...utils import check_embeddings_close
@@ -27,6 +27,7 @@ MODELS = [
     "google/siglip2-base-patch16-224",
     # Different image embedding dim than text_config.hidden_size
     "google/siglip2-giant-opt-patch16-384",
+    "google/siglip2-base-patch16-naflex",
 ]
 
 
@@ -82,7 +83,7 @@ def _run_test(
             name_1="mixed_image",
         )
 
-    with hf_runner(model, dtype=dtype, auto_cls=SiglipModel) as hf_model:
+    with hf_runner(model, dtype=dtype, auto_cls=AutoModel) as hf_model:
         hf_outputs_per_case = []
         for input_texts, input_images, tokenization_kwargs in input_cases:
             all_inputs = hf_model.get_inputs(
@@ -96,9 +97,8 @@ def _run_test(
                 inputs = hf_model.wrap_device(inputs)
 
                 if "pixel_values" in inputs:
-                    pooled_output = hf_model.model.get_image_features(
-                        pixel_values=inputs.pixel_values,
-                    )
+                    inputs.pop("input_ids", None)
+                    pooled_output = hf_model.model.get_image_features(**inputs)
                 else:
                     pooled_output = hf_model.model.get_text_features(
                         input_ids=inputs.input_ids,
