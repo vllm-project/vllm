@@ -43,7 +43,7 @@ from vllm.distributed.aux_output_connector.store import (
     BackgroundBlockObjectStore,
     BlockObjectStore,
 )
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_pp_group, get_tp_group
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
@@ -54,6 +54,7 @@ from vllm.utils.platform_utils import is_pin_memory_available
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
 _DEFAULT_ARRAY_POOL_MAX_BYTES = max(
@@ -359,16 +360,19 @@ class AuxOutputWorkerConnector(ABC):
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
+    _pcp_manager: PCPManager | None = None
 
     def __init__(
         self,
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
     ) -> None:
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         aux_cfg = vllm_config.aux_output_config
         self._model = model
+        self._pcp_manager = pcp_manager
         self._capturer: RoutedExpertsCapturer | None = None
         if aux_cfg.enable_return_routed_experts:
             capturer = RoutedExpertsCapturer(
@@ -491,9 +495,10 @@ class AuxOutputWorkerConnector(ABC):
         binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
         non-owning TP ranks drop their local results and return `None`.
         """
-        if self._step_metadata is None or (
-            not self._owns_output() and self._field_capturer is None
-        ):
+        if self._step_metadata is None:
+            return None
+        self._restore_pcp_rows()
+        if not self._owns_output() and self._field_capturer is None:
             return None
 
         request_ids = list(input_batch.req_ids)
@@ -569,6 +574,22 @@ class AuxOutputWorkerConnector(ABC):
     def _flush_deferred_put(self, deferred: Any) -> None:  # noqa: B027
         pass
 
+    @staticmethod
+    def _is_output_rank() -> bool:
+        return get_tp_group().is_first_rank and get_pcp_group().is_first_rank
+
+    def _restore_pcp_rows(self) -> None:
+        """Restore the step's PCP-sharded rows on the output TP rank's group."""
+        # Each PCP group has a fixed TP rank. Only the TP0 group has an output
+        # owner, and all PCP ranks in that group must contribute their rows.
+        if (
+            self._pcp_manager is None
+            or self._capturer is None
+            or not get_tp_group().is_first_rank
+        ):
+            return
+        self._pcp_manager.restore_buffer(self._capturer.device_buffer)
+
     def close(self) -> None:
         with self._lock:
             self._pending_outputs.clear()
@@ -588,17 +609,18 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
     ) -> None:
-        super().__init__(vllm_config=vllm_config, model=model)
+        super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
         self._store: BackgroundBlockObjectStore | None = None
         self._buffer: RoutedExpertsBuffer | None = None
         self._requests: dict[str, _WorkerRequestState] = {}
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Create the output data plane once the KV cache layout is resolved."""
-        # Every TP rank participates in capture collectives, but only the
-        # executor output rank owns the auxiliary output data plane.
-        if not get_tp_group().is_first_rank:
+        # Every TP and PCP rank participates in capture collectives, but only
+        # the executor output rank owns the auxiliary output data plane.
+        if not self._is_output_rank():
             return
 
         vllm_config = self._vllm_config
@@ -853,8 +875,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
     ) -> None:
-        super().__init__(vllm_config=vllm_config, model=model)
+        super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
         # Finite windows only; the rows of other requests are all captured.
@@ -891,7 +914,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         # Non-last PP stages never hold LM-head inputs or write objects.
         if not get_pp_group().is_last_rank:
             return
-        is_output_rank = get_tp_group().is_first_rank
+        is_output_rank = self._is_output_rank()
         config = self._vllm_config.aux_output_config
         if config.aux_fields:
             capturer = AuxFieldCapturer(
@@ -899,8 +922,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             )
             if capturer.has_fields:
                 self._field_capturer = capturer
-        # Every TP rank participates in collective field binders above, but
-        # only the executor output rank (TP0 on last PP stage) writes objects.
+        # Every TP and PCP rank participates in capture collectives, but only
+        # the executor output rank (TP0, PCP0 on last PP stage) writes objects.
         if not is_output_rank:
             return
         self._writer = AuxObjectWriter(
@@ -1107,20 +1130,26 @@ def configure_hidden_state_layers(
 
 
 def get_aux_output_connector(
-    model: torch.nn.Module, vllm_config: VllmConfig
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    pcp_manager: PCPManager | None = None,
 ) -> AuxOutputWorkerConnector:
     """The worker connector of the instance's delivery: objects when
     `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
     if vllm_config.aux_output_config.object_key_prefix is not None:
-        return ObjectAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
-    return InlineAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
+        cls: type[AuxOutputWorkerConnector] = ObjectAuxOutputWorkerConnector
+    else:
+        cls = InlineAuxOutputWorkerConnector
+    return cls(model=model, vllm_config=vllm_config, pcp_manager=pcp_manager)
 
 
 def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
     """Create and bind the runner's AuxOutput connector once enabled."""
     connector = runner.aux_output_connector
     if connector is None and runner.vllm_config.aux_output_config.enabled:
-        connector = get_aux_output_connector(runner.model, runner.vllm_config)
+        connector = get_aux_output_connector(
+            runner.model, runner.vllm_config, getattr(runner, "pcp_manager", None)
+        )
         runner.aux_output_connector = connector
         if connector.uses_aux_hidden_states:
             runner.use_aux_hidden_state_outputs = True
