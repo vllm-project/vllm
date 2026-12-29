@@ -14,6 +14,7 @@ class StandaloneARSpeculatorConfig(DraftModelSpeculatorConfig):
     )
     draft_has_own_vocab = True
     one_token_draft_decodes = True
+    supports_adaptive_verification = True
     # An independent model with its own positional limit.
     shares_target_positions = False
 
