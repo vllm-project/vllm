@@ -383,11 +383,13 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         return len(self._deferred_release_chunk_ids)
 
     @override
-    def reset_cache(self, flushed_keys: Collection[OffloadKey] = ()) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         assert not self._deferred_release_chunk_ids, (
             "reset_cache with deferred-release chunks: a tier may still write to them"
         )
-        super().reset_cache(flushed_keys)
+        super().reset_cache(flushed_keys, reset_id=reset_id)
 
     def get_kv_memoryview(self) -> memoryview:
         """Return the primary KV view, or an empty view if the scheduler has no mapping.
@@ -2325,7 +2327,9 @@ class TieringOffloadingManager(OffloadingManager):
             yield from tier.take_events()
 
     @override
-    def reset_cache(self, flushed_keys: Collection[OffloadKey] = ()) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         """Reset transfer bookkeeping and primary-tier cache.
 
         Called during sleep, weight update, or resume. Each secondary tier
@@ -2388,7 +2392,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._metrics.on_request_finished(state.req_context)
             finished_req_ids.append(req_id)
 
-        self.primary_tier.reset_cache(flushed_keys)
+        self.primary_tier.reset_cache(flushed_keys, reset_id=reset_id)
 
         for req_id in finished_req_ids:
             del self._req_state[req_id]
@@ -2399,8 +2403,10 @@ class TieringOffloadingManager(OffloadingManager):
                 tier.bp_detector.reset()
 
     @override
-    def on_reset_flushed(self, fatal_keys: Collection[OffloadKey] = ()) -> None:
-        self.primary_tier.on_reset_flushed(fatal_keys)
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        self.primary_tier.on_reset_flushed(fatal_keys, reset_id=reset_id)
 
     def get_stats(self) -> OffloadingStats | None:
         stats = self.primary_tier.get_stats()

@@ -339,7 +339,7 @@ def test_reset_cache_holds_flushed_chunks_until_flushed():
     manager.complete_store(loaded + idle, [16, 32], _EMPTY_REQ_CTX, trigger=trigger)
     manager.prepare_load(loaded, [16], _EMPTY_REQ_CTX)
 
-    manager.reset_cache(loaded + storing)
+    manager.reset_cache(loaded + storing, reset_id=1)
     assert all(
         r is LookupResult.MISS
         for r in manager.lookup(loaded + idle + storing, _EMPTY_REQ_CTX)
@@ -358,13 +358,15 @@ def test_reset_cache_holds_flushed_chunks_until_flushed():
     assert set(out.store_spec.chunk_ids.tolist()).isdisjoint(held_ids)
     check_split_usage_stats(manager, write=0.5, read=0.0, total=0.5, resident=0.5)
 
-    # A second reset accumulates newly flushed chunks alongside the first set.
-    manager.reset_cache(out.keys_to_store)
+    # A second reset accumulates newly flushed chunks under its own reset_id.
+    manager.reset_cache(out.keys_to_store, reset_id=2)
     assert manager.get_num_available_chunks() == 0
 
-    # Once workers report, all held chunks return to the pool (idempotently).
-    manager.on_reset_flushed()
-    manager.on_reset_flushed()
+    # Once workers report each reset, its held chunks return (idempotently).
+    manager.on_reset_flushed(reset_id=1)
+    manager.on_reset_flushed(reset_id=1)
+    assert manager.get_num_available_chunks() == 2
+    manager.on_reset_flushed(reset_id=2)
     assert manager.get_num_available_chunks() == 4
     all_keys = to_keys([20, 21, 22, 23])
     refill = manager.prepare_store(
@@ -388,28 +390,33 @@ def test_reset_cache_fatal_flush_quarantines_only_fatal_keys():
     manager.complete_store(loaded, [48], _EMPTY_REQ_CTX, trigger=trigger)
     manager.prepare_load(loaded, [48], _EMPTY_REQ_CTX)
 
-    manager.reset_cache(fatal_keys + loaded)
-    # An overlapping reset adds another healthy chunk before the fence closes.
-    overlap_key = to_keys([4])
-    overlap = manager.prepare_store(overlap_key, [16], _EMPTY_REQ_CTX, trigger=trigger)
-    assert overlap is not None and isinstance(overlap.store_spec, CPULoadStoreSpec)
-    overlap_id = int(overlap.store_spec.chunk_ids[0])
-    manager.reset_cache(overlap_key)
+    manager.reset_cache(fatal_keys + loaded, reset_id=1)
+    # An overlapping reset re-stores the same fatal key into a fresh chunk.
+    re_store = manager.prepare_store(fatal_keys, [16], _EMPTY_REQ_CTX, trigger=trigger)
+    assert re_store is not None and isinstance(re_store.store_spec, CPULoadStoreSpec)
+    re_store_id = int(re_store.store_spec.chunk_ids[0])
+    assert re_store_id not in quarantined_ids
+    manager.reset_cache(fatal_keys, reset_id=2)
 
-    # Only fatal_keys are quarantined; healthy load + overlapping reset return.
-    manager.on_reset_flushed(fatal_keys)
-    assert manager.get_num_available_chunks() == 3
+    # Flushing reset 1 quarantines only reset 1's fatal chunk; loaded returns
+    # immediately while reset 2's same-key chunk stays reserved until reset 2.
+    manager.on_reset_flushed(fatal_keys, reset_id=1)
+    assert manager.get_num_available_chunks() == 2
     assert manager._quarantined_chunk_ids == quarantined_ids
     check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0, resident=0.0)
 
+    manager.on_reset_flushed(reset_id=2)
+    assert manager.get_num_available_chunks() == 3
+    assert manager._quarantined_chunk_ids == quarantined_ids
+
     # A later independent reset on the 3 healthy chunks returns all 3,
-    # including the returned loaded and overlapping-reset chunks.
+    # including the returned loaded and re-stored chunks.
     healthy = to_keys([5, 6, 7])
     out = manager.prepare_store(healthy, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger)
     assert out is not None and isinstance(out.store_spec, CPULoadStoreSpec)
     healthy_ids = set(out.store_spec.chunk_ids.tolist())
     assert healthy_ids.isdisjoint(quarantined_ids)
-    assert {loaded_id, overlap_id} <= healthy_ids
+    assert {loaded_id, re_store_id} <= healthy_ids
 
     manager.reset_cache(healthy)
     assert manager.get_num_available_chunks() == 0

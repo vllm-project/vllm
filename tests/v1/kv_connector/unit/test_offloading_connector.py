@@ -1100,13 +1100,13 @@ def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
     reset_cache = TieringOffloadingManager.reset_cache
     on_reset_flushed = TieringOffloadingManager.on_reset_flushed
 
-    def record_reset(self, flushed_keys=()) -> None:
-        reset_cache(self, flushed_keys)
+    def record_reset(self, flushed_keys=(), *, reset_id: int = 0) -> None:
+        reset_cache(self, flushed_keys, reset_id=reset_id)
         held.set()
 
-    def record_flushed(self, fatal_keys=()) -> None:
+    def record_flushed(self, fatal_keys=(), *, reset_id: int = 0) -> None:
         released.set()
-        on_reset_flushed(self, fatal_keys)
+        on_reset_flushed(self, fatal_keys, reset_id=reset_id)
 
     monkeypatch.setattr(TieringOffloadingManager, "reset_cache", record_reset)
     monkeypatch.setattr(TieringOffloadingManager, "on_reset_flushed", record_flushed)
