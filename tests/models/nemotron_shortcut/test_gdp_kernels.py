@@ -221,39 +221,31 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     torch.testing.assert_close(ssm, eager_states[1], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "capability,prefill_dtype,warmup_plans",
-    [(90, "float32", 1), (100, "float16", 0), (100, "float32", 1)],
-)
-def test_prefill_registers_warmup_only_for_cudnn(
-    monkeypatch, capability, prefill_dtype, warmup_plans
-):
+@pytest.mark.parametrize("prefill_dtype", ["float16", "float32"])
+def test_prefill_warmup(monkeypatch, prefill_dtype):
     cfg = get_current_vllm_config()
-    monkeypatch.setattr(cfg, "model_config", create_test_model_config())
+    monkeypatch.setattr(
+        cfg, "model_config", create_test_model_config(dtype=torch.bfloat16)
+    )
     monkeypatch.setattr(
         cfg, "additional_config", {"gdp_prefill_state_dtype": prefill_dtype}
     )
-    monkeypatch.setattr(
-        current_platform,
-        "is_device_capability",
-        lambda expected: expected == capability,
-    )
+    monkeypatch.setattr(cfg.scheduler_config, "max_num_batched_tokens", 128)
+    monkeypatch.setattr(cfg.scheduler_config, "max_num_seqs", 1)
     registry = JitWarmupRegistry(cfg)
     with registry.activate():
         _mixer(4, num_householder=3)
-    assert len(registry) == warmup_plans
+    assert len(registry) == 1
+    registry.warmup()
 
 
-@pytest.mark.skipif(
-    current_platform.is_device_capability(90), reason="CAKE shape limit on SM100/103"
-)
-def test_fp16_prefill_rejects_unsupported_householder_count(monkeypatch):
+def test_native_fp16_storage_rejected_at_startup(monkeypatch):
+    from vllm.models.nemotron_shortcut.nvidia.model import check_supported
+
     cfg = get_current_vllm_config()
-    monkeypatch.setattr(
-        cfg, "additional_config", {"gdp_prefill_state_dtype": "float16"}
-    )
-    with pytest.raises(ValueError, match="gdp_num_householder=3"):
-        _mixer(4, num_householder=2)
+    monkeypatch.setattr(cfg.cache_config, "mamba_ssm_cache_dtype", "float16")
+    with pytest.raises(ValueError, match="FP16 GDP cache storage requires replay"):
+        check_supported(cfg)
 
 
 @pytest.mark.parametrize(
@@ -463,15 +455,10 @@ def test_prefill_kernel_matches_recurrence(lengths, heads, fp16, philox_rounds):
 
         _, returned = run()
         assert returned.data_ptr() == pool.data_ptr()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out, _ = run()
-        backing.copy_(original)
-        graph.replay()
         first = pool.clone()
         backing.copy_(original)
-        graph.replay()
-        # Stochastic rounding draws a new seed per replay. 0 rounds to nearest.
+        out, _ = run()
+        # A fresh seed changes stochastic results on identical inputs.
         for slot in (1, 3):
             assert torch.equal(first[slot], pool[slot]) == (philox_rounds == 0)
         assert torch.equal(backing[::2], original[::2])

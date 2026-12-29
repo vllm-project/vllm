@@ -694,6 +694,13 @@ def check_supported(vllm_config: VllmConfig) -> None:
             "ReplaySSM is not supported: the GDP verify kernel writes one state "
             "slot per draft token"
         )
+    if vllm_config.cache_config.mamba_ssm_cache_dtype == "float16":
+        reasons.append(
+            "FP16 GDP cache storage requires replay decode, which is unavailable. "
+            "Use --mamba-ssm-cache-dtype float32 and "
+            """--additional-config '{"gdp_prefill_state_dtype":"float16"}' """
+            "for FP16 prefill with native decode"
+        )
     if vllm_config.attention_config.hisparse_config is not None:
         reasons.append("HiSparse is not supported yet")
     if vllm_config.parallel_config.pipeline_parallel_size > 1:

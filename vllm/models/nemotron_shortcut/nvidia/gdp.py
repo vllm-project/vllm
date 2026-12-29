@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import accumulate
-from typing import Any, cast
+from typing import cast
 
 import torch
 from torch import nn
@@ -75,7 +75,6 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
-from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.math_utils import round_down
 from vllm.utils.torch_utils import (
@@ -190,16 +189,6 @@ def missing_gdp_kernels() -> tuple[str, ...]:
     return tuple(missing)
 
 
-def _rounding(state: torch.Tensor, philox_rounds: int) -> dict[str, Any]:
-    """CAKE's FP16 state rounding: stochastic with Philox rounds, else to
-    nearest even (no seed)."""
-    if state.dtype != torch.float16 or not philox_rounds:
-        return {}
-    # Capture the draw so every CUDA graph replay gets a fresh seed.
-    seed = torch.empty(1, dtype=torch.int64, device=state.device).random_()
-    return dict(rand_seed=seed, philox_rounds=philox_rounds)
-
-
 def _prefill_slots(metadata: GDNAttentionMetadata) -> tuple[torch.Tensor, torch.Tensor]:
     indices = metadata.non_spec_state_indices_tensor
     assert indices is not None and metadata.has_initial_state is not None
@@ -211,8 +200,6 @@ def _prefill_slots(metadata: GDNAttentionMetadata) -> tuple[torch.Tensor, torch.
         write = indices.masked_fill(indices == NULL_BLOCK_ID, PAD_SLOT_ID)
         return write.masked_fill(~has_state, PAD_SLOT_ID), write
 
-    if torch.cuda.is_current_stream_capturing():
-        return make_slots()
     return metadata_cached(metadata, "gdp_prefill_slots", indices, make_slots)
 
 
@@ -242,37 +229,6 @@ def gdp_prefill(
     # decay in linear space, whose neutral value is 1.
     g = decay.exp() if gates is None else gates[0]
     beta_flat = beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1)
-    if slots is not None or initial_state.dtype == torch.float16:
-        from flashinfer.gdp_prefill import chunk_gated_delta_product
-
-        if cu_seqlens_cpu is None:
-            raise ValueError("FP16 GDP prefill requires host sequence offsets")
-        read, write = slots or (None, None)
-        output_state = None
-        if slots is not None:
-            output_state = initial_state
-        elif initial_state.dtype == torch.float16:
-            # CAKE's implicit dense output is FP32.
-            output_state = torch.empty_like(initial_state)
-        return chunk_gated_delta_product(
-            q=query,
-            k=key.flatten(0, 1),
-            v=value.flatten(0, 1),
-            g=g,
-            beta=beta_flat,
-            num_householder=key.size(1),
-            initial_state=initial_state,
-            output_final_state=True,
-            cu_seqlens=cu_seqlens,
-            use_qk_l2norm_in_kernel=False,
-            output=out,
-            backend="cake",
-            cu_seqlens_cpu=cu_seqlens_cpu,
-            state_indices=read,
-            output_state_indices=write,
-            output_state=output_state,
-            **_rounding(initial_state, philox_rounds),
-        )
     return gdp_prefill_fast.gdp_prefill(
         query,
         key.flatten(0, 1),
@@ -283,6 +239,9 @@ def gdp_prefill(
         initial_state,
         cu_seqlens,
         out,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        slots=slots,
+        philox_rounds=philox_rounds,
     )
 
 
@@ -312,6 +271,9 @@ class GdpPrefillPlans(VllmJitKernel["GdpPrefillPlans.CompileKey"]):
         key_head_dim: int
         num_householder: int
         dtype: torch.dtype
+        state_dtype: torch.dtype = torch.float32
+        indexed: bool = False
+        philox_rounds: int = 0
 
     def get_warmup_keys(
         self,
@@ -323,8 +285,27 @@ class GdpPrefillPlans(VllmJitKernel["GdpPrefillPlans.CompileKey"]):
         dtype: torch.dtype,
         max_num_seqs: int,
         max_num_tokens: int,
+        state_dtype: torch.dtype = torch.float32,
+        indexed: bool = False,
+        philox_rounds: int = 0,
     ) -> list[CompileKey]:
         """One key per sequence count a step of `max_num_tokens` can hold."""
+        # CAKE does not use the sequence-count-specific cuDNN plans.
+        if gdp_prefill_fast.uses_cake(state_dtype):
+            return [
+                self.CompileKey(
+                    1,
+                    max_num_tokens,
+                    heads,
+                    head_dim,
+                    key_head_dim,
+                    num_householder,
+                    dtype,
+                    state_dtype,
+                    indexed,
+                    philox_rounds,
+                )
+            ]
         max_seqs = min(max_num_seqs, max_num_tokens, _WARMUP_MAX_SEQS)
         return [
             self.CompileKey(
@@ -357,9 +338,28 @@ class GdpPrefillPlans(VllmJitKernel["GdpPrefillPlans.CompileKey"]):
             heads,
             compile_key.head_dim,
             compile_key.key_head_dim,
-            dtype=torch.float32,
+            dtype=compile_key.state_dtype,
             device="cuda",
         )
+        if gdp_prefill_fast.uses_cake(compile_key.state_dtype):
+            offsets = torch.tensor([0, tokens], dtype=torch.int32, device="cpu")
+            slots = None
+            if compile_key.indexed:
+                index = torch.zeros(1, dtype=torch.int32, device="cuda")
+                slots = (index, index)
+            gdp_prefill(
+                query,
+                key,
+                value,
+                decay,
+                beta,
+                state,
+                offsets.to("cuda"),
+                cu_seqlens_cpu=offsets,
+                slots=slots,
+                philox_rounds=compile_key.philox_rounds,
+            )
+            return
         # Even sequences; the plan depends on their count and total only.
         cu_seqlens = torch.div(
             torch.arange(seqs + 1, device="cuda") * tokens, seqs, rounding_mode="floor"
@@ -818,26 +818,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if prefill_dtype not in ("auto", "float16", "float32"):
             raise ValueError("gdp_prefill_state_dtype must be auto, float16 or float32")
-        fp16_prefill = prefill_dtype == "float16" or (
-            prefill_dtype == "auto" and fp16_state
+        storage_dtype = torch.float16 if fp16_state else torch.float32
+        state_dtype = (
+            storage_dtype if prefill_dtype == "auto" else getattr(torch, prefill_dtype)
         )
-        # Cache allocation uses the configured dtype for the lifetime of the
-        # mixer. Resolve conversion once, including explicit same-dtype options.
         self._prefill_conversion_dtype = (
-            getattr(torch, prefill_dtype) if fp16_prefill != fp16_state else None
+            state_dtype if state_dtype != storage_dtype else None
         )
-        if (
-            fp16_prefill
-            and self.num_householder != 3
-            and (
-                current_platform.is_device_capability(100)
-                or current_platform.is_device_capability(103)
-            )
-        ):
-            raise ValueError(
-                "FP16 GDP prefill on SM100/SM103 requires gdp_num_householder=3. "
-                "Set gdp_prefill_state_dtype to float32 for this model."
-            )
+        fp16_prefill = gdp_prefill_fast.uses_cake(state_dtype)
         if (fp16_state or fp16_prefill) and not (
             self.philox_rounds == 0 or 5 <= self.philox_rounds <= 16
         ):
@@ -884,7 +872,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             state_len=self.conv_kernel_size - 1
         )
         scheduler_config = vllm_config.scheduler_config
-        if not self._fp16_prefill and vllm_config.model_config is not None:
+        if vllm_config.model_config is not None:
             GDP_PREFILL_PLANS.register_warmup(
                 heads=self.num_heads,
                 head_dim=self.head_dim,
@@ -893,6 +881,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 dtype=vllm_config.model_config.dtype,
                 max_num_seqs=scheduler_config.max_num_seqs,
                 max_num_tokens=scheduler_config.max_num_batched_tokens,
+                state_dtype=state_dtype,
+                indexed=fp16_state and fp16_prefill,
+                philox_rounds=self.philox_rounds,
             )
 
     def get_cache_checkpoint_alignment(self) -> int | None:
@@ -1075,7 +1066,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             attn_metadata.num_decodes or attn_metadata.num_spec_decodes
         ):
             raise ValueError(
-                "FP16 GDP decode requires --use-replayssm. Use float32 state "
+                "FP16 GDP decode requires replay. Use float32 state "
                 "for decode without replay."
             )
 
