@@ -706,9 +706,14 @@ def load_nemotron_shortcut_weights(
 
 def check_supported(vllm_config: VllmConfig) -> None:
     """Refuse deployments the GDP mixers cannot serve."""
+    reasons = []
     if vllm_config.cache_config.use_replayssm:
         validate_gdp_replay(vllm_config)
-    reasons = []
+    elif vllm_config.cache_config.mamba_ssm_cache_dtype == "float16":
+        reasons.append(
+            "FP16 GDP cache storage requires replay decode. Enable --use-replayssm "
+            "or use --mamba-ssm-cache-dtype float32 with native decode"
+        )
     if vllm_config.attention_config.hisparse_config is not None:
         reasons.append("HiSparse is not supported yet")
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
