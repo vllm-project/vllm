@@ -84,8 +84,13 @@ def _layout(t):
     return None if t is None else (t.shape, t.stride(), t.dtype)
 
 
+def uses_cake(state_dtype: torch.dtype) -> bool:
+    """Choose the prefill backend from the working state, independent of storage."""
+    return state_dtype == torch.float16
+
+
 def _flashinfer_call(
-    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, **kwargs
 ):
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
@@ -101,6 +106,7 @@ def _flashinfer_call(
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=False,
         output=output,
+        **kwargs,
     )
 
 
@@ -265,7 +271,39 @@ def gdp_prefill(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     output: torch.Tensor | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+    slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+    philox_rounds: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if uses_cake(initial_state.dtype):
+        if cu_seqlens_cpu is None:
+            raise ValueError("FP16 GDP prefill requires host sequence offsets")
+        read, write = slots or (None, None)
+        # CAKE defaults to FP32 output for dense state. Indexed state updates
+        # the allocated cache in place.
+        final = initial_state if slots is not None else torch.empty_like(initial_state)
+        rounding = {}
+        if philox_rounds:
+            seed = torch.empty(1, dtype=torch.int64, device=q.device).random_()
+            rounding = dict(rand_seed=seed, philox_rounds=philox_rounds)
+        return _flashinfer_call(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            num_householder,
+            initial_state,
+            cu_seqlens,
+            output,
+            backend="cake",
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            state_indices=read,
+            output_state_indices=write,
+            output_state=final,
+            **rounding,
+        )
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
     # The device as well as the stream: every device's default stream is 0.
