@@ -39,7 +39,7 @@ steps:
       - tests/models/utils.py
       - tests/utils.py
       - vllm/v1/worker/gpu/
-      - vllm/v1/sample/ops/topk_topp_sampler.py
+      - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
       - vllm/platforms/rocm.py
       - vllm/envs.py
       commands:

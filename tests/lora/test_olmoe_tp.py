@@ -124,9 +124,7 @@ def test_olmoe_lora_mixed(vllm_runner, olmoe_lora_files):
         generate_and_test(runner.llm, olmoe_lora_files, lora_id=[1, None, 3, None])
 
 
-def test_olmoe_lora_mixed_random(
-    vllm_runner, olmoe_lora_files, tmp_path, maybe_enable_lora_dual_stream
-):
+def test_olmoe_lora_mixed_random(vllm_runner, olmoe_lora_files, tmp_path):
     # Create a dummy LoRA with random weights based on the real one
     random_lora_path = tmp_path / "random_lora"
     shutil.copytree(olmoe_lora_files, random_lora_path)

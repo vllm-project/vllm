@@ -248,7 +248,12 @@ class NCCLWeightTransferEngine(
         """Finish reloading after all weights have been received."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
         # Release the cached receive buffers and post-load temporaries so memory
         # allocated outside torch (NCCL, other processes on the GPU) can use it.
         torch.accelerator.empty_cache()
@@ -472,6 +477,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
         )
+        engine._apply_pause_config(init_info)
         plan_meta = source.metadata if init_info.use_load_plan else None
         if plan_meta is not None:
             engine._plan_manifest = build_manifest(plan_meta)
@@ -491,10 +497,13 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             payload = cls._build_worker_init_payload(init_info, metadata=plan_meta)
         payload["rank_offset"] = len(group_ranks)
         try:
-            run_trainer_rendezvous(
-                init_worker=lambda: engine.client.init_weight_transfer_engine(payload),
-                init_trainer=lambda: engine._open_trainer_endpoint(init_info),
-            )
+            with engine._pause_for_init():
+                run_trainer_rendezvous(
+                    init_worker=lambda: engine.client.init_weight_transfer_engine(
+                        payload
+                    ),
+                    init_trainer=lambda: engine._open_trainer_endpoint(init_info),
+                )
         except BaseException:
             engine.shutdown()  # init failed (e.g. the workers refused): free the group
             raise
@@ -525,21 +534,22 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             return
 
         reuse = self.is_sender and meta == self._sent_meta
-        if self.is_sender:
-            if not reuse:
-                # the workers keep this update's metadata even if it fails:
-                # a failed update must not let the next one reuse older ones
-                self._sent_meta = None
-            self.client.start_weight_update()
-        for broadcaster, metas in slices:
-            src = group_ranks.index(broadcaster)
+        with self._pause_for_update():
             if self.is_sender:
-                self._send_update(metas, src, reuse)
-            else:
-                self._broadcast(metas, src)
-        if self.is_sender:
-            self._sent_meta = meta  # what the workers hold, whether finish succeeds
-            self.client.finish_weight_update()
+                if not reuse:
+                    # the workers keep this update's metadata even if it fails:
+                    # a failed update must not let the next one reuse older ones
+                    self._sent_meta = None
+                self.client.start_weight_update()
+            for broadcaster, metas in slices:
+                src = group_ranks.index(broadcaster)
+                if self.is_sender:
+                    self._send_update(metas, src, reuse)
+                else:
+                    self._broadcast(metas, src)
+            if self.is_sender:
+                self._sent_meta = meta  # what the workers hold, even if finish fails
+                self.client.finish_weight_update()
         self._post_send_sync()
 
     def _send_update(self, meta: list[ParamMeta], src: int, reuse: bool) -> None:

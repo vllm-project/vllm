@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{AddedTokens, DecodedText, IncrementalDecoder, Result, Tokenizer};
+use crate::{
+    AddedTokens, DecodedText, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer,
+};
 
 const FIRST_CONFIGURED_TOKEN_ID: u32 = 256;
 
@@ -234,6 +236,18 @@ impl Tokenizer for TestTokenizer {
         }
 
         Ok(ids)
+    }
+
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
+        let token_ids = self.encode(text, true)?;
+        let mut special_tokens_mask = vec![false; token_ids.len()];
+        if self.bos_token_id.is_some() {
+            special_tokens_mask[0] = true;
+        }
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask,
+        })
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -555,7 +569,7 @@ mod tests {
     #[test]
     fn unknown_decode_is_strict_by_default_and_configurable() {
         let strict = TestTokenizer::new();
-        assert!(strict.decode(&[300], false).is_err());
+        strict.decode(&[300], false).unwrap_err();
         assert_eq!(
             TestTokenizer::new()
                 .with_unknown_decode(UnknownDecode::Empty)

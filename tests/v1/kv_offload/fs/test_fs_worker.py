@@ -3,15 +3,25 @@
 """Tests for the filesystem offloading worker base classes."""
 
 import os
+import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import torch
 
-from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    DevicePointers,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import (
     FileOp,
     FSOffloadingWorker,
@@ -36,7 +46,7 @@ class _DoneCompletion:
 class RecordingFSWorker(FSOffloadingWorker):
     """Concrete FSOffloadingWorker that records I/O ops instead of doing I/O."""
 
-    def __init__(self, blocks_per_file: int):
+    def __init__(self, blocks_per_file: int, pages=(64,), refs=((0, 64),)):
         mapper = FileMapper(
             root_dir="/tmp/test",
             model_name="test",
@@ -50,12 +60,30 @@ class RecordingFSWorker(FSOffloadingWorker):
             dtype="float16",
             kv_cache_layout="LBNHC",
         )
-        super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
+        kv_caches = CanonicalKVCaches(
+            tensors=[CanonicalKVCacheTensor(torch.empty(0), page) for page in pages],
+            group_data_refs=[[], [CanonicalKVCacheRef(*ref) for ref in refs]],
+        )
+        super().__init__(
+            file_mapper=mapper, blocks_per_file=blocks_per_file, kv_caches=kv_caches
+        )
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
     def submit_io(self, file_ops, is_store, ready_event):
         self.recorded.extend(file_ops)
         return [_DoneCompletion() for _ in file_ops]
+
+
+def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    # Tensor 1 comes first in the group, and its 6144-byte pages are padded to 8192
+    worker = RecordingFSWorker(2, pages=(4096, 8192), refs=((1, 6144), (0, 4096)))
+    ptrs = _make_device_ptrs(2, 2, 6144, (0,))
+    ptrs.sizes[2:] = 4096
+    worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
+
+    [(_, ops)] = worker.recorded
+    assert [op.file_offset for op in ops] == [8192, 16384, 0, 4096]
 
 
 def _make_device_ptrs(
@@ -64,23 +92,21 @@ def _make_device_ptrs(
     block_size: int,
     block_indices: tuple[int, ...],
 ) -> DevicePointers:
-    """Build a single-group DevicePointers with sequential fake pointers."""
+    """Build DevicePointers for group 1 only, with sequential fake pointers."""
     n_ops = n_blocks * n_data_refs
     ptrs = np.arange(1000, 1000 + n_ops, dtype=np.uint64) * block_size
     sizes = np.full(n_ops, block_size, dtype=np.uint64)
     return DevicePointers(
         ptrs=ptrs,
         sizes=sizes,
-        group_block_counts=(n_blocks,),
-        group_data_ref_counts=(n_data_refs,),
-        block_indices=block_indices,
+        group_block_counts=(0, n_blocks),
+        group_data_ref_counts=(0, n_data_refs),
+        block_indices=(0, *block_indices),
     )
 
 
 def test_offset_within_single_file(monkeypatch):
     """blocks_per_file=3, block_indices=(1,), 2 blocks → 1 file at positions 1,2."""
-    import torch
-
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     worker = RecordingFSWorker(blocks_per_file=3)
@@ -108,8 +134,6 @@ def test_offset_spanning_two_files(monkeypatch):
     First file: 1 block at position 2.
     Second file: 2 blocks at positions 0,1.
     """
-    import torch
-
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     worker = RecordingFSWorker(blocks_per_file=3)
@@ -146,7 +170,12 @@ class PosixFSWorker(ThreadPoolFSWorker):
     """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
 
     def __init__(self):
-        super().__init__(file_mapper=MagicMock(), blocks_per_file=2, max_io_threads=1)
+        super().__init__(
+            file_mapper=MagicMock(),
+            blocks_per_file=2,
+            kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+            max_io_threads=1,
+        )
         self.before_read: Callable[[], None] = lambda: None
 
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -234,3 +263,131 @@ def test_missing_file_raises_without_warning(posix_worker, tmp_path, monkeypatch
     with pytest.raises(FileNotFoundError):
         _load(posix_worker, tmp_path / "block.bin")
     warning.assert_not_called()
+
+
+class _ControlledCompletion:
+    """IOCompletion that blocks in result() until released, or raises."""
+
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        on_wait: Callable[[], None] | None = None,
+    ) -> None:
+        self._error = error
+        self._on_wait = on_wait
+        self._done = error is not None
+        self.waited = False
+
+    def done(self) -> bool:
+        return self._done
+
+    def result(self, timeout: float | None = None) -> None:
+        if self._on_wait is not None:
+            self._on_wait()
+        self._done = True
+        self.waited = True
+        if self._error is not None:
+            raise self._error
+
+
+class _ScriptedFSWorker(RecordingFSWorker):
+    """FSOffloadingWorker returning scripted completions and recording teardown."""
+
+    def __init__(self, completion_batches: list[list[_ControlledCompletion]]) -> None:
+        super().__init__(blocks_per_file=1)
+        self._batches = iter(completion_batches)
+        self.events: list[str] = []
+
+    def submit_io(self, file_ops, is_store, ready_event):
+        self.recorded.extend(file_ops)
+        return next(self._batches)
+
+    def shutdown_dispatch(self) -> None:
+        self.events.append("shutdown_dispatch")
+
+    def shutdown_backend(self) -> None:
+        self.events.append("shutdown_backend")
+
+
+@pytest.mark.parametrize("separate_job", [False, True])
+def test_wait_drains_remaining_completions_before_raising(
+    monkeypatch, separate_job: bool
+):
+    """A failed completion must not let wait() return while other I/O runs."""
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    pending_started = threading.Event()
+    release_pending = threading.Event()
+    pending_finished = threading.Event()
+
+    def block_pending() -> None:
+        pending_started.set()
+        assert release_pending.wait(timeout=10)
+        pending_finished.set()
+
+    failed = _ControlledCompletion(error=RuntimeError("Read failed"))
+    pending = _ControlledCompletion(on_wait=block_pending)
+
+    if separate_job:
+        worker = _ScriptedFSWorker([[failed], [pending]])
+        worker.submit_load(
+            1, FSLoadStoreSpec(_keys(1)), _make_device_ptrs(1, 1, 64, (0,))
+        )
+        worker.submit_load(
+            2, FSLoadStoreSpec(_keys(1)), _make_device_ptrs(1, 1, 64, (0,))
+        )
+        job_ids = {1, 2}
+    else:
+        worker = _ScriptedFSWorker([[failed, pending]])
+        worker.submit_load(
+            1, FSLoadStoreSpec(_keys(2)), _make_device_ptrs(2, 1, 64, (0,))
+        )
+        job_ids = {1}
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        wait_future: Future[None] = executor.submit(worker.wait, job_ids)
+        try:
+            assert pending_started.wait(timeout=10)
+            assert not wait_future.done()
+        finally:
+            release_pending.set()
+        with pytest.raises(RuntimeError, match="Read failed"):
+            wait_future.result(timeout=10)
+
+    assert pending_finished.is_set()
+    assert pending.waited
+
+
+def test_shutdown_drains_remaining_io_after_failed_transfer(monkeypatch):
+    """shutdown() must await all in-flight transfers and tear down cleanly
+    even when an unpolled transfer failed."""
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    failed = _ControlledCompletion(error=OSError(28, "No space left on device"))
+    same_job_pending = _ControlledCompletion()
+    other_job_pending = _ControlledCompletion()
+
+    worker = _ScriptedFSWorker([[failed, same_job_pending], [other_job_pending]])
+    same_job_pending._on_wait = lambda: worker.events.append("same_job_finished")
+    other_job_pending._on_wait = lambda: worker.events.append("other_job_finished")
+
+    worker.submit_store(1, _make_device_ptrs(2, 1, 64, (0,)), FSLoadStoreSpec(_keys(2)))
+    worker.submit_store(2, _make_device_ptrs(1, 1, 64, (0,)), FSLoadStoreSpec(_keys(1)))
+
+    worker.shutdown()
+
+    assert same_job_pending.waited
+    assert other_job_pending.waited
+    assert worker.events == [
+        "same_job_finished",
+        "other_job_finished",
+        "shutdown_dispatch",
+        "shutdown_backend",
+    ]
+    assert worker.get_finished() == []
+
+    # Second shutdown is a clean no-op.
+    worker.shutdown()

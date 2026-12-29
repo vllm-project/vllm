@@ -748,7 +748,6 @@ def _assert_ar_runner(obj):
 def test_ar_logits_and_generation(monkeypatch, hf_overrides, fp32_reference):
     """Both AR selectors use causal HF logits and ordinary cached generation."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     from vllm import LLM, SamplingParams
     from vllm.distributed import cleanup_dist_env_and_memory
     from vllm.inputs import TokensPrompt
@@ -821,7 +820,7 @@ def test_ar_logits_and_generation(monkeypatch, hf_overrides, fp32_reference):
 
 def test_temperature_precedes_top_p(monkeypatch):
     from vllm.model_executor.models import nemotron_dllm
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
 
     monkeypatch.setattr(nemotron_dllm, "apply_top_k_top_p", apply_top_k_top_p_pytorch)
     logits = torch.tensor([[0.6, 0.3, 0.1, 10.0]]).log().repeat(3, 1)
