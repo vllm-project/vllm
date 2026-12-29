@@ -197,6 +197,7 @@ class MuseToolParser(ToolParser):
     # routes named/required through extract_tool_calls /
     # extract_tool_calls_streaming -- the same path "auto" already uses.
     supports_required_and_named = False
+    parses_content = True
 
     def __init__(
         self,

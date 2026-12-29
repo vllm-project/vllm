@@ -181,6 +181,25 @@ def test_parse_delta_reasoning_suppressed_when_not_requested(parser_cls, tok):
     _assert_no_framing(content)
 
 
+def test_parse_delta_tool_choice_none_strips_framing(parser_cls, tok):
+    class _NoneReq(_Req):
+        tool_choice = "none"
+
+    _, content, tools = _drive(
+        parser_cls,
+        tok,
+        " to=commentary<|message|>Checking.<|eom|>"
+        "<|start|>assistant to=get_weather<|message|>"
+        '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+        '<atem:parameter name="city">Paris</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>",
+        req=_NoneReq(),
+    )
+    _assert_no_framing(content)
+    assert content == "Checking.", repr(content)
+    assert tools == []
+
+
 if __name__ == "__main__":
     import sys
 

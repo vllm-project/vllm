@@ -402,7 +402,7 @@ class DelegatingParser(Parser):
             return [], content
 
         if request.tool_choice == "none":
-            if self._engine_based:
+            if self._engine_based or tool_parser.parses_content:
                 result = self.extract_tool_calls(content or "", request=request)
                 return [], result.content
             return [], content
@@ -713,10 +713,9 @@ class DelegatingParser(Parser):
         supports_required_and_named = self._tool_parser.supports_required_and_named
 
         if request.tool_choice == "none":
-            if self._engine_based:
-                # Engine-backed parsers route content extraction through
-                # extract_tool_calls_streaming, so run the full pipeline
-                # and strip tool_calls after.
+            if self._engine_based or self._tool_parser.parses_content:
+                # These parsers also extract content, so run them and strip
+                # tool_calls after.
                 delta_message = self.extract_tool_calls_streaming(
                     previous_text,
                     current_text,

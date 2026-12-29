@@ -30,6 +30,7 @@ import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.parser import ParserManager
 from vllm.reasoning.muse_glimmer_reasoning_parser import MuseGlimmerReasoningParser
 from vllm.tool_parsers.muse_glimmer_tool_parser import MuseGlimmerToolParser
 
@@ -439,3 +440,28 @@ def test_recipient_less_content_keeps_glimmer_behavior(chunk):
             reasoning.append(delta.reasoning or "")
     assert "".join(content) == "Hello."
     assert "".join(reasoning) == ""
+
+
+def test_tool_choice_none_strips_message_framing():
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "Weather in Paris?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        tool_choice="none",
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer",
+        reasoning_parser_name="muse_glimmer",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    raw = (
+        "to=self<|message|>Use the tool.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+        + _call("get_weather")
+    )
+
+    _, content, calls = parser_cls(object()).parse(raw, request)
+
+    assert content == "Checking."
+    assert not calls
