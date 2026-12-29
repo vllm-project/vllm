@@ -142,10 +142,14 @@ class OffloadingConnectorWorker:
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
-        # slots of the only segment. Offload the whole slot as one transfer region.
+        # slots of the only segment. In direct mode, offload the whole slot as
+        # one transfer region; canonical mode keeps per-layer refs so each layer
+        # maps into its own canonical page.
+        canonical_layout = self.spec.config.canonical_layout
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
-        if len(segments) == 1 and len(pages) > 1:
+        is_packed = len(segments) == 1 and len(pages) > 1
+        if is_packed and not canonical_layout:
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(
@@ -161,15 +165,21 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Layers that alias the same bytes (cache groups overlay each other) have
-        # equal spans and share one transfer region.
-        aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
-            list
-        )
-        for layer_name in tensors_per_block:
-            aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+        # Keep per-layer tensors for packed canonical caches so groups with
+        # different page sizes can reset row offsets independently. Non-packed
+        # layouts keep aliased tensors so existing canonical row offsets stay
+        # unchanged.
+        if is_packed and canonical_layout:
+            tensor_groups = [[layer_name] for layer_name in tensors_per_block]
+        else:
+            aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
+                list
+            )
+            for layer_name in tensors_per_block:
+                aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+            tensor_groups = list(aliased_layers.values())
 
-        for tensor_layer_names in aliased_layers.values():
+        for tensor_layer_names in tensor_groups:
             first_layer_name = tensor_layer_names[0]
             for tensor in tensors_per_block[first_layer_name]:
                 block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
@@ -204,6 +214,7 @@ class OffloadingConnectorWorker:
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
             group_data_refs=group_data_refs,
+            packed=is_packed,
         )
 
         self._init_worker(canonical_kv_caches)
