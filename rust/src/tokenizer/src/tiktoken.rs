@@ -572,7 +572,11 @@ impl Tokenizer for TiktokenTokenizer {
                     }
                     Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special()),
                     Backend::TiktokenRs(backend) => {
-                        backend.inner.encode(text, &allowed_special()).0
+                        backend
+                            .inner
+                            .encode(text, &allowed_special())
+                            .map_err(|error| backend!("tiktoken-rs failed to encode: {error}"))?
+                            .0
                     }
                 }
             }
