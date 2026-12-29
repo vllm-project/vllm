@@ -24,6 +24,8 @@ class AllocationData:
     tag: str
     cpu_backup_tensor: torch.Tensor | None = None
     is_asleep: bool = False
+    # Mapped, but wake_up has not restored the contents yet.
+    needs_restore: bool = False
 
 
 def discardable_allocations(

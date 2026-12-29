@@ -796,7 +796,7 @@ class NixlBaseConnectorWorker:
         )
         self.transfer_tp_rank = self.pcp_rank if self.pcp_dcp_sharded else self.tp_rank
 
-        # MLA is either fully replicated or fully sharded across transfer ranks.
+        # DCP groups are contiguous transfer ranks.
         self.dcp_rank = self.transfer_tp_rank % self.dcp_size
 
         self.num_blocks = kv_cache_config.num_blocks
@@ -1030,6 +1030,7 @@ class NixlBaseConnectorWorker:
         self._group_spec_types = tuple(
             get_representative_spec_type(g) for g in global_transfer_groups
         )
+        self._group_dcp_sharded = tuple(g.dcp_sharded for g in global_transfer_groups)
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
