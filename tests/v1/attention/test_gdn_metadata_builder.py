@@ -169,11 +169,15 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    *,
+    use_replayssm: bool = False,
+    enable_prefix_caching: bool = False,
+    block_size: int = BLOCK_SIZE,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
-        block_size=BLOCK_SIZE,
+        block_size=block_size,
     )
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
@@ -184,8 +188,12 @@ def _create_gdn_builder(
             num_speculative_tokens=num_speculative_tokens,
             enable_adaptive_verification=adaptive_verification,
         )
+    if use_replayssm:
+        vllm_config.cache_config.use_replayssm = True
+        vllm_config.cache_config.replayssm_buffer_len = 16
+        vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     mamba_spec = MambaSpec(
-        block_size=BLOCK_SIZE,
+        block_size=block_size,
         shapes=((16, 64),),
         dtypes=(torch.float16,),
     )
@@ -588,36 +596,6 @@ def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec, monkeypatch):
     assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
 
 
-def _create_replayssm_gdn_builder(
-    enable_prefix_caching: bool = False,
-    full_cuda_graph: bool = False,
-    block_size: int = BLOCK_SIZE,
-) -> GDNAttentionMetadataBuilder:
-    """Create a GDNAttentionMetadataBuilder with ReplaySSM cached decode on."""
-    vllm_config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
-        block_size=block_size,
-    )
-    if full_cuda_graph:
-        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-    # Enable after config construction so validate_mamba_cached_kernel (Triton
-    # only) does not run; the builder reads the flags in __init__.
-    vllm_config.cache_config.use_replayssm = True
-    vllm_config.cache_config.replayssm_buffer_len = 16
-    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
-    mamba_spec = MambaSpec(
-        block_size=block_size,
-        shapes=((16, 64),),
-        dtypes=(torch.float16,),
-    )
-    return GDNAttentionMetadataBuilder(
-        kv_cache_spec=mamba_spec,
-        layer_names=["layer.0"],
-        vllm_config=vllm_config,
-        device=DEVICE,
-    )
-
-
 def _build_replayssm(
     builder: GDNAttentionMetadataBuilder,
     seq_lens: list[int],
@@ -635,18 +613,96 @@ def _build_replayssm(
 def _assert_plans_into_persistent_buffers(
     builder: GDNAttentionMetadataBuilder, meta: GDNAttentionMetadata, num_rows: int
 ) -> None:
-    # The planner writes inside the captured graph, so the cursor must live in
-    # the builder's buffers, not a fresh allocation.
-    assert meta.write_pos_d is not None and meta.is_flush_d is not None
-    assert meta.write_pos_d.data_ptr() == builder.decode_write_pos_d.data_ptr()
-    assert meta.is_flush_d.data_ptr() == builder.decode_is_flush_d.data_ptr()
-    assert meta.write_pos_d.numel() == meta.is_flush_d.numel() == num_rows
+    plan = meta.replay_decode_plan
+    assert plan is not None
+    assert plan.write_pos.data_ptr() == builder.decode_write_pos_d.data_ptr()
+    assert plan.is_flush.data_ptr() == builder.decode_is_flush_d.data_ptr()
+    assert plan.write_pos.numel() == plan.is_flush.numel() == num_rows
+
+
+@pytest.mark.parametrize("full_cuda_graph", [False, True])
+@pytest.mark.parametrize("prefix", [False, True])
+def test_replayssm_update_block_table(prefix, full_cuda_graph):
+    src, dst, ref = (
+        _create_gdn_builder(
+            use_replayssm=True,
+            enable_prefix_caching=prefix,
+            full_cuda_graph=full_cuda_graph,
+        )
+        for _ in range(3)
+    )
+    for size in (2, 1, 2):
+        batch = BatchSpec(seq_lens=[12] * size, query_lens=[1] * size)
+        slots = torch.tensor([[7], [5]], dtype=torch.int32)[:size]
+        other = slots + 1
+        if prefix:
+            dst.mamba_aligned_state_indices = ref.mamba_aligned_state_indices = other
+        source = _build(src, batch, block_table=slots)
+        expected = _build(ref, batch, block_table=other)
+        meta = dst.update_block_table(source, other, torch.empty(0))
+
+        torch.testing.assert_close(source.non_spec_state_indices_tensor, slots[:, 0])
+        torch.testing.assert_close(
+            meta.non_spec_state_indices_tensor, expected.non_spec_state_indices_tensor
+        )
+        _assert_plans_into_persistent_buffers(src, source, size)
+        plan = meta.replay_decode_plan
+        expected_plan = expected.replay_decode_plan
+        assert plan is not None and expected_plan is not None
+        assert plan is source.replay_decode_plan
+        assert plan.align_block_size == expected_plan.align_block_size
+        torch.testing.assert_close(plan.seq_lens, expected_plan.seq_lens)
+
+
+def test_replayssm_mixed_decode_plans_only_decode_slots():
+    builder = _create_gdn_builder(use_replayssm=True)
+    batch = BatchSpec(seq_lens=[12, 13, 6], query_lens=[1, 1, 6])
+    slots = torch.tensor([[7], [5], [9]], dtype=torch.int32)
+    meta = _build(builder, batch, block_table=slots)
+    assert (meta.num_decodes, meta.num_prefills) == (2, 1)
+    _assert_plans_into_persistent_buffers(builder, meta, 3)
+    assert meta.non_spec_state_indices_tensor is not None
+    assert meta.non_spec_state_indices_tensor[: meta.num_decodes].tolist() == [7, 5]
+    assert meta.prefill_state_indices is not None
+    assert meta.prefill_state_indices.tolist() == [9]
+
+
+@pytest.mark.parametrize(
+    "query_lens,drafts,slots,offsets",
+    [
+        ([4, 1, 2], [3, -1, 1], [7, 9, 5], [0, 4, 6]),
+        ([1, 1], [0, 0], [7, 5], [0, 1, 2]),
+    ],
+)
+def test_replayssm_spec_rows_keep_verify_offsets(query_lens, drafts, slots, offsets):
+    builder = _create_gdn_builder(use_replayssm=True, num_speculative_tokens=3)
+    assert builder.num_spec == 3 and builder.num_speculative_blocks == 0
+    batch = BatchSpec(seq_lens=[12] * len(slots), query_lens=query_lens)
+    table = torch.tensor(slots, dtype=torch.int32)[:, None]
+    meta = _build(builder, batch, drafts, table)
+    assert meta.num_decodes == 0 and meta.num_spec_decodes == 2
+    assert meta.replay_decode_plan is None
+    dst = _create_gdn_builder(use_replayssm=True, num_speculative_tokens=3)
+    rebound = dst.update_block_table(meta, table + 1, torch.empty(0))
+    assert rebound.replay_decode_plan is None
+    assert rebound.spec_state_indices_tensor is not None
+    assert rebound.spec_state_indices_tensor[:, 0].tolist() == [8, 6]
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.spec_state_indices_tensor[:, 0].tolist() == [7, 5]
+    assert meta.spec_query_start_loc is not None
+    assert meta.spec_query_start_loc.tolist() == offsets
+    assert meta.num_prefills == len(slots) - 2
+    if meta.num_prefills:
+        assert meta.prefill_state_indices is not None
+        assert meta.prefill_state_indices.tolist() == [9]
+        assert meta.spec_token_indx is not None
+        assert meta.spec_token_indx.tolist() == [0, 1, 2, 3, 5, 6]
 
 
 def test_replayssm_single_token_prefill_runs_as_decode():
     # A final single-token prefill chunk continues from the state its earlier
     # chunks left, so it decodes on the ring that their prefill reset.
-    builder = _create_replayssm_gdn_builder(full_cuda_graph=True)
+    builder = _create_gdn_builder(use_replayssm=True, full_cuda_graph=True)
     meta = _build_replayssm(builder, [106, 100], [1, 1], [False, True])
 
     assert meta.num_decodes == 2
@@ -657,33 +713,38 @@ def test_replayssm_single_token_prefill_runs_as_decode():
 def test_replayssm_first_token_prefill_stays_prefill():
     # A first-token prefill has no prior GDN state, so it must not be pulled
     # into the decode group.
-    builder = _create_replayssm_gdn_builder()
+    builder = _create_gdn_builder(use_replayssm=True)
     meta = _build_replayssm(builder, [1], [1], [True])
 
     assert meta.num_decodes == 0
     assert meta.num_prefills == 1
-    assert meta.write_pos_d is None
+    assert meta.replay_decode_plan is None
 
 
 @pytest.mark.parametrize(
-    "enable_prefix_caching", [False, True], ids=["no_prefix_caching", "prefix_caching"]
+    "enable_prefix_caching,match_unit,alignment",
+    [(False, None, 0), (True, None, 64), (True, 16, 16)],
 )
-def test_replayssm_decode_plan_inputs(enable_prefix_caching: bool):
+def test_replayssm_decode_plan_inputs(enable_prefix_caching, match_unit, alignment):
     """Prefix caching hands the planner each row's sequence length and the block
     size, so it restarts the ring per block and flushes on block completion."""
-    builder = _create_replayssm_gdn_builder(enable_prefix_caching, block_size=64)
+    builder = _create_gdn_builder(
+        use_replayssm=True, enable_prefix_caching=enable_prefix_caching, block_size=64
+    )
+    builder.vllm_config.cache_config.prefix_match_unit = match_unit
     seq_lens = [151, 192, 201]
     meta = _build_replayssm(builder, seq_lens, [1, 1, 1], [False, False, False])
 
     assert meta.num_decodes == 3
     _assert_plans_into_persistent_buffers(builder, meta, 3)
+    plan = meta.replay_decode_plan
+    assert plan is not None
+    assert plan.align_block_size == alignment
     if enable_prefix_caching:
-        assert meta.replayssm_seq_lens_d is not None
-        assert meta.replayssm_seq_lens_d.tolist() == seq_lens
-        assert meta.replayssm_align_block_size == 64
+        assert plan.seq_lens is not None
+        assert plan.seq_lens.tolist() == seq_lens
     else:
-        assert meta.replayssm_seq_lens_d is None
-        assert meta.replayssm_align_block_size == 0
+        assert plan.seq_lens is None
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
