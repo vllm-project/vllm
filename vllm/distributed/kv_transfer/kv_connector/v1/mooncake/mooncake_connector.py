@@ -1195,20 +1195,19 @@ class MooncakeConnectorScheduler:
         self,
         block_ids: tuple[list[int], ...] | list[list[int]],
     ) -> list[list[int]]:
-        """Clip sliding windows and keep only the running state on layerwise D."""
+        """Clip sliding windows and keep only the running Mamba state."""
         if len(block_ids) == 0:
             return []
         if len(block_ids) == len(self.kv_cache_config.transfer_group_ids):
             selected = list(block_ids)
         else:
             selected = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-        clip_ssm = self._layerwise and self._has_mamba
-        if not self._is_hma_required and not clip_ssm:
+        if not self._is_hma_required and not self._has_mamba:
             return selected
         for i, blocks in enumerate(selected):
             if self._is_hma_required and (n_sw := self.blocks_per_sw[i]):
                 selected[i] = blocks[-n_sw:]
-            elif clip_ssm:
+            elif self._has_mamba:
                 params = self.kv_cache_config.transfer_groups[i].manager_config.params
                 if isinstance(params, MambaManager.Params):
                     selected[i] = clip_ssm_state_blocks(
