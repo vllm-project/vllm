@@ -93,6 +93,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
             MoEActivation.SILU,
+            MoEActivation.SITU,
             MoEActivation.GELU,
             MoEActivation.GELU_TANH,
             MoEActivation.SWIGLUOAI,
@@ -175,6 +176,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             w2_bias=self.w2_bias,
             n_experts_per_token=topk,
             activation=activation.value,
+            activation_situ_beta=self.moe_config.activation_situ_beta,
+            activation_situ_linear_beta=self.moe_config.activation_situ_linear_beta,
             num_experts=self.moe_config.num_local_experts,
             ep_rank=self.moe_config.ep_rank,
             ep_size=self.moe_config.ep_size,
@@ -313,22 +316,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         row (-1 for skipped pairs), so the LoRA kernels read and accumulate
         into those rows directly.
         """
-        impl = self.fused_moe_impl
-        assert impl is not None
         num_tokens, top_k = topk_ids.shape
-        # The LoRA config lookup only reads the logical [E, N, K] shapes. The
-        # stored weights cannot provide them for every recipe (XpuFusedMoe
-        # relayouts bf16 to [E, K, N]; int4 is packed), so pass shape-only
-        # meta tensors. They allocate no memory, and the real weights held by
-        # fused_moe_impl are untouched.
-        inter_size = impl.inter_size * impl.inter_size_scale
-        hidden_size = hidden_states.shape[-1]
-        w1_shape = torch.empty(
-            (ctx.local_num_experts, 2 * impl.inter_size, hidden_size), device="meta"
-        )
-        w2_shape = torch.empty(
-            (ctx.local_num_experts, hidden_size, inter_size), device="meta"
-        )
         # moe_gather applies the routing weights to base and LoRA outputs.
         if self._lora_ones.shape[0] < num_tokens:
             self._lora_ones = torch.ones_like(topk_weights)
@@ -344,8 +332,6 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids=topk_ids,
                 topk_weights=unweighted,
                 expert_map=expert_map,
-                w1=w1_shape,
-                w2=w2_shape,
                 num_tokens=num_tokens,
                 top_k_num=top_k,
                 row_map=row_map.view(-1),
@@ -369,8 +355,6 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 num_tokens_post_padded_lora=num_tokens_post_padded,
                 token_lora_mapping=token_lora_map,
                 num_tokens=num_tokens,
-                w1=w1_shape,
-                w2=w2_shape,
                 top_k_num=top_k,
                 row_map=row_map.view(-1),
             )

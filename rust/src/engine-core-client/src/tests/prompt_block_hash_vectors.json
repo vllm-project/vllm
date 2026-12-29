@@ -95,7 +95,8 @@
       "num_lookahead_tokens": 0,
       "lora": {
         "name": "adapter-a",
-        "path": "/models/adapter-a"
+        "path": "/models/adapter-a",
+        "version": null
       },
       "cache_salt": null,
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -106,6 +107,27 @@
         "162f7a3f81986d782a629a8a4ecf718bd28828023744d12457f464888ff4509b",
         "2dd4479ba655a901a1f4e9e719c1d41ae7f29bc0d45ede4265a3d1bf8195939a",
         "82aa728271e8aaf4228f737222281aefc7e8bb96dfe2507f760295cc646b4a92"
+      ]
+    },
+    {
+      "name": "lora_version_lookahead_0",
+      "hash_algo": "sha256",
+      "block_size": 5,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "version": "step-1"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
+      "block_hashes": [
+        "e597ecd413ccc1cb3ef26e3c1909ecb13e62739fd700dc7c988ff2eb54bc7557",
+        "67adec7531e9f6986ca0ff729d506b95ddfb09120608537f19349c2659a67ff0",
+        "4c805b8ae4d6ee52998e39b7d9a9832cc35a943949952b2d6372ed5c65e0187b",
+        "4031788d981e483ea1c7dbbf33db165080608f1f70ef2b4ed0afd2d4963fd24c",
+        "e078534922888dc669c70d704cb5896e23aca8f306a6db9628624fb3149685bb",
+        "0f7a4602fde5e4336a61663c19957feb4def3ee1360b998a2201902adf5b0306"
       ]
     },
     {
@@ -132,7 +154,8 @@
       "num_lookahead_tokens": 0,
       "lora": {
         "name": "adapter-é",
-        "path": "/m/é"
+        "path": "/m/é",
+        "version": null
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -169,7 +192,8 @@
       "num_lookahead_tokens": 1,
       "lora": {
         "name": "adapter-a",
-        "path": "/models/adapter-a"
+        "path": "/models/adapter-a",
+        "version": null
       },
       "cache_salt": null,
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -180,6 +204,27 @@
         "5899a58c6775cad2c5254dc4b3da428c90236f17670947efbad316df503e4ad5",
         "0406c605fc0736ba6b3d5f7461bf721949b91a43ee7f16431203639da1dd1039",
         "1809ea41c760099ad91a5b028e2fd78bce9207f882df3a8e52616ab247db4baf"
+      ]
+    },
+    {
+      "name": "lora_version_lookahead_1",
+      "hash_algo": "sha256",
+      "block_size": 5,
+      "num_lookahead_tokens": 1,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "version": "step-1"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
+      "block_hashes": [
+        "9396b2c045db00c96321724450c73454d93d9e256572ba79150c92c2d592ad34",
+        "ee66b1e6b0b292fe43c3c7a57fe0ff4169426876db27e5853b2025d19243e5b9",
+        "5c6eda921b889fa49d4695432a36732b2e9721a759f99e5e67bd2adc52929875",
+        "34d27fe0458ae863caa3d84a12310f8d6b7a0f04d6a39f58495f4bdccaf2e5c5",
+        "b790fec7208077aa28aafec301538ee3e3ed864aeeba15f15e15f52dfcc30cb6",
+        "962f187504f238bc35d5608cc5021db2444a5b21f22e51fbffb79335e0c45776"
       ]
     },
     {
@@ -206,7 +251,8 @@
       "num_lookahead_tokens": 1,
       "lora": {
         "name": "adapter-é",
-        "path": "/m/é"
+        "path": "/m/é",
+        "version": null
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -242,7 +288,8 @@
       "num_lookahead_tokens": 3,
       "lora": {
         "name": "adapter-a",
-        "path": "/models/adapter-a"
+        "path": "/models/adapter-a",
+        "version": null
       },
       "cache_salt": null,
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -252,6 +299,26 @@
         "3236351da2cacef60579aed7d3864517af8c087f30a1f5b3e978f46448be91ba",
         "a1ae73f215cf4870326e6b6d56e8ed3ee8fe36623b2a231c8c2d2536df2a2fc3",
         "e644ef52f092cc1f4b27d340e1a114df1d9d65ebd54be016303b61f6d6c65df4"
+      ]
+    },
+    {
+      "name": "lora_version_lookahead_3",
+      "hash_algo": "sha256",
+      "block_size": 5,
+      "num_lookahead_tokens": 3,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "version": "step-1"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
+      "block_hashes": [
+        "e56f85fa6a8eb0d580331d4eb0c6dd2ab8f07473e59ad935b0919ddc944bb985",
+        "b4b28dc992502b299bfbd4eccd5283ad4fa3adbb1f85c940ab0e9c9269fd52ef",
+        "37de42b6d08b45be546e3298ee234278d6613e8070e480ae6e931e6057780283",
+        "2a0ce9dd4ad212cc1f19848336691b24a81ee438bfa78b6b51c1526685e81bcb",
+        "71e61f926cee84328e6220e5984b9b09b6617d6b7a38a191012710333966d5fb"
       ]
     },
     {
@@ -277,7 +344,8 @@
       "num_lookahead_tokens": 3,
       "lora": {
         "name": "adapter-é",
-        "path": "/m/é"
+        "path": "/m/é",
+        "version": null
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -380,7 +448,8 @@
       "num_lookahead_tokens": 0,
       "lora": {
         "name": "adapter-a",
-        "path": "/models/adapter-a"
+        "path": "/models/adapter-a",
+        "version": null
       },
       "cache_salt": null,
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -391,6 +460,27 @@
         "0cd5ba89d6850a7b0efe0b6615fa5dcab7777dc69614290430c31ee708142e3c",
         "90ec760108fb12b6c2be881ecae3a3a74ab4e8fb6d93e382f6aa1b839e402ca0",
         "5663159167f01a066ce2482a2155247542adaebe7eab0ed01f29d71317176693"
+      ]
+    },
+    {
+      "name": "lora_version_lookahead_0",
+      "hash_algo": "sha256_cbor",
+      "block_size": 5,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "version": "step-1"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
+      "block_hashes": [
+        "b8baff1ae891a114de381ad7497c0d2006be17f70b0181626e3a113c8536d749",
+        "ccba0474f8e5f373b2fdf23bd6b0f9b3c350cc4e49a9581ac665b9d30b0c7c83",
+        "77037cd0d5c99cbb38f5b209b21b0a141b34899c4fc43768046e3ee38ef90bb8",
+        "2f19b77dca6127560791b46a03527079ced8431bfa8ce67cab6b0c576750a2e1",
+        "bf222fddd5cd4b88d83a81a68959f587effe6a0bd95dcdc7f0429607bc2a1c84",
+        "817f6baef91e685264a8bf5ed38c868b28b9b24eb256648e1898551112dbe956"
       ]
     },
     {
@@ -417,7 +507,8 @@
       "num_lookahead_tokens": 0,
       "lora": {
         "name": "adapter-é",
-        "path": "/m/é"
+        "path": "/m/é",
+        "version": null
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -454,7 +545,8 @@
       "num_lookahead_tokens": 1,
       "lora": {
         "name": "adapter-a",
-        "path": "/models/adapter-a"
+        "path": "/models/adapter-a",
+        "version": null
       },
       "cache_salt": null,
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -465,6 +557,27 @@
         "3d1bc40af524f03d0d597715cc3fe9822b720a969837dd7e90d401837a59dc1c",
         "5f7da2ce93b3132b29675cc045d322435a5f0f78631836a8f98dff930c68de1e",
         "1f4d67a4d69c9d6b9ba2f374c6a84db0a81893195fdf527d9e7715c4b073aebf"
+      ]
+    },
+    {
+      "name": "lora_version_lookahead_1",
+      "hash_algo": "sha256_cbor",
+      "block_size": 5,
+      "num_lookahead_tokens": 1,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "version": "step-1"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
+      "block_hashes": [
+        "996aab2471698fff4dbbb9754e99e0e3a9c3bb1c22e2c3a457ef0844c9b71048",
+        "192156c180c96a058cf1ac1f7348921542aa7e42e89571d2593530e615df9937",
+        "8e7de37fe635d37a083b9d064c4da0aa20aa4ce64277f21d4448725f554baf98",
+        "1a495a55cb7f1d60e3d65d6578651c79f15620214854708961ddf87c9e73dc27",
+        "f59eb45c1a0e075afdcf9b490daf5dccea9a1a1084e21c8db1a9e0f7a1589f1b",
+        "9597ebfea06ce71a97c09b0fff4401f2795c949c1309dc27c6e6ab7e470526d1"
       ]
     },
     {
@@ -491,7 +604,8 @@
       "num_lookahead_tokens": 1,
       "lora": {
         "name": "adapter-é",
-        "path": "/m/é"
+        "path": "/m/é",
+        "version": null
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -527,7 +641,8 @@
       "num_lookahead_tokens": 3,
       "lora": {
         "name": "adapter-a",
-        "path": "/models/adapter-a"
+        "path": "/models/adapter-a",
+        "version": null
       },
       "cache_salt": null,
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -537,6 +652,26 @@
         "957dc13d51b2489fc56ce3744e5ba45bfb24eab4ba02f8665cc3841c184311b1",
         "e4b5d8d814a6146da674e40579dc2aa60329d540b47d5435dfc108094bf89944",
         "9d5d87932ca2c41207ecadc63d39c9335d48b84e6be33a64aa02453768624cb5"
+      ]
+    },
+    {
+      "name": "lora_version_lookahead_3",
+      "hash_algo": "sha256_cbor",
+      "block_size": 5,
+      "num_lookahead_tokens": 3,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "version": "step-1"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
+      "block_hashes": [
+        "9a5f5c1ba4282a57532feb8b68db4c9de28c509810a31885e0b4945f589f8293",
+        "0664bc433826bbaecec05cc92d0112ec1788b59b9917e268dd749b55170b1454",
+        "037c166927b5f0b90ad2803820532878904731e9b992d85f40139ed16853ca6d",
+        "d6e8769f84064b8accb5f6bceae5a6c8742a5139555a0c0fa455a5b4b8a862b9",
+        "5e9d7a4c233a2ef4c298ff561ddd7182721c9503b21ca75eb7ed0a28f997dccd"
       ]
     },
     {
@@ -562,7 +697,8 @@
       "num_lookahead_tokens": 3,
       "lora": {
         "name": "adapter-é",
-        "path": "/m/é"
+        "path": "/m/é",
+        "version": null
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],

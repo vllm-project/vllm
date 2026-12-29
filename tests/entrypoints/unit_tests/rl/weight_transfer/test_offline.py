@@ -27,6 +27,7 @@ from vllm.distributed.weight_transfer.base import (
 
 # Use a tiny model for fast testing
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+FAILING_NAME = "fail.weight"
 
 
 # --- Mock Weight Transfer Engine ---
@@ -87,6 +88,8 @@ class MockWeightTransferEngine(WeightTransferEngine[MockInitInfo, MockUpdateInfo
     def receive_weights(self, update_info: MockUpdateInfo) -> None:
         MockWeightTransferEngine.receive_weights_called = True
         MockWeightTransferEngine.last_update_info = update_info
+        if update_info.names == [FAILING_NAME]:
+            raise RuntimeError("transfer failed")
 
     def shutdown(self) -> None:
         MockWeightTransferEngine.shutdown_called = True
@@ -297,8 +300,10 @@ def test_full_weight_transfer_flow(vllm_runner):
 
         assert llm.get_weight_version() == "step-42"
 
-        llm.update_weight_version("manual-version")
-        assert llm.get_weight_version() == "manual-version"
+        llm.finish_weight_update("step-42")
+        assert llm.get_weight_version() == "step-42"
+        with pytest.raises(Exception, match="without a matching"):
+            llm.finish_weight_update("step-43")
 
         # Verify the full flow completed
         def check_flow(self):
@@ -321,6 +326,26 @@ def test_full_weight_transfer_flow(vllm_runner):
             assert result["init_param"] == "flow_test"
             assert result["update_names"] == ["test.weight"]
 
+        llm.start_weight_update()
+        with pytest.raises(Exception, match="transfer failed"):
+            llm.update_weights(
+                WeightTransferUpdateRequest(
+                    update_info={
+                        "names": [FAILING_NAME],
+                        "dtype_names": ["bfloat16"],
+                        "shapes": [[100, 100]],
+                    }
+                )
+            )
+        with pytest.raises(Exception, match="without a matching"):
+            llm.finish_weight_update("step-42")
+        assert any(llm.collective_rpc("has_incomplete_weight_update"))
+
+        llm.update_weight_version("manual-version")
+        assert llm.get_weight_version() == "manual-version"
+        with pytest.raises(Exception, match="without a matching"):
+            llm.finish_weight_update("manual-version")
+
 
 @create_new_process_for_each_test()
 def test_weight_transfer_config_backend(vllm_runner):
@@ -339,3 +364,54 @@ def test_weight_transfer_config_backend(vllm_runner):
         config = runner.llm.llm_engine.vllm_config.weight_transfer_config
         assert config is not None
         assert config.backend == "nccl"
+
+
+def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
+    from vllm.distributed.weight_transfer.state import WeightVersionState
+    from vllm.v1.engine.core import EngineCore
+
+    engine = object.__new__(EngineCore)
+    engine._weight_version = WeightVersionState()
+    worker_calls: list[str] = []
+
+    def collective_rpc(method: str) -> list[bool]:
+        worker_calls.append(method)
+        return [False]
+
+    monkeypatch.setattr(engine, "collective_rpc", collective_rpc)
+
+    engine.finish_weight_update("step-1")
+    worker_calls.clear()
+    engine.finish_weight_update("step-1")
+    assert worker_calls == ["has_incomplete_weight_update"]
+    assert engine.get_weight_version() == "default"
+    engine.set_weight_version("step-1", from_finish=True)
+    assert engine.get_weight_version() == "step-1"
+
+    engine.set_weight_version("step-1")
+    engine.finish_weight_update("step-1")
+    assert worker_calls[-1] == "finish_weight_update"
+
+
+@pytest.mark.asyncio
+async def test_no_engine_commits_a_version_another_failed_to_finish(monkeypatch):
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    client = object.__new__(DPLBAsyncMPClient)
+    client.core_engines = [b"engine-0", b"engine-1"]
+    calls: list[tuple[bytes, str]] = []
+
+    async def call_engine(method: str, *args, engine: bytes):
+        calls.append((engine, method))
+        if method == "finish_weight_update" and engine == b"engine-1":
+            raise RuntimeError("weight reload failed")
+
+    monkeypatch.setattr(client, "_call_utility_async", call_engine)
+
+    with pytest.raises(RuntimeError, match="weight reload failed"):
+        await client.finish_weight_update_async("step-1")
+
+    assert sorted(calls) == [
+        (b"engine-0", "finish_weight_update"),
+        (b"engine-1", "finish_weight_update"),
+    ]
