@@ -1413,9 +1413,13 @@ async fn lora_routes_follow_engine_core_config() {
         (true, StatusCode::METHOD_NOT_ALLOWED),
     ] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
-        let app = build_router(Arc::new(
-            AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|config| {
+        let mut app = build_router(Arc::new(
+            (AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|config| {
                 config.allow_runtime_lora_updating = allow_runtime_lora_updating;
+            }))
+            .with_api_server_options(ApiServerOptions {
+                server_dev_mode: true,
+                ..Default::default()
             }),
         ));
 
@@ -1430,6 +1434,12 @@ async fn lora_routes_follow_engine_core_config() {
                 expected,
                 "{uri} allow_runtime_lora_updating={allow_runtime_lora_updating}"
             );
+        }
+        if !allow_runtime_lora_updating {
+            let body = json!({"lora_name": "policy", "peft_config": {"r": 8}});
+            let (status, body) = post_json(&mut app, "/start_lora_weight_update", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body.to_string().contains("VLLM_ALLOW_RUNTIME_LORA_UPDATING=1"));
         }
 
         engine_task.abort_and_join().await;
@@ -2371,7 +2381,7 @@ where
     (
         Arc::new(configure(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_test_engine_core(|_| {}),
+                .with_test_engine_core(|config| config.allow_runtime_lora_updating = true),
         )),
         engine_task,
     )
@@ -15616,6 +15626,7 @@ async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
         ("POST", "/stage_weights"),
         ("POST", "/start_weight_update"),
         ("POST", "/start_draft_weight_update"),
+        ("POST", "/start_lora_weight_update"),
         ("POST", "/update_weights"),
         ("POST", "/finish_weight_update"),
         ("POST", "/update_weight_version"),

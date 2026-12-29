@@ -307,6 +307,7 @@ These endpoints are **only available when the environment variable `VLLM_SERVER_
 - `/shutdown_weight_transfer_engine` - Shut down the weight transfer engine
 - `/start_weight_update` - Start a weight update
 - `/start_draft_weight_update` - Start a draft model weight update
+- `/start_lora_weight_update` - Start to receive a LoRA adapter
 - `/update_weights` - Update model weights (can alter model behavior)
 - `/finish_weight_update` - Finish a weight update
 - `/update_weight_version` - Set the reported weight version

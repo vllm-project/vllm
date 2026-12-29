@@ -205,7 +205,7 @@ def _draft_update_worker(vllm_config, drafter: torch.nn.Module, **engine) -> Wor
     worker = object.__new__(Worker)
     worker.vllm_config = vllm_config
     worker.weight_transfer_engine = SimpleNamespace(
-        supports_draft_weight_update=True,
+        supports_retargeting=True,
         reset_weight_update_target=lambda: None,
         **engine,
     )

@@ -170,7 +170,7 @@ class SparseDiskWeightTransferEngine(
 
     init_info_cls = SparseDiskWeightTransferInitInfo
     update_info_cls = SparseDiskWeightTransferUpdateInfo
-    supports_draft_weight_update = False
+    supports_retargeting = False
 
     def __init__(
         self,

@@ -11,6 +11,7 @@ vLLM provides a pluggable weight update system for synchronizing model weights f
 | **Layerwise reload & QeRL** | [Layerwise (Re)loading](layerwise.md) | `VLLM_RELOAD_MODE=layerwise`, online quantization, CUDA graph preservation |
 | **Correctness verification** | [Weight Checker](weight_checker.md) | SHA-256 parameter digest verification across ranks |
 | **Replica crash recovery & group rebuild** | [Rollout Fault Tolerance](../fault_tolerance.md) | `--load-format modelexpress`, `/update_weight_version`, NCCL group re-init |
+| **Updating a LoRA adapter only** | [Updating a LoRA Adapter](#updating-a-lora-adapter) | `/start_lora_weight_update`, `memory://`, `cache_salt` |
 | **Custom transfer engines** | [Base Classes and Custom Engines](engines/base.md) | `WeightSource`, `VLLMWeightSyncClient`, `WeightTransferEngine` |
 | **Online quantization** | [Online Quantization](../../features/quantization/online.md) | Quantizing full-precision trainer weights during reload |
 
@@ -198,6 +199,35 @@ engine = WeightTransferTrainerFactory.trainer_init(
 engine.send_weights()  # called on every rank
 ```
 
+## Updating a LoRA Adapter
+
+A session can send one LoRA adapter instead of the base model, over any backend that also supports draft-model updates, such as NCCL and IPC. No adapter files are written: workers receive the tensors into host memory while they keep generating, and `/v1/load_lora_adapter` then loads them from `memory://<lora_name>` between two engine steps. An adapter that is already loaded keeps its ID.
+
+Start the server with `--enable-lora`, `--weight-transfer-config`, `VLLM_SERVER_DEV_MODE=1` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`, name the adapter on the client, and let the source yield tensors named as in PEFT's `adapter_model.safetensors`:
+
+```python
+engine = WeightTransferTrainerFactory.trainer_init(
+    init_info=NCCLTrainerInitInfo(...),
+    client=HTTPVLLMWeightSyncClient(
+        "http://localhost:8000",
+        lora_adapter={"lora_name": "policy", "peft_config": peft_config},
+    ),
+    source=adapter_source,
+)
+engine.send_weights()  # doesn't pause generation; then request "model": "policy"
+```
+
+Over plain HTTP, start with `/start_lora_weight_update` and `{"lora_name": "policy", "peft_config": {...}}` instead of `/start_weight_update`. After `/finish_weight_update`, call `/v1/load_lora_adapter` with `{"lora_name": "policy", "lora_path": "memory://policy", "load_inplace": true}`.
+
+Without a server, `AsyncLLM` and `LLM` have `start_lora_weight_update(lora_name, peft_config)`. After `finish_weight_update()`, load the adapter with `AsyncLLM.add_lora(...)` or `LLM.llm_engine.add_lora(...)`, passing `LoRARequest("policy", 1, "memory://policy", load_inplace=True)`, and leave `load_inplace` unset on generation requests.
+
+- **Send every tensor of the adapter** in each update. It replaces the whole adapter.
+- **One session at a time.** Starting another one, for any adapter or the base model, drops the unfinished one, so a trainer with several adapters updates them one after another.
+- **Set `cache_salt` to the policy version** on requests. An update doesn't invalidate the prefix cache, and `cache_salt` keeps new requests off KV computed with the old weights. Give all turns of one trajectory the same value, chosen when it starts, so that they reuse each other's KV.
+- **Running requests continue** with their KV and use the new weights from the next step.
+- **Workers keep the adapter in host memory** until `/v1/unload_lora_adapter`, even after the CPU LoRA cache evicts it. Before unloading, wait for the adapter's requests to finish: a request whose adapter is gone stops the engine.
+- **After a failed update**, requests keep using the previous one. Send a full update again.
+
 ## Verifying a New Model Without a Trainer
 
 To check that weight updates work for a new model before wiring up an RL
@@ -222,6 +252,7 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | `/init_weight_transfer_engine` | POST | Initialize the weight transfer engine with backend-specific info |
 | `/stage_weights` | POST | Prepare the next version while serving; returns when staging is done ([Staging](engines/staging.md)) |
 | `/start_weight_update` | POST | Start a weight update (restarts if one is already active) |
+| `/start_lora_weight_update` | POST | Start to receive a [LoRA adapter](#updating-a-lora-adapter), without a pause |
 | `/update_weights` | POST | Transfer a batch of weights with backend-specific metadata |
 | `/finish_weight_update` | POST | Finish the update and optionally commit `weight_version` (idempotent on retry) |
 | `/shutdown_weight_transfer_engine` | POST | Release the transfer channel without stopping inference |

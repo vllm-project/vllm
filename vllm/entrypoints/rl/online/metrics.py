@@ -11,7 +11,14 @@ from typing import Literal
 from prometheus_client import REGISTRY, CollectorRegistry, Gauge, Histogram
 
 Operation = Literal[
-    "init", "shutdown", "stage", "start", "start_draft", "update", "finish"
+    "init",
+    "shutdown",
+    "stage",
+    "start",
+    "start_draft",
+    "start_lora",
+    "update",
+    "finish",
 ]
 
 

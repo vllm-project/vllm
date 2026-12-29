@@ -258,6 +258,7 @@ class LoRAModelRunnerMixin:
 
     def remove_lora(self, lora_id: int) -> bool:
         self._ensure_lora_enabled()
+        self.lora_manager.weight_receiver.loaded.pop(lora_id, None)
         return self.lora_manager.remove_adapter(lora_id)
 
     def pin_lora(self, lora_id: int) -> bool:

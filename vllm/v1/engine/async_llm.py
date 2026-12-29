@@ -1597,6 +1597,15 @@ class AsyncLLM(EngineClient):
         await self._wait_for_staging()
         await self.collective_rpc("start_draft_weight_update")
 
+    async def start_lora_weight_update(
+        self, lora_name: str, peft_config: dict[str, Any]
+    ) -> None:
+        """Start to receive a LoRA adapter, to load from `memory://<lora_name>`."""
+        await self._wait_for_staging()
+        await self.collective_rpc(
+            "start_lora_weight_update", args=(lora_name, peft_config)
+        )
+
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:
         """Batched weight update for RL training.
 

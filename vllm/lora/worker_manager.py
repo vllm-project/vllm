@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any, Literal
 
+import msgspec
 import torch
 
 from vllm.config import VllmConfig
@@ -40,6 +42,7 @@ class WorkerLoRAManager:
         lora_model_cls: type[LoRAModel] = LoRAModel,
     ):
         self._lora_model_cls = lora_model_cls
+        self.weight_receiver = LoRAWeightReceiver()
         self.embedding_modules = embedding_modules
         self._cached_dummy_lora: None | Literal[False] | LoRAModel = False
         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
@@ -104,6 +107,15 @@ class WorkerLoRAManager:
         return lora_manager.model
 
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
+        if isinstance(lora_request, _TensorLoRARequest):
+            logger.warning_once(
+                "Loading LoRA from tensors is a private, worker-local interface "
+                "for internal framework integration and may change without "
+                "notice. "
+                "The caller must synchronize updates and invalidate stale "
+                "KV caches."
+            )
+        lora_request = self.weight_receiver.attach_tensors(lora_request)
         try:
             supported_lora_modules = self._adapter_manager.supported_lora_modules
             packed_modules_mapping = self._adapter_manager.packed_modules_mapping
@@ -117,13 +129,6 @@ class WorkerLoRAManager:
                     expected_lora_lst.append(module)
             expected_lora_modules = set(expected_lora_lst)
             if isinstance(lora_request, _TensorLoRARequest):
-                logger.warning_once(
-                    "Loading LoRA from tensors is a private, worker-local interface "
-                    "for internal framework integration and may change without "
-                    "notice. "
-                    "The caller must synchronize updates and invalidate stale "
-                    "KV caches."
-                )
                 assert lora_request._peft_config is not None
                 peft_helper = PEFTHelper.from_dict(
                     {
@@ -332,7 +337,8 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                 # evicting any existing adapters.
                 # This may cause the # of loaded lora adapters to very temporarily
                 # exceed `--max-cpu-loras`.
-                lora = self._load_adapter(lora_request)
+                kept = self.weight_receiver.get_loaded(lora_request)
+                lora = kept or self._load_adapter(lora_request)
 
                 # Remove the existing adapter if it exists
                 # Use case for LoRA inplace
@@ -344,7 +350,18 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     assert isinstance(self._adapter_manager, LRUCacheLoRAModelManager)
                     self._adapter_manager.remove_oldest_adapter()
                 # Then add the new adapter to the cache
-                loaded = self._adapter_manager.add_adapter(lora)
+                if kept is not None:  # already merged
+                    self._adapter_manager._registered_adapters[lora.id] = lora
+                    self._adapter_manager.activate_adapter(lora.id)
+                    return True
+                try:
+                    loaded = self._adapter_manager.add_adapter(lora)
+                    self._adapter_manager.activate_adapter(lora.id)
+                except Exception:
+                    # Bad shapes only fail here; requests must not activate it again.
+                    self._adapter_manager.remove_adapter(lora.id)
+                    raise
+                self.weight_receiver.set_loaded(lora_request, lora)
             else:
                 # If the lora is already loaded, just touch it to
                 # update its position in the caches
@@ -352,5 +369,50 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     self._adapter_manager.get_adapter(lora_request.lora_int_id)
                     is not None
                 )
-            self._adapter_manager.activate_adapter(lora_request.lora_int_id)
+                self._adapter_manager.activate_adapter(lora_request.lora_int_id)
         return loaded
+
+
+class LoRAWeightReceiver(torch.nn.Module):
+    """Receives LoRA adapters on CPU for requests to `memory://<lora_name>`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The last finished update by path, emptied once it is loaded.
+        self.received: dict[str, dict[str, Any]] = {}
+        self.loaded: dict[int, LoRAModel] = {}  # by ID, to add back after an eviction
+
+    def start(self, lora_name: str, peft_config: dict[str, Any]) -> None:
+        self.path = f"memory://{lora_name}"
+        self.adapter: dict[str, Any] = {
+            "_lora_tensors": {},
+            "_peft_config": peft_config,
+        }
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Copy now: engines reuse IPC and NCCL buffers once this returns.
+        tensors = {name: t.detach().to("cpu", copy=True) for name, t in weights}
+        self.adapter["_lora_tensors"].update(tensors)
+        return set(tensors)
+
+    def process_weights_after_loading(self) -> None:
+        self.received = {self.path: self.adapter}
+
+    def attach_tensors(self, request: LoRARequest) -> LoRARequest:
+        adapter = self.received.get(request.lora_path)
+        if not request.load_inplace or not adapter:
+            return request
+        return _TensorLoRARequest(**msgspec.structs.asdict(request), **adapter)
+
+    def get_loaded(self, request: LoRARequest) -> LoRAModel | None:
+        """Only `load_inplace` loads a new update; repeating it changes nothing."""
+        if request.load_inplace and self.received.get(request.lora_path) != {}:
+            return None
+        return self.loaded.get(request.lora_int_id)
+
+    def set_loaded(self, request: LoRARequest, lora: LoRAModel) -> None:
+        # Running requests keep their path, so also track a file that replaces it.
+        if request.lora_path in self.received or request.lora_int_id in self.loaded:
+            self.loaded[request.lora_int_id] = lora
+        if request.lora_path in self.received:
+            self.received[request.lora_path] = {}

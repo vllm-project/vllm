@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from prometheus_client import CollectorRegistry
 
@@ -78,12 +78,23 @@ def test_record_releases_in_flight_and_observes_duration(registry, fail):
         ("shutdown", api_router.shutdown_weight_transfer_engine, None),
         ("start", api_router.start_weight_update, None),
         ("start_draft", api_router.start_draft_weight_update, None),
+        (
+            "start_lora",
+            api_router.start_lora_weight_update,
+            {"lora_name": "policy", "peft_config": {"r": 8}},
+        ),
         ("update", api_router.update_weights, {"update_info": {}}),
         ("finish", api_router.finish_weight_update, None),
     ],
 )
-async def test_route_records_its_operation(registry, operation, route, body):
+async def test_route_records_its_operation(
+    registry, monkeypatch, operation, route, body
+):
     engine = Engine()
+    if operation == "start_lora":
+        with pytest.raises(HTTPException, match="VLLM_ALLOW_RUNTIME_LORA_UPDATING=1"):
+            await route(Request(engine), **body)
+        monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
     task = asyncio.create_task(route(Request(engine), **(body or {})))
     await engine.started.wait()
     assert sample(registry, IN_FLIGHT, operation) == 1

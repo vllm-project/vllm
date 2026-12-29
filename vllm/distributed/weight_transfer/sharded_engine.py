@@ -252,7 +252,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
     """
 
     # The plan belongs to one model's tensors.
-    supports_draft_weight_update = False
+    supports_retargeting = False
     # How a backend names itself in messages; each backend sets it.
     backend_label: str
 

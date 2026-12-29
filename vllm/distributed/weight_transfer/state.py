@@ -22,7 +22,7 @@ class WeightVersionState:
         if (
             version is not None
             and version == self.finished
-            and not any(collective_rpc("has_incomplete_weight_update"))
+            and not any(collective_rpc("has_unfinished_weight_update"))
         ):
             return
         self.finished = None

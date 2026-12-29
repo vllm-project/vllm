@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
+from typing import Any
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -56,6 +57,15 @@ class RLOfflineMixin(OfflineInferenceMixin):
         """Start a new weight update targeting the speculative draft model."""
         self._wait_for_staging()  # raise a failed stage before any rank starts
         self.llm_engine.collective_rpc("start_draft_weight_update")
+
+    def start_lora_weight_update(
+        self, lora_name: str, peft_config: dict[str, Any]
+    ) -> None:
+        """Start to receive a LoRA adapter, to load from `memory://<lora_name>`."""
+        self._wait_for_staging()  # raise a failed stage before any rank starts
+        self.llm_engine.collective_rpc(
+            "start_lora_weight_update", args=(lora_name, peft_config)
+        )
 
     def update_weights(self, request: WeightTransferUpdateRequest | dict) -> None:
         """Update the weights of the model.
