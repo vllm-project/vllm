@@ -214,23 +214,23 @@ def _observed_rows(worker):
         "use_lora",
         "spec_method",
         "cudagraph_mode",
-        "use_shardq",
+        "attention_pcp",
         "kv_cache_dtype",
         "residual_sp_min_tokens",
     ),
     [
-        (None, False, None, None, True, "fp8_ds_mla", 1024),
-        ("fp8", False, None, None, True, "fp8_ds_mla", 1024),
-        (None, True, None, None, True, "fp8_ds_mla", 1024),
-        (None, False, "ngram", None, True, "fp8_ds_mla", 1024),
-        (None, False, "mtp", None, True, "fp8_ds_mla", 1024),
-        (None, False, "mtp", "FULL_AND_PIECEWISE", True, "fp8_ds_mla", 1024),
-        (None, False, None, None, False, "auto", 1024),
-        ("fp8", False, None, None, False, "fp8_ds_mla", 1024),
-        (None, False, "mtp", "FULL_AND_PIECEWISE", False, "fp8_ds_mla", 1024),
-        (None, False, "mtp", "FULL", False, "fp8_ds_mla", 1024),
-        (None, False, None, None, True, "fp8_ds_mla", 512),
-        (None, False, None, None, True, "fp8_ds_mla", 0),
+        (None, False, None, None, 2, "fp8_ds_mla", 1024),
+        ("fp8", False, None, None, 2, "fp8_ds_mla", 1024),
+        (None, True, None, None, 2, "fp8_ds_mla", 1024),
+        (None, False, "ngram", None, 2, "fp8_ds_mla", 1024),
+        (None, False, "mtp", None, 2, "fp8_ds_mla", 1024),
+        (None, False, "mtp", "FULL_AND_PIECEWISE", 2, "fp8_ds_mla", 1024),
+        (None, False, None, None, 1, "auto", 1024),
+        ("fp8", False, None, None, 1, "fp8_ds_mla", 1024),
+        (None, False, "mtp", "FULL_AND_PIECEWISE", 1, "fp8_ds_mla", 1024),
+        (None, False, "mtp", "FULL", 1, "fp8_ds_mla", 1024),
+        (None, False, None, None, 2, "fp8_ds_mla", 512),
+        (None, False, None, None, 2, "fp8_ds_mla", 0),
     ],
     ids=[
         "bf16",
@@ -257,7 +257,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     use_lora,
     spec_method,
     cudagraph_mode,
-    use_shardq,
+    attention_pcp,
     kv_cache_dtype,
     residual_sp_min_tokens,
 ):
@@ -289,6 +289,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         with vllm_runner(
             shardq_mtp_checkpoint if spec_method == "mtp" else shardq_checkpoint,
             tensor_parallel_size=2,
+            prefill_context_parallel_group_sizes={"attention": attention_pcp},
             enable_expert_parallel=True,
             all2all_backend="allgather_reducescatter",
             skip_tokenizer_init=True,
@@ -321,10 +322,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "FLASHMLA_SPARSE",
-                "sparse_mla_shard_q": use_shardq,
-                "sparse_mla_shard_q_min_tokens": shardq_min_tokens
-                if use_shardq
-                else 2048,
+                "sparse_mla_shard_q_min_tokens": shardq_min_tokens,
             },
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.
@@ -336,10 +334,12 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             enabled = runner.llm.collective_rpc(
                 lambda worker: (
                     worker.model_runner.model.model.use_residual_sequence_parallel,
-                    worker.model_runner.model.model.layers[0].self_attn.use_shardq,
+                    worker.model_runner.model.model.layers[
+                        0
+                    ].self_attn.num_attention_q_shards,
                 )
             )
-            assert enabled == [(sequence_parallel, use_shardq)] * 2
+            assert enabled == [(sequence_parallel, attention_pcp)] * 2
             if cudagraph_mode == "FULL":
                 assert (
                     runner.llm.collective_rpc(
@@ -495,10 +495,11 @@ def test_rocm_shardq_matches_head_sharded_prefill(
     ]
     sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
     outputs = []
-    for use_shardq in (False, True):
+    for attention_pcp in (1, 2):
         with vllm_runner(
             shardq_checkpoint,
             tensor_parallel_size=2,
+            prefill_context_parallel_group_sizes={"attention": attention_pcp},
             enable_expert_parallel=True,
             all2all_backend="allgather_reducescatter",
             skip_tokenizer_init=True,
@@ -521,7 +522,6 @@ def test_rocm_shardq_matches_head_sharded_prefill(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "ROCM_AITER_MLA_SPARSE",
-                "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": 64,
                 "sparse_mla_shard_q_min_avg_context": 1,
             },
@@ -529,10 +529,12 @@ def test_rocm_shardq_matches_head_sharded_prefill(
         ) as runner:
             enabled = runner.llm.collective_rpc(
                 lambda worker: (
-                    worker.model_runner.model.model.layers[0].self_attn.use_shardq
+                    worker.model_runner.model.model.layers[
+                        0
+                    ].self_attn.num_attention_q_shards
                 )
             )
-            assert enabled == [use_shardq] * 2
+            assert enabled == [attention_pcp] * 2
             caplog_vllm.clear()
             result = runner.llm.generate(prompts, sampling, use_tqdm=False)
             if not enforce_eager:

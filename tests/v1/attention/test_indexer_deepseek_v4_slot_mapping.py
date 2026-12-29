@@ -419,12 +419,19 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
     }
 
 
-# PCP+DCP and DCP ShardQ steps launch the normalized rank 0 / world 1 key.
+# Triton's compile key normalizes generic i32 values to 2 and divisible
+# i32 values (including zero) to 16.
 @pytest.mark.parametrize(
-    "pcp,attention_pcp,normalized", [(4, 1, True), (1, 4, True), (1, 1, False)]
+    "pcp,has_positions,expected",
+    [
+        (4, False, {(2, 2), (16, 1)}),
+        (1, False, {(2, 2)}),
+        # ShardQ builders register the rank 0 / world 1 key with positions.
+        (1, True, {(16, 1)}),
+    ],
 )
 def test_indexer_warmup_includes_pcp_normalized_dcp_key(
-    monkeypatch, pcp, attention_pcp, normalized
+    monkeypatch, pcp, has_positions, expected
 ):
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.indexer.get_dcp_group",
@@ -440,19 +447,15 @@ def test_indexer_warmup_includes_pcp_normalized_dcp_key(
             tensor_parallel_size=4,
             decode_context_parallel_size=4,
             prefill_context_parallel_size=pcp,
-            prefill_context_parallel_group_sizes={"attention": attention_pcp},
         ),
     )
 
-    keys = BuildPrefillChunkMetadataKernel().get_warmup_keys(config)
-
-    # Triton's compile key normalizes generic i32 values to 2 and divisible
-    # i32 values (including zero) to 16.
-    expected = {(2, 2), (16, 1)} if normalized else {(2, 2)}
-    assert {(key.dcp_rank, key.dcp_world) for key in keys} == expected
-    assert all(
-        key.has_positions == (attention_pcp > 1 and key.dcp_world == 1) for key in keys
+    keys = BuildPrefillChunkMetadataKernel().get_warmup_keys(
+        config, has_positions=has_positions
     )
+
+    assert {(key.dcp_rank, key.dcp_world) for key in keys} == expected
+    assert all(key.has_positions == has_positions for key in keys)
     assert {
         (
             key.input_variant.is_aligned("uncompressed_seq_lens"),

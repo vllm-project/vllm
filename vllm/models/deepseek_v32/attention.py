@@ -233,11 +233,12 @@ class DeepseekV32Attention(MLAAttention):
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
         self.num_local_heads = num_local_heads
-        self.use_q_proj_pcp = (
-            get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1 and self.use_shardq
+        # Ways the query projection splits its tokens; 1 without ShardQ.
+        self.num_q_proj_shards = min(
+            get_pcp_group(ParallelGroup.Q_PROJ).world_size, self.num_attention_q_shards
         )
         if indexer is not None:
-            indexer.k_cache.use_q_proj_pcp = self.use_q_proj_pcp
+            indexer.k_cache.num_q_proj_shards = self.num_q_proj_shards
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
@@ -280,7 +281,7 @@ class DeepseekV32Attention(MLAAttention):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            disable_tp=self.use_q_proj_pcp,
+            disable_tp=self.num_q_proj_shards > 1,
             tp_rank=q_group.rank_in_group,
             tp_size=q_group.world_size,
         )
@@ -323,7 +324,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
-        if self.use_q_proj_pcp:
+        if self.num_q_proj_shards > 1:
             replace_parameter(
                 self,
                 "W_UK_T_sp",
@@ -497,7 +498,7 @@ class DeepseekV32Attention(MLAAttention):
                 q = self._local_query_heads(q)
             else:
                 weight = self.W_UK_T_dcp_qrep
-        if self.use_q_proj_pcp and not q_proj_pcp:
+        if self.num_q_proj_shards > 1 and not q_proj_pcp:
             start = get_tp_group().rank_in_group * self.num_local_heads
             q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)

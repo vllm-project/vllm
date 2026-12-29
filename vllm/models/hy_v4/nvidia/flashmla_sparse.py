@@ -166,7 +166,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
-        if self.sinks is None or not self.use_shardq:
+        if self.sinks is None or self.num_attention_q_shards == 1:
             return
         self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 

@@ -39,9 +39,8 @@ from typing import Any, ClassVar
 
 import torch
 
-from vllm.config import ParallelGroup, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_pcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
 )
@@ -67,6 +66,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
+from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 _FP8_KV_DTYPES = ("fp8", "fp8_e4m3")
@@ -580,20 +580,16 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             else None
         )
         self.shardq_state: _SM90State | None = None
-        if impl.use_shardq:
-            world = get_pcp_group(ParallelGroup.ATTENTION).world_size
-            scheduler = vllm_config.scheduler_config
-            # Each rank owns at most two rounded chunks per request.
-            rank_rows = min(
-                scheduler.max_num_batched_tokens,
-                -(-scheduler.max_num_batched_tokens // world)
-                + 2 * scheduler.max_num_seqs,
-            )
+        if (num_shards := impl.num_attention_q_shards) > 1:
             self.shardq_state = _SM90State(
                 device,
-                impl.num_heads * world,
+                impl.num_heads * num_shards,
                 kv_plan_dtype,
-                rank_rows,
+                shardq_rank_tokens(
+                    vllm_config,
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    num_shards,
+                ),
                 topk_indices_buffer.shape[1],
                 impl.kv_lora_rank,
                 impl.qk_rope_head_dim,
@@ -780,7 +776,8 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
         assert self.topk_indices_buffer is not None
         self.supports_quant_query_input = False
         self.use_fp8_kv_cache = self.kv_cache_dtype in _FP8_KV_DTYPES
-        self.use_shardq &= self.qk_rope_head_dim == 0
+        if self.qk_rope_head_dim:
+            self.num_attention_q_shards = 1
 
     def forward_mqa(
         self,

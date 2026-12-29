@@ -137,7 +137,7 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
         kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),
         get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
-        use_shardq=False,
+        num_attention_q_shards=1,
     )
     kv_cache_spec = MLAAttentionSpec(
         block_size=BLOCK_SIZE,
@@ -204,7 +204,7 @@ def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
     builder.metadata_cls = SparseMLACommonMetadata
     builder.reorder_batch_threshold = None
     builder.use_pcp = True
-    builder.use_shardq = False
+    builder.num_attention_q_shards = 1
     builder.dcp_shardq = None
     builder._prefill_backend = None
     builder.vllm_config = SimpleNamespace(

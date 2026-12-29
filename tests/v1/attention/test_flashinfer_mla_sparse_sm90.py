@@ -97,7 +97,7 @@ class FakeState:
 def make_impl(qk_rope, kv_dtype="fp8_e4m3", num_heads=2, topk_width=TOPK):
     impl = object.__new__(FlashInferMLASparseSM90Impl)
     impl.num_heads = num_heads
-    impl.use_shardq = False
+    impl.num_attention_q_shards = 1
     impl.head_size = HEAD + qk_rope
     impl.scale = (HEAD + qk_rope) ** -0.5
     impl.kv_lora_rank = HEAD
@@ -804,7 +804,7 @@ def test_shardq_impl_eligibility(
         v_head_dim=256,
         kv_b_proj=None,
     )
-    assert impl.use_shardq is expected
+    assert impl.num_attention_q_shards == (8 if expected else 1)
 
 
 def test_shardq_reads_rank_local_topk_after_decodes(monkeypatch):

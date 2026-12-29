@@ -442,7 +442,9 @@ def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
     # Captured prefills keep the TP layout, up to a limit that varies by GPU.
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(use_shardq=True, use_q_proj_pcp=q_proj_pcp),
+        "indexer": SimpleNamespace(
+            num_attention_q_shards=2, num_q_proj_shards=2 if q_proj_pcp else 1
+        ),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
@@ -630,8 +632,9 @@ def _check_builder_shardq_route(rank, world, rendezvous, hisparse=False):
                     config,
                     device,
                 )
-                assert layer.use_shardq == enabled
-                assert getattr(layer.impl, "use_shardq", None) == enabled
+                num_q_shards = world if enabled else 1
+                assert layer.num_attention_q_shards == num_q_shards
+                assert layer.impl.num_attention_q_shards == num_q_shards
                 if rocm:
                     assert layer.impl.use_hisparse == hisparse
                 metadata = builder.build(0, common)
