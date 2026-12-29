@@ -17,9 +17,10 @@ Connector adapter
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
-  config, factory, async lookup
+  config, factory, async lookup, stats
         ├─ cpu/ primary tier
-        │     spec / manager / policy / transfer worker / shared region
+        │     spec / manager / policy / transfer worker / shared region /
+        │     manager process
         │        │  ParentManager / SecondaryTierManager
         │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
         │              all via the CPU primary
@@ -40,6 +41,9 @@ Native offload core
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
+| `ManagerProcessClient` | One scheduler's ordered call channel and pending replies. Owns the child only in private mode. | Cache state, what a call means for a request. |
+| `SharedManagerProcess` | Lifetime of a child serving a fixed set of manager views, one per scheduler endpoint. | Request state, slot allocation. |
+| CPU pool client (`cpu/pool.py`) | One scheduler's request IDs and live plans. All clients share one CPU manager and lock. | Chunk ownership, worker transfers, pool reset. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
@@ -58,6 +62,8 @@ Native offload core
    The tier-poll thread may invoke the connector's in-process `refresh_request`
    only when every readable secondary tier opts into off-thread polling; that
    call holds the manager lock and must never cross a process boundary.
+   A manager child takes one call per ready channel per round. It takes the
+   view's lock only for the local call and releases it before replying.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.
@@ -80,7 +86,13 @@ Native offload core
    them to its tiers.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
-   tiers key their own per-request state by `req_id`.
+   tiers key their own per-request state by `req_id`. When several in-process
+   clients share a CPU manager, each maps its scheduler's request ID to a fresh
+   pool ID in `on_new_request`. Each client ends its own schedule and closes
+   its remaining requests on shutdown. Submitted transfers hold their chunk
+   references until completion, even after shutdown. Each `on_step_end`
+   reports current pool gauges and drains observations since the last call
+   by any client.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires

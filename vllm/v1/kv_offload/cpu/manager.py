@@ -8,9 +8,6 @@ from time import monotonic
 
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CommittedHits,
@@ -43,6 +40,7 @@ from vllm.v1.kv_offload.cpu.hints import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -134,7 +132,7 @@ class CPUOffloadingManager(OffloadingManager):
         # Ready chunks each request's commit_hits holds until its load, by
         # req_id. Only a request that holds a pin has an entry.
         self._commit_pins: dict[str, set[OffloadKey]] = {}
-        self._chunk_stats = OffloadingConnectorStats()
+        self._chunk_stats = OffloadingStats()
 
         self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
 
@@ -804,10 +802,16 @@ class CPUOffloadingManager(OffloadingManager):
         # Only a live plan keeps its pins: a request waiting for device blocks
         # must not hold the cache, and its next commit re-pins what is left.
         live = context.live_plan_req_ids
-        for req_id in [req_id for req_id in self._commit_pins if req_id not in live]:
+        self.finish_schedule(
+            [req_id for req_id in self._commit_pins if req_id not in live]
+        )
+        return False
+
+    def finish_schedule(self, dropped_req_ids: Iterable[str]) -> None:
+        """Release the caller's abandoned plans and expire pool-wide leases."""
+        for req_id in dropped_req_ids:
             self._release_commit_pins(req_id)
         self._retention.sweep_expired()
-        return False
 
     @override
     def reset_cache(self) -> None:
@@ -903,8 +907,8 @@ class CPUOffloadingManager(OffloadingManager):
         """Report the CPU cache facts of the one cache this manager holds."""
         return [self._config_info]
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
-        stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
+    def get_stats(self) -> OffloadingStats | None:
+        stats, self._chunk_stats = self._chunk_stats, OffloadingStats()
 
         resident = (
             self._num_allocated_chunks
