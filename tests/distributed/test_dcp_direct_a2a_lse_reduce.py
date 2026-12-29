@@ -535,16 +535,13 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     monkeypatch.setattr(
         "vllm.distributed.parallel_state._DCP", MagicMock(world_size=2, rank_in_group=0)
     )
-    monkeypatch.setattr(
-        sparse_mla,
-        "get_mla_dims",
-        lambda _: MagicMock(kv_lora_rank=8, qk_rope_head_dim=4),
-    )
 
     manager = object.__new__(dcp.MLADCPManager)
     init_kv_gather = MagicMock()
     monkeypatch.setattr(manager, "init_kv_gather", init_kv_gather)
-    layer = MagicMock(dcp_manager=manager, use_shardq=False)
+    layer = MagicMock(
+        dcp_manager=manager, use_shardq=False, kv_lora_rank=8, qk_rope_head_dim=4
+    )
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
     config.model_config.max_model_len = 64
