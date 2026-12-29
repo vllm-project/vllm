@@ -22,11 +22,11 @@ import torch
 import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.models.transformers.causal import CausalMixin
 from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_ATTR,
     VLLM_ATTN_IMPL,
-    VLLM_MLA_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
 from vllm.model_executor.models.transformers.legacy import LegacyMixin
@@ -48,7 +48,7 @@ from vllm.model_executor.models.transformers.transcription import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention import Attention, MLAAttention
+    from vllm.model_executor.layers.attention import Attention
 
 
 def check_sinks(
@@ -82,6 +82,10 @@ def vllm_attention_forward(
     **kwargs,
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
+    if isinstance(self_attn, MLAAttention):
+        return vllm_mla_attention_forward(
+            module, query, key, value, attention_mask, **kwargs
+        )
     check_sinks(module, self_attn, kwargs.get("s_aux"))
     hidden = query.shape[-2]
     head_dim_qk = query.shape[-1]
@@ -153,7 +157,6 @@ def vllm_mm_encoder_attention_forward(
 
 
 ALL_ATTENTION_FUNCTIONS.register(VLLM_ATTN_IMPL, vllm_attention_forward)
-ALL_ATTENTION_FUNCTIONS.register(VLLM_MLA_ATTN_IMPL, vllm_mla_attention_forward)
 ALL_ATTENTION_FUNCTIONS.register(
     VLLM_MM_ENCODER_ATTN_IMPL, vllm_mm_encoder_attention_forward
 )

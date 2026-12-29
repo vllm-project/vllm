@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, ClassVar
 from torch import fx, nn
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.models.transformers.fusers.base import StackedFuser
 from vllm.model_executor.models.transformers.fusers.rms_norm import RMSNormFuser
@@ -224,12 +225,14 @@ class MLAFuser(StackedFuser):
         )
 
     def validate(self, module: nn.Module, vllm_config: "VllmConfig") -> bool:
-        return vllm_config.model_config.use_mla
+        return vllm_config.model_config.use_mla and MLACommonBackend.supports_head_size(
+            module.kv_lora_rank + module.qk_rope_head_dim
+        )
 
     def update_forward(self, module: nn.Module) -> None:
         """Merge `q_a_proj` and `kv_a_proj` into one fused down proj then split.
-        Bypass the KV expansion method so the compressed latent reaches the `vllm_mla`
-        attention interface unexpanded."""
+        Bypass the KV expansion method so the compressed latent reaches the attention
+        interface unexpanded."""
         funcdef, fn = recover_forward(type(module))
         if (q_a_proj_name := self.q_a_proj_name) is not None:
             # q_a_proj is usually inside the `else` of `if self.q_lora_rank is None`.

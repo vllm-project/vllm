@@ -10,7 +10,7 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
-from transformers import DiffusionGemmaConfig, PreTrainedConfig
+from transformers import DeepseekV3Config, DiffusionGemmaConfig, PreTrainedConfig
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
@@ -237,11 +237,9 @@ def test_head_size_falls_back_when_head_dim_is_zero():
     ("kv_lora_rank", "qk_rope_head_dim", "is_mla", "head_size"),
     [(512, 64, True, 576), (256, 32, False, 64)],
 )
-def test_transformers_backend_mla_from_kv_lora_rank(
-    kv_lora_rank, qk_rope_head_dim, is_mla, head_size
-):
-    """On the Transformers backend, any model type with a `kv_lora_rank` uses MLA,
-    unless no MLA kernel supports its latent size (e.g. MiniCPM3's 288)."""
+def test_mla_from_kv_lora_rank(kv_lora_rank, qk_rope_head_dim, is_mla, head_size):
+    """Any model type with a `kv_lora_rank` uses MLA, unless no MLA kernel supports
+    its latent size (e.g. MiniCPM3's 288)."""
     hf_config = PreTrainedConfig(
         model_type="unlisted_mla",
         head_dim=64,
@@ -249,7 +247,6 @@ def test_transformers_backend_mla_from_kv_lora_rank(
         qk_rope_head_dim=qk_rope_head_dim,
     )
     convertor = ModelArchConfigConvertorBase(hf_config, hf_config)
-    convertor.transformers_backend = True
     assert convertor.is_deepseek_mla() == is_mla
     assert convertor.get_head_size() == head_size
 
@@ -423,9 +420,8 @@ def test_getitem_rejects_negative_indices():
 @pytest.mark.parametrize(
     "varying",
     [
-        # `bool` is an `int`; collapsing this one with `max` would make `use_mla`
-        # true model wide and silently discard every per-layer KV head count.
-        {"is_deepseek_mla": True},
+        # `bool` is an `int`, but must not collapse with `max` like one.
+        {"is_mm_prefix_lm": True},
         {"quantization_config": {"quant_method": "fp8"}},
         {"rswa_window": 512},
     ],
@@ -543,6 +539,22 @@ def test_transformers_heterogeneous_config_is_resolved_per_layer():
     assert (arch.head_size, arch.total_num_kv_heads) == (32, 8)
     assert [arch[i].head_size for i in range(3)] == [16, 16, 32]
     assert [arch[i].total_num_kv_heads for i in range(3)] == [4, 4, 8]
+
+
+def test_heterogeneous_mla_config_is_resolved_per_layer():
+    """An MLA layer caches its own latent, so its rank sizes its KV rows."""
+    hf_config = DeepseekV3Config(
+        num_hidden_layers=4,
+        per_layer_config={2: {"kv_lora_rank": 256}, 3: {"kv_lora_rank": 1024}},
+    )
+
+    arch = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    assert arch.is_deepseek_mla
+    assert arch.head_size == 576
+    assert [arch[i].head_size for i in range(3)] == [576, 576, 320]
+    # No shared MLA backend supports a latent of 1024 + 64
+    assert [arch[i].is_deepseek_mla for i in range(4)] == [True, True, True, False]
 
 
 def test_heterogeneous_config_varying_nothing_vllm_reads():
