@@ -4,7 +4,6 @@
 import asyncio
 import io
 import time
-from dataclasses import dataclass
 from typing import Any
 from unittest.mock import Mock
 
@@ -12,6 +11,7 @@ import pytest
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from PIL import Image
 
+from tests.renderers.utils import create_frontend_vllm_config
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.entrypoints.generate.base.protocol import (
     JsonSchemaResponseFormat as OpenAIJsonSchemaResponseFormat,
@@ -30,40 +30,15 @@ from vllm.tokenizers.mistral import MistralTokenizer
 MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.3"
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    runner_type = "generate"
-    model: str = MODEL_NAME
-    tokenizer: str = MODEL_NAME
-    trust_remote_code: bool = False
-    max_model_len: int = 100
-    tokenizer_revision = None
-    tokenizer_mode = "mistral"
-    hf_config = MockHFConfig()
-    encoder_config: dict[str, Any] | None = None
-    enable_prompt_embeds: bool = True
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    multimodal_config: Any = None
-    renderer_num_workers: int = 1
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
+def _make_mistral_config(*, skip_tokenizer_init: bool = False) -> VllmConfig:
+    return create_frontend_vllm_config(
+        MODEL_NAME,
+        model_config_kwargs={
+            "tokenizer_mode": "mistral",
+            "enable_prompt_embeds": True,
+            "skip_tokenizer_init": skip_tokenizer_init,
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -75,11 +50,10 @@ async def test_async_mistral_tokenizer_does_not_block_event_loop():
         time.sleep(2)
         return expected_tokens
 
-    mock_model_config = MockModelConfig(skip_tokenizer_init=True)
     mock_tokenizer = Mock(spec=MistralTokenizer)
     mock_tokenizer.apply_chat_template = mocked_apply_chat_template
     mock_renderer = MistralRenderer(
-        MockVllmConfig(mock_model_config, parallel_config=MockParallelConfig()),
+        _make_mistral_config(skip_tokenizer_init=True),
         tokenizer=mock_tokenizer,
     )
 
@@ -139,10 +113,7 @@ def test_renderer_passes_response_format_to_tokenizer(
     mock_tokenizer = Mock(spec=MistralTokenizer)
     mock_tokenizer.apply_chat_template = Mock(return_value=[1])
     renderer = MistralRenderer(
-        MockVllmConfig(
-            MockModelConfig(skip_tokenizer_init=True),
-            parallel_config=MockParallelConfig(),
-        ),
+        _make_mistral_config(skip_tokenizer_init=True),
         tokenizer=mock_tokenizer,
     )
     monkeypatch.setattr(
@@ -172,10 +143,7 @@ def test_mistral_renderer_preserves_caller_tool_call_arguments(
     mock_tokenizer = Mock(spec=MistralTokenizer)
     mock_tokenizer.apply_chat_template = Mock(return_value=[1, 2, 3])
     renderer = MistralRenderer(
-        MockVllmConfig(
-            MockModelConfig(skip_tokenizer_init=True),
-            parallel_config=MockParallelConfig(),
-        ),
+        _make_mistral_config(skip_tokenizer_init=True),
         tokenizer=mock_tokenizer,
     )
     messages: list[Any] = [
@@ -319,7 +287,7 @@ def test_explicit_truncation_side_keeps_bos(truncation_side):
     """Truncating from an explicit side must keep BOS, as the tokenizer's own
     truncation does."""
     renderer = MistralRenderer(
-        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        _make_mistral_config(),
         tokenizer=MistralTokenizer.from_pretrained(MODEL_NAME),
     )
     text = "The quick brown fox jumps over the lazy dog."

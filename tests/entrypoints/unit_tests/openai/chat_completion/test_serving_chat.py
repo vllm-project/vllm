@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
+import shutil
 import threading
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,7 +19,11 @@ from tests.entrypoints.unit_tests.openai.utils import (
     verify_chat_response,
     verify_harmony_messages,
 )
-from vllm.config import MultiModalConfig
+from tests.renderers.utils import (
+    create_frontend_model_config,
+    create_frontend_vllm_config,
+)
+from vllm.config import ModelConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
@@ -78,67 +84,41 @@ BASE_MODEL_PATHS = [
     BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME),
     BaseModelPath(name=MODEL_NAME_SHORT, model_path=MODEL_NAME_SHORT),
 ]
+GPT_OSS_HF_CONFIG: dict[str, Any] = {
+    "architectures": ["GptOssForCausalLM"],
+    "model_type": "gpt_oss",
+    "hidden_size": 256,
+    "intermediate_size": 512,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "vocab_size": 50257,
+    "max_position_embeddings": 4096,
+}
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
+def _make_model_config(**kwargs: Any) -> ModelConfig:
+    return create_frontend_model_config(MODEL_NAME, **kwargs)
 
 
-@dataclass
-class MockModelConfig:
-    task = "generate"
-    runner_type = "generate"
-    model = MODEL_NAME
-    served_model_name = MODEL_NAME
-    tokenizer = MODEL_NAME
-    trust_remote_code = False
-    tokenizer_mode = "auto"
-    max_model_len = 100
-    revision = None
-    code_revision = None
-    tokenizer_revision = None
-    multimodal_config = MultiModalConfig()
-    hf_config = MockHFConfig()
-    hf_text_config = MockHFConfig()
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    override_generation_config: dict[str, Any] = field(default_factory=dict)
-    media_io_kwargs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    renderer_prefix_token_cache_tokens: int = 0
-    enable_prompt_embeds: bool = False
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
-
-    def get_vocab_size(self) -> int:
-        return 50257
+def _make_model_config_with_generation_config(
+    tmp_path: Path, name: str, data: dict[str, Any]
+) -> ModelConfig:
+    model_config = _make_model_config()
+    gen_dir = tmp_path / name
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    assert isinstance(model_config.hf_config_path, str)
+    shutil.copy2(
+        Path(model_config.hf_config_path) / "config.json", gen_dir / "config.json"
+    )
+    (gen_dir / "generation_config.json").write_text(json.dumps(data), encoding="utf-8")
+    model_config.hf_config_path = str(gen_dir)
+    return model_config
 
 
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
-    kv_transfer_config: object | None = None
-
-
-def _build_renderer(model_config: MockModelConfig):
+def _build_renderer(model_config: ModelConfig):
     return HfRenderer(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=model_config),
         cached_tokenizer_from_config(model_config),
     )
 
@@ -169,7 +149,7 @@ def _build_online_renderer(
 def _build_mock_engine() -> MagicMock:
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = _make_model_config()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     return mock_engine
@@ -212,7 +192,7 @@ def _build_minimal_metrics_serving_chat(
     enable_force_include_usage: bool = False,
 ) -> OpenAIServingChat:
     serving = OpenAIServingChat.__new__(OpenAIServingChat)
-    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    config = create_frontend_vllm_config(MODEL_NAME)
     serving.online_renderer = OnlineRenderer(
         config.model_config,
         HfRenderer(config, tokenizer=MagicMock()),
@@ -1117,7 +1097,7 @@ async def test_streaming_logprobs_kept_when_parser_suppresses_delta(
 
 @dataclass(slots=True)
 class MockEngine:
-    model_config: MockModelConfig = field(default_factory=MockModelConfig)
+    model_config: ModelConfig = field(default_factory=_make_model_config)
     input_processor: MagicMock = field(default_factory=MagicMock)
     renderer: MagicMock = field(default_factory=MagicMock)
     errored: bool = False
@@ -1244,7 +1224,7 @@ async def test_serving_chat_returns_correct_model_name(
 ):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = _make_model_config()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -1282,7 +1262,7 @@ async def test_admission_rejection_escapes_before_response_starts(stream):
     """
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = _make_model_config()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     mock_engine.check_admission.side_effect = QueueOverflowError()
@@ -1301,10 +1281,10 @@ async def test_admission_rejection_escapes_before_response_starts(stream):
 
 
 @pytest.mark.asyncio
-async def test_serving_chat_should_set_correct_max_tokens():
+async def test_serving_chat_should_set_correct_max_tokens(tmp_path: Path):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = _make_model_config()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -1328,8 +1308,9 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     # Model author's generation_config.json sets max_tokens (auto, no override)
     # — should act as fallback only, not ceiling
-    mock_model_config = MockModelConfig()
-    mock_model_config.diff_sampling_param = {"max_tokens": 10}
+    mock_model_config = _make_model_config_with_generation_config(
+        tmp_path, "gen_10", {"max_new_tokens": 10}
+    )
 
     # Reinitialize the engine with new settings
     mock_engine = MagicMock(spec=AsyncLLM)
@@ -1371,9 +1352,9 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     # User explicitly sets max_tokens via --override-generation-config
     # — should act as a ceiling
-    mock_model_config = MockModelConfig()
-    mock_model_config.diff_sampling_param = {"max_tokens": 10}
-    mock_model_config.override_generation_config = {"max_new_tokens": 10}
+    mock_model_config = _make_model_config(
+        override_generation_config={"max_new_tokens": 10}
+    )
 
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -1412,8 +1393,9 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     # Setting server's max_tokens in the generation_config.json
     # higher than context_window - prompt_tokens
-    mock_model_config = MockModelConfig()
-    mock_model_config.diff_sampling_param = {"max_tokens": 200}
+    mock_model_config = _make_model_config_with_generation_config(
+        tmp_path, "gen_200", {"max_new_tokens": 200}
+    )
 
     # Reinitialize the engine with new settings
     mock_engine = MagicMock(spec=AsyncLLM)
@@ -1463,7 +1445,7 @@ async def test_serving_chat_truncate_prompt_tokens_max_token_accounting():
     """
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = _make_model_config()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -1506,7 +1488,7 @@ async def test_serving_chat_truncate_prompt_tokens_max_token_accounting():
 
 @pytest.mark.asyncio
 async def test_serving_chat_truncation_side_controls_prompt_truncation():
-    model_config = MockModelConfig()
+    model_config = _make_model_config()
     model_config.model = MODEL_NAME_SHORT
     model_config.tokenizer = MODEL_NAME_SHORT
     mock_engine = MockEngine(
@@ -1552,9 +1534,9 @@ def test_serving_chat_starts_without_tokenizer():
     """Regression test: building the serving objects must not require a
     tokenizer, which is absent under `skip_tokenizer_init`."""
     mock_engine = _build_mock_engine()
-    mock_engine.model_config = MockModelConfig(skip_tokenizer_init=True)
+    mock_engine.model_config = _make_model_config(skip_tokenizer_init=True)
     mock_engine.renderer = HfRenderer(
-        MockVllmConfig(mock_engine.model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=mock_engine.model_config),
         None,
     )
 
@@ -1582,12 +1564,12 @@ async def test_serving_chat_mistral_token_ids_prompt_is_validated(
     """
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig(skip_tokenizer_init=True)
+    mock_engine.model_config = _make_model_config(skip_tokenizer_init=True)
     mock_engine.input_processor = MagicMock()
 
     mock_tokenizer = MagicMock(spec=MistralTokenizer)
     mock_renderer = MistralRenderer(
-        MockVllmConfig(mock_engine.model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=mock_engine.model_config),
         tokenizer=mock_tokenizer,
     )
     # Exercise the renderer path that returns token IDs directly.
@@ -1629,12 +1611,12 @@ async def test_serving_chat_mistral_token_ids_prompt_too_long_is_rejected(
     """
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig(skip_tokenizer_init=True)
+    mock_engine.model_config = _make_model_config(skip_tokenizer_init=True)
     mock_engine.input_processor = MagicMock()
 
     mock_tokenizer = MagicMock(spec=MistralTokenizer)
     mock_renderer = MistralRenderer(
-        MockVllmConfig(mock_engine.model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=mock_engine.model_config),
         tokenizer=mock_tokenizer,
     )
     # prompt_token_ids length == max_model_len should be rejected for
@@ -1666,12 +1648,12 @@ async def test_serving_chat_mistral_token_ids_prompt_too_long_is_rejected(
 
 
 @pytest.mark.asyncio
-async def test_serving_chat_could_load_correct_generation_config():
-    mock_model_config = MockModelConfig()
-    mock_model_config.diff_sampling_param = {
-        "temperature": 0.5,
-        "repetition_penalty": 1.05,
-    }
+async def test_serving_chat_could_load_correct_generation_config(tmp_path: Path):
+    mock_model_config = _make_model_config_with_generation_config(
+        tmp_path,
+        "gen_sampling",
+        {"do_sample": True, "temperature": 0.5, "repetition_penalty": 1.05},
+    )
 
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -1712,13 +1694,14 @@ async def test_serving_chat_could_load_correct_generation_config():
     assert mock_engine.generate.call_args.args[1].repetition_penalty == 1.05
 
 
-@pytest.mark.parametrize("model_type", ["gpt_oss", "any"])
+@pytest.mark.parametrize(
+    "hf_config", [GPT_OSS_HF_CONFIG, None], ids=["gpt_oss", "default"]
+)
 @pytest.mark.asyncio
 async def test_serving_chat_did_set_correct_cache_salt(
-    model_type, monkeypatch: pytest.MonkeyPatch
+    hf_config, monkeypatch: pytest.MonkeyPatch
 ):
-    mock_model_config = MockModelConfig()
-    mock_model_config.hf_config.model_type = model_type
+    mock_model_config = _make_model_config(hf_config=hf_config)
 
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -1773,7 +1756,7 @@ async def test_serving_chat_data_parallel_rank_extraction():
     passed to engine."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = _make_model_config()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -1963,9 +1946,7 @@ class TestServingChatWithHarmony:
     def mock_engine(self) -> AsyncLLM:
         mock_engine = MagicMock(spec=AsyncLLM)
         mock_engine.errored = False
-        mock_engine.model_config = MockModelConfig()
-        mock_engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
-        mock_engine.model_config.hf_text_config = MockHFConfig(model_type="gpt_oss")
+        mock_engine.model_config = _make_model_config(hf_config=GPT_OSS_HF_CONFIG)
         mock_engine.input_processor = MagicMock()
         mock_engine.renderer = _build_renderer(mock_engine.model_config)
         return mock_engine
@@ -2803,8 +2784,7 @@ async def test_streaming_n_gt1_independent_tool_parsers(
 def _build_harmony_online_renderer(
     kv_connector: str | None, *, enable_prompt_token_ids: bool = False
 ) -> OnlineRenderer:
-    engine = MockEngine()
-    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
+    engine = MockEngine(model_config=_make_model_config(hf_config=GPT_OSS_HF_CONFIG))
     engine.renderer.chat_template_config = ChatTemplateConfig()
     engine.renderer.config.kv_transfer_config = (
         KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")

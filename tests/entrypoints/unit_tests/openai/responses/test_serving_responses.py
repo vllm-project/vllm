@@ -40,9 +40,7 @@ from starlette.requests import Request
 
 import vllm.envs as envs
 from tests.config_utils import create_test_vllm_config
-from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
-    MockModelConfig,
-)
+from tests.renderers.utils import create_frontend_model_config
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -382,7 +380,7 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
         ),
     )
     renderer = OnlineRenderer(
-        model_config=MockModelConfig(),
+        model_config=create_frontend_model_config(),
         renderer=base_renderer,
         request_logger=None,
     )
@@ -535,7 +533,7 @@ async def _render_responses_with_reuse(
     request, monkeypatch: pytest.MonkeyPatch, previous_messages=None
 ):
     online_renderer = OnlineRenderer(
-        model_config=MockModelConfig(),
+        model_config=create_frontend_model_config(),
         renderer=MagicMock(
             chat_template_config=ChatTemplateConfig(), is_mistral_tokenizer=False
         ),

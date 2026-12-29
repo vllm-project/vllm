@@ -4,13 +4,14 @@
 import asyncio
 import importlib.util
 import threading
-from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import TokenizersBackend
+from transformers import Qwen2VLConfig, TokenizersBackend
 
+from tests.renderers.utils import create_frontend_vllm_config
+from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import TokenizeParams, base
 from vllm.renderers.chat_utils.content_parser import PROMPT_EMBEDS_PLACEHOLDER_TOKEN
@@ -42,39 +43,14 @@ PROMPT = " ".join(f"w{i}" for i in range(300))
 SHORT, LONG = 128, 256
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "llama"
-
-
-@dataclass
-class MockModelConfig:
-    runner_type: str = "generate"
-    hf_config: MockHFConfig = field(default_factory=MockHFConfig)
-    multimodal_config: Any = None
-    encoder_config: Any = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: Any = None
-    enable_prompt_embeds: bool = False
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 2
-    renderer_prefix_token_cache_tokens: int = 0
-    max_model_len: int = 4096
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig = field(default_factory=MockParallelConfig)
-    observability_config: Any = None
+def _make_config(**model_config_kwargs: Any) -> VllmConfig:
+    return create_frontend_vllm_config(
+        model_config_kwargs={
+            "max_model_len": 4096,
+            "renderer_num_workers": 2,
+            **model_config_kwargs,
+        }
+    )
 
 
 def _tokenizer():
@@ -123,7 +99,7 @@ def interleaved_truncation(monkeypatch):
 
 @pytest.mark.parametrize("renderer_cls", RENDERERS)
 def test_concurrent_truncation_is_per_request(renderer_cls, interleaved_truncation):
-    renderer = renderer_cls(MockVllmConfig(MockModelConfig()), _tokenizer())
+    renderer = renderer_cls(_make_config(), _tokenizer())
 
     async def run():
         return await asyncio.gather(
@@ -142,7 +118,7 @@ def test_concurrent_truncation_is_per_request(renderer_cls, interleaved_truncati
 def test_pooled_tokenizer_leaves_cached_tokenizer_unchanged(renderer_cls):
     tokenizer = _tokenizer()
     tokenizer_cls = type(tokenizer)
-    renderer = renderer_cls(MockVllmConfig(MockModelConfig()), tokenizer)
+    renderer = renderer_cls(_make_config(), tokenizer)
 
     assert type(tokenizer) is tokenizer_cls
     assert not isinstance(tokenizer, ThreadSafeHFTokenizerMixin)
@@ -165,7 +141,25 @@ def test_tokens_added_by_mm_processor_reach_pooled_tokenizer(renderer_cls, monke
     monkeypatch.setattr(base, "processor_cache_from_config", lambda config: None)
     monkeypatch.setattr(base, "processor_only_cache_from_config", lambda config: None)
     monkeypatch.setattr(base, "MultiModalTimingRegistry", lambda config: None)
-    config = MockVllmConfig(MockModelConfig(supports_multimodal_inputs=True))
+    config = _make_config(
+        hf_config=Qwen2VLConfig(
+            architectures=["Qwen2VLForConditionalGeneration"],
+            text_config={
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 1024,
+            },
+            vision_config={
+                "depth": 2,
+                "embed_dim": 128,
+                "num_heads": 4,
+                "out_hidden_size": 256,
+            },
+        )
+    )
     renderer = renderer_cls(config, _tokenizer())
     pooled = renderer.get_tokenizer()
 
@@ -175,9 +169,7 @@ def test_tokens_added_by_mm_processor_reach_pooled_tokenizer(renderer_cls, monke
 
 
 def test_prompt_embeds_placeholder_is_registered_on_pooled_tokenizer(monkeypatch):
-    renderer = HfRenderer(
-        MockVllmConfig(MockModelConfig(enable_prompt_embeds=True)), _tokenizer()
-    )
+    renderer = HfRenderer(_make_config(enable_prompt_embeds=True), _tokenizer())
     pooled = renderer.get_tokenizer()
 
     def add_at_request_time(*args, **kwargs):
@@ -193,9 +185,7 @@ def test_prompt_embeds_placeholder_is_registered_on_pooled_tokenizer(monkeypatch
 
 def test_prompt_embeds_placeholder_stays_out_of_vocabulary(monkeypatch):
     tokenizer = _tokenizer()
-    renderer = HfRenderer(
-        MockVllmConfig(MockModelConfig(enable_prompt_embeds=True)), tokenizer
-    )
+    renderer = HfRenderer(_make_config(enable_prompt_embeds=True), tokenizer)
     monkeypatch.setattr(
         renderer.model_config, "get_vocab_size", lambda: 1, raising=False
     )

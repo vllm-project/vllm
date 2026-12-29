@@ -4,7 +4,6 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,8 +13,11 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import SmolVLMConfig, TokenizersBackend
 
-from vllm.config import ModelConfig, VllmConfig
-from vllm.config.multimodal import MultiModalConfig
+from tests.renderers.utils import (
+    create_frontend_model_config,
+    create_frontend_vllm_config,
+)
+from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, StreamOptions
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -59,72 +61,9 @@ BASE_MODEL_PATHS = [
 ]
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    task = "generate"
-    runner_type = "generate"
-    model = MODEL_NAME
-    served_model_name = MODEL_NAME
-    tokenizer = MODEL_NAME
-    trust_remote_code = False
-    tokenizer_mode = "auto"
-    max_model_len = 100
-    tokenizer_revision = None
-    multimodal_config = MultiModalConfig()
-    hf_config = MockHFConfig()
-    hf_text_config = MockHFConfig()
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    media_io_kwargs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    renderer_prefix_token_cache_tokens: int = 0
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
-
-    def try_get_generation_config(self):
-        return {}
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockSchedulerConfig:
-    max_num_seqs: int = 128
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
-    scheduler_config: MockSchedulerConfig = field(default_factory=MockSchedulerConfig)
-
-
 def _stream(response: object) -> AsyncGenerator[str, None]:
     assert isinstance(response, AsyncGenerator)
     return response
-
-
-def _build_renderer(model_config: MockModelConfig):
-    return renderer_from_config(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
-    )
 
 
 def _build_serving_tokens(engine: AsyncLLM, **kwargs) -> ServingTokens:
@@ -194,15 +133,18 @@ def _make_request_output(
     )
 
 
-def _mock_engine() -> MagicMock:
+def _mock_engine(*, model_config: ModelConfig | None = None) -> MagicMock:
+    if model_config is None:
+        model_config = create_frontend_model_config(MODEL_NAME)
+
+    config = create_frontend_vllm_config(model_config=model_config)
+
     engine = MagicMock(spec=AsyncLLM)
     engine.errored = False
-    engine.model_config = MockModelConfig()
-    engine.vllm_config = MockVllmConfig(
-        engine.model_config, parallel_config=MockParallelConfig()
-    )
+    engine.model_config = config.model_config
+    engine.vllm_config = config
     engine.input_processor = MagicMock()
-    engine.renderer = _build_renderer(engine.model_config)
+    engine.renderer = renderer_from_config(config)
     return engine
 
 
@@ -385,11 +327,9 @@ async def test_null_kwargs_refs_fall_back_to_inline_data(tmp_path):
         tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
         unk_token="[UNK]",
     ).save_pretrained(tmp_path)
-    model_config = ModelConfig(str(tmp_path), dtype="float32", max_model_len=512)
-    engine = _mock_engine()
-    engine.model_config = model_config
-    engine.vllm_config = VllmConfig(model_config=model_config)
-    engine.renderer = renderer_from_config(engine.vllm_config)
+    engine = _mock_engine(
+        model_config=ModelConfig(str(tmp_path), dtype="float32", max_model_len=512)
+    )
 
     async def mock_generate(*args, **kwargs):
         yield _make_request_output(
@@ -1480,13 +1420,15 @@ async def test_non_stream_text_mode_returns_text_and_token_ids():
 async def test_text_mode_rejected_without_tokenizer(no_tokenizer: str):
     """The no-op detokenizer returns "", so text mode must fail instead
     of answering 200 with empty text."""
-    engine = _mock_engine()
+    engine = _mock_engine(
+        model_config=create_frontend_model_config(
+            MODEL_NAME,
+            skip_tokenizer_init=no_tokenizer == "skip_tokenizer_init",
+        )
+    )
     kwargs: dict[str, Any] = {}
     if no_tokenizer == "tokens_only":
         kwargs["force_no_detokenize"] = True
-    else:
-        engine.model_config.skip_tokenizer_init = True
-        engine.renderer = _build_renderer(engine.model_config)
     engine.generate = MagicMock()
     serving = _build_serving_tokens(engine, **kwargs)
 

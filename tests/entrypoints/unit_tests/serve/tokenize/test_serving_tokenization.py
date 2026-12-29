@@ -3,7 +3,6 @@
 
 import copy
 from argparse import Namespace
-from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from vllm.config.multimodal import MultiModalConfig
+from tests.renderers.utils import create_frontend_model_config
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
@@ -31,42 +30,6 @@ MODEL_NAME = "openai-community/gpt2"
 BASE_MODEL_PATHS = [
     BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME),
 ]
-
-
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    task = "generate"
-    runner_type = "generate"
-    model = MODEL_NAME
-    served_model_name = MODEL_NAME
-    tokenizer = MODEL_NAME
-    trust_remote_code = False
-    tokenizer_mode = "auto"
-    max_model_len = 100
-    tokenizer_revision = None
-    multimodal_config = MultiModalConfig()
-    hf_config = MockHFConfig()
-    hf_text_config = MockHFConfig()
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    media_io_kwargs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
 
 
 def _build_serving_tokenization(engine: AsyncLLM) -> ServingTokenization:
@@ -89,7 +52,7 @@ def _build_serving_tokenization(engine: AsyncLLM) -> ServingTokenization:
 async def test_tokenize_chat_skips_mm_cache_for_renderer_only_path():
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = MagicMock()
 
@@ -147,7 +110,7 @@ def test_tokenize_chat_forwards_response_format_to_renderer():
 async def test_tokenize_completion_skips_mm_cache_for_renderer_only_path():
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = MagicMock()
 

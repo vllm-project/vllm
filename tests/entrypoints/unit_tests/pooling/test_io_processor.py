@@ -7,11 +7,7 @@ from typing import cast
 
 import pytest
 
-from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
-    MockModelConfig,
-    MockParallelConfig,
-    MockVllmConfig,
-)
+from tests.renderers.utils import create_frontend_vllm_config
 from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.base.protocol import ChatRequestOptionsMixin
@@ -34,10 +30,7 @@ def processor() -> PoolingIOProcessor:
 
 @pytest.fixture
 def renderer() -> Iterator[HfRenderer]:
-    renderer = HfRenderer(
-        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
-        tokenizer=None,
-    )
+    renderer = HfRenderer(create_frontend_vllm_config(), tokenizer=None)
     try:
         yield renderer
     finally:

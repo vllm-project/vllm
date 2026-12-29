@@ -3,13 +3,15 @@
 
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass, field
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from vllm.config.multimodal import MultiModalConfig
+from tests.renderers.utils import (
+    create_frontend_model_config,
+    create_frontend_vllm_config,
+)
+from vllm.config import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -35,59 +37,9 @@ BASE_MODEL_PATHS = [
 ]
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass
-class MockModelConfig:
-    task = "generate"
-    runner_type = "generate"
-    model = MODEL_NAME
-    served_model_name = MODEL_NAME
-    tokenizer = MODEL_NAME
-    trust_remote_code = False
-    tokenizer_mode = "auto"
-    max_model_len = 100
-    revision = None
-    code_revision = None
-    tokenizer_revision = None
-    multimodal_config = MultiModalConfig()
-    hf_config = MockHFConfig()
-    hf_text_config = MockHFConfig()
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    media_io_kwargs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    renderer_prefix_token_cache_tokens: int = 0
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
-
-
-def _build_renderer(model_config: MockModelConfig):
+def _build_renderer(model_config: ModelConfig):
     return HfRenderer(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=model_config),
         cached_tokenizer_from_config(model_config),
     )
 
@@ -133,7 +85,7 @@ async def test_chat_error_non_stream(monkeypatch: pytest.MonkeyPatch):
     """Test finish_reason='error' returns 500 InternalServerError (non-streaming)."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -183,7 +135,7 @@ async def test_openai_chat_keeps_mm_cache_for_engine_execution(
 ):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -238,7 +190,7 @@ async def test_renderer_only_chat_request_skips_mm_cache(
 ):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -264,7 +216,7 @@ async def test_chat_error_stream(include_usage: bool, monkeypatch: pytest.Monkey
     """Test finish_reason='error' returns 500 InternalServerError (streaming)."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -350,7 +302,7 @@ async def test_chat_error_stream_first_chunk(
     """An error before the first token must reach the streaming client."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -556,9 +508,7 @@ def test_json_schema_response_format_missing_schema():
 
 @pytest.fixture
 def mm_policy_renderer():
-    renderer = HfRenderer(
-        MockVllmConfig(MockModelConfig(), MockParallelConfig()), tokenizer=None
-    )
+    renderer = HfRenderer(create_frontend_vllm_config(MODEL_NAME), tokenizer=None)
     try:
         yield renderer
     finally:
