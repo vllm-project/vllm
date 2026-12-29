@@ -99,7 +99,7 @@ class SpecializedDecode:
             tp.world_size,
             tp.cpu_group,
         )
-        self._kv: tuple[int, int] | None = None
+        self._kv: tuple | None = None
         self.steps = 0
         # the epoch at the last LOG_EVERY step, copied without blocking
         self.counted = torch.zeros(1, dtype=torch.int32, pin_memory=True)
@@ -125,16 +125,20 @@ class SpecializedDecode:
             stats = False
         return out
 
-    def _kv_key(self) -> tuple[int, int] | None:
+    def _kv_key(self) -> tuple | None:
+        """The first GDN layer's recurrent state by all but its number of slots:
+        an extensible KV cache re-binds its views at the same addresses with the
+        final block count, which `cache_reasons` does not depend on."""
         layer = next(
             ly for ly in self.model.layers if ly.layer_type == "linear_attention"
         )
         state = layer.linear_attn.kv_cache
         if not isinstance(state, (list, tuple)) or len(state) != 2:
             return None
-        if state[1].numel() == 0:
+        s = state[1]
+        if s.numel() == 0:
             return None
-        return state[1].data_ptr(), state[1].numel()
+        return s.data_ptr(), s.dtype, s.shape[1:], s.stride()
 
     def bind_caches(self) -> None:
         """Checks the GDN states vLLM just bound (the CUDA-graph memory

@@ -2035,6 +2035,39 @@ def test_tp2_is_refused():
     assert "no CUDA graph capture size" not in message
 
 
+def test_plan_accepts_the_cache_rebound_at_another_block_count(monkeypatch):
+    """An extensible KV cache re-binds its views at the same addresses with the
+    final block count; any other change still needs bind_caches."""
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode as D
+
+    pool = torch.zeros(8, 2, 3)
+    gdn = SimpleNamespace(prefix="gdn", kv_cache=(None, pool))
+    layer = SimpleNamespace(layer_type="linear_attention", linear_attn=gdn)
+    decode = object.__new__(D.SpecializedDecode)
+    decode.model = SimpleNamespace(layers=[layer])
+    decode.config, decode.gdn_prefix = D.DecodeConfig(widths=(4,)), gdn.prefix
+    decode._kv = decode._kv_key()
+    md = SimpleNamespace(
+        num_prefills=0,
+        num_decodes=4,
+        num_spec_decodes=0,
+        spec_sequence_masks=None,
+        non_spec_state_indices_tensor=torch.arange(4, dtype=torch.int32),
+    )
+    ctx = SimpleNamespace(attn_metadata={gdn.prefix: md})
+    monkeypatch.setattr(D, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(D, "in_piecewise_cudagraph", lambda: False)
+    monkeypatch.setattr(D, "get_forward_context", lambda: ctx)
+    ids = torch.zeros(4)
+    gdn.kv_cache = (None, pool[:5])
+    assert decode.plan(ids, ids, None) is not None
+    gdn.kv_cache = (None, pool.view(8, 3, 2))
+    with pytest.raises(RuntimeError, match="without bind_caches"):
+        decode.plan(ids, ids, None)
+
+
 def test_give_up_records_decode():
     """`decode_records` reads back the records `grid.give_up` writes, the
     earliest first, and `describe_records` names each wait."""
