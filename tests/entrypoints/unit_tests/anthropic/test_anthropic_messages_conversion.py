@@ -53,7 +53,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
     ChatMessage,
 )
-from vllm.entrypoints.serve.engine.protocol import PromptTokenUsageInfo, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    CompletionTokenUsageInfo,
+    PromptTokenUsageInfo,
+    UsageInfo,
+)
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
 )
@@ -838,6 +842,20 @@ class TestBuildAnthropicUsage:
         assert result.input_tokens == 100
         assert result.cache_read_input_tokens is None
         assert result.cache_creation_input_tokens is None
+        assert result.output_tokens_details is None
+
+    def test_thinking_tokens_passthrough(self):
+        """Reasoning tokens map to upstream's thinking_tokens, inside
+        output_tokens."""
+        usage = UsageInfo(
+            prompt_tokens=100,
+            completion_tokens=10,
+            completion_tokens_details=CompletionTokenUsageInfo(reasoning_tokens=7),
+        )
+        result = _build_anthropic_usage(usage)
+        assert result.output_tokens == 10
+        assert result.output_tokens_details is not None
+        assert result.output_tokens_details.thinking_tokens == 7
 
 
 class TestInlineSystemMessageInMessagesArray:
@@ -1442,6 +1460,40 @@ class TestStreamingCacheUsageSemantics:
         assert "cache_creation_input_tokens" not in start_usage
         assert "cache_read_input_tokens" not in delta_usage
         assert "cache_creation_input_tokens" not in delta_usage
+
+
+class TestStreamingThinkingTokensSemantics:
+    """`output_tokens_details` is reported only on the final `message_delta`,
+    even though the first chunk's usage carries `reasoning_tokens=0`."""
+
+    @pytest.mark.asyncio
+    async def test_thinking_tokens_absent_on_start_populated_on_delta(self):
+        def usage(completion_tokens: int, reasoning_tokens: int) -> UsageInfo:
+            return UsageInfo(
+                prompt_tokens=100,
+                completion_tokens=completion_tokens,
+                total_tokens=100 + completion_tokens,
+                completion_tokens_details=CompletionTokenUsageInfo(
+                    reasoning_tokens=reasoning_tokens
+                ),
+            )
+
+        async def chunk_input():
+            yield _make_stream_chunk(
+                delta=DeltaMessage(role="assistant", content="hi"), usage=usage(0, 0)
+            )
+            yield _make_stream_chunk(finish_reason="stop")
+            yield _make_stream_chunk(choices=[], usage=usage(20, 7))
+
+        converter = _make_stream_converter()
+        output = [e async for e in converter.message_stream_converter(chunk_input())]
+        events = dict(_parse_sse_events(output))
+
+        start_usage = events["message_start"]["message"]["usage"]
+        assert "output_tokens_details" not in start_usage
+        assert events["message_delta"]["usage"]["output_tokens_details"] == {
+            "thinking_tokens": 7
+        }
 
 
 # ======================================================================

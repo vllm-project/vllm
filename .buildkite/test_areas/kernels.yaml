@@ -842,16 +842,20 @@ steps:
   - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
+  - tests/model_executor/test_qwen_triton_warmup.py
   - tests/models/bailing_v3/
   - vllm/models/bailing_v3/common/kda.py
   - vllm/models/bailing_v3/common/ops/
   - vllm/models/bailing_v3/nvidia/ops/
+  - vllm/model_executor/layers/layernorm.py
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
+  - vllm/model_executor/warmup/qwen_triton_warmup.py
   - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
   - vllm/third_party/flash_linear_attention/ops/kda.py
+  - vllm/third_party/flash_linear_attention/ops/layernorm_guard.py
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
@@ -861,6 +865,7 @@ steps:
       pytest -v -s
       tests/kernels/mamba
       tests/models/bailing_v3
+      tests/model_executor/test_qwen_triton_warmup.py::test_gated_rms_norm_warmup_covers_strided_gate
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"
@@ -1628,6 +1633,7 @@ steps:
   - vllm/platforms/rocm.py
   - vllm/envs.py
   - tests/kernels/quantization/test_rocm_mxfp4.py
+  - tests/kernels/quantization/test_rocm_mxfp6_linear.py
   - tests/kernels/quantization/test_rocm_mxfp8_linear.py
   - tests/kernels/quantization/test_rocm_skinny_gemms.py
   - tests/quantization/reference_mxfp4.py
@@ -1635,6 +1641,7 @@ steps:
   - tests/kernels/utils.py
   commands:
   - pytest -v -s tests/kernels/quantization/test_rocm_mxfp4.py
+  - pytest -v -s tests/kernels/quantization/test_rocm_mxfp6_linear.py
   - pytest -v -s tests/kernels/quantization/test_rocm_mxfp8_linear.py
   - pytest -v -s tests/kernels/quantization/test_rocm_skinny_gemms.py -k wvsplitkrc
 
