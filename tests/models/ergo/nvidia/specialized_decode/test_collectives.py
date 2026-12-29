@@ -348,3 +348,77 @@ def test_markov_select(tp):
     """One sharded Markov step's token: the first largest maximum over
     (rank, program), as the replicated select picks it."""
     _run(_markov_select, tp)
+
+
+def _drafter_comm(rank, dev):
+    from types import SimpleNamespace
+
+    from vllm.models.ergo.nvidia.specialized_decode.drafter import comm as dc
+
+    tp, eps = dist.get_world_size(), 1e-6
+    comm = dc.DrafterComm(
+        dist.group.WORLD, dev, tp, rank, H, vocab_shard=H, logits_dtype=torch.float32
+    )
+    comm.warmup((1, 9, 27), {(H, 1024)})
+    g = torch.Generator(device=dev).manual_seed(0)
+
+    for rows in (9, 81, dc.CONTEXT_ROWS_CAP):
+        full = torch.randn(rows, H, device=dev, generator=g).bfloat16()
+        shard = full.chunk(tp, 1)[rank].contiguous()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            in_graph = comm.gather_context(shard)
+        for _ in range(3):  # the end of a prompt: an eager gather, then the graph's
+            full.neg_()
+            shard.neg_()
+            eager = comm.gather_context(shard)
+            graph.replay()
+            assert torch.equal(eager, full)
+            assert torch.equal(in_graph, full)
+
+    # First use is a capture, even when the largest graph bypasses the gather.
+    logits = torch.randn(8, tp * H, device=dev, generator=g)
+    local = logits.chunk(tp, 1)[rank].contiguous()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gathered = comm.gather_logits(local)
+    graph.replay()
+    assert torch.equal(gathered, logits)
+
+    weight = (torch.rand(H, device=dev, generator=g) + 0.5).bfloat16()
+    norm = SimpleNamespace(weight=weight, variance_epsilon=eps)
+    for rows in (1, 8, 16, 64):
+        partials = torch.randint(-3, 4, (tp, rows, H), device=dev, generator=g)
+        partials = partials.bfloat16()  # small integers sum exactly
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, residual = comm.embedding_ar_norm(partials[rank], norm)
+        graph.replay()
+        ref = partials.float().sum(0)
+        assert torch.equal(residual, ref.bfloat16())
+        ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + eps) * weight
+        torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=1e-6)
+
+    # The projection's own all-reduce, through more replays than mailbox stages.
+    proj = torch.randint(-1, 2, (H, 1024), device=dev, generator=g).bfloat16()
+    for rows in (1, 9, 27):
+        x = torch.randint(-1, 2, (tp, rows, 1024), device=dev, generator=g).bfloat16()
+        old = torch.randint(-3, 4, (rows, H), device=dev, generator=g).bfloat16()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, residual = comm.project_ar_norm(x[rank], proj, old, norm)
+        for _ in range(5):
+            x.copy_(x.roll(1, 1))
+            old.neg_()
+            graph.replay()
+            partials = (x.float() @ proj.float().t()).bfloat16().float()
+            ref = partials.sum(0).bfloat16().float() + old.float()
+            assert torch.equal(residual, ref.bfloat16())
+            ref = residual.float()
+            ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + eps) * weight
+            torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=1e-6)
+
+
+def test_drafter_comm():
+    """The drafter's context gathers and its all-reduce + RMSNorm."""
+    _run(_drafter_comm, 8)

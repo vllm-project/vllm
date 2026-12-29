@@ -292,7 +292,7 @@ class SmallMTcgen05:
             _tcgen05.commit(tmem_full)
 
         elif warp == WARP_PDL:
-            # The preceding boundary advances the mailbox stage.
+            # The last receiver of this mailbox advances its stage.
             cute.arch.griddepcontrol_wait()
             if const_expr(early_pdl):
                 cute.arch.griddepcontrol_launch_dependents()

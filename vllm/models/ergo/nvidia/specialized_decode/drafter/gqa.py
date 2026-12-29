@@ -5,6 +5,7 @@
 
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -15,16 +16,12 @@ from vllm.models.ergo.nvidia.ops import qkv_tcgen05 as qkv
 from vllm.models.ergo.nvidia.ops.fc1_mma_sync import FC1_MMA_SYNC_JIT, MMA_SYNC_ROWS
 from vllm.models.ergo.nvidia.ops.small_m_tcgen05 import SMALL_M_TCGEN05_JIT
 from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import linears
-from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.comm import ROWS_CAP
 from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.gqa import (
     DRAFT_ARCH,
     SpecializedQwen3DSparkForCausalLM,
     SpecializedQwen3DSparkModel,
 )
-from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.model import (
-    EMBED_ROWS,
-    _prepared_embedding,
-)
+from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.model import EMBED_ROWS
 
 from . import attention, comm, markov
 
@@ -36,6 +33,20 @@ def _is_unquantized(proj) -> bool:
         type(proj.quant_method) in (UnquantizedLinearMethod, linears.DraftLinearMethod)
         and proj.bias is None
     )
+
+
+def _own_embeddings(embedding, input_ids: torch.Tensor) -> torch.Tensor:
+    """BF16 embeddings of the ids this rank's vocab shard holds, zeros elsewhere."""
+    shard = embedding.shard_indices
+    return ops.vocab_parallel_embedding(
+        input_ids,
+        embedding.weight,
+        shard.org_vocab_start_index,
+        shard.org_vocab_end_index,
+        shard.num_org_vocab_padding,
+        shard.added_vocab_start_index,
+        shard.added_vocab_end_index,
+    ).bfloat16()
 
 
 class SwigluGemm:
@@ -110,7 +121,7 @@ class FusedQkv:
         )
 
     def __call__(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor | None:
-        """The attention's output, or None if this batch needs the stock path."""
+        """`o_proj`'s input, or None if this batch needs the stock path."""
         if not 1 <= x.shape[0] <= self.max_rows:
             return None
         attention = self.attention
@@ -134,8 +145,7 @@ class FusedQkv:
             attention.q_norm.variance_epsilon,
             neox=True,
         )
-        out, _ = attention.o_proj(attn(q, None, None))
-        return out
+        return attn(q, None, None)
 
 
 class ErgoQwen3DSparkModel(SpecializedQwen3DSparkModel):
@@ -150,54 +160,55 @@ class ErgoQwen3DSparkModel(SpecializedQwen3DSparkModel):
         drafter_comm = self._comm
         rows = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
         first_norm = self.layers[0].input_layernorm
-        embed = None
         if (
             drafter_comm is not None
             and input_embeds is None
             and not self.has_separate_mask_embedding
-            and 1 <= rows <= min(EMBED_ROWS, ROWS_CAP)
+            and self.embed_tokens.use_fused_embedding
             and first_norm.weight.dtype == torch.bfloat16
         ):
-            if not self._embed:
-                self._embed.append(_prepared_embedding(self, self._tp))
-            embed = self._embed[0]
-        if embed is not None:
-            partial = torch.empty(
-                (rows, embed.weight.shape[1]),
-                dtype=embed.weight.dtype,
-                device=input_ids.device,
-            )
-            embed.kernels[input_ids.dtype](
-                input_ids, embed.weight, partial, embed.start, embed.vocab
-            )
-            out = drafter_comm.ar_norm(partial, None, first_norm, 0)
-            assert out is not None, (tuple(partial.shape), partial.dtype)
-            hidden, residual = out
+            # Reduce in BF16 and norm in one step, not in the weight's FP32.
+            own = _own_embeddings(self.embed_tokens, input_ids)
+            if 1 <= rows <= EMBED_ROWS:
+                hidden, residual = drafter_comm.embedding_ar_norm(own, first_norm)
+            else:
+                hidden, residual = fused_allreduce_rms_norm(own, None, first_norm)
         else:
             if input_embeds is None:
                 input_embeds = self.embed_input_ids(input_ids)
             residual = input_embeds
             hidden = first_norm(input_embeds)
-        for index, layer in enumerate(self.layers):
-            if index > 0:
-                hidden, residual = fused_allreduce_rms_norm(
-                    hidden, residual, layer.input_layernorm
-                )
-            fused_qkv = layer.self_attn.fused_qkv
+        next_norms = [layer.input_layernorm for layer in self.layers[1:]] + [self.norm]
+        for layer, next_norm in zip(self.layers, next_norms, strict=True):
+            attn, mlp = layer.self_attn, layer.mlp
+            norm = layer.post_attention_layernorm
+            fused_qkv = attn.fused_qkv
             out = None if fused_qkv is None else fused_qkv(positions, hidden)
             if out is None:
-                out = layer.self_attn(positions=positions, hidden_states=hidden)
-            hidden = out
-            hidden, residual = fused_allreduce_rms_norm(
-                hidden, residual, layer.post_attention_layernorm
-            )
-            swiglu = layer.mlp.swiglu_gemm
-            if swiglu is None or not 1 <= rows <= swiglu.MAX_ROWS:
-                hidden = layer.mlp(hidden)
+                out = attn(positions=positions, hidden_states=hidden)
+                hidden, residual = fused_allreduce_rms_norm(out, residual, norm)
             else:
-                hidden, _ = layer.mlp.down_proj(swiglu(hidden))
-        hidden, _ = fused_allreduce_rms_norm(hidden, residual, self.norm)
+                hidden, residual = self._project(attn.o_proj, out, residual, norm)
+            swiglu = mlp.swiglu_gemm
+            if swiglu is None or not 1 <= rows <= swiglu.MAX_ROWS:
+                out = mlp(hidden)
+                hidden, residual = fused_allreduce_rms_norm(out, residual, next_norm)
+            else:
+                hidden, residual = self._project(
+                    mlp.down_proj, swiglu(hidden), residual, next_norm
+                )
         return hidden
+
+    def _project(self, proj, x, residual, norm):
+        """`proj`'s all-reduced output added to `residual`, and its RMSNorm."""
+        if (
+            proj.fused_norm
+            and x.shape[0] <= comm.PROJECT_ROWS_CAP
+            and residual.dtype == norm.weight.dtype == torch.bfloat16
+        ):
+            return self._comm.project_ar_norm(x, proj.weight, residual, norm)
+        out, _ = proj(x)
+        return fused_allreduce_rms_norm(out, residual, norm)
 
 
 class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
@@ -227,10 +238,12 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
                 backbone._context_kv_gemm = gemm
                 n += 1
         tp = get_tp_group()
-        drafter_comm = comm.build(self, tp)
+        # A reload keeps the mailboxes: captured graphs hold their addresses.
+        drafter_comm = getattr(self, "_drafter_comm", None) or comm.build(self, tp)
+        fc = getattr(backbone, "fc", None)
         if drafter_comm is not None:
-            if hasattr(type(backbone.fc), "comm"):
-                backbone.fc.comm = drafter_comm
+            if fc is not None and hasattr(type(fc), "comm"):
+                fc.comm = drafter_comm
             self._drafter_comm = drafter_comm
             backbone._comm, backbone._tp = drafter_comm, tp
         cfg = self._vllm_config
@@ -241,6 +254,19 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
         # One more than the draft tokens for drafts that don't sample from the anchor.
         step = spec.speculator_config.num_query_tokens
         rows = range(step, step * cfg.scheduler_config.max_num_seqs + 1, step)
+        # Eager context chunks can have any length. Query GEMMs see whole
+        # requests. DraftGemm otherwise compiles on first use or captures cuBLAS.
+        context_rows = range(1, linears.WARP_ROWS + 1)
+        if backbone._context_kv_gemm is not None:
+            for m in context_rows:
+                backbone._context_kv_gemm.prepare(m)
+        query_rows = [m for m in rows if m <= linears.WARP_ROWS]
+        for module in backbone.modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, linears.DraftLinearMethod):
+                for m in context_rows if module is fc else query_rows:
+                    method.gemm.prepare(m)
+        projection_shapes = set()
         for layer in backbone.layers:
             gate_up = layer.mlp.gate_up_proj
             layer.mlp.swiglu_gemm = (
@@ -254,11 +280,39 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
                 if not prefill_only and FusedQkv.supports(attn, block_size)
                 else None
             )
+            # The input widths are TP8's, the only case measured.
+            for proj, width in ((attn.o_proj, 1024), (layer.mlp.down_proj, 2048)):
+                proj.fused_norm = (
+                    drafter_comm is not None
+                    and not prefill_only
+                    and _is_unquantized(proj)
+                    and proj.weight.dtype == torch.bfloat16
+                    and proj.weight.shape == (8192, width)
+                )
+                if proj.fused_norm:
+                    projection_shapes.add(proj.weight.shape)
+        if drafter_comm is not None:
+            drafter_comm.warmup(rows, projection_shapes)
+            # The first eligible shape creates FlashInfer's workspace and the
+            # zero residual. Wider graphs can exceed the fusion size limit.
+            norm = backbone.layers[0].input_layernorm
+            first = next((m for m in rows if m > EMBED_ROWS), None)
+            if (
+                not spec.prefill_context_kv_only
+                and first is not None
+                and norm.weight.dtype == torch.bfloat16
+            ):
+                x = norm.weight.new_zeros((first, drafter_comm.hidden))
+                fused_allreduce_rms_norm(x, None, norm)
         init_logger(__name__).info_once(
             "Ergo GQA DSpark drafter: %d linears on DraftGemm, %d fused QKV, "
-            "%d on split-KV attention, collectives %s",
+            "%d fused projections, %d on split-KV attention, collectives %s",
             n,
             sum(layer.self_attn.fused_qkv is not None for layer in backbone.layers),
+            sum(
+                layer.self_attn.o_proj.fused_norm + layer.mlp.down_proj.fused_norm
+                for layer in backbone.layers
+            ),
             self._split_attention_layers,
             "mailbox" if drafter_comm is not None else "stock",
         )
