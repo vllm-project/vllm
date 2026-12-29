@@ -57,7 +57,7 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     hisparse._vllm_config = SimpleNamespace(num_reprefillable_tokens=0)
     hisparse.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
     legacy = object.__new__(ExampleConnector)
-    monkeypatch.setattr(legacy, "bind_gpu_block_pool", MagicMock())
+    monkeypatch.setattr(ExampleConnector, "bind_gpu_block_pool", MagicMock())
     connector = object.__new__(MultiConnector)
     connector._connectors = [hisparse, legacy]
     if nested:

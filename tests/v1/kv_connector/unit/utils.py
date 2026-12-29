@@ -151,8 +151,8 @@ def assert_kv_cache_empty(manager: KVCacheManager) -> None:
         assert not group.req_to_blocks
         assert not group.num_cached_block
     assert manager.get_num_free_blocks() == manager.kv_cache_config.num_blocks - 1
-    for block in manager.block_pool.blocks:
-        assert block.ref_cnt == 0
+    for bid in range(manager.kv_cache_config.num_blocks):
+        assert manager.get_block_ref_count(bid) == 0
 
 
 def allocate_kv_caches(
@@ -689,7 +689,9 @@ class TestExampleConnector(ExampleConnector):
                     if isinstance(arg, int):
                         to_log.append(str(arg))
                     elif isinstance(arg, KVCacheBlocks):
-                        to_log.append(f"num_blocks={[len(b) for b in arg.blocks]}")
+                        to_log.append(
+                            f"num_blocks={[len(b) for b in arg.get_block_ids()]}"
+                        )
 
                 # Log the event as a line to the file
                 try:

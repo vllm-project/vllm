@@ -325,11 +325,11 @@ def test_sync_load_failure(
     assert request2.status == RequestStatus.PREEMPTED
     assert request2.num_computed_tokens == 0
     assert list(scheduler.waiting) == [request2]
-    block_pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
     for idx in range(min_invalid_block_idx):
-        assert block_pool.blocks[req2_block_ids[idx]].block_hash is not None
+        assert manager.get_block_hash_info(req2_block_ids[idx]).block_hash is not None
     for idx in range(min_invalid_block_idx, len(req2_block_ids)):
-        assert block_pool.blocks[req2_block_ids[idx]].block_hash is None
+        assert manager.get_block_hash_info(req2_block_ids[idx]).block_hash is None
     assert scheduler.connector.get_num_new_matched_tokens.call_count == 3
     assert scheduler.connector.request_finished.call_count == 2
 
@@ -488,11 +488,11 @@ def test_sync_load_failure_with_shared_blocks(
     for request in (request1, request2):
         assert request.status == RequestStatus.PREEMPTED
         assert request.num_computed_tokens == 0
-    block_pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
     for idx in range(min_invalid_block_idx):
-        assert block_pool.blocks[req1_block_ids[idx]].block_hash is not None
+        assert manager.get_block_hash_info(req1_block_ids[idx]).block_hash is not None
     for idx in range(min_invalid_block_idx, len(req1_block_ids)):
-        assert block_pool.blocks[req1_block_ids[idx]].block_hash is None
+        assert manager.get_block_hash_info(req1_block_ids[idx]).block_hash is None
     assert scheduler.connector.get_num_new_matched_tokens.call_count == 2
 
     req_num_new_matched_tokens.clear()
@@ -637,10 +637,10 @@ def test_sync_load_failure_drops_in_flight_steps():
     assert reader.status == RequestStatus.PREEMPTED
     assert loader.num_computed_tokens == 0
     assert reader.num_computed_tokens == 0
-    block_pool = scheduler.kv_cache_manager.block_pool
-    assert block_pool.blocks[loader_blocks[0]].block_hash is not None
-    assert block_pool.blocks[invalid_block].block_hash is None
-    assert block_pool.blocks[loader_blocks[2]].block_hash is None
+    manager = scheduler.kv_cache_manager
+    assert manager.get_block_hash_info(loader_blocks[0]).block_hash is not None
+    assert manager.get_block_hash_info(invalid_block).block_hash is None
+    assert manager.get_block_hash_info(loader_blocks[2]).block_hash is None
 
     for token_id in range(100, 110):
         reqs = [scheduler.requests[r] for r in output.num_scheduled_tokens]
@@ -1003,19 +1003,16 @@ def test_sync_load_bad_blocks_skip_earlier_recurrent_state_checkpoints(dcp, expe
     """A recurrent-state block before the load start is a prefix-cache
     checkpoint the load did not write, so it is not reported as bad. Blocks are
     indexed by each manager's block size, which DCP scales for attention."""
-
-    def block(block_id: int) -> KVCacheBlock:
-        return KVCacheBlock(block_id)
-
     manager = SimpleNamespace(
         coordinator=SimpleNamespace(
             single_type_managers=[
                 SimpleNamespace(block_size=16 * dcp),
                 SimpleNamespace(block_size=16),
-            ]
-        ),
-        get_blocks=lambda _: SimpleNamespace(
-            blocks=([block(1), block(2), block(3)], [block(7), block(8), block(9)])
+            ],
+            get_blocks=lambda _: (
+                [KVCacheBlock(i) for i in (1, 2, 3)],
+                [KVCacheBlock(i) for i in (7, 8, 9)],
+            ),
         ),
     )
 

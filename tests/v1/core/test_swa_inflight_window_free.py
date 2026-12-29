@@ -74,8 +74,7 @@ def _create_chunked_scheduler(async_scheduling: bool):
 
 
 def _num_null_blocks(scheduler, request_id: str) -> int:
-    blocks = scheduler.kv_cache_manager.get_blocks(request_id).blocks[0]
-    return sum(block.is_null for block in blocks)
+    return scheduler.kv_cache_manager.get_block_ids(request_id)[0].count(0)
 
 
 def test_num_in_flight_tokens_accounting():

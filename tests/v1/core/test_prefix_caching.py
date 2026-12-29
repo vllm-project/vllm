@@ -1917,11 +1917,11 @@ def test_mamba_boundary_handoffs_do_not_pin_obsolete_blocks():
         offers = manager.take_boundary_state_offloads()
         [(_, block_id, boundary)] = offers[request.request_id]
         assert boundary == end
-        old_blocks.append(manager.block_pool.blocks[block_id])
+        old_blocks.append(block_id)
         manager.remove_skipped_blocks(request.request_id, end, 64)
         manager.new_step_starts()
 
-    assert all(block.ref_cnt == 0 for block in old_blocks[:-1])
+    assert all(manager.get_block_ref_count(bid) == 0 for bid in old_blocks[:-1])
 
 
 def test_hisparse_prefix_hit_revives_gpu_copies():
@@ -2609,19 +2609,18 @@ def test_get_blocks_snapshots_request_table():
     assert manager.allocate_slots(req, 16) is not None
     first = manager.get_blocks("r")
     first_ids = first.get_block_ids()
-    (block,) = first.blocks[0]
+    (block_id,) = first_ids[0]
 
     req.num_computed_tokens = 16
     assert manager.allocate_slots(req, 16) is not None
-    assert len(manager.get_blocks("r").blocks[0]) == 2
+    assert len(manager.get_block_ids("r")[0]) == 2
     assert first.get_block_ids() == first_ids
-    assert len(first.blocks[0]) == 1
 
     manager.free(req)
-    assert block.ref_cnt == 0
+    assert manager.get_block_ref_count(block_id) == 0
     replacement = make_request("r", [99] * 48, 16, sha256)
     assert manager.allocate_slots(replacement, 48) is not None
-    assert len(manager.get_blocks("r").blocks[0]) == 3
+    assert len(manager.get_block_ids("r")[0]) == 3
     assert first.get_block_ids() == first_ids
 
 
@@ -3006,7 +3005,9 @@ def test_prefill_hybrid_model_hash_lookahead():
         )
         blocks, hit, _ = manager.get_computed_blocks(request)
         assert hit == expected
-        assert all(len(group) == expected // block_size for group in blocks.blocks)
+        assert all(
+            len(group) == expected // block_size for group in blocks.get_block_ids()
+        )
     # Losing a full-attention block still limits every group's shared hit.
     evicted = manager.get_cached_block_id(prime.block_hashes[4], 0)
     assert evicted is not None
@@ -3205,7 +3206,7 @@ def test_prefill_hybrid_model_combinations(spec_types: list[str]):
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
 
     assert len(req0.block_hashes) == 3
-    assert not computed_blocks.blocks[0]  # No cache hit initially
+    assert not computed_blocks.get_block_ids()[0]  # No cache hit initially
     assert num_computed_tokens == 0
 
     # Align-mode Mamba keeps a state only where a chunk ends, so end the first
@@ -3225,7 +3226,7 @@ def test_prefill_hybrid_model_combinations(spec_types: list[str]):
 
     # Should hit cached blocks for all groups
     assert num_computed_tokens == 3 * block_size
-    assert len(computed_blocks.blocks) == num_groups
+    assert len(computed_blocks.get_block_ids()) == num_groups
 
     # Allocate and verify blocks for second request
     blocks = manager.allocate_slots(
@@ -3364,8 +3365,8 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     manager.new_step_starts()
     blocks, num_computed, _ = manager.get_computed_blocks(warm)
     assert manager.allocate_slots(warm, len(prompt), num_computed, blocks)
-    warm_conv_block = manager.get_blocks(warm.request_id).blocks[1][2]
-    assert warm_conv_block.block_hash is not None
+    warm_conv_block_id = manager.get_block_ids(warm.request_id)[1][2]
+    assert manager.get_block_hash_info(warm_conv_block_id).block_hash is not None
 
     # Step 2: a request that skips cache reads publishes a duplicate physical
     # block under the same hash.
@@ -3380,26 +3381,29 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     blocks, num_computed, _ = manager.get_computed_blocks(skip_read)
     assert num_computed == 0
     assert manager.allocate_slots(skip_read, len(prompt), num_computed, blocks)
-    dup_conv_block = manager.get_blocks(skip_read.request_id).blocks[1][2]
-    assert dup_conv_block.block_id != warm_conv_block.block_id
-    assert dup_conv_block.block_hash == warm_conv_block.block_hash
+    dup_conv_block_id = manager.get_block_ids(skip_read.request_id)[1][2]
+    assert dup_conv_block_id != warm_conv_block_id
+    assert (
+        manager.get_block_hash_info(dup_conv_block_id).block_hash
+        == manager.get_block_hash_info(warm_conv_block_id).block_hash
+    )
 
     # A reader hitting the original warm block is not deferred.
     reader = make_request("reader", prompt, block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(reader)
     assert num_computed == 3 * block_size
-    assert blocks.blocks[1][-1].block_id == warm_conv_block.block_id
+    assert blocks.get_block_ids()[1][-1] == warm_conv_block_id
     assert (
         manager.allocate_slots(reader, len(prompt) - num_computed, num_computed, blocks)
         is not None
     )
 
     # Evicting the warm block exposes the same-step duplicate, which must wait.
-    manager.evict_blocks({warm_conv_block.block_id})
+    manager.evict_blocks({warm_conv_block_id})
     deferred = make_request("deferred", prompt, block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(deferred)
     assert num_computed == 3 * block_size
-    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert blocks.get_block_ids()[1][-1] == dup_conv_block_id
     assert (
         manager.allocate_slots(
             deferred, len(prompt) - num_computed, num_computed, blocks
@@ -3411,7 +3415,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     manager.new_step_starts()
     blocks, num_computed, _ = manager.get_computed_blocks(deferred)
     assert num_computed == 3 * block_size
-    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert blocks.get_block_ids()[1][-1] == dup_conv_block_id
     assert (
         manager.allocate_slots(
             deferred, len(prompt) - num_computed, num_computed, blocks
@@ -3540,7 +3544,9 @@ def test_hybrid_model_mamba_align_with_dynamic_draft_tokens():
     # Round2: propose only one token, allocate should not crash
     req0.spec_token_ids = [5] * 1
     blocks = manager.allocate_slots(req0, num_new_tokens=1, num_new_computed_tokens=0)
-    assert blocks is not None and all(len(group) == 0 for group in blocks.blocks)
+    assert blocks is not None and all(
+        len(group) == 0 for group in blocks.get_block_ids()
+    )
 
     manager.free(req0)
 
@@ -3573,30 +3579,30 @@ def test_prefill_plp():
     req0 = make_request("0", all_token_ids, block_size, hash_fn, prompt_logprobs=5)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
     assert len(req0.block_hashes) == 3
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req0, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req0, 55, num_computed_tokens, computed_blocks)
     assert blocks is not None and blocks.get_block_ids() == ([1, 2, 3, 4],)
-    req0_block_hashes = [b.block_hash for b in blocks.blocks[0]]
+    req0_block_hashes = [
+        manager.get_block_hash_info(bid).block_hash for bid in blocks.get_block_ids()[0]
+    ]
 
     # Check full block metadata
     parent_block_hash = None
     for block_id in (1, 2, 3):
         block_tokens = tuple(all_token_ids[(block_id - 1) * 16 : block_id * 16])
         block_hash = hash_block_tokens(hash_fn, parent_block_hash, block_tokens)
-        blk_hash = manager.block_pool.blocks[block_id].block_hash
+        blk_hash = manager.get_block_hash_info(block_id).block_hash
         assert blk_hash is not None
         assert get_block_hash(blk_hash) == block_hash
         assert get_group_id(blk_hash) == 0
-        assert manager.block_pool.blocks[block_id].ref_cnt == 1
+        assert manager.get_block_ref_count(block_id) == 1
         parent_block_hash = block_hash
 
     # Check partial block metadata
     for block_id in (4,):
-        assert manager.block_pool.blocks[block_id].block_hash is None
-        assert manager.block_pool.blocks[block_id].ref_cnt == 1
+        assert manager.get_block_hash_info(block_id).block_hash is None
+        assert manager.get_block_ref_count(block_id) == 1
 
     # Request #1 is a non-prompt-logprobs request:
     # Cache hit in the common prefix when the original block is still in use.
@@ -3609,11 +3615,11 @@ def test_prefill_plp():
     assert num_computed_tokens == 3 * 16
     num_new_tokens = 53 - 3 * 16
     blocks = manager.allocate_slots(
-        req1, num_new_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
+        req1, num_new_tokens, num_computed_tokens, computed_blocks
     )
     assert blocks is not None and blocks.get_block_ids() == ([5],)
-    for block in computed_blocks.blocks[0]:
-        assert block.ref_cnt == 2
+    for bid in computed_blocks.get_block_ids()[0]:
+        assert manager.get_block_ref_count(bid) == 2
 
     # At this point, we should have 5 free blocks left.
     assert manager.get_num_free_blocks() == 5
@@ -3637,21 +3643,21 @@ def test_prefill_plp():
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
     assert len(req2.block_hashes) == 3
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req2, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req2, 55, num_computed_tokens, computed_blocks)
     assert blocks is not None
     block_ids = blocks.get_block_ids()
     # Duplicate cached blocks have different ids but same hashes vs request #0
-    assert [b.block_hash for b in blocks.blocks[0]] == req0_block_hashes
+    assert [
+        manager.get_block_hash_info(bid).block_hash for bid in blocks.get_block_ids()[0]
+    ] == req0_block_hashes
     assert block_ids != ([1, 2, 3, 4],)
 
     # Request #2 block hashes are valid since request #0 hashes are.
     # Check block reference counts.
     for block_id in block_ids[0]:
-        assert manager.block_pool.blocks[block_id].ref_cnt == 1
+        assert manager.get_block_ref_count(block_id) == 1
 
     manager.free(req2)
 
@@ -3673,22 +3679,23 @@ def test_decode():
     unique_token_ids = [3] * 7
     req0 = make_request("0", common_token_ids + unique_token_ids, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req0, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req0, 55, num_computed_tokens, computed_blocks)
     assert blocks is not None and blocks.get_block_ids() == ([1, 2, 3, 4],)
 
     # Append slots without allocating a new block.
     req0.num_computed_tokens = 55
     for _ in range(4):
         req0.append_output_token_ids(8)
-    new_blocks = manager.allocate_slots(
-        req0, 4, len(computed_blocks.blocks[0]) * 16, computed_blocks
+    new_blocks = manager.allocate_slots(req0, 4, num_computed_tokens, computed_blocks)
+    assert new_blocks is not None and len(new_blocks.get_block_ids()[0]) == 0
+    assert (
+        manager.get_block_hash_info(
+            manager.get_block_ids(req0.request_id)[0][-1]
+        ).block_hash
+        is None
     )
-    assert new_blocks is not None and len(new_blocks.blocks[0]) == 0
-    assert manager.get_blocks(req0.request_id).blocks[0][-1].block_hash is None
 
     # Append slots with allocating a new block.
     req0.num_computed_tokens = 59
@@ -3696,13 +3703,11 @@ def test_decode():
     # the preallocated block.
     for _ in range(9 + 10):
         req0.append_output_token_ids(7)
-    new_blocks = manager.allocate_slots(
-        req0, 19, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    assert new_blocks is not None and len(new_blocks.blocks[0]) == 1
-    tail = manager.get_blocks(req0.request_id).blocks[0]
-    assert tail[-2].block_hash is not None
-    assert tail[-1].block_hash is None
+    new_blocks = manager.allocate_slots(req0, 19, num_computed_tokens, computed_blocks)
+    assert new_blocks is not None and len(new_blocks.get_block_ids()[0]) == 1
+    tail = manager.get_block_ids(req0.request_id)[0]
+    assert manager.get_block_hash_info(tail[-2]).block_hash is not None
+    assert manager.get_block_hash_info(tail[-1]).block_hash is None
 
 
 def test_evict():
@@ -3717,25 +3722,23 @@ def test_evict():
     last_token_id = 5 * 16 + 7
     req0 = make_request("0", list(range(last_token_id)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     blocks = manager.allocate_slots(
-        req0, 5 * 16 + 7, len(computed_blocks.blocks[0]) * 16, computed_blocks
+        req0, 5 * 16 + 7, num_computed_tokens, computed_blocks
     )
     # 5 full + 1 partial
-    assert blocks is not None and len(blocks.blocks[0]) == 6
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 6
 
     # 3 blocks.
     req1 = make_request(
         "1", list(range(last_token_id, last_token_id + 3 * 16)), block_size, sha256
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req1, 3 * 16, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    assert blocks is not None and len(blocks.blocks[0]) == 3  # 3 full blocks
+    blocks = manager.allocate_slots(req1, 3 * 16, num_computed_tokens, computed_blocks)
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 3  # 3 full blocks
     last_token_id += 3 * 16
 
     # 10 - (6 + 3) == 1
@@ -3753,9 +3756,7 @@ def test_evict():
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
     assert computed_blocks.get_block_ids() == ([1, 2],)
     assert num_computed_tokens == 2 * 16
-    blocks = manager.allocate_slots(
-        req2, 3, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req2, 3, num_computed_tokens, computed_blocks)
     assert blocks is not None and blocks.get_block_ids() == ([6],)
     assert manager.get_num_free_blocks() == 7
 
@@ -3823,12 +3824,12 @@ def test_hash_block_correct_reuse():
     num_tokens = block_size * 1
     req = make_request("0", list(range(num_tokens)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     blocks = manager.allocate_slots(
-        req, num_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
+        req, num_tokens, num_computed_tokens, computed_blocks
     )
-    assert blocks is not None and len(blocks.blocks[0]) == 1
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 1
 
     # Deallocate the block.
     manager.free(req)
@@ -3837,14 +3838,14 @@ def test_hash_block_correct_reuse():
     # block is cleared.
     req = make_request("1", list(range(num_tokens - 1)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     blocks = manager.allocate_slots(
-        req, num_tokens - 1, len(computed_blocks.blocks[0]) * 16, computed_blocks
+        req, num_tokens - 1, num_computed_tokens, computed_blocks
     )
-    assert blocks is not None and len(blocks.blocks[0]) == 1
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 1
 
-    assert manager.block_pool.blocks[blocks.blocks[0][0].block_id].block_hash is None
+    assert manager.get_block_hash_info(blocks.get_block_ids()[0][0]).block_hash is None
 
 
 def test_computed_blocks_not_evicted():
@@ -3863,26 +3864,26 @@ def test_computed_blocks_not_evicted():
     num_tokens = block_size * 1
     req0 = make_request("0", list(range(num_tokens)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     blocks = manager.allocate_slots(
-        req0, num_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
+        req0, num_tokens, num_computed_tokens, computed_blocks
     )
-    assert blocks is not None and len(blocks.blocks[0]) == 1
-    assert blocks.blocks[0][0].block_id == 1
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 1
+    assert blocks.get_block_ids()[0][0] == 1
 
     # Allocate another block.
     req1 = make_request(
         "1", list(range(num_tokens, num_tokens * 2)), block_size, sha256
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     blocks = manager.allocate_slots(
-        req1, num_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
+        req1, num_tokens, num_computed_tokens, computed_blocks
     )
-    assert blocks is not None and len(blocks.blocks[0]) == 1
-    assert blocks.blocks[0][0].block_id == 2
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 1
+    assert blocks.get_block_ids()[0][0] == 2
 
     # Free the blocks.
     manager.free(req0)
@@ -3892,18 +3893,18 @@ def test_computed_blocks_not_evicted():
     # cached block rather than the first one.
     req2 = make_request("2", list(range(num_tokens * 2)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
-    assert len(computed_blocks.blocks[0]) == 1
-    assert computed_blocks.blocks[0][0].block_id == 1
+    assert len(computed_blocks.get_block_ids()[0]) == 1
+    assert computed_blocks.get_block_ids()[0][0] == 1
     assert num_computed_tokens == block_size
 
     blocks = manager.allocate_slots(
         req2,
         num_tokens * 2 - num_tokens,
-        len(computed_blocks.blocks[0]) * 16,
+        num_computed_tokens,
         computed_blocks,
     )
-    assert blocks is not None and len(blocks.blocks[0]) == 1
-    assert blocks.blocks[0][0].block_id == 2
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 1
+    assert blocks.get_block_ids()[0][0] == 2
 
 
 @pytest.mark.parametrize(
@@ -4001,12 +4002,10 @@ def test_basic_prefix_caching_disabled():
     )  # 2 blocks and some more
 
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req1, 10, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    assert blocks is not None and len(blocks.blocks[0]) == 3
+    blocks = manager.allocate_slots(req1, 10, num_computed_tokens, computed_blocks)
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 3
 
     # Free the blocks.
     manager.free(req1)
@@ -4014,21 +4013,17 @@ def test_basic_prefix_caching_disabled():
     # No caching.
     req2 = make_request("2", list(range(16)), block_size, sha256)  # shared prefix
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req2, 16, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    assert blocks is not None and len(blocks.blocks[0]) == 4
+    blocks = manager.allocate_slots(req2, 16, num_computed_tokens, computed_blocks)
+    assert blocks is not None and len(blocks.get_block_ids()[0]) == 4
 
     # New requests should not have any blocks.
     req3 = make_request("3", list(range(4)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req3)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    blocks = manager.allocate_slots(
-        req3, 4, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req3, 4, num_computed_tokens, computed_blocks)
     assert not blocks
 
 
@@ -4201,7 +4196,7 @@ def test_mm_prefix_caching():
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
 
     # Completed block should have hashes
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     block_hashes = req0.block_hashes
     assert len(block_hashes) == 3
@@ -4227,9 +4222,7 @@ def test_mm_prefix_caching():
         )
     )
 
-    blocks = manager.allocate_slots(
-        req0, 59, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req0, 59, num_computed_tokens, computed_blocks)
     assert blocks is not None
     assert blocks.get_block_ids() == ([1, 2, 3, 4],)
     req0.num_computed_tokens = 59
@@ -4237,10 +4230,8 @@ def test_mm_prefix_caching():
     # Append slots without allocating a new block.
     for _ in range(5):
         req0.append_output_token_ids(8)
-    new_blocks = manager.allocate_slots(
-        req0, 5, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    assert new_blocks is not None and len(new_blocks.blocks[0]) == 0
+    new_blocks = manager.allocate_slots(req0, 5, num_computed_tokens, computed_blocks)
+    assert new_blocks is not None and len(new_blocks.get_block_ids()[0]) == 0
     assert len(block_hashes) == 4
     assert block_hashes[3] == sha256(
         (
@@ -4264,7 +4255,7 @@ def test_mm_prefix_caching():
         mm_hashes=mm_hashes,
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
-    assert len(computed_blocks.blocks[0]) == 3
+    assert len(computed_blocks.get_block_ids()[0]) == 3
     assert num_computed_tokens == 3 * 16
 
 
@@ -4287,7 +4278,7 @@ def test_cache_key_salting():
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
 
     # Completed block should have hashes
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     block_hashes = req0.block_hashes
     assert len(block_hashes) == 3
@@ -4305,9 +4296,7 @@ def test_cache_key_salting():
         (block_hashes[1], tuple(token_ids[block_size * 2 : block_size * 3]), None)
     )
 
-    blocks = manager.allocate_slots(
-        req0, 59, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    blocks = manager.allocate_slots(req0, 59, num_computed_tokens, computed_blocks)
     assert blocks is not None
     assert blocks.get_block_ids() == ([1, 2, 3, 4],)
     req0.num_computed_tokens = 59
@@ -4315,10 +4304,8 @@ def test_cache_key_salting():
     # Append slots without allocating a new block.
     for _ in range(5):
         req0.append_output_token_ids(8)
-    new_blocks = manager.allocate_slots(
-        req0, 5, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    assert new_blocks is not None and len(new_blocks.blocks[0]) == 0
+    new_blocks = manager.allocate_slots(req0, 5, num_computed_tokens, computed_blocks)
+    assert new_blocks is not None and len(new_blocks.get_block_ids()[0]) == 0
     assert len(block_hashes) == 4
     assert block_hashes[3] == sha256(
         (block_hashes[2], tuple(token_ids[3 * block_size :] + [8] * 5), None)
@@ -4329,14 +4316,14 @@ def test_cache_key_salting():
     req1 = make_request("1", token_ids, block_size, sha256, cache_salt="salt1")
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     # Should match only a prefix of 3 blocks.
-    assert len(computed_blocks.blocks[0]) == 3
+    assert len(computed_blocks.get_block_ids()[0]) == 3
     assert num_computed_tokens == 3 * block_size
 
     # Test cache miss with same content but different salt.
     token_ids = common_token_ids + [4] * 11
     req2 = make_request("2", token_ids, block_size, sha256, cache_salt="salt2")
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
-    assert len(computed_blocks.blocks[0]) == 0
+    assert len(computed_blocks.get_block_ids()[0]) == 0
     assert num_computed_tokens == 0
     block_hashes = req2.block_hashes
     assert len(block_hashes) == 3
@@ -4373,11 +4360,9 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     common_token_ids = [i for i in range(3) for _ in range(16)]
     req0 = make_request("0", common_token_ids, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    manager.allocate_slots(
-        req0, 48, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    manager.allocate_slots(req0, 48, num_computed_tokens, computed_blocks)
     block_part0 = manager.get_block_ids(req0.request_id)[0]
 
     # | Common-0 | Common-1 | Common-2 | Req1-3 | Req1-4 | Req1-5 | ... |
@@ -4385,26 +4370,24 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert computed_blocks.get_block_ids()[0] == block_part0
     assert num_computed_tokens == 3 * 16
-    manager.allocate_slots(
-        req1, 48, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
-    block_part1 = list(manager.get_blocks(req1.request_id).blocks[0])
+    manager.allocate_slots(req1, 48, num_computed_tokens, computed_blocks)
+    block_part1 = manager.get_block_ids(req1.request_id)[0]
     # | Common-0 | Common-1 | Common-2 | Req1-3 (F) | Req1-4 (F) |
     # | Req1-5(F)| ... |
     manager.free(req1)
-    assert {block.ref_cnt for block in block_part1[:3]} == {1}
-    assert {block.ref_cnt for block in block_part1[3:]} == {0}
+    assert {manager.get_block_ref_count(bid) for bid in block_part1[:3]} == {1}
+    assert {manager.get_block_ref_count(bid) for bid in block_part1[3:]} == {0}
 
     # | Common-0 | Common-1 | Common-2 | Req1-3 (F) | Req1-4 (F) |
     # | Req1-5(F)| Req2-0   | Req2-1   | ... |
     req2 = make_request("2", [7] * block_size * 2, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
     manager.allocate_slots(
         req2,
         block_size * 2,
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
 
@@ -4414,19 +4397,16 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     assert manager.get_num_free_blocks() == 5
     req3 = make_request("3", common_token_ids * 3, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req3)
-    assert computed_blocks.blocks[0] == block_part1
+    assert computed_blocks.get_block_ids()[0] == block_part1
     assert num_computed_tokens == 6 * 16
     # Req3 cannot be allocated.
     assert (
-        manager.allocate_slots(
-            req3, 48, len(computed_blocks.blocks[0]) * 16, computed_blocks
-        )
-        is None
+        manager.allocate_slots(req3, 48, num_computed_tokens, computed_blocks) is None
     )
     # Block 0-2 are used by Req 1.
-    assert {block.ref_cnt for block in block_part1[:3]} == {1}
+    assert {manager.get_block_ref_count(bid) for bid in block_part1[:3]} == {1}
     # Block 3-5 are free.
-    assert {block.ref_cnt for block in block_part1[3:]} == {0}
+    assert {manager.get_block_ref_count(bid) for bid in block_part1[3:]} == {0}
 
 
 def test_reset_prefix_cache():
@@ -4487,11 +4467,9 @@ def test_prefix_cache_stats_disabled():
     # Call all functions that check whether collect_stats is disabled.
     req = make_request("0", list(range(16)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
-    assert not computed_blocks.blocks[0]
+    assert not computed_blocks.get_block_ids()[0]
     assert num_computed_tokens == 0
-    manager.allocate_slots(
-        req, 16, len(computed_blocks.blocks[0]) * 16, computed_blocks
-    )
+    manager.allocate_slots(req, 16, num_computed_tokens, computed_blocks)
     manager.reset_prefix_cache()
 
     # Ensure prefix_cache_stats remains None
@@ -5169,7 +5147,7 @@ def test_hash_lookahead_identical_prompt_hit(
         "resend", token_ids, block_size, sha256, num_hash_lookahead_tokens=lookahead
     )
     computed_blocks, num_tokens, _ = manager.get_computed_blocks(resend)
-    assert len(computed_blocks.blocks[0]) == expected_blocks
+    assert len(computed_blocks.get_block_ids()[0]) == expected_blocks
     assert num_tokens == expected_blocks * block_size
 
 
@@ -5451,11 +5429,11 @@ def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask():
 
     token_ids = [i for i in range(9) for _ in range(block_size)]
     req0 = make_request("0", token_ids, block_size, sha256, num_hash_lookahead_tokens=1)
-    computed_blocks, _, _ = manager.get_computed_blocks(req0)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
     blocks = manager.allocate_slots(
         req0,
         len(token_ids),
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
     assert blocks is not None
@@ -5596,11 +5574,11 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
     # 8 hash-blocks of 8 tokens (64 tokens, two lcm-aligned segments).
     token_ids = [i for i in range(8) for _ in range(block_size)]
     req = make_request("0", token_ids, block_size, sha256)
-    computed_blocks, _, _ = manager.get_computed_blocks(req)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
     blocks = manager.allocate_slots(
         req,
         8 * block_size,
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
     assert blocks is not None
@@ -5688,7 +5666,7 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
         full_sequence_must_fit=True,
     )
     assert blocks is not None
-    held = [b for b in manager.get_blocks("1").blocks[1] if not b.is_null]
+    held = [bid for bid in manager.get_block_ids("1")[1] if bid]
     # The 44-token request's tail from block 8, except blocks the hit left null.
     assert len(held) == num_held_blocks
 
@@ -5737,11 +5715,11 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
     # to 96 tokens — SWA caches 6 hashes, full-attn caches 3.
     token_ids = [i for i in range(7) for _ in range(block_size)]
     req = make_request("0", token_ids, block_size, sha256)
-    computed_blocks, _, _ = manager.get_computed_blocks(req)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
     blocks = manager.allocate_slots(
         req,
         7 * block_size,
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
     assert blocks is not None
@@ -5794,11 +5772,11 @@ def test_hybrid_local_kv_retention_interval_aligns_in_manager():
     # 96-token replay boundary, and the 128-token interval boundary.
     token_ids = [i for i in range(16) for _ in range(block_size)]
     req = make_request("0", token_ids, block_size, sha256)
-    computed_blocks, _, _ = manager.get_computed_blocks(req)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
     blocks = manager.allocate_slots(
         req,
         len(token_ids),
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
     assert blocks is not None
@@ -5998,13 +5976,23 @@ def test_hybrid_local_kv_retention_interval_survives_recycling():
     replay_req = make_request("replay", token_ids[:1800], hash_block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(replay_req)
     assert num_computed_tokens == 1024
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [4, 16, 128, 256]
+    assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [
+        4,
+        16,
+        128,
+        256,
+    ]
 
     fill_request("fill_1", 100_000)
     replay_req = make_request("replay_again", token_ids[:1800], hash_block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(replay_req)
     assert num_computed_tokens == 1024
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [4, 16, 128, 256]
+    assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [
+        4,
+        16,
+        128,
+        256,
+    ]
 
 
 def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
@@ -6045,11 +6033,11 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
 
     token_ids = [i for i in range(16) for _ in range(block_size)]
     req0 = make_request("0", token_ids, block_size, sha256)
-    computed_blocks, _, _ = manager.get_computed_blocks(req0)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
     blocks = manager.allocate_slots(
         req0,
         len(token_ids),
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
     assert blocks is not None
@@ -6066,7 +6054,7 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
     # Full prompt hits intentionally recompute the final block for logits, so
     # the longest usable hit is the previous LCM boundary: 96 tokens.
     assert num_computed_tokens == 12 * block_size
-    assert len(computed_blocks.blocks[1]) == 12
+    assert len(computed_blocks.get_block_ids()[1]) == 12
 
     longer_req = make_request("3", token_ids + [-1] * block_size, block_size, sha256)
     _, num_computed_tokens, _ = manager.get_computed_blocks(longer_req)
@@ -6075,7 +6063,7 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
     shorter_req = make_request("2", token_ids[: 12 * block_size], block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(shorter_req)
     assert num_computed_tokens == 0
-    assert len(computed_blocks.blocks[1]) == 0
+    assert len(computed_blocks.get_block_ids()[1]) == 0
 
 
 def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
@@ -6134,7 +6122,7 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
     req1 = make_request("1", token_ids, block_size, sha256, num_hash_lookahead_tokens=1)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 12 * block_size
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [3, 12]
+    assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [3, 12]
 
 
 def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
@@ -6199,7 +6187,7 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
     req1 = make_request("1", token_ids, block_size, sha256, num_hash_lookahead_tokens=1)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 3 * block_size
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [3, 3]
+    assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [3, 3]
 
     # The longer sibling reuses that same checkpoint.
     longer = make_request(
@@ -6245,7 +6233,7 @@ def test_hybrid_mamba_retention_lookahead_keeps_last_prompt_boundary():
     req1 = make_request("1", token_ids, block_size, sha256, num_hash_lookahead_tokens=1)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 4 * block_size
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [4, 4]
+    assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [4, 4]
 
 
 def test_block_lookup_cache_single_block_per_key():
@@ -6513,47 +6501,18 @@ def test_cache_hit_local_and_external():
         hash_block_size=block_size,
     )
 
-    top_blocks = _take_free_blocks(manager, 10)
-    cache_hit = KVCacheBlocks((top_blocks[:5], top_blocks[5:]))
-
-    manager.allocate_slots(
-        make_request(req_id, [0] * (8 * block_size), block_size, sha256),
-        16,
-        5 * block_size,
-        cache_hit,
-        0,
-        2 * block_size,
-    )
-
-    req_blocks = manager.get_blocks(req_id)
-    req_block_ids = req_blocks.get_block_ids()
-    all_block_ids = req_block_ids[0] + req_block_ids[1]
-    assert len(set(all_block_ids)) == len(all_block_ids), "Block IDs are not unique"
-
-
-def _take_free_blocks(manager: KVCacheManager, num_blocks: int) -> list[KVCacheBlock]:
-    """Grab the first `num_blocks` blocks at the head of the free queue
-    without removing them. These ref_cnt==0 blocks stand in for evictable
-    cache-hit blocks left behind by a previous (e.g. preempted) request, and
-    sitting at the head guarantees a later group's external `get_new_blocks`
-    would contend for them on unpatched code (issue #33775)."""
-    blocks = [
-        manager.block_pool.blocks[b.block_id]
-        for b in manager.iter_free_block_hashes(num_blocks)
-    ]
-    assert len(blocks) == num_blocks
-    return blocks
+    _cross_group_cache_hit(manager, req_id, num_groups=2)
+    _assert_no_double_allocation(manager, req_id)
 
 
 def _assert_no_double_allocation(manager: KVCacheManager, req_id: str) -> None:
     """No physical block may be handed out twice across groups, and every
     block referenced by the request must have a live ref_cnt."""
-    blocks = [block for group in manager.get_blocks(req_id).blocks for block in group]
-    ids = [block.block_id for block in blocks]
+    ids = [bid for group in manager.get_block_ids(req_id) for bid in group]
     assert len(set(ids)) == len(ids), "Block IDs are not unique across groups"
-    for block in blocks:
-        if not block.is_null:
-            assert block.ref_cnt >= 1, f"block {block.block_id} has ref_cnt 0"
+    for bid in ids:
+        if bid:
+            assert manager.get_block_ref_count(bid) >= 1, f"block {bid} has ref_cnt 0"
 
 
 def _two_phase_block_size(manager: KVCacheManager) -> int:
@@ -6572,24 +6531,31 @@ def _cross_group_cache_hit(
     (connector) computed tokens, driving the coordinator's two-phase path.
     Returns the allocated request so callers can free it (e.g. to preempt)."""
     block_size = _two_phase_block_size(manager)
-    hit_blocks = _take_free_blocks(manager, num_groups * local_blocks_per_group)
-    cache_hit = KVCacheBlocks(
-        tuple(
-            hit_blocks[i * local_blocks_per_group : (i + 1) * local_blocks_per_group]
-            for i in range(num_groups)
-        )
-    )
+    # Release unhashed blocks to the front of the queue so external allocation
+    # would recycle another group's local hit without the two-phase protection.
+    local_tokens = local_blocks_per_group * block_size
+    seed = make_request("seed", [0] * local_tokens, block_size, sha256)
+    cache_hit = manager.allocate_slots(seed, local_tokens, delay_cache_blocks=True)
+    assert cache_hit is not None
+    manager.free(seed)
+    hit_ids = cache_hit.get_block_ids()
+    assert len(hit_ids) == num_groups
+    head = _free_block_ids(manager)[0]
+    assert any(head in group for group in hit_ids[1:])
     prompt_blocks = local_blocks_per_group + num_external_blocks + num_new_blocks
     request = make_request(
         req_id, [0] * (prompt_blocks * block_size), block_size, sha256
     )
-    manager.allocate_slots(
-        request,
-        num_new_blocks * block_size,
-        local_blocks_per_group * block_size,
-        cache_hit,
-        0,
-        num_external_blocks * block_size,
+    assert (
+        manager.allocate_slots(
+            request,
+            num_new_blocks * block_size,
+            local_tokens,
+            cache_hit,
+            0,
+            num_external_blocks * block_size,
+        )
+        is not None
     )
     return request
 
@@ -6632,7 +6598,7 @@ def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate():
     # Preempt: free the request; its blocks return to the pool (full ones stay
     # cached/evictable) and the coordinator forgets it.
     manager.free(request)
-    assert manager.get_blocks("test").get_block_ids() == ([], [], [])
+    assert manager.get_block_ids("test") == ([], [], [])
 
     # Reallocate the same request id against fresh cache-hit blocks taken from
     # the current free-queue head, mirroring a preempted request being
@@ -6641,7 +6607,7 @@ def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate():
     # not double-allocate across groups.
     _cross_group_cache_hit(manager, "test", num_groups=3)
     _assert_no_double_allocation(manager, "test")
-    assert manager.get_blocks("test").get_block_ids() != ([], [], [])
+    assert manager.get_block_ids("test") != ([], [], [])
 
 
 def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate():
@@ -6653,11 +6619,11 @@ def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate():
     _assert_no_double_allocation(manager, "test")
 
     manager.free(request)
-    assert manager.get_blocks("test").get_block_ids() == ([], [])
+    assert manager.get_block_ids("test") == ([], [])
 
     _cross_group_cache_hit(manager, "test", num_groups=2)
     _assert_no_double_allocation(manager, "test")
-    assert manager.get_blocks("test").get_block_ids() != ([], [])
+    assert manager.get_block_ids("test") != ([], [])
 
 
 def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
@@ -6700,11 +6666,11 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
 
     token_ids = [i for i in range(16) for _ in range(block_size)]
     req = make_request("0", token_ids, block_size, sha256)
-    computed_blocks, _, _ = manager.get_computed_blocks(req)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
     blocks = manager.allocate_slots(
         req,
         len(token_ids),
-        len(computed_blocks.blocks[0]) * block_size,
+        num_computed_tokens,
         computed_blocks,
     )
     assert blocks is not None
@@ -6712,13 +6678,13 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
     cached_ids: set[int] = set()
     uncached_ids: set[int] = set()
     cached_hash_indices: list[int] = []
-    for i, block in enumerate(manager.get_blocks(req.request_id).blocks[1]):
-        if block.is_null:
+    for i, bid in enumerate(manager.get_block_ids(req.request_id)[1]):
+        if not bid:
             continue
-        if block.block_hash is None:
-            uncached_ids.add(block.block_id)
+        if manager.get_block_hash_info(bid).block_hash is None:
+            uncached_ids.add(bid)
         else:
-            cached_ids.add(block.block_id)
+            cached_ids.add(bid)
             cached_hash_indices.append(i)
     # The dense default mask caches only the per-segment tails, so a 16-block
     # SWA prompt must produce a mix of retained and scratch blocks.
@@ -7083,7 +7049,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 6 * block_size
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
+    assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [6, 6]
 
 
 @pytest.mark.parametrize("lookahead", [0, 1])
@@ -7131,8 +7097,8 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         req0.append_output_token_ids(token)
         assert manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
         req0.num_computed_tokens += 1
-        held = manager.get_blocks(req0.request_id).blocks[1]
-        peak = max(peak, sum(not block.is_null for block in held))
+        held = manager.get_block_ids(req0.request_id)[1]
+        peak = max(peak, sum(bid != 0 for bid in held))
         assert peak <= 3 + lookahead
     resume = req0.num_computed_tokens // alignment * alignment
     manager.free(req0)
@@ -7147,7 +7113,10 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     assert manager.get_computed_blocks(req1)[1] == resume
     assert peak == (2 if alignment == mamba_block_size else 3) + lookahead
     assert req0.num_computed_tokens - resume < alignment
-    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+    assert all(
+        manager.get_block_ref_count(bid) == 0
+        for bid in range(manager.kv_cache_config.num_blocks)
+    )
 
     changed = list(req0.all_token_ids)
     changed[52] = 8
@@ -7213,13 +7182,16 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
     assert manager.allocate_slots(req, 99) is not None
     req.num_computed_tokens = 99
     # Block index 3 (ending at common boundary 64) was skipped during prefill.
-    assert manager.get_blocks(req.request_id).blocks[1][3].is_null
+    assert manager.get_block_ids(req.request_id)[1][3] == 0
     manager.take_events()
 
     manager.free(req)
     stored = [e for e in manager.take_events() if isinstance(e, BlockStored)]
     assert stored == []
-    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+    assert all(
+        manager.get_block_ref_count(bid) == 0
+        for bid in range(manager.kv_cache_config.num_blocks)
+    )
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -7594,6 +7566,10 @@ def test_get_unhashed_block_ids_all_groups():
     )
 
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 4], []]
+    assert blocks.get_unhashed_block_mask() == [
+        [True, False, False, True],
+        [False, False],
+    ]
 
 
 def test_full_report_with_dcp_uses_effective_block_size():
@@ -7688,8 +7664,8 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
     assert manager.estimate_cached_tokens(request) == 4 * block_size
 
     # Evicting one group's last hashed block lowers the estimate to that group's.
-    full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
-    manager.evict_blocks({full_attention_blocks[3].block_id})
+    full_attention_blocks = manager.get_block_ids(request.request_id)[0]
+    manager.evict_blocks({full_attention_blocks[3]})
     assert manager.estimate_cached_tokens(request) == 3 * block_size
 
 
@@ -8039,14 +8015,14 @@ def _prefill_sparse_swa_in_chunks(
             full_sequence_must_fit=True,
         )
         assert blocks is not None
-        conv_blocks = manager.get_blocks(request.request_id).blocks[1]
+        conv_blocks = manager.get_block_ids(request.request_id)[1]
         for position in range(max(start - 3, 0), start):
-            assert not conv_blocks[position // 4].is_null, position
-        num_held_blocks = sum(not block.is_null for block in conv_blocks)
+            assert conv_blocks[position // 4] != 0, position
+        num_held_blocks = sum(bid != 0 for bid in conv_blocks)
         assert num_held_blocks <= conv_manager.max_admission_blocks_per_request
         start += num_new_tokens
         request.num_computed_tokens = start
-    return manager.get_blocks(request.request_id).blocks[1]
+    return conv_blocks
 
 
 @pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (97, 3)])
@@ -8090,7 +8066,7 @@ def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
     conv_blocks = _prefill_sparse_swa_in_chunks(
         manager, request, (64, 36), computed_blocks
     )
-    assert [i for i, b in enumerate(conv_blocks) if not b.is_null] == [15, 23, 24]
+    assert [i for i, bid in enumerate(conv_blocks) if bid] == [15, 23, 24]
     manager.free(request)
     assert manager.block_pool.get_usage() == 0
 
@@ -8100,7 +8076,7 @@ def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
     conv_blocks = _prefill_sparse_swa_in_chunks(
         manager, follower, (44,), computed_blocks, num_hit=96
     )
-    assert not conv_blocks[23].is_null
+    assert conv_blocks[23] != 0
 
 
 def test_sparse_swa_load_backs_the_rows_before_its_hit():
@@ -8108,8 +8084,8 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     request = make_request("0", list(range(164)), 4, sha256)
     free_blocks = manager.block_pool.get_num_free_blocks()
     assert manager.allocate_slots(request, 100, num_external_computed_tokens=64)
-    conv_blocks = manager.get_blocks(request.request_id).blocks[1]
-    backed = [i for i, block in enumerate(conv_blocks) if not block.is_null]
+    conv_blocks = manager.get_block_ids(request.request_id)[1]
+    backed = [i for i, bid in enumerate(conv_blocks) if bid]
     assert backed == [15, 39, 40]
     num_full_attention_blocks = 11
     assert free_blocks - manager.block_pool.get_num_free_blocks() == (

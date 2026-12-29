@@ -328,13 +328,13 @@ def _state_block(
     at position 0, skipping the trailing speculative scratch slot."""
     if engine.mamba_group is None:
         return None
-    row = engine.scheduler.kv_cache_manager.get_blocks(req_id).blocks
+    row = engine.scheduler.kv_cache_manager.get_block_ids(req_id)
     state_block = row[engine.mamba_group][-1 - MAMBA_SPEC_BLOCKS]
     scheduled = output.kv_checksum_scheduled
     assert scheduled is not None
     blocks = (scheduled.reqs_to_send if send else scheduled.reqs_to_recv)[req_id]
-    assert blocks.groups[engine.mamba_group] == (0, [state_block.block_id])
-    return state_block.block_id
+    assert blocks.groups[engine.mamba_group] == (0, [state_block])
+    return state_block
 
 
 def _prefill(producer: _Engine, request: Request) -> _Transfer:
@@ -439,8 +439,8 @@ def _load(
     if output.kv_checksum_scheduled is None:
         # Checksums-off control: read the same allocated blocks directly.
         start = 0
-        rows = consumer.scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
-        block_ids = [block.block_id for block in rows[0]]
+        rows = consumer.scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        block_ids = rows[0]
         state_block = None
     else:
         start, block_ids = _block_ids(output, request.request_id, send=False)

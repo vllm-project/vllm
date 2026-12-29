@@ -146,6 +146,13 @@ class KVCacheBlocks:
             for group in self.blocks
         ]
 
+    def get_unhashed_block_mask(self) -> list[list[bool]]:
+        """Mark non-null, unhashed slots without dropping or shifting positions."""
+        return [
+            [not block.is_null and block.block_hash is None for block in group]
+            for group in self.blocks
+        ]
+
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
         """Return the number of non-null hashed blocks in each KV cache group."""
         return tuple(
@@ -348,6 +355,10 @@ class KVCacheManager:
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
         return self.get_cached_block_id(block_hash, group_id) is not None
+
+    def get_block_ref_count(self, block_id: int) -> int:
+        """Return the current reference count of a physical GPU block."""
+        return self.block_pool.blocks[block_id].ref_cnt
 
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
         """Return prefix-cache hash metadata for `block_id`."""

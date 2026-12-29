@@ -85,7 +85,6 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    KVCacheBlock,
     maybe_convert_block_hash,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -6897,16 +6896,14 @@ def _blocked_sdk(
             future.result(timeout=5)
 
 
-def _parked_load() -> tuple[
-    Scheduler, Request, int, list[KVCacheBlock], SchedulerOutput
-]:
+def _parked_load() -> tuple[Scheduler, Request, int, list[int], SchedulerOutput]:
     scheduler = create_scheduler(num_blocks=16, use_kv_connector=mock_kv(32, True))
     scheduler.recompute_kv_load_failures = True
     (request,) = create_requests(1, num_tokens=64, req_ids=["load"])
     scheduler.add_request(request)
     free_before = scheduler.kv_cache_manager.get_num_free_blocks()
     output = scheduler.schedule()
-    blocks = list(scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0])
+    blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[0]
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     return scheduler, request, free_before, blocks, output
 
@@ -6927,7 +6924,7 @@ def test_failed_get_frees_hbm_and_request_recomputes(
         store.batch_get_into_multi_buffers.return_value = [-900, -900]
     receiver = _make_store_recving_thread(store, is_hma_required=request_level_errors)
     load = _make_load_req(request.request_id, [b"h0", b"h1"], token_len=32)
-    load.block_ids = ([block.block_id for block in old_blocks],)
+    load.block_ids = (old_blocks,)
     if failure == "planning_error":
         monkeypatch.setattr(
             receiver.coord,
@@ -6944,7 +6941,10 @@ def test_failed_get_frees_hbm_and_request_recomputes(
     )
     combined = aggregator.aggregate([first_rank, create_model_runner_output([])])
     scheduler.update_from_output(output, combined)
-    assert all(block.ref_cnt > 0 for block in old_blocks)
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(block) > 0
+        for block in old_blocks
+    )
     waiting_output = scheduler.schedule()
     combined = aggregator.aggregate(
         [
@@ -6957,7 +6957,10 @@ def test_failed_get_frees_hbm_and_request_recomputes(
     assert scheduler.connector is not None
     assert scheduler._handle_blocked_waiting_request(request)
     assert request.status == RequestStatus.WAITING
-    assert all(block.ref_cnt == 0 for block in old_blocks)
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(block) == 0
+        for block in old_blocks
+    )
     assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before
     retried = scheduler.schedule()
     assert request.status == RequestStatus.RUNNING
@@ -6974,7 +6977,7 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
     store = MagicMock()
     receiver = _make_store_recving_thread(store)
     load = _make_load_req(request.request_id, [b"h0", b"h1"], token_len=32)
-    load.block_ids = ([block.block_id for block in blocks],)
+    load.block_ids = (blocks,)
     with _blocked_sdk(
         store,
         "batch_get_into_multi_buffers",
@@ -6982,7 +6985,10 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
         lambda: receiver._handle_request(load),
     ):
         scheduler.finish_requests([request.request_id], RequestStatus.FINISHED_ABORTED)
-        assert all(block.ref_cnt > 0 for block in blocks)
+        assert all(
+            scheduler.kv_cache_manager.get_block_ref_count(block) > 0
+            for block in blocks
+        )
         assert receiver.get_and_clear_finished_requests() == set()
     scheduler.update_from_output(
         output,
@@ -6993,7 +6999,9 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
             invalid_block_ids=receiver.get_and_clear_block_ids_with_load_errors(),
         ),
     )
-    assert all(block.ref_cnt == 0 for block in blocks)
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(block) == 0 for block in blocks
+    )
     assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before
 
 

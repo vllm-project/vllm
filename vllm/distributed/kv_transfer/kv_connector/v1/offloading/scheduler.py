@@ -331,7 +331,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             kv_cache_config.kv_cache_groups[group.group_idx].host_resident
             for group in self.config.kv_group_configs
         }
-        self._groups_sharing_offload_pool = frozenset(
+        self._groups_sharing_offload_pool = tuple(
             group_idx
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if group.host_resident in offload_pool_kinds
@@ -2091,16 +2091,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
-            for group_idx, group_blocks in enumerate(blocks.blocks):
-                if group_idx not in self._groups_sharing_offload_pool:
-                    continue
+            group_ids = self._groups_sharing_offload_pool
+            for group_idx, group_blocks in zip(
+                group_ids, blocks.get_block_ids(group_ids=group_ids), strict=True
+            ):
                 num_prefix_blocks = self._num_prefix_blocks(
                     group_idx, num_locally_computed_tokens
                 )
                 self._current_batch_write_candidate_block_ids.update(
-                    block.block_id
-                    for block in group_blocks[num_prefix_blocks:]
-                    if block.block_id != 0
+                    bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                 )
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
@@ -2111,6 +2110,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # already saw as HIT, so both must sit inside the same region.
 
         sync_load = request.request_id in self._current_batch_sync_loads
+        block_ids = blocks.get_block_ids()
+        unhashed = None if sync_load else blocks.get_unhashed_block_mask()
 
         num_cached_tokens = num_locally_computed_tokens + num_external_tokens
         partial_tail_boundary = req_status.partial_tail_boundary
@@ -2127,7 +2128,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
-            group_blocks = blocks.blocks[group_config.group_idx]
+            group_blocks = block_ids[group_config.group_idx]
             tokens_per_block = group_config.tokens_per_block
             tokens_per_chunk = group_config.tokens_per_chunk
             num_gpu_blocks = cdiv(num_cached_tokens, tokens_per_block)
@@ -2143,9 +2144,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             load_start_gpu_block_idx = num_gpu_blocks
             for i in range(first_fresh_gpu_block_idx, num_gpu_blocks):
-                block = group_blocks[i]
                 # Sync-load blocks are hashed at allocation: match by position.
-                if not block.is_null and (sync_load or block.block_hash is None):
+                if group_blocks[i] and (
+                    unhashed is None or unhashed[group_config.group_idx][i]
+                ):
                     load_start_gpu_block_idx = i
                     break
 
@@ -2199,10 +2201,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         )
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
-            dst_block_ids.extend(
-                block.block_id
-                for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
-            )
+            dst_block_ids.extend(group_blocks[load_start_gpu_block_idx:num_gpu_blocks])
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 

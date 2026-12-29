@@ -1455,14 +1455,14 @@ def test_truncate_computed_blocks_preserves_sparse_prefix_positions():
     )
     blocks, num_computed, _ = manager.get_computed_blocks(consumer)
     assert num_computed == 6
-    assert [len(group) for group in blocks.blocks] == [3, 2]
-    assert blocks.blocks[1][0].is_null
+    assert [len(group) for group in blocks.get_block_ids()] == [3, 2]
+    assert blocks.get_block_ids()[1][0] == 0
 
     truncated = manager.truncate_computed_blocks(blocks, 4)
 
-    assert [len(group) for group in truncated.blocks] == [2, 1]
-    assert truncated.blocks[1][0].is_null
-    assert [len(group) for group in blocks.blocks] == [3, 2]
+    assert [len(group) for group in truncated.get_block_ids()] == [2, 1]
+    assert truncated.get_block_ids()[1][0] == 0
+    assert [len(group) for group in blocks.get_block_ids()] == [3, 2]
 
 
 def test_truncate_computed_blocks_allows_short_mamba_group_only():
