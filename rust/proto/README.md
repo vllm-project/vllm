@@ -113,6 +113,6 @@ iterations before the engine goes idle therefore arrive after it resumes.
 
 A subscriber that falls more than 1024 messages behind loses the messages it
 has not read: its stream skips them and starts again from the current idle
-state, as a new one does. Under
-`VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`, a failed engine leaves its streams open and
-silent; the `liveness` health service reports the failure.
+state, as a new one does. With `--keep-alive-on-engine-death`, a frontend that
+outlives a failed engine leaves that engine's streams open and silent; the
+`liveness` health service reports the failure.
