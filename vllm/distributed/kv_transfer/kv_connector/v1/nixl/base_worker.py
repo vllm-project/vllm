@@ -375,6 +375,14 @@ class NixlBaseConnectorWorker:
             group_size, remote_group_size = (
                 (1, remote_dcp) if receiving else (dcp_size, 1)
             )
+            # The handshake is planned on the DCP-sharded layout: a cache
+            # paired otherwise takes its copies from ranks in it, and refuses
+            # to need others.
+            handshaked = (
+                set(topo.handshake_target_ranks(remote_tp_size, remote_dcp_size))
+                if (dcp_size, remote_dcp) != (topo.dcp_size, remote_dcp_size)
+                else None
+            )
             pairs_by_group = pair_shards(
                 views,
                 tp_size // group_size,
@@ -382,6 +390,7 @@ class NixlBaseConnectorWorker:
                 remote_views,
                 remote_tp_size // remote_group_size,
                 receiving=receiving,
+                prefer=handshaked or (),
             )
             # DCP: of a paired group, the ranks that hold blocks of a request
             # in common with this rank.
@@ -391,11 +400,8 @@ class NixlBaseConnectorWorker:
                 if rank // remote_group_size in pairs_by_group
                 and topo.shares_blocks(rank, remote_dcp)
             }
-            # The handshake is planned on the DCP-sharded layout: a cache
-            # paired otherwise may need a rank outside it.
-            if (dcp_size, remote_dcp) != (topo.dcp_size, remote_dcp_size) and (
-                missing := set(pairs_by_rank)
-                - set(topo.handshake_target_ranks(remote_tp_size, remote_dcp_size))
+            if handshaked is not None and (
+                missing := pairs_by_rank.keys() - handshaked
             ):
                 raise NotImplementedError(
                     f"{name!r} moves with remote ranks {sorted(missing)}, which "
