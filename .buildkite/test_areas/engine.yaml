@@ -148,22 +148,25 @@ steps:
       source_file_dependencies:
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H200) GLM5Next PCP with KDA and MTP"
+- label: ":nvidia: (4xH200) GLM-5.3-Flash PCP"
   key: glm5next-pcp-e2e
-  optional: true
   device: h200
-  num_devices: 8
-  timeout_in_minutes: 90
+  num_devices: 4
+  timeout_in_minutes: 60
   automatic_shard: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
     - tests/v1/e2e/general/test_glm5next_pcp.py
+    - tests/models/glm5next/test_pcp.py
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/models/config.py
     - vllm/models/glm5next/
     - vllm/v1/attention/ops/pcp.py
+    - vllm/v1/attention/backends/gdn_attn.py
     - vllm/v1/attention/backends/mla/indexer.py
     - vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py
-    - vllm/v1/worker/gpu/cudagraph_utils.py
-    - vllm/v1/worker/gpu/spec_decode/
+    - vllm/v1/worker/gpu/model_runner.py
     - vllm/v1/worker/gpu/pcp_manager.py
     - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
   commands:
