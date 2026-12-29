@@ -38,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     expand_block_ids,
     get_current_attn_backends,
     pair_shards,
+    reject_mixed_dcp_sizes,
     serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
 )
@@ -61,6 +62,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
     resolve_worker_config,
     supports_sleep_mode,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config_report import (
+    startup_report,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     LeaseHeartbeat,
@@ -867,6 +871,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config: "KVCacheConfig",
     ):
         assert vllm_config.kv_transfer_config is not None
+        reject_mixed_dcp_sizes(vllm_config)
         self.connector_config = resolve_connector_config(vllm_config.kv_transfer_config)
         if self.connector_config.layerwise:
             _validate_layerwise_config(vllm_config, role, kv_cache_config)
@@ -1744,7 +1749,7 @@ class MooncakeConnectorWorker:
             cfg.mooncake_protocol,
         )
         logger.info("The Mooncake connector is using %s.", cfg.transfer_engine)
-        self.transfer_backend: TransferBackend = create_transfer_backend(
+        backend = create_transfer_backend(
             cfg.transfer_engine,
             engine_cls=engine_cls,
             hostname=self.hostname,
@@ -1752,7 +1757,29 @@ class MooncakeConnectorWorker:
             device_name=cfg.device_name,
             transfer_timeout_s=cfg.transfer_timeout_s,
             overrides=tent_overrides,
+            protocol_explicit=cfg.protocol_explicit,
         )
+        self.tp_rank = get_tensor_model_parallel_rank()
+        self.pp_rank = get_pp_group().rank_in_group
+        failure = startup_report(
+            backend,
+            cfg,
+            vllm_config=vllm_config,
+            engine_id=engine_id,
+            peermem_env=self._peermem_env_observation,
+            tp_rank=self.tp_rank,
+            pp_rank=self.pp_rank,
+            pcp_rank=self.pcp_rank,
+        )
+        if failure:
+            try:
+                backend.shutdown()
+            except Exception:
+                logger.warning("Failed to shut down rejected Mooncake backend")
+            finally:
+                del backend
+            raise RuntimeError(failure)
+        self.transfer_backend: TransferBackend = backend
         self.rpc_port = self.transfer_backend.rpc_port
 
         logger.debug(
@@ -1777,7 +1804,6 @@ class MooncakeConnectorWorker:
         self._pending_bootstrap_queries: dict[str, asyncio.Event] = {}
         self.side_channel_port: int = 0  # we will bind it in register_kv_caches()
         self.engine_id: EngineId = engine_id
-        self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.seen_base_addresses: list[int] = []
         self._kv_data_lens: list[int] = []
@@ -1792,7 +1818,6 @@ class MooncakeConnectorWorker:
         dp_local_rank = parallel_config.data_parallel_rank_local
         self.dp_rank = dp_local_rank if parallel_config.local_engines_only else dp_rank
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        self.pp_rank = get_pp_group().rank_in_group
 
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
