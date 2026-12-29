@@ -6,15 +6,24 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.4: a GLM-5 series MoE with a looped middle block (26 prelude, 28 looped twice, 24 coda layers), DSA sparse attention, a vision encoder and an MTP head; MXFP8 weights by default."
   date_added: 2026-12-22
-  date_updated: 2026-12-23
+  date_updated: 2026-12-24
   tasks:
     - multimodal
   related_recipes:
     - "zai-org/GLM-5.3"
   default_hardware: gb300
+  # Hopper has no native MXFP8 kernels; serve the block-FP8 checkpoint there.
+  default_variant:
+    hopper: fp8
+    m890: mxfp4
+    810e: int8
   hardware:
     gb300: verified
+    gb200: verified
+    h200: verified
     mi350x: verified
+    m890: supported
+    810e: supported
 
 model:
   model_id: "zai-org/GLM-5.4"
@@ -47,6 +56,9 @@ features:
     args:
       - "--reasoning-parser"
       - "glm47"
+    hardware_overrides:
+      ppu:
+        args: ["--reasoning-parser", "glm45"]
   spec_decoding:
     description: "Speculative decoding: pick the native MTP head or the external DFlash2 drafter."
     default_mode: mtp
@@ -58,23 +70,44 @@ features:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
         hardware_overrides:
+          # Two GB200 trays run out of memory for the KV cache with MTP at the
+          # default --max-num-seqs (CUDA graphs alone take 41 GiB per GPU).
+          gb200:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":3}'
+              - "--max-num-seqs"
+              - "16"
           amd:
             # The ROCm MTP head has no get_top_tokens() yet; local argmax
             # reduction is a no-op at TP1 (DP8 + EP8) anyway.
             args:
               - "--speculative-config"
               - '{"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":false}'
+          ppu:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
       dflash:
         label: "DFlash2"
-        description: "External DFlash2 drafter (Inferact/GLM-5.4-DFlash2-NVFP4) with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
+        variants: [default, nvfp4]
+        description: "External DFlash2 drafter (Inferact/GLM-5.4-DFlash2) with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
         args:
           - "--speculative-config"
-          - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2-NVFP4","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+          - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
         hardware_overrides:
+          # One GB200 tray (NVFP4, TP4) runs out of memory for the KV cache with
+          # DFlash2 at the default --max-num-seqs, as MTP does on two trays.
+          gb200:
+            args:
+              - "--speculative-config"
+              - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+              - "--max-num-seqs"
+              - "16"
           amd:
             args:
               - "--speculative-config"
-              - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2-NVFP4","num_speculative_tokens":7,"draft_tensor_parallel_size":1,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+              - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":7,"draft_tensor_parallel_size":1,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
   text_only:
     description: "Skip the vision encoder for text-only workloads; frees its memory for KV cache."
     args:
@@ -89,12 +122,96 @@ variants:
     precision: mxfp8
     supported_hardware:
       - gb300
+      - gb200
       - b300
+      - h200
       - mi350x
       - mi355x
     # 780 GB of MXFP8 weights (1x32 blocks, UE8M0 scales) x 1.2.
     vram_minimum_gb: 936
-    description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, or AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels."
+    description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels, or H200 with Humming MXFP8 W8A16 kernels (the FP8 checkpoint is faster there)."
+    hardware_overrides:
+      hopper:
+        # H200 has no native MXFP8 path: removing weight_block_size routes
+        # the checkpoint through the ModelOpt MXFP8 loader, and Humming runs
+        # the MXFP8 weights as W8A16 on Hopper. Keep the checkpoint's BF16
+        # exclusions as compact wildcards.
+        extra_args:
+          - "--hf-overrides"
+          - '{"quantization_config":{"quant_method":"mxfp8","activation_scheme":"dynamic","fmt":"e4m3","scale_fmt":"ue8m0","modules_to_not_convert":["lm_head","*embed_tokens*","*norm*","*weights_proj*","*mlp.gate*","*eh_proj*","*loop_damp_gates*","*visual*"]}}'
+          - "--linear-backend"
+          - "humming"
+          - "--moe-backend"
+          - "humming"
+  fp8:
+    precision: fp8
+    model_id: "zai-org/GLM-5.4-FP8"
+    supported_hardware:
+      - "arch:sm90"
+    # 757 GB of block-FP8 weights (128x128 blocks, FP32 scales) x 1.2.
+    vram_minimum_gb: 908
+    description: "Block-FP8 checkpoint (E4M3 weights, one FP32 scale per 128x128 block) for Hopper, served with DeepGEMM linear and Triton W8A8 MoE kernels."
+    hardware_overrides:
+      hopper:
+        # A cold start loads 757 GB and JIT-compiles the DeepGEMM kernels,
+        # which outlasts the default 600 s engine-ready timeout.
+        extra_env:
+          VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+  nvfp4:
+    precision: nvfp4
+    model_id: "Inferact/GLM-5.4-NVFP4"
+    supported_hardware:
+      - "arch:sm100"
+      - "arch:sm103"
+    # 441 GB: NVFP4 routed experts, every other weight as in the MXFP8
+    # checkpoint; x 1.2.
+    vram_minimum_gb: 529
+    description: "Routed experts of the 75 MoE layers in NVFP4 (GPTQ-calibrated against the MXFP8 checkpoint), every other weight MXFP8 as in zai-org/GLM-5.4. 441 GB instead of 780 GB; Blackwell (SM100) only."
+  mxfp4:
+    model_id: "Inferact/GLM-5.4-MXFP4-FP8"
+    precision: mxfp4
+    label: "MXFP4-FP8"
+    description: "MXFP4 routed experts and FP8 dense projections for text generation on Zhenwu M890."
+    supported_hardware: [m890]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    # 412.498 GB of safetensors × 1.2.
+    vram_minimum_gb: 495
+    extra_env:
+      CUDA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+    extra_args: ["--safetensors-load-strategy", "lazy"]
+    hardware_overrides: &ppu_runtime
+      ppu:
+        docker_image: "vllm/vllm-ppu:glm54"
+        docker_entrypoint: "/opt/vllm/.venv/bin/vllm"
+        docker_serve_command: "serve"
+        install:
+          pip: false
+          docker:
+            note: "This PPU image bundles vLLM 0.36.0rc1.dev466+g6404946911 with the GLM Loop build of vLLM-SAIL."
+  int8:
+    model_id: "Inferact/GLM-5.4-INT8"
+    precision: int8
+    description: "W8A8 with per-channel INT8 weights and dynamic per-token activations on Zhenwu 810E."
+    supported_hardware: [810e]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    # 757.563 GB of safetensors × 1.2.
+    vram_minimum_gb: 910
+    extra_env:
+      CUDA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    extra_args:
+      - "--max-model-len"
+      - "auto"
+      - "--max-num-batched-tokens"
+      - "4096"
+      - "--safetensors-load-strategy"
+      - "prefetch"
+      - "--safetensors-prefetch-num-threads"
+      - "1"
+      - "--gpu-memory-utilization"
+      - "0.90"
+    hardware_overrides: *ppu_runtime
 
 compatible_strategies:
   - single_node_tp
@@ -102,6 +219,12 @@ compatible_strategies:
   - multi_node_tp
   - multi_node_dep
   - pd_cluster
+
+strategy_hardware:
+  single_node_dep: { 810e: unsupported }
+  multi_node_tp: { ppu: unsupported }
+  multi_node_dep: { ppu: unsupported }
+  pd_cluster: { ppu: unsupported }
 
 hardware_overrides:
   blackwell:
@@ -114,6 +237,11 @@ hardware_overrides:
       - "nvfp4_ds_mla"
       - "--kernel-config"
       - '{"sparse_indexer_topk_backend":"flashinfer_gvr2"}'
+  gb200:
+    # Two trays (TP8). Loading the weights and compiling the kernels outlasts
+    # the default 600 s engine-ready timeout.
+    extra_env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
   amd:
     # AITER selects the MXFP8 MoE and linear kernels; without it the MoE
     # falls back to the native Triton MXFP8 experts. FP8 KV cache on AITER's
@@ -125,8 +253,45 @@ hardware_overrides:
       - "ROCM_AITER_MLA_SPARSE"
       - "--kv-cache-dtype"
       - "fp8"
+  ppu:
+    extra_env:
+      OMP_NUM_THREADS: "2"
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+    extra_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--dtype"
+      - "bfloat16"
+      - "--kv-cache-dtype"
+      - "bfloat16"
+      - "--max-num-seqs"
+      - "64"
+      - "--attention-config"
+      - '{"sparse_mla_shard_q":false,"sparse_mla_force_mqa":true}'
 
-strategy_overrides: {}
+strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      m890:
+        extra_args: ["--max-model-len", "65536", "--max-num-batched-tokens", "4096"]
+  single_node_dep:
+    hardware_overrides:
+      m890:
+        # Keep the scheduler budget within the DeepEP buffer on each rank.
+        extra_env:
+          VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: "256"
+        extra_args:
+          - "--max-model-len"
+          - "auto"
+          - "--max-num-batched-tokens"
+          - "256"
+          - "--all2all-backend"
+          - "deepep_low_latency"
+          - "--distributed-timeout-seconds"
+          - "3600"
+          - "--cpu-distributed-timeout-seconds"
+          - "3600"
 
 # The GB300 AgentX layouts: a TP decode runs the specialized decode
 # (no EP), a DEP decode the stock decode. Prefill instances are one tray each,
@@ -274,6 +439,68 @@ presets:
         json_args: *pd_decode_kv
     runbook: *pd_runbook
 
+  m890_tp8:
+    label: "TP8 + MTP2"
+    hardware: m890
+    strategy: single_node_tp
+    variants: [mxfp4]
+    default: true
+    description: "Generate with two draft tokens and a 65,536-token context on eight M890 PPUs."
+    source: &m890_source
+      href: "https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8"
+      key: "TP8 with MTP2"
+      revision: "2c3a081fb2d8281bbb5549aa27c7a7d2fca0de70"
+    select: { features: { spec_decoding: mtp } }
+  m890_prefill:
+    label: "TP4 prefill"
+    hardware: m890
+    strategy: single_node_tp
+    variants: [mxfp4]
+    description: "Use four M890 PPUs without speculative decoding and size the context from available memory."
+    source:
+      <<: *m890_source
+      key: "TP4 prefill"
+    tp: 4
+    select: { features: { spec_decoding: false } }
+    env: { CUDA_VISIBLE_DEVICES: "0,1,2,3" }
+    args: ["--max-model-len", "auto"]
+  m890_dep8:
+    label: "DP8 + EP8 + MTP2"
+    hardware: m890
+    strategy: single_node_dep
+    variants: [mxfp4]
+    default: true
+    tp: 1
+    dp: 8
+    description: "Serve concurrent requests with one attention worker per M890 PPU and shared experts."
+    source:
+      <<: *m890_source
+      key: "DP8 + EP8 with MTP2"
+    select: { features: { spec_decoding: mtp } }
+  810e_tp16:
+    label: "TP16 + MTP2"
+    hardware: 810e
+    strategy: single_node_tp
+    variants: [int8]
+    default: true
+    description: "Generate with two draft tokens and 90% memory utilization on sixteen 810E PPUs."
+    source: &int8_source
+      href: "https://huggingface.co/Inferact/GLM-5.4-INT8"
+      key: "TP16 with MTP2"
+      revision: "2a5daae5894cf8d58817987e9b59aee5242c03b2"
+    select: { features: { spec_decoding: mtp } }
+  810e_prefill:
+    label: "TP16 prefill"
+    hardware: 810e
+    strategy: single_node_tp
+    variants: [int8]
+    description: "Disable speculative decoding and reserve 95% of device memory for the engine."
+    source:
+      <<: *int8_source
+      key: "TP16 prefill"
+    select: { features: { spec_decoding: false } }
+    args: ["--gpu-memory-utilization", "0.95"]
+
 guide: |
   ## Overview
 
@@ -285,9 +512,15 @@ guide: |
   kernels; on AMD Instinct MI350X / MI355X it is FP8 on AITER's sparse MLA
   (`ROCM_AITER_MLA_SPARSE`).
 
-  The default checkpoint is **MXFP8**, which runs on Blackwell and on AMD Instinct MI350X /
-  MI355X (gfx950). One 4-GPU GB300 tray (TP4) holds the weights with room for KV cache; an
-  8-GPU B300 node runs TP8; an 8-GPU MI350X node runs DP8 + EP8.
+  The default checkpoint is **MXFP8**, which runs on Blackwell and on AMD Instinct
+  MI350X / MI355X (gfx950). On Hopper the recipe defaults to the block-FP8 checkpoint
+  [`zai-org/GLM-5.4-FP8`](https://huggingface.co/zai-org/GLM-5.4-FP8); the MXFP8
+  checkpoint also runs there through the ModelOpt MXFP8 loader and Humming W8A16
+  kernels, but more slowly. On Blackwell the **NVFP4** checkpoint
+  [`Inferact/GLM-5.4-NVFP4`](https://huggingface.co/Inferact/GLM-5.4-NVFP4) is a smaller
+  alternative (see below). One 4-GPU GB300 tray (TP4) holds the weights with room for
+  KV cache; an 8-GPU B300 node runs TP8; two GB200 trays run TP8; an 8-GPU MI350X node
+  runs DP8 + EP8; an 8-GPU H200 node runs TP8 with BF16 KV cache.
 
   A TP engine without expert parallelism decodes on GLM-5.4's specialized decode kernels;
   with data or expert parallelism the stock decode runs. On GB300 the presets cover the
@@ -297,10 +530,27 @@ guide: |
   ## Prerequisites
 
   - The `vllm/vllm-openai:glm54` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
-    no vLLM release supports GLM-5.4 yet.
-  - **GPU:** Blackwell or AMD Instinct MI350X / MI355X. One 4-GPU GB300 tray (288 GB
-    each), one 8-GPU B300 node or one 8-GPU MI350X / MI355X node for the 780 GB of MXFP8
+    no vLLM release supports GLM-5.4 yet. The FP8 and NVFP4 checkpoints need the NVIDIA
+    image built from vLLM `0.17.2rc1.dev11545+gd523fb57c` (2026-12-24) or later; run
+    `docker pull` again if yours is older.
+  - **GPU:** Blackwell, AMD Instinct MI350X / MI355X, or 8× H200 (141 GB each). One
+    4-GPU GB300 tray (288 GB each), two GB200 trays (4 × 192 GB each), one 8-GPU B300
+    node, one 8-GPU MI350X / MI355X node, or one 8-GPU H200 node for the 780 GB of MXFP8
     weights.
+
+  ## NVIDIA GB200
+
+  One GB200 tray (768 GB) cannot hold the 780 GB of MXFP8 weights, so the recipe runs TP8
+  over two trays, on the specialized decode kernels. The NVFP4 checkpoint fits one tray
+  (TP4; see below).
+
+  - The KV cache holds about 1.68M NVFP4 tokens, about 1.6 concurrent 1M-token contexts.
+  - Loading and compiling take about 24 minutes, so the recipe raises
+    `VLLM_ENGINE_READY_TIMEOUT_S` to 3600.
+  - With MTP the recipe caps `--max-num-seqs` at 16; at the default, startup runs out of
+    memory for the KV cache. DFlash2 is not verified on GB200.
+  - Outside Docker (e.g. Slurm with enroot), pass `--numa-bind` if workers fail with
+    `Executable was changed during NUMA binding context`.
 
   ## AMD Instinct MI350X / MI355X
 
@@ -325,12 +575,96 @@ guide: |
   - Each DP rank holds about 2.0M KV tokens (FP8) at the default
     `--gpu-memory-utilization`, about 1.9 concurrent 1M-token contexts.
 
+  ## NVFP4 checkpoint (Blackwell)
+
+  [`Inferact/GLM-5.4-NVFP4`](https://huggingface.co/Inferact/GLM-5.4-NVFP4) stores the
+  routed experts of the 75 MoE layers in NVFP4 (FP4 weights, one E4M3 scale per 16
+  values, GPTQ-calibrated against the MXFP8 checkpoint) and keeps every other weight
+  exactly as in `zai-org/GLM-5.4`: 441 GB instead of 780 GB, which leaves more HBM for
+  KV cache. It needs Blackwell (SM100) and a current `glm54` image, and serves with the
+  same flags as the MXFP8 checkpoint, MTP and DFlash2 included: select the NVFP4 variant
+  above.
+
+  Verified on one GB300 tray (TP4, with DFlash2) and on one GB200 tray (TP4), where the
+  KV cache holds about 1.6M NVFP4 tokens. On GSM8K (1,319 questions, 512 output tokens)
+  it scores 93.3% (93.6% with MTP, mean acceptance length 3.4), against 94.5% for the
+  MXFP8 checkpoint on two GB200 trays.
+
+  ## NVIDIA H200
+
+  Verified on 8× H200 (TP8) with both checkpoints. The recipe serves the **FP8**
+  checkpoint (`zai-org/GLM-5.4-FP8`, 128x128 weight blocks) by default on Hopper: vLLM
+  picks DeepGEMM for the linear layers and Triton W8A8 for the MoE, so no backend flags
+  are needed. The 8-GPU node holds about 335K BF16-KV tokens. A cold start loads 757 GB and JIT-compiles the DeepGEMM kernels, so the
+  override raises `VLLM_ENGINE_READY_TIMEOUT_S` above the 600 s default; later starts
+  reuse the kernel cache. MTP works on this checkpoint (mean acceptance length 3.3 of 4
+  on GSM8K).
+
+  The **MXFP8** checkpoint also runs on H200, at lower throughput. Hopper has no native
+  MXFP8 kernels, so its override routes the checkpoint through vLLM's ModelOpt MXFP8
+  loader by removing `weight_block_size` with `--hf-overrides` while keeping the
+  checkpoint's BF16 exclusions as compact wildcard patterns. Humming's MXFP8 W8A16
+  linear and MoE kernels (`--linear-backend humming --moe-backend humming`) then serve
+  the weights without requantizing them, leaving about 300K BF16-KV tokens.
+
+  Measured on 8× H200 (TP8), random 1K-in / 1K-out at 64 concurrent requests: the FP8
+  checkpoint produces 1,386 output tok/s (44.5 ms median TPOT) and MXFP8 with Humming
+  1,215 tok/s (50.8 ms). Both reach 98.5% on the first 200 GSM8K questions.
+
+  **FP8 KV cache on H200.** Add `--attention-backend FLASHMLA_SPARSE --kv-cache-dtype
+  fp8_ds_mla` to store the KV cache in FP8. Name the backend: `--kv-cache-dtype fp8`
+  alone selects the SM100-only `FLASHINFER_MLA_SPARSE` backend and fails at startup. With
+  the FP8 checkpoint on 8× H200, FP8 KV trades prefill speed for capacity:
+
+  | | BF16 KV (default) | FP8 KV |
+  |---|---|---|
+  | KV cache | 335K tokens | 568K tokens |
+  | 1K/1K median TPOT, 1 / 8 requests | 17.0 / 23.0 ms | 14.2 / 20.9 ms |
+  | 1K/1K output throughput, 64 requests | 1,386 tok/s | 1,197 tok/s |
+  | Mean TTFT, 1K input at 8 / 64 requests | 0.70 / 1.75 s | 1.21 / 3.76 s |
+  | 8K-input output throughput, 8 requests | 175 tok/s | 137 tok/s |
+  | GSM8K (200) / 173K-token needle | 98.5% / 3 of 3 | 98.0% / 3 of 3 |
+
+  With the MXFP8 checkpoint, FP8 KV holds 524K tokens instead of 301K, with the same
+  trade-off. Use FP8 KV for long contexts, many concurrent long requests, or
+  latency-bound low-concurrency decode. Keep BF16 KV for prefill-heavy or
+  high-throughput serving.
+
+  ## Zhenwu PPUs
+
+  Use `vllm/vllm-ppu:glm54`, which includes the GLM Loop plugin. Allow 384.18 GiB
+  for MXFP4-FP8 or 705.55 GiB for INT8 in the Hugging Face cache.
+
+  These single-node, text-only presets use the Python frontend, BF16 compute and
+  KV cache, and sparse MQA. For generation, the MTP head drafts two tokens and
+  reuses the sparse index across both steps.
+
+  | Checkpoint | PPU memory per device | Generation | Prefill only |
+  | --- | --- | --- | --- |
+  | [MXFP4-FP8](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8) | M890, 144 GiB | TP8, 65,536 tokens | TP4, MTP off |
+  | [INT8](https://huggingface.co/Inferact/GLM-5.4-INT8) | 810E, 96 GiB | TP16, 90% memory utilization | TP16, 95% memory utilization, MTP off |
+
+  For concurrent requests on eight M890 PPUs, DP8 + EP8 shares the experts across
+  workers. Each worker uses a 256-token scheduling budget to match the DeepEP
+  low-latency buffer.
+
+  Only the M890 TP8 configuration sets a fixed context limit. The other PPU
+  configurations size it from available memory. Check `max_model_len` in
+  `/v1/models` before sending long requests.
+
+  In the client example, replace `zai-org/GLM-5.4` with the Inferact checkpoint ID
+  returned by `/v1/models`. For M890 DP8 + EP8, port 8000 reaches vLLM Router.
+  Use port 8100 to query the engine directly on the same host.
+
   ## Reasoning modes
 
   Thinking is always on. The chat template takes a `reasoning_effort` of `low`, `high` or
   `max` (the default) through `chat_template_kwargs` or the top-level OpenAI field.
 
   ## Client usage
+
+  For the default checkpoint; the other variants serve under their own model ids, as
+  listed by `/v1/models`.
 
   ```python
   from openai import OpenAI
@@ -349,3 +683,7 @@ guide: |
   ## References
 
   - [Model card](https://huggingface.co/zai-org/GLM-5.4)
+  - [FP8 checkpoint](https://huggingface.co/zai-org/GLM-5.4-FP8)
+  - [NVFP4 checkpoint](https://huggingface.co/Inferact/GLM-5.4-NVFP4)
+  - [Inferact MXFP4-FP8 on Zhenwu M890](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8)
+  - [Inferact INT8 on Zhenwu 810E](https://huggingface.co/Inferact/GLM-5.4-INT8)
