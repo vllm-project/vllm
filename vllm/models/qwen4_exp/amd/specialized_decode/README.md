@@ -64,9 +64,9 @@ from uniform (128 rows of natural text: ~300 distinct experts a layer, up to
 
 ### Supported
 
-- TP1 on dedicated, unpartitioned MI355X GPUs (256 CUs) or MI350P (128 CUs),
-  one CTA per CU, Model Runner V2, FULL CUDA graphs for decode (PIECEWISE
-  steps run vLLM's forward);
+- TP1 on a dedicated MI355X (256 CUs) or MI350P (128 CUs), one CTA per CU,
+  Model Runner V2, FULL CUDA graphs for decode (PIECEWISE steps run vLLM's
+  forward);
 - pure decode of 1-64 rows (MI350P: 1-128) (graph padding rows are inert:
   their GDN state slot is the null block);
 - the checkpoint's shapes (`wide/layout.py`, `SHAPES`) and formats: online
@@ -89,9 +89,8 @@ connectors, routed-expert capture, speculative decoding, sleep mode, CPU
 weight offload, weight updates, other GDN cache dtypes,
 an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
 (`VLLM_BATCH_INVARIANT=1`), other model shapes, no capture size in 1-64
-(MI350P: 1-128), a platform other than unpartitioned
-MI355X or MI350P); the loaded model (every layer's modules, quantization methods,
-weight layouts and shapes); the GDN caches at every bind (dtypes, shapes,
+(MI350P: 1-128), a GPU other than gfx950 with 128 or 256 CUs); the loaded
+model (every layer's modules, quantization methods, weight layouts and shapes); the GDN caches at every bind (dtypes, shapes,
 dense slots). The TP ranks agree on every stage.
 
 ### Numerics

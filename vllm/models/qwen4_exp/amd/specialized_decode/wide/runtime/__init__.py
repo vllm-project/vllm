@@ -194,12 +194,12 @@ def platform_reasons(tp: int) -> list[str]:
 
     if get_cdna_version() != 4:
         return ["this GPU (gfx950 / MI355X or MI350P only)"]
-    # every CTA of a launch must be resident, one a CU: a partitioned GPU
-    # deadlocks
+    # a launch keeps one CTA resident on each CU of its grid: with fewer CUs its
+    # barriers would never complete
     cus = L.device_cus()
     if cus not in L.GRIDS:
         grids = " or ".join(str(n) for n in L.GRIDS)
-        return [f"{cus} CUs (a partitioned GPU; the kernels need {grids})"]
+        return [f"{cus} CUs (the kernels need {grids})"]
     if cus < 256 and tp != 1:
         return [f"TP{tp} on {cus} CUs (TP1 only below 256 CUs)"]
     return []
