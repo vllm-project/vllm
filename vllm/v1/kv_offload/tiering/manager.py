@@ -1257,14 +1257,19 @@ class TieringOffloadingManager(OffloadingManager):
             readable=len(state.commit_pins) == len(wanted),
         )
 
-    def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
-        """Pin the plan's `keys` that are readable and not pinned yet."""
+    def _pin_readable(
+        self, state: RequestState, keys: Collection[OffloadKey]
+    ) -> list[OffloadKey]:
+        """Pin the plan's `keys` that are readable and not pinned yet.
+
+        Returns the keys pinned by this call.
+        """
         req_context = state.req_context
         candidates = [
             key for key in dict.fromkeys(keys) if key not in state.commit_pins
         ]
         if not candidates:
-            return
+            return []
         to_pin = [
             key
             for key, result in zip(
@@ -1273,10 +1278,11 @@ class TieringOffloadingManager(OffloadingManager):
             if result is LookupResult.HIT
         ]
         if not to_pin:
-            return
+            return []
         # Internal housekeeping; prepare_load records the request access.
         self.primary_tier.prepare_read(to_pin, req_context)
         state.commit_pins.update(to_pin)
+        return to_pin
 
     def _unpin(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Release the plan's commit pins on `keys`; a load's own pins are
@@ -1341,7 +1347,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> tuple[list[OffloadKey], np.ndarray] | None:
         """Allocate primary tier slots for promotion, after pinning the
         readable keys of the plans it serves so the allocation cannot evict
-        them. If the allocation fails, those plans keep no pins."""
+        them. If the allocation fails, undo the pins this call took."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
         # A job submitted for a plan since replaced leaves the new plan's pins.
         plans = self._plans_awaiting_promotion(req_context.req_id, offload_keys)
@@ -1352,16 +1358,19 @@ class TieringOffloadingManager(OffloadingManager):
             if not plans:
                 return None
             req_context = plans[0].req_context
+        pinned: list[tuple[RequestState, list[OffloadKey]]] = []
         for state in plans:
-            self._pin_readable(state, list(state.plan_sources))
+            newly_pinned = self._pin_readable(state, list(state.plan_sources))
+            if newly_pinned:
+                pinned.append((state, newly_pinned))
         primary_write_result = self.primary_tier.prepare_write(
             offload_keys, positions, req_context
         )
 
         if primary_write_result is None:
             # Primary tier is full
-            for state in plans:
-                self._unpin(state, list(state.commit_pins))
+            for state, keys in pinned:
+                self._unpin(state, keys)
             self._metrics.on_promotion_allocation_failure()
             return None
 

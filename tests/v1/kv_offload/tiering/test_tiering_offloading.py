@@ -1658,6 +1658,41 @@ class TestTieringOffloadingManager:
             finish.assert_called_once_with(_CTX)
         self.manager.on_request_finished(waiter)
 
+    @pytest.mark.parametrize("resolution", ["complete", "reset"])
+    def test_on_request_finished_honors_exclude_tier_idx_while_store_pending(
+        self, manager_setup, resolution
+    ):
+        [key] = to_keys([1])
+        trigger = StoreTrigger.ON_COMPUTE
+        self._start_request(_CTX)
+        assert self.manager.prepare_store([key], [16], _CTX, trigger=trigger)
+
+        with (
+            patch.object(
+                self.secondary_tier1,
+                "on_request_finished",
+                wraps=self.secondary_tier1.on_request_finished,
+            ) as tier0_finish,
+            patch.object(
+                self.secondary_tier2,
+                "on_request_finished",
+                wraps=self.secondary_tier2.on_request_finished,
+            ) as tier1_finish,
+        ):
+            self.manager.on_request_finished(_CTX, exclude_tier_idx=0)
+            tier0_finish.assert_not_called()
+            tier1_finish.assert_not_called()
+
+            if resolution == "complete":
+                self.manager.complete_store([key], [16], _CTX, trigger=trigger)
+                self._simulate_on_schedule_end()
+            else:
+                self.manager.reset_cache()
+
+            tier0_finish.assert_not_called()
+            tier1_finish.assert_called_once_with(_CTX)
+            assert _CTX.req_id not in self.manager._req_state
+
     @pytest.mark.parametrize("submitted", [False, True])
     def test_finished_request_drops_promotion_of_pinned_key(
         self, manager_setup, monkeypatch, submitted
@@ -2798,6 +2833,45 @@ class TestTieringOffloadingManager:
         # The next step reads the failed claim back.
         self._simulate_on_schedule_end()
         assert _CTX.req_id in self.manager._promotion_failed_requests
+
+    def test_failed_shared_promotion_claim_keeps_existing_commit_pins(
+        self, manager_setup, monkeypatch
+    ):
+        """When a finished source's promotion fails to allocate, a waiting
+        plan keeps the commit pins it already held."""
+        readable, promo = to_keys([1, 2])
+        source = ReqContext(req_id="source")
+        waiter = ReqContext(req_id="waiter")
+        writer = ReqContext(req_id="writer")
+        for ctx in (source, waiter, writer):
+            self._start_request(ctx)
+        self._write_primary([readable], writer)
+        self.secondary_tier1.chunks[promo] = True
+
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+
+        # Source queues the promotion; waiter commits [readable, promo] and
+        # pins readable before the promotion materializes.
+        self._commit_promotion([promo], source)
+        waiting = self.manager.commit_hits([readable, promo], [16, 32], waiter)
+        assert waiting is not None and not waiting.readable
+        assert self.manager._req_state[waiter.req_id].commit_pins == {readable}
+
+        self.manager.on_request_finished(source)
+        self._simulate_on_schedule_end()
+        [job] = held_jobs
+
+        # Fill the remaining 4 primary slots so the promotion claim fails.
+        assert self.primary_tier.prepare_write(to_keys([10, 11, 12, 13]), {}, writer)
+        assert not job.materialize()
+
+        # Waiter's pre-existing pin must survive and block eviction.
+        assert self.manager._req_state[waiter.req_id].commit_pins == {readable}
+        chunk = self.primary_tier._policy.get(readable)
+        assert chunk is not None and chunk.ref_cnt == 1
+        assert self.primary_tier.prepare_write(to_keys([14]), {}, writer) is None
+        assert self.primary_tier.lookup([readable], waiter)[0] is LookupResult.HIT
 
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
