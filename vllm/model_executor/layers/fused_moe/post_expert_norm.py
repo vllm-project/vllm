@@ -110,7 +110,7 @@ def _post_expert_finalize_loop_kernel(
             slot = tl.load(expert_ids_ptr + t * stride_ids + k)
             if HAS_EXPERT_MAP:
                 slot = tl.load(expert_map_ptr + slot, mask=slot >= 0, other=-1)
-                local = slot >= 0
+            local = slot >= 0
         if PERMUTED:
             row = tl.load(idx_ptr + t * stride_idx + k)
             local = local & (row >= 0)
@@ -152,11 +152,11 @@ def fused_post_expert_finalize(
 ) -> torch.Tensor:
     """`out[t] = sum_k tw[t, k] * norm(routed[t, k])` written in `out.dtype`.
 
-    Routes with a negative `expert_map` entry or `permuted_idx == -1` were
-    never written and are masked before the read. A 2D `weight` holds one row
-    per local expert slot (`expert_map[topk_ids]`, or `topk_ids` without a
-    map). `round_routes` rounds each normalized route to `out.dtype` before
-    weighting.
+    Routes with a negative `topk_ids` or `expert_map` entry or
+    `permuted_idx == -1` were never written and are masked before the read.
+    A 2D `weight` holds one row per local expert slot (`expert_map[topk_ids]`,
+    or `topk_ids` without a map). `round_routes` rounds each normalized route
+    to `out.dtype` before weighting.
     """
     per_expert_weight = weight is not None and weight.dim() == 2
     if expert_map is not None or per_expert_weight:
