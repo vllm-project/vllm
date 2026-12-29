@@ -41,6 +41,10 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     exchange_shardq_topk,
     reserve_shardq_exchange,
 )
+from vllm.v1.attention.ops.rocm_mxfp4_indexer_q import (
+    can_project_weights,
+    q_rope_mxfp4_quant_project,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -174,15 +178,31 @@ def rocm_mxfp4_indexer_k_store(
     )
 
 
+ROCM_MXFP4_Q_PROJECT_MAX_ROWS = 128
+
+
+def rocm_mxfp4_indexer_q_projects_weights(
+    hidden_states: torch.Tensor, weights_proj: torch.Tensor
+) -> bool:
+    return (
+        not envs.VLLM_BATCH_INVARIANT
+        and hidden_states.shape[0] <= ROCM_MXFP4_Q_PROJECT_MAX_ROWS
+        and can_project_weights(hidden_states, weights_proj, weights_proj.shape[0])
+    )
+
+
 def rocm_mxfp4_indexer_q_quant(
     positions: torch.Tensor,
     index_q: torch.Tensor,
     index_q_cos_sin_cache: torch.Tensor,
-    index_weights: torch.Tensor,
+    index_weights: torch.Tensor | None,
     index_weights_softmax_scale: float,
     index_weights_head_scale: float,
     use_fp4: bool = True,
     weights_out_dtype: torch.dtype = torch.float32,
+    *,
+    hidden_states: torch.Tensor | None = None,
+    weights_proj: torch.Tensor | None = None,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     """`fused_indexer_q_rope_quant` for the ROCm MXFP4 indexer, on aiter's op:
     ((packed [T, H, D // 2], e8m0 as one int32 per head [T, H]), fp32
@@ -190,14 +210,25 @@ def rocm_mxfp4_indexer_q_quant(
     assert use_fp4 and weights_out_dtype == torch.float32, (
         "the ROCm indexer quantizes Q to MXFP4 and scores with fp32 weights"
     )
-    _, q_rope_mxfp4_quant = _aiter_indexer_cache_ops()
-    q_packed, q_scale, weights_out = q_rope_mxfp4_quant(
-        index_q,
-        positions,
-        index_q_cos_sin_cache,
-        index_weights,
-        index_weights_softmax_scale * index_weights_head_scale,
-    )
+    if index_weights is None:
+        assert hidden_states is not None and weights_proj is not None
+        q_packed, q_scale, weights_out = q_rope_mxfp4_quant_project(
+            index_q,
+            positions,
+            index_q_cos_sin_cache,
+            hidden_states,
+            weights_proj,
+            index_weights_softmax_scale * index_weights_head_scale,
+        )
+    else:
+        _, q_rope_mxfp4_quant = _aiter_indexer_cache_ops()
+        q_packed, q_scale, weights_out = q_rope_mxfp4_quant(
+            index_q,
+            positions,
+            index_q_cos_sin_cache,
+            index_weights,
+            index_weights_softmax_scale * index_weights_head_scale,
+        )
     return (q_packed, q_scale.view(torch.int32).squeeze(-1)), weights_out
 
 
@@ -663,6 +694,25 @@ def _remap_compact_topk(
     )
 
 
+def _compact_topk(
+    compact: torch.Tensor,
+    slot_ends: torch.Tensor,
+    out: torch.Tensor,
+    positions: torch.Tensor,
+    block: int,
+    step_rows: int | None = None,
+) -> None:
+    rows, k = out.shape
+    kernel_rows = rows if step_rows is None else step_rows
+    if k == 512 and _vllm_topk(kernel_rows, k):
+        torch.ops._C.top_k_per_row_decode_remap(
+            compact, slot_ends, out, positions, block
+        )
+        return
+    _topk(compact, slot_ends, out, k, step_rows)
+    _remap_compact_topk(out, positions, block)
+
+
 @dataclass(slots=True)
 class _Layer:
     """One indexer layer's inputs and outputs for this step."""
@@ -753,13 +803,11 @@ def _layer(
     )
 
 
-def _fill_topk_rows(layer: _Layer, num_tokens: int, skip_decode: bool = False) -> None:
+def _fill_topk_rows(layer: _Layer, num_tokens: int) -> None:
     lengths = layer.metadata.decode_row_lens
     start = 0
-    if layer.metadata.decode is not None and lengths is not None:
-        rows = _decode_step_rows(layer.metadata, lengths.shape[0])
-        if skip_decode or _vllm_topk(rows, layer.topk_tokens):
-            start = rows
+    if lengths is not None:
+        start = _decode_step_rows(layer.metadata, lengths.shape[0])
     if start < num_tokens:
         layer.topk_buffer[start:num_tokens] = -1
 
@@ -903,8 +951,7 @@ def _gather_prefill(
         candidates=gather,
     )
     out = layer.topk_buffer[t0:t1, : layer.topk_tokens]
-    _topk(compact, slot_ends, out, layer.topk_tokens)
-    _remap_compact_topk(out, gather["positions"], layer.block)
+    _compact_topk(compact, slot_ends, out, gather["positions"], layer.block)
 
 
 def _gather_decode(layer: _Layer, num_cols: int) -> None:
@@ -947,8 +994,14 @@ def _gather_decode(layer: _Layer, num_cols: int) -> None:
         candidates=gather,
     )
     out = layer.topk_buffer[:rows, : layer.topk_tokens]
-    _topk(compact, slot_ends, out, layer.topk_tokens, _decode_step_rows(metadata, rows))
-    _remap_compact_topk(out, gather["positions"], layer.block)
+    _compact_topk(
+        compact,
+        slot_ends,
+        out,
+        gather["positions"],
+        layer.block,
+        _decode_step_rows(metadata, rows),
+    )
 
 
 def _decode_step_rows(metadata: "RocmMxfp4IndexerMetadata", rows: int) -> int:
@@ -1035,7 +1088,7 @@ def rocm_mxfp4_sparse_attn_indexer(
         candidate_block_size,
     )
     metadata = layer.metadata
-    _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
+    _fill_topk_rows(layer, hidden_states.shape[0])
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
             _dense_prefill(layer, chunk, plan, candidate_write)
@@ -1093,7 +1146,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
         candidate_block_size,
     )
     metadata = layer.metadata
-    _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
+    _fill_topk_rows(layer, hidden_states.shape[0])
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
             if not plan.use_gather:
