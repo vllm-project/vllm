@@ -239,6 +239,16 @@ def test_validate_multi_port_external_lb_args_rejects_incomplete_numa_bindings(
         validate_multi_port_external_lb_args(args)
 
 
+def test_multi_port_external_lb_children_get_their_own_mm_shm_segment():
+    args = _make_unit_args(mm_shm_cache_buffer_name="vllm_mm_test")
+    names = {
+        _build_vllm_dp_server_args(args, local_rank=rank).mm_shm_cache_buffer_name
+        for rank in range(8)
+    }
+    assert len(names) == 8
+    assert args.mm_shm_cache_buffer_name == "vllm_mm_test"
+
+
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
     calls: list[str] = []
 
