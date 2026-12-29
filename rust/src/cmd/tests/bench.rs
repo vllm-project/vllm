@@ -149,6 +149,7 @@ fn legacy_binary_keeps_its_name() {
 }
 
 /// The offline benchmark checks its arguments before it launches an engine.
+#[cfg(feature = "frontend")]
 #[test]
 fn both_command_lines_run_the_offline_benchmark() {
     let args = ["mm-processor", "--model=m", "--max-concurrency=0"];

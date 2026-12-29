@@ -22,10 +22,12 @@ struct Cli {
     args: vllm_bench::BenchServeArgs,
 
     /// Optional subcommand; absent by default for the online serving benchmark.
+    #[cfg(feature = "frontend")]
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+#[cfg(feature = "frontend")]
 #[derive(clap::Subcommand)]
 enum Command {
     /// Offline multimodal preprocessing latency benchmark.
@@ -35,6 +37,7 @@ enum Command {
 // Returns the error rather than logging it, so that `RUST_LOG` cannot hide it.
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "frontend")]
     if let Some(Command::MmProcessor(args)) = cli.command {
         return BenchCommand::MmProcessor(args).run();
     }
