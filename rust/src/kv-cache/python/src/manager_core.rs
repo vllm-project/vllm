@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 use vllm_kv_cache::allocation::{AllocOutcome, AllocRequest, AllocSlots};
-use vllm_kv_cache::block_pool::{BlockPool, RawKVCacheEvent};
+use vllm_kv_cache::block_pool::{BlockPool, CacheKey, RawKVCacheEvent};
 use vllm_kv_cache::block_table::{BlockHashSource, BlockTable};
 use vllm_kv_cache::coordinator::KVCacheCoordinator;
 use vllm_kv_cache::error::{KVCacheError, Result as CoreResult};
@@ -24,22 +24,18 @@ use vllm_kv_cache::managers::{
 
 use crate::error::Result;
 
-type CacheKeyPy = (usize, Py<PyBytes>);
-type BlockHashInfoPy = (Option<CacheKeyPy>, Vec<CacheKeyPy>, usize);
-type FreeBlockHashInfoPy = (u32, Option<CacheKeyPy>, Vec<CacheKeyPy>, usize);
+type BlockHashInfoPy = (u32, Option<Py<PyBytes>>, Py<PyTuple>, Option<usize>);
 
-fn block_hash_info_to_py(
-    py: Python<'_>,
-    pool: &BlockPool,
-    block_id: u32,
-) -> Result<BlockHashInfoPy> {
-    let (primary, secondaries, num_tokens) = pool.block_hash_info(block_id)?;
-    let primary_py = primary.map(|k| (k.group_id, PyBytes::new(py, &k.block_hash).unbind()));
-    let secondaries_py = secondaries
-        .iter()
-        .map(|k| (k.group_id, PyBytes::new(py, &k.block_hash).unbind()))
-        .collect();
-    Ok((primary_py, secondaries_py, num_tokens))
+/// Match `make_block_hash_with_group_id` in kv_cache_utils.py.
+fn pack_cache_key(py: Python<'_>, key: &CacheKey) -> PyResult<Py<PyBytes>> {
+    let group_id = u32::try_from(key.group_id)?.to_be_bytes();
+    let len = key.block_hash.len();
+    let packed = PyBytes::new_with(py, len + group_id.len(), |buf| {
+        buf[..len].copy_from_slice(&key.block_hash);
+        buf[len..].copy_from_slice(&group_id);
+        Ok(())
+    })?;
+    Ok(packed.unbind())
 }
 
 /// Zero-copy adapter implementing `BlockHashSource` over a Python sequence of
@@ -856,7 +852,23 @@ impl KVCacheManagerCore {
     }
 
     fn get_block_hash_info(&self, py: Python<'_>, block_id: u32) -> Result<BlockHashInfoPy> {
-        block_hash_info_to_py(py, &self.coordinator.pool, block_id)
+        let (primary, secondaries, num_tokens) = self.coordinator.pool.block_hash_info(block_id)?;
+        let primary = primary.map(|key| pack_cache_key(py, key)).transpose()?;
+        let secondaries = if secondaries.is_empty() {
+            PyTuple::empty(py)
+        } else {
+            let keys = secondaries
+                .iter()
+                .map(|key| pack_cache_key(py, key))
+                .collect::<PyResult<Vec<_>>>()?;
+            PyTuple::new(py, keys)?
+        };
+        Ok((
+            block_id,
+            primary,
+            secondaries.unbind(),
+            (num_tokens > 0).then_some(num_tokens),
+        ))
     }
 
     #[pyo3(signature = (cursor=None))]
@@ -864,13 +876,11 @@ impl KVCacheManagerCore {
         &self,
         py: Python<'_>,
         cursor: Option<u32>,
-    ) -> Result<Option<FreeBlockHashInfoPy>> {
+    ) -> Result<Option<BlockHashInfoPy>> {
         let Some(block_id) = self.coordinator.pool.next_free_block_id(cursor) else {
             return Ok(None);
         };
-        let (primary, secondaries, num_tokens) =
-            block_hash_info_to_py(py, &self.coordinator.pool, block_id)?;
-        Ok(Some((block_id, primary, secondaries, num_tokens)))
+        self.get_block_hash_info(py, block_id).map(Some)
     }
 
     #[pyo3(signature = (

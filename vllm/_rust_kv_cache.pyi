@@ -5,6 +5,11 @@
 from collections.abc import Sequence
 from typing import Literal, Protocol, TypeAlias
 
+from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId
+
+_BlockHashInfo: TypeAlias = tuple[
+    int, BlockHashWithGroupId | None, tuple[BlockHashWithGroupId, ...], int | None
+]
 ComputedBlocks: TypeAlias = NativeBlockView | Sequence[Sequence[int]]
 RawKVCacheEvent: TypeAlias = (
     tuple[Literal[0], int, int, int, int, list[int]]
@@ -219,12 +224,10 @@ class KVCacheManagerCore:
         self, request_id: str, block_ids: Sequence[Sequence[int]]
     ) -> list[list[int]] | None: ...
     def get_block_ref_count(self, block_id: int) -> int: ...
-    def get_block_hash_info(
-        self, block_id: int
-    ) -> tuple[tuple[int, bytes] | None, list[tuple[int, bytes]], int]: ...
+    def get_block_hash_info(self, block_id: int) -> _BlockHashInfo: ...
     def next_free_block_hash_info(
         self, cursor: int | None = None
-    ) -> tuple[int, tuple[int, bytes] | None, list[tuple[int, bytes]], int] | None: ...
+    ) -> _BlockHashInfo | None: ...
     def get_num_blocks_to_allocate(
         self,
         request_id: str,

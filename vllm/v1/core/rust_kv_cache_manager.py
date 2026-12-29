@@ -26,7 +26,6 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlockCopy,
-    make_block_hash_with_group_id,
     maybe_convert_block_hash,
     partial_hash_hits_enabled,
 )
@@ -102,27 +101,6 @@ _SUPPORTED_MANAGER_CLASSES: tuple[type[SingleTypeKVCacheManager], ...] = (
     CrossAttentionManager,
     MambaManager,
 )
-
-
-def _to_block_hash_info(
-    block_id: int,
-    primary: tuple[int, bytes] | None,
-    secondaries: Sequence[tuple[int, bytes]],
-    num_tokens: int,
-) -> BlockHashInfo:
-    return BlockHashInfo(
-        block_id=block_id,
-        block_hash=(
-            make_block_hash_with_group_id(BlockHash(primary[1]), primary[0])
-            if primary is not None
-            else None
-        ),
-        secondary_hashes=tuple(
-            make_block_hash_with_group_id(BlockHash(raw), gid)
-            for gid, raw in secondaries
-        ),
-        num_tokens=num_tokens if num_tokens > 0 else None,
-    )
 
 
 def _unpack_to_arrays(raw: bytes, lens: Sequence[int]) -> tuple[array[int], ...]:
@@ -828,8 +806,7 @@ class RustKVCacheManager:
         return self._core.get_block_ref_count(block_id)
 
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
-        primary, secondaries, num_tokens = self._core.get_block_hash_info(block_id)
-        return _to_block_hash_info(block_id, primary, secondaries, num_tokens)
+        return BlockHashInfo(*self._core.get_block_hash_info(block_id))
 
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
         if max_blocks <= 0:
@@ -839,9 +816,8 @@ class RustKVCacheManager:
             entry = self._core.next_free_block_hash_info(cursor)
             if entry is None:
                 return
-            bid, primary, secondaries, num_tokens = entry
-            cursor = bid
-            yield _to_block_hash_info(bid, primary, secondaries, num_tokens)
+            cursor = entry[0]
+            yield BlockHashInfo(*entry)
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         return self.enable_caching and request.prefix_cache_hit_limit != 0
