@@ -67,6 +67,7 @@
 #else
   #include <hip/hip_fp8.h>
   #include "quantization/w8a8/fp8/amd/quant_utils.cuh"
+  #include "quantization/w8a8/fp8/common.cuh"
 #endif
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -870,6 +871,20 @@ void checkBfloat16Support(torch::headeronly::ScalarType dtype) {
 // Torch op wrappers
 // ────────────────────────────────────────────────────────────────────────────
 namespace {
+// fp8 tensors must use the e4m3 flavour the kernels write: e4m3fnuz on gfx942
+// (rocm_cvt_float_to_fp8_e4m3). One ROCm build serves several archs, so the
+// host asks the device at runtime.
+torch::headeronly::ScalarType fp8_scalar_type() {
+#ifdef USE_ROCM
+  static auto const kFp8 = is_fp8_ocp()
+                               ? torch::headeronly::ScalarType::Float8_e4m3fn
+                               : torch::headeronly::ScalarType::Float8_e4m3fnuz;
+  return kFp8;
+#else
+  return torch::headeronly::ScalarType::Float8_e4m3fn;
+#endif
+}
+
 bool check_rope_inputs(
     std::optional<torch::stable::Tensor> const& position_ids,
     std::optional<torch::stable::Tensor> const& cos_sin_cache,
@@ -1095,14 +1110,14 @@ bool check_kv_concat_inputs(torch::stable::Tensor const& k_nope,
   STD_TORCH_CHECK(k_nope.device().is_cuda() && k_nope.dim() == 3 &&
                       k_nope.size(2) == 128 && k_nope.stride(2) == 1,
                   "k_nope must be CUDA [T, H, 128] with unit last stride");
-  bool const k_pe_is_fp8 = k_pe.scalar_type() == ScalarType::Float8_e4m3fn;
+  ScalarType const fp8 = fp8_scalar_type();
+  bool const k_pe_is_fp8 = k_pe.scalar_type() == fp8;
   STD_TORCH_CHECK(
       k_pe.device() == k_nope.device() && k_pe.dim() == 2 &&
           k_pe.size(1) == 64 && k_pe.stride(1) == 1 &&
-          (k_pe.scalar_type() == dt ||
-           (k_pe_is_fp8 && out_dtype == ScalarType::Float8_e4m3fn)),
+          (k_pe.scalar_type() == dt || (k_pe_is_fp8 && out_dtype == fp8)),
       "k_pe must be CUDA [T, 64] with unit last-dim stride and use the input "
-      "dtype, or float8_e4m3fn when the key output is fp8");
+      "dtype, or the platform fp8 dtype when the key output is fp8");
   STD_TORCH_CHECK(k_out.device() == k_nope.device() && k_out.is_contiguous() &&
                       k_out.scalar_type() == out_dtype && k_out.dim() == 3 &&
                       k_out.size(2) == 192 && k_out.size(0) == k_nope.size(0) &&
@@ -1154,8 +1169,8 @@ void fused_kimi_k3_mla_kv_concat_quant_fp8(
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = k_nope.scalar_type();
-  bool const k_pe_is_fp8 =
-      check_kv_concat_inputs(k_nope, k_pe, k_fp8, ScalarType::Float8_e4m3fn);
+  ScalarType const fp8 = fp8_scalar_type();
+  bool const k_pe_is_fp8 = check_kv_concat_inputs(k_nope, k_pe, k_fp8, fp8);
   STD_TORCH_CHECK(v.device() == k_nope.device() && v.scalar_type() == dt &&
                       v.dim() == 3 && v.size(2) == 128 && v.stride(2) == 1 &&
                       v.size(0) == k_nope.size(0) &&
@@ -1163,9 +1178,8 @@ void fused_kimi_k3_mla_kv_concat_quant_fp8(
                   "v must match k_nope's dtype and token/head dimensions and "
                   "have shape [T, H, 128] with unit last stride");
   STD_TORCH_CHECK(v_fp8.device() == k_nope.device() && v_fp8.is_contiguous() &&
-                      v_fp8.scalar_type() == ScalarType::Float8_e4m3fn &&
-                      v_fp8.dim() == 3 && v_fp8.size(2) == 128 &&
-                      v_fp8.size(0) == k_nope.size(0) &&
+                      v_fp8.scalar_type() == fp8 && v_fp8.dim() == 3 &&
+                      v_fp8.size(2) == 128 && v_fp8.size(0) == k_nope.size(0) &&
                       v_fp8.size(1) == k_nope.size(1),
                   "v_fp8 must be a contiguous CUDA [T, H, 128] fp8 tensor "
                   "matching k_nope's token and head dimensions");
@@ -1239,10 +1253,11 @@ void fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert(
                       kv_c_normed.scalar_type() == dt &&
                       kv_c_normed.dim() == 2 && kv_c_normed.size(1) == 512,
                   "kv_c_normed shape [Tp, 512] contiguous");
+  ScalarType const fp8 = fp8_scalar_type();
   auto check_out = [&](torch::stable::Tensor const& t, int d2, char const* n) {
     STD_TORCH_CHECK(t.device().is_cuda() && t.is_contiguous() &&
-                        t.scalar_type() == ScalarType::Float8_e4m3fn &&
-                        t.dim() == 3 && t.size(2) == d2,
+                        t.scalar_type() == fp8 && t.dim() == 3 &&
+                        t.size(2) == d2,
                     n);
   };
   check_out(q_fp8, 192, "q_fp8 shape [Tp, H, 192] fp8 contiguous");
@@ -1251,7 +1266,7 @@ void fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert(
   STD_TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
                       k_cache.size(1) == cache_block_size &&
                       k_cache.size(2) == 576 && k_cache.stride(2) == 1 &&
-                      k_cache.scalar_type() == ScalarType::Float8_e4m3fn,
+                      k_cache.scalar_type() == fp8,
                   "k_cache shape [nblk, block_size, 576] fp8 contiguous");
   STD_TORCH_CHECK(slot_mapping.device().is_cuda() &&
                       slot_mapping.scalar_type() == ScalarType::Long,
@@ -1460,12 +1475,13 @@ void fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert(
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = ql_nope.scalar_type();
   check_decode_inputs(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, slot_mapping);
-  STD_TORCH_CHECK(mqa_q.scalar_type() == ScalarType::Float8_e4m3fn,
-                  "mqa_q must be float8_e4m3fn");
+  ScalarType const fp8 = fp8_scalar_type();
+  STD_TORCH_CHECK(mqa_q.scalar_type() == fp8,
+                  "mqa_q must use the platform fp8 dtype");
   STD_TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
                       k_cache.size(1) == cache_block_size &&
                       k_cache.size(2) == 576 && k_cache.stride(2) == 1 &&
-                      k_cache.scalar_type() == ScalarType::Float8_e4m3fn,
+                      k_cache.scalar_type() == fp8,
                   "k_cache shape [nblk, block_size, 576] fp8 contiguous");
   auto check_scale = [&](torch::stable::Tensor const& s, char const* n) {
     STD_TORCH_CHECK(s.device().is_cuda() &&
