@@ -297,7 +297,13 @@ def _layer_mapping(
             parallelism_agnostic=ctx.cp_size == 1,
         )
 
-    if spec.kv_quant_mode.is_per_token_head or not isinstance(kv_cache, torch.Tensor):
+    if (
+        spec.kv_quant_mode.is_per_token_head
+        or spec.num_head_slots is not None
+        or spec.state_content_bytes is not None
+        or spec.head_size_v != spec.head_size
+        or not isinstance(kv_cache, torch.Tensor)
+    ):
         return None
     total, tp = ctx.total_kv_heads, ctx.tp_size
     if spec.num_kv_heads != max(1, total // tp):
