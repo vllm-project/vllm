@@ -18,6 +18,9 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+    StandaloneARSpeculator,
+)
 
 
 @dataclass(slots=True)
@@ -279,3 +282,64 @@ def test_dspark_loader_clears_inherited_backend_per_kind():
     assert loader_cfg.attention_config.backend == "FLASH_ATTN"
     assert loader_cfg.attention_config.backend_per_kind == {}
     assert cfg.attention_config.backend_per_kind == per_kind
+
+
+def test_standalone_ar_attn_builders_clear_backend_per_kind():
+    per_kind = {"full_attention": "B12X", "sliding_window": "B12X"}
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend="FLASHINFER", backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(
+            attention_backend="FLASH_ATTN", kv_cache_dtype=None
+        ),
+    )
+
+    speculator = object.__new__(StandaloneARSpeculator)
+    speculator.vllm_config = cfg
+    speculator.speculative_config = cfg.speculative_config
+
+    builder_cfg = speculator.attn_vllm_config
+    assert builder_cfg.attention_config.backend == "FLASH_ATTN"
+    assert builder_cfg.attention_config.backend_per_kind == {}
+    assert cfg.attention_config.backend == "FLASHINFER"
+    assert cfg.attention_config.backend_per_kind == per_kind
+
+    cfg_unset = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend=None, backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(
+            attention_backend=None, kv_cache_dtype=None
+        ),
+    )
+    speculator_unset = object.__new__(StandaloneARSpeculator)
+    speculator_unset.vllm_config = cfg_unset
+    speculator_unset.speculative_config = cfg_unset.speculative_config
+    assert (
+        speculator_unset.attn_vllm_config.attention_config.backend_per_kind == per_kind
+    )
+
+    cfg_kv = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend="FLASHINFER", backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(cache_dtype="auto"),
+        speculative_config=_SpeculativeConfig(
+            attention_backend="FLASH_ATTN", kv_cache_dtype="fp8"
+        ),
+    )
+    draft_cfg = cfg_kv.speculative_config.apply_draft_overrides(cfg_kv)
+    speculator_kv = object.__new__(StandaloneARSpeculator)
+    speculator_kv.vllm_config = cfg_kv
+    speculator_kv.speculative_config = cfg_kv.speculative_config
+    speculator_kv._draft_vllm_config = draft_cfg
+    assert speculator_kv.attn_vllm_config is draft_cfg
+    assert draft_cfg.attention_config.backend == "FLASH_ATTN"
+    assert draft_cfg.attention_config.backend_per_kind == {}
+    assert draft_cfg.cache_config.cache_dtype == "fp8"

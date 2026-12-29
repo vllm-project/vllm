@@ -75,7 +75,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     def attn_vllm_config(self) -> VllmConfig:
         if self.speculative_config.kv_cache_dtype is not None:
             return self._draft_vllm_config
-        return self.vllm_config
+        return super().attn_vllm_config
 
     def set_attn(
         self,
