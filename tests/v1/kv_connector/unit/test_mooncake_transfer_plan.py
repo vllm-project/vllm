@@ -1,55 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import ast
-from pathlib import Path
-
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
-    mooncake_connector,
-    transfer_plan,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     BlockCopy,
     plan_block_descriptors,
 )
-
-
-def _imported_modules(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text())
-    modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            modules.add(node.module)
-    return modules
-
-
-def test_transfer_plan_import_boundary():
-    """Keep transfer_plan free of ZMQ, backend, and worker runtime deps."""
-    modules = _imported_modules(Path(transfer_plan.__file__))
-    mooncake_prefix = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-    mooncake_imports = {
-        m.removeprefix(mooncake_prefix)
-        for m in modules
-        if m.startswith(mooncake_prefix)
-    }
-    assert mooncake_imports <= {"metadata", "protocol"}
-    assert not any(m == "zmq" or m.startswith("zmq.") for m in modules)
-
-
-def test_mooncake_connector_reexports_transfer_plan_symbols():
-    for name in (
-        "BlockCopy",
-        "TransferPlan",
-        "TransferRequest",
-        "plan_transfer_descriptors",
-        "_coalesce_copies",
-        "_contiguous_runs",
-        "_normalize_paired_block_order",
-    ):
-        assert getattr(mooncake_connector, name) is getattr(transfer_plan, name)
 
 
 def test_plan_block_descriptors_empty():

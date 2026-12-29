@@ -103,14 +103,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     clear_shared_transfer_engine,
     register_shared_transfer_engine,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (  # noqa: F401
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     BlockCopy,
     TransferLayout,
     TransferPlan,
     TransferRequest,
-    _coalesce_copies,
-    _contiguous_runs,
-    _normalize_paired_block_order,
     pair_transfer_layers,
     plan_block_descriptors,
     plan_layer_copies,
