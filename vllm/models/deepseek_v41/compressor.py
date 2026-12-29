@@ -64,7 +64,8 @@ class CompressorMetadata:
     slot_mapping: torch.Tensor
     query_start_loc: torch.Tensor  # [num_reqs + 1]
     token_to_req_indices: torch.Tensor  # [num_tokens]
-    # PCP gathers chunk tails, including rollback rows for speculative decoding or KV transfer.
+    # PCP gathers chunk tails, including rollback rows for speculative decoding
+    # or KV transfer.
     gather_tokens: torch.Tensor | None = None  # [rows] this rank's rows
     # [pcp * rows] ring slots to publish, or -1 for unused/duplicate rows.
     ring_write_slots: torch.Tensor | None = None
