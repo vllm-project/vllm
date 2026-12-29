@@ -103,7 +103,7 @@ class NoOpEliminationPass(VllmInductorPass):
                 # once the graph may hold in-place ops.
                 and not self.graph_may_mutate
             ):
-                base, view, dim_index, start, end = node.args[:5]
+                base, view = node.args[:2]
                 base_shape = base.meta["val"].shape
                 view_shape = view.meta["val"].shape
 
