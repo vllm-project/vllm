@@ -180,8 +180,6 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
-    # Source TP of each promoted primary chunk, for keys that succeeded.
-    source_tps: dict[OffloadKey, int] | None = None
 
 
 @dataclass(frozen=True)

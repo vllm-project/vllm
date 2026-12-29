@@ -58,30 +58,26 @@ def host_register(monkeypatch):
 
 
 @pytest.mark.parametrize("fragment_size", [8, 12])
-def test_canonical_copy_alignment(iid, fragment_size):
-    """A whole page can be word-aligned while a cross-TP copy is not."""
+def test_canonical_copy_alignment(iid, tmp_path, fragment_size):
     page = 56
     rest = page - fragment_size
     mapping = CanonicalPageMapping(
         canonical_page_size_bytes=2 * page,
         local_page_size_bytes=page,
-        runs=(CopyRun(0, 0, page, 1, page, page),),
+        runs=(
+            CopyRun(0, 0, fragment_size, 1, fragment_size, fragment_size),
+            CopyRun(fragment_size, 2 * fragment_size, rest, 1, rest, rest),
+        ),
         num_writers=1,
         writer_index=0,
-        parallelism_agnostic=False,
-        cross_tp_runs={
-            1: (
-                CopyRun(0, 0, fragment_size, 1, fragment_size, fragment_size),
-                CopyRun(fragment_size, page, rest, 1, rest, rest),
-            )
-        },
+        parallelism_agnostic=True,
     )
     caches = CanonicalKVCaches(
-        tensors=[CanonicalKVCacheTensor(torch.zeros(4, page, dtype=torch.uint8), page)],
+        tensors=[CanonicalKVCacheTensor(torch.zeros(4, page, dtype=torch.int8), page)],
         group_data_refs=[[_ref(mapping)]],
     )
     runtime = MagicMock(spec=DeviceRuntime)
-    with _region(iid) as region:
+    with _region(iid, mmap_path=str(tmp_path / "rows")) as region:
         endpoint = LocalCPUEndpoint(
             caches, 1, 4, mmap_region=region, canonical_layout=True, runtime=runtime
         )

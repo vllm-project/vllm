@@ -170,12 +170,7 @@ class OffloadingConfig:
     # Writer groups holding identical copies of each canonical KV slice
     # (GQA head replicas, MLA TP replicas, or DCP writer groups).
     canonical_kv_replicas: int = 1
-    # Native state encodings (e.g. GDN conv/recurrent states) included in the
-    # canonical format identity.
-    canonical_state_formats: tuple[str, ...] = ()
-    # GDN canonical pages are rank-major at the writer's TP; cross-TP reads
-    # need the source TP and the legal TP candidates.
-    canonical_gdn_rank_major: bool = False
-    canonical_gdn_tp_candidates: tuple[int, ...] = ()
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+    # Opaque, topology-independent layer tags for persisted canonical states.
+    canonical_state_formats: tuple[str, ...] = ()

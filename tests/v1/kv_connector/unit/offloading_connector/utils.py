@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.utils import (
     as_single_stage,
     create_model_runner_output,
     create_vllm_config,
+    gdn_spec,
 )
 from vllm import SamplingParams
 from vllm.config import (
@@ -33,6 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.utils.hashing import sha256
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
@@ -932,4 +934,23 @@ def generate_store_output(keys: Iterable[OffloadKey]):
         keys_to_store=list(keys),
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
+    )
+
+
+def make_gdn_spec(
+    tp: int,
+    layout: str = "ds",
+    window: int = 4,
+    state_dtype: torch.dtype = torch.float16,
+) -> MambaSpec:
+    """GDN MambaSpec sized for one rank at `tp` (kh=8, vh=16, kd=vd=4)."""
+    widths = (8 * 4 // tp, 8 * 4 // tp, 16 * 4 // tp)
+    channels = sum(widths)
+    conv_shape = (channels, window) if layout == "ds" else (window, channels)
+    return gdn_spec(
+        conv_dim=0 if layout == "ds" else 1,
+        block_size=16,
+        shapes=(conv_shape, (16 // tp, 4, 4)),
+        dtypes=(torch.float16, state_dtype),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
