@@ -5,22 +5,22 @@ from collections.abc import Mapping
 from typing_extensions import override
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import ReqId
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
     StoreTriggerHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
     resolve_cached_decode_states,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
     iter_store_chunks,

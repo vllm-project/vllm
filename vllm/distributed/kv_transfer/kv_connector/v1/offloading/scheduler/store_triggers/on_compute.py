@@ -9,21 +9,21 @@ from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ReqId,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
     StoreTriggerHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
     add_store_job,
     final_swa_tail_start_chunk,
@@ -79,7 +79,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         req_status: RequestOffloadState,
         num_hit_tokens: int,
     ) -> None:
-        # Start at the hit boundary: ON_HIT offers the chunks below it.
+        # Start at the hit boundary: ON_HIT offers the chunks the hit reads.
         # Round down: after a partial-tail hit the last chunk is only
         # checkpointed up to the hit, so it must still be offered.
         req_id = req_status.req.request_id
@@ -151,31 +151,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return next_idxs[config_group_idx]
         return min(next_idxs[config_group_idx], tail_start)
 
-    def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
-        """The next chunk to offer in each group."""
-        req_id = req_status.req.request_id
-        next_idxs = self._next_stored_chunk_idxs.get(req_id)
-        if next_idxs is None:
-            next_idxs = [0] * len(req_status.group_states)
-            # The chunks this admission's own lookup confirmed are readable
-            # from the offload tiers need not be stored again. This also
-            # covers a sibling connector (e.g. the decode side of PD) loading
-            # the prefix into the GPU cache instead of this connector. Lookup
-            # starts after any GPU hit, so it cannot certify that local prefix.
-            if (
-                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and req_status.num_locally_computed_tokens == 0
-                and req_status.num_offload_hit_tokens > 0
-            ):
-                # The hit boundary in chunks for this admission, as recorded by
-                # update_num_hit_chunks().
-                next_idxs = [
-                    group_state.num_hit_chunks
-                    for group_state in req_status.group_states
-                ]
-            self._next_stored_chunk_idxs[req_id] = next_idxs
-        return next_idxs
-
     @staticmethod
     def _advance_stored_idx(
         next_idxs: list[int], group_store_ranges: Sequence[tuple[int, int]]
@@ -217,12 +192,16 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         scheduler_output: SchedulerOutput,
         req_states: Mapping[ReqId, RequestOffloadState],
         sink: StoreJobSink,
+        *,
+        eligible: Collection[ReqId] | None = None,
     ) -> None:
         # Drains first: a finished request's source blocks are already free,
         # so deferring one can lose it outright. A request that finished this
         # step is offered here too.
         finished = scheduler_output.finished_req_ids or ()
         for req_id in list(chain(finished, self._draining)):
+            if eligible is not None and req_id not in eligible:
+                continue
             req_status = req_states.get(req_id)
             if req_status is None:
                 self._forget_drain(req_id)
@@ -260,7 +239,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._draining.add(req_id)
 
         for req_id in scheduler_output.num_scheduled_tokens:
-            if req_id in finished:
+            if req_id in finished or (eligible is not None and req_id not in eligible):
                 continue
             req_status = req_states.get(req_id)
             if req_status is not None:
@@ -286,7 +265,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             was made.
 
         """
-        next_idxs = self._next_idxs(req_status)
+        req_id = req_status.req.request_id
+        next_idxs = self._next_stored_chunk_idxs.get(req_id)
+        if next_idxs is None:
+            # A request can drain without a full block table at admission.
+            next_idxs = [0] * len(req_status.group_states)
+            self._next_stored_chunk_idxs[req_id] = next_idxs
         candidates = select_store_candidates(
             self._config, scheduler_output, req_status, next_idxs
         )

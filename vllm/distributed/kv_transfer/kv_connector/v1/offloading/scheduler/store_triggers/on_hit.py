@@ -7,20 +7,20 @@ from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ReqId,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     select_store_candidates,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.on_compute import (  # noqa: E501
     OnComputeStoreHandler,
     _OfferResult,
 )
@@ -90,8 +90,10 @@ class OnHitStoreHandler(OnComputeStoreHandler):
         req_states: Mapping[ReqId, RequestOffloadState],
         sink: StoreJobSink,
     ) -> None:
-        hits = {req_id: req_states[req_id] for req_id in self._hits}
-        self._build_chunk_jobs(scheduler_output, hits, sink)
+        if self._hits:
+            self._build_chunk_jobs(
+                scheduler_output, req_states, sink, eligible=self._hits
+            )
 
     @override
     def _offer(

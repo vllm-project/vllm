@@ -8,7 +8,7 @@ from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventGroupSpec,
     get_offloading_event_group_spec,
 )
@@ -425,9 +425,6 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # Chunks of the local prefix plus the offload hit adopted by Core at
-    # admission, used to start the store cursor
-    num_hit_chunks: int = 0
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
     lookup_hit_end_chunk_idx: int = 0
@@ -525,6 +522,8 @@ class RequestOffloadState:
     # The last walk's full-attention hit boundary, so a refused commit can
     # still pin the junction for the recompute.
     junction_boundary: int | None = None
+    # An earlier connector may cover tokens between the GPU hit and this load.
+    load_start_token: int | None = None
     # Loaded attention keys cover their token positions. Recurrent state
     # supports the whole reused external prefix.
     load_key_ranges: list[tuple[int, int, OffloadKey]] = field(default_factory=list)
@@ -710,11 +709,3 @@ class RequestOffloadState:
             )
             self.num_reported_boundary_keys = len(self.boundary_keys)
         return batches
-
-    def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, self.group_states
-        ):
-            group_state.num_hit_chunks = (
-                num_cached_tokens // group_config.tokens_per_chunk
-            )

@@ -319,7 +319,11 @@ class ServingTokens(GenerateBaseServing):
         # memory reservation lasts as long, through the end of a stream.
         reservations: list[MMTensorReservation] = []
         try:
-            response = await self._serve_tokens(request, raw_request, reservations)
+            response = await self._with_kv_transfer_rejection_cleanup(
+                self._serve_tokens(request, raw_request, reservations),
+                request,
+                raw_request,
+            )
         except BaseException:
             for reservation in reservations:
                 reservation.release()
