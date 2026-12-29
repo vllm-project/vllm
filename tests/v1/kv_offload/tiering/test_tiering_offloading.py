@@ -5526,6 +5526,32 @@ def test_prefetch_reports_keys_and_clears_carrier_token_counts(monkeypatch):
     assert carrier.num_computed_tokens == 64
 
 
+def test_prefetch_refreshes_a_resident_chunk():
+    mgr, sec = _make_hint_tiering(2)
+    hinted, other, new = to_keys([1, 2, 3])
+
+    def store(req_id, key):
+        ctx = ReqContext(req_id)
+        mgr.on_new_request(ctx)
+        mgr.prepare_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        mgr.complete_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        mgr.on_request_finished(ctx)
+        # Finish the cascade, so the chunk is evictable again.
+        sec.finished_jobs += [JobResult(j.job_id, True) for j in sec.submitted_stores]
+        sec.submitted_stores.clear()
+        mgr.on_schedule_end(_PREFETCH_STEP)
+
+    store("a", hinted)
+    store("b", other)
+    mgr.prefetch([hinted], [16], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    store("c", new)  # evicts one chunk
+
+    ctx = ReqContext("next")
+    mgr.on_new_request(ctx)
+    assert mgr.lookup([hinted, other], ctx) == [LookupResult.HIT, LookupResult.MISS]
+
+
 def test_prefetch_counts_an_empty_plan_as_ignored():
     mgr, sec = _make_hint_tiering(2)
 

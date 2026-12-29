@@ -340,6 +340,15 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         """
         return self._prepare_store(keys, positions, req_context)
 
+    def record_request_access(
+        self,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        """Record a request access to the keys without reading them."""
+        self._record_request_cache_access(keys, positions, req_context)
+
     def complete_write(
         self,
         keys: Collection[OffloadKey],
@@ -1338,7 +1347,7 @@ class TieringOffloadingManager(OffloadingManager):
                 retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
             )
             self._metrics.on_prefetch_hint_accepted()
-        except Exception:
+        except BaseException:
             self._prefetch_jobs.pop(job_context.req_id, None)
             try:
                 self.on_request_finished(job_context)
@@ -1384,6 +1393,11 @@ class TieringOffloadingManager(OffloadingManager):
                 return
             return
         committed = self.commit_hits(job.keys, job.positions, ctx)
+        if committed is not None:
+            # Resident chunks age from the hint too, like the promoted ones.
+            self.primary_tier.record_request_access(
+                job.keys, key_positions(job.keys, job.positions), ctx
+            )
         if committed is None or committed.readable:
             self._close_prefetch_job(req_id)
             return
@@ -2322,7 +2336,7 @@ class TieringOffloadingManager(OffloadingManager):
                     state.request_level_tiers.add(tier_idx)
             self.primary_tier.on_new_request(req_context)
             finishers.append(self.primary_tier.on_request_finished)
-        except Exception:
+        except BaseException:
             for finish in reversed(finishers):
                 try:
                     finish(req_context)
