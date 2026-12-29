@@ -44,10 +44,15 @@ from vllm.model_executor.models.qwen3_dspark import (
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.utils import get_runtime_scratch_device
+from vllm.models.deepseek_v4.common.spec_decode import (
+    context_wkv_quant_config,
+    duplicate_context_wkv_weights,
+)
 from vllm.models.deepseek_v4.xpu.model import make_deepseek_v4_expert_params_mapping
 from vllm.models.deepseek_v41.common.ops import quantize_and_insert_k_cache
+from vllm.models.deepseek_v41.nvidia.ops.fused_markov import FusedMarkovSampler
 
-from .fused_markov import FusedMarkovSampler
 from .model import (
     DeepseekV41XPUDecoderLayer,
     DeepseekV41XPUModel,
@@ -60,28 +65,6 @@ logger = init_logger(__name__)
 # MoE expert scale suffix differs by expert dtype (mirrors deepseek_v4 loaders):
 # fp4 experts register ``.weight_scale``; block-fp8 experts ``.weight_scale_inv``.
 _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
-_CONTEXT_WKV_RE = re.compile(r"^mtp\.(\d+)\.attn\.wkv\.(.+)$")
-
-
-def _duplicate_context_wkv_weights(
-    weights: Iterable[tuple[str, torch.Tensor]], num_layers: int
-) -> Iterable[tuple[str, torch.Tensor]]:
-    """Load every draft layer's WKV into the cross-layer projection.
-
-    Copy of `deepseek_v4/nvidia/dspark.py`'s helper, which is not importable
-    on XPU (tilelang imports).
-    """
-    for name, weight in weights:
-        yield name, weight
-        match = _CONTEXT_WKV_RE.fullmatch(name)
-        if match is None:
-            continue
-        layer_idx = int(match.group(1))
-        if layer_idx >= num_layers:
-            continue
-        stacked_weight = weight.detach()
-        stacked_weight.shard_id = layer_idx
-        yield f"context_wkv_proj.{match.group(2)}", stacked_weight
 
 
 class DSparkDeepseekV4Model(nn.Module):
@@ -127,6 +110,7 @@ class DSparkDeepseekV4Model(nn.Module):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=get_runtime_scratch_device(),
         )
 
         current_vllm_config = get_current_vllm_config()
@@ -146,7 +130,10 @@ class DSparkDeepseekV4Model(nn.Module):
             [config.head_dim] * self.num_dspark_layers,
             bias=False,
             return_bias=False,
-            quant_config=vllm_config.quant_config,
+            quant_config=context_wkv_quant_config(
+                vllm_config.quant_config,
+                maybe_prefix(prefix, f"layers.{self.num_hidden_layers}.attn.wkv"),
+            ),
             prefix=maybe_prefix(prefix, "context_wkv_proj"),
             disable_tp=True,
         )
@@ -454,7 +441,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         head_start = n_local_head * tp_rank
         head_end = n_local_head * (tp_rank + 1)
 
-        weights = _duplicate_context_wkv_weights(weights, len(self.model.layers))
+        weights = duplicate_context_wkv_weights(weights, len(self.model.layers))
         for name, loaded_weight in weights:
             mapped = self._remap_dspark_name(name)
             if mapped is None:

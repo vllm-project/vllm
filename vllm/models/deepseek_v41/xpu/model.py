@@ -53,7 +53,11 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
-from vllm.models.deepseek_v4.xpu.model import DeepseekV4MoE
+from vllm.model_executor.utils import get_runtime_scratch_device
+from vllm.models.deepseek_v4.xpu.model import (
+    DeepseekV4MoE,
+    make_deepseek_v4_expert_params_mapping,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -404,10 +408,12 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         aux_stream_list = [torch.xpu.Stream() for _ in range(3)]
 
         # Reserved topk indices buffer for all Indexer layers to reuse.
+        scratch_device = get_runtime_scratch_device()
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=scratch_device,
         )
         # Two-level candidate filtering, published by candidate_source_layer_id.
         candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
@@ -417,6 +423,7 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 candidate_topk_blocks,
                 dtype=torch.int32,
+                device=scratch_device,
             )
         else:
             self.candidate_block_buffer = None
@@ -931,6 +938,9 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         return torch.cat([loaded_weight, loaded_weight.new_zeros(pad_shape)], dim=dim)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        first_layer = next(iter(islice(self.layers, self.start_layer, self.end_layer)))
+        if first_layer.ffn.use_mega_moe:
+            return make_deepseek_v4_expert_params_mapping(self.config.n_routed_experts)
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="w1",
@@ -938,6 +948,10 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
             ckpt_up_proj_name="w3",
             num_experts=self.config.n_routed_experts,
         )
+
+    def finalize_mega_moe_weights(self) -> None:
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            layer.ffn.finalize_mega_moe_weights()
 
     def finalize_mhc_broadcast_weights(self) -> None:
         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
@@ -1085,6 +1099,7 @@ class DeepseekV41ForCausalLM(  # unref: ignore[unused-class]
     def process_weights_after_loading(self) -> None:
         # Also reached under the dummy loader, which bypasses load_weights.
         self.model.finalize_mhc_broadcast_weights()
+        self.model.finalize_mega_moe_weights()
         for module in self.modules():
             if isinstance(module, DeepseekV41XPUAttention) and module.use_sp_shardq:
                 module.build_sp_shardq_weight_views()

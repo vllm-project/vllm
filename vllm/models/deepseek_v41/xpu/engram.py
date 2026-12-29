@@ -20,13 +20,13 @@ from collections.abc import Generator
 import torch
 
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.deepseek_v41.common import engram as common_engram
 from vllm.models.deepseek_v41.common.engram import Engram as BaseEngram
 from vllm.models.deepseek_v41.common.engram import EngramLayout
 from vllm.models.deepseek_v41.common.engram import (
     ParallelEngramEmbedding as BaseParallelEngramEmbedding,
 )
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 
 @contextlib.contextmanager
@@ -62,6 +62,7 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
         head_sizes: tuple[int, ...],
         block_size: int = 32,
         cpu_offload: bool = False,
+        packed_fp4: bool = False,
     ) -> None:
         with _xpu_engram_init(cpu_offload):
             super().__init__(
@@ -70,45 +71,12 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
                 head_sizes,
                 block_size,
                 cpu_offload=cpu_offload,
+                packed_fp4=packed_fp4,
             )
 
     def uses_engram_dp(self) -> bool:
         """Shard and exchange only the pinned-host table."""
         return self.cpu_offload and self.dp_size > 1
-
-    def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if not self.cpu_offload or torch.get_default_device().type == "meta":
-            return super()._allocate_weights()
-        # Model initialization may be inside a device context.
-        return (
-            torch.empty(
-                self.part_num_embeddings,
-                self.dim,
-                dtype=torch.float8_e4m3fn,
-                device="cpu",
-                pin_memory=True,
-            ),
-            torch.empty(
-                self.part_num_embeddings,
-                self.dim // self.block_size,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            ),
-        )
-
-    def _storage(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if not self.cpu_offload:
-            return super()._storage()
-        src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr())
-        if self._view_src != src:
-            self._views = (
-                get_accelerator_view_from_cpu_tensor(self.weight.data),
-                get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
-            )
-            self._view_src = src
-        assert self._views is not None
-        return self._views
 
 
 class Engram(BaseEngram):
@@ -124,14 +92,17 @@ class Engram(BaseEngram):
             layout.head_dim,
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
             cpu_offload=engram_config.cpu_offload,
+            packed_fp4=layout.packed_fp4,
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
+        device = get_runtime_scratch_device()
         self.staged_rows = torch.empty(
             max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols,
             head_dim,
             dtype=torch.bfloat16,
+            device=device,
         )
         if self.embed_tokens.cpu_offload:
             self._prefetch_stream = torch.xpu.Stream(device=self.staged_rows.device)
@@ -141,6 +112,7 @@ class Engram(BaseEngram):
                 max_tokens * self.embed_tokens.dp_size,
                 self.embed_tokens.n_hash_cols,
                 dtype=torch.int32,
+                device=device,
             )
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
