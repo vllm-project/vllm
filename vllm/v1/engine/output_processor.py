@@ -819,7 +819,7 @@ class OutputProcessor:
 
             error = engine_core_output.error
             if error is not None and req_state.queue is not None:
-                # Rejected on arrival, e.g. by a paused engine; nothing was run.
+                # Rejected on arrival or, at the shutdown deadline, cut off.
                 if held_output := req_state.flush_held_tokens():
                     req_state.queue.put(held_output)
                 req_state.queue.put(error.to_exception())
