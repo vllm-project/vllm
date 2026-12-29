@@ -1294,6 +1294,9 @@ class EngineCore:
         """Return the latest committed weight version."""
         return self._weight_version.current
 
+    def get_weight_info(self) -> tuple[str, str]:
+        return self._weight_version.get_info(self.collective_rpc)
+
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
 

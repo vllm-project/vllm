@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
@@ -49,6 +49,11 @@ class BatchTransferResult:
 
 class TransferBackend(ABC):
     """Moves KV blocks between two workers synchronously."""
+
+    @property
+    def config_report_reader(self) -> Callable[[], object] | None:
+        """Optional native reader, available after engine initialization."""
+        return None
 
     @property
     @abstractmethod
