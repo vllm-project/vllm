@@ -15,6 +15,12 @@ def test_bench_startup():
         "vllm",
         "bench",
         "startup",
+        "--num-iters-cold",
+        "1",
+        "--num-iters-warmup",
+        "1",
+        "--num-iters-warm",
+        "1",
     ]
     result = subprocess.run(command, capture_output=True, text=True)
     print(result.stdout)
