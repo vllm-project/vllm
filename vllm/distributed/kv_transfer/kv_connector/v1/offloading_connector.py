@@ -46,11 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    is_mamba_group,
-    is_mamba_prefix_caching_group,
-)
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -79,29 +75,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler
 
-    @cached_property
-    def _offloads_all_mamba_state(self) -> bool:
-        """Whether every Mamba group's prefix-cached state is offloaded."""
-        groups = self._kv_cache_config.kv_cache_groups
-        offloaded = set(get_offloading_group_ids(self._kv_cache_config))
-        mamba_group_ids = [
-            group_id for group_id, group in enumerate(groups) if is_mamba_group(group)
-        ]
-        return bool(mamba_group_ids) and all(
-            group_id in offloaded and is_mamba_prefix_caching_group(groups[group_id])
-            for group_id in mamba_group_ids
-        )
-
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # Divergent hits are resolved by a longer external hit or by
         # get_hybrid_backfill_tokens(); the scheduler reconciles otherwise.
         cs = self.connector_scheduler
-        return (
-            cs is not None
-            and self._offloads_all_mamba_state
-            and cs.supports_hybrid_backfill
-        )
+        return cs is not None and cs.supports_hybrid_backfill
 
     @property
     def requires_kv_delivery(self) -> bool:

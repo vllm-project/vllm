@@ -16,13 +16,13 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
-    MambaManager,
     RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -146,6 +146,36 @@ def resolve_mamba_align_size(
     return mamba_align_size
 
 
+def supports_hybrid_backfill(
+    kv_group_configs: Sequence[GroupOffloadConfig], kv_cache_config: KVCacheConfig
+) -> bool:
+    """Whether one boundary chunk from the tier restores every group's state.
+
+    Every Mamba group must be offloaded with prefix caching, and every
+    offloaded group must share one chunk size and resume from a single chunk:
+    full attention and one-chunk windows qualify, wider sliding windows and
+    end-anchored DFlash loads do not.
+    """
+    offloaded = {cfg.group_idx for cfg in kv_group_configs}
+    mamba_groups = [
+        (group_id, group)
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if is_mamba_group(group)
+    ]
+    return (
+        bool(mamba_groups)
+        and all(
+            group_id in offloaded and is_mamba_prefix_caching_group(group)
+            for group_id, group in mamba_groups
+        )
+        and len({cfg.tokens_per_chunk for cfg in kv_group_configs}) == 1
+        and all(
+            (cfg.sliding_window_size_in_chunks or 1) == 1 and not cfg.has_anchored_load
+            for cfg in kv_group_configs
+        )
+    )
+
+
 class SchedulerOffloadConfig(NamedTuple):
     kv_group_configs: tuple[GroupOffloadConfig, ...]
     blocks_per_chunk: int
@@ -165,37 +195,12 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    supports_hybrid_backfill: bool = False
 
     @property
     def supports_handoff(self) -> bool:
         """Whether the KV cache manager can hand off state blocks."""
         return any(cfg.requires_cow_source for cfg in self.kv_group_configs)
-
-    @property
-    def supports_hybrid_backfill(self) -> bool:
-        """Whether one boundary chunk restores every group's state.
-
-        The boundary walk loads a single chunk per group at a common token
-        boundary, so every group must share one chunk size and resume from
-        that one chunk. Full-attention groups and one-chunk windows (Mamba
-        included) qualify; wider sliding windows and end-anchored DFlash
-        loads do not.
-        """
-        chunk_sizes = {cfg.tokens_per_chunk for cfg in self.kv_group_configs}
-        has_recurrent_state = any(
-            isinstance(cfg.manager_config.params, MambaManager.Params)
-            and cfg.manager_config.params.enable_prefix_caching
-            for cfg in self.kv_group_configs
-        )
-        return (
-            has_recurrent_state
-            and len(chunk_sizes) == 1
-            and all(
-                (cfg.sliding_window_size_in_chunks or 1) == 1
-                and not cfg.has_anchored_load
-                for cfg in self.kv_group_configs
-            )
-        )
 
     @property
     def partial_tail_block_size(self) -> int:
@@ -374,6 +379,9 @@ class SchedulerOffloadConfig(NamedTuple):
             cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,
             store_triggers=store_triggers,
+            supports_hybrid_backfill=supports_hybrid_backfill(
+                kv_group_configs, kv_cache_config
+            ),
         )
 
 

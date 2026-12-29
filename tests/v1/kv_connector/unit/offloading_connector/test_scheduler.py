@@ -92,6 +92,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     KeyBatch,
     RequestOffloadState,
     SchedulerOffloadConfig,
+    supports_hybrid_backfill,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
@@ -12782,30 +12783,21 @@ def test_hybrid_backfill_respects_external_kv_opt_out():
 
 @pytest.mark.cpu_test
 def test_hybrid_backfill_gate_requires_common_single_chunk_groups():
+    """One boundary chunk restores every group only with a common chunk size,
+    no window wider than one chunk, and no end-anchored (DFlash) load."""
     scheduler = _make_partial_tail_scheduler()
-    config = scheduler.config
-    assert config.supports_hybrid_backfill
+    assert scheduler.config.supports_hybrid_backfill
+    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+    full, *rest = scheduler.config.kv_group_configs
+    assert supports_hybrid_backfill((full, *rest), kv_cache_config)
 
-    groups = list(config.kv_group_configs)
-    wider_window = groups[0]._replace(sliding_window_size_in_chunks=2)
-    assert not config._replace(
-        kv_group_configs=(wider_window, *groups[1:])
-    ).supports_hybrid_backfill
-
-    different_chunk = groups[0]._replace(tokens_per_chunk=8)
-    assert not config._replace(
-        kv_group_configs=(different_chunk, *groups[1:])
-    ).supports_hybrid_backfill
-
-    anchored = SimpleNamespace(
-        tokens_per_chunk=groups[0].tokens_per_chunk,
-        sliding_window_size_in_chunks=1,
-        has_anchored_load=True,
-        manager_config=SimpleNamespace(params=object()),
-    )
-    assert not config._replace(
-        kv_group_configs=(anchored, *groups[1:])
-    ).supports_hybrid_backfill
+    draft = _anchored_groups()[1].manager_config
+    for changed in (
+        full._replace(sliding_window_size_in_chunks=2),
+        full._replace(tokens_per_chunk=full.tokens_per_chunk // 2),
+        full._replace(manager_config=draft, sliding_window_size_in_chunks=1),
+    ):
+        assert not supports_hybrid_backfill((changed, *rest), kv_cache_config)
 
 
 @pytest.mark.parametrize(
