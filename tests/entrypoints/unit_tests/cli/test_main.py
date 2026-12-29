@@ -36,6 +36,12 @@ import vllm.entrypoints.cli as cli
         (["chat", "--help"], "chat", "openai", "chat"),
         (["complete", "--help"], "complete", "openai", "complete"),
         (["serve", "--help"], "serve", "serve", "serve"),
+        (
+            ["preload", "--help=all"],
+            "Run a zero-CUDA WeightVault",
+            "preload",
+            "preload",
+        ),
     ],
 )
 def test_cli_loads_and_builds_only_requested_command(args, output, module, command):
@@ -85,6 +91,12 @@ def test_cli_loads_and_builds_only_requested_command(args, output, module, comma
         assert output in result.stdout
     else:
         assert result.stdout == importlib.metadata.version("vllm") + "\n"
+    if output == "vLLM CLI":
+        assert "zero-CUDA WeightVault" in result.stdout
+        assert "weight cache daemons" not in result.stdout
+    if command == "preload":
+        assert "--weight-cache-socket-dir" in result.stdout
+        assert "--weight-cache-backend" not in result.stdout
 
 
 def test_cli_registry_matches_command_factories():
@@ -165,15 +177,6 @@ def test_cli_version_keeps_argument_preprocessing(tmp_path):
     [
         (["launch", "probe", "--probe-value", "7"], "probe_value=7"),
         (["bench", "probe", "--probe-value", "7"], "probe_value=7"),
-        (
-            [
-                "preload",
-                "--weight-cache-backend",
-                "cli_probe_ipc",
-                "--help=weight-cache-backend",
-            ],
-            "cli_probe_ipc",
-        ),
         (["run-batch", "--help=tool-call-parser"], "cli_probe_tool"),
         (["snapshot", "create", "--help=tool-call-parser"], "cli_probe_tool"),
     ],
@@ -193,13 +196,8 @@ def test_general_plugin_registrations_are_visible(tmp_path, args, output):
         def register():
             from vllm.entrypoints.cli.benchmark.base import BenchmarkSubcommandBase
             from vllm.entrypoints.cli.launch import LaunchSubcommandBase
-            from vllm.preload.ipc_backends import IPC_BACKENDS, TorchIPCBackend
             from vllm.tool_parsers import ToolParserManager
 
-            class ProbeIPC(TorchIPCBackend):
-                pass
-
-            IPC_BACKENDS["cli_probe_ipc"] = ProbeIPC
             ToolParserManager.register_lazy_module(
                 "cli_probe_tool",
                 "vllm.tool_parsers.hermes_tool_parser",
@@ -266,3 +264,112 @@ def test_renamed_subcommand_keeps_its_help():
     RenamedSnapshot().subparser_init(subparsers)
     assert "custom-snapshot" in root.format_help()
     assert "Create, inspect, or restore" in root.format_help()
+
+
+@pytest.mark.parametrize(
+    ("args", "output"),
+    [
+        (
+            ["bench", "platform-probe", "--probe-value", "7"],
+            "platform_probe=7",
+        ),
+        (
+            ["launch", "platform-launch", "--probe-value", "7"],
+            "platform_launch=7",
+        ),
+        (
+            ["launch", "render", "--help=tool-call-parser"],
+            "cli_platform_tool",
+        ),
+        (["run-batch", "--help=tool-call-parser"], "cli_platform_tool"),
+        (["snapshot", "create", "--help=tool-call-parser"], "cli_platform_tool"),
+        (
+            ["serve", "--help=probe-platform-int"],
+            "probe-platform-int",
+        ),
+        (
+            ["preload", "--help=probe-platform-int"],
+            "No group or arguments matching 'probe-platform-int'.",
+        ),
+    ],
+)
+def test_platform_plugin_registrations_are_visible(tmp_path, args, output):
+    # Register a real out-of-tree platform using an entry point. Its global
+    # registrations must be visible before the selected parser is constructed.
+    metadata = tmp_path / "cli_platform_probe-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: cli-platform-probe\nVersion: 1.0\n"
+    )
+    (metadata / "entry_points.txt").write_text(
+        "[vllm.platform_plugins]\ncli_platform_probe=cli_platform_probe:platform\n"
+    )
+    (tmp_path / "cli_platform_probe.py").write_text(
+        dedent("""
+        from vllm.platforms.cpu import CpuPlatform
+
+        def platform():
+            return "cli_platform_probe.ProbePlatform"
+
+        class ProbePlatform(CpuPlatform):
+            @classmethod
+            def pre_register_and_update(cls, parser=None):
+                from vllm.entrypoints.cli.benchmark.base import BenchmarkSubcommandBase
+                from vllm.entrypoints.cli.launch import LaunchSubcommandBase
+                from vllm.tool_parsers import ToolParserManager
+
+                ToolParserManager.register_lazy_module(
+                    "cli_platform_tool",
+                    "vllm.tool_parsers.hermes_tool_parser",
+                    "Hermes2ProToolParser",
+                )
+
+                global PlatformProbe, PlatformLaunch
+                if "PlatformProbe" not in globals():
+                    class PlatformProbe(BenchmarkSubcommandBase):
+                        name = "platform-probe"
+                        help = "Platform extension benchmark."
+
+                        @classmethod
+                        def add_cli_args(cls, parser):
+                            parser.add_argument("--probe-value", type=int)
+
+                        @staticmethod
+                        def cmd(args):
+                            print(f"platform_probe={args.probe_value}")
+
+                if "PlatformLaunch" not in globals():
+                    class PlatformLaunch(LaunchSubcommandBase):
+                        name = "platform-launch"
+                        help = "Platform extension launcher."
+
+                        @classmethod
+                        def add_cli_args(cls, parser):
+                            super().add_cli_args(parser)
+                            parser.add_argument("--probe-value", type=int)
+
+                        @staticmethod
+                        def cmd(args):
+                            print(f"platform_launch={args.probe_value}")
+
+                if parser is not None:
+                    parser.add_argument("--probe-platform-int", type=int, default=13)
+        """)
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "vllm.entrypoints.cli.main", *args],
+        env={
+            **os.environ,
+            "VLLM_PLUGINS": "cli_platform_probe",
+            "PYTHONPATH": os.pathsep.join(
+                [str(tmp_path), os.environ.get("PYTHONPATH", "")]
+            ),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output in result.stdout
+    if args[0] == "preload":
+        assert "--probe-platform-int" not in result.stdout

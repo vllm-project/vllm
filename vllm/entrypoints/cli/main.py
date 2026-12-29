@@ -99,12 +99,16 @@ def main():
             f".{CLI_COMMANDS[name].module}", "vllm.entrypoints.cli"
         )
         snapshot_create = name == "snapshot" and sys.argv[1:3] == ["snapshot", "create"]
-        if name in ("launch", "bench", "preload", "run-batch") or snapshot_create:
-            # These parsers consume extension registrations before their own
-            # engine argument setup (nested commands, backends or tool parsers).
+        if name in ("launch", "bench", "run-batch") or snapshot_create:
+            # These parsers read extension registries (nested commands or tool
+            # parsers) before their own engine argument setup. Constructing the
+            # serve parser first used to populate those registries.
             from vllm.plugins import load_general_plugins
 
             load_general_plugins()
+            from vllm.platforms import current_platform
+
+            current_platform.pre_register_and_update()
         if name == "snapshot":
             new_cmds = cmd_module.cmd_init(create_requested=snapshot_create)
         else:
