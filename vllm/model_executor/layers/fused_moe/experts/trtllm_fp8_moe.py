@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -120,13 +119,6 @@ class TrtLlmFp8ExpertsBase:
         )
         if not supported:
             return supported, reason
-        if moe_config.use_mooncake_ep_v2_kernels:
-            config = get_current_vllm_config_or_none()
-            if (weight_key, activation_key) != (
-                kFp8Static128BlockSym,
-                kFp8Dynamic128Sym,
-            ) or (config is not None and config.kernel_config.deepep_v2_do_expand):
-                return False, "Mooncake EP V2 requires contiguous Block FP8 dispatch"
         if (
             moe_config.swiglu_limit is not None
             or moe_config.swiglu_alpha is not None
