@@ -8,7 +8,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, bail_invalid_request};
 use crate::state::AppState;
 use crate::utils::{Json, deserialize_query_bool, utility_call_error};
 
@@ -43,6 +43,13 @@ pub async fn reset_prefix_cache(
 
 /// Reset the multi-modal cache.
 pub async fn reset_mm_cache(State(state): State<Arc<AppState>>) -> Result<StatusCode, ApiError> {
+    // TODO: clear the cache of an external processor too.
+    if state.chat.has_external_mm_processor() {
+        bail_invalid_request!(
+            "/reset_mm_cache is not supported with an external multimodal processor, whose cache \
+             the Rust frontend cannot clear."
+        );
+    }
     state
         .engine_core_client()
         .reset_mm_cache()

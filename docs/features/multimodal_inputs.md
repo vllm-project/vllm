@@ -842,6 +842,8 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     Each Rust attempt has its own timeout. A request holds a media processing slot across all attempts and backoff delays.
     If all slots are busy (four by default), other requests that need media processing wait, including those with inline images.
 
+    Media for models on the Transformers backend are fetched by Python on both frontends.
+
 ### Video Inputs
 
 Instead of `image_url`, you can pass a video file via `video_url`. Here is a simple example using [LLaVA-OneVision](https://huggingface.co/llava-hf/llava-onevision-qwen2-0.5b-ov-hf).

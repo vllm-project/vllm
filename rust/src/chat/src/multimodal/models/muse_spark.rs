@@ -608,7 +608,7 @@ mod tests {
         use llm_multimodal::{VideoClip, VideoSamplingInfo, VideoSource};
         use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
-        let info = crate::multimodal::tests::muse_spark_info();
+        let info = crate::multimodal::tests::muse_spark_info().into_spec();
         let stamps = async |sampling| {
             let clip = VideoClip::new_with_sample_fps(
                 vec![image::DynamicImage::new_rgb8(56, 56); 4],

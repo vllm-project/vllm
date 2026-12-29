@@ -25,6 +25,7 @@ from vllm.entrypoints.launchers.launcher import (
     _ENGINE_TEARDOWN_S,
     create_server_socket,
 )
+from vllm.entrypoints.launchers.mm_processor import create_mm_processor
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
@@ -457,6 +458,9 @@ def run_multi_api_server(args: argparse.Namespace):
                 data_parallel_size=parallel_config.data_parallel_size,
                 stats_update_address=stats_update_address,
                 model_config=vllm_config.model_config,
+                mm_processor=create_mm_processor(
+                    vllm_config, args.mm_processor_cache_gb
+                ),
             )
         else:
             # Start API server(s).

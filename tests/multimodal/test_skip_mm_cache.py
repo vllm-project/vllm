@@ -354,7 +354,7 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.AsyncMultiModalItemTracker",
+                "vllm.renderers.content_parts.AsyncMultiModalItemTracker",
                 return_value=tracker,
             ),
             patch(

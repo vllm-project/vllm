@@ -207,7 +207,7 @@ fn same_batching(left: &MmField, right: &MmField) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use vllm_engine_core_client::protocol::multimodal::{
@@ -219,7 +219,7 @@ mod tests {
     use super::*;
     use crate::multimodal::tests::qwen3_vl_info;
 
-    fn feature(offset: usize, field: MmField) -> MmFeatureSpec {
+    pub(in crate::multimodal) fn feature(offset: usize, field: MmField) -> MmFeatureSpec {
         MmFeatureSpec {
             data: Some(BTreeMap::from([(
                 "pixels".to_owned(),
@@ -242,7 +242,7 @@ mod tests {
         }
     }
 
-    fn batched() -> MmField {
+    pub(in crate::multimodal) fn batched() -> MmField {
         MmField::Batched(MmBatchedField { keep_on_cpu: false })
     }
 

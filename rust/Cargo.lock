@@ -5357,6 +5357,7 @@ name = "vllm-chat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "asynk-strim-attr",
  "bytes",
  "chrono",
@@ -5436,6 +5437,7 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-managed-engine",
  "vllm-mm-cache",
+ "vllm-mm-processor",
  "vllm-remote-llm",
  "vllm-server",
  "vllm-text",
@@ -5557,6 +5559,26 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-metrics",
  "vllm-shm-object-storage",
+]
+
+[[package]]
+name = "vllm-mm-processor"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror-ext",
+ "tokio",
+ "tracing",
+ "vllm-chat",
+ "vllm-engine-core-client",
+ "zeromq",
 ]
 
 [[package]]
