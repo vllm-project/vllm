@@ -601,11 +601,14 @@ class KVChecksumScheduler:
         bad = np.zeros(len(chunks), dtype=bool)
         for _, sums in checks:
             bad |= sums[index - first] != sent_sums[index - sent_first]
+        end = start + len(block_ids)
         return [
             pos
             for chunk in index[bad].tolist()
-            for pos in range(chunk * blocks_per_chunk, (chunk + 1) * blocks_per_chunk)
-            if start <= pos < start + len(block_ids)
+            for pos in range(
+                max(start, chunk * blocks_per_chunk),
+                min(end, (chunk + 1) * blocks_per_chunk),
+            )
         ]
 
 
@@ -647,13 +650,21 @@ def _chunk_sums(
     """
     blocks_per_chunk = chunk_size // block_size
     end = start + len(values)
-    if end >= cdiv(num_tokens, block_size):
-        values = np.pad(values, (0, -end % blocks_per_chunk))
-        end += -end % blocks_per_chunk
     first = cdiv(start, blocks_per_chunk)
-    last = max(first, end // blocks_per_chunk)
-    whole = values[first * blocks_per_chunk - start : last * blocks_per_chunk - start]
-    return first, whole.reshape(-1, blocks_per_chunk).sum(axis=1, dtype=np.uint64)
+    offset = first * blocks_per_chunk - start
+    if offset >= len(values):
+        return first, np.empty(0, dtype=np.uint64)
+    tail = values[offset:]
+    num_full, rem_len = divmod(len(tail), blocks_per_chunk)
+    has_partial = bool(rem_len and end >= cdiv(num_tokens, block_size))
+    sums = np.empty(num_full + has_partial, dtype=np.uint64)
+    if num_full:
+        tail[: num_full * blocks_per_chunk].reshape(num_full, blocks_per_chunk).sum(
+            axis=1, dtype=np.uint64, out=sums[:num_full]
+        )
+    if has_partial:
+        sums[num_full] = tail[num_full * blocks_per_chunk :].sum(dtype=np.uint64)
+    return first, sums
 
 
 def _sum_replicas(

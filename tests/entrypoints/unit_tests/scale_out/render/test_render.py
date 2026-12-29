@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import meteorjson
 import pytest
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 
 from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
     MockModelConfig,
@@ -37,7 +39,9 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     PlaceholderRangeInfo,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -97,6 +101,36 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     )
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
+
+
+def _render_http_client(serving: ServingRender) -> TestClient:
+    app = FastAPI()
+    init_exception_handler(app)
+    app.include_router(router)
+    app.state.serving_render = serving
+    app.state.args = SimpleNamespace(log_error_stack=False)
+    return TestClient(app)
+
+
+@pytest.mark.skip_global_cleanup
+def test_placeholder_metadata_fields_reuse_renderer_mm_processor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    serving = _build_serving_render(monkeypatch)
+    monkeypatch.setattr(
+        MULTIMODAL_REGISTRY,
+        "create_processor",
+        MagicMock(side_effect=AssertionError("built a new processor")),
+    )
+    assert serving._placeholder_metadata_fields("image") == set()
+
+    mm_processor = MagicMock()
+    fields = mm_processor.info.data_parser.placeholder_metadata_fields
+    fields.return_value = {"image_grid_thw"}
+    serving.online_renderer.renderer.mm_processor = mm_processor
+
+    assert serving._placeholder_metadata_fields("image") == {"image_grid_thw"}
+    fields.assert_called_once_with("image")
 
 
 @pytest.mark.asyncio
@@ -470,3 +504,22 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
         assert kwargs == {}
     else:
         assert kwargs["enable_thinking"] is False
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("prompt", [[9999999], [1, 9999999]])
+def test_completions_render_rejects_out_of_vocab_token_ids_over_http(
+    monkeypatch: pytest.MonkeyPatch, prompt: list[int]
+):
+    """POST /v1/completions/render must reject OOV token ids, not only
+    private _process_tokens helpers."""
+    serving = _build_serving_render(monkeypatch)
+    response = _render_http_client(serving).post(
+        "/v1/completions/render",
+        json={"model": MODEL_NAME, "prompt": prompt},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert "out of vocabulary" in error["message"]
