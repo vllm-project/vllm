@@ -273,7 +273,12 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
     future = executor.collective_rpc(
         "sample_tokens", non_block=True, kv_output_aggregator=aggregator
     )
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    expected_error = (
+        "One or more workers failed: Worker 0: worker failed"
+        if enable_ft
+        else "Worker 0 failed with error 'worker failed'"
+    )
+    with pytest.raises(RuntimeError, match=expected_error):
         future.result()
 
     if enable_ft:
@@ -319,10 +324,18 @@ def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
     elif connector == "kv":
         kwargs["kv_output_aggregator"] = KVOutputAggregator(expected_finished_count=2)
 
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    expected_error = (
+        "Worker 0: device error"
+        if enable_ft
+        else "Worker 0 failed with error 'device error'"
+    )
+    with pytest.raises(RuntimeError, match=expected_error) as exc_info:
         ret = executor.collective_rpc("check_health", non_block=non_block, **kwargs)
         if non_block:
             ret.result()
+
+    if enable_ft and second_fails:
+        assert "Worker 1: previous step" in str(exc_info.value)
 
     assert executor.collective_rpc("handle_ft_command") == [
         "recovered0",

@@ -578,30 +578,27 @@ class MultiprocExecutor(Executor):
                         received[i] = (status, result)
                         break
 
-                if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
-                    error, kv_output = result
-                    if (
-                        not self.vllm_config.parallel_config.enable_fault_tolerance
-                        or self.is_failed
-                    ):
-                        raise RuntimeError(f"Worker {rank} failed with error '{error}'")
-                    failures.append(f"Worker {rank}: {error}")
-                    logger.error("RPC %s failed on worker %d: %s", method, rank, error)
+                if status == WorkerProc.ResponseStatus.SUCCESS:
+                    responses.append(result)
+                    continue
+
+                has_kv_output = (
+                    status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
+                )
+                error, kv_output = result if has_kv_output else (result, None)
+                if (
+                    not self.vllm_config.parallel_config.enable_fault_tolerance
+                    or self.is_failed
+                ):
+                    raise RuntimeError(
+                        f"Worker {rank} failed with error '{error}', please check the"
+                        " stack trace above for the root cause"
+                    )
+                failures.append(f"Worker {rank}: {error}")
+                logger.error("RPC %s failed on worker %d: %s", method, rank, error)
+                if has_kv_output:
                     assert isinstance(kv_output, KVConnectorOutput)
                     responses.append(kv_output)
-                elif status != WorkerProc.ResponseStatus.SUCCESS:
-                    if (
-                        not self.vllm_config.parallel_config.enable_fault_tolerance
-                        or self.is_failed
-                    ):
-                        raise RuntimeError(
-                            f"Worker failed with error '{result}', please check the"
-                            " stack trace above for the root cause"
-                        )
-                    failures.append(f"Worker {rank}: {result}")
-                    logger.error("RPC %s failed on worker %d: %s", method, rank, result)
-                else:
-                    responses.append(result)
 
             if failures:
                 kv_connector_outputs: list[KVConnectorOutput | None] = []
