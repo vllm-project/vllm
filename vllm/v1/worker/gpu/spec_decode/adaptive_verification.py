@@ -667,6 +667,8 @@ class AdaptiveVerificationManager:
             if max_model_len is not None
             else self.req_states.max_model_len
         )
+        if eff_max_model_len > 0:
+            decode_width = max(1, min(decode_width, eff_max_model_len))
 
         l1 = max(
             0,

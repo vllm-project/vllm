@@ -6240,9 +6240,13 @@ def test_mla_sliding_window_guard_ring_isolation_cleanup_and_inkling2():
     from vllm.v1.core.single_type_kv_cache_manager import (
         CircularBufferManager,
         FullAttentionManager,
+        SlidingWindowManager,
     )
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
     from vllm.v1.worker.gpu.spec_decode.cost_surface import extract_ctx_windows
     from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
         build_dummy_mamba_slot_plan,
@@ -6258,11 +6262,40 @@ def test_mla_sliding_window_guard_ring_isolation_cleanup_and_inkling2():
     mla_group = KVCacheGroup.from_layers(
         {"mla.0": FullAttentionManager.layer_config(attn_spec)}
     )
+    # Full-only MLA normalizes to empty tuple without raising AttributeError.
     target_w, draft_w = extract_ctx_windows(
         [mla_group],
         {"mla.0": SimpleNamespace(impl=SimpleNamespace())},
     )
-    assert len(target_w) == 1 and target_w[0][1] is None and draft_w == ()
+    assert target_w == () and draft_w == ()
+    # Mixed MLA (no sliding_window attr) + SWA produces both window buckets.
+    swa_group = KVCacheGroup.from_layers(
+        {"swa.0": SlidingWindowManager.layer_config(attn_spec, sliding_window=4096)}
+    )
+    mixed_w, mixed_dw = extract_ctx_windows(
+        [mla_group, swa_group],
+        {
+            "mla.0": SimpleNamespace(impl=SimpleNamespace()),
+            "swa.0": SimpleNamespace(impl=SimpleNamespace(sliding_window=(4096, 0))),
+        },
+    )
+    assert len(mixed_w) == 2 and mixed_w[0][1] == 4096 and mixed_w[1][1] is None
+    assert mixed_dw == ()
+
+    # 1b. Tight max_model_len < 1 + K still emits FULL-graph decode probes.
+    mgr_tight = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr_tight.is_tree_mode = False
+    mgr_tight.num_speculative_steps = 8
+    mgr_tight.num_bonus_tokens = 1
+    mgr_tight.req_states = SimpleNamespace(
+        max_num_reqs=4, max_num_batched_tokens=64, max_model_len=8
+    )
+    tight_batches = list(
+        mgr_tight.batches_to_profile(
+            [1, 2, 4, 8, 16, 32], max_probe_reqs=2, max_model_len=8
+        )
+    )
+    assert tight_batches and {b["num_reqs"] for b in tight_batches}.issuperset({1, 2})
 
     # 2. CircularBufferManager (C2 ring) gets disjoint pool-0 slots & cleanup.
     ring_spec = AttentionSpec(
