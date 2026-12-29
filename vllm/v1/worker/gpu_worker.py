@@ -64,6 +64,7 @@ from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
+    WeightUpdateState,
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -257,8 +258,8 @@ class Worker(WorkerBase):
         # is available, since the engine needs a reference to the model.
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        # Update targets (is_draft) whose weights may be incomplete.
-        self._incomplete_weight_updates: set[bool] = set()
+        # State of each update target (is_draft) not left COMMITTED.
+        self._weight_update_states: dict[bool, WeightUpdateState] = {}
         self._weight_update_is_draft = False
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
@@ -1925,14 +1926,15 @@ class Worker(WorkerBase):
             logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
-        return bool(self._incomplete_weight_updates)
+        return bool(self._weight_update_states)
+
+    def get_weight_update_state(self) -> str:
+        return WeightUpdateState.worst(self._weight_update_states.values()).value
 
     def start_weight_update(self) -> None:
-        """Start a new weight update session.
+        """Start a weight update session, restarting if one is already active.
 
-        Delegates engine-specific preparation (e.g. layerwise reload setup) to
-        the configured weight transfer engine. The worker only tracks that a
-        session is active.
+        Delegates preparation to the configured weight transfer engine.
         """
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update()
@@ -1966,10 +1968,7 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            raise RuntimeError(
-                "start_weight_update called while a weight update is already "
-                "active. Call finish_weight_update first."
-            )
+            self._end_weight_update(refresh=False)
 
         draft_model = self.get_draft_model() if is_draft else None
         try:
@@ -1981,9 +1980,11 @@ class Worker(WorkerBase):
                 share_source_lm_heads(draft_model)
             # Starting may already move weights; only a successful finish
             # restores them.
-            self._incomplete_weight_updates.add(is_draft)
+            self._weight_update_states[is_draft] = WeightUpdateState.INCOMPLETE
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
+            if is_draft in self._weight_update_states:
+                self._weight_update_states[is_draft] = WeightUpdateState.POISONED
             self.weight_transfer_engine.reset_weight_update_target()
             if draft_model is not None:
                 restore_quantized_lm_heads(draft_model, refresh=False)
@@ -2043,6 +2044,10 @@ class Worker(WorkerBase):
     def _end_weight_update(self, refresh: bool) -> None:
         assert self.weight_transfer_engine is not None
         self._weight_update_active = False
+        if not refresh:
+            self._weight_update_states[self._weight_update_is_draft] = (
+                WeightUpdateState.POISONED
+            )
         self._weight_update_kv_cache_loan.close()
         self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (
@@ -2063,19 +2068,19 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             try:
                 self.weight_transfer_engine.finish_weight_update()
+                self._end_weight_update(refresh=True)
+                # Weight transfer bypasses GPUModelRunner.reload_weights().
+                if not self._weight_update_is_draft:
+                    self.model_runner.on_target_weights_replaced()
             except BaseException:
-                # a failed finish cannot be retried: end the session so that
-                # a new full update can start
-                self._end_weight_update(refresh=False)
+                if self._weight_update_active:
+                    self._end_weight_update(refresh=False)
+                else:
+                    self._weight_update_states[self._weight_update_is_draft] = (
+                        WeightUpdateState.POISONED
+                    )
                 raise
-            finally:
-                self._weight_update_kv_cache_loan.close()
-            self._end_weight_update(refresh=True)
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
-
-        # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft:
-            self.model_runner.on_target_weights_replaced()
+            self._weight_update_states.pop(self._weight_update_is_draft, None)
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

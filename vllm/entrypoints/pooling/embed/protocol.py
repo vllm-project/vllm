@@ -171,18 +171,17 @@ _CHAT_ONLY_FIELDS = frozenset(EmbeddingChatRequest.model_fields).difference(
 
 
 def _validate_embedding_request(data: Any, handler: ValidatorFunctionWrapHandler):
-    # Smart-mode union validation tries every member, and the chat members are
-    # slow to reject plain inputs, so try the completion request first when no
-    # chat member could accept the body.
-    if (
-        isinstance(data, dict)
-        and "input" in data
-        and _CHAT_ONLY_FIELDS.isdisjoint(data)
-        and not _is_chat_messages(data["input"])
-        and not _is_batched_chat_messages(data["input"])
-    ):
+    if isinstance(data, dict) and "input" in data and "messages" not in data:
+        input_data = data["input"]
         try:
-            return EmbeddingCompletionRequest.model_validate(data)
+            # Completion validation would count the turns as separate prompts.
+            if _is_chat_messages(input_data):
+                return EmbeddingChatInputRequest.model_validate(data)
+            # Avoid trying the chat models for completion-style inputs.
+            if _CHAT_ONLY_FIELDS.isdisjoint(data) and not _is_batched_chat_messages(
+                input_data
+            ):
+                return EmbeddingCompletionRequest.model_validate(data)
         except ValidationError:
             pass
     return handler(data)
