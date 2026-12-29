@@ -28,6 +28,7 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import MultiModalDataDict, PromptType, TokensPrompt
 from vllm.logger import init_logger
+from vllm.models.nemotron_h import NemotronHForCausalLM, NemotronHMTP
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import MultiModalDataItems, MultiModalDataParser
@@ -54,12 +55,11 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsMultiModalEmbeddings,
     SupportsPP,
+    SupportsReplaySSM,
     SupportsTranscription,
 )
 from .module_mapping import MultiModelKeys
 from .nemotron3_5_transcribe_audio import Nemotron3_5TranscribeAudioTower
-from .nemotron_h import NemotronHForCausalLM
-from .nemotron_h_mtp import NemotronHMTP
 from .utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
@@ -410,6 +410,7 @@ class Nemotron3_5TranscribeForConditionalGeneration(
     IsHybrid,
     SupportsMambaPrefixCaching,
     SupportsEagle3,
+    SupportsReplaySSM,
     SupportsTranscription,
 ):
     packed_modules_mapping = NemotronHForCausalLM.packed_modules_mapping

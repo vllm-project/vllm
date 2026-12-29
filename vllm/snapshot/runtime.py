@@ -823,7 +823,7 @@ class LocalSnapshotTools:
     def _torch_identity(self) -> tuple[str, str]:
         torch_version = importlib.metadata.version("torch")
         torch_spec = importlib.util.find_spec("torch")
-        locations = torch_spec and torch_spec.submodule_search_locations
+        locations = torch_spec.submodule_search_locations if torch_spec else None
         if not locations:
             raise RuntimeError("installed torch package could not be located")
         version_path = Path(next(iter(locations))) / "version.py"

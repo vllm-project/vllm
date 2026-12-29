@@ -7,9 +7,11 @@ assert on the config `load_eagle_model` hands to `get_model`.
 """
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm.config import CacheConfig, LoadConfig, SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -30,6 +32,7 @@ class _KernelConfig:
 @dataclass(slots=True)
 class _CacheConfig:
     cache_dtype: str = "auto"
+    kv_cache_dtype_per_layer: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -47,12 +50,26 @@ class _SpeculativeConfig:
 
 
 @dataclass(slots=True)
+class _EPLBConfig:
+    initial_placement: str | None = None
+
+
+@dataclass(slots=True)
+class _ParallelConfig:
+    eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
+
+
+@dataclass(slots=True)
 class _VllmConfig:
     attention_config: _AttentionConfig
     kernel_config: _KernelConfig
     cache_config: _CacheConfig
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
+    model_config: SimpleNamespace = field(
+        default_factory=lambda: SimpleNamespace(dtype=torch.bfloat16)
+    )
 
 
 def _config(target_backend: str, draft_backend: str | None) -> _VllmConfig:
@@ -100,6 +117,14 @@ def test_override_does_not_mutate_the_target_config():
     assert cfg.attention_config.backend == "FLASHINFER"
 
 
+def test_draft_drops_target_per_layer_kv_cache_dtypes():
+    cfg = _config("FLASHMLA_SPARSE", None)
+    cfg.cache_config.kv_cache_dtype_per_layer = {"fp8_ds_mla": "0"}
+    used = _capture_draft_config(cfg)
+    assert used.cache_config.kv_cache_dtype_per_layer == {}
+    assert cfg.cache_config.kv_cache_dtype_per_layer == {"fp8_ds_mla": "0"}
+
+
 def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
     """The draft's metadata builders read the same kernel overrides as its
     layers, without losing state the engine core resolved on the target, e.g.
@@ -118,6 +143,7 @@ def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
     speculator.vllm_config = cfg
     speculator.speculative_config = cfg.speculative_config
     speculator.requires_non_causal = True
+    speculator.dtype = torch.bfloat16
 
     used = speculator.attn_vllm_config
 

@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsModular,
+    TrtLlmNvFp4ExpertsMonolithic,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_static_weights_for_trtllm_fp4_moe,
@@ -318,6 +319,84 @@ def test_trtllm_fp4_moe_no_graph(
             apply_router_weight_on_input=False,
         )
         assert isinstance(trtllm_output, torch.Tensor)
+
+        if activation == MoEActivation.RELU2_NO_MUL:
+            seen: list[torch.Tensor | None] = []
+
+            def capture(routes, output):
+                seen.append(routes.topk_ids)
+
+            trtllm_experts.fused_experts.post_gemm2_hook = capture
+            trtllm_experts.apply(
+                hidden_states=a,
+                w1=w1_q,
+                w2=w2_q,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+            assert len(seen) == 1 and torch.equal(seen.pop().long(), topk_ids.long())
+
+            if not per_token_activation:
+                # Ergo's MiniMax2 routing. Each token favors a 16-expert window
+                # whose even experts lead on logits; the bias on odd experts
+                # flips the winners to the window's 8 odd experts.
+                j = torch.arange(e, device=a.device)
+                start = torch.arange(m, device=a.device)[:, None] * 16 % e
+                window = (j >= start) & (j < start + 16)
+                odd = j % 2 == 1
+                logits = torch.where(window, 3.0 - odd.float(), -2.0)
+                bias = odd.float()
+                expected = start + 1 + 2 * torch.arange(topk, device=a.device)
+                mono = TrtLlmNvFp4ExpertsMonolithic(
+                    replace(moe_config, routing_method=RoutingMethodType.MiniMax2),
+                    quant_config,
+                )
+                mono.post_gemm2_hook = capture
+                assert quant_config.a1_gscale is not None
+                packed, sf = ops.scaled_fp4_quant(
+                    a, quant_config.a1_gscale[0], is_sf_swizzled_layout=False
+                )
+
+                def run_mono(replay):
+                    mono.apply(
+                        hidden_states=packed,
+                        w1=w1_q,
+                        w2=w2_q,
+                        router_logits=logits,
+                        activation=activation,
+                        global_num_experts=e,
+                        expert_map=None,
+                        a1q_scale=sf,
+                        apply_router_weight_on_input=False,
+                        e_score_correction_bias=bias,
+                        routed_scaling_factor=1.0,
+                        routing_replay_out=replay,
+                    )
+
+                def new_replay():
+                    return torch.full((m, topk), -1, device=a.device, dtype=torch.int16)
+
+                # Default off: the hook runs without ids; caller replay still fills.
+                replay = new_replay()
+                run_mono(None)
+                run_mono(replay)
+                assert seen == [None, None]
+                torch.testing.assert_close(replay.sort().values.long(), expected)
+
+                seen.clear()
+                mono.include_topk_ids = True
+                opted = new_replay()
+                run_mono(None)
+                run_mono(opted)
+                assert len(seen) == 2
+                # Winners tie, so only a launch's own replay fixes their order.
+                for ids in seen:
+                    torch.testing.assert_close(ids.sort().values.long(), expected)
+                assert torch.equal(seen[1], opted)
 
         # Reference: round-trip activations and weights through FP4
         # quant/dequant so the comparison isolates kernel/activation behavior

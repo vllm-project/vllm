@@ -29,6 +29,7 @@ from vllm.model_executor.models.transformers.fx_utils import (
 )
 from vllm.model_executor.models.transformers.layers import get_act_and_mul_fn
 from vllm.model_executor.models.transformers.utils import (
+    Style,
     log_replacement,
     replace_linear_class,
 )
@@ -76,6 +77,10 @@ class GLUFuser(MergedColumnParallelFuser):
     @property
     def up_name(self) -> str:
         return self.linear_names[1]
+
+    @property
+    def closing_name(self) -> str | None:
+        return self.down_name
 
     @classmethod
     def _is_act_of_gate(cls, node: fx.Node, module: nn.Module) -> bool:
@@ -196,9 +201,14 @@ class GLUFuser(MergedColumnParallelFuser):
         return True
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
     ) -> None:
-        super().update_attrs(module, prefix, vllm_config)
+        super().update_attrs(module, prefix, vllm_config, tp_plan=tp_plan)
         act_fn = self._get_act_and_mul(module.get_submodule(self.act_name))
         if self.fuses_act_quant:
             act_fn = ActAndMulQuant(act_fn)
