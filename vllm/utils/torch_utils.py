@@ -320,6 +320,10 @@ def set_default_torch_num_threads(num_threads: int | None = None):
 
     `None` means using the value of the environment variable `OMP_NUM_THREADS`
     (or `1` if that is not available).
+
+    With OpenMP, save and restore the calling thread's setting independently.
+    This does not cap other active threads or isolate PyTorch's shared default
+    for newly initialized threads.
     """
     if num_threads is None:
         num_threads = 1
