@@ -539,7 +539,7 @@ mod tests {
             serde_json::from_value::<ToolStrictLevel>(json!("auto")).unwrap(),
             ToolStrictLevel::Auto
         );
-        assert!("off".parse::<ToolStrictLevel>().is_err());
-        assert!("strict".parse::<ToolStrictLevel>().is_err());
+        "off".parse::<ToolStrictLevel>().unwrap_err();
+        "strict".parse::<ToolStrictLevel>().unwrap_err();
     }
 }
