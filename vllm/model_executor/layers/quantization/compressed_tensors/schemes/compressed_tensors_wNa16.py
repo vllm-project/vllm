@@ -17,10 +17,14 @@ from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
+    MarlinLinearKernel,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    marlin_make_empty,
     marlin_repeat_scales_on_all_ranks,
 )
 from vllm.model_executor.parameter import (
@@ -30,7 +34,7 @@ from vllm.model_executor.parameter import (
     PackedColumnParameter,
     PackedvLLMParameter,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
@@ -106,6 +110,12 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             else WNA16_SUPPORTED_TYPES_MAP[num_bits]
         )
 
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        return isinstance(
+            self.kernel, MarlinLinearKernel
+        ) and self.kernel.config.act_type in (torch.float16, torch.bfloat16)
+
     @classmethod
     def get_min_capability(cls) -> int:
         # Turing and up
@@ -140,15 +150,25 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             zero_points=not self.symmetric,
         )
 
-        if self.use_batch_invariant:
-            kernel_type = None
-            backend_name = "dequantize + batch-invariant matmul"
-        else:
-            kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
-            backend_name = kernel_type.__name__
+        chosen: type[MPLinearKernel] | None
+        try:
+            chosen = choose_mp_linear_kernel(mp_linear_kernel_config)
+        except ValueError:
+            if not self.use_batch_invariant:
+                raise
+            chosen = None
+        use_fallback = self.use_batch_invariant and (
+            chosen is None or not chosen.supports_batch_invariance()
+        )
+        kernel_type = None if use_fallback else chosen
+        backend_name = (
+            kernel_type.__name__
+            if kernel_type is not None
+            else "dequantize + batch-invariant matmul"
+        )
 
         if backend_name not in self._kernel_backends_being_used:
-            logger.info("Using %s for CompressedTensorsWNA16", backend_name)
+            logger.debug("Using %s for CompressedTensorsWNA16", backend_name)
             self._kernel_backends_being_used.add(backend_name)
 
         # If group_size is -1, we are in channelwise case.
@@ -242,23 +262,38 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                 w_s_param_name="weight_scale",
                 w_zp_param_name="weight_zero_point",
             )
+            if self.symmetric and isinstance(self.kernel, MarlinLinearKernel):
+                # Marlin consumes an empty zero-point parameter for symmetric
+                # weights. Register it before processed tensors are attached.
+                layer.register_parameter(
+                    "w_zp", marlin_make_empty(layer.weight_packed.device)
+                )
 
     # Checkpoints are serialized in compressed-tensors format, which is
     # different from the format the kernel may want. Handle repacking here.
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if self.use_batch_invariant:
+        if is_weights_pre_processed():
+            if not self.supports_pre_processed_weights:
+                raise RuntimeError(
+                    "Pre-processed compressed-tensors WNA16 weights require "
+                    "Marlin with FP16 or BF16 activations"
+                )
+            if self.symmetric:
+                assert self.kernel is not None
+                self.kernel.w_zp_name = "w_zp"
+            return
+        if self.kernel is None:
             # Keep the checkpoint layout: Marlin's reduction depends on M.
             for name in ("weight_packed", "weight_scale", "weight_zero_point"):
                 if hasattr(layer, name):
                     replace_parameter(layer, name, getattr(layer, name).data)
             return
-        assert self.kernel is not None
         self.kernel.process_weights_after_loading(layer)
 
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None
     ) -> torch.Tensor:
-        if self.use_batch_invariant:
+        if self.kernel is None:
             shape = torch.Size(
                 (layer.output_size_per_partition, layer.input_size_per_partition)
             )
@@ -279,5 +314,4 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             if bias is not None:
                 output.add_(bias)
             return output
-        assert self.kernel is not None
         return self.kernel.apply_weights(layer, x, bias)

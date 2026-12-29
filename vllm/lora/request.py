@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import Any
+
 import msgspec
 
 
@@ -33,6 +35,11 @@ class LoRARequest(
     tensors per expert). Only consulted when the engine is started with
     `enable_mixed_moe_lora_format=True`; otherwise it is ignored and the
     on-disk format is inferred from the base model."""
+    lora_version: str | None = None
+    """Identifies the adapter's weights in prefix-cache keys and, with
+    `enable_tower_connector_lora`, encoder-cache keys. Use a new value, such as a
+    training step, whenever they change under the same name and path. Finish or abort
+    the adapter's in-flight requests first: their KV is not recomputed."""
 
     def __post_init__(self):
         if self.lora_int_id < 1:
@@ -66,3 +73,31 @@ class LoRARequest(
 
     def __hash__(self) -> int:
         return hash((self.lora_name, self.lora_int_id))
+
+
+class _TensorLoRARequest(LoRARequest):
+    """Worker-local request for internal integrations such as verl.
+
+    Construct this after the framework has received and retained the complete
+    adapter tensors on the worker. Do not pass it through engine requests or
+    the public add_lora RPC. The framework owns update synchronization.
+
+    Warning:
+        Prefix cache keys use the adapter name, path and `lora_version`, not
+        tensor contents. Replacing weights under the same name and path can
+        reuse stale KV cache and produce incorrect outputs, even if the adapter
+        ID changes. The framework must send later engine requests with a new
+        `lora_version` or invalidate the old KV cache before resuming inference;
+        loading or removing an adapter does not do this automatically.
+
+    """
+
+    _lora_tensors: dict[str, Any] | None = None
+    _peft_config: dict[str, Any] | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self._lora_tensors is None or self._peft_config is None:
+            raise ValueError("_lora_tensors and _peft_config must be provided together")
+        if not self._lora_tensors:
+            raise ValueError("_lora_tensors cannot be empty")

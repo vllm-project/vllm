@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUTLASS batch-invariance tests.
 
-The NVFP4 CUTLASS tests in this file must run with ``VLLM_BATCH_INVARIANT=1``
+The NVFP4 CUTLASS tests in this file must run with `VLLM_BATCH_INVARIANT=1`
 before the first relevant native kernel call. Do not run them in the same pytest
 process after tests that intentionally exercise non-batch-invariant NVFP4
 scaled-mm kernels.
@@ -20,9 +20,9 @@ from tests.kernels.quantization.nvfp4_utils import get_nvfp4_global_scale
 from tests.utils import TestFP8Layer, requires_fp8
 from vllm import _custom_ops as ops
 from vllm.model_executor.kernels.linear import fp8_scaled_mm_is_batch_invariant
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    CutlassFP8ScaledMMLinearKernel,
-    TritonFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    CutlassFp8LinearKernel,
+    TritonFp8LinearKernel,
 )
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -102,12 +102,12 @@ def setup_cuda():
     "kernel",
     [
         pytest.param(
-            CutlassFP8ScaledMMLinearKernel,
+            CutlassFp8LinearKernel,
             marks=pytest.mark.skipif(
                 not current_platform.is_cuda(), reason="CUTLASS requires CUDA."
             ),
         ),
-        TritonFP8ScaledMMLinearKernel,
+        TritonFp8LinearKernel,
     ],
 )
 @pytest.mark.parametrize(

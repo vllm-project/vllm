@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The GDP prefill's fused and overlapped paths give the bits of the kernels
+they replace: the one-launch front end against the conv, split-norm and gates
+kernels; the split-norm against the copies and l2norm launches; PDL launches
+against plain ones; the split prefill's gather and scatter against
+index_select / index_copy_; and the mixed-step fork against the serial order."""
+
+import pytest
+import torch
+
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+from vllm.models.nemotron_shortcut.nvidia import (
+    gdp_front,
+    gdp_pdl,
+    gdp_splitgather,
+    mixfork,
+)
+from vllm.models.nemotron_shortcut.nvidia.gdp import plan_gdp_checkpoint_split
+from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import gdp_gates
+from vllm.platforms import current_platform
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+
+pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+
+HEADS, NH = 4, 3  # GDP heads on this rank, Householder steps
+NV, NK, NQ = NH * HEADS, NH * HEADS, HEADS  # 64-wide value, 128-wide key / query heads
+CONV_DIM = NV * 64 + (NK + NQ) * 128
+
+
+def _bits_equal(x: torch.Tensor, y: torch.Tensor) -> bool:
+    return x.shape == y.shape and torch.equal(
+        x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8)
+    )
+
+
+def _rows(num_tokens: int, width: int, device, scale: float = 1.0) -> torch.Tensor:
+    # Rows of a wider buffer, as the projection's slices are.
+    buf = torch.randn(num_tokens, width + 136, device=device) * scale
+    return buf.to(torch.bfloat16)[:, 64 : 64 + width]
+
+
+@pytest.mark.parametrize(
+    "lengths,strided,aligned_stride,offsets",
+    [
+        ((5,), False, False, None),
+        ((64, 1, 130), False, False, None),
+        ((200, 3), False, False, None),
+        ((1, 2, 63, 64, 65, 193), False, False, None),
+        ((200, 3), True, False, None),
+        ((64, 1, 130), False, True, (10, 0, 65)),
+    ],
+)
+@pytest.mark.parametrize("pdl", [False, True])
+def test_front_matches_the_three_kernels(
+    lengths, strided, aligned_stride, offsets, pdl
+):
+    """The fused front end's value / key / query, g / beta and conv state
+    windows equal causal_conv1d_fn -> split_heads_l2norm -> gdp_gates."""
+    if pdl and not current_platform.is_arch_support_pdl():
+        pytest.skip("needs PDL")
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(len(lengths))
+    num_tokens, nseq = sum(lengths), len(lengths)
+    x = _rows(num_tokens, CONV_DIM, device)
+    if aligned_stride:
+        # Async copies need a row stride divisible by 16.
+        # The projection slice above is a multiple of 8 only.
+        x = x.contiguous()
+    weight = (torch.randn(CONV_DIM, 4, device=device) * 0.5).to(torch.bfloat16)
+    # Conv state slots [slots, dim, kernel - 1 + draft tokens]; slot 0 is null.
+    conv_state = torch.randn(nseq + 2, CONV_DIM, 5, device=device).to(torch.bfloat16)
+    cache_indices = torch.arange(1, nseq + 1, device=device, dtype=torch.int32)
+    if strided:
+        # With no speculative decodes the slots can be a block table column.
+        table = cache_indices.new_zeros(nseq, 5)
+        table[:, 1] = cache_indices
+        cache_indices = table[:, 1]
+    has_initial_state = torch.arange(nseq, device=device) % 2 == 0
+    starts = torch.tensor([0, *lengths]).cumsum(0)
+    query_start_loc = starts.to(device=device, dtype=torch.int32)
+    nums8 = torch.tensor([-(-n // 8) for n in lengths])
+    a = _rows(num_tokens, HEADS, device, scale=4)
+    b = _rows(num_tokens, NH * HEADS, device, scale=3)
+    dt_bias = torch.randn(HEADS, device=device)
+    neg_exp_a = -torch.randn(HEADS, device=device).exp()
+
+    expected_state = conv_state.clone()
+    conv = causal_conv1d_fn(
+        x.transpose(0, 1),
+        weight,
+        None,
+        activation="silu",
+        conv_states=expected_state,
+        has_initial_state=has_initial_state,
+        cache_indices=cache_indices,
+        query_start_loc=query_start_loc,
+    ).transpose(0, 1)
+    expected = split_heads_l2norm(conv, NV, NK, NQ)
+    gates = gdp_gates(a, b, dt_bias, neg_exp_a, NH)
+    assert expected is not None and gates is not None
+    operands = (*expected, *gates)
+    phase_rows = None
+    num_phase_rows = 0
+    valid_rows = [slice(None)]
+    if offsets is not None:
+        split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
+        assert split is not None and split.tokens is not None
+        phase_rows = split.phase_rows
+        num_phase_rows = split.num_phase_rows
+        n1 = split.num_tokens_1
+        gathered = gdp_splitgather.gather(split.tokens, n1, operands)
+        assert phase_rows is not None and gathered is not None
+        operands = gathered
+        # The gap between phases is uninitialized.
+        valid_rows = [slice(n1), slice(gdp_splitgather.padded_n1(n1), None)]
+    got = gdp_front.front(
+        x,
+        weight,
+        conv_state,
+        cache_indices,
+        has_initial_state,
+        query_start_loc,
+        nums8,
+        a,
+        b,
+        dt_bias,
+        neg_exp_a,
+        NV,
+        NK,
+        NQ,
+        NH,
+        pdl=pdl,
+        phase_rows=phase_rows,
+        num_phase_rows=num_phase_rows,
+    )
+    assert got is not None
+    for name, actual, want in zip(
+        ("value", "key", "query", "g", "beta"), got, operands
+    ):
+        assert actual.shape == want.shape, name
+        for rows in valid_rows:
+            assert _bits_equal(actual[rows], want[rows]), name
+    assert _bits_equal(conv_state, expected_state)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 33, 300])
+def test_split_norm_matches_l2norm(num_tokens):
+    """The split-norm kernel's value / key / query equal the value copy and
+    the l2norm_fwd launch over the key and query rows that it replaces."""
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(num_tokens)
+    x = _rows(num_tokens, CONV_DIM, device)
+    got = split_heads_l2norm(x, NV, NK, NQ)
+    assert got is not None
+    value, key, query = x.split([NV * 64, NK * 128, NQ * 128], dim=-1)
+    expected = (
+        value.contiguous(),
+        l2norm_fwd(key.contiguous().view(-1, 128)),
+        l2norm_fwd(query.contiguous().view(-1, 128)),
+    )
+    for name, actual, want in zip(("value", "key", "query"), got, expected):
+        assert _bits_equal(actual, want.view(actual.shape)), name
+
+
+def test_pdl_launches_follow_the_platform():
+    """PDL launches are on exactly where the platform supports PDL: decided
+    once from the GPU, with no probe launch."""
+    assert gdp_pdl.supported() == current_platform.is_arch_support_pdl()
+    assert gdp_front.platform_pdl() == current_platform.is_arch_support_pdl()
+
+
+@pytest.fixture
+def pdl_supported():
+    if not gdp_pdl.supported():
+        pytest.skip("needs PDL (Hopper or newer)")
+
+
+@pytest.mark.parametrize("num_rows", [1, 37])
+def test_pdl_row_copies_match_indexing(pdl_supported, num_rows):
+    """The state gather (with the zero fill) and scatter as one PDL launch
+    each equal PyTorch's indexing."""
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(num_rows)
+    pool = torch.randn(64, HEADS, 64, 128, device=device)
+    index = torch.randperm(63, device=device)[:num_rows].add_(1).to(torch.int32)
+    keep = torch.rand(num_rows, device=device) < 0.6
+    gathered = gdp_pdl.gather_rows(pool, index, keep)
+    expected = pool[index.long()].masked_fill(~keep[:, None, None, None], 0)
+    assert gathered is not None and _bits_equal(gathered, expected)
+    rows = torch.randn(num_rows, HEADS, 64, 128, device=device)
+    expected_pool = pool.clone()
+    expected_pool[index.long()] = rows
+    assert gdp_pdl.scatter_rows(pool, index, rows)
+    assert _bits_equal(pool, expected_pool)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 33, 300])
+def test_pdl_launches_match_plain_launches(pdl_supported, num_tokens):
+    """The split-norm and gates kernels launched with PDL give the bits of
+    their plain launches."""
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(num_tokens)
+    x = _rows(num_tokens, CONV_DIM, device)
+    plain = split_heads_l2norm(x, NV, NK, NQ)
+    overlapped = split_heads_l2norm(x, NV, NK, NQ, pdl=True)
+    assert plain is not None and overlapped is not None
+    assert all(_bits_equal(p, o) for p, o in zip(plain, overlapped))
+    a = _rows(num_tokens, HEADS, device, scale=4)
+    b = _rows(num_tokens, NH * HEADS, device, scale=3)
+    dt_bias = torch.randn(HEADS, device=device)
+    neg_exp_a = -torch.randn(HEADS, device=device).exp()
+    plain_gates = gdp_gates(a, b, dt_bias, neg_exp_a, NH)
+    pdl_gates = gdp_gates(a, b, dt_bias, neg_exp_a, NH, pdl=True)
+    assert plain_gates is not None and pdl_gates is not None
+    assert all(_bits_equal(p, o) for p, o in zip(plain_gates, pdl_gates))
+
+
+@pytest.mark.parametrize("pdl", [False, True])
+def test_split_gather_matches_index_select(pdl):
+    """Both phases' rows of the five prefill operands in one launch, phase 2
+    from a 64-row multiple, and the phase-ordered output scattered back."""
+    if pdl and not gdp_pdl.supported():
+        pytest.skip("needs PDL (Hopper or newer)")
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(5)
+    num_tokens, n1 = 150, 70
+    tokens = torch.randperm(num_tokens, device=device)
+    tensors = (
+        torch.randn(num_tokens, HEADS, 128, device=device).to(torch.bfloat16),
+        torch.randn(num_tokens, NH, HEADS, 128, device=device).to(torch.bfloat16),
+        torch.randn(num_tokens, NH, HEADS, 64, device=device).to(torch.bfloat16),
+        torch.rand(num_tokens, HEADS, device=device),
+        torch.rand(num_tokens, NH, HEADS, device=device),
+    )
+    gathered = gdp_splitgather.gather(tokens, n1, tensors, pdl=pdl)
+    assert gathered is not None
+    n1p = gdp_splitgather.padded_n1(n1)
+    assert n1p % 64 == 0 and n1p >= n1
+    for got, t in zip(gathered, tensors):
+        assert _bits_equal(got[:n1], t.index_select(0, tokens[:n1]))
+        assert _bits_equal(got[n1p:], t.index_select(0, tokens[n1:]))
+    phase_ordered = gathered[2]
+    out = torch.zeros_like(tensors[2])
+    assert gdp_splitgather.scatter(tokens, n1, phase_ordered, out, pdl=pdl)
+    expected = torch.zeros_like(out)
+    expected.index_copy_(0, tokens[:n1], phase_ordered[:n1])
+    expected.index_copy_(0, tokens[n1:], phase_ordered[n1p:])
+    assert _bits_equal(out, expected) and _bits_equal(out, tensors[2])
+
+
+def test_fork_matches_serial_order():
+    """The verify and prefill branches on two streams give what they give one
+    after the other, eagerly and in a captured graph; the join orders every
+    later read after both."""
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(11)
+    x = torch.randn(512, 256, device=device)
+    y = torch.randn(2048, 128, device=device)
+
+    def decode():
+        return (x * 2 + 1).sin().cumsum(0)
+
+    def prefill():
+        return torch.tanh(y.exp() - 1).cumsum(1).cumsum(0)
+
+    serial = (decode(), prefill())
+    forked = mixfork.run_pair(decode, prefill, device)
+    assert all(_bits_equal(s, f) for s, f in zip(serial, forked))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured: tuple[torch.Tensor, torch.Tensor] = mixfork.run_pair(
+            decode, prefill, device
+        )
+        total = captured[0].sum() + captured[1].sum()
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert all(_bits_equal(s, c) for s, c in zip(serial, captured))
+    assert torch.equal(total, serial[0].sum() + serial[1].sum())
+
+
+def test_checkpoint_split_shared_by_interleaved_groups():
+    """Interleaved groups reuse a split only for matching checkpoint layouts."""
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.models.nemotron_shortcut.nvidia import gdp
+
+    device = torch.device(current_platform.device_type)
+
+    def checkpoint(offset: int) -> MambaPrefillCheckpointMetadata:
+        offsets = [0, offset, 0]
+        return MambaPrefillCheckpointMetadata(
+            torch.tensor(offsets, dtype=torch.int32, device=device),
+            torch.tensor([0, 1, 0], dtype=torch.int32, device=device),
+            offsets=offsets,
+            query_lens=[100, 200, 30],
+        )
+
+    group = checkpoint(64)
+    first = gdp._gdp_checkpoint_split(group, device)
+    assert first is not None
+    assert gdp._gdp_checkpoint_split(checkpoint(64), device) is first
+    other = gdp._gdp_checkpoint_split(checkpoint(128), device)
+    assert other is not None and other is not first
+    assert gdp._gdp_checkpoint_split(group, device) is first
+    assert other.cu_seqlens_1.tolist() == [0, 100, 228, 258]
+    assert first.cu_seqlens_1.tolist() == [0, 100, 164, 194]

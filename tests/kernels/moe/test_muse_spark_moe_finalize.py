@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MuseSpark1x post-expert finalize kernels: CuTe-DSL and Triton."""
+"""Muse Spark post-expert finalize kernels: CuTe-DSL and Triton."""
 
 import pytest
 import torch
 
-from vllm.models.muse_spark.common.ops.fused_finalize import (
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.moe_finalize_rmsnorm import (
@@ -24,7 +24,7 @@ requires_cutedsl_finalize = pytest.mark.skipif(
 
 
 def _ref_finalize(rows, norm_weight, weights, eps, weight_first, gain_center=1.0):
-    """``sum_k weights * norm(rows[:, k])`` in fp32."""
+    """`sum_k weights * norm(rows[:, k])` in fp32."""
     x = rows.float()
     gain = 1 if norm_weight is None else norm_weight.float() + gain_center
     if weight_first:
@@ -36,7 +36,7 @@ def _ref_finalize(rows, norm_weight, weights, eps, weight_first, gain_center=1.0
 
 
 # 2048 is the widest row served by a single warp; wider rows reduce through
-# shared memory. MuseSpark1x's compressed MoE hidden dim is 4096.
+# shared memory. Muse Spark's compressed MoE hidden dim is 4096.
 @requires_cutedsl_finalize
 @pytest.mark.parametrize("hidden_dim", [2048, 4096])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
@@ -45,7 +45,7 @@ def test_masked_slots_never_produce_nan(
 ) -> None:
     """An EP rank that owns no expert in the batch must contribute exactly zero.
 
-    Its unwritten workspace holds arbitrary bits and ``NaN * 0`` is NaN, so
+    Its unwritten workspace holds arbitrary bits and `NaN * 0` is NaN, so
     zero-weighting the rows is not enough.
     """
     dtype = torch.bfloat16
@@ -182,3 +182,21 @@ def test_triton_finalize_masks_remote_experts(
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
+
+
+def test_padding_skips_per_expert_weight():
+    """Padding rows (id -1) must not read the row before the per-expert weights."""
+    tokens, topk, hidden = 4, 3, 8192
+    routed = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(tokens * topk, device="cuda", dtype=torch.int32).view(-1, topk)
+    routed[-1], ids[-1] = 0, -1
+    storage = torch.ones(1 + tokens * topk, hidden, device="cuda")
+    storage[0] = float("nan")
+    out = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    route_weights = torch.ones(tokens, topk, device="cuda")
+    fused_post_expert_finalize(
+        routed, storage[1:], route_weights, 1e-6, 0.0, False, out, topk_ids=ids
+    )
+    ref = _ref_finalize(routed, None, route_weights, 1e-6, False)
+    assert (out[-1] == 0).all()
+    torch.testing.assert_close(out.float(), ref, rtol=0.02, atol=0.02)

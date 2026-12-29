@@ -3,9 +3,9 @@
 import ast
 import inspect
 from abc import abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import cache, cached_property, update_wrapper
@@ -33,7 +33,7 @@ DispatchSpec = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _LaunchBindingPlan:
     input_targets: tuple[tuple[int, str], ...]
     stride_targets: tuple[tuple[str, str, int], ...]
@@ -136,19 +136,19 @@ def triton_scalar_specialization_rep(value: int) -> int:
     """Return an integer with the same default Triton JIT specialization.
 
     For an ordinary integer argument, Triton's cache key contains its inferred
-    type (``i32``, ``i64``, or ``u64``) and one of three value classes:
+    type (`i32`, `i64`, or `u64`) and one of three value classes:
 
-    * ``1`` is specialized as the exact constant ``1``.
-    * Multiples of 16 receive a ``tt.divisibility = 16`` attribute.
+    * `1` is specialized as the exact constant `1`.
+    * Multiples of 16 receive a `tt.divisibility = 16` attribute.
     * All other values have no value specialization.
 
     Warmup only needs one concrete value for each cache-key class. This helper
-    returns ``1`` for the exact-one class and otherwise returns a divisible or
+    returns `1` for the exact-one class and otherwise returns a divisible or
     generic representative while preserving the inferred integer type.
 
-    This applies only to non-``constexpr`` integer arguments using Triton's
+    This applies only to non-`constexpr` integer arguments using Triton's
     default specialization. Do not use it for arguments listed in
-    ``do_not_specialize`` or ``do_not_specialize_on_alignment``.
+    `do_not_specialize` or `do_not_specialize_on_alignment`.
     """
     if value == 1:
         return 1
@@ -169,9 +169,9 @@ def triton_scalar_specialization_rep(value: int) -> int:
 
 
 def triton_ptr_range(tensor: Any) -> int:
-    """Pointer range Triton's backend would read off ``tensor``.
+    """Pointer range Triton's backend would read off `tensor`.
 
-    Mirrors ``HIPBackend.is_within_2gb``.
+    Mirrors `HIPBackend.is_within_2gb`.
     """
     ptr_range = getattr(tensor, "ptr_range", None)
     if ptr_range is not None:
@@ -179,17 +179,17 @@ def triton_ptr_range(tensor: Any) -> int:
     return tensor.untyped_storage().size()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonWarmupTensor:
     """Compile-only tensor metadata used by Triton warmup.
 
-    ``strides=None`` represents compact row-major storage. Pass explicit strides
+    `strides=None` represents compact row-major storage. Pass explicit strides
     whenever the runtime tensor can be padded, transposed, or otherwise strided.
 
-    ``ptr_range_bytes`` is the byte size of the storage behind the runtime
-    tensor (its ``untyped_storage()``, not the view), most easily derived with
-    ``triton_ptr_range``. With buffer ops enabled, Triton's ROCm backend gives
-    pointers into storage of at most 2 GB a ``tt.pointer_range = 32``
+    `ptr_range_bytes` is the byte size of the storage behind the runtime
+    tensor (its `untyped_storage()`, not the view), most easily derived with
+    `triton_ptr_range`. With buffer ops enabled, Triton's ROCm backend gives
+    pointers into storage of at most 2 GB a `tt.pointer_range = 32`
     specialization (32-bit buffer offsets), which is part of the compile key.
     The default 0 assumes such a small storage; set it above 2 GB for tensors
     that view a larger pool, such as a KV cache layer, or warmup compiles a
@@ -252,6 +252,36 @@ def compile_triton_warmup(compile_all: Callable[[], None], num_keys: int) -> Non
 
     # Older Triton versions leave async mode active on compilation failure.
     copy_context().run(compile_in_context)
+
+
+_compile_only: ContextVar[bool] = ContextVar("triton_compile_only", default=False)
+
+
+@contextmanager
+def triton_compile_only() -> Generator[None]:
+    """Compile the Triton kernels launched in this context instead of running them.
+
+    For warming up a library whose launches vLLM does not own, such as aiter's
+    MoE: its own wrappers choose the launch arguments, so each variant is
+    compiled under the cache key of its runtime launch, and no kernel runs.
+    Their outputs stay unwritten, so the wrapped code must not branch on them
+    or index with them, and it must not launch autotuned kernels, which time
+    their launches. Launches from other threads still run.
+    """
+    jit_function = triton.runtime.jit.JITFunction
+    run = jit_function.run
+
+    def compile_or_run(self: Any, *args: Any, warmup: bool, **kwargs: Any) -> Any:
+        # `kernel[grid](...)` is `run(grid=grid, warmup=False, ...)`.
+        return run(self, *args, warmup=warmup or _compile_only.get(), **kwargs)
+
+    jit_function.run = compile_or_run
+    token = _compile_only.set(True)
+    try:
+        yield
+    finally:
+        _compile_only.reset(token)
+        jit_function.run = run
 
 
 class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
@@ -371,7 +401,7 @@ class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
         return outputs
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonJitKey:
     """Process-local identity of one Triton JIT specialization."""
 
@@ -381,7 +411,7 @@ class TritonJitKey:
     cache_key: Hashable
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonCompileKey:
     """Triton-derived compile key with one non-comparing replay input."""
 
@@ -489,7 +519,7 @@ class _AutomaticTritonJitKernel(VllmTritonJitKernel[TritonCompileKey]):
         if any(
             isinstance(node, ast.Call)
             and (get_ast_full_name(node.func) or "").split(".")[-1]
-            in {"WarmupIntRange", "WarmupChoices", "_when"}
+            in {"WarmupIntRange", "WarmupChoices"}
             for node in ast.walk(cases_node)
         ):
             return self._expand_warmup_cases(provider, *args, **kwargs)
@@ -744,7 +774,7 @@ def triton_kernel_dispatcher_with_warmup(
     return decorate
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonPointerInputVariant:
     # Named pointer-alignment variant for compile-only Triton warmup.
     alignments: tuple[tuple[str, bool], ...]
@@ -766,25 +796,6 @@ class TritonPointerInputVariant:
         shape: tuple[int, ...] = (1,),
     ) -> TritonWarmupTensor:
         return TritonWarmupTensor(dtype, aligned=self.is_aligned(name), shape=shape)
-
-
-def _triton_constexpr_arg_names(
-    kernel: Callable[..., Any],
-    function_def: ast.FunctionDef,
-    arg_names: tuple[str, ...],
-) -> frozenset[str]:
-    constexprs = getattr(kernel, "constexprs", None)
-    if constexprs is not None:
-        return frozenset(arg_names[index] for index in constexprs)
-
-    names: set[str] = set()
-    for arg in function_def.args.args + function_def.args.kwonlyargs:
-        if arg.annotation is None:
-            continue
-        annotation = get_ast_full_name(arg.annotation)
-        if annotation in ("tl.constexpr", "triton.language.constexpr", "constexpr"):
-            names.add(arg.arg)
-    return frozenset(names)
 
 
 def _leftmost_name(node: ast.AST) -> str | None:

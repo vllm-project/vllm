@@ -125,8 +125,8 @@ class SiluAndMul(CustomOp):
 
     # --8<-- [end:silu_and_mul]
 
-    def __init__(self, *, compile_native: bool = True):
-        super().__init__(compile_native=compile_native)
+    def __init__(self, *, compile_native: bool = True, enforce_enable: bool = False):
+        super().__init__(enforce_enable=enforce_enable, compile_native=compile_native)
         if (
             current_platform.is_cuda_alike()
             or current_platform.is_xpu()
@@ -164,7 +164,7 @@ class SituAndMul(CustomOp):
     """SituGLU activation used by Kimi models.
 
     Computes beta * tanh(gate / beta) * sigmoid(gate) * up.  When
-    ``linear_beta`` is set, the up projection is also softly clipped with
+    `linear_beta` is set, the up projection is also softly clipped with
     linear_beta * tanh(up / linear_beta).
     """
 
@@ -213,7 +213,7 @@ class SiluAndMulWithClamp(CustomOp):
         up   = clamp(x[..., d:], min=-swiglu_limit, max=swiglu_limit)
         out  = gate * sigmoid(alpha * gate) * (up + beta)
     where d = x.shape[-1] // 2. The defaults alpha=1.0, beta=0.0 reduce this to
-    ``silu(gate) * up``; SwiGLU-OAI style models pass alpha (sigmoid scale) and
+    `silu(gate) * up`; SwiGLU-OAI style models pass alpha (sigmoid scale) and
     beta=1.0 (up bias).
 
     Shapes:
@@ -692,10 +692,10 @@ class XIELU(CustomOp):
         alpha_n_init: float = 0.8,
         beta: float = 0.5,
         eps: float = -1e-6,
-        dtype: torch.dtype = torch.bfloat16,
         with_vector_loads: bool = False,
     ):
         super().__init__()
+        dtype = torch.get_default_dtype()
         self.alpha_p = nn.Parameter(
             torch.log(torch.exp(torch.tensor(alpha_p_init, dtype=dtype)) - 1).unsqueeze(
                 0

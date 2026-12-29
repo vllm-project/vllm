@@ -7,6 +7,7 @@ delegates to the configured weight transfer engine and tracks whether an update
 session is active. These tests verify that delegation and the session guard.
 """
 
+import threading
 from contextlib import ExitStack
 
 import pytest
@@ -14,7 +15,9 @@ import torch
 import torch.nn as nn
 
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu_worker import Worker
@@ -27,6 +30,7 @@ class _RecordingEngine:
         self.raise_on_update = raise_on_update
         self.raise_on_finish = raise_on_finish
         self.started = False
+        self.start_count = 0
         self.finished = False
         self.closed = False
         self.reset_count = 0
@@ -40,6 +44,7 @@ class _RecordingEngine:
     def start_weight_update(self) -> None:
         self._record_config()
         self.started = True
+        self.start_count += 1
 
     def update_weights(self, update_info: dict) -> None:
         self._record_config()
@@ -63,7 +68,7 @@ class _RecordingEngine:
 class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
-        self.reset_lora_calls = 0
+        self.target_hook_calls = 0
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
@@ -71,8 +76,8 @@ class _RecordingModelRunner:
     def get_model(self) -> nn.Module:
         return nn.Module()
 
-    def reset_lora_state(self) -> None:
-        self.reset_lora_calls += 1
+    def on_target_weights_replaced(self) -> None:
+        self.target_hook_calls += 1
 
     def get_draft_model(self) -> nn.Module | None:
         return None
@@ -83,12 +88,87 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker.vllm_config = VllmConfig()
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
-    worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
+    worker.device = torch.device("cpu")
+    worker._staging_executor = None
+    worker._staging_future = None
     return worker
+
+
+class _StagingEngine(_RecordingEngine):
+    supports_staging = True
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.staged: list[dict] = []
+
+    def parse_update_info(self, update_info: dict) -> dict:
+        return update_info
+
+    def stage_weights(self, update_info: dict) -> None:
+        assert self.release.wait(10)
+        if update_info.get("fail"):
+            raise ValueError("stage failed")
+        if update_info.get("touch_live_model"):
+            start_reload(nn.Module())
+        self.staged.append(update_info)
+
+
+def test_start_waits_for_staging_and_drops_a_failed_stage():
+    engine = _StagingEngine()
+    worker = _make_worker(engine)
+
+    worker.stage_weights({"v": 1})
+    assert worker.staging_status() == (False, None)
+    engine.release.set()
+    worker.start_weight_update()
+    assert engine.staged == [{"v": 1}]
+    worker.finish_weight_update()
+
+    worker.stage_weights({"fail": True})
+    assert (future := worker._staging_future) is not None
+    future.exception(timeout=10)
+    assert "stage failed" in str(worker.staging_status()[1])
+    # Never raised at start: ranks whose stage succeeded would be left mid-update.
+    worker.start_weight_update()
+    assert worker._weight_update_active
+
+
+def test_start_raises_a_failed_stage_before_any_worker_starts():
+    calls = []
+
+    class _Engine:
+        def collective_rpc(self, method, kwargs=None):
+            calls.append(method)
+            return [(True, None), (True, "ValueError('stage failed')")]
+
+    llm = RLOfflineMixin.__new__(RLOfflineMixin)
+    llm.llm_engine = _Engine()
+    with pytest.raises(RuntimeError, match="stage failed"):
+        llm.start_weight_update()
+    # Raising inside the collective start would leave the other ranks mid-update.
+    assert calls == ["staging_status"]
+
+
+def test_staging_rejected_inside_update_and_on_live_model():
+    engine = _StagingEngine()
+    engine.release.set()
+    worker = _make_worker(engine)
+
+    worker.start_weight_update()
+    with pytest.raises(RuntimeError, match="during a weight update"):
+        worker.stage_weights({"v": 1})
+    worker.finish_weight_update()
+
+    worker.stage_weights({"touch_live_model": True})
+    assert (future := worker._staging_future) is not None
+    future.exception(timeout=10)
+    assert "cannot run in stage_weights" in str(worker.staging_status()[1])
 
 
 def test_reload_weights_sets_current_config():
@@ -154,7 +234,7 @@ def test_start_update_finish_delegates_to_engine():
     assert worker._weight_update_active is False
     assert not Worker.has_incomplete_weight_update(worker)
     assert engine.seen_configs == [worker.vllm_config] * 3
-    assert worker.model_runner.reset_lora_calls == 1
+    assert worker.model_runner.target_hook_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -207,7 +287,7 @@ def test_rank_local_update_uses_data_parallel_index_after_reconfigure():
     assert worker._weight_update_active is True
 
 
-def test_finish_draft_session_keeps_lora_state(monkeypatch):
+def test_finish_draft_session_skips_the_target_hook(monkeypatch):
     engine = _RecordingEngine()
     engine.supports_draft_weight_update = True
     worker = _make_worker(engine)
@@ -218,7 +298,7 @@ def test_finish_draft_session_keeps_lora_state(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert isinstance(worker.model_runner, _RecordingModelRunner)
-    assert worker.model_runner.reset_lora_calls == 0
+    assert worker.model_runner.target_hook_calls == 0
 
 
 def test_refused_draft_start_keeps_weights_complete(monkeypatch):
@@ -236,7 +316,7 @@ def test_refused_draft_start_keeps_weights_complete(monkeypatch):
     assert not Worker.has_incomplete_weight_update(worker)
 
 
-def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
+def test_draft_update_keeps_failed_base_load_poisoned(monkeypatch):
     engine = _RecordingEngine(raise_on_update=True)
     engine.supports_draft_weight_update = True
     worker = _make_worker(engine)
@@ -249,6 +329,7 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "poisoned"
 
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
@@ -272,11 +353,37 @@ def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
     assert Worker.has_incomplete_weight_update(worker)
 
 
-def test_double_start_raises():
-    worker = _make_worker(_RecordingEngine())
+@pytest.mark.parametrize("received_chunk", [False, True])
+def test_start_while_active_restarts_the_update(received_chunk):
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
     Worker.start_weight_update(worker)
-    with pytest.raises(RuntimeError, match="already"):
-        Worker.start_weight_update(worker)
+    if received_chunk:
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    Worker.start_weight_update(worker)
+    assert engine.start_count == 2
+    assert engine.reset_count == 1
+    assert worker._weight_update_active is True
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+def test_draft_start_abandons_an_open_target_update(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+
+    Worker.start_weight_update(worker)
+    Worker.start_draft_weight_update(worker)
+    assert engine.start_count == 2
+    assert worker._weight_update_is_draft is True
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "poisoned"
 
 
 def test_update_without_start_raises():
@@ -304,9 +411,7 @@ def test_update_resets_active_on_error():
     assert worker._weight_update_active is False
 
 
-@pytest.mark.parametrize("mode", ["direct", "layerwise"])
-def test_failed_finish_ends_session_only_in_direct_mode(mode, monkeypatch):
-    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+def test_failed_finish_ends_session():
     engine = _RecordingEngine(raise_on_finish=True)
     worker = _make_worker(engine)
     Worker.start_weight_update(worker)
@@ -314,14 +419,60 @@ def test_failed_finish_ends_session_only_in_direct_mode(mode, monkeypatch):
     with pytest.raises(ValueError, match="boom"):
         Worker.finish_weight_update(worker)
 
-    # a failed direct finish cannot be retried, so the next start must work;
-    # a failed layerwise finish stays active and can be retried
-    direct = mode == "direct"
-    assert worker._weight_update_active is not direct
-    assert engine.reset_count == int(direct)
+    # a failed finish cannot be retried, so the next start must work
+    assert worker._weight_update_active is False
+    assert engine.reset_count == 1
 
 
 def test_missing_engine_raises():
     worker = _make_worker(None)
     with pytest.raises(RuntimeError, match="Weight transfer not configured"):
         Worker.start_weight_update(worker)
+
+
+def test_weight_update_state_follows_the_session():
+    worker = _make_worker(_RecordingEngine())
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+    Worker.start_weight_update(worker)
+    Worker.update_weights(worker, {"names": ["w"]})
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+@pytest.mark.parametrize("fail_on", ["update", "finish"])
+def test_failed_update_poisons_the_worker_until_an_update_finishes(fail_on):
+    engine = _RecordingEngine(
+        raise_on_update=fail_on == "update", raise_on_finish=fail_on == "finish"
+    )
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+        Worker.finish_weight_update(worker)
+
+    assert worker._weight_update_active is False
+    assert Worker.get_weight_update_state(worker) == "poisoned"
+
+    engine.raise_on_update = engine.raise_on_finish = False
+    Worker.start_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+def test_failed_target_refresh_poisons_the_worker(monkeypatch):
+    worker = _make_worker(_RecordingEngine())
+
+    def fail() -> None:
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(worker.model_runner, "on_target_weights_replaced", fail)
+    Worker.start_weight_update(worker)
+    with pytest.raises(RuntimeError, match="refresh failed"):
+        Worker.finish_weight_update(worker)
+
+    assert Worker.get_weight_update_state(worker) == "poisoned"

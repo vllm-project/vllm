@@ -153,8 +153,20 @@ impl fmt::Display for SpeedBenchConfig {
     }
 }
 
+/// Also accept underscores in a flag's long names (`--result_filename`), like
+/// Python's `FlexibleArgumentParser`.
+pub(crate) fn accept_underscores(arg: clap::Arg) -> clap::Arg {
+    let names = arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default());
+    let aliases: Vec<&'static str> = names
+        .filter(|name| name.contains('-'))
+        .map(|name| &*name.replace('-', "_").leak())
+        .collect();
+    arg.aliases(aliases)
+}
+
 /// High-performance benchmark client for vLLM serving endpoints.
 #[derive(clap::Args, Debug, Clone)]
+#[command(mut_args(accept_underscores))]
 pub struct BenchServeArgs {
     /// The type of backend or endpoint to use for the benchmark.
     #[arg(long, default_value = "openai")]
@@ -276,6 +288,7 @@ pub struct BenchServeArgs {
     /// By default, prompts are decoded to text for maximum
     /// compatibility. Enable this for pure vLLM deployments to skip server-side
     /// tokenization (faster, exact token counts).
+    /// Random and speed-bench datasets with token-ID backends only.
     #[arg(long, default_value_t = false)]
     pub prompt_token_ids: bool,
 
@@ -298,6 +311,9 @@ pub struct BenchServeArgs {
     /// num_frames=1 means image, num_frames>1 means video.
     #[arg(long, default_value = "{(256,256,1): 0.5, (720,1280,1): 0.5}")]
     pub random_mm_bucket_config: String,
+
+    #[command(flatten)]
+    pub random_mm_share: crate::datasets::random_mm::RandomMmShareArgs,
 
     /// Enable multimodal chat transformation for datasets that support it.
     /// The dataset pre-builds the OpenAI chat `messages` array (text part +
@@ -441,7 +457,9 @@ pub struct BenchServeArgs {
     #[arg(long)]
     pub result_dir: Option<String>,
 
-    /// Filename to save benchmark JSON results.
+    /// Filename to save benchmark JSON results. Sweeps and --num-runs add a
+    /// per-point suffix (`out-concurrency8.json`, `out-run2.json`) unless
+    /// --append-result is set.
     #[arg(long)]
     pub result_filename: Option<String>,
 
@@ -642,7 +660,8 @@ pub struct BenchServeArgs {
     pub reset_prefix_cache: bool,
 
     // --- Multi-run ---
-    /// Number of benchmark runs for statistical aggregation.
+    /// Number of benchmark runs for statistical aggregation. With
+    /// --save-result, each run is saved to its own `-run<N>` file.
     #[arg(long, default_value_t = 1)]
     pub num_runs: usize,
 

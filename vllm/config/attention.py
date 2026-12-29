@@ -2,13 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import config
+from vllm.config.parallel import ParallelGroup
+from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+if TYPE_CHECKING:
+    from vllm.config.vllm import VllmConfig
+
+logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -16,7 +24,7 @@ MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
 
 @config
 class HiSparseConfig:
-    """Configuration for HiSparse sparse-MLA KV offloading."""
+    """Configuration for HiSparse DSA and QSA KV offloading."""
 
     device_buffer_size: int | None = Field(default=None, gt=0)
     """Total per-request GPU hot-buffer rows, including the newest-token slot.
@@ -28,9 +36,17 @@ class HiSparseConfig:
 
     eager_host_mirror: bool = True
     """Mirror decode-written KV rows to the host pool during the forward so
-    page spills complete without moving data. When disabled, decode rows stay
-    resident-only and evicted pages are copied to host at spill time. Prefill
-    rows are always mirrored during the forward."""
+    page write-backs complete without moving data. When disabled, decode rows
+    stay on the GPU until their page is written back. Prefill rows are always
+    mirrored during the forward."""
+
+    auto_total_host_mem_gib: float | None = Field(default=None, gt=0)
+    """Enable HiSparse with this host memory budget. vLLM adds
+    `HiSparseConnector` and, when prefix caching is enabled, an
+    `OffloadingConnector` for the indexer cache, and splits the budget so both
+    hold the same tokens: a prefix hit needs both. Any connector in
+    `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
+    with them through `MultiConnector`."""
 
 
 @config
@@ -38,7 +54,8 @@ class AttentionConfig:
     """Configuration for attention mechanisms in vLLM."""
 
     backend: AttentionBackendEnum | None = None
-    """Attention backend to use. Use "auto" or None for automatic selection."""
+    """Attention backend to use. Use "auto" or None for automatic
+    selection. TORCH_SDPA is reserved for multi-modal encoder attention."""
 
     minimax_m3_msa_decode_backend: MiniMaxM3MSADecodeBackend = "cutlass"
     """Sparse decode kernel used by the MiniMax M3 MSA backend. "cutlass" falls
@@ -82,10 +99,22 @@ class AttentionConfig:
 
     mla_prefill_backend: MLAPrefillBackendEnum | None = None
     """MLA prefill backend to use. If None, will be selected automatically.
-    Valid options: FLASH_ATTN (FA3/FA4), FLASHINFER, TRTLLM_RAGGED."""
+    Valid options: FLASH_ATTN (FA3/FA4), FLASHINFER, TRTLLM_RAGGED; on ROCm,
+    ROCM_AITER_FA and ROCM_AITER_FLYDSL_FP8. ROCM_AITER_FLYDSL_FP8 is opt-in
+    (gfx950, bf16 models): it quantizes Q/K/V to FP8 per tensor at runtime and
+    falls back to ROCM_AITER_FA for inputs the FlyDSL kernel cannot take."""
 
     use_prefill_query_quantization: bool = False
-    """If set, quantize query for attention in prefill."""
+    """If set, quantize query for attention in prefill. On ROCM_AITER_FA
+    (gfx942 and gfx950, FP8 KV cache) this applies to the full-attention
+    layers. As in the attention backends that quantize the query with an FP8
+    KV cache, the query uses the layer's static q scale, 1.0 unless the
+    checkpoint provides one, so values whose magnitude exceeds the FP8 maximum
+    are clipped."""
+
+    flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
+    """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
+    prefill calls. Set to "cake" by `--attention-backend CAKE`."""
 
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
@@ -113,32 +142,45 @@ class AttentionConfig:
     concurrent decodes at 128K context and grows with batch and context."""
 
     indexer_sparse_logits: bool | None = None
-    """DeepSeek V4.1 two-level indexer: score only the candidate blocks with
-    DeepGEMM's sparse MQA-logits kernels instead of computing dense logits over
-    the whole context and masking them. Requires an SM100-class GPU (FP8 or
-    MXFP4 indexer cache), DeepGEMM >= 2.8 and the DeepSelect top-k extension
-    (the top-k runs on the kernels' bf16 logits), and no decode/prefill context
-    parallelism. The sparse path costs O(candidate blocks) per query regardless
-    of context length. None (default) enables it wherever these requirements
-    hold; True forces it (and errors where they do not); False disables it.
-    On ROCm gfx950 it runs aiter's paged MXFP4 MQA-logits kernel over the
-    candidate pool instead, with fp32 logits, and keeps the masked dense walk
-    for steps whose contexts are too short for the pool to pay; it is not
-    enabled by default there."""
+    """Score only candidate blocks in the DeepSeek V4.1 two-level indexer.
+    None (default) enables it on SM90 and supported SM100 configurations;
+    True forces it; False uses dense scoring. Requires no context parallelism.
+    SM90 uses CuTe DSL with FP8 cache and dense fallback for short prefills.
+    Unsupported cache, model geometry or microbatching raises at initialization,
+    including with the default None.
+    SM100 requires DeepGEMM >= 2.8 and DeepSelect (FP8/MXFP4 cache).
+    ROCm gfx950 uses aiter with MXFP4 cache and remains opt-in."""
 
     indexer_logits_dtype: Literal["auto", "float32", "bfloat16"] = "auto"
     """Output dtype of DeepGEMM's dense MQA-logits kernels in the DeepSeek
-    sparse-attention indexer. "auto" (default) picks the model's default:
-    "bfloat16" for DeepSeek-V3.2 and DeepSeek-V4 on SM100, "float32" otherwise.
+    sparse-attention indexer, also used by Kimi K3. "auto" (default) picks the
+    model's default: "bfloat16" for DeepSeek-V3.2 and DeepSeek-V4 on SM100,
+    "float32" otherwise (Kimi K3 included).
     "float32" reduces the head-weighted scores in FP32 and feeds them to the
     top-k as is. "bfloat16" halves the logits memory; on SM100 it also reduces
-    in BF16 with BF16 head weights and lets the DeepSelect top-k rank the
-    logits directly, while other top-k kernels read an FP32 copy. The sparse
-    MQA-logits path (`indexer_sparse_logits`) always emits BF16."""
+    in BF16 with BF16 head weights and lets the top-k kernels that take BF16
+    rank the logits directly (DeepSelect; in decode also the cooperative and
+    persistent kernels), while the others read an FP32 copy. The sparse
+    MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
+    on SM90 and ROCm, independently of this setting."""
 
-    indexer_tp_shard_min_rows: int = Field(default=65536, ge=1)
-    """Minimum total prefill rows for the sparse-attention indexer to split
-    them across TP ranks instead of scoring every row on each rank."""
+    sparse_mla_shard_q: bool | None = None
+    """Deprecated. Use `-pcp.attention` instead. Removed in v0.38.0."""
+    sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] | None = None
+    """Deprecated. Use `-pcp.q_proj` instead. Removed in v0.38.0."""
+
+    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
+    """Minimum number of tokens after a step's decodes (requests of at most
+    `max_decode_query_len` tokens) for attention PCP (`-pcp.attention`)
+    to apply. Below it the all-to-all exchanges can cost more than they
+    save."""
+
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Threshold the mean context length of a step's tokens after its decodes
+    (sequence length, weighted by query tokens) must exceed for
+    attention PCP to apply. Batches of short prefills save too little
+    attention work to amortize the all-to-all exchanges. None skips the check.
+    Defaults to 4096 on ROCm and None elsewhere."""
 
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
@@ -152,9 +194,10 @@ class AttentionConfig:
 
     hisparse_config: HiSparseConfig | None = None
     """HiSparse host-resident KV configuration. Setting this enables experimental
-    Model Runner V2-only HiSparse sparse-MLA decode hot-buffering. It is inferred
-    with defaults when HiSparseConnector is configured (directly or via
-    MultiConnector); set it explicitly only to tune its fields."""
+    Model Runner V2-only HiSparse DSA and QSA decode hot-buffering. Set its
+    `auto_total_host_mem_gib` to have vLLM configure HiSparse's KV connectors. It is
+    inferred with defaults when HiSparseConnector is configured (directly or via
+    MultiConnector)."""
 
     use_non_causal: bool = False
     """Whether to use non-causal (bidirectional) attention."""
@@ -186,17 +229,25 @@ class AttentionConfig:
     flex_attn_q_block_size: int | None = None
     """Logical Q block size for the flex attention block mask.
     Must be a power of 2 and divisible by flex_attn_block_m.
-    If None, uses 16 for paged KV attention on PyTorch >= 2.9, and 128
-    for encoder-only attention or older PyTorch versions."""
+    If None, uses 16 for paged KV attention and 128 for encoder-only
+    attention."""
 
     flex_attn_kv_block_size: int | None = None
     """Logical KV block size for the flex attention block mask.
-    Must be a power of 2 and divisible by flex_attn_block_n.
-    If None, uses the KV cache block size for paged KV attention on
-    PyTorch >= 2.9, and 128 for encoder-only attention or older PyTorch
-    versions."""
+    Must be a multiple of 16 and divisible by flex_attn_block_n.
+    If None, uses the KV cache block size for paged KV attention and 128
+    for encoder-only attention."""
 
     def __post_init__(self) -> None:
+        if (
+            self.sparse_mla_shard_q is not None
+            or self.sparse_mla_shard_q_mode is not None
+        ):
+            logger.warning_once(
+                "sparse_mla_shard_q and sparse_mla_shard_q_mode are deprecated "
+                "and will be removed in v0.38.0. Use -pcp.attention and -pcp.q_proj."
+            )
+
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {
             AttentionBackendEnum.CUTLASS_MSA: "cutlass",
             AttentionBackendEnum.TRITON_MSA: "triton",
@@ -206,6 +257,17 @@ class AttentionConfig:
             # The alias selects only MiniMax's sparse decode kernel. Dense
             # layers still use the platform's normal automatic backend.
             self.backend = None
+        if self.backend == AttentionBackendEnum.CAKE:
+            self.flashinfer_paged_backend = "cake"
+            self.backend = AttentionBackendEnum.FLASHINFER
+        if AttentionBackendEnum.TORCH_SDPA in (
+            self.backend,
+            *self.backend_per_kind.values(),
+        ):
+            raise ValueError(
+                "TORCH_SDPA is only supported for multi-modal encoder attention "
+                "and cannot be used as a decoder attention backend."
+            )
         # Checked here rather than at indexer selection, which the two CP
         # backends reach separately: bf16 goes to the Triton indexer and fp8
         # to the AITER MSA one, so neither ever sees the other's dtype and
@@ -221,6 +283,45 @@ class AttentionConfig:
                 "(indexer_kv_dtype 'auto', 'bf16', 'fp8' or 'fp8_e4m3'), got "
                 f"{self.indexer_kv_dtype!r}"
             )
+
+    def set_shardq_defaults(self, vllm_config: "VllmConfig") -> None:
+        """Split prefill across TP in the sparse MLA layers that support it."""
+        pc, model = vllm_config.parallel_config, vllm_config.model_config
+        tp, dcp = pc.tensor_parallel_size, pc.decode_context_parallel_size
+        indexer = pc.for_group(ParallelGroup.INDEXER)
+        sizes = pc.prefill_context_parallel_group_sizes
+        supports_q_proj_pcp = (
+            current_platform.is_cuda()
+            and sizes.get(ParallelGroup.ATTENTION, tp) == tp
+            and pc.max_dcp_size == pc.pipeline_parallel_size == 1
+            and self.hisparse_config is None
+            and vllm_config.lora_config is None
+        )
+        q_proj_pcp = sizes.get(ParallelGroup.Q_PROJ, 1)
+        if q_proj_pcp > 1 and not (supports_q_proj_pcp and q_proj_pcp == tp):
+            raise ValueError(
+                "-pcp.q_proj requires CUDA and must equal -tp and -pcp.attention. "
+                "It does not support PP, DCP, HiSparse or LoRA."
+            )
+        if (
+            self.sparse_mla_shard_q is False
+            or tp == 1
+            or pc.prefill_context_parallel_size > 1
+            or dcp not in (1, tp)
+            or indexer.decode_context_parallel_size != dcp
+        ):
+            return
+
+        if ParallelGroup.ATTENTION not in sizes:
+            sizes[ParallelGroup.ATTENTION] = tp
+            pc._pcp_attention_auto = True
+        if (
+            self.sparse_mla_shard_q_mode == "fuse_sp"
+            and model.architecture in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
+            and supports_q_proj_pcp
+            and pc.use_sequence_parallel_moe
+        ):
+            sizes.setdefault(ParallelGroup.Q_PROJ, tp)
 
     def resolve_indexer_kv_dtype(
         self, default: IndexerKVDType | str
@@ -238,17 +339,14 @@ class AttentionConfig:
             return default
         return self.indexer_logits_dtype
 
-    def compute_hash(self) -> str:
+    def compile_factors(self) -> CompileFactors:
         """Provide a hash that uniquely identifies all the configs
         that affect the structure of the computation
         graph from input ids/embeddings to the final hidden states,
         excluding anything before input ids/embeddings and after
         the final hidden states.
         """
-        from vllm.config.utils import get_hash_factors, hash_factors
-
-        factors = get_hash_factors(self, set())
-        return hash_factors(factors)
+        return get_compile_factors(self, set())
 
     @field_validator("backend", mode="before")
     @classmethod

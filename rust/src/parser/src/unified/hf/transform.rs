@@ -8,10 +8,10 @@
 
 use std::sync::LazyLock;
 
-use regex_automata::meta::Regex;
+use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::pattern::Captures;
+use super::template::Captures;
 use super::{Result, invalid};
 use crate::unified::{self, parsing_failed};
 
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn interpolation_is_rejected_at_load() {
-        assert!(Transform::compile("test", &json!({"name": "fn_{name}"})).is_err());
+        Transform::compile("test", &json!({"name": "fn_{name}"})).unwrap_err();
         assert_eq!(
             Transform::compile("test", &json!("no placeholder")).unwrap(),
             Transform::Literal(json!("no placeholder"))

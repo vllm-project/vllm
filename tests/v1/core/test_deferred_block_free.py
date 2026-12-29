@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
+from tests.v1.kv_connector.unit.utils import occupy_free_blocks
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -24,7 +25,13 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import create_requests, create_scheduler, mock_kv
+from .utils import (
+    create_requests,
+    create_scheduler,
+    mamba_layer,
+    mock_kv,
+    new_mamba_spec,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -41,7 +48,6 @@ def _make_model_runner_output(
     req_ids = list(scheduler_output.num_scheduled_tokens.keys())
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[[token_id] for _ in req_ids],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -49,7 +55,9 @@ def _make_model_runner_output(
     )
 
 
-def _create_deferring_scheduler(scheduling_policy="fcfs"):
+def _create_deferring_scheduler(
+    scheduling_policy="fcfs", *, enable_prefix_caching=False
+):
     """Async scheduler with deferred block freeing forced on.
 
     The production gate additionally requires a PD KV-consumer connector;
@@ -59,6 +67,7 @@ def _create_deferring_scheduler(scheduling_policy="fcfs"):
         model=MODEL,
         async_scheduling=True,
         scheduling_policy=scheduling_policy,
+        enable_prefix_caching=enable_prefix_caching,
     )
     scheduler.defer_block_free = True
     return scheduler
@@ -127,11 +136,11 @@ def test_gate_disabled_without_connector():
     scheduler = create_scheduler(model=MODEL, async_scheduling=True)
     assert not scheduler.defer_block_free
 
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request, out0, out1 = _setup_request_with_inflight_step(scheduler)
-    assert pool.get_num_free_blocks() < num_free_initially
+    assert manager.get_num_free_blocks() < num_free_initially
 
     # Request stops early while step 2 is in flight: blocks are freed
     # immediately because deferral is disabled.
@@ -140,16 +149,16 @@ def test_gate_disabled_without_connector():
     )
     assert request.is_finished()
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_finish_defers_free_until_inflight_step_done():
-    scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request, out0, out1 = _setup_request_with_inflight_step(scheduler)
-    num_free_running = pool.get_num_free_blocks()
+    num_free_running = manager.get_num_free_blocks()
     assert num_free_running < num_free_initially
 
     # The request stops early (stop token) while the over-scheduled step 2
@@ -159,19 +168,27 @@ def test_finish_defers_free_until_inflight_step_done():
     )
     assert request.is_finished()
     assert len(scheduler.deferred_frees) == 1
-    assert pool.get_num_free_blocks() == num_free_running
+    assert manager.get_num_free_blocks() == num_free_running
 
     # Step 2's output is processed: every GPU write of step 2 has
     # completed, so the blocks can now be returned to the pool.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
+
+    # Leave just one cached block. The deferred drain must evict the tail first.
+    occupy_free_blocks(manager, num_free_initially - 1)
+    (replay,) = create_requests(num_requests=1, num_tokens=NUM_PROMPT_TOKENS)
+    assert (
+        scheduler.kv_cache_manager.get_computed_blocks(replay)[1]
+        == scheduler.block_size
+    )
 
 
 def test_finish_frees_immediately_when_no_inflight_step():
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request = create_requests(
         num_requests=1,
@@ -190,40 +207,40 @@ def test_finish_frees_immediately_when_no_inflight_step():
     )
     assert request.is_finished()
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_abort_defers_free():
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request, out0, out1 = _setup_request_with_inflight_step(scheduler)
-    num_free_running = pool.get_num_free_blocks()
+    num_free_running = manager.get_num_free_blocks()
 
     # External abort arrives while steps 1 and 2 are both in flight.
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert len(scheduler.deferred_frees) == 1
-    assert pool.get_num_free_blocks() == num_free_running
+    assert manager.get_num_free_blocks() == num_free_running
 
     # Step 1's output: step 2 is still in flight, keep holding the blocks.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     assert len(scheduler.deferred_frees) == 1
-    assert pool.get_num_free_blocks() == num_free_running
+    assert manager.get_num_free_blocks() == num_free_running
 
     # Step 2's output: now the blocks can be freed.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_preempt_defers_free_and_clears_bookkeeping():
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request, out0, out1 = _setup_request_with_inflight_step(scheduler)
-    num_free_running = pool.get_num_free_blocks()
+    num_free_running = manager.get_num_free_blocks()
 
     # Preempt the request while steps are in flight (mirrors the
     # preemption path inside schedule()).
@@ -234,9 +251,8 @@ def test_preempt_defers_free_and_clears_bookkeeping():
     # Blocks are withheld from the pool, but the manager bookkeeping is
     # cleared immediately so the request can be rescheduled safely.
     assert len(scheduler.deferred_frees) == 1
-    assert pool.get_num_free_blocks() == num_free_running
-    for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
-        assert request.request_id not in manager.req_to_blocks
+    assert manager.get_num_free_blocks() == num_free_running
+    assert not any(scheduler.kv_cache_manager.get_block_ids(request.request_id))
 
     # Outputs of both in-flight steps are processed: blocks return to the
     # pool only after the newest one.
@@ -244,7 +260,7 @@ def test_preempt_defers_free_and_clears_bookkeeping():
     assert len(scheduler.deferred_frees) == 1
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 @pytest.mark.parametrize(
@@ -297,8 +313,8 @@ def test_allocation_retry_waits_for_fence_then_succeeds(policy, failed_call):
 
 def test_multiple_deferred_frees_drain_in_order():
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     requests = create_requests(
         num_requests=2,
@@ -317,11 +333,11 @@ def test_multiple_deferred_frees_drain_in_order():
         out0, _make_model_runner_output(out0, token_id=STOP_TOKEN_ID)
     )
     assert len(scheduler.deferred_frees) == 2
-    assert pool.get_num_free_blocks() < num_free_initially
+    assert manager.get_num_free_blocks() < num_free_initially
 
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_fence_held_across_multiple_inflight_steps():
@@ -334,8 +350,8 @@ def test_fence_held_across_multiple_inflight_steps():
     survive multiple intervening update_from_output calls.
     """
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request = create_requests(
         num_requests=1,
@@ -351,7 +367,7 @@ def test_fence_held_across_multiple_inflight_steps():
     assert outs[1].num_scheduled_tokens[request.request_id] == 1
     assert outs[2].num_scheduled_tokens[request.request_id] == 1
     assert scheduler.sched_step_seq == 3
-    num_free_running = pool.get_num_free_blocks()
+    num_free_running = manager.get_num_free_blocks()
     assert num_free_running < num_free_initially
 
     # Abort while all three steps are in flight: the fence is the newest
@@ -359,20 +375,20 @@ def test_fence_held_across_multiple_inflight_steps():
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert len(scheduler.deferred_frees) == 1
     assert scheduler.deferred_frees[0][0] == 3
-    assert pool.get_num_free_blocks() == num_free_running
+    assert manager.get_num_free_blocks() == num_free_running
 
     # Draining the two earlier in-flight steps must NOT release the blocks:
     # their outputs don't fence the still-pending newest write.
     for out in (outs[0], outs[1]):
         scheduler.update_from_output(out, _make_model_runner_output(out))
         assert len(scheduler.deferred_frees) == 1
-        assert pool.get_num_free_blocks() == num_free_running
+        assert manager.get_num_free_blocks() == num_free_running
 
     # Only once the newest scheduled step's output is processed do the
     # blocks return to the pool.
     scheduler.update_from_output(outs[2], _make_model_runner_output(outs[2]))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_max_tokens_finish_frees_immediately_with_other_inflight():
@@ -381,7 +397,7 @@ def test_max_tokens_finish_frees_immediately_with_other_inflight():
     immediately even while another request's step is still in flight.
     """
     scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
 
     # Short request finishes at max_tokens=1; long request keeps running.
     short = create_requests(
@@ -398,7 +414,7 @@ def test_max_tokens_finish_frees_immediately_with_other_inflight():
     assert "short" not in out1.num_scheduled_tokens
     assert "long" in out1.num_scheduled_tokens
 
-    free_before = pool.get_num_free_blocks()
+    free_before = manager.get_num_free_blocks()
     # Process step 0: `short` reaches max_tokens and finishes while step 1
     # (which scheduled `long`, not `short`) is still in flight.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
@@ -409,7 +425,7 @@ def test_max_tokens_finish_frees_immediately_with_other_inflight():
     # its blocks anymore.
     assert scheduler.sched_step_seq > scheduler.processed_step_seq
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() > free_before  # short's blocks returned
+    assert manager.get_num_free_blocks() > free_before  # short's blocks returned
 
 
 def test_abort_mid_prefill_defers_free():
@@ -421,8 +437,8 @@ def test_abort_mid_prefill_defers_free():
         model=MODEL, async_scheduling=True, max_num_batched_tokens=16
     )
     scheduler.defer_block_free = True
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request = create_requests(
         num_requests=1, num_tokens=NUM_PROMPT_TOKENS, max_tokens=5
@@ -434,19 +450,19 @@ def test_abort_mid_prefill_defers_free():
     assert out0.num_scheduled_tokens[request.request_id] == 16
     assert request.num_output_placeholders == 0
     assert request.is_prefill_chunk
-    num_free_running = pool.get_num_free_blocks()
+    num_free_running = manager.get_num_free_blocks()
     assert num_free_running < num_free_initially
 
     # Abort while the prefill chunk is in flight: blocks must be withheld
     # (keyed off is_prefill_chunk, since there are no placeholders).
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert len(scheduler.deferred_frees) == 1
-    assert pool.get_num_free_blocks() == num_free_running
+    assert manager.get_num_free_blocks() == num_free_running
 
     # Once the in-flight prefill step's output is processed, blocks return.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_non_async_abort_defers_via_last_sched_seq():
@@ -459,8 +475,8 @@ def test_non_async_abort_defers_via_last_sched_seq():
     """
     scheduler = create_scheduler(model=MODEL, async_scheduling=False)
     scheduler.defer_block_free = True
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_initially = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
 
     request = create_requests(
         num_requests=1, num_tokens=NUM_PROMPT_TOKENS, max_tokens=5
@@ -473,17 +489,17 @@ def test_non_async_abort_defers_via_last_sched_seq():
     assert not request.is_prefill_chunk
     # Only the last-scheduled-step fence does.
     assert request.last_sched_seq > scheduler.processed_step_seq
-    num_free_running = pool.get_num_free_blocks()
+    num_free_running = manager.get_num_free_blocks()
     assert num_free_running < num_free_initially
 
     # Abort while out0 is in flight: blocks must be withheld.
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert len(scheduler.deferred_frees) == 1
-    assert pool.get_num_free_blocks() == num_free_running
+    assert manager.get_num_free_blocks() == num_free_running
 
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_initially
+    assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_cow_retentions_deferred_until_copy_step_processed():
@@ -493,38 +509,43 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     destination) and overwritten by a transfer that is not ordered against
     the copy still pending in the in-flight step.
     """
-    scheduler = _create_deferring_scheduler()
-    pool = scheduler.kv_cache_manager.block_pool
-    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
-
-    request = create_requests(
-        num_requests=1,
-        num_tokens=NUM_PROMPT_TOKENS,
-        max_tokens=5,
-        stop_token_ids=[STOP_TOKEN_ID],
-    )[0]
-    scheduler.add_request(request)
-
-    # Simulate a partial-hit CoW performed while scheduling step 1, whose
-    # hitting request was freed within the same step: the copy rides out0
-    # and each endpoint stays alive only through its copy retention.
-    src_block, dst_block = pool.get_new_blocks(2)
-    block_copy = KVCacheBlockCopy(
-        src_block_id=src_block.block_id, dst_block_id=dst_block.block_id
+    scheduler = create_scheduler(
+        model=MODEL,
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        num_blocks=5,  # Null block, two copy endpoints and two running blocks.
+        block_size=16,
+        hash_block_size=8,
+        mamba_layer_config=mamba_layer(
+            new_mamba_spec(block_size=16),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
     )
-    manager._pending_cow_copies.append((src_block, dst_block))
-    out0 = scheduler.schedule()
-    assert out0.kv_cache_block_copies == [block_copy]
+    scheduler.defer_block_free = True
+    manager = scheduler.kv_cache_manager
 
-    # Exhaust the rest of the pool so the copy endpoints are the only blocks
-    # a new request could receive, then add one that fits exactly in them.
-    pool.get_new_blocks(pool.get_num_free_blocks())
-    late_request = create_requests(
-        num_requests=1,
-        num_tokens=2 * scheduler.block_size,
-        max_tokens=5,
-        req_ids=["late"],
-    )[0]
+    # Continuing past a cached half-block queues a copy of the Mamba state.
+    # Free the owner so only the copy keeps its endpoints alive.
+    owner = create_requests(1, num_tokens=9, block_size=8, req_ids=["owner"])[0]
+    assert manager.allocate_slots(owner, 8) is not None
+    (src,) = manager.get_block_ids(owner.request_id)[1]
+    owner.num_computed_tokens = 8
+    assert manager.allocate_slots(owner, 1) is not None
+    dst = manager.get_cached_block_id(owner.block_hashes[0], 1)
+    assert dst is not None and dst != src
+    manager.free(owner)
+
+    request, late_request = create_requests(
+        2, num_tokens=4, block_size=8, req_ids=["running", "late"]
+    )
+    scheduler.add_request(request)
+    out0 = scheduler.schedule()
+    assert out0.kv_cache_block_copies == [
+        KVCacheBlockCopy(src_block_id=src, dst_block_id=dst)
+    ]
+
+    assert manager.get_num_free_blocks() == 0
     scheduler.add_request(late_request)
 
     # Step 2 is scheduled while step 1 (which runs the copy) is still in
@@ -532,19 +553,21 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     # endpoints must not reach the free pool -- the late request must not be
     # scheduled onto them.
     out1 = scheduler.schedule()
-    assert src_block.ref_cnt == 1
-    assert dst_block.ref_cnt == 1
+    assert manager.get_block_ref_count(src) == 1
+    assert manager.get_block_ref_count(dst) == 1
     assert scheduler.deferred_frees
     assert not out1.scheduled_new_reqs
 
     # Step 1's output is processed: the copy has run, endpoints return to
     # the pool and the late request can be scheduled onto them safely.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
-    assert src_block.ref_cnt == 0
-    assert dst_block.ref_cnt == 0
+    assert manager.get_block_ref_count(src) == 0
+    assert manager.get_block_ref_count(dst) == 0
     assert not scheduler.deferred_frees
     out2 = scheduler.schedule()
-    assert [r.req_id for r in out2.scheduled_new_reqs] == ["late"]
+    (admitted,) = out2.scheduled_new_reqs
+    assert admitted.req_id == "late"
+    assert {bid for group in admitted.block_ids for bid in group} == {src, dst}
 
 
 def _setup_async_load(defer_async_loads: bool):
@@ -635,15 +658,15 @@ def test_abort_deferred_async_load_frees_after_inflight_step():
     processed.
     """
     scheduler, importer, outputs, _ = _setup_async_load(defer_async_loads=True)
-    pool = scheduler.kv_cache_manager.block_pool
-    num_free_held = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    num_free_held = manager.get_num_free_blocks()
 
     scheduler.finish_requests(importer.request_id, RequestStatus.FINISHED_ABORTED)
     assert importer.request_id not in scheduler.requests
     assert scheduler.deferred_frees
-    assert pool.get_num_free_blocks() == num_free_held
+    assert manager.get_num_free_blocks() == num_free_held
 
     for output in outputs:
         scheduler.update_from_output(output, _make_model_runner_output(output))
     assert not scheduler.deferred_frees
-    assert pool.get_num_free_blocks() > num_free_held
+    assert manager.get_num_free_blocks() > num_free_held

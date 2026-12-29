@@ -12,7 +12,11 @@ back), so `allocate_slots` frees on the processed-token basis:
 import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import ModelRunnerOutput
 
 from .utils import create_requests, create_scheduler, mock_kv
@@ -36,7 +40,6 @@ def _make_model_runner_output(
     req_ids = list(scheduler_output.num_scheduled_tokens.keys())
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[[token_id] for _ in req_ids],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -48,11 +51,10 @@ def _create_swa_scheduler(async_scheduling: bool):
     return create_scheduler(
         block_size=BLOCK_SIZE,
         async_scheduling=async_scheduling,
-        kv_cache_spec=SlidingWindowSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
+        kv_cache_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
             sliding_window=SLIDING_WINDOW,
         ),
     )
@@ -62,20 +64,17 @@ def _create_chunked_scheduler(async_scheduling: bool):
     return create_scheduler(
         block_size=BLOCK_SIZE,
         async_scheduling=async_scheduling,
-        kv_cache_spec=ChunkedLocalAttentionSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
+        kv_cache_layer_config=ChunkedLocalAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
             attention_chunk_size=CHUNK_SIZE,
         ),
     )
 
 
 def _num_null_blocks(scheduler, request_id: str) -> int:
-    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
-    null_block = manager._null_block
-    return sum(1 for b in manager.req_to_blocks[request_id] if b is null_block)
+    return scheduler.kv_cache_manager.get_block_ids(request_id)[0].count(0)
 
 
 def test_num_in_flight_tokens_accounting():
@@ -104,16 +103,16 @@ def test_swa_free_waits_for_in_flight_step():
     )[0]
     scheduler.add_request(request)
     req_id = request.request_id
-    block_pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
 
     out0 = scheduler.schedule()  # prefill, in flight from here on
-    free_after_prefill = block_pool.get_num_free_blocks()
+    free_after_prefill = manager.get_num_free_blocks()
 
     # Decode scheduled while the prefill still reads the out-of-window blocks:
     # they must not be freed yet.
     out1 = scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == 0
-    assert block_pool.get_num_free_blocks() == free_after_prefill
+    assert manager.get_num_free_blocks() == free_after_prefill
 
     # Prefill output processed; the next allocate frees the out-of-window
     # blocks.
@@ -121,8 +120,7 @@ def test_swa_free_waits_for_in_flight_step():
     scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_WINDOW_BLOCKS
     assert (
-        block_pool.get_num_free_blocks()
-        == free_after_prefill + NUM_OUT_OF_WINDOW_BLOCKS
+        manager.get_num_free_blocks() == free_after_prefill + NUM_OUT_OF_WINDOW_BLOCKS
     )
     # Not double-freed on the following steps.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
@@ -149,20 +147,14 @@ def test_swa_free_immediate_when_sync():
 
 
 def test_swa_admission_cap_accounts_for_overlapping_batches():
-    spec = SlidingWindowSpec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        sliding_window=1024,
-    )
-    base = spec.max_admission_blocks_per_request(
-        max_in_flight_tokens=1024, max_model_len=16384
+    config = SlidingWindowManager.config(sliding_window=1024)
+    base = SlidingWindowManager.max_admission_blocks(
+        config, 16, max_in_flight_tokens=1024, max_model_len=16384
     )
     # (1024 - 1 + 1024) tokens -> 128 blocks, +1 for window misalignment.
     assert base == 129
-    overlapped = spec.max_admission_blocks_per_request(
-        max_in_flight_tokens=2 * 1024, max_model_len=16384
+    overlapped = SlidingWindowManager.max_admission_blocks(
+        config, 16, max_in_flight_tokens=2 * 1024, max_model_len=16384
     )
     # One extra in-flight chunk is held back: (1024 - 1 + 2 * 1024) tokens.
     assert overlapped == 193
@@ -178,23 +170,21 @@ def test_chunked_local_free_waits_for_in_flight_step():
     )[0]
     scheduler.add_request(request)
     req_id = request.request_id
-    block_pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
 
     out0 = scheduler.schedule()  # prefill, in flight from here on
-    free_after_prefill = block_pool.get_num_free_blocks()
+    free_after_prefill = manager.get_num_free_blocks()
 
     # Decode scheduled while the prefill still reads the out-of-chunk blocks.
     out1 = scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == 0
-    assert block_pool.get_num_free_blocks() == free_after_prefill
+    assert manager.get_num_free_blocks() == free_after_prefill
 
     # Prefill output processed; the next allocate frees the out-of-chunk blocks.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_CHUNK_BLOCKS
-    assert (
-        block_pool.get_num_free_blocks() == free_after_prefill + NUM_OUT_OF_CHUNK_BLOCKS
-    )
+    assert manager.get_num_free_blocks() == free_after_prefill + NUM_OUT_OF_CHUNK_BLOCKS
     # Not double-freed on the following steps.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     scheduler.schedule()
@@ -202,20 +192,14 @@ def test_chunked_local_free_waits_for_in_flight_step():
 
 
 def test_chunked_local_admission_cap_accounts_for_overlapping_batches():
-    spec = ChunkedLocalAttentionSpec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        attention_chunk_size=1024,
-    )
-    base = spec.max_admission_blocks_per_request(
-        max_in_flight_tokens=1024, max_model_len=16384
+    config = ChunkedLocalAttentionManager.config(attention_chunk_size=1024)
+    base = ChunkedLocalAttentionManager.max_admission_blocks(
+        config, 16, max_in_flight_tokens=1024, max_model_len=16384
     )
     # (1024 + 1024) tokens -> 128 blocks.
     assert base == 128
-    overlapped = spec.max_admission_blocks_per_request(
-        max_in_flight_tokens=2 * 1024, max_model_len=16384
+    overlapped = ChunkedLocalAttentionManager.max_admission_blocks(
+        config, 16, max_in_flight_tokens=2 * 1024, max_model_len=16384
     )
     # One extra in-flight chunk is held back: (1024 + 2 * 1024) tokens.
     assert overlapped == 192
@@ -231,11 +215,10 @@ def test_connector_finish_frees_on_settled_basis():
         block_size=BLOCK_SIZE,
         async_scheduling=True,
         use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
-        kv_cache_spec=SlidingWindowSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
+        kv_cache_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
             sliding_window=SLIDING_WINDOW,
         ),
     )

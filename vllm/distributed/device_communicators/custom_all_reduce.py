@@ -14,7 +14,10 @@ from vllm.distributed.device_communicators.all_reduce_utils import (
     CUSTOM_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
 )
-from vllm.distributed.parallel_state import in_the_same_node_as
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -70,9 +73,9 @@ def _group_can_attempt_mnnvl(
 
     MNNVL is available only on Blackwell-class GPUs. Local multicast support
     is necessary but does not establish that the process group spans an MNNVL
-    domain; the symmetric-memory rendezvous below performs that group-level
-    check. The CPU all-reduce keeps every rank on the same control-flow path
-    when a heterogeneous or partially configured group is encountered.
+    domain; the caller performs that group-level topology check before this
+    local capability probe. The CPU all-reduce keeps every rank on the same
+    control-flow path for heterogeneous or partially configured groups.
     """
     device_index = device.index
     local_support = (
@@ -146,6 +149,7 @@ class CustomAllreduce:
         symm_mem_enabled=False,
         *,
         register_graph_buffers: bool = True,
+        symm_mem_group: ProcessGroup | None = None,
     ) -> None:
         """Args:
             group: the process group to work on. If None, it will use the
@@ -153,6 +157,8 @@ class CustomAllreduce:
             device: the device to bind the CustomAllreduce to. If None,
                 it will be bound to f"cuda:{local_rank}".
             register_graph_buffers: whether graph capture IPC-registers its buffers.
+            symm_mem_group: the group for PyTorch symmetric-memory rendezvous,
+                if not `group` (the NCCL group under the NCCL backend).
         It is the caller's responsibility to make sure each communicator
         is bound to a unique device. CUDA IPC collectives require all ranks
         to be on the same node; cross-node groups only support MNNVL
@@ -194,12 +200,15 @@ class CustomAllreduce:
             return
 
         self.group = group
+        # Group for PyTorch symmetric-memory rendezvous (MNNVL buffers).
+        self.symm_mem_group = symm_mem_group or group
 
         assert dist.get_backend(group) != dist.Backend.NCCL, (
             "CustomAllreduce should be attached to a non-NCCL group."
         )
 
-        same_node = all(in_the_same_node_as(group, source_rank=0))
+        topology = get_symmetric_memory_topology(group)
+        same_node = topology is SymmetricMemoryTopology.INTRA_NODE
         self.mnnvl_only = not same_node
 
         rank = dist.get_rank(group=self.group)
@@ -216,6 +225,13 @@ class CustomAllreduce:
                 "warning, specify disable_custom_all_reduce=True explicitly.",
                 world_size,
                 str(CustomAllreduce._SUPPORTED_WORLD_SIZES),
+            )
+            return
+
+        if topology is SymmetricMemoryTopology.UNSUPPORTED:
+            logger.warning(
+                "Custom collectives are disabled because this multi-node "
+                "group does not share an NVLink fabric."
             )
             return
 
@@ -363,7 +379,7 @@ class CustomAllreduce:
             buffer = torch_symm_mem.empty(
                 buffer_size, dtype=torch.uint8, device=self.device
             )
-            handle = torch_symm_mem.rendezvous(buffer, self.group.group_name)
+            handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
             if handle.multicast_ptr == 0:
                 return
             peer_buffers = [
@@ -437,7 +453,7 @@ class CustomAllreduce:
 
         handle = None
         try:
-            handle = torch_symm_mem.rendezvous(buffer, self.group.group_name)
+            handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
             if handle is not None:
                 buffer[:signal_size].zero_()
                 torch.accelerator.synchronize()
@@ -748,7 +764,7 @@ class CustomAllreduce:
         pointers: list[int] = []
         for i, h in enumerate(handles):
             if i == rank:
-                pointers.append(pointer)  # type: ignore
+                pointers.append(pointer)
             else:
                 pointers.append(ops.open_mem_handle(h))
         return pointers
