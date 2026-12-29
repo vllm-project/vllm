@@ -116,6 +116,14 @@ class KimiK3Parser(DelegatingParser):
             delta_message.tool_calls = []
         return delta_message, False
 
+    def _is_reasoning_end_streaming(
+        self, input_ids: list[int], delta_ids: list[int]
+    ) -> bool:
+        if isinstance(self._reasoning_parser, KimiK3ReasoningParser):
+            # Not from the ids: with stop strings they arrive before the text.
+            return self._reasoning_parser.content_started
+        return super()._is_reasoning_end_streaming(input_ids, delta_ids)
+
     def parse_delta(
         self,
         delta_text: str,
