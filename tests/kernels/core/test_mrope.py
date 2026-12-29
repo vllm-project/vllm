@@ -7,6 +7,7 @@ import torch
 
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.mrope import (
+    MRotaryEmbedding,
     apply_interleaved_rope,
     triton_mrope,
 )
@@ -62,6 +63,35 @@ MODELS_TO_TEST = [
 ]
 
 num_tokens_list = [11, 8192]
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize(
+    "backend", ["native", "cuda"] if current_platform.is_cuda() else ["native"]
+)
+def test_mrope_token_offsets(default_vllm_config, multimodal, backend):
+    """Per-token offsets shift all three axes without changing caller positions."""
+    rope = MRotaryEmbedding(
+        head_size=64,
+        rotary_dim=64,
+        max_position_embeddings=16,
+        base=10000,
+        is_neox_style=True,
+        dtype=torch.float32,
+        mrope_section=[16, 8, 8],
+    ).to(device)
+    positions = torch.tensor(
+        [[0, 1], [2, 3], [4, 5]] if multimodal else [0, 1], device=device
+    )
+    offsets = torch.tensor([1, 0], device=device)
+    q = torch.ones(2, 64, device=device)
+    k = torch.arange(128, device=device, dtype=q.dtype).view(2, 64)
+    expected = rope.forward_native(positions + offsets, q.clone(), k.clone())
+    forward = rope.forward_native if backend == "native" else rope.forward_cuda
+    original = positions.clone()
+    actual = forward(positions, q, k, offsets=offsets)
+    torch.testing.assert_close(positions, original)
+    torch.testing.assert_close(actual, expected)
 
 
 def test_apply_interleaved_rope():

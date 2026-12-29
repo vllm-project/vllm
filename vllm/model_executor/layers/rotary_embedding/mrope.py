@@ -393,6 +393,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         assert positions.ndim == 1 or positions.ndim == 2
         assert key is not None
 
+        if offsets is not None:
+            positions = positions + offsets
         cos_sin_cache = self._match_cos_sin_cache_dtype(query)
         num_tokens = positions.shape[-1]
         cos_sin = cos_sin_cache[positions]
@@ -479,6 +481,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         assert positions.ndim == 1 or positions.ndim == 2
         assert key is not None
 
+        if offsets is not None:
+            positions = positions + offsets
         if positions.ndim == 2:
             assert self.mrope_section
             cos_sin_cache = self._match_cos_sin_cache_dtype(query)
