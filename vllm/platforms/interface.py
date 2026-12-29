@@ -1599,6 +1599,16 @@ class Platform:
         return varlen_decode_cudagraph_capture_grid(max_tokens, dense_head)
 
     @classmethod
+    def pad_dispatch_num_tokens(cls, num_tokens: int, vllm_config: "VllmConfig") -> int:
+        """Pad the token count passed to graph and DP dispatch.
+
+        Platforms may override this to align the dispatch token count with a
+        required token-sharding granularity. The returned count must be at
+        least `num_tokens`; the default implementation leaves it unchanged.
+        """
+        return num_tokens
+
+    @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         """Get static graph wrapper class for static graph."""
         return "vllm.compilation.base_static_graph.AbstractStaticGraphWrapper"

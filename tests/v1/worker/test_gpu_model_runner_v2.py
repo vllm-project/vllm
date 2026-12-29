@@ -85,6 +85,48 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
     assert dispatch.call_args.kwargs["max_query_len"] == expected_bound
 
 
+@pytest.mark.parametrize("has_cudagraph_manager", [True, False])
+def test_platform_pads_dispatch_num_tokens(monkeypatch, has_cudagraph_manager):
+    """The platform hook aligns dispatch tokens; profile runs without a
+    manager keep raw dummy sizes."""
+    from vllm.platforms.interface import Platform
+
+    calls = []
+
+    class _PaddingPlatform(Platform):
+        @classmethod
+        def pad_dispatch_num_tokens(cls, num_tokens, vllm_config):
+            calls.append((num_tokens, vllm_config))
+            return num_tokens + 3
+
+    vllm_config = Mock()
+    runner = Mock(
+        lora_config=None,
+        aux_output_connector=None,
+        encoder_cache=None,
+        pcp_manager=None,
+        is_encoder_decoder=False,
+        vllm_config=vllm_config,
+    )
+    runner.cudagraph_manager = Mock() if has_cudagraph_manager else None
+    runner.gather_batch_req_state.return_value = (
+        SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=True),
+        None,
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"request": 8}
+    scheduler_output.total_num_scheduled_tokens = 8
+    dispatch = Mock(side_effect=RuntimeError("stop before forward"))
+    monkeypatch.setattr(model_runner_module, "current_platform", _PaddingPlatform)
+    monkeypatch.setattr(model_runner_module, "dispatch_cg_and_sync_dp", dispatch)
+
+    with pytest.raises(RuntimeError, match="stop before forward"):
+        GPUModelRunner.execute_model(runner, scheduler_output)
+
+    assert dispatch.call_args.args[2] == (11 if has_cudagraph_manager else 8)
+    assert calls == ([(8, vllm_config)] if has_cudagraph_manager else [])
+
+
 class _StopAfterDummyBatch(Exception):
     pass
 

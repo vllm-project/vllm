@@ -2014,6 +2014,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     batch_req_state.is_prefilling_np,
                 )
 
+        if self.cudagraph_manager is not None:
+            # Profile runs dispatch without a manager and keep raw dummy sizes.
+            num_toks = current_platform.pad_dispatch_num_tokens(
+                num_toks, self.vllm_config
+            )
+
         num_active_loras = 0
         if self.lora_config:
             req_ids = list(scheduler_output.num_scheduled_tokens.keys())
