@@ -55,6 +55,7 @@ class _FakeParallelConfig:
         default_factory=lambda: _FakeEPLBConfig(num_redundant_experts=32)
     )
     enable_elastic_ep: bool = True
+    data_parallel_index: int = 0
 
     def __post_init__(self) -> None:
         if not self.enable_eplb and self.eplb_config.num_redundant_experts:
@@ -95,6 +96,23 @@ def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
     assert draft_config.eplb_config.num_redundant_experts == 32
     assert not draft_config.enable_elastic_ep
     assert draft_config.eplb_config is target_config.eplb_config
+
+
+def test_dspark_parallel_config_preserves_data_parallel_index():
+    target_config = ParallelConfig(distributed_executor_backend="mp")
+    target_config.data_parallel_index = 3
+    draft_model_config = _FakeModelConfig(
+        hf_config=_FakeHFConfig(model_type="deepseek_v4")
+    )
+
+    draft_config = _get_dspark_parallel_config(
+        target_config,
+        tensor_parallel_size=1,
+        draft_model_config=draft_model_config,
+    )
+
+    assert draft_config.data_parallel_index == 3
+    assert target_config.data_parallel_index == 3
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():
