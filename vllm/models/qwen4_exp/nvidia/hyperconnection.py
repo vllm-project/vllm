@@ -222,7 +222,8 @@ class GatedResidual(nn.Module):
                 self.hc_count,
             )
         if (
-            self._use_hc_down_silu_triton
+            is_plain_linear
+            and self._use_hc_down_silu_triton
             and 1 <= num_tokens <= self._hc_down_triton_max_m
         ):
             return hc_down_silu_triton(
