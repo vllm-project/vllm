@@ -46,20 +46,27 @@ class InMemoryLookupManager(AsyncLookupManager):
         self.batch_lookup_calls += 1
         return [k in self._existing for k in keys]
 
+    def wait_for_result(self, key: OffloadKey, ctx: ReqContext) -> bool:
+        while (result := self.lookup([key], ctx)[0]) is None:
+            assert self._results_ready.wait(timeout=5)
+            self._results_ready.clear()
+            self.drain_results()
+        return result
+
 
 class TestAsyncLookupManager:
     @pytest.mark.parametrize("fail_after", [0, 1])
     def test_iterator_failure_returns_misses_and_preserves_progress(self, fail_after):
         failing_key = _key(1 + fail_after)
 
-        class FailingIteratorLookupManager(AsyncLookupManager):
+        class FailingIteratorLookupManager(InMemoryLookupManager):
             def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
                 for key in keys:
                     if key == failing_key:
                         raise OSError("storage lookup failed during iteration")
                     yield True
 
-        mgr = FailingIteratorLookupManager(tier_type="test")
+        mgr = FailingIteratorLookupManager()
         failing_ctx = _ctx("failing")
         healthy_ctx = _ctx("healthy")
         later_ctx = _ctx("later")
@@ -71,14 +78,12 @@ class TestAsyncLookupManager:
 
             assert mgr.lookup([_key(4)], later_ctx)[0] is None
             mgr.flush()
+            assert mgr.wait_for_result(_key(4), later_ctx) is True
+            assert mgr.lookup([_key(1)], failing_ctx)[0] is False
+            assert mgr.lookup([_key(2)], failing_ctx)[0] is False
+            assert mgr.lookup([_key(3)], healthy_ctx)[0] is True
         finally:
-            # The FIFO shutdown sentinel waits for both batches and drains results.
             mgr.shutdown()
-
-        assert mgr.lookup([_key(1)], failing_ctx)[0] is False
-        assert mgr.lookup([_key(2)], failing_ctx)[0] is False
-        assert mgr.lookup([_key(3)], healthy_ctx)[0] is True
-        assert mgr.lookup([_key(4)], later_ctx)[0] is True
 
     @pytest.mark.parametrize("num_results", [0, 1, 3])
     def test_wrong_result_count_raises_on_scheduler_thread(
@@ -354,26 +359,17 @@ class TestAsyncLookupManager:
 
             # Release the old result only after the replacement has been flushed.
             release_probe.set()
-            while True:
-                results = mgr.lookup([key], ctx_b)
-                if results[0] is not None:
-                    result = results[0]
-                    break
-                assert mgr._results_ready.wait(timeout=5)
-                mgr._results_ready.clear()
-                mgr.drain_results()
-            assert result is expected_hit
+            assert mgr.wait_for_result(key, ctx_b) is expected_hit
+            if not reset:
+                assert mgr.wait_for_result(_key(3), _ctx("req_c")) is False
         finally:
             release_probe.set()
             mgr.shutdown()
 
         assert probed_groups == [[key], [key if reset else _key(3)]]
 
-    @pytest.mark.parametrize(
-        "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]
-    )
-    def test_unclaimed_probe_reclaimed_without_lookup(self, reclaim_at_shutdown: bool):
-        """A completed orphan is released by flush or shutdown without a lookup."""
+    def test_unclaimed_probe_reclaimed_without_lookup(self):
+        """Flush releases a completed orphan without another lookup."""
         key = _key(1)
         mgr = InMemoryLookupManager(existing_keys={key})
         try:
@@ -383,16 +379,12 @@ class TestAsyncLookupManager:
             assert key in mgr._lookup_state
             assert not mgr._req_keys
 
-            if not reclaim_at_shutdown:
-                batch = mgr._pending_results.get(timeout=5)
-                mgr._pending_results.put(batch)
-                mgr.flush()
-                assert key not in mgr._lookup_state
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            assert key not in mgr._lookup_state
+            assert mgr._pending_results.empty()
         finally:
             mgr.shutdown()
-
-        assert not mgr._lookup_state
-        assert mgr._pending_results.empty()
 
     def test_stale_result_ignored_after_cleanup_and_key_reuse(self):
         key = _key(1)
@@ -425,12 +417,19 @@ class TestAsyncLookupManager:
 
     def test_flush_skips_lookup_cleaned_up_before_submit(self):
         mgr = InMemoryLookupManager()
-        mgr.lookup([_key(1)], _ctx("req_a"))[0]
-        mgr.cleanup("req_a")
-        mgr.flush()
-        mgr.shutdown()
+        try:
+            mgr.lookup([_key(1)], _ctx("req_a"))
+            mgr.cleanup("req_a")
+            mgr.flush()
 
-        assert mgr.batch_lookup_calls == 0
+            # Wait for the FIFO worker to get past the first flush.
+            key, ctx = _key(2), _ctx("req_b")
+            mgr.lookup([key], ctx)
+            mgr.flush()
+            assert mgr.wait_for_result(key, ctx) is False
+            assert mgr.batch_lookup_calls == 1
+        finally:
+            mgr.shutdown()
 
     def test_repeated_lookup_same_key_no_duplicate_batch(self):
         mgr = InMemoryLookupManager(existing_keys={_key(1)})
@@ -480,6 +479,35 @@ class TestAsyncLookupManager:
         mgr = InMemoryLookupManager()
         mgr.shutdown()
         assert not mgr._thread.is_alive()
+
+    def test_shutdown_skips_pending_groups(self):
+        started = threading.Event()
+        released = threading.Event()
+
+        class PausedLookup(InMemoryLookupManager):
+            def batch_lookup(self, keys):
+                if not self.batch_lookup_calls:
+                    started.set()
+                    released.wait(timeout=5)
+                return super().batch_lookup(keys)
+
+            def reset(self):
+                super().reset()
+                released.set()
+
+        mgr = PausedLookup()
+        try:
+            mgr.lookup([_key(1)], _ctx("active"))
+            mgr.lookup([_key(2)], _ctx("same_step"))
+            mgr.flush()
+            assert started.wait(timeout=5)
+            mgr.lookup([_key(3)], _ctx("next_step"))
+            mgr.flush()
+        finally:
+            mgr.shutdown()
+
+        assert mgr.batch_lookup_calls == 1
+        assert mgr._pending_results.empty()
 
     def test_mark_miss_flips_cached_verdict_without_reprobing(self):
         """Failed-load livelock regression (#49176). After a failed load the
