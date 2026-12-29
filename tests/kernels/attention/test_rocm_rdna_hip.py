@@ -13,15 +13,15 @@ import regex as re
 import torch
 
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops import rocm_rdna_hip as hip
 
 pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
-
-hip = pytest.importorskip("vllm.v1.attention.ops.rocm_rdna_hip")
 
 HQ, HKV, HEAD_DIM = 32, 16, 256
 # Relative error bound per dtype.
 TOL = {torch.float16: 1e-3, torch.bfloat16: 8e-3}
 DTYPES = list(TOL)
+HND = hip.KVLayout.HND
 
 
 def _on_gfx115x_or_rdna4() -> bool:
@@ -222,7 +222,7 @@ def test_decode_configs_are_well_formed():
         for m, dtype, batch in itertools.product(
             range(1, hip.MAX_M + 1), DTYPES, (False, True)
         ):
-            v = hip.variant_for(hq, hkv, d, m, bs, 1, window, dtype, batch)
+            v = hip.variant_for(hq, hkv, d, m, bs, HND, window, dtype, batch)
             assert v is not None, (hq, hkv, d, window, bs, m, dtype, batch)
             assert not (batch and v.dot_product), v.name
 
@@ -356,7 +356,9 @@ def _impl():
         RocmRdnaAttentionImpl as Impl,
     )
 
-    return Impl.__new__(Impl)
+    impl = Impl.__new__(Impl)
+    impl._rejected = None
+    return impl
 
 
 def test_unsupported_head_size_falls_back_to_triton():
@@ -364,7 +366,6 @@ def test_unsupported_head_size_falls_back_to_triton():
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = 80, HQ, HKV
 
     fits = impl._prepare(
@@ -389,7 +390,6 @@ def test_strided_query_falls_back_to_triton():
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
     qkv = torch.empty(2, (HQ + 2 * HKV) * HEAD_DIM, dtype=torch.float16)
     q = qkv[:, : HQ * HEAD_DIM].view(-1, HQ, HEAD_DIM)
@@ -423,7 +423,6 @@ def test_non_decode_batches_fall_back_to_triton(nseq, tokens, max_q, reason):
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
     fits = impl._prepare(
         kv_cache=torch.empty(0, dtype=torch.float16),
@@ -484,6 +483,37 @@ def test_rdna_prefers_built_page_size():
     backend = rdna.RocmRdnaAttentionBackend
     assert backend.get_preferred_block_size(CacheConfig.DEFAULT_BLOCK_SIZE) == 16
     assert any(v.page_size == 16 for v in hip.variants())
+
+
+@requires_gfx115x_or_rdna4
+def test_window_covering_max_model_len_runs_kernels(vllm_runner, monkeypatch):
+    """Phi-4-mini sets sliding_window 262144, past its max_model_len; such a
+    window is full attention, so no call falls back to Triton."""
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.rocm_rdna_attn import RocmRdnaAttentionImpl
+
+    # For apply_model.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    def calls(model):
+        impls = [
+            m.impl
+            for m in model.modules()
+            if isinstance(m, Attention) and isinstance(m.impl, RocmRdnaAttentionImpl)
+        ]
+        return sum(i.kernel_calls for i in impls), sum(i.fallback_calls for i in impls)
+
+    with vllm_runner(
+        "microsoft/Phi-4-mini-instruct",
+        load_format="dummy",
+        attention_backend="ROCM_RDNA_ATTN",
+        enforce_eager=True,
+    ) as llm:
+        # A prefill (more than MAX_M query tokens), then decodes.
+        llm.generate_greedy(["Hello my name is " * 8], max_tokens=4)
+        [(kernel, fallback)] = llm.apply_model(calls)
+    assert kernel > 0
+    assert fallback == 0
 
 
 # ---------------------------------------------------------------- prefill
@@ -618,9 +648,11 @@ def test_prefill_configs_are_well_formed():
         assert starts == sorted(set(starts))
         for v in steps:
             for m in (v.min_query_len, v.min_query_len + 1):
-                assert hip.prefill_variant_for(hq, hkv, d, 16, 1, window, dtype, m) == v
+                assert (
+                    hip.prefill_variant_for(hq, hkv, d, 16, HND, window, dtype, m) == v
+                )
     v = steps[0]
-    args = (v.num_q_heads, v.num_kv_heads, v.head_size, 16, 1, v.window, v.dtype)
+    args = (v.num_q_heads, v.num_kv_heads, v.head_size, 16, HND, v.window, v.dtype)
     assert hip.prefill_variant_for(*args, hip.PREFILL_MIN_M - 1) is None
     assert hip.prefill_variant_for(*args, hip.PREFILL_MIN_M) == steps[0]
     assert hip.prefill_variant_for(*args, 1 << 20) == steps[-1]
@@ -758,7 +790,7 @@ def test_prefill_plan_covers_every_tile_once(batch, window):
     """The work list covers every tile once, heaviest first, within the
     scratch's bounds."""
     target = 160
-    v = hip.prefill_variant_for(32, 8, 128, 16, 1, 0, torch.float16, 128)
+    v = hip.prefill_variant_for(32, 8, 128, 16, HND, 0, torch.float16, 128)
     # The most counters and partials the bounds allow.
     lens = (
         [(1, 32768)] * 19 + [(16, 16)] if batch == "at the bound" else _BATCHES[batch]
@@ -828,7 +860,6 @@ def _serve_batch(
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.num_heads, impl.num_kv_heads = v.num_q_heads, v.num_kv_heads
     impl.head_size = v.head_size
     impl._variant, impl._built, impl._cap, impl._max_seqs = None, None, 0, 64
@@ -1076,7 +1107,6 @@ def test_prefill_batch_needs_this_steps_host_copy():
 
     v = hip.prefill_variants(32, 8, 128, 16, 0, torch.float16)[0]
     impl = _impl()
-    impl._rejected = None
     impl.num_heads, impl.num_kv_heads = v.num_q_heads, v.num_kv_heads
     impl.head_size = v.head_size
     kv = torch.empty(4, v.num_kv_heads, 16, 2 * v.head_size, dtype=v.dtype)
@@ -1122,7 +1152,7 @@ def test_prefill_batch_needs_this_steps_host_copy():
 def test_prefill_mm_prefix_matches_reference(shape, m, prefix, mm_ranges):
     """Tokens of a multimodal range see the whole range (Gemma4's shapes)."""
     hq, hkv, d, window, dtype = shape
-    v = hip.prefill_variant_for(hq, hkv, d, 16, 1, window, dtype, m)
+    v = hip.prefill_variant_for(hq, hkv, d, 16, HND, window, dtype, m)
     assert v is not None, shape
     module = hip.load_prefill(v)
     assert module is not None, v
@@ -1155,7 +1185,7 @@ def test_prefill_mm_prefix_matches_reference(shape, m, prefix, mm_ranges):
 def test_prefill_refuses_malformed_mm_ranges(bad):
     """Only one sequence's (ranges, 2) on the device reaches the kernel: the
     batch's (sequences, ranges, 2) would unmask other sequences' keys."""
-    v = hip.prefill_variant_for(32, 16, 256, 16, 1, 1024, torch.float16, 64)
+    v = hip.prefill_variant_for(32, 16, 256, 16, HND, 1024, torch.float16, 64)
     module = hip.load_prefill(v)
     scratch = hip.make_prefill_scratch([v], torch.device("cuda"))
     q, kv, block_table = _prefill_inputs(v, 64, 64)
@@ -1704,7 +1734,6 @@ def test_mm_ranges_decode_decision(future_keys, ranges, reach, clamp, nseq, reas
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
     fits = impl._prepare(
         kv_cache=torch.empty(0, dtype=torch.float16),
