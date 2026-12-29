@@ -92,6 +92,9 @@ To call the server, in your preferred text editor, create a script that uses an 
 
     To disable this behavior, please pass `--generation-config vllm` when launching the server.
 
+!!! note
+    To limit the output of requests that do not set `max_tokens`, pass `--override-generation-config '{"default_max_new_tokens": N}'`. To cap every request, use `max_new_tokens` instead, or set both. The Completions API always defaults to 16.
+
 ## Extra Parameters
 
 vLLM supports a set of parameters that are not part of the OpenAI API.
