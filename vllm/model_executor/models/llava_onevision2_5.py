@@ -428,7 +428,7 @@ class LlavaOnevision2_5DummyInputsBuilder(
         )
         return [
             (
-                torch.from_numpy(video).expand(num_frames, -1, -1, -1),
+                torch.from_numpy(video).expand(num_frames, -1, -1, -1).numpy(),
                 {
                     "fps": 1.0,
                     "frames_indices": list(range(num_frames)),
