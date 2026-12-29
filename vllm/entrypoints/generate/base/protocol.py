@@ -74,12 +74,12 @@ class ChatGenerationFlagsMixin(OpenAIBaseModel):
     )
     # --8<-- [end:chat-generation-flags]
 
-    @model_validator(mode="before")
-    @classmethod
-    def check_generation_prompt(cls, data):
-        if isinstance(data, dict):
-            validate_generation_flags(data)
-        return data
+    @model_validator(mode="after")
+    def check_generation_prompt(self):
+        validate_generation_flags(
+            self.add_generation_prompt, self.continue_final_message
+        )
+        return self
 
 
 def validate_cache_salt(cache_salt: object) -> None:
