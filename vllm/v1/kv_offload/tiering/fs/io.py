@@ -71,14 +71,14 @@ def _ensure_dirs(path: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
-def _validate_offsets(view: memoryview, offsets: list[int], block_size: int) -> None:
-    """Raise if any block would read/write past the bounds of `view`.
+def _validate_offsets(view_b: memoryview, offsets: list[int], block_size: int) -> None:
+    """Raise if any block would read/write past the bounds of `view_b`.
 
     Without this, an out-of-range offset silently clips to a shorter (or
     empty) slice instead of failing, since memoryview slicing follows
     Python's slice-clamping semantics rather than raising.
     """
-    total_len = len(view.cast("B"))
+    total_len = len(view_b)
     for offset in offsets:
         if offset < 0 or offset + block_size > total_len:
             raise ValueError(
@@ -200,15 +200,16 @@ def batch_store_block(
         published during the call (written, then dropped).
 
     """
-    _validate_offsets(view, offsets, block_size)
+    view_b = view.cast("B")
+    _validate_offsets(view_b, offsets, block_size)
 
     if _HAS_FSIO_C:
-        view_B = view.cast("B")
-        view_slices = [view_B[x : x + block_size] for x in offsets]
-        tmp_paths = [p + _get_tmp_suffix() for p in paths]
+        view_slices = [view_b[x : x + block_size] for x in offsets]
+        suffix = _get_tmp_suffix()
+        tmp_paths = [p + suffix for p in paths]
         return batch_store_block_C(tmp_paths, paths, view_slices, use_o_direct)
     return sum(
-        _store_block(path, view, offset, block_size, use_o_direct)
+        _store_block(path, view_b, offset, block_size, use_o_direct)
         for path, offset in zip(paths, offsets)
     )
 
@@ -227,16 +228,16 @@ def batch_load_block(
     On failure the raised OSError carries `num_succeeded` = the number of
     blocks loaded before the failing one, so the tier can keep them.
     """
-    _validate_offsets(view, offsets, block_size)
+    view_b = view.cast("B")
+    _validate_offsets(view_b, offsets, block_size)
 
     if _HAS_FSIO_C:
-        view_B = view.cast("B")
-        view_slices = [view_B[x : x + block_size] for x in offsets]
+        view_slices = [view_b[x : x + block_size] for x in offsets]
         return batch_load_block_C(paths, view_slices, use_o_direct)
     else:
         for i, (path, offset) in enumerate(zip(paths, offsets)):
             try:
-                _load_block(path, view, offset, block_size, use_o_direct)
+                _load_block(path, view_b, offset, block_size, use_o_direct)
             except OSError as exc:
                 # Blocks 0..i-1 loaded fine; record the count for partial keep.
                 # The C path sets the same attribute via PyObject_SetAttrString.

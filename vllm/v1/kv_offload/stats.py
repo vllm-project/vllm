@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Metrics payload of the offloading managers."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -118,11 +119,16 @@ class OffloadingStats:
         labelvalues: tuple[str, ...] = (),
     ) -> None:
         """Increase a counter on the stats payload."""
-        self._types.setdefault(counter_name, MetricType.COUNTER)
-        counter_values = self._values.setdefault(counter_name, {})
-        counter_values[labelvalues] = (
-            counter_values.get(labelvalues, 0) + counter_increase_value
-        )
+        data = self.data
+        values = data[StatsKey.DATA]
+        counter_values = values.get(counter_name)
+        if counter_values is None:
+            data[StatsKey.TYPES][counter_name] = MetricType.COUNTER
+            values[counter_name] = {labelvalues: counter_increase_value}
+        else:
+            counter_values[labelvalues] = (
+                counter_values.get(labelvalues, 0) + counter_increase_value
+            )
 
     def set_gauge(
         self,
@@ -131,9 +137,14 @@ class OffloadingStats:
         labelvalues: tuple[str, ...] = (),
     ) -> None:
         """Set a gauge snapshot on the stats payload."""
-        self._types.setdefault(gauge_name, MetricType.GAUGE)
-        gauge_values = self._values.setdefault(gauge_name, {})
-        gauge_values[labelvalues] = gauge_value
+        data = self.data
+        values = data[StatsKey.DATA]
+        gauge_values = values.get(gauge_name)
+        if gauge_values is None:
+            data[StatsKey.TYPES][gauge_name] = MetricType.GAUGE
+            values[gauge_name] = {labelvalues: gauge_value}
+        else:
+            gauge_values[labelvalues] = gauge_value
 
     def observe_histogram(
         self,
@@ -142,6 +153,35 @@ class OffloadingStats:
         labelvalues: tuple[str, ...] = (),
     ) -> None:
         """Record a histogram observation on the stats payload."""
-        self._types.setdefault(histogram_name, MetricType.HISTOGRAM)
-        histogram_values = self._values.setdefault(histogram_name, {})
-        histogram_values.setdefault(labelvalues, []).append(histogram_value)
+        data = self.data
+        values = data[StatsKey.DATA]
+        histogram_values = values.get(histogram_name)
+        if histogram_values is None:
+            data[StatsKey.TYPES][histogram_name] = MetricType.HISTOGRAM
+            values[histogram_name] = {labelvalues: [histogram_value]}
+        else:
+            samples = histogram_values.get(labelvalues)
+            if samples is None:
+                histogram_values[labelvalues] = [histogram_value]
+            else:
+                samples.append(histogram_value)
+
+    def observe_histogram_batch(
+        self,
+        histogram_name: str,
+        histogram_values_batch: Sequence[int | float],
+        labelvalues: tuple[str, ...] = (),
+    ) -> None:
+        """Record a batch of histogram observations on the stats payload."""
+        data = self.data
+        values = data[StatsKey.DATA]
+        histogram_values = values.get(histogram_name)
+        if histogram_values is None:
+            data[StatsKey.TYPES][histogram_name] = MetricType.HISTOGRAM
+            values[histogram_name] = {labelvalues: list(histogram_values_batch)}
+        else:
+            samples = histogram_values.get(labelvalues)
+            if samples is None:
+                histogram_values[labelvalues] = list(histogram_values_batch)
+            else:
+                samples.extend(histogram_values_batch)

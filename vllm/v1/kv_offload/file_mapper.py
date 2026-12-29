@@ -84,6 +84,7 @@ class FileMapper:
             # CPU row layout. Direct FS files without a version can have another.
             self.fields["file_layout_version"] = 1
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
+        self._rank_prefix: str = f"{self.base_path}_r{self.rank}"
 
     @classmethod
     def from_offloading_spec(
@@ -136,7 +137,12 @@ class FileMapper:
 
     def get_file_name(self, key: OffloadKey) -> str:
         """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
-        return self._get_file_name(key, self.rank)
+        hash_hex = get_offload_block_hash(key).hex()
+        group_idx = get_offload_group_idx(key)
+        return (
+            f"{self._rank_prefix}"
+            f"/{hash_hex[:3]}/{hash_hex[3:5]}_g{group_idx}/{hash_hex}.bin"
+        )
 
     @property
     def ranks(self) -> range:
@@ -151,16 +157,12 @@ class FileMapper:
 
     def get_file_names(self, keys: Iterable[OffloadKey], rank: int) -> list[str]:
         """File names of `keys` for one rank."""
-        return [self._get_file_name(key, rank) for key in keys]
-
-    def _get_file_name(self, key: OffloadKey, rank: int) -> str:
-        hash_hex = get_offload_block_hash(key).hex()
-        group_idx = get_offload_group_idx(key)
-        subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
-        return (
-            f"{self.base_path}_r{rank}"
-            f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
-        )
+        prefix = self._rank_prefix if rank == self.rank else f"{self.base_path}_r{rank}"
+        return [
+            f"{prefix}/{(hash_hex := get_offload_block_hash(key).hex())[:3]}"
+            f"/{hash_hex[3:5]}_g{get_offload_group_idx(key)}/{hash_hex}.bin"
+            for key in keys
+        ]
 
     def get_run_config(self) -> dict:
         return dict(self.fields)
