@@ -273,6 +273,49 @@ steps:
     --ignore=tests/entrypoints/e2e/openai/responses
     --ignore=tests/entrypoints/e2e/openai/correctness'
 
+- label: ":intel: (BMG) Entrypoints Integration (Multimodal)"
+  key: entrypoints-integration-multimodal-intel
+  timeout_in_minutes: 45
+  optional: true
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+    VLLM_USE_RUST_FRONTEND: "0"
+  source_file_dependencies:
+  - vllm/
+  - "!vllm/distributed/kv_transfer/"
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/unit_tests/multimodal
+  - tests/entrypoints/e2e/multimodal
+  commands:
+  - pytest -v -s tests/entrypoints/unit_tests/multimodal
+  - pytest -v -s tests/entrypoints/e2e/multimodal
+
+- label: ":intel: (BMG) Entrypoints Integration (Speech to Text)"
+  key: entrypoints-integration-speech-to-text-intel
+  timeout_in_minutes: 75
+  optional: true
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+    VLLM_USE_RUST_FRONTEND: "0"
+  source_file_dependencies:
+  - vllm/
+  - "!vllm/distributed/kv_transfer/"
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/unit_tests/speech_to_text
+  - tests/entrypoints/e2e/speech_to_text
+  commands:
+  - pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
+
 - label: ":intel: (BMG) Entrypoints Integration (Pooling)"
   key: entrypoints-integration-pooling-intel
   timeout_in_minutes: 75

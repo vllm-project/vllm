@@ -8,9 +8,9 @@ expert layers are selected separately with `--moe-backend`; see
 
 The tables are generated at docs build time by
 `docs/mkdocs/gen_files/generate_quantization_tables.py` from the kernel
-registries and `_LINEAR_BACKEND_KERNEL_MAP` in
-`vllm/model_executor/kernels/linear/__init__.py`. A kernel added to a registry
-appears here on the next build.
+registries in `vllm/model_executor/kernels/linear/__init__.py` and the
+`backend` each kernel class declares. A kernel added to a registry appears here
+on the next build.
 
 <style>
 td:first-child code {
