@@ -145,6 +145,11 @@ _METHOD_SPECIFIC_OPTIONS = (
     "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
+    "dflash2_selector",
+    "dflash2_tau",
+    "dflash2_beta0",
+    "dflash2_beta_deep",
+    "dflash2_gamma",
     "speculator_options",
 )
 
@@ -757,6 +762,30 @@ class SpeculativeConfig:
     vocabulary. Takes precedence over `xpress_topc` in the draft
     checkpoint's config, which is used when this is unset."""
 
+    dflash2_selector: Literal["chain", "tree"] | None = None
+    """DFlash-2 candidate selector mode. Unset or `'chain'` preserves the
+    default linear chain walk; `'tree'` enables calibrated best-first draft
+    trees with target tree verification (`TRITON_ATTN` backend)."""
+
+    dflash2_tau: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Softmax calibration temperature for DFlash-2 tree drafting. Defaults
+    to `1.5` when `dflash2_selector='tree'`."""
+
+    dflash2_beta0: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    """Bilinear edge-score weight at draft step 0 for DFlash-2. Defaults to
+    `0.5` when `dflash2_selector='tree'` and `1.0` for chain mode."""
+
+    dflash2_beta_deep: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    """Bilinear edge-score weight at draft steps `>= 1` for DFlash-2.
+    Defaults to `0.5` when `dflash2_selector='tree'` and `1.0` for chain
+    mode."""
+
+    dflash2_gamma: float | None = Field(
+        default=None, gt=0.0, le=1.0, allow_inf_nan=False
+    )
+    """Depth expansion discount factor in `(0, 1]` for DFlash-2 tree
+    drafting. Defaults to `1.0` when `dflash2_selector='tree'`."""
+
     speculator_options: dict[str, Any] | None = None
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
     which must list `"speculator_options"` in its `supported_options`."""
@@ -817,6 +846,11 @@ class SpeculativeConfig:
             "dspark_draft_topk",
             "use_confidence_head",
             "xpress_topc",
+            "dflash2_selector",
+            "dflash2_tau",
+            "dflash2_beta0",
+            "dflash2_beta_deep",
+            "dflash2_gamma",
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",

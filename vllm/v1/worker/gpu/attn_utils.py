@@ -230,6 +230,32 @@ def get_kv_sharing_fast_prefill_eligible_layers(
     return eligible_layers
 
 
+def check_spec_tree_support(
+    attn_groups: list[list[AttentionGroup]],
+    target_layer_names: set[str] | None,
+) -> None:
+    """Fail closed for a speculator that drafts trees: every target layer's
+    backend, recurrent ones included, must verify them. Draft layers verify
+    nothing, even when they share a KV cache group with target layers."""
+    unsupported = sorted(
+        {
+            group.backend.get_name()
+            for groups in attn_groups
+            for group in groups
+            if not group.backend.__dict__.get("supports_spec_tree_verify", False)
+            and (
+                target_layer_names is None
+                or not target_layer_names.isdisjoint(group.layer_names)
+            )
+        }
+    )
+    if unsupported:
+        raise ValueError(
+            "The speculator drafts trees, but the target attention backend(s) "
+            f"{', '.join(unsupported)} do not verify them."
+        )
+
+
 def init_attn_backend(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
@@ -518,6 +544,9 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    spec_tree_parents: torch.Tensor | None = None,
+    spec_tree_depths: torch.Tensor | None = None,
+    spec_tree_anc_masks: torch.Tensor | None = None,
     pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
@@ -592,6 +621,9 @@ def build_attn_metadata(
             rswa_prefix_lens=rswa_prefix_lens,
             req_idx=req_idx,
             _token_to_req_indices_cache=token_to_req_indices,
+            spec_tree_parents=spec_tree_parents,
+            spec_tree_depths=spec_tree_depths,
+            spec_tree_anc_masks=spec_tree_anc_masks,
             **common_attn_metadata_extra_kwargs,
         )
 

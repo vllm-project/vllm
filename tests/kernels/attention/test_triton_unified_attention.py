@@ -1822,3 +1822,377 @@ def test_gemma4_large_head_and_swa_attention(
         torch.testing.assert_close(
             output.float(), ref_output.float(), atol=2e-2, rtol=2e-2
         )
+
+
+def _ref_tree_paged_attn(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    query_lens: list[int],
+    kv_lens: list[int],
+    block_tables: torch.Tensor,
+    parents: torch.Tensor,
+    scale: float,
+    sliding_window: int | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense FP32 reference for logical-depth tree and mixed prefill attention."""
+    _, block_size, num_kv_heads, head_size = key_cache.shape
+    tree_size = parents.shape[1]
+    num_query_heads = query.shape[1]
+    gqa = num_query_heads // num_kv_heads
+    outputs = []
+    q_off = 0
+    for i, (q_len, kv_len) in enumerate(zip(query_lens, kv_lens)):
+        ctx_len = kv_len - q_len
+        q = query[q_off : q_off + q_len].float() * scale
+        q_off += q_len
+        num_blks = (kv_len + block_size - 1) // block_size
+        blk_ids = block_tables[i, :num_blks]
+        k = key_cache[blk_ids].reshape(-1, num_kv_heads, head_size)[:kv_len].float()
+        v = value_cache[blk_ids].reshape(-1, num_kv_heads, head_size)[:kv_len].float()
+        if k_scales is not None and v_scales is not None:
+            ks = k_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len].float()
+            vs = v_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len].float()
+            k = k * ks.unsqueeze(-1)
+            v = v * vs.unsqueeze(-1)
+        k = k.repeat_interleave(gqa, dim=1)
+        v = v.repeat_interleave(gqa, dim=1)
+        scores = torch.einsum("qhd,khd->hqk", q, k)
+
+        if q_len <= tree_size:
+            p = parents[i].tolist()
+            depths = [0] * q_len
+            anc = [0] * q_len
+            anc[0] = 1
+            for r in range(1, q_len):
+                par = p[r]
+                if par == -2:
+                    depths[r] = 1
+                    anc[r] = 1 | (1 << r)
+                else:
+                    depths[r] = depths[par] + 1
+                    anc[r] = anc[par] | (1 << r)
+            mask = torch.zeros((q_len, kv_len), dtype=torch.bool, device=query.device)
+            for r in range(q_len):
+                q_abs = ctx_len + depths[r]
+                for c in range(ctx_len):
+                    if sliding_window is None or (q_abs - c) < sliding_window:
+                        mask[r, c] = True
+                for c in range(q_len):
+                    k_abs = ctx_len + depths[c]
+                    is_anc = ((anc[r] >> c) & 1) != 0
+                    in_sw = sliding_window is None or (q_abs - k_abs) < sliding_window
+                    if is_anc and in_sw:
+                        mask[r, ctx_len + c] = True
+        else:
+            q_pos = (ctx_len + torch.arange(q_len, device=query.device))[:, None]
+            k_pos = torch.arange(kv_len, device=query.device)[None, :]
+            mask = k_pos <= q_pos
+            if sliding_window is not None:
+                mask = mask & ((q_pos - k_pos) < sliding_window)
+
+        scores = scores.masked_fill(~mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.einsum("hqk,khd->qhd", probs, v)
+        outputs.append(out)
+    return torch.cat(outputs, dim=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "kv_lens,sliding_window,num_heads,mixed_prefill",
+    [
+        # Global Tree-16 GQA 32/2 (Muse-Glimmer shape).
+        ([32, 67], None, (32, 2), False),
+        # Tight window=3 catches flattened-index vs logical-depth bugs.
+        ([17, 25], 3, (32, 2), False),
+        # Muse-Glimmer 2048 window crossing context boundary 2050.
+        ([2066, 100], 2048, (32, 2), False),
+        # GQA 32/8 (BLOCK_Q=4) mixed with a prefill sequence (> tree_size).
+        ([48, 40], 16, (32, 8), True),
+    ],
+)
+@torch.inference_mode()
+def test_unified_attention_spec_tree_logical_depth(
+    kv_lens: list[int],
+    sliding_window: int | None,
+    num_heads: tuple[int, int],
+    mixed_prefill: bool,
+):
+    set_random_seed(42)
+    device = torch.device(DEVICE_TYPE)
+    num_q_heads, num_kv_heads = num_heads
+    head_size = 128
+    block_size = 16
+    tree_size = 16
+    query_lens = [tree_size, 24] if mixed_prefill else [tree_size] * len(kv_lens)
+    max_kv = max(kv_lens)
+    max_blocks = (max_kv + block_size - 1) // block_size
+    num_blocks = max_blocks * len(kv_lens) + 4
+
+    q = torch.randn(
+        sum(query_lens), num_q_heads, head_size, device=device, dtype=torch.bfloat16
+    )
+    k_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    v_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    out = torch.empty_like(q)
+
+    perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)
+    block_tables = perm[: len(kv_lens) * max_blocks].reshape(len(kv_lens), max_blocks)
+    cu_seqlens_q = torch.tensor(
+        [0, *torch.tensor(query_lens).cumsum(0).tolist()],
+        dtype=torch.int32,
+        device=device,
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+
+    # Branching Tree-16 including sibling branches and an unused -2 tail slot.
+    tree_a = [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -2]
+    tree_b = [-1, 0, 0, 0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11]
+    parents = torch.tensor(
+        [tree_a, tree_b][: len(kv_lens)], dtype=torch.int32, device=device
+    )
+    window_size = (-1, -1) if sliding_window is None else (sliding_window - 1, 0)
+    scale = head_size**-0.5
+
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max(query_lens),
+        seqused_k=seqused_k,
+        max_seqlen_k=max_kv,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        spec_tree_parents=parents,
+    )
+    ref = _ref_tree_paged_attn(
+        q,
+        k_cache,
+        v_cache,
+        query_lens,
+        kv_lens,
+        block_tables,
+        parents,
+        scale,
+        sliding_window,
+    )
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@torch.inference_mode()
+def test_unified_attention_spec_tree_int8_per_token_head():
+    set_random_seed(7)
+    device = torch.device(DEVICE_TYPE)
+    num_q_heads, num_kv_heads, head_size, block_size = 32, 2, 128, 16
+    tree_size = 16
+    kv_lens = [48, 35]
+    max_blocks = 4
+    num_blocks = 12
+    q = torch.randn(
+        2 * tree_size, num_q_heads, head_size, device=device, dtype=torch.bfloat16
+    )
+    k_int8 = torch.randint(
+        -127,
+        127,
+        (num_blocks, block_size, num_kv_heads, head_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    v_int8 = torch.randint(
+        -127,
+        127,
+        (num_blocks, block_size, num_kv_heads, head_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    k_scales = (
+        torch.rand(
+            num_blocks, block_size, num_kv_heads, device=device, dtype=torch.float32
+        )
+        * 0.05
+        + 0.005
+    )
+    v_scales = (
+        torch.rand(
+            num_blocks, block_size, num_kv_heads, device=device, dtype=torch.float32
+        )
+        * 0.05
+        + 0.005
+    )
+    out = torch.empty_like(q)
+    block_tables = torch.arange(
+        2 * max_blocks, device=device, dtype=torch.int32
+    ).reshape(2, max_blocks)
+    cu_seqlens_q = torch.tensor(
+        [0, tree_size, 2 * tree_size], dtype=torch.int32, device=device
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+    parents = torch.tensor(
+        [
+            [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            [-1, 0, 1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    scale = head_size**-0.5
+    unified_attention(
+        q=q,
+        k=k_int8,
+        v=v_int8,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=tree_size,
+        seqused_k=seqused_k,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(15, 0),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+        k_scale_cache=k_scales,
+        v_scale_cache=v_scales,
+        spec_tree_parents=parents,
+    )
+    ref = _ref_tree_paged_attn(
+        q,
+        k_int8,
+        v_int8,
+        [tree_size, tree_size],
+        kv_lens,
+        block_tables,
+        parents,
+        scale,
+        sliding_window=16,
+        k_scales=k_scales,
+        v_scales=v_scales,
+    )
+    torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("sliding_window", [None, 64])
+@pytest.mark.parametrize("num_segments", [16, 64])
+@torch.inference_mode()
+def test_unified_attention_spec_tree_3d_split_kv(
+    monkeypatch, sliding_window: int | None, num_segments: int
+):
+    """Tree-16 verification (`q_len=16`) uses 3D split-KV and matches reference."""
+    set_random_seed(11)
+    device = torch.device(DEVICE_TYPE)
+    reduce_grids = _spy_reduce_segments(monkeypatch)
+    num_q_heads, num_kv_heads, head_size, block_size = 32, 2, 128, 16
+    tree_size = 16
+    kv_lens = [512, 273]
+    max_kv = max(kv_lens)
+    max_blocks = (max_kv + block_size - 1) // block_size
+    num_blocks = len(kv_lens) * max_blocks
+    q = torch.randn(
+        len(kv_lens) * tree_size,
+        num_q_heads,
+        head_size,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    k_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, device=device, dtype=q.dtype
+    )
+    v_cache = torch.randn_like(k_cache)
+    out = torch.empty_like(q)
+    block_tables = torch.arange(num_blocks, device=device, dtype=torch.int32).reshape(
+        len(kv_lens), max_blocks
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, tree_size, 2 * tree_size], dtype=torch.int32, device=device
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+    parents = torch.tensor(
+        [
+            [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -2],
+            [-1, 0, 0, 0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    scratch_rows = len(kv_lens) * tree_size
+    softmax_segm_output = torch.empty(
+        (scratch_rows, num_q_heads, num_segments, next_power_of_2(head_size)),
+        dtype=torch.float32,
+        device=device,
+    )
+    softmax_segm_max = torch.empty(
+        (scratch_rows, num_q_heads, num_segments), dtype=torch.float32, device=device
+    )
+    softmax_segm_expsum = torch.empty(
+        (scratch_rows, num_q_heads, num_segments), dtype=torch.float32, device=device
+    )
+    window_size = (-1, -1) if sliding_window is None else (sliding_window - 1, 0)
+    scale = head_size**-0.5
+
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=tree_size,
+        seqused_k=seqused_k,
+        max_seqlen_k=max_kv,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=64,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=softmax_segm_output,
+        softmax_segm_max=softmax_segm_max,
+        softmax_segm_expsum=softmax_segm_expsum,
+        spec_tree_parents=parents,
+    )
+    assert len(reduce_grids) == 1, "Expected 3D split-KV kernel for Tree-16"
+    ref = _ref_tree_paged_attn(
+        q,
+        k_cache,
+        v_cache,
+        [tree_size, tree_size],
+        kv_lens,
+        block_tables,
+        parents,
+        scale,
+        sliding_window,
+    )
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)

@@ -304,6 +304,8 @@ def _dflash2_score_edges_kernel(
     output_ptr,
     anchor_stride,
     vocab_size,
+    beta0,
+    beta_deep,
     NUM_STEPS: tl.constexpr,
     TOP_K: tl.constexpr,
     RANK: tl.constexpr,
@@ -344,10 +346,15 @@ def _dflash2_score_edges_kernel(
         other=0.0,
     )
     weighted = predecessors.to(tl.float32) * hidden[None, :].to(tl.float32)
-    edges = tl.dot(weighted.to(successors.dtype), tl.trans(successors))
+    edges = tl.dot(
+        weighted,
+        tl.trans(successors.to(tl.float32)),
+        input_precision="ieee",
+    )
+    beta = tl.where(step == 0, beta0, beta_deep)
     tl.store(
         output_ptr + (position * TOP_K + k[:, None]) * TOP_K + k[None, :],
-        unary[None, :].to(tl.float32) + edges.to(tl.float32),
+        unary[None, :].to(tl.float32) + beta * edges,
         mask=k_mask[:, None] & k_mask[None, :],
     )
 
@@ -364,6 +371,8 @@ def dflash2_score_edges_impl(
     unary_logits: torch.Tensor,
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
+    beta0: float = 1.0,
+    beta_deep: float = 1.0,
 ) -> torch.Tensor:
     output = _score_edges_output(candidate_ids)
     num_reqs, steps, top_k = candidate_ids.shape
@@ -380,6 +389,8 @@ def dflash2_score_edges_impl(
         output,
         anchor_token_ids.stride(0),
         vocab_size,
+        float(beta0),
+        float(beta_deep),
         NUM_STEPS=steps,
         TOP_K=top_k,
         RANK=rank,
@@ -397,6 +408,8 @@ def dflash2_score_edges_fake(
     unary_logits: torch.Tensor,
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
+    beta0: float = 1.0,
+    beta_deep: float = 1.0,
 ) -> torch.Tensor:
     return _score_edges_output(candidate_ids)
 
@@ -416,6 +429,8 @@ def _score_edges(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    beta0: float = 1.0,
+    beta_deep: float = 1.0,
 ) -> torch.Tensor:
     if candidate_ids.is_cuda:
         return torch.ops.vllm.dflash2_score_edges(
@@ -425,6 +440,8 @@ def _score_edges(
             unary_logits,
             hidden,
             anchor_token_ids,
+            float(beta0),
+            float(beta_deep),
         )
     return _score_edges_reference(
         predecessor_table,
@@ -434,6 +451,8 @@ def _score_edges(
         hidden,
         anchor_token_ids,
         top_k,
+        beta0=beta0,
+        beta_deep=beta_deep,
     )
 
 
@@ -445,12 +464,14 @@ def _score_edges_reference(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    beta0: float = 1.0,
+    beta_deep: float = 1.0,
 ) -> torch.Tensor:
     # A request still in chunked prefill anchors on its next prompt token, which
     # can lie past the draft vocabulary (an audio placeholder, say). Its draft is
     # discarded, so only keep the codebook lookup in range.
     anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
-    successors = successor_table[candidate_ids]
+    successors = successor_table[candidate_ids].float()
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -458,10 +479,15 @@ def _score_edges_reference(
         ),
         dim=1,
     )
-    predecessors = predecessor_table[predecessor_ids]
-    return unary_logits.float()[:, :, None] + torch.einsum(
-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
+    predecessors = predecessor_table[predecessor_ids].float()
+    edges = torch.einsum(
+        "blpr,blcr->blpc", predecessors * hidden.float()[:, :, None], successors
     )
+    if beta0 != 1.0 or beta_deep != 1.0:
+        beta = edges.new_full((1, edges.shape[1], 1, 1), float(beta_deep))
+        beta[:, 0] = float(beta0)
+        edges = edges * beta
+    return unary_logits.float()[:, :, None] + edges
 
 
 @support_torch_compile
@@ -499,6 +525,8 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        beta0: float = 1.0,
+        beta_deep: float = 1.0,
     ) -> torch.Tensor:
         hidden = self.hidden_projection(hidden_states)
         return _score_edges(
@@ -509,6 +537,8 @@ class CandidateSelector(nn.Module):
             hidden,
             anchor_token_ids,
             self.top_k,
+            beta0=beta0,
+            beta_deep=beta_deep,
         )
 
 

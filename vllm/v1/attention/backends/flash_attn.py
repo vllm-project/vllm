@@ -48,6 +48,11 @@ from vllm.v1.attention.ops.dcp import (
     dcp_a2a_lse_reduce,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.triton_unified_attention import (
+    MAX_3D_QUERY_LEN,
+    SplitKVScratch,
+    unified_attention,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if is_flash_attn_varlen_func_available():
@@ -532,6 +537,7 @@ class FlashAttentionBackend(AttentionBackend):
         return [MultipleOf(16)]
 
     forward_includes_kv_cache_update: bool = False
+    supports_spec_tree_verify: ClassVar[bool] = True
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
@@ -738,6 +744,16 @@ class FlashAttentionMetadata:
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
+
+    # Speculative tree verification (dispatched to Triton unified_attention).
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_depths: torch.Tensor | None = None
+    spec_tree_anc_masks: torch.Tensor | None = None
+    spec_tree_num_reqs: int = 0
+    spec_tree_num_tokens: int = 0
+    spec_tree_split_kv: (
+        tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ) = None
 
 
 def _get_sliding_window_configs(
@@ -1016,6 +1032,33 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 (max_num_tokens, 2), dtype=torch.int32, device=self.device
             )
 
+        # Speculative tree verification uses Triton unified_attention with 3D
+        # split-KV; allocate scratch buffers only when a tree speculator is set.
+        self._spec_tree_split_kv: SplitKVScratch | None = None
+        spec_config = vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and getattr(
+                getattr(spec_config, "speculator_config", None), "drafts_trees", False
+            )
+            is True
+        ):
+            num_spec = spec_config.num_speculative_tokens or 0
+            capture_sizes = (
+                self.compilation_config.cudagraph_capture_sizes
+                if self.use_full_cuda_graph
+                else None
+            )
+            self._spec_tree_split_kv = SplitKVScratch(
+                num_heads_q=self.num_heads_q,
+                num_heads_kv=self.num_heads_kv,
+                headdim=self.headdim,
+                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+                max_query_len_3d=min(1 + num_spec, MAX_3D_QUERY_LEN),
+                cudagraph_capture_sizes=capture_sizes,
+                device=self.device,
+            )
+
     def build(
         self,
         common_prefix_len: int,
@@ -1161,9 +1204,48 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
+        spec_tree_parents = common_attn_metadata.spec_tree_parents
+        spec_tree_num_reqs = 0
+        spec_tree_num_tokens = 0
         num_split_decodes = 0
         prefill_query_start_loc = None
-        if self.split_mixed_batch and max_query_len > 1:
+        if spec_tree_parents is not None and max_query_len > 1:
+            tree_size = spec_tree_parents.shape[1]
+            if max_query_len <= tree_size:
+                spec_tree_num_reqs = num_reqs
+                spec_tree_num_tokens = num_actual_tokens
+            else:
+                (
+                    spec_tree_num_reqs,
+                    num_tree_prefills,
+                    spec_tree_num_tokens,
+                    _,
+                ) = split_decodes_and_prefills(
+                    common_attn_metadata, decode_threshold=tree_size
+                )
+                if spec_tree_num_reqs > 0 and num_tree_prefills > 0:
+                    prefill_query_start_loc = (
+                        query_start_loc[spec_tree_num_reqs:] - spec_tree_num_tokens
+                    )
+                    if aot_schedule:
+                        prefill_causal = (
+                            causal[spec_tree_num_reqs:]
+                            if isinstance(causal, torch.Tensor)
+                            else causal
+                        )
+                        scheduler_metadata = self._store_scheduler_metadata(
+                            self._get_scheduler_metadata(
+                                aot_schedule=True,
+                                batch_size=num_tree_prefills,
+                                cu_query_lens=prefill_query_start_loc,
+                                max_query_len=max_query_len,
+                                seqlens=seq_lens[spec_tree_num_reqs:],
+                                max_seq_len=max_seq_len,
+                                causal=prefill_causal,
+                                max_num_splits=max_num_splits,
+                            )
+                        )
+        elif self.split_mixed_batch and max_query_len > 1:
             (
                 num_split_decodes,
                 num_split_prefills,
@@ -1250,6 +1332,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             attn_metadata.rswa_prefix_lens = rswa_prefix_lens
             attn_metadata.rswa_window = self.rswa_window
             attn_metadata.rswa_window_tensor = self.persistent_rswa_window_tensor
+
+        if spec_tree_num_reqs > 0:
+            attn_metadata.spec_tree_parents = spec_tree_parents
+            attn_metadata.spec_tree_depths = common_attn_metadata.spec_tree_depths
+            attn_metadata.spec_tree_anc_masks = common_attn_metadata.spec_tree_anc_masks
+            attn_metadata.spec_tree_num_reqs = spec_tree_num_reqs
+            attn_metadata.spec_tree_num_tokens = spec_tree_num_tokens
+            if self._spec_tree_split_kv is not None:
+                attn_metadata.spec_tree_split_kv = self._spec_tree_split_kv.for_batch(
+                    spec_tree_num_reqs, spec_tree_num_tokens
+                )
 
         return attn_metadata
 
@@ -1536,6 +1629,101 @@ class FlashAttentionImpl(AttentionImpl):
         k_descale = self._descale(layer._k_scale, layer._k_scale_float, descale_shape)
         v_descale = self._descale(layer._v_scale, layer._v_scale_float, descale_shape)
 
+        query_start = 0
+        if attn_metadata.spec_tree_parents is not None:
+            if self.dcp_world_size > 1:
+                raise NotImplementedError(
+                    "Speculative tree verification is not supported with DCP."
+                )
+            if (
+                attn_metadata.mm_prefix_query_range_tensor is not None
+                and layer.use_mm_prefix
+            ):
+                raise NotImplementedError(
+                    "Speculative tree verification is not supported with mm_prefix."
+                )
+            tree_reqs = attn_metadata.spec_tree_num_reqs or (cu_seqlens_q.shape[0] - 1)
+            tree_tokens = attn_metadata.spec_tree_num_tokens or num_actual_tokens
+            tree_size = attn_metadata.spec_tree_parents.shape[1]
+            tree_q_descale = (
+                layer._q_scale
+                if (
+                    self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    and query.dtype == current_platform.fp8_dtype()
+                )
+                else None
+            )
+            tree_causal = (
+                attn_metadata.causal[:tree_reqs]
+                if isinstance(attn_metadata.causal, torch.Tensor)
+                else attn_metadata.causal
+            )
+            tree_rswa_prefix = (
+                attn_metadata.rswa_prefix_lens[:tree_reqs]
+                if attn_metadata.rswa_prefix_lens is not None
+                else None
+            )
+            split_kv = attn_metadata.spec_tree_split_kv
+            (
+                seq_threshold_3d,
+                num_par_softmax_segments,
+                softmax_segm_output,
+                softmax_segm_max,
+                softmax_segm_expsum,
+            ) = split_kv if split_kv is not None else (None, None, None, None, None)
+            unified_attention(
+                q=query[:tree_tokens],
+                k=key_cache,
+                v=value_cache,
+                out=output[:tree_tokens],
+                cu_seqlens_q=cu_seqlens_q[: tree_reqs + 1],
+                max_seqlen_q=min(max_seqlen_q, tree_size),
+                seqused_k=seqused_k[:tree_reqs],
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=self.scale,
+                causal=tree_causal,
+                alibi_slopes=self.alibi_slopes,
+                window_size=self.sliding_window,
+                block_table=block_table[:tree_reqs],
+                softcap=self.logits_soft_cap,
+                q_descale=tree_q_descale,
+                k_descale=k_descale[:tree_reqs] if k_descale is not None else None,
+                v_descale=v_descale[:tree_reqs] if v_descale is not None else None,
+                seq_threshold_3D=seq_threshold_3d,
+                num_par_softmax_segments=num_par_softmax_segments,
+                softmax_segm_output=softmax_segm_output,
+                softmax_segm_max=softmax_segm_max,
+                softmax_segm_expsum=softmax_segm_expsum,
+                sinks=self.sinks,
+                rswa_prefix_lens=tree_rswa_prefix,
+                rswa_window=attn_metadata.rswa_window,
+                kv_quant_mode=self.kv_quant_mode,
+                spec_tree_parents=attn_metadata.spec_tree_parents[:tree_reqs],
+                spec_tree_depths=(
+                    attn_metadata.spec_tree_depths[:tree_reqs]
+                    if attn_metadata.spec_tree_depths is not None
+                    else None
+                ),
+                spec_tree_anc_masks=(
+                    attn_metadata.spec_tree_anc_masks[:tree_reqs]
+                    if attn_metadata.spec_tree_anc_masks is not None
+                    else None
+                ),
+            )
+            if tree_tokens == num_actual_tokens:
+                return output
+            assert attn_metadata.prefill_query_start_loc is not None
+            query_start = tree_tokens
+            cu_seqlens_q = attn_metadata.prefill_query_start_loc
+            seqused_k = seqused_k[tree_reqs:]
+            block_table = block_table[tree_reqs:]
+            if q_descale is not None:
+                q_descale = q_descale[tree_reqs:]
+            if k_descale is not None:
+                k_descale = k_descale[tree_reqs:]
+            if v_descale is not None:
+                v_descale = v_descale[tree_reqs:]
+
         if self.dcp_world_size > 1:
             self._forward_with_dcp(
                 query[:num_actual_tokens],
@@ -1552,6 +1740,8 @@ class FlashAttentionImpl(AttentionImpl):
             return output
         else:
             causal = attn_metadata.causal
+            if query_start > 0 and isinstance(causal, torch.Tensor):
+                causal = causal[tree_reqs:]
             is_dynamic_causal = isinstance(causal, torch.Tensor)
 
             # The layer's own window wins over the group's: one KV cache
@@ -1614,8 +1804,13 @@ class FlashAttentionImpl(AttentionImpl):
                 and not is_dynamic_causal
             ):
                 rswa_mask_mod_fn = _make_rswa_mask_mod()
+                rswa_prefix = (
+                    attn_metadata.rswa_prefix_lens[tree_reqs:]
+                    if query_start > 0
+                    else attn_metadata.rswa_prefix_lens
+                )
                 rswa_aux = [
-                    attn_metadata.rswa_prefix_lens.to(torch.int32),
+                    rswa_prefix.to(torch.int32),
                     attn_metadata.rswa_window_tensor,  # pre-allocated CUDA tensor
                 ]
                 # mask_mod fully expresses R-SWA; disable FA's own window.
@@ -1680,10 +1875,10 @@ class FlashAttentionImpl(AttentionImpl):
                 return output
 
             _FA4_DENSE_ATTENTION_KERNEL(
-                q=query[:num_actual_tokens],
+                q=query[query_start:num_actual_tokens],
                 k=key_cache,
                 v=value_cache,
-                out=output[:num_actual_tokens],
+                out=output[query_start:num_actual_tokens],
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
                 seqused_k=seqused_k,
