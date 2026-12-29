@@ -26,6 +26,11 @@ DEVICE_TYPE = current_platform.device_type
         ((100, 3, 1), 1),
         ((64, 8, 512), 1),
         ((32, 5, 16), 2),
+        # N > BLOCK_SIZE: the reduction loop runs more than one iteration.
+        ((2, 2048, 16), 1),
+        # dim=0, K = 1366 * 3072 > 64 * 65535: k-tiles overflow gridDim.y and
+        # must be split over grid[1] and grid[2]. Shape from longcat_flash_ngram.
+        ((2, 1366, 3072), 0),
     ],
 )
 def test_mean_correctness(shape, dim):

@@ -745,7 +745,6 @@ def mean_kernel(
     input_stride2,
     output_stride0,
     output_stride1,
-    M,  # size before reduction dim
     N,  # size of reduction dim
     K,  # size after reduction dim
     BLOCK_SIZE: tl.constexpr,
@@ -753,15 +752,20 @@ def mean_kernel(
 ):
     """Kernel for computing mean along a single dimension.
     Input is viewed as (M, N, K) where N is the dimension being reduced; each
-    program reduces one row's BLOCK_SIZE_K adjacent outputs.
+    program reduces one row's BLOCK_SIZE_K adjacent outputs. M is the grid's
+    first axis. Offsets are int64 so pointers do not wrap past 2**31 elements.
     """
-    m_idx = tl.program_id(0)
-    k_idx = tl.program_id(1) * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+    m_idx = tl.program_id(0).to(tl.int64)
+    # k-tiles are split over (grid[1], grid[2]) because gridDim.y caps at 65535.
+    k_tile = tl.program_id(1).to(tl.int64) + tl.program_id(2).to(
+        tl.int64
+    ) * tl.num_programs(1)
+    k_idx = k_tile * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
     k_mask = k_idx < K
 
     acc = tl.zeros([BLOCK_SIZE_K], dtype=tl.float32)
     for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+        n_offsets = tl.cast(n_start, tl.int64) + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = (n_offsets < N)[:, None] & k_mask[None, :]
 
         input_idx = (
@@ -848,11 +852,19 @@ def mean_dim(
     output_2d = output.reshape(M, 1, K).squeeze(1) if keepdim else output.reshape(M, K)
 
     # Tile the output: one workgroup per output element overruns the grid limit
-    # from 2**24 on HIP, and gridDim.y caps at 65535 once K > 64 * 65535. The
-    # K-dependent cap keeps narrow reductions from wasting the tile (K == 1).
-    BLOCK_SIZE = 1024
+    # from 2**24 on HIP. k-tiles are split over (grid[1], grid[2]) because
+    # gridDim.y caps at 65535, so K is not bounded by 64 * 65535. BLOCK_SIZE is
+    # capped so the [BLOCK_SIZE, BLOCK_SIZE_K] fp32 tile stays in registers on
+    # CUDA (255 per thread) and N is not padded beyond its own size.
     BLOCK_SIZE_K = min(64, max(1, triton.next_power_of_2(K)))
-    grid = (M, triton.cdiv(K, BLOCK_SIZE_K))
+    BLOCK_SIZE = min(
+        1024, max(1, 4096 // BLOCK_SIZE_K), max(1, triton.next_power_of_2(N))
+    )
+    k_tiles = triton.cdiv(K, BLOCK_SIZE_K)
+    grid_y = min(k_tiles, 65535)
+    # K == 0 gives no tiles and no launch; keep grid_z defined to avoid cdiv(0, 0).
+    grid_z = triton.cdiv(k_tiles, grid_y) if k_tiles else 1
+    grid = (M, grid_y, grid_z)
 
     mean_kernel[grid](
         input_3d,
@@ -862,7 +874,6 @@ def mean_dim(
         input_3d.stride(2),
         output_2d.stride(0),
         output_2d.stride(1) if output_2d.ndim > 1 else 0,
-        M,
         N,
         K,
         BLOCK_SIZE,
