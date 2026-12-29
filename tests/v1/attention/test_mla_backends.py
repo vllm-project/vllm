@@ -329,6 +329,46 @@ def test_sliding_window_mla_rejects_ds_mla_kv_cache(
     assert cache_config.cache_dtype == kv_cache_dtype
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_chunked_context_splits_under_batch_invariance(monkeypatch, batch_invariant):
+    """Under batch invariance, where a request's context is split must not
+    depend on the requests ahead of it: merged partials round differently."""
+    monkeypatch.setattr(
+        mla_attention_module.envs, "VLLM_BATCH_INVARIANT", batch_invariant
+    )
+
+    def context_splits(context_lens: list[int]) -> list[list[int]]:
+        metadata = build_mla_chunked_context_metadata(
+            context_lens_cpu=torch.tensor(context_lens, dtype=torch.int32),
+            prefill_query_start_loc_cpu=torch.arange(len(context_lens) + 1),
+            chunked_prefill_workspace=torch.empty(0),
+            chunked_prefill_workspace_size=256,
+            block_size=64,
+            align_chunk_to_block=True,
+            device=torch.device("cpu"),
+            dcp_world_size=1,
+            dcp_local_block_size=0,
+            dcp_virtual_block_size=0,
+        )
+        assert metadata is not None
+        splits: list[list[int]] = []
+        for chunk in metadata.chunks:
+            for start, length in zip(chunk.starts.tolist(), chunk.seq_lens.tolist()):
+                if start == 0:  # the first piece of the next request
+                    splits.append([])
+                splits[-1].append(length)
+        return splits
+
+    # The second request fits the workspace by itself, but not after the first.
+    assert context_splits([200]) == [[200]]
+    second = [200] if batch_invariant else [64, 136]
+    assert context_splits([192, 200]) == [[192], second]
+    # A request larger than the workspace splits where it does alone.
+    assert context_splits([600]) == [[256, 256, 88]]
+    second = [[256, 256, 88]] if batch_invariant else [[64, 256, 256, 24]]
+    assert context_splits([192, 600])[1:] == second
+
+
 @pytest.mark.cpu_test
 def test_dcp_chunked_context_accepts_non_virtual_block_aligned_prefix():
     context_lens_cpu = torch.tensor([65, 96], dtype=torch.int32)

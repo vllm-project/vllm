@@ -136,7 +136,8 @@ W          Workspace rows, i.e. the context rows we may gather at once,
            used to bound the memory usage
 
 The context is scheduled per request: requests are packed in order, splitting
-the next request on an aligned boundary when needed to fill `W`.
+the next request on an aligned boundary when needed to fill `W`. Under batch
+invariance a request is only split when it does not fit `W` by itself.
 So a chunk covers a contiguous run of prefills and only ever the tokens and
 context rows of those prefills — attention, up-projection and merging are
 charged only to the requests it covers, and no chunk contains an empty context
@@ -2367,8 +2368,14 @@ def plan_mla_context_chunks(
     max_context_chunk: int,
     split_alignment: int,
     padded_rows: Callable[[int], int],
+    batch_invariant: bool = False,
 ) -> list[_ContextChunkPlan]:
-    """Pack per-request contexts into workspace-sized chunks."""
+    """Pack per-request contexts into workspace-sized chunks.
+
+    Partial results merged across chunks round differently from one pass, so
+    under `batch_invariant` a request is only split when it does not fit an
+    empty chunk. Its split points then do not depend on the other requests.
+    """
     assert max_context_chunk > 0
     assert split_alignment > 0
 
@@ -2407,7 +2414,11 @@ def plan_mla_context_chunks(
             remaining = context_lens[request] - start
             request_rows = padded_rows(start + remaining) - padded_rows(start)
             if rows + request_rows > row_budget:
-                split_len = aligned_split_len(start, remaining, row_budget - rows)
+                split_len = (
+                    0
+                    if batch_invariant and rows > 0
+                    else aligned_split_len(start, remaining, row_budget - rows)
+                )
                 if split_len > 0:
                     starts.append(start)
                     seq_lens.append(split_len)
@@ -2524,6 +2535,7 @@ def build_mla_chunked_context_metadata(
         max_context_chunk,
         chunk_alignment,
         padded_rows,
+        batch_invariant=envs.VLLM_BATCH_INVARIANT,
     )
 
     query_start_loc = prefill_query_start_loc_cpu.tolist()
