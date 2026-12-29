@@ -41,6 +41,10 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     exchange_shardq_topk,
     reserve_shardq_exchange,
 )
+from vllm.v1.attention.ops.rocm_mxfp4_indexer_q import (
+    can_project_weights,
+    q_rope_mxfp4_quant_project,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -174,15 +178,31 @@ def rocm_mxfp4_indexer_k_store(
     )
 
 
+ROCM_MXFP4_Q_PROJECT_MAX_ROWS = 128
+
+
+def rocm_mxfp4_indexer_q_projects_weights(
+    hidden_states: torch.Tensor, weights_proj: torch.Tensor
+) -> bool:
+    return (
+        not envs.VLLM_BATCH_INVARIANT
+        and hidden_states.shape[0] <= ROCM_MXFP4_Q_PROJECT_MAX_ROWS
+        and can_project_weights(hidden_states, weights_proj, weights_proj.shape[0])
+    )
+
+
 def rocm_mxfp4_indexer_q_quant(
     positions: torch.Tensor,
     index_q: torch.Tensor,
     index_q_cos_sin_cache: torch.Tensor,
-    index_weights: torch.Tensor,
+    index_weights: torch.Tensor | None,
     index_weights_softmax_scale: float,
     index_weights_head_scale: float,
     use_fp4: bool = True,
     weights_out_dtype: torch.dtype = torch.float32,
+    *,
+    hidden_states: torch.Tensor | None = None,
+    weights_proj: torch.Tensor | None = None,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     """`fused_indexer_q_rope_quant` for the ROCm MXFP4 indexer, on aiter's op:
     ((packed [T, H, D // 2], e8m0 as one int32 per head [T, H]), fp32
@@ -190,14 +210,25 @@ def rocm_mxfp4_indexer_q_quant(
     assert use_fp4 and weights_out_dtype == torch.float32, (
         "the ROCm indexer quantizes Q to MXFP4 and scores with fp32 weights"
     )
-    _, q_rope_mxfp4_quant = _aiter_indexer_cache_ops()
-    q_packed, q_scale, weights_out = q_rope_mxfp4_quant(
-        index_q,
-        positions,
-        index_q_cos_sin_cache,
-        index_weights,
-        index_weights_softmax_scale * index_weights_head_scale,
-    )
+    if index_weights is None:
+        assert hidden_states is not None and weights_proj is not None
+        q_packed, q_scale, weights_out = q_rope_mxfp4_quant_project(
+            index_q,
+            positions,
+            index_q_cos_sin_cache,
+            hidden_states,
+            weights_proj,
+            index_weights_softmax_scale * index_weights_head_scale,
+        )
+    else:
+        _, q_rope_mxfp4_quant = _aiter_indexer_cache_ops()
+        q_packed, q_scale, weights_out = q_rope_mxfp4_quant(
+            index_q,
+            positions,
+            index_q_cos_sin_cache,
+            index_weights,
+            index_weights_softmax_scale * index_weights_head_scale,
+        )
     return (q_packed, q_scale.view(torch.int32).squeeze(-1)), weights_out
 
 

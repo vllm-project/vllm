@@ -159,6 +159,22 @@ impl AsyncMultiModalTracker {
         })
     }
 
+    /// Fetch images without deriving their cache keys, for a caller that has
+    /// no cache.
+    pub(super) async fn fetch_images(
+        self,
+        parts: Vec<MediaContentPart>,
+    ) -> Result<Vec<RawMediaInput<ImageSource, ImageFetchConfig>>> {
+        let (plans, _, _) = self.plan_parts(parts, |_, _| false)?;
+        let images = fetch_plans(
+            plans,
+            |s| self.connector.fetch_image_bytes(s),
+            |_, _| String::new(),
+        )
+        .await?;
+        Ok(images.into_iter().map(|(image, _)| image).collect())
+    }
+
     fn plan_parts(
         &self,
         parts: Vec<MediaContentPart>,
@@ -443,6 +459,8 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -453,22 +471,22 @@ mod tests {
         for bad in [28, 28_000, 151] {
             let err = vid(bad).unwrap_err();
             assert!(err.kind().is_invalid_request());
-            assert!(matches!(
+            assert_matches!(
                 err,
                 crate::error::Error::Media(MultiModalError::Media(
                     MediaConnectorError::InvalidVideoLongSideCap { value, .. }
                 )) if value == bad
-            ));
+            );
         }
         for bad in [0, 29] {
             let err = img(bad).unwrap_err();
             assert!(err.kind().is_invalid_request());
-            assert!(matches!(
+            assert_matches!(
                 err,
                 crate::error::Error::Media(MultiModalError::Media(
                     MediaConnectorError::InvalidMaxLongSidePixel { value, .. }
                 )) if value == bad
-            ));
+            );
         }
         assert_eq!(vid(280).unwrap().max_long_side_pixel, Some(280));
         assert_eq!(img(280).unwrap().max_long_side_pixel, Some(280));

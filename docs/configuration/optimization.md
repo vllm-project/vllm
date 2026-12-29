@@ -129,6 +129,10 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+## Prefill Progress
+
+`--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.
+
 ## Parallelism Strategies
 
 vLLM supports multiple parallelism strategies that can be combined to optimize performance across different hardware configurations.
@@ -504,6 +508,18 @@ When multiple worker processes are involved (e.g., when TP > 1), a
 `mm_processor_cache_type="shm"`. In this mode, cache keys are stored
 on `P0`, while the cache data itself lives in shared memory accessible by all
 processes.
+
+For online serving with the shared-memory cache, `--renderer-num-workers`
+controls how many multimodal requests can be preprocessed concurrently. More
+workers can improve throughput when preprocessing is the bottleneck, but also
+increase CPU use and transient memory for in-flight requests. Set
+`--renderer-num-workers 1` to serialize preprocessing.
+
+This applies when SHM caching is active: the processor cache must be enabled,
+with one API process and either one data-parallel replica or external load
+balancing. Configurations that fall back to processor-only caching, use the
+LRU cache, or disable the cache retain one multimodal preprocessing worker.
+The offline `LLM` entrypoint continues to preprocess prompts serially.
 
 ### Configuration
 
