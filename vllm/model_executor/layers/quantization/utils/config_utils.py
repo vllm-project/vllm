@@ -65,9 +65,11 @@ def get_effective_quant_keys(
     layer_type: "type[torch.nn.Module]",
 ) -> tuple["QuantKey | None", "QuantKey | None"]:
     """Return the (weight, activation) keys a layer runs with: its online
-    quantization target if any, else its checkpoint format. `None` denotes an
-    unquantized weight, or an unknown/unquantized activation. `quant_config` is
-    a checkpoint's config, with its online quantization config if any.
+    quantization target if any, else its checkpoint format, with the
+    `quantization_config.moe` activation override of ModelOpt NVFP4 routed
+    experts. `None` denotes an unquantized weight, or an unknown/unquantized
+    activation. `quant_config` is a checkpoint's config, with its online
+    quantization config if any.
 
     Raises:
         NotImplementedError: If the checkpoint format can not be determined.
@@ -90,7 +92,9 @@ def get_effective_quant_keys(
         # activation key: the user override when explicit, else the method's
         # default.
         return quant_spec.weight, quant_spec.activation
-    return get_checkpoint_quant_keys(quant_config, prefix, layer_type)
+    return _get_checkpoint_quant_keys(
+        quant_config, prefix, layer_type, apply_moe_override=True
+    )
 
 
 def get_checkpoint_quant_keys(
@@ -98,17 +102,24 @@ def get_checkpoint_quant_keys(
     prefix: str,
     layer_type: "type[torch.nn.Module]",
 ) -> tuple["QuantKey | None", "QuantKey | None"]:
-    """Return the (weight, activation) keys of a layer that keeps its checkpoint
-    weights: the weight key they are stored with, and the activation key of the
-    checkpoint, or the `quantization_config.moe` override that ModelOpt NVFP4
-    routed experts run with. `None` denotes an unquantized weight, or an
-    unknown/unquantized activation.
+    """Return the (weight, activation) keys a layer is stored with in the
+    checkpoint. `None` denotes an unquantized weight, or an unknown/unquantized
+    activation.
 
     Raises:
         NotImplementedError: If the checkpoint format can not be determined.
         ValueError: If the checkpoint method rejects the layer's config.
 
     """
+    return _get_checkpoint_quant_keys(quant_config, prefix, layer_type)
+
+
+def _get_checkpoint_quant_keys(
+    quant_config: "QuantizationConfig",
+    prefix: str,
+    layer_type: "type[torch.nn.Module]",
+    apply_moe_override: bool = False,
+) -> tuple["QuantKey | None", "QuantKey | None"]:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.quantization.modelopt import (
         LINEAR_ALGOS,
@@ -132,6 +143,10 @@ def get_checkpoint_quant_keys(
         algo = quant_config._resolve_quant_algo(prefix)
         if algo is None:
             return None, None
+        if issubclass(layer_type, RoutedExperts):
+            # Raises, as in `get_quant_method`, for INT8_PB_WO experts beside
+            # another algo or group size.
+            quant_config._routed_experts_group_size(prefix, algo, ("INT8_PB_WO",))
         if algo in LINEAR_ALGOS:
             # The sub-config of the layer's format answers below.
             quant_config = getattr(quant_config, LINEAR_ALGOS[algo][1])
@@ -146,7 +161,7 @@ def get_checkpoint_quant_keys(
         if quant_config.is_layer_excluded(prefix):
             return None, None
         spec, _, _ = resolve(algo or quant_config.quant_method, quant_config, prefix)
-        if issubclass(layer_type, RoutedExperts):
+        if apply_moe_override and issubclass(layer_type, RoutedExperts):
             return spec.weight, quant_config.moe_activation_key()
         return spec.weight, spec.activation
     raise NotImplementedError(
@@ -198,12 +213,17 @@ def is_shared_expert_quant_fse_compatible(
     if quant_config is None:
         return True, None
 
-    # Re-quantization of a pre-quantized checkpoint. FSE is not implemented for
-    # ModelOpt NVFP4 and mixed-precision checkpoints, re-quantized or not.
+    # FSE is not implemented for ModelOpt NVFP4 and mixed-precision checkpoints,
+    # re-quantized or not.
+    if isinstance(quant_config, (ModelOptMixedPrecisionConfig, ModelOptNvFp4Config)):
+        return False, (
+            "shared-expert FSE quantization compatibility is not implemented for "
+            f"{type(quant_config).__name__}"
+        )
+
+    # Re-quantization of a pre-quantized checkpoint.
     online_quant_config = quant_config.online_quantization_config
-    if online_quant_config is not None and not isinstance(
-        quant_config, (ModelOptMixedPrecisionConfig, ModelOptNvFp4Config)
-    ):
+    if online_quant_config is not None:
         from vllm.model_executor.layers.fused_moe import RoutedExperts
         from vllm.model_executor.layers.linear import LinearBase
 

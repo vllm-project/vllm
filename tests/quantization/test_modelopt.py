@@ -467,7 +467,11 @@ def test_modelopt_mixed_precision_dispatches_block_fp8_moe(algo):
 def test_modelopt_int8_pb_wo_experts_share_algo_and_group_size(projections):
     """One WNA16 MoE kernel serves every expert and projection of a layer, so
     INT8_PB_WO experts beside another algo or group size must fail rather than
-    load with the first entry's format."""
+    load with the first entry's format, or report its keys."""
+    from vllm.model_executor.layers.quantization.utils.config_utils import (
+        get_checkpoint_quant_keys,
+    )
+
     quantized_layers = {
         f"model.layers.0.mlp.experts.{expert}.{proj}": {
             "quant_algo": algo,
@@ -488,6 +492,8 @@ def test_modelopt_int8_pb_wo_experts_share_algo_and_group_size(projections):
         config.get_quant_method(
             MagicMock(spec=RoutedExperts), "model.layers.0.mlp.experts"
         )
+    with pytest.raises(ValueError, match="INT8_PB_WO"):
+        get_checkpoint_quant_keys(config, "model.layers.0.mlp.experts", RoutedExperts)
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["whole_model", "per_layer"])
@@ -1983,19 +1989,22 @@ def test_modelopt_nvfp4_experts_activation_override_keys(args, activation):
 def test_modelopt_nvfp4_experts_quant_keys_reject_unsupported_override(
     quant_algo, activation, error
 ):
-    """NVFP4 routed experts have no keys where ModelOptNvFp4FusedMoE rejects
-    the activation override."""
+    """NVFP4 routed experts have no keys to run with where ModelOptNvFp4FusedMoE
+    rejects the activation override, but are still stored as NVFP4."""
     from vllm.model_executor.layers.quantization.utils.config_utils import (
         get_checkpoint_quant_keys,
+        get_effective_quant_keys,
     )
 
     args = QuantizationConfigArgs(moe={"activation": activation})
     config = ModelOptNvFp4Config.from_config(
         {"quant_algo": quant_algo, "_online_quantization_args": args}
     )
+    prefix = "model.layers.0.mlp.experts"
 
     with pytest.raises(ValueError, match=error):
-        get_checkpoint_quant_keys(config, "model.layers.0.mlp.experts", RoutedExperts)
+        get_effective_quant_keys(config, prefix, RoutedExperts)
+    assert get_checkpoint_quant_keys(config, prefix, RoutedExperts)[0] == kNvfp4Static
 
 
 def test_effective_quant_keys_resolve_targets_of_packed_layer_shards():

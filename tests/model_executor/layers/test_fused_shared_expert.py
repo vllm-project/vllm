@@ -2065,6 +2065,7 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
         )
 
 
+@pytest.mark.parametrize("moe_backend", [None, "aiter_mega_moe"])
 @pytest.mark.parametrize(
     ("config_cls", "hf_config"),
     [
@@ -2083,10 +2084,11 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
 def test_online_shared_expert_fse_refuses_modelopt_nvfp4_checkpoints(
     config_cls: type[ModelOptNvFp4Config | ModelOptMixedPrecisionConfig],
     hf_config: dict[str, Any],
+    moe_backend: str | None,
 ) -> None:
     """FSE is not implemented for ModelOpt NVFP4 and mixed-precision
     checkpoints, also when the routed and shared experts are re-quantized
-    online to one format."""
+    online to MXFP4, as AITER MegaMoE requires."""
     quant_config = config_cls.from_config(hf_config)
     quant_config.online_quantization_config = OnlineQuantizationConfig(
         QuantizationConfigArgs(
@@ -2095,7 +2097,10 @@ def test_online_shared_expert_fse_refuses_modelopt_nvfp4_checkpoints(
     )
 
     compatible, reason = is_shared_expert_quant_fse_compatible(
-        quant_config, "model.layers.0.mlp.experts", "model.layers.0.mlp.shared_experts"
+        quant_config,
+        "model.layers.0.mlp.experts",
+        "model.layers.0.mlp.shared_experts",
+        moe_backend=moe_backend,
     )
 
     assert not compatible
