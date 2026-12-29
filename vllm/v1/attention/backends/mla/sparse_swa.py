@@ -265,6 +265,10 @@ class DeepseekSparseSWAMetadata:
     flashinfer_sparse_index_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
+    # ShardQ: this cache's exchange view, and the compact top-k layout start.
+    # -1 means the full-batch layout (after the decode rows).
+    shardq: object | None = None
+    topk_start: int = -1
 
     def get_prefill_chunk_plan(
         self,
@@ -618,6 +622,18 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         which each request holds window KV; the model state passes it for every
         batch of a replaying group, graph captures pass nothing.
         """
+        return self._build_impl(
+            common_prefix_len, common_attn_metadata, fast_build, replay_start
+        )
+
+    def _build_impl(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        replay_start: torch.Tensor | None = None,
+        force_prefill: bool = False,
+    ) -> DeepseekSparseSWAMetadata:
         seq_lens = common_attn_metadata.seq_lens
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         query_start_loc = common_attn_metadata.query_start_loc
@@ -626,15 +642,20 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         slot_mapping = common_attn_metadata.slot_mapping
 
         # Split into decode and prefill portions using configurable threshold
-        (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.decode_threshold,
-                treat_short_extends_as_decodes=(
-                    not common_attn_metadata.pcp_partitioned
-                ),
+        if force_prefill:
+            num_decodes = num_decode_tokens = 0
+            num_prefills = common_attn_metadata.num_reqs
+            num_prefill_tokens = common_attn_metadata.num_actual_tokens
+        else:
+            (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=self.decode_threshold,
+                    treat_short_extends_as_decodes=(
+                        not common_attn_metadata.pcp_partitioned
+                    ),
+                )
             )
-        )
 
         # NOTE: Ensure all metadata tensors maintain fixed memory addresses
         # for CUDA graph compatibility.
@@ -811,7 +832,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             tile_sched_c128a=tile_sched[_LAYER_TYPE_C128A],
             tile_sched_c1a=tile_sched[_LAYER_TYPE_C1A],
             tile_sched_c2a=tile_sched[_LAYER_TYPE_C2A],
-            **deepseek_v4_fields,  # type: ignore[arg-type]
+            **deepseek_v4_fields,  # ty: ignore[invalid-argument-type]
         )
 
     def _build_image_visibility(
