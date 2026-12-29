@@ -7,9 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import (
+    _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+)
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_quant_config,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -22,6 +28,7 @@ from vllm.model_executor.model_loader.reload import (
 from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
 from vllm.v1.worker.gpu_worker import Worker
 
 # Not a multiple of the vocab padding, so the head has padded rows.
@@ -56,13 +63,48 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
 
 def _copy(head: ParallelLMHead, quantization: str | dict) -> ParallelLMHead:
     """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
-    spec = QuantizationConfigArgs(lm_head=quantization).lm_head
+    spec = QuantizationConfigArgs(draft_lm_head=quantization).draft_lm_head
     assert spec is not None
     return quantized_lm_head_copy(head, spec)
 
 
 def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     return dict(module.named_parameters()) | dict(module.named_buffers())
+
+
+def test_draft_int8_alias():
+    spec = QuantizationConfigArgs(draft_lm_head="int8").draft_lm_head
+    assert spec == QuantSpec(weight="int8_per_channel_static")
+    assert SpeculativeConfig._parse_draft_lm_head_quantization("int8") == spec
+
+
+def test_draft_fp8_fallback_respects_explicit_activation(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_fp8", lambda: False)
+    spec = QuantSpec(weight="fp8_per_channel_static")
+    config = OnlineQuantizationConfig.for_draft_lm_head(spec)
+    assert config.args.lm_head is not None
+    assert config.args.lm_head.activation is None
+    assert "activation" in config.args.lm_head.fields_set
+    assert "activation" not in spec.fields_set
+
+    explicit = QuantSpec(weight=spec.weight, activation="fp8_per_token")
+    config = OnlineQuantizationConfig.for_draft_lm_head(explicit)
+    assert config.args.lm_head == explicit
+
+
+def test_draft_head_uses_registered_online_config(monkeypatch):
+    class CustomOnlineConfig(OnlineQuantizationConfig):
+        pass
+
+    monkeypatch.setitem(
+        _CUSTOMIZED_METHOD_TO_QUANT_CONFIG, "online", CustomOnlineConfig
+    )
+    spec = QuantSpec(weight="mxfp8")
+    config = lm_head_quant_config(spec)
+    assert isinstance(config, CustomOnlineConfig)
+    assert config.args.lm_head == spec
+    assert lm_head_quant_config(spec) is not config
 
 
 @requires_cuda
@@ -322,3 +364,54 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "min_top1"),
+    [
+        ("fp8_per_channel", 0.9),
+        pytest.param("nvfp4_weight_only", 0.75, marks=requires_nvfp4),
+    ],
+)
+def test_quantized_draft_head_with_fp32_target_head(
+    default_vllm_config, dist_init, monkeypatch, quantization, min_top1
+):
+    """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
+    copy runs its own kernel and returns fp32 logits like the target head. The
+    target's own logits still need an unquantized head."""
+    head = _target_head(monkeypatch)
+    target_processor = LogitsProcessor(VOCAB)
+    drafter = torch.nn.Module()
+    drafter.logits_processor = LogitsProcessor(VOCAB)
+    for processor in (target_processor, drafter.logits_processor):
+        processor.head_dtype = torch.float32
+    spec = QuantizationConfigArgs(lm_head=quantization).lm_head
+    draft_head = share_target_lm_head(drafter, head, spec)
+
+    hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = target_processor(head, hidden)
+    out = drafter.logits_processor(draft_head, hidden)
+    assert ref.dtype == out.dtype == torch.float32
+    assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
+    with pytest.raises(ValueError, match="unquantized"):
+        target_processor(draft_head, hidden)
+
+
+@requires_cuda
+def test_quantized_target_head_with_fp32_head_dtype_raises(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """Only the drafter is exempt: a quantized target head cannot run in
+    `head_dtype`, so it must not silently fall back to the model dtype."""
+    _target_head(monkeypatch)
+    spec = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head
+    assert spec is not None
+    head = ParallelLMHead(
+        VOCAB, HIDDEN, disable_tp=True, quant_config=lm_head_quant_config(spec)
+    )
+    logits_processor = LogitsProcessor(VOCAB)
+    logits_processor.head_dtype = torch.float32
+    hidden = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unquantized lm_head"):
+        logits_processor(head, hidden)

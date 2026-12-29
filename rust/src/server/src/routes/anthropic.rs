@@ -68,6 +68,7 @@ pub(super) async fn messages(
         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
         .await;
     let options = state.api_server_options;
+    let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_messages_request(body, &model_resolution, ctx)?;
     validate_max_output_tokens(
@@ -87,8 +88,14 @@ pub(super) async fn messages(
         .map_err(|error| chat_request_error("failed to submit Messages request", error))?;
     if stream_requested {
         return Ok(sse_response(
-            stream::messages_stream(event_stream, request_id, response_model, options)
-                .instrument_stream(span),
+            stream::messages_stream(
+                event_stream,
+                request_id,
+                response_model,
+                options,
+                count_reasoning_tokens,
+            )
+            .instrument_stream(span),
             options.sse_keep_alive_interval,
         ));
     }
@@ -122,6 +129,7 @@ pub(super) async fn messages(
             usage: convert_usage(
                 completion.usage.engine,
                 options.enable_prompt_tokens_details,
+                count_reasoning_tokens.then_some(completion.usage.reasoning_tokens),
             ),
             kv_transfer_params: completion.kv_transfer_params,
             ec_transfer_params: completion.ec_transfer_params,

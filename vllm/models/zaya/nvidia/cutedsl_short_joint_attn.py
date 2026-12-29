@@ -1353,11 +1353,17 @@ class CuteDslShortJointAttnKernel:
 
                     t_idx = t_idx + Int32(1)
 
+                # Drain trailing umma_commit(bar_kv_empty) arrivals before exit.
+                total_entries = num_iters * Int32(2)
+                q_parity = (total_entries // Int32(RSLOTS)) & Int32(1)
+                rem = total_entries % Int32(RSLOTS)
+                for s in cutlass.range_constexpr(RSLOTS):
+                    d_phase = q_parity if Int32(s) < rem else (q_parity ^ Int32(1))
+                    mbar_wait(bar_kv_empty + Int32(s * 8), d_phase)
+
         elif warp == Int32(7):
             # --- WARP 7: Dedicated tcgen05 UMMA Issuer ---
-            if lane == Int32(0):
-                mbar_wait(bar_q_ready, Int32(0))
-            syncwarp()
+            mbar_wait(bar_q_ready, Int32(0))
             tc_fence_after()
 
             # Overlap own_QK (on COL_S1!) with KV QK(0) (on COL_S0!)!
@@ -1368,9 +1374,7 @@ class CuteDslShortJointAttnKernel:
                 umma_commit(bar_own_s)
 
             if num_iters > Int32(0):
-                if lane == Int32(0):
-                    mbar_wait(bar_kv_full, Int32(0))
-                syncwarp()
+                mbar_wait(bar_kv_full, Int32(0))
                 tc_fence_after()
                 self.issue_qk_mma(
                     tmem_base + Uint32(COL_S0), q_smem, kv_ring, 8192, IDESC_QK
@@ -1379,9 +1383,7 @@ class CuteDslShortJointAttnKernel:
                 umma_commit(bar_kv_empty)
 
             if do_own != Int32(0):
-                if lane == Int32(0):
-                    mbar_wait(bar_own_p, Int32(0))
-                syncwarp()
+                mbar_wait(bar_own_p, Int32(0))
                 tc_fence_after()
                 self.issue_own_pv_mma(
                     tmem_base + Uint32(COL_O), tmem_base + Uint32(COL_S1), cv_smem
@@ -1401,9 +1403,7 @@ class CuteDslShortJointAttnKernel:
                         n_fphase = (n_idx // Int32(RSLOTS)) & Int32(1)
                         n_sb = next_it & Int32(1)
                         n_s_col = Uint32(COL_S0) if n_sb == Int32(0) else Uint32(COL_S1)
-                        if lane == Int32(0):
-                            mbar_wait(bar_kv_full + n_slot * Int32(8), n_fphase)
-                        syncwarp()
+                        mbar_wait(bar_kv_full + n_slot * Int32(8), n_fphase)
                         tc_fence_after()
                         self.issue_qk_mma(
                             tmem_base + n_s_col,
@@ -1419,10 +1419,9 @@ class CuteDslShortJointAttnKernel:
                     v_slot = v_idx % Int32(RSLOTS)
                     v_fphase = (v_idx // Int32(RSLOTS)) & Int32(1)
                     p_col = Uint32(COL_S0) if sb == Int32(0) else Uint32(COL_S1)
-                    if lane == Int32(0):
-                        mbar_wait(bar_p_ready + sb * Int32(8), s_phase)
-                        mbar_wait(bar_kv_full + v_slot * Int32(8), v_fphase)
-                    syncwarp()
+                    mbar_wait(bar_o_ready + sb * Int32(8), s_phase ^ Int32(1))
+                    mbar_wait(bar_p_ready + sb * Int32(8), s_phase)
+                    mbar_wait(bar_kv_full + v_slot * Int32(8), v_fphase)
                     tc_fence_after()
 
                     accum = (
@@ -1439,6 +1438,17 @@ class CuteDslShortJointAttnKernel:
                     umma_commit(bar_o_ready + sb * Int32(8))
                     umma_commit(bar_kv_empty + v_slot * Int32(8))
                     it = next_it
+
+                # Drain final bar_o_ready arrivals (even when rescales are
+                # skipped) before TMEM dealloc and CTA exit.
+                o_parity = (num_iters >> Int32(1)) & Int32(1)
+                o_rem = num_iters & Int32(1)
+                for sb in cutlass.range_constexpr(2):
+                    d_phase = o_parity if Int32(sb) < o_rem else (o_parity ^ Int32(1))
+                    mbar_wait(bar_o_ready + Int32(sb * 8), d_phase)
+
+            if do_own != Int32(0):
+                mbar_wait(bar_own_o, Int32(0))
 
         else:
             # --- WARPS {0,1,2} (cols 0..31) & {4,5,6} (cols 32..63):
@@ -1485,9 +1495,7 @@ class CuteDslShortJointAttnKernel:
             # 4a. Canvas self-attention softmax (on COL_S1, 16 cols -> w_grp == 0)
             if do_own != Int32(0):
                 if w_grp == Int32(0):
-                    if lane == Int32(0):
-                        mbar_wait(bar_own_s, Int32(0))
-                    syncwarp()
+                    mbar_wait(bar_own_s, Int32(0))
                     tc_fence_after()
 
                     if is_canvas_row:
@@ -1563,9 +1571,7 @@ class CuteDslShortJointAttnKernel:
                 s_col = Uint32(COL_S0) if sb == Int32(0) else Uint32(COL_S1)
                 s_tmem = lane_tmem + s_col
 
-                if lane == Int32(0):
-                    mbar_wait(bar_s_full + sb * Int32(8), s_phase)
-                syncwarp()
+                mbar_wait(bar_s_full + sb * Int32(8), s_phase)
                 tc_fence_after()
 
                 # Each warp loads ONLY 32 cols of S (half of 64!)
@@ -1678,15 +1684,12 @@ class CuteDslShortJointAttnKernel:
                     need_rescale = Int32(1) if do_rescale else Int32(0)
                     if warp_any_ne(need_rescale) != Int32(0):
                         if it == Int32(0):
-                            if lane == Int32(0):
-                                mbar_wait(bar_own_o, Int32(0))
+                            mbar_wait(bar_own_o, Int32(0))
                         else:
                             prev_it = it - Int32(1)
                             prev_sb = prev_it & Int32(1)
                             prev_phase = (prev_it >> Int32(1)) & Int32(1)
-                            if lane == Int32(0):
-                                mbar_wait(bar_o_ready + prev_sb * Int32(8), prev_phase)
-                        syncwarp()
+                            mbar_wait(bar_o_ready + prev_sb * Int32(8), prev_phase)
                         tc_fence_after()
                         self.rescale_tmem_o_half(lane_o_half_tmem, alpha)
 
@@ -1703,14 +1706,10 @@ class CuteDslShortJointAttnKernel:
                 last_it = num_iters - Int32(1)
                 last_sb = last_it & Int32(1)
                 last_phase = (last_it >> Int32(1)) & Int32(1)
-                if lane == Int32(0):
-                    mbar_wait(bar_o_ready + last_sb * Int32(8), last_phase)
-                syncwarp()
+                mbar_wait(bar_o_ready + last_sb * Int32(8), last_phase)
                 tc_fence_after()
             elif do_own != Int32(0):
-                if lane == Int32(0):
-                    mbar_wait(bar_own_o, Int32(0))
-                syncwarp()
+                mbar_wait(bar_own_o, Int32(0))
                 tc_fence_after()
 
             # --------------------------------------------------------------

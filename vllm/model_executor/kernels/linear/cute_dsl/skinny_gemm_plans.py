@@ -503,6 +503,27 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=8, static_k=8192),
         8: SkinnyGemmConfig(8, 128, 2, k_unroll=1, vector_width=8, static_k=8192),
     },
+    # Muse-Spark-Open TP8 fused QKV + output-gate projection.
+    (2304, 8192): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 64, 3, k_unroll=4, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 4, vector_width=4, static_k=8192),
+    },
+    # Muse-Spark-Open TP8 attention output projection.
+    (8192, 1024): {
+        1: SkinnyGemmConfig(1, 128, 4, k_unroll=2, vector_width=4, static_k=1024),
+    },
+    # Muse-Spark-Open MoE pooler (replicated).
+    (4096, 8192): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 64, 4, vector_width=4, static_k=8192),
+    },
+    # Muse-Spark-Open MoE unpooler (replicated).
+    (8192, 4096): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=4, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=2, vector_width=4, static_k=4096),
+    },
 }
 
 # H200, measured on Muse Glimmer 30B TP=1 local shapes.

@@ -382,19 +382,6 @@ def _support_torch_compile(
 
         # NOTE: to support multimodal models (such as encoder),
         # we may not have vllm_config so we may need to patch it
-        # Check that any positional arguments match the old_init method signature
-        annotations = [p.annotation for p in sig.parameters.values()]
-        for arg, annotation in zip(args, annotations):
-            if annotation is inspect._empty:
-                continue
-            if not isinstance(arg, annotation):
-                init = f"'{type(self).__name__}.__init__'"
-                arg_type = f"'{type(arg).__name__}'"
-                raise TypeError(
-                    f"{init} received a positional argument of type {arg_type}, "
-                    "but no parameter of that type was found in the method signature. "
-                    f"Please either annotate {init} or pass it as a keyword argument."
-                )
         if "vllm_config" in sig.parameters:
             kwargs["vllm_config"] = vllm_config
         if "prefix" in sig.parameters:
