@@ -6,7 +6,6 @@ Run `pytest tests/kernels/quantization/test_marlin_gemm.py`.
 """
 
 import itertools
-from typing import NotRequired, TypedDict
 
 import pytest
 import torch
@@ -41,7 +40,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     quantize_weights,
 )
 from vllm.platforms import current_platform
-from vllm.scalar_type import ScalarType, scalar_types
+from vllm.scalar_type import scalar_types
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
@@ -71,15 +70,7 @@ MNK_FACTORS = [
 
 DTYPES = [torch.float16, torch.bfloat16]
 
-
-class MarlinQuantTestConfig(TypedDict):
-    a_type: NotRequired[list[ScalarType]]
-    b_type: ScalarType
-    c_type: NotRequired[list[ScalarType]]
-    group_blocks: list[int]
-
-
-DENSE_MARLIN_QUANT_TEST_CONFIGS: list[MarlinQuantTestConfig] = [
+DENSE_MARLIN_QUANT_TEST_CONFIGS = [
     # AWQ-INT4
     {"b_type": scalar_types.uint4, "group_blocks": [-1, 2, 4, 8]},
     # GPTQ-INT4
@@ -261,7 +252,7 @@ def marlin_generate_valid_test_cases():
             [quant_test_config["b_type"]],
             quant_test_config.get("c_type", f16_types),
             quant_test_config["group_blocks"],
-        )
+        )  # type: ignore[call-overload]
 
         for sub_case in inner_combinations:
             args = sub_case + (size_m, size_n, size_k) + case[4:]

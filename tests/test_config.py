@@ -1061,6 +1061,21 @@ def test_nixl_dcp_check_skipped_for_submodel_config():
     assert submodel_config.model_config.use_mla is False
 
 
+def test_nixl_accepts_dcp_smaller_than_tp(nixl_kv_transfer_config):
+    """A NIXL side may shard KV over DCP groups smaller than its TP size,
+    replicating it across the groups."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=nixl_kv_transfer_config,
+    )
+    assert config.parallel_config.decode_context_parallel_size == 2
+
+
 @pytest.mark.parametrize("connector", ["NixlConnector", "NixlPullConnector"])
 def test_nixl_dcp_check_rejects_non_mla_model_with_dcp(connector):
     """Reject unsupported NIXL DCP settings before loading model weights."""
@@ -2836,6 +2851,35 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
     config = _one_full_ep_node_config(
         kernel_config=KernelConfig(moe_backend="flashinfer_moe_ep_cutedsl")
     )
+    assert config.parallel_config.all2all_backend == "passthrough"
+
+
+def test_draft_moe_backend_leaving_moe_ep_uses_allgather_reducescatter(hgx_host):
+    """A draft on a regular MoE backend cannot use the MoE-EP target's
+    `passthrough`, so it gets AG/RS while the target keeps `passthrough`."""
+    model_config = ModelConfig(_MOE_MODEL)
+    parallel_config = _parallel_config(
+        enable_expert_parallel=True, data_parallel_size=8, data_parallel_size_local=8
+    )
+    speculative_config = SpeculativeConfig(
+        method="draft_model",
+        model=_MOE_MODEL,
+        num_speculative_tokens=1,
+        moe_backend="triton",
+        target_model_config=model_config,
+        target_parallel_config=parallel_config,
+    )
+    config = VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        kernel_config=KernelConfig(moe_backend="flashinfer_moe_ep_cutedsl"),
+        speculative_config=speculative_config,
+    )
+
+    draft_config = speculative_config.apply_draft_overrides(config)
+
+    assert draft_config.kernel_config.moe_backend == "triton"
+    assert draft_config.parallel_config.all2all_backend == "allgather_reducescatter"
     assert config.parallel_config.all2all_backend == "passthrough"
 
 
@@ -6524,18 +6568,14 @@ def test_invalid_watermark_key_file_is_rejected_without_quoting_it(tmp_path, con
     key_file.write_text(content)
 
     with pytest.raises(ValidationError, match="decimal integer") as error:
-        pydantic.TypeAdapter(WatermarkConfig).validate_python(
-            {"key_file": str(key_file)}
-        )
+        WatermarkConfig(key_file=str(key_file))  # type: ignore[call-arg]
 
     assert content not in str(error.value).replace(str(key_file), "")
 
 
 def test_missing_watermark_key_file_is_rejected(tmp_path):
     with pytest.raises(ValidationError, match="Cannot read watermark key file"):
-        pydantic.TypeAdapter(WatermarkConfig).validate_python(
-            {"key_file": str(tmp_path / "missing")}
-        )
+        WatermarkConfig(key_file=str(tmp_path / "missing"))  # type: ignore[call-arg]
 
 
 @patch("vllm.config.ModelConfig")

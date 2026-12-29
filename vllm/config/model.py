@@ -303,7 +303,7 @@ class ModelConfig:
     be enabled in trusted environments."""
     allowed_media_domains: list[str] | None = None
     """If set, only media URLs that belong to this domain can be used for
-    multi-modal inputs. """
+    multi-modal inputs. Domains are matched case-insensitively."""
     revision: str | None = None
     """The specific model version to use. It can be a branch name, a tag name,
     or a commit id. If unspecified, will use the default version."""
@@ -1075,7 +1075,7 @@ class ModelConfig:
         try:
             info = MULTIMODAL_REGISTRY.get_processing_info(self)
         except ValueError:
-            # Speculative drafters for multimodal targets (e.g.
+            # Speculative drafters for multimodal targets (e.g. Qwen3_5MTP,
             # Exaone4_5_MTP, MiMoV2OmniMTP) declare `SupportsMultiModal` so
             # that they can consume the embeddings merged by the target model,
             # but they never run a multi-modal processor of their own. Running

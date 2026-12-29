@@ -353,9 +353,8 @@ class Base(
         """Create the Transformers model that `self.model` wraps."""
         return AutoModel.from_config(**self._from_config_kwargs)
 
-    @staticmethod
     def _find_encoder_classes(
-        model: "PreTrainedModel",
+        self, model: "PreTrainedModel"
     ) -> dict[str, type["PreTrainedModel"]]:
         """Find the encoder class of each modality `model` has one for.
 

@@ -20,7 +20,6 @@ from vllm.model_executor.kernels.linear.fp8.aiter import (
     AiterPreshuffledPerTokenFp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.base import (
-    Fp8LinearKernel,
     Fp8LinearLayerConfig,
 )
 from vllm.model_executor.kernels.linear.fp8.block_base import (
@@ -50,10 +49,6 @@ from vllm.model_executor.kernels.linear.mxfp8.aiter import (
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
-)
-from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
-    Mxfp8LinearKernel,
-    Mxfp8LinearLayerConfig,
 )
 from vllm.model_executor.kernels.linear.mxfp8.pytorch import TorchMxFp8LinearKernel
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
@@ -136,17 +131,8 @@ if current_platform.is_cuda():
     SUPPORTING.add(TorchMxFp8LinearKernel)
 
 
-_Kernel = (
-    Fp8BlockLinearKernel
-    | Fp8LinearKernel
-    | Int8LinearKernel
-    | Mxfp8LinearKernel
-    | NvFp4LinearKernel
-)
-
-
-def _all_kernel_classes() -> list[type[_Kernel]]:
-    seen: dict[type[_Kernel], None] = {}
+def _all_kernel_classes() -> list[type]:
+    seen: dict[type, None] = {}
     for registry in (
         _POSSIBLE_FP8_KERNELS,
         _POSSIBLE_FP8_BLOCK_KERNELS,
@@ -160,17 +146,17 @@ def _all_kernel_classes() -> list[type[_Kernel]]:
     return list(seen)
 
 
-def _probe(cls: type[_Kernel]) -> _Kernel:
+def _probe(cls: type):
     """A bare kernel instance with a plausible config, so input_quant_key()
     can be queried without the hardware-gated constructor."""
-    obj = object.__new__(cls)
-    if isinstance(obj, NvFp4LinearKernel):
+    obj = cls.__new__(cls)  # type: ignore[call-overload]
+    if issubclass(cls, NvFp4LinearKernel):
         obj.config = NvFp4LinearLayerConfig()
-    elif isinstance(obj, Int8LinearKernel):
+    elif issubclass(cls, Int8LinearKernel):
         obj.config = Int8LinearLayerConfig(
             is_static_input_scheme=True, is_channelwise=False, input_symmetric=True
         )
-    elif isinstance(obj, Fp8BlockLinearKernel):
+    elif issubclass(cls, Fp8BlockLinearKernel):
         obj.config = Fp8LinearLayerConfig(
             weight_quant_key=kFp8Static128BlockSym,
             activation_quant_key=kFp8Dynamic128Sym,
@@ -178,8 +164,6 @@ def _probe(cls: type[_Kernel]) -> _Kernel:
             input_dtype=torch.bfloat16,
             out_dtype=torch.bfloat16,
         )
-    elif isinstance(obj, Mxfp8LinearKernel):
-        obj.config = Mxfp8LinearLayerConfig(weight_shape=(32, 32))
     else:
         obj.config = Fp8LinearLayerConfig(
             weight_quant_key=kFp8StaticTensorSym,

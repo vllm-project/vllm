@@ -751,12 +751,7 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
                 vllm_config.parallel_config,
             )
             if layer_type in SDSA_LAYER_TYPES:
-                attention_layer = (
-                    NemotronShortcutAttentionLayer
-                    if layer_type == "full_attention"
-                    else ShortcutMoEAttentionLayer
-                )
-                return attention_layer(
+                return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )
             return ALL_LAYER_TYPES[layer_type](*args, prefix=prefix)

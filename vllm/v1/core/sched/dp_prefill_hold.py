@@ -624,11 +624,13 @@ class PrefillHold:
         then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
         picks."""
         sched = self._scheduler
-        queues = sched.waiting, sched.async_kv_waiting
-        if sched.policy == SchedulingPolicy.PRIORITY:
-            merged = heapq.merge(*queues)
-        else:
-            merged = heapq.merge(*queues, key=lambda r: r.arrival_time)
+        merged = heapq.merge(
+            sched.waiting,
+            sched.async_kv_waiting,
+            key=None
+            if sched.policy == SchedulingPolicy.PRIORITY
+            else lambda r: r.arrival_time,
+        )
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
         )

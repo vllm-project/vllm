@@ -13,7 +13,7 @@ from functools import cached_property
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
-from typing_extensions import TypeIs, TypeVar
+from typing_extensions import TypeVar
 
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
+        ChatTemplateContentFormat,
         ConversationMessage,
     )
     from vllm.renderers.fingerprint import (
@@ -93,14 +94,6 @@ HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = SERVER_OWNED_CHAT_TEMPLATE_KWARGS | {
     "return_dict",
     "return_tensors",
 }
-
-
-def _is_embeds_prompt(prompt: SingletonDictPrompt) -> TypeIs[EmbedsPrompt]:
-    return "prompt_embeds" in prompt
-
-
-def _is_tokens_prompt(prompt: TextPrompt | TokensPrompt) -> TypeIs[TokensPrompt]:
-    return "prompt_token_ids" in prompt
 
 
 class _SwappableExecutor(Executor):
@@ -313,6 +306,59 @@ class BaseRenderer(ABC, Generic[_T]):
             raise ValueError("Multi-modal processor not available for text-only models")
 
         return self.mm_processor
+
+    def _parse_chat_messages(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        *,
+        content_format: "ChatTemplateContentFormat",
+        normalize_for_jinja: bool = True,
+    ) -> tuple[
+        list["ConversationMessage"],
+        MultiModalDataDict | None,
+        MultiModalUUIDDict | None,
+    ]:
+        """Parse chat messages with this renderer's multi-modal processor.
+
+        Renderers should call this instead of `parse_chat_messages`, which
+        builds a new processor when it is not given one.
+        """
+        from .chat_utils import parse_chat_messages
+
+        return parse_chat_messages(
+            messages,
+            self.model_config,
+            content_format=content_format,
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
+            mm_processor=self.mm_processor,
+        )
+
+    async def _parse_chat_messages_async(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        *,
+        content_format: "ChatTemplateContentFormat",
+        normalize_for_jinja: bool = True,
+    ) -> tuple[
+        list["ConversationMessage"],
+        MultiModalDataDict | None,
+        MultiModalUUIDDict | None,
+    ]:
+        from .chat_utils import parse_chat_messages_async
+
+        return await parse_chat_messages_async(
+            messages,
+            self.model_config,
+            content_format=content_format,
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
+            mm_processor=self.mm_processor,
+        )
 
     @property
     def mm_processor_cache(self) -> BaseMultiModalProcessorCache | None:
@@ -873,17 +919,13 @@ class BaseRenderer(ABC, Generic[_T]):
         probed = self._tokenize_prompt(prompt, probe)
         return tokenized, len(probed["prompt_token_ids"]) > num_tokens
 
-    def _detokenize_prompt(
-        self, prompt: EmbedsPrompt | TokensPrompt
-    ) -> EmbedsPrompt | TokensPrompt:
+    def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         tokenizer = self.get_tokenizer()
         prompt["prompt"] = tokenizer.decode(prompt["prompt_token_ids"])
 
         return prompt
 
-    async def _detokenize_prompt_async(
-        self, prompt: EmbedsPrompt | TokensPrompt
-    ) -> EmbedsPrompt | TokensPrompt:
+    async def _detokenize_prompt_async(self, prompt: TokensPrompt) -> TokensPrompt:
         prompt["prompt"] = await self._async_tokenizer_decode(
             prompt["prompt_token_ids"]
         )
@@ -912,9 +954,7 @@ class BaseRenderer(ABC, Generic[_T]):
         # Tokenization and truncation must not replace caller-owned fields.
         prompt = copy.copy(prompt)
         tokenizer_truncated = False
-        if _is_embeds_prompt(prompt) or _is_tokens_prompt(prompt):
-            tokenized_prompt = prompt
-        else:
+        if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
                 raise TypeError(
                     "Expected prompt['prompt'] to be a string before tokenization; "
@@ -923,21 +963,17 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt_char_offset = params._get_text_truncation_offset(
                 self.tokenizer, prompt["prompt"]
             )
-            text_prompt = params.apply_pre_tokenization(self.tokenizer, prompt)
-            tokens_prompt, tokenizer_truncated = self._tokenize_text_prompt(
-                text_prompt, params
-            )
-            tokenized_prompt = self._apply_prompt_char_offset(
-                tokens_prompt, prompt_char_offset
-            )
+            prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
+            prompt, tokenizer_truncated = self._tokenize_text_prompt(prompt, params)
+            prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
 
-        token_ids = tokenized_prompt.get("prompt_token_ids")
+        token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
             params._truncation_slice(self.tokenizer, len(token_ids))
             if token_ids is not None
             else None
         )
-        prompt = params.apply_post_tokenization(self.tokenizer, tokenized_prompt)
+        prompt = params.apply_post_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
 
         # Rebuild cached text only for truncation, not padding alone.
         if params.needs_detokenization and (
@@ -946,7 +982,7 @@ class BaseRenderer(ABC, Generic[_T]):
             if "prompt_token_ids" not in prompt:
                 raise RuntimeError("Cannot run detokenization on embeddings")
 
-            prompt = self._detokenize_prompt(prompt)
+            prompt = self._detokenize_prompt(prompt)  # type: ignore[arg-type]
 
         return prompt
 
@@ -972,9 +1008,7 @@ class BaseRenderer(ABC, Generic[_T]):
         # Tokenization and truncation must not replace caller-owned fields.
         prompt = copy.copy(prompt)
         tokenizer_truncated = False
-        if _is_embeds_prompt(prompt) or _is_tokens_prompt(prompt):
-            tokenized_prompt = prompt
-        else:
+        if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
                 raise TypeError(
                     "Expected prompt['prompt'] to be a string before tokenization; "
@@ -983,21 +1017,19 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt_char_offset = params._get_text_truncation_offset(
                 self.tokenizer, prompt["prompt"]
             )
-            text_prompt = params.apply_pre_tokenization(self.tokenizer, prompt)
-            tokens_prompt, tokenizer_truncated = await self._tokenize_text_prompt_async(
-                text_prompt, params
+            prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
+            prompt, tokenizer_truncated = await self._tokenize_text_prompt_async(
+                prompt, params
             )
-            tokenized_prompt = self._apply_prompt_char_offset(
-                tokens_prompt, prompt_char_offset
-            )
+            prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
 
-        token_ids = tokenized_prompt.get("prompt_token_ids")
+        token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
             params._truncation_slice(self.tokenizer, len(token_ids))
             if token_ids is not None
             else None
         )
-        prompt = params.apply_post_tokenization(self.tokenizer, tokenized_prompt)
+        prompt = params.apply_post_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
 
         # Rebuild cached text only for truncation, not padding alone.
         if params.needs_detokenization and (
@@ -1006,7 +1038,7 @@ class BaseRenderer(ABC, Generic[_T]):
             if "prompt_token_ids" not in prompt:
                 raise RuntimeError("Cannot run detokenization on embeddings")
 
-            prompt = await self._detokenize_prompt_async(prompt)
+            prompt = await self._detokenize_prompt_async(prompt)  # type: ignore[arg-type]
 
         return prompt
 

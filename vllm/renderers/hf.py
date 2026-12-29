@@ -42,8 +42,6 @@ from vllm.multimodal.processing.processor import (
 from vllm.renderers.chat_utils import (
     PROMPT_EMBEDS_PLACEHOLDER_TOKEN,
     load_chat_template,
-    parse_chat_messages,
-    parse_chat_messages_async,
     validate_chat_template,
 )
 from vllm.renderers.chat_utils.content_parser import (
@@ -1128,7 +1126,7 @@ def tokenize_prompt(
     return tokenized
 
 
-def _get_detokenization_tokens(prompt: EmbedsPrompt | TokensPrompt) -> list[int]:
+def _get_detokenization_tokens(prompt: TokensPrompt) -> list[int]:
     token_ids = prompt["prompt_token_ids"]
     special_tokens_mask = cast(HfTokensPrompt, prompt).pop(
         "prompt_special_tokens_mask", None
@@ -1145,17 +1143,15 @@ def _get_detokenization_tokens(prompt: EmbedsPrompt | TokensPrompt) -> list[int]
     return [token_id for token_id, visible in zip(token_ids, echo_mask) if visible]
 
 
-def detokenize_prompt(
-    tokenizer: TokenizerLike, prompt: EmbedsPrompt | TokensPrompt
-) -> EmbedsPrompt | TokensPrompt:
+def detokenize_prompt(tokenizer: TokenizerLike, prompt: TokensPrompt) -> TokensPrompt:
     """Rebuild prompt text without tokenizer-added special tokens."""
     prompt["prompt"] = tokenizer.decode(_get_detokenization_tokens(prompt))
     return prompt
 
 
 async def detokenize_prompt_async(
-    decode: Callable[[list[int]], Awaitable[str]], prompt: EmbedsPrompt | TokensPrompt
-) -> EmbedsPrompt | TokensPrompt:
+    decode: Callable[[list[int]], Awaitable[str]], prompt: TokensPrompt
+) -> TokensPrompt:
     """Rebuild prompt text using the renderer's asynchronous decoder."""
     prompt["prompt"] = await decode(_get_detokenization_tokens(prompt))
     return prompt
@@ -1177,14 +1173,10 @@ class BaseHfRenderer(BaseRenderer[_T]):
             want_offsets=self._wants_offsets(prompt, params),
         )
 
-    def _detokenize_prompt(
-        self, prompt: EmbedsPrompt | TokensPrompt
-    ) -> EmbedsPrompt | TokensPrompt:
+    def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         return detokenize_prompt(self.get_tokenizer(), prompt)
 
-    async def _detokenize_prompt_async(
-        self, prompt: EmbedsPrompt | TokensPrompt
-    ) -> EmbedsPrompt | TokensPrompt:
+    async def _detokenize_prompt_async(self, prompt: TokensPrompt) -> TokensPrompt:
         return await detokenize_prompt_async(self._async_tokenizer_decode, prompt)
 
 
@@ -1303,12 +1295,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format=self._resolve_content_format(params)
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1420,12 +1408,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format=self._resolve_content_format(params)
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
