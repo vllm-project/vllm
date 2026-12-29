@@ -299,7 +299,7 @@ def _unmapped_registration_region(num_chunks, slot_size, num_workers):
 
 @pytest.mark.parametrize(
     "num_rows,slot_mib,rows_per_range",
-    [(2, 2, None), (2, 3, 1), ((1 << 16) + 1, 3, 3)],
+    [(2, 2, None), (2, 3, 1), ((1 << 16) + 1, 3, 5)],
 )
 def test_pin_mmap_region_selects_by_savings_not_row_count(
     num_rows, slot_mib, rows_per_range
@@ -323,7 +323,7 @@ def test_pin_mmap_region_selects_by_savings_not_row_count(
         assert registrations == [(0x100000, region.total_size_bytes)]
         return
 
-    assert len(registrations) <= 1 << 15
+    assert len(registrations) <= 1 << 14
     assert registrations == [
         (
             0x100000 + (2 * row + 1) * slot,

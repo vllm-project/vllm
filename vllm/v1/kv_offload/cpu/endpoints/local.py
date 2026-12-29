@@ -24,9 +24,9 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 logger = init_logger(__name__)
 
-# Eight workers across independent engines share the node's registration
+# Sixteen workers across independent engines share the node's registration
 # limit (~518k observed on H100). Leave room for other host allocations.
-MAX_HOST_REGISTER_RANGES = 1 << 15
+MAX_HOST_REGISTER_RANGES = 1 << 14
 
 # Pre-fault step, so shutdown can stop a deferred setup between steps.
 _PREFAULT_STEP_BYTES = 1 << 30
