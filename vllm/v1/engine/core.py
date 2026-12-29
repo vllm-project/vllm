@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     measure_mrope_position_limit,
     validate_transferred_mrope_position_delta,
 )
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -173,7 +174,7 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        self._weight_version = "default"
+        self._weight_version = WeightVersionState()
         self._frozen_encoder = (
             vllm_config.ec_manager_config.encoder_weight_version is not None
         )
@@ -694,7 +695,7 @@ class EngineCore:
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
         for eco in outputs.values():
-            eco.weight_version = self._weight_version
+            eco.weight_version = self._weight_version.current
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
@@ -1302,7 +1303,8 @@ class EngineCore:
             "start_weight_update",
             "finish_weight_update",
         ):
-            self._prepare_encoder_cache_update(None)
+            if self._validate_encoder_cache_update(None) is not None:
+                self.reset_encoder_cache()
             if (
                 method == "start_weight_update"
                 and self._frozen_encoder
@@ -1312,7 +1314,7 @@ class EngineCore:
                 raise RuntimeError("Failed to reset the KV cache before weight update.")
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def _prepare_encoder_cache_update(
+    def _validate_encoder_cache_update(
         self, weight_version: str | None
     ) -> Callable[[str], None] | None:
         connector = self.scheduler.get_ec_connector()
@@ -1339,27 +1341,27 @@ class EngineCore:
             )
         if self._frozen_encoder:
             return None
-        self.reset_encoder_cache()
         return select
 
-    def finish_weight_update(self, weight_version: str | None) -> None:
-        # Checkpoint-scoped files stay private until a version is committed.
-        select = self._prepare_encoder_cache_update(weight_version)
-        self.model_executor.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            if select is not None:
-                select(weight_version)
-            self._weight_version = weight_version
-
-    def set_weight_version(self, weight_version: str) -> None:
-        select = self._prepare_encoder_cache_update(weight_version)
+    def set_weight_version(
+        self, weight_version: str, from_finish: bool = False
+    ) -> None:
+        select = self._validate_encoder_cache_update(weight_version)
         if select is not None:
+            # A real finish already isolated the cache before the worker RPC.
+            if not from_finish:
+                self.reset_encoder_cache()
             select(weight_version)
-        self._weight_version = weight_version
+        self._weight_version.set(weight_version, from_finish=from_finish)
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        # Only select checkpoint files once all engines have finished.
+        self._validate_encoder_cache_update(weight_version)
+        self._weight_version.finish(weight_version, self.collective_rpc)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
-        return self._weight_version
+        return self._weight_version.current
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.

@@ -331,11 +331,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if renderer := getattr(self, "renderer", None):
-            renderer.shutdown()
-
         if engine_core := getattr(self, "engine_core", None):
             engine_core.shutdown(timeout=timeout)
+
+        # Requests use the renderer until the drain in engine_core.shutdown() ends.
+        if renderer := getattr(self, "renderer", None):
+            renderer.shutdown()
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
@@ -1608,7 +1609,7 @@ class AsyncLLM(EngineClient):
         )
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
+        """Finish the weight update and optionally commit its version (idempotent)."""
         await self.engine_core.finish_weight_update_async(weight_version)
 
     async def update_weight_version(self, new_version: str) -> None:

@@ -5,6 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.v1.engine.core import EngineCore
 
 pytestmark = pytest.mark.cpu_test
@@ -17,7 +18,7 @@ def core():
     engine.scheduler.get_request_counts.return_value = (0, 0)
     engine.deferred_step = None
     engine.batch_queue = None
-    engine._weight_version = "old"
+    engine._weight_version = WeightVersionState(current="old")
     events = Mock()
     engine.scheduler.get_ec_connector.return_value.select_weight_version = events.select
     engine.reset_encoder_cache = events.reset
@@ -42,15 +43,21 @@ def test_finish_selects_only_after_worker_success(core):
     events.rpc.side_effect = RuntimeError("worker failed")
     with pytest.raises(RuntimeError, match="worker failed"):
         engine.finish_weight_update("new")
-    assert events.mock_calls == [call.reset(), call.rpc("finish_weight_update")]
+    assert events.mock_calls == [
+        call.reset(),
+        call.rpc("finish_weight_update", None, (), None),
+    ]
     assert engine.get_weight_version() == "old"
 
     events.reset_mock()
     events.rpc.side_effect = None
     engine.finish_weight_update("new")
+    assert engine.get_weight_version() == "old"
+    events.select.assert_not_called()
+    engine.set_weight_version("new", from_finish=True)
     assert events.mock_calls == [
         call.reset(),
-        call.rpc("finish_weight_update"),
+        call.rpc("finish_weight_update", None, (), None),
         call.select("new"),
     ]
     assert engine.get_weight_version() == "new"
@@ -59,7 +66,10 @@ def test_finish_selects_only_after_worker_success(core):
 def test_unversioned_finish_keeps_cache_private(core):
     engine, events = core
     engine.finish_weight_update(None)
-    assert events.mock_calls == [call.reset(), call.rpc("finish_weight_update")]
+    assert events.mock_calls == [
+        call.reset(),
+        call.rpc("finish_weight_update", None, (), None),
+    ]
     assert engine.get_weight_version() == "old"
 
 
@@ -67,7 +77,10 @@ def test_finish_without_versioned_cache(core):
     engine, events = core
     engine.scheduler.get_ec_connector.return_value = None
     engine.finish_weight_update("new")
-    assert events.mock_calls == [call.rpc("finish_weight_update")]
+    assert engine.get_weight_version() == "old"
+    events.select.assert_not_called()
+    engine.set_weight_version("new", from_finish=True)
+    assert events.mock_calls == [call.rpc("finish_weight_update", None, (), None)]
     assert engine.get_weight_version() == "new"
 
 
@@ -89,6 +102,8 @@ def test_frozen_encoder_survives_llm_update(core, version, local_only):
     engine.collective_rpc("start_weight_update")
     engine.scheduler.reset_prefix_cache.assert_called_once_with(False, True)
     engine.finish_weight_update(version)
+    if version is not None:
+        engine.set_weight_version(version, from_finish=True)
     assert engine.get_weight_version() == (version or "old")
     engine.set_weight_version("metadata")
     assert engine.get_weight_version() == "metadata"
