@@ -1603,6 +1603,49 @@ class TestLookupFlow:
             ([b"hB"], 1)
         ]
 
+    def test_fetch_closes_round_drops_its_parked_lookups(self):
+        """A non-empty fetch closes its round: lookups of that round or
+        earlier are dropped and their ctx released at the next serve,
+        instead of being left parked to resolve later and re-open the
+        closed round (leaking the request entry until session close)."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        parent = FakeParent(stored={OffloadKey(b"hA"): 0}, retry={OffloadKey(b"hB")})
+
+        # Round 0 lookup: hA answers HIT, hB stays parked on RETRY.
+        conn.enqueue(
+            {
+                TYPE_KEY: LookupMsg.TYPE,
+                LookupMsg.ROUND_SEQ: 0,
+                LookupMsg.KV_REQUEST_ID: "req-1",
+                LookupMsg.KEYS: [b"hA", b"hB"],
+            }
+        )
+        session.poll()
+        _serve(session, parent)
+        st = session._server._requests["req-1"]
+        assert len(st.lookups) == 1
+
+        # The consumer fetches the hit, closing round 0.
+        conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.KV_REQUEST_ID: "req-1",
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KEYS: [b"hA"],
+                FetchMsg.BLOCK_INDEXES: [0],
+            }
+        )
+        session.poll()
+        assert st.lookups == {}
+        assert st.pending_lookups == []
+
+        # The dropped lookup's ctx is released at the next serve.
+        _serve(session, parent)
+        finish_calls = [c for c in parent.calls if c[0] == "on_request_finished"]
+        assert len(finish_calls) == 1
+        assert ":req-1:" in finish_calls[0][1]
+
     def test_cached_miss_holds_no_peer_state(self):
         """A carried-over MISS doesn't hold back the terminal empty fetch,
         and finishing the request drops it with the rest of its state."""

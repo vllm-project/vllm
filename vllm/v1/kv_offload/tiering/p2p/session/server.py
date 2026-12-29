@@ -369,9 +369,10 @@ class ServerRole:
     ) -> None:
         """Handle a FetchMsg from the peer.
 
-        A non-empty fetch binds and closes its round, leaving lookup
-        state alone (the next round's LookupMsg may already be in
-        flight). The terminal empty fetch closes the id: parked lookups
+        A non-empty fetch binds and closes its round, dropping the
+        lookup state of that round and earlier (the next round's
+        LookupMsg may already be in flight). The terminal empty fetch
+        closes the id: parked lookups
         are popped and every remaining round drained. A second fetch for
         a round already holding demand raises ValueError
         (protocol-error disconnect).
@@ -399,6 +400,20 @@ class ServerRole:
             req = st.outbound[round_seq] = _OutboundRequestState()
         req.demand_received = True
         req.remaining = len(keys)
+        if keys:
+            # A non-empty fetch closes `round_seq`. Any lookup of that
+            # round or earlier can no longer matter: the consumer has
+            # moved to a later round and re-probes what it still wants.
+            # Left parked, a late resolution would re-open the closed
+            # round's `lookup_hits` with no fetch left to drain them —
+            # the request entry then survives until the session closes.
+            # Later-round lookups may already be in flight and stay.
+            st.pending_lookups = [
+                p for p in st.pending_lookups if p.round_seq > round_seq
+            ]
+            for lookup_id, lookup in list(st.lookups.items()):
+                if lookup.round_seq <= round_seq:
+                    self._finished_lookup_ctxs.append(st.lookups.pop(lookup_id).ctx)
         if keys and req.lookup_hits is not None:
             if req.finishing or not req.lookup_hits.issuperset(keys):
                 self._finalize_outbound(kv_request_id, round_seq, success=False)
