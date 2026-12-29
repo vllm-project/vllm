@@ -333,44 +333,6 @@ def test_finalize_weights_shuffles_every_update_in_place(monkeypatch):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("direct_reload", [False, True])
-def test_finalize_mega_moe_weights_shared_expert_lifecycle(monkeypatch, direct_reload):
-    """Under direct reload, shared_experts must stay attached so subsequent
-    reloads can refresh the fused shared-expert slot."""
-    experts = _make_experts(monkeypatch)
-    experts.fuse_shared_expert = True
-    load_calls: list[object] = []
-    finalize_calls = 0
-    monkeypatch.setattr(experts, "load_shared_expert", lambda se: load_calls.append(se))
-
-    def _count_finalize():
-        nonlocal finalize_calls
-        finalize_calls += 1
-
-    monkeypatch.setattr(experts, "finalize_weights", _count_finalize)
-    monkeypatch.setattr(
-        "vllm.model_executor.model_loader.reload.direct.reloads_directly",
-        lambda _model: direct_reload,
-    )
-
-    shared = torch.nn.Linear(4, 4)
-    block = torch.nn.Module()
-    block.experts = experts
-    block.shared_experts = shared
-
-    mega_moe_module.finalize_mega_moe_weights(block)
-    mega_moe_module.finalize_mega_moe_weights(block)
-
-    assert finalize_calls == 2
-    if direct_reload:
-        assert block.shared_experts is shared
-        assert load_calls == [shared, shared]
-    else:
-        assert block.shared_experts is None
-        assert load_calls == [shared]
-
-
-@pytest.mark.cpu_test
 def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
     """The MTP/DSpark drafter's MoE layers are constructed -- and claim their
     large-input slots -- only after the target's finalize_weights() has run,

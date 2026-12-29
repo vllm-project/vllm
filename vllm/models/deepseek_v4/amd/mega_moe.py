@@ -653,9 +653,6 @@ DeepseekV4AiterMegaMoEExperts.weight_loader.supports_moe_loading = True  # type:
 
 
 def finalize_mega_moe_weights(model: nn.Module) -> None:
-    from vllm.model_executor.model_loader.reload.direct import reloads_directly
-
-    keep_shared = reloads_directly(model)
     for module in list(model.modules()):
         experts = getattr(module, "experts", None)
         if isinstance(experts, DeepseekV4AiterMegaMoEExperts):
@@ -664,6 +661,5 @@ def finalize_mega_moe_weights(model: nn.Module) -> None:
                 and getattr(module, "shared_experts", None) is not None
             ):
                 experts.load_shared_expert(module.shared_experts)
-                if not keep_shared:
-                    module.shared_experts = None
+                module.shared_experts = None
             experts.finalize_weights()
