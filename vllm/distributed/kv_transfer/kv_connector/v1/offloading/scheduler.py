@@ -686,7 +686,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             window = group_config.load_window_size_in_chunks(candidate_end)
             assert window is not None
             # A chunked-local window can be 0.
-            keys.extend(scan.keys[len(scan.keys) - window :])
+            keys.extend(scan.keys[max(0, len(scan.keys) - window) :])
         return keys
 
     def _prefetch_lookup(
