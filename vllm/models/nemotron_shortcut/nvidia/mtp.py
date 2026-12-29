@@ -149,9 +149,10 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
         self.repeated_layer = bool(getattr(config, "mtp_use_repeated_layer", False))
         num_blocks = 1 if self.repeated_layer else self.num_mtp_layers
         share_indices = bool(getattr(config, "index_share_for_mtp_iteration", False))
-        parallel = vllm_config.parallel_config
-        dcp_size = parallel.decode_context_parallel_size
-        self.mask_unread = num_blocks == 1 and _supports_expert_overlap(parallel)
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.mask_unread = num_blocks == 1 and _supports_expert_overlap(
+            vllm_config.parallel_config
+        )
         if share_indices and dcp_size > 1:
             raise ValueError(
                 "Nemotron Shortcut MTP index sharing requires "

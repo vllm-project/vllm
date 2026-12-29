@@ -125,9 +125,7 @@ def _dense_rows(t: torch.Tensor) -> bool:
 
 
 def _index_ok(idx: torch.Tensor, n: int) -> bool:
-    return (
-        idx.dim() == 1 and idx.numel() == n and idx.dtype in (torch.int32, torch.int64)
-    )
+    return idx.shape == (n,) and idx.dtype in (torch.int32, torch.int64)
 
 
 @functools.lru_cache(maxsize=64)

@@ -594,7 +594,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
         self.g_clamp_value = getattr(config, "gdp_g_clamp_value", None)
-        # Per-head constants for the prefill gates and decay clamp.
+        # -exp(A_log) for the prefill gates, set after every load.
         self.neg_exp_a: torch.Tensor | None = None
         self.decay_limit: torch.Tensor | None = None
         self.norm = RMSNormGated(
@@ -774,10 +774,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         the dtype of `a`. Example: c = 5, A_log = 0, dt_bias = 0 gives
         `a <= 4.993` and `g = -softplus(4.993) = -5`.
         """
-        limit = self.decay_limit
-        if limit is None:
-            # A mixer built without running the weight loader.
-            limit = self._decay_limit()
+        limit = self._decay_limit() if self.decay_limit is None else self.decay_limit
         return torch.minimum(a.float(), limit).to(a.dtype)
 
     def _decay_limit(self) -> torch.Tensor:
@@ -1662,9 +1659,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             out.index_copy_(0, split.tokens_1, core_1)
         last_1 = last_1.contiguous()
-        # The split plan enumerates checkpointed rows in input order. If
-        # every row has a tail, phase 2 overwrites every running slot and
-        # its initial-state gather is the identity.
+        # If all rows continue in order, phase 2 can consume phase 1 directly.
         all_rows = split.rows_2.numel() == state_indices.numel()
         if not all_rows and not (
             pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)

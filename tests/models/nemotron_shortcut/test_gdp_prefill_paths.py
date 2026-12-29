@@ -187,10 +187,9 @@ def test_pdl_row_copies_match_indexing(pdl_supported, num_rows, stride):
     device = torch.device(current_platform.device_type)
     torch.manual_seed(num_rows)
     pool = torch.randn(64, HEADS, 64, 128, device=device)
-    slots = torch.zeros(num_rows, stride, dtype=torch.int32, device=device)
-    index = slots[:, -1]
-    index.copy_(torch.randperm(63, device=device)[:num_rows])
+    index = torch.randperm(63, device=device, dtype=torch.int32)[:num_rows]
     index[0] = -1
+    index = index.repeat_interleave(stride)[stride - 1 :: stride]
     keep = torch.rand(num_rows, device=device) < 0.6
     gathered = gdp_pdl.gather_rows(pool, index, keep)
     expected = pool[index.long()].masked_fill(~keep[:, None, None, None], 0)

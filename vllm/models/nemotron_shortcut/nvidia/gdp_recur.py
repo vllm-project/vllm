@@ -16,10 +16,11 @@ the state or one write slot. Per batch row `n` and head `h`::
 
 One NVRTC-compiled kernel per (T, tile). State rows are independent, so a
 head's 64 rows are split over `64 / rows` CTAs (more CTAs for small batches,
-where CAKE runs one CTA per head); short Blackwell windows overlap projection
-loads with the state index lookup. Snapshots use coalesced 16-byte stores.
-Any T compiles to a static program. CAKE has static programs only for T = 1,
-4 and 8, so a six-token window runs its generic program. Per row the arithmetic is
+where CAKE runs one CTA per head). On Blackwell, short windows overlap
+projection loads with the state index lookup. The
+snapshots are written with coalesced 16-byte stores; and any T compiles to a
+static program (CAKE has static programs for T = 1, 4 and 8 only, so a window
+of six tokens runs its generic runtime-T program). Per row the arithmetic is
 CAKE's lane-owns-rows body, op for op: the lane width of the CAKE program the
 call would select, the same FP32 FMA chains and the same shuffle order.
 
@@ -87,8 +88,7 @@ __device__ __forceinline__ float2 fmul2(float2 a, float2 b) {
 #endif
 }
 
-// NVRTC 13.0 fits four CTAs per SM at 128 registers per thread.
-// Forcing that limit on 13.2 and 13.5 spills state to local memory.
+// The four-CTA bound spills state with NVRTC 13.2 and 13.5.
 #define LARGE_VERIFY (T_STEPS == 3 && ROWS_PER_CTA == 64 && RPL == 2 && LANES == 4)
 #if (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) && LARGE_VERIFY && \
     __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 0
@@ -128,24 +128,17 @@ extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
   const int h = blockIdx.x - n * heads;
   const int row_base = blockIdx.y * ROWS_PER_CTA;
   const long long r = read_idx[n];
-  // Issue the independent projection loads while read_idx is in
-  // flight. Only the state access depends on the slot being in range.
-  // On the two-warp verify tile SM100 also benefits at seven tokens.
-  // Keep larger tiles on their existing schedule.
-  constexpr bool short_verify =
-      (T_STEPS == 6 || (__CUDA_ARCH__ == 1000 && T_STEPS == 7)) &&
-      ROWS_PER_CTA == 16 && RPL == 1 && LANES == 4;
+  constexpr bool small_tile = ROWS_PER_CTA == 16 && RPL == 1 && LANES == 4;
+  constexpr int max_steps = small_tile ? (__CUDA_ARCH__ == 1000 ? 7 : 6) : 5;
   constexpr bool overlap = (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) &&
-                           ((T_STEPS >= 3 && T_STEPS <= 5) || short_verify);
+                           T_STEPS >= 3 && T_STEPS <= max_steps;
   const bool valid = r >= 0 && r < pool_size;
   if (!overlap && !valid) return;
   const int g = tid / LANES, u = tid % LANES;
-  // On the large SM100 three-token tile a warp owns 16 rows. Group g
-  // takes row g within each of two contiguous eight-row stripes so the
-  // groups of a warp access adjacent rows at each snapshot store.
+  // Stripe the two rows per lane so each warp stores adjacent rows.
   constexpr bool striped = __CUDA_ARCH__ == 1000 && LARGE_VERIFY;
   constexpr int row_step = striped ? 32 / LANES : 1;
-  const int row = (g / row_step) * (RPL * row_step) + g % row_step;
+  const int row = (g / row_step) * RPL * row_step + g % row_step;
   const long long head_off = (long long)h * ss_h + (long long)(row_base + row) * ss_v + u * 4;
 
   float2 S[RPL][NPR];
@@ -206,19 +199,15 @@ extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
   }
   if (overlap && !valid) return;
   auto eval_gates = [&]() {
-    // IEEE-accurate gates (libdevice expf / log1pf, IEEE division; built
-    // without --use_fast_math).
-    if (bi < NVEC) sBeta[bi] = 1.0f / (1.0f + expf(-__uint_as_float((u32)braw << 16)));
+    if (bi < NVEC) sBeta[bi] = 1.0f / (1.0f + expf(-bf_lo(braw)));
     if (tid < T_STEPS) {
-      const float x = __uint_as_float((u32)araw << 16) + dtb;
-      float sp = x;
-      if (x <= 20.0f) sp = log1pf(expf(x));
+      const float x = bf_lo(araw) + dtb;
+      const float sp = x <= 20.0f ? log1pf(expf(x)) : x;
       sAlpha[tid] = expf((-expf(a_log)) * sp);
       sSlot[tid] = (long long)sraw;
     }
   };
-  // Evaluate gates before normalizing Q/K on the striped tile and
-  // shorten the live range of the 64 state floats per thread.
+  // Delay loading 64 state floats per thread on the striped tile.
   if constexpr (striped) eval_gates();
   else if (overlap) load_state();
 #pragma unroll
@@ -256,12 +245,9 @@ extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
 
 #pragma unroll
   for (int t = 0; t < T_STEPS; ++t) {
-    // Let the gated norm set up its indices during the final token. On
-    // SM103 signaling at entry instead costs throughput on large grids.
-    if constexpr (overlap) {
-      if (t == T_STEPS - 1 && tid == 0)
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-    }
+    // Let the gated norm set up its indices during the final token.
+    if (overlap && t == T_STEPS - 1 && tid == 0)
+      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     const float2 al = make_float2(sAlpha[t], sAlpha[t]);
 #pragma unroll
     for (int i = 0; i < RPL; ++i)

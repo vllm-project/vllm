@@ -82,9 +82,11 @@ def _moe(dtype: torch.dtype) -> NemotronShortcutMoE:
     return moe
 
 
-def _forward(moe, routed, shared):
+def _forward(moe, routed, shared, group=None):
     """A shortcut block's stages, with a stand-in for the mixer."""
     dispatch = moe.begin_staged(routed)
+    if group is not None:
+        assert len(group.streams) == (2 if moe.runner.early_experts else 1)
     projection = shared * 0.5
     dispatch = moe.receive_staged(dispatch, (projection,))
     combine = moe.run_staged_experts(dispatch, projection)
@@ -155,15 +157,9 @@ def test_full_graph_replays_the_overlap(group, dtype, early):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         compute = torch.cuda.current_stream().cuda_stream
-        dispatch = moe.begin_staged(routed)
-        assert len(group.streams) == (2 if early else 1)
-        projection = shared * 0.5
-        dispatch = moe.receive_staged(dispatch, (projection,))
-        combine = moe.run_staged_experts(dispatch, projection)
-        output = moe.finish_staged(combine, shared)
-    gather, combine_stream = group.streams
-    assert gather != compute
-    assert combine_stream == gather
+        output = _forward(moe, routed, shared, group)
+    gather, combine = group.streams
+    assert gather == combine != compute
     routed.neg_()
     shared.mul_(-0.5)
 

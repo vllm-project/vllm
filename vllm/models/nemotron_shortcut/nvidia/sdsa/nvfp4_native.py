@@ -23,7 +23,6 @@ rows: the accumulation order differs.
 
 import torch
 
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -32,30 +31,28 @@ _LOG2E = 1.4426950408889634
 _P_SCALE = 448.0
 # Keys per tile, warps, pipeline stages and the register cap per thread of
 # the attention kernel; rows split their keys over 2 to _MAX_SPLITS programs
-# to fill the GPU (see num_splits).
+# to fill the GPU (see decode_config).
 _BLOCK_N = 64
 _NUM_WARPS = 8
 _NUM_STAGES = 3
 _MAXNREG = 128
 _MAX_SPLITS = 16
+_TUNED_SMS = 152
+_TUNED_TOP_K = 2048
+_EIGHT_SPLIT_MAX_ROWS = 171
+_SHORT_PIPELINE_MAX_ROWS = 228
 
 
 @triton.jit
 def _select_bytes(packed, sf):
-    """Decode four packed bytes (eight consecutive dimensions) per lane.
-
-    Each 16-dimension block has one E4M3 scale, broadcast to its eight
-    packed bytes. Convert two copies together. The four half2 constants
-    are the successive pairs of E2M1 magnitudes divided by six, rounded
-    to nearest. For every E4M3 scale the products round to the same E4M3
-    bytes as FP32 multiplication followed by division by six. In particular
-    the half approximation to 1/6 has relative error -2**-12. For scales
-    whose significand is divisible by three, the product rounds back to the
-    exact value in half, including at an E4M3 midpoint.
-
-    Select each nibble's magnitude from lo or hi with prmt and XOR in
-    its sign, except for NaN scales whose output bytes are canonical.
-    """
+    """Packed uint8 E2M1 codes (4 consecutive bytes: 8 consecutive dims, low
+    nibble first) -> (first, second) uint8: the E4M3 bytes of dims 0-3 and 4-7
+    of each 4 packed bytes. prmt selects each code's magnitude byte (code & 7)
+    from its block's `lo` / `hi`; each nibble's bit 3, replicated by prmt and
+    masked by `sign`, is XORed in as the sign."""
+    # Each lane shares a scale across eight dimensions. The half2 constants
+    # are successive pairs of E2M1 magnitudes divided by six. The exhaustive
+    # byte test checks rounding against FP32, including NaNs and signed zero.
     return tl.inline_asm_elementwise(
         asm="""{
         .reg .b16 a, b, c, d, scale;
@@ -148,10 +145,10 @@ def _decode_fp8(
             mask=live[:, None],
             other=0.0,
         )
-    # Broadcast each scale over its eight packed bytes.
-    # Triton compiles only the HAS_SCALES branch it takes, and callers that
-    # set HAS_SCALES pass `scales`, so `sf` is never None here.
-    sf = tl.reshape(tl.broadcast_to(sf[:, :, None], (BLOCK_N, 16, 8)), (BLOCK_N, 128))  # ty: ignore[not-subscriptable]
+    # Each block scale covers eight packed bytes.
+    blocks = sf[:, :, None]  # ty: ignore[not-subscriptable]
+    sf = tl.broadcast_to(blocks, (BLOCK_N, 16, 8))
+    sf = tl.reshape(sf, (BLOCK_N, 128))
     first, second = _select_bytes(packed, sf)
     dims = tl.join(
         tl.reshape(first, (BLOCK_N, 32, 4)), tl.reshape(second, (BLOCK_N, 32, 4))
@@ -285,24 +282,10 @@ def _decode_kernel(
             mask=next_live[:, None],
             other=0.0,
         )
-        k = _decode_fp8(
-            K, KS, PAGE_STRIDE, SF_PAGE_STRIDE, page, token, live, BLOCK_N, 0
-        )
+        tile = (PAGE_STRIDE, SF_PAGE_STRIDE, page, token, live)
+        k = _decode_fp8(K, KS, *tile, BLOCK_N, 0)
         if EARLY_V:
-            # Issue the independent V conversion ahead of QK and softmax.
-            v = _decode_fp8(
-                V,
-                VS,
-                PAGE_STRIDE,
-                SF_PAGE_STRIDE,
-                page,
-                token,
-                live,
-                BLOCK_N,
-                1,
-                sf_v,
-                True,
-            )
+            v = _decode_fp8(V, VS, *tile, BLOCK_N, 1, sf_v, True)
         sT = tl.dot(k, qT)  # [BLOCK_N, HB]
         sT = tl.where(live[:, None], sT * qk_scale_log2, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(sT, 0))
@@ -312,19 +295,7 @@ def _decode_kernel(
         l_acc = l_acc * alpha[None, :] + p
         p8 = (p * P_SCALE).to(tl.float8e4nv)  # [BLOCK_N, HB]
         if not EARLY_V:
-            v = _decode_fp8(
-                V,
-                VS,
-                PAGE_STRIDE,
-                SF_PAGE_STRIDE,
-                page,
-                token,
-                live,
-                BLOCK_N,
-                1,
-                sf_v,
-                True,
-            )
+            v = _decode_fp8(V, VS, *tile, BLOCK_N, 1, sf_v, True)
         accT = tl.dot(tl.trans(v), p8, accT * alpha[None, :])  # [256, HB]
         m_i = m_new
         sf_v = next_sf_v
@@ -445,25 +416,7 @@ def decode(
     k_scales, v_scales = kv_scales
     sms = num_compute_units(query.device.index)
     capability = torch.cuda.get_device_capability(query.device)
-    tuned = capability == (10, 3) or (
-        capability == (10, 0) and sms == 152 and heads == 8
-    )
-    # Only the attention launch opts into programmatic dependency. Slot
-    # mapping still waits for all earlier writes, including Q and Lengths.
-    # At eight heads the handoff slowed down just past the last
-    # eight-split band on GB300. Keep ordinary launches for larger grids.
-    pdl = (
-        tuned
-        and top_k == 2048
-        and (heads == 32 or (heads == 8 and rows <= 171))
-        and current_platform.is_arch_support_pdl()
-    )
-    splits = num_splits(rows, sms, heads, top_k, capability)
-    # With eight heads, a shorter pipeline fits four CTAs per SM. For
-    # smaller grids prefer prefetching more keys within each CTA.
-    short_pipeline = (
-        tuned and sms == 152 and top_k == 2048 and heads == 8 and 38 < rows <= 228
-    )
+    splits, short_pipeline, pdl = decode_config(rows, sms, heads, top_k, capability)
     slots, part = scratch_views(*scratch, rows, top_k, heads, splits)
     chunk = min(1024 if lengths is None else 512, top_k)
     _slots_kernel[(rows, top_k // chunk)](
@@ -514,12 +467,11 @@ def decode(
         # Start V early only for unsplit SM100 launches without lengths or LSE.
         EARLY_V=(
             capability == (10, 0)
-            and sms == 152
+            and sms == _TUNED_SMS
+            and top_k == _TUNED_TOP_K
             and heads == 32
             and k.shape[2] == 64
-            and top_k == 2048
-            and 229 <= rows <= 304
-            and splits == 1
+            and _SHORT_PIPELINE_MAX_ROWS < rows <= 2 * sms
             and lengths is None
             and lse is None
         ),
@@ -541,21 +493,28 @@ def decode(
         )
 
 
-def num_splits(
+def decode_config(
     rows: int, sms: int, heads: int, top_k: int, capability: tuple[int, int]
-) -> int:
-    """Split the keys to fill the SMs and shorten partial waves."""
-    if heads == 8 and capability in ((10, 0), (10, 3)) and sms == 152 and top_k == 2048:
-        # With four resident CTAs per SM, four splits cover 152 rows
-        # in a wave. Shorter grids can afford eight.
-        if 38 <= rows <= 114 or 153 <= rows <= 171:
-            return 8
-        if 115 <= rows <= 228 or 305 <= rows <= 380:
-            return 4
+) -> tuple[int, bool, bool]:
+    """Return key splits, short pipeline and programmatic launch dependency."""
+    tuned = heads == 8 and sms == _TUNED_SMS and capability in ((10, 0), (10, 3))
+    # On GB300 the handoff slows down past the last eight-split band.
+    pdl = (
+        top_k == _TUNED_TOP_K
+        and (tuned or capability == (10, 3))
+        and (heads == 32 or (heads == 8 and rows <= _EIGHT_SPLIT_MAX_ROWS))
+    )
+    if tuned and top_k == _TUNED_TOP_K:
+        # Four resident CTAs per SM cover 152 rows in one wave at four splits.
+        short_pipeline = 38 < rows <= _SHORT_PIPELINE_MAX_ROWS
+        if 38 <= rows <= 114 or sms < rows <= _EIGHT_SPLIT_MAX_ROWS:
+            return 8, short_pipeline, pdl
+        if 115 <= rows <= _SHORT_PIPELINE_MAX_ROWS or 2 * sms < rows <= 380:
+            return 4, short_pipeline, pdl
     splits = 1
     while splits < _MAX_SPLITS and rows * splits < sms:
         splits *= 2
-    return splits
+    return splits, False, pdl
 
 
 def scratch_views(

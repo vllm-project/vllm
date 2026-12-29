@@ -452,10 +452,11 @@ def test_prefill_replay_records_a_built_plan_only():
             gdp_prefill_fast._map(rec)
 
 
-@pytest.mark.parametrize("heads", [4, 10])
 @pytest.mark.parametrize(
-    ("width", "batch"),
-    [(w, 1) for w in range(1, 8)] + [(1, 40), (2, 40), (3, 40), (6, 40), (3, 68)],
+    "width,batch,heads",
+    [(w, 1, h) for w in range(1, 8) for h in (4, 10)]
+    + [(w, 40, h) for w in (1, 2, 3, 6) for h in (4, 10)]
+    + [(3, 68, 4), (3, 68, 10), (5, 3, 10), (4, 36, 10), (3, 24, 20), (3, 96, 40)],
 )
 def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     """The MTP verify's CUDA recurrence against the recurrence in float64, as
@@ -480,6 +481,9 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     slots = torch.arange(
         batch + 1, batch * (width + 1) + 1, device=device, dtype=torch.int32
     ).reshape(batch, width)
+    if width == 3:
+        # The striped SM100 tile must load each state before overwriting it.
+        slots[::2, 0] = read[::2]
     slots[-1, -1] = -1  # an unallocated snapshot, as in a ragged window
     state = original[read.long()].double()
     expected_pool = original.double()
@@ -532,20 +536,6 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
         tile_out, tile_pool = run(gdp_recur.gdp_recur_mtp_cuda, config=config)
         assert torch.equal(tile_out, out) and torch.equal(tile_pool, pool), config
 
-    if width == 3:
-        # Reuse the input slot for the first snapshot. The large SM100
-        # tile stripes the two rows of each lane across the warp.
-        aliased = slots.clone()
-        aliased[:, 0] = read
-        alias_out, alias_pool = run(
-            gdp_recur.gdp_recur_mtp_cuda, slots=aliased, config=(64, 2, 4)
-        )
-        alias_expected = pool.clone()
-        alias_expected[read.long()] = pool[slots[:, 0].long()]
-        alias_expected[slots[:, 0].long()] = original[slots[:, 0].long()]
-        assert torch.equal(alias_out, out)
-        assert torch.equal(alias_pool, alias_expected)
-
     # One write slot (the read slot) instead of per-token snapshots: the
     # window's last state.
     final_out, final_pool = run(gdp_recur.gdp_recur_mtp_cuda, slots=None)
@@ -553,8 +543,7 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     full = slots[:, -1] >= 0
     assert torch.equal(final_pool[read[full].long()], pool[slots[full, -1].long()])
 
-    # Projection loads can overlap the index lookup. Neither end of the
-    # invalid range may cause a state access or a write to the output.
+    # Both out-of-range slots must skip the state and output writes.
     for invalid in (-1, len(original)):
         skipped = read.clone()
         skipped[0] = invalid
@@ -565,6 +554,20 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
 
     graph_pool = original.clone()
     graph_out = torch.zeros_like(out)
+    # Exercise the recurrence -> gated norm handoff in the same graph.
+    blackwell = torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+    if blackwell:
+        from vllm.models.nemotron_shortcut.nvidia.resid_quant import gated_norm_quant
+
+        gate = torch.randn_like(graph_out.view(batch * width, -1))
+        weight = torch.randn_like(gate[0])
+        scale = torch.tensor(224.0, device=device)
+
+        def pack():
+            return gated_norm_quant(graph_out.view_as(gate), gate, weight, scale, 1e-5)
+
+        pack()
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         gdp_recur.gdp_recur_mtp_cuda(
@@ -580,11 +583,25 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
             output=graph_out,
             ssm_state_indices=slots,
         )
+        if blackwell:
+            packed = pack()
     graph_pool.copy_(original)
     graph_out.zero_()
     graph.replay()
     torch.accelerator.synchronize()
     assert torch.equal(graph_out, out) and torch.equal(graph_pool, pool)
+    if blackwell:
+        if batch > 1:
+            read[-1] = -1
+        for _ in range(4):
+            q.normal_()
+            gate.normal_()
+            graph_pool.copy_(original)
+            graph_out.zero_()
+            graph.replay()
+            torch.accelerator.synchronize()
+            for actual, reference in zip(packed, pack()):
+                assert torch.equal(actual, reference)
 
 
 @pytest.mark.parametrize(

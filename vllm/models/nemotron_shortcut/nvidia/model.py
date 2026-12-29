@@ -525,20 +525,17 @@ class ShortcutMoELayer(nn.Module):
 
 
 def _supports_expert_overlap(parallel: ParallelConfig | None) -> bool:
-    if (
-        parallel is None
-        or not parallel.enable_expert_parallel
-        or parallel.tensor_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.use_ubatching
-        or parallel.enable_eplb
-    ):
+    if parallel is None or not parallel.enable_expert_parallel:
         return False
-    # Keep concurrent expert kernels to the validated DP and GPU layouts.
     capability = {2: 100, 4: 103}.get(parallel.data_parallel_size)
-    return capability is not None and current_platform.is_device_capability(capability)
+    return (
+        parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not (parallel.use_ubatching or parallel.enable_eplb)
+        and capability is not None
+        and current_platform.is_device_capability(capability)
+    )
 
 
 class ShortcutMoEAttentionLayer(ShortcutMoELayer):

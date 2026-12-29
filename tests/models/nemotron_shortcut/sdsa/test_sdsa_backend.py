@@ -6,6 +6,7 @@ is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact.""
 
 import math
 from dataclasses import replace
+from functools import partial
 from itertools import accumulate
 from types import SimpleNamespace
 from typing import Any, cast
@@ -28,7 +29,7 @@ from vllm.models.nemotron_shortcut.nvidia import sdsa
 from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
 from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_native import (
     _decode_fp8,
-    num_splits,
+    decode_config,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
 from vllm.platforms import current_platform
@@ -1163,13 +1164,10 @@ def test_sdsa_shared_mtp_keeps_new_keys(route, rows_per_request, top_k) -> None:
 
 @triton.jit
 def _expand_nvfp4(data, scales, out):
-    page = tl.program_id(0)
-    tokens = tl.arange(0, 64)
-    pages = tl.full((64,), page, tl.int32)
-    values = _decode_fp8(
-        data, scales, 8192, 1024, pages, tokens, tokens >= 0, 64, False
-    )
-    offset = (page * 64 + tokens[:, None]) * 256 + tl.arange(0, 256)[None, :]
+    tokens = tl.program_id(0) * 64 + tl.arange(0, 64)
+    pages = tl.full((64,), 0, tl.int32)
+    values = _decode_fp8(data, scales, 0, 0, pages, tokens, tokens >= 0, 64, False)
+    offset = tokens[:, None] * 256 + tl.arange(0, 256)[None, :]
     tl.store(out + offset, values.to(tl.uint8, bitcast=True))
 
 
@@ -1181,8 +1179,6 @@ def test_nvfp4_native_all_scale_and_value_bytes() -> None:
     out = torch.empty((256, 256, 2), dtype=torch.uint8, device="cuda")
     _expand_nvfp4[(8,)](data, scales.repeat_interleave(32), out)
 
-    # Keep the negative zero of nibble 8 and compare raw bytes so that
-    # sign changes and noncanonical NaNs are visible.
     fp4 = torch.tensor(E2M1, dtype=torch.float32, device="cuda")
     fp4[8] = -0.0
     pairs = torch.stack((fp4[codes.int() & 15], fp4[codes.int() >> 4]), dim=-1)
@@ -1198,34 +1194,24 @@ def test_nvfp4_native_all_scale_and_value_bytes() -> None:
         (8, 115, 152, 4),
         (8, 153, 171, 8),
         (8, 172, 228, 4),
+        (8, 229, 304, 1),
         (8, 305, 380, 4),
-        (32, 305, 342, 1),
-        (32, 343, 343, 1),
+        (32, 305, 380, 1),
     ],
 )
 def test_nvfp4_native_splits(heads: int, first: int, last: int, splits: int) -> None:
-    for rows in (first, last):
-        assert num_splits(rows, 152, heads, 2048, (10, 3)) == splits
-        assert num_splits(rows, 152, heads, 2048, (10, 0)) == splits
-    assert num_splits(176, 148, heads, 2048, (10, 3)) == 1
-    assert num_splits(176, 152, heads, 1024, (10, 3)) == 1
-    assert num_splits(176, 152, heads, 2048, (9, 0)) == 1
+    for rows in range(first, last + 1):
+        assert decode_config(rows, 152, heads, 2048, (10, 3))[0] == splits
+        assert decode_config(rows, 152, heads, 2048, (10, 0))[0] == splits
+    assert decode_config(176, 148, heads, 2048, (10, 3)) == (1, False, heads == 32)
+    assert decode_config(176, 152, heads, 1024, (10, 3)) == (1, False, False)
+    assert decode_config(176, 152, heads, 2048, (9, 0)) == (1, False, False)
 
 
 @pytest.mark.parametrize(
     "heads, rows",
-    [
-        (32, 3),
-        (32, 300),
-        (32, 320),
-        (8, 40),
-        (8, 72),
-        (8, 128),
-        (8, 152),
-        (8, 160),
-        (8, 192),
-        (8, 320),
-    ],
+    [(32, rows) for rows in (3, 300, 320)]
+    + [(8, rows) for rows in (40, 72, 128, 152, 160, 192, 320)],
 )
 @pytest.mark.parametrize("with_lengths", [False, True], ids=["minus_one", "lengths"])
 @torch.inference_mode()
@@ -1282,33 +1268,31 @@ def test_nvfp4_native_decode_matches_fp8_path(heads, rows, with_lengths) -> None
         torch.empty(64 << 20, dtype=torch.uint8, device="cuda"),
     )
 
-    def decode(write_lse: bool) -> None:
-        nvfp4_native.decode(
-            query,
-            (keys, values),
-            (key_scales, value_scales),
-            positions if with_lengths else lists,
-            requests,
-            block_table,
-            bmm1,
-            bmm2,
-            out,
-            scratch,
-            lengths=counts if with_lengths else None,
-            lse=lse if write_lse else None,
-        )
-
-    decode(True)
+    slots = positions if with_lengths else lists
+    decode = partial(
+        nvfp4_native.decode,
+        query,
+        (keys, values),
+        (key_scales, value_scales),
+        slots,
+        requests,
+        block_table,
+        bmm1,
+        bmm2,
+        out,
+        scratch,
+        lengths=counts if with_lengths else None,
+    )
+    decode(lse=lse)
     if (heads, rows) in ((8, 160), (32, 300)):
         # Compare replay with the LSE path, which always converts V late.
         expected_out = out.clone()
-        slots = positions if with_lengths else lists
         original = slots.clone()
         slots.fill_(-1)
-        decode(False)
+        decode()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            decode(False)
+            decode()
         slots.copy_(original)
         graph.replay()
         assert torch.equal(out, expected_out)
