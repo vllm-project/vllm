@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -211,6 +212,27 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
+
+
+def test_request_without_room_counts_one_allocation_failure():
+    """A hit larger than the CPU tier is refused until the connector asks for
+    what fits. The exported counter rises once for the request."""
+    get_stats = OffloadingConnector.get_kv_connector_stats
+    failures = []
+
+    def record_failures(self):
+        stats = get_stats(self)
+        if stats is not None:
+            failures.append(
+                stats.reduce().get(
+                    TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0
+                )
+            )
+        return stats
+
+    with patch.object(OffloadingConnector, "get_kv_connector_stats", record_failures):
+        _run("full", 16, CAPACITY_CHUNKS * BS)
+    assert sum(failures) == 1
 
 
 @pytest.mark.parametrize("prompt_chunks", [16, 24])

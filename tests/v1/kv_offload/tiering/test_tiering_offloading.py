@@ -1415,8 +1415,19 @@ class TestTieringOffloadingManager:
 
     def test_refused_promotions_count_one_allocation_failure(self, manager_setup):
         """A request whose promotions have no room counts once, however often it
-        asks, and one that only waits on another request's promotions does not
-        count."""
+        asks and also if admitted ones lose their room later. One that only waits
+        on another request's promotions does not count."""
+
+        def take_failures() -> int:
+            stats = self.manager.get_stats()
+            return (
+                stats.reduce().get(
+                    TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0
+                )
+                if stats is not None
+                else 0
+            )
+
         resident, secondary = to_keys(range(3)), to_keys(range(3, 9))
         late, waiting = ReqContext(req_id="late"), ReqContext(req_id="waiting")
         for ctx in (_CTX, late, waiting):
@@ -1434,11 +1445,15 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(secondary[3:], positions[3:], late) is None
         plan = secondary[:2] + resident
         assert self.manager.commit_hits(plan, positions_for(plan), waiting) is None
+        assert take_failures() == 2
 
-        failures = TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
-        stats = self.manager.get_stats()
-        assert stats is not None
-        assert stats.reduce().get(failures, 0) == 2
+        # Writes take the slots that _CTX's promotions were admitted for.
+        writes = to_keys(range(9, 14))
+        assert self.primary_tier.prepare_write(writes, {}, waiting) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert _CTX.req_id in self.manager._promotion_failed_requests
+        assert take_failures() == 0
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their

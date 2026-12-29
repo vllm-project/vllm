@@ -1168,7 +1168,7 @@ class TieringOffloadingManager(OffloadingManager):
         if not wanted or len(wanted) > self.primary_tier._num_chunks:
             if wanted:
                 # Part of a set larger than the tier needs a promotion.
-                self._metrics.on_promotion_refused(req_context)
+                self._metrics.on_promotion_allocation_failure(req_context)
             self._release_plan(req_id)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1308,7 +1308,7 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full
             if state is not None:
                 self._unpin(state, list(state.commit_pins))
-            self._metrics.on_promotion_allocation_failure()
+            self._metrics.on_promotion_allocation_failure(req_context)
             return None
 
         store_spec = primary_write_result.store_spec
@@ -1420,7 +1420,7 @@ class TieringOffloadingManager(OffloadingManager):
         )
         has_room = num_needed <= self.primary_tier.get_num_available_chunks()
         if keys and not has_room:
-            self._metrics.on_promotion_refused(state.req_context)
+            self._metrics.on_promotion_allocation_failure(state.req_context)
         return has_room
 
     def _queue_promotion(

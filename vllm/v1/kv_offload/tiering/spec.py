@@ -250,8 +250,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         metrics[TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES] = (
             OffloadingCounterMetadata(
                 documentation=(
-                    "Number of promotion attempts that failed because the "
-                    "primary tier could not allocate space."
+                    "Number of requests with a promotion that the primary tier "
+                    "had no space for."
                 ),
             )
         )
