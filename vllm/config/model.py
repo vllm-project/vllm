@@ -2440,6 +2440,10 @@ class ModelConfig:
         return self._model_info.supports_replayssm
 
     @property
+    def manages_replayssm(self) -> bool:
+        return self._model_info.manages_replayssm
+
+    @property
     def use_mla(self) -> bool:
         if envs.VLLM_MLA_DISABLE:
             return False

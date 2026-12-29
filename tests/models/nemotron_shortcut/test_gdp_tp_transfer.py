@@ -17,6 +17,8 @@ from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
+    gdp_replay_state_dtype,
+    gdp_replay_state_shape,
     gdp_state_shape,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -34,6 +36,7 @@ def _layer_spec(
     tp_size: int,
     conv_layout: str,
     num_spec: int,
+    replay: bool = False,
 ) -> MambaSpec:
     """The spec of a GDP layer on a rank of `tp_size`, from the layer's own
     `get_kv_cache_spec` over the page its state shapes give."""
@@ -46,7 +49,8 @@ def _layer_spec(
         patch.object(parallel_state, "_TP", tp_group),
         patch.object(mamba_utils, "get_conv_state_layout", return_value=conv_layout),
     ):
-        shapes = gdp_state_shape(
+        state_shape = gdp_replay_state_shape if replay else gdp_state_shape
+        shapes = state_shape(
             tp_size,
             NUM_HEADS,
             NUM_HEADS,
@@ -56,7 +60,11 @@ def _layer_spec(
             num_householder,
             num_spec,
         )
-        dtypes = (torch.float16, torch.float32)
+        dtypes = (
+            gdp_replay_state_dtype(torch.float16, "auto", "float32")
+            if replay
+            else (torch.float16, torch.float32)
+        )
         page = MambaSpec(block_size=BLOCK_SIZE, shapes=shapes, dtypes=dtypes)
         with patch.object(MambaBase, "get_kv_cache_spec", return_value=page):
             return NemotronShortcutGDPMixer.get_kv_cache_spec(layer, None)
@@ -125,11 +133,105 @@ def test_decode_ranks_get_their_channels(p_tp, d_tp, num_householder, conv_layou
         assert torch.equal(d_page[0], expected)
 
 
-@pytest.mark.parametrize("conv_layout", ["SD", "DS"])
-def test_declaring_the_parts_does_not_move_the_layers_states(conv_layout):
+def _replay_rank_page(
+    states: list[torch.Tensor], tp_size: int, rank: int, conv_parts: list[int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A rank's replay page: its channels of every conv part of the conv ring
+    (one row at a time), then its heads of the other four states."""
+    conv, *by_head = states
+    local_conv = torch.cat(
+        [
+            part[:, :, rank * size // tp_size : (rank + 1) * size // tp_size]
+            for part, size in zip(conv.split(conv_parts, dim=2), conv_parts)
+        ],
+        dim=2,
+    ).flatten(1)
+    heads = len(by_head[0][0]) // tp_size
+    raw = torch.cat(
+        [local_conv.view(torch.uint8)]
+        + [
+            s[:, rank * heads : (rank + 1) * heads].flatten(1).view(torch.uint8)
+            for s in by_head
+        ],
+        dim=1,
+    ).flatten()
+    return raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", TP_PAIRS)
+def test_replay_page_ranks_get_their_states(p_tp, d_tp):
+    """Every state of the replay page (conv ring, checkpoint, K, U and g
+    rings) reaches each decode rank as its own channels or heads."""
+    num_householder, num_spec = 3, 3
+    shapes = gdp_replay_state_shape(
+        1, NUM_HEADS, NUM_HEADS, KEY_HEAD, VALUE_HEAD, CONV_KERNEL,
+        num_householder, num_spec,
+    )  # fmt: skip
+    dtypes = gdp_replay_state_dtype(torch.float16, "auto", "float32")
+    values = iter(range(1, 1 << 24))
+
+    def state(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        n = NUM_BLOCKS * torch.Size(shape).numel()
+        data = [next(values) % 1000 for _ in range(n)]
+        return torch.tensor(data, dtype=dtype).view(NUM_BLOCKS, *shape)
+
+    states = [state(shape, dtype) for shape, dtype in zip(shapes, dtypes)]
+    conv_parts = (
+        [NUM_HEADS * VALUE_HEAD] * num_householder
+        + [NUM_HEADS * KEY_HEAD] * num_householder
+        + [NUM_HEADS * KEY_HEAD]
+    )
+    p_spec = _layer_spec(num_householder, p_tp, "SD", num_spec, replay=True)
+    d_spec = _layer_spec(num_householder, d_tp, "SD", num_spec, replay=True)
+    for spec in (p_spec, d_spec):
+        assert spec.get_block_stride_alignment() == 16
+        assert tuple(name for name, _ in spec.component_specs) == shapes._fields
+    assert p_spec.state_content_size_bytes == sum(
+        torch.Size(s).numel() * d.itemsize
+        for s, d in zip(
+            gdp_replay_state_shape(
+                p_tp,
+                NUM_HEADS,
+                NUM_HEADS,
+                KEY_HEAD,
+                VALUE_HEAD,
+                CONV_KERNEL,
+                num_householder,
+                num_spec,
+            ),  # fmt: skip
+            dtypes,
+        )
+    )
+    p_pages = [_replay_rank_page(states, p_tp, r, conv_parts) for r in range(p_tp)]
+    for d_rank in range(d_tp):
+        expected, _ = _replay_rank_page(states, d_tp, d_rank, conv_parts)
+        zeros = torch.zeros_like(expected)
+        d_page = (zeros, zeros.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+        transfer_kv(p_spec, p_pages, p_tp, d_spec, d_page, d_tp, d_rank)
+        assert torch.equal(d_page[0], expected)
+
+
+def test_plain_and_replay_pages_do_not_pair():
+    """A plain GDP prefill and a replay decode engine disagree on the page;
+    the transfer refuses instead of copying bytes of another layout."""
+    plain = _layer_spec(3, 1, "SD", 1)
+    replay = _layer_spec(3, 2, "SD", 1, replay=True)
+
+    def page(spec: MambaSpec) -> tuple[torch.Tensor, torch.Tensor]:
+        raw = torch.zeros(NUM_BLOCKS * spec.state_content_size_bytes, dtype=torch.uint8)
+        return raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1)
+
+    with pytest.raises(NotImplementedError):
+        transfer_kv(plain, [page(plain)], 1, replay, page(replay), 2, 0)
+
+
+@pytest.mark.parametrize(
+    "replay,conv_layout", [(False, "SD"), (False, "DS"), (True, "SD")]
+)
+def test_declaring_the_parts_does_not_move_the_layers_states(replay, conv_layout):
     """The layer binds its states from the same page whether or not it declares
     their parts: every state keeps its address, shape and dtype."""
-    declared = _layer_spec(3, 2, conv_layout, 1)
+    declared = _layer_spec(3, 2, conv_layout, 1, replay=replay)
     undeclared = replace(declared, component_specs=())
     assert declared.page_size_bytes == undeclared.page_size_bytes
     page = torch.arange(NUM_BLOCKS * declared.page_size_bytes, dtype=torch.int64)

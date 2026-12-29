@@ -173,6 +173,7 @@ class GDNAttentionMetadata:
         None  # shape: [batch - num_spec_decodes + 1,]
     )
 
+    non_spec_query_start_loc_cpu: torch.Tensor | None = None
     spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
     non_spec_state_indices_tensor: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes,]
@@ -349,6 +350,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_replayssm: bool = (
             vllm_config.cache_config.use_replayssm
             and not vllm_config.cache_config.use_kda_recoverssm
+            # A model-managed ReplaySSM keeps its own cursors and plans its steps.
+            and not vllm_config.use_model_managed_replayssm
         )
         self.replayssm_buffer_len: int | None = (
             vllm_config.cache_config.replayssm_buffer_len
@@ -901,6 +904,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             prefill_query_start_loc=prefill_query_start_loc,
+            non_spec_query_start_loc_cpu=non_spec_query_start_loc_cpu
+            if num_prefills
+            else None,
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
             aiter_prefill_metadata=aiter_prefill_metadata,
