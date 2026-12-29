@@ -113,8 +113,8 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
-    # Leading blocks the consumer already holds from its own prefix cache, for
-    # every group or per group.
+    # Leading blocks the consumer already holds or loads from another source,
+    # for every group or per group.
     num_skip_blocks: int | list[int] = 0
     writes_done: int = 0
     writes_expected: int | None = None
@@ -161,6 +161,13 @@ class MoRIIOAgentMetadata(
     # Tokens per block of each attention layer. Hybrid models size attention
     # blocks to the recurrent-state page, which depends on the TP size.
     attention_block_sizes: dict[str, int] = {}
+    # Bytes between consecutive blocks of each attention layer. A block-outer
+    # layout packs every layer a worker holds into one block row, so a pipeline
+    # stage's row is shorter than the peer's.
+    attention_block_strides: dict[str, int] = {}
+    # Attention layers this worker does not shard over DCP, e.g. a draft that
+    # runs without DCP under a DCP target.
+    dcp_replicated_layers: list[str] = []
     # Layer name -> index of its first region in kv_caches_base_addr. Peers can
     # register different layers (a pipeline stage holds a slice of them).
     layer_base_addr_index: dict[str, int] = {}
@@ -660,12 +667,18 @@ class ReqMeta:
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     blocks_to_zero: set[int]
+    # WRITE producer: transfers whose decode blocks arrived, or that the decode
+    # released without allocating (prefill_admission="after_decode_alloc").
+    allocated_transfer_ids: set[TransferId] = field(default_factory=set)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
     ) -> "MoRIIOConnectorWorkerMetadata":
         assert isinstance(other, MoRIIOConnectorWorkerMetadata)
-        return MoRIIOConnectorWorkerMetadata(self.blocks_to_zero | other.blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(
+            self.blocks_to_zero | other.blocks_to_zero,
+            self.allocated_transfer_ids | other.allocated_transfer_ids,
+        )
 
 
 class MoRIIOConnectorMetadata(KVConnectorMetadata):

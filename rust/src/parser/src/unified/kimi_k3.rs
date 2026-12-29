@@ -296,18 +296,15 @@ impl KimiK3UnifiedParser {
     fn initialize_mode(&mut self, prompt_token_ids: &[u32]) {
         self.mode = KimiK3Mode::Idle;
 
-        let Some(sep_pos) =
-            prompt_token_ids.iter().rposition(|&id| id == self.marker_tokens.sep.id)
+        let Some((before_sep, _)) =
+            prompt_token_ids.rsplit_once(|&id| id == self.marker_tokens.sep.id)
         else {
             return;
         };
-        let Some(open_pos) = prompt_token_ids[..sep_pos]
-            .iter()
-            .rposition(|&id| id == self.marker_tokens.open.id)
+        let Some((_, tag_ids)) = before_sep.rsplit_once(|&id| id == self.marker_tokens.open.id)
         else {
             return;
         };
-        let tag_ids = &prompt_token_ids[open_pos + 1..sep_pos];
         if tag_ids.is_empty() || tag_ids.len() > MAX_PREFILL_TAG_TOKENS {
             return;
         }
@@ -872,6 +869,7 @@ fn xtml_error(label: &'static str) -> ErrMode<ContextError> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -935,7 +933,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1044,10 +1042,10 @@ mod tests {
             Err(error) => error,
         };
 
-        assert!(matches!(
+        assert_matches!(
             error,
             UnifiedParserError::MissingToken { token } if token == OPEN
-        ));
+        );
     }
 
     #[test]
@@ -1236,10 +1234,10 @@ mod tests {
         let second = parser.parse_chunk(&format!(" more{THINK_CLOSE}{RESPONSE_OPEN}ok")).unwrap();
         assert_eq!(second.reasoning_text(), " more");
         assert_eq!(second.normal_text(), "ok");
-        assert!(matches!(
+        assert_matches!(
             second.events.first(),
             Some(UnifiedParserEvent::Reasoning(_))
-        ));
+        );
     }
 
     #[test]

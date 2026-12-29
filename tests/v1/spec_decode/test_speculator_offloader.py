@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for offloader handling during DraftModelSpeculator.load_model."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,8 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 def _make_speculator(load_draft_model):
     spec = DraftModelSpeculator.__new__(DraftModelSpeculator)
     spec.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=False)
+        model_config=SimpleNamespace(supports_multimodal_inputs=False),
+        parallel_config=SimpleNamespace(),
     )
     spec.use_draft_logits = False
     spec.use_acceptance_estimator = False
@@ -56,6 +58,10 @@ def test_load_model_disables_prefetch_offloader_for_draft_and_restores():
         patch(
             "vllm.v1.worker.gpu.spec_decode.speculator.supports_multimodal_embeddings",
             return_value=False,
+        ),
+        patch(
+            "vllm.v1.worker.gpu.spec_decode.speculator.only_parallel_groups_of",
+            side_effect=lambda _pc: nullcontext(),
         ),
     ):
         spec.load_model(MagicMock())
@@ -114,6 +120,10 @@ def test_load_model_leaves_non_prefetch_offloader_unchanged():
         patch(
             "vllm.v1.worker.gpu.spec_decode.speculator.supports_multimodal_embeddings",
             return_value=False,
+        ),
+        patch(
+            "vllm.v1.worker.gpu.spec_decode.speculator.only_parallel_groups_of",
+            side_effect=lambda _pc: nullcontext(),
         ),
     ):
         spec.load_model(MagicMock())

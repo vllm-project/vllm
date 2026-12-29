@@ -62,7 +62,9 @@ pub fn feed_unified_parser(
     let mut tool_indices = BTreeSet::new();
     for event in output.events {
         match event {
-            UnifiedParserEvent::Text(piece) => summary.normal_text.push_str(&piece.text),
+            UnifiedParserEvent::Text { text: piece, .. } => {
+                summary.normal_text.push_str(&piece.text)
+            }
             UnifiedParserEvent::Reasoning(reasoning) => {
                 summary.reasoning_text.push_str(&reasoning.text);
             }
