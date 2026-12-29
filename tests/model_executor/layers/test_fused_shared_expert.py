@@ -2064,24 +2064,21 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
         )
 
 
-@pytest.mark.parametrize("gate_up_stored_as_mxfp8", [True, False])
-def test_online_shared_expert_fse_requires_one_stored_format(
-    gate_up_stored_as_mxfp8: bool,
-) -> None:
-    """OnlineSharedExpertLoader loads all shared projections in one stored
-    format, so FSE is refused when they are stored differently, even if all of
-    them run with the routed experts' keys."""
-    shared_prefix = "model.layers.0.mlp.shared_experts"
-    projections = ["down_proj"]
-    if gate_up_stored_as_mxfp8:
-        projections += ["gate_proj", "up_proj"]
+_FSE_EXPERTS = "model.layers.0.mlp.experts"
+_FSE_SHARED_EXPERT = "model.layers.0.mlp.shared_experts"
+
+
+def _mxfp8_shared_expert_fse_config(mxfp8_projections: list[str]):
+    """MXFP8 routed experts, and shared expert projections stored as MXFP8 in
+    `mxfp8_projections` (BF16 otherwise), all of them run as MXFP8."""
     quant_config = ModelOptMixedPrecisionConfig.from_config(
         {
             "quant_algo": "MIXED_PRECISION",
             "quantized_layers": {
-                "model.layers.0.mlp.experts.0.gate_proj": {"quant_algo": "MXFP8"},
+                f"{_FSE_EXPERTS}.0.gate_proj": {"quant_algo": "MXFP8"},
                 **{
-                    f"{shared_prefix}.{p}": {"quant_algo": "MXFP8"} for p in projections
+                    f"{_FSE_SHARED_EXPERT}.{p}": {"quant_algo": "MXFP8"}
+                    for p in mxfp8_projections
                 },
             },
         }
@@ -2089,17 +2086,45 @@ def test_online_shared_expert_fse_requires_one_stored_format(
     quant_config.online_quantization_config = OnlineQuantizationConfig(
         QuantizationConfigArgs(targets={"*.shared_experts.*": "mxfp8"})
     )
+    return quant_config
+
+
+@pytest.mark.parametrize("gate_up_stored_as_mxfp8", [True, False])
+def test_online_shared_expert_fse_requires_one_stored_format(
+    gate_up_stored_as_mxfp8: bool,
+) -> None:
+    """OnlineSharedExpertLoader loads all shared projections in one stored
+    format, so FSE is refused when they are stored differently, even if all of
+    them run with the routed experts' keys."""
+    projections = ["down_proj"]
+    if gate_up_stored_as_mxfp8:
+        projections += ["gate_proj", "up_proj"]
+    quant_config = _mxfp8_shared_expert_fse_config(projections)
 
     compatible, reason = is_shared_expert_quant_fse_compatible(
-        quant_config, "model.layers.0.mlp.experts", shared_prefix
+        quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
     )
 
     assert compatible is gate_up_stored_as_mxfp8
     assert (reason is None) is compatible
     if reason is not None:
         assert reason.startswith(
-            f"shared expert projections at {shared_prefix} are stored in "
+            f"shared expert projections at {_FSE_SHARED_EXPERT} are stored in "
             "different formats"
+        )
+
+
+@pytest.mark.parametrize("mxfp8_shard", ["gate_proj", "up_proj"])
+def test_online_shared_expert_fse_rejects_partly_quantized_gate_up_proj(
+    mxfp8_shard: str,
+) -> None:
+    """A gate_up_proj with one MXFP8 and one BF16 shard loads neither fused nor
+    as one linear."""
+    quant_config = _mxfp8_shared_expert_fse_config(["down_proj", mxfp8_shard])
+
+    with pytest.raises(ValueError, match="Mixed quant_algo within fused layer"):
+        is_shared_expert_quant_fse_compatible(
+            quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
         )
 
 

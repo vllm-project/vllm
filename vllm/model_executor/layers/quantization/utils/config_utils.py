@@ -66,20 +66,22 @@ def get_effective_quant_keys(
 ) -> tuple["QuantKey | None", "QuantKey | None"]:
     """Return the (weight, activation) keys a layer runs with: its online
     quantization target if any, else its checkpoint format. `None` denotes an
-    unquantized weight, or an unknown/unquantized activation.
+    unquantized weight, or an unknown/unquantized activation. `quant_config` is
+    a checkpoint's config, with its online quantization config if any.
 
     Raises:
         NotImplementedError: If the checkpoint format can not be determined.
+        ValueError: If the checkpoint method rejects the layer's config.
 
     """
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     online_quant_config = quant_config.online_quantization_config
-    target = (
-        online_quant_config.resolve_quant_method_cls(layer_type, prefix)
-        if online_quant_config is not None
-        else None
-    )
+    target = None
+    if online_quant_config is not None:
+        # As `resolve_quant_method` does, for the shards of packed layers.
+        online_quant_config.packed_modules_mapping = quant_config.packed_modules_mapping
+        target = online_quant_config.resolve_quant_method_cls(layer_type, prefix)
     if target is not None:
         _, _, _, quant_spec, method_cls = target
         if method_cls in (None, UnquantizedLinearMethod):
@@ -96,12 +98,15 @@ def get_checkpoint_quant_keys(
     prefix: str,
     layer_type: "type[torch.nn.Module]",
 ) -> tuple["QuantKey | None", "QuantKey | None"]:
-    """Return the (weight, activation) keys a layer is stored with in the
-    checkpoint. `None` denotes an unquantized weight, or an unknown/unquantized
-    activation.
+    """Return the (weight, activation) keys of a layer that keeps its checkpoint
+    weights: the weight key they are stored with, and the activation key of the
+    checkpoint, or the `quantization_config.moe` override that ModelOpt NVFP4
+    routed experts run with. `None` denotes an unquantized weight, or an
+    unknown/unquantized activation.
 
     Raises:
         NotImplementedError: If the checkpoint format can not be determined.
+        ValueError: If the checkpoint method rejects the layer's config.
 
     """
     from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -141,9 +146,8 @@ def get_checkpoint_quant_keys(
         if quant_config.is_layer_excluded(prefix):
             return None, None
         spec, _, _ = resolve(algo or quant_config.quant_method, quant_config, prefix)
-        if issubclass(layer_type, RoutedExperts) and spec.activation is not None:
-            # ModelOptNvFp4FusedMoE runs W4A4 experts with this override.
-            return spec.weight, quant_config.moe_activation_override or spec.activation
+        if issubclass(layer_type, RoutedExperts):
+            return spec.weight, quant_config.moe_activation_key()
         return spec.weight, spec.activation
     raise NotImplementedError(
         "Cannot determine the checkpoint format of "
@@ -233,16 +237,6 @@ def is_shared_expert_quant_fse_compatible(
                     get_effective_quant_keys(quant_config, prefix, LinearBase)
                     for prefix in shared_prefixes
                 }
-                # OnlineSharedExpertLoader loads all shared projections in one
-                # stored format; AITER MegaMoE loads them itself.
-                stored_weight_keys = (
-                    set()
-                    if moe_backend == "aiter_mega_moe"
-                    else {
-                        get_checkpoint_quant_keys(quant_config, prefix, LinearBase)[0]
-                        for prefix in shared_prefixes
-                    }
-                )
             except NotImplementedError as e:
                 logger.warning_once(str(e))
                 return False, str(e)
@@ -259,11 +253,24 @@ def is_shared_expert_quant_fse_compatible(
                         f"{routed_keys}"
                     ),
                 )
-            if len(stored_weight_keys) > 1:
-                return False, (
-                    f"shared expert projections at {shared_expert_prefix} are "
-                    f"stored in different formats {stored_weight_keys}"
-                )
+            if moe_backend != "aiter_mega_moe":
+                # OnlineSharedExpertLoader loads all shared projections in one
+                # stored format; AITER MegaMoE loads them itself.
+                from vllm.config.quantization import quant_key_name
+
+                try:
+                    stored_weight_keys = {
+                        get_checkpoint_quant_keys(quant_config, prefix, LinearBase)[0]
+                        for prefix in shared_prefixes
+                    }
+                except NotImplementedError as e:
+                    return False, str(e)
+                if len(stored_weight_keys) > 1:
+                    formats = sorted(map(str, map(quant_key_name, stored_weight_keys)))
+                    return False, (
+                        f"shared expert projections at {shared_expert_prefix} are "
+                        f"stored in different formats {formats}"
+                    )
             return True, None
 
     if moe_backend == "aiter_mega_moe":
