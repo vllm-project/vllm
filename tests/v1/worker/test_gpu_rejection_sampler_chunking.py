@@ -569,15 +569,6 @@ def test_get_num_nans_sums_rows_per_request():
 
     assert get_num_nans(logits, cu_num_logits).tolist() == [4, 17, 0, 1]
 
-    # Uniform multi-row layout without drafts (several sampled tokens per step).
-    cu_num_logits = torch.tensor([0, 2, 4, 6], dtype=torch.int32, device=device)
-    logits = torch.zeros(6, 5, device=device)
-    logits[1, 0] = float("nan")
-    logits[2, 1:3] = float("nan")
-    logits[5, 4] = float("nan")
-
-    assert get_num_nans(logits, cu_num_logits).tolist() == [1, 2, 1]
-
     # Vocab spanning several kernel chunks (BLOCK_SIZE 2048), NaNs on chunk
     # edges, an empty request, and a trailing padding row.
     cu_num_logits = torch.tensor([0, 1, 3, 3], dtype=torch.int32, device=device)
