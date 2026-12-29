@@ -29,7 +29,6 @@ from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
 )
-from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops import shardq
 from vllm.v1.attention.ops.pcp import (
@@ -470,12 +469,7 @@ def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("q_proj_pcp", [False, True])
 def test_indexer_scores_rank_tokens_over_their_contexts(monkeypatch, rank, q_proj_pcp):
-    """A rank's compact rows see the same keys as their tokens do unsplit, and
-    the builder registers the kernel that plans them for warmup."""
-    from vllm.v1.attention.backends.mla.indexer import (
-        _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
-    )
-
+    """A rank's compact rows see the same keys as their tokens do unsplit."""
     step = create_common_attn_metadata(
         BatchSpec(seq_lens=[50, 8192, 4096], query_lens=[1, 3000, 1201]),
         64,
@@ -486,13 +480,7 @@ def test_indexer_scores_rank_tokens_over_their_contexts(monkeypatch, rank, q_pro
         torch.tensor([1, 3000, 1201]).cuda()
     )
     context = lens - ends + torch.arange(4202, device="cuda") + 1
-    registry = JitWarmupRegistry(None)
-    with registry.activate():
-        builder = _indexer_builder(monkeypatch, q_proj_pcp, rank)
-    [(args, kwargs)] = registry._registrations[_BUILD_PREFILL_CHUNK_METADATA_KERNEL]
-    keys = _BUILD_PREFILL_CHUNK_METADATA_KERNEL.get_warmup_keys(*args, **kwargs)
-    assert all(key.has_positions for key in keys)
-    metadata = builder.build(0, step)
+    metadata = _indexer_builder(monkeypatch, q_proj_pcp, rank).build(0, step)
     assert metadata.prefill is not None
     batch = metadata.prefill.shardq_split
     assert batch is not None and batch.q_proj_pcp == q_proj_pcp

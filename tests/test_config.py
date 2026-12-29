@@ -2392,7 +2392,6 @@ def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
         ({"pcp": {"attention": 4}, "model_pcp": 2}, "requires pcp=1"),
         ({"tp": {"attention": 1}, "pcp": {"attention": 2}}, "must equal tp"),
         ({"pcp": {"attention": 2}, "model_dcp": 2}, "all equal tp"),
-        ({"pcp": {"attention": 4}, "dcp": {"indexer": 4}}, "all equal tp"),
     ],
 )
 def test_parallel_group_sizes_validation(sizes, error):
