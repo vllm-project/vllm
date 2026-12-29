@@ -387,6 +387,43 @@ def _p2p_inference_kwargs(port):
     )
 
 
+def test_p2p_loaded_by_class_omits_primary_cpu_scope(vllm_runner, monkeypatch):
+    """Peers can fetch primary CPU chunks even when P2P uses a module path."""
+    from contextlib import closing
+    from uuid import uuid4
+
+    from tests.v1.kv_connector.unit.test_offloading_connector import (
+        MockSubscriber,
+        _wait_for_prefix_cache_reset,
+    )
+    from vllm import SamplingParams, TokensPrompt
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    kwargs = _p2p_inference_kwargs(port=0)
+    tier = kwargs["kv_transfer_config"].kv_connector_extra_config["secondary_tiers"][0]
+    tier.update(
+        type="P2PSecondaryTierManager",
+        module_path="vllm.v1.kv_offload.tiering.p2p.manager",
+    )
+    endpoint = f"inproc://p2p-events-{uuid4().hex}"
+    kwargs["kv_events_config"] = dict(
+        enable_kv_cache_events=True, enable_kv_event_metadata=True, endpoint=endpoint
+    )
+    model = kwargs.pop("model")
+    with (
+        vllm_runner(model, **kwargs) as runner,
+        closing(MockSubscriber(endpoint, topic="")) as subscriber,
+    ):
+        runner.llm.generate(
+            TokensPrompt(prompt_token_ids=list(range(64))),
+            SamplingParams(temperature=0, max_tokens=4),
+        )
+        _wait_for_prefix_cache_reset(runner.llm)
+        stores = subscriber.get_new_cpu_stored_events()
+        assert stores
+        assert all(e.source is not None and e.sharing_scope is None for e in stores)
+
+
 def _serve_p2p_inference_source(port, ready, stop):
     from vllm import LLM, SamplingParams, TokensPrompt
 

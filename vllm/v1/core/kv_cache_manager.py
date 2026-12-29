@@ -7,7 +7,12 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, overload
 
-from vllm.distributed.kv_events import BlockStored, KVCacheEvent
+from vllm.distributed.kv_events import (
+    BlockRemoved,
+    BlockStored,
+    KVCacheEvent,
+    KVEventSource,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
@@ -971,8 +976,11 @@ class KVCacheManager:
             self.prefix_cache_stats.reset = True
         return True
 
-    def take_events(self) -> list[KVCacheEvent]:
+    def take_events(self, source: KVEventSource | None = None) -> list[KVCacheEvent]:
         """Take the KV cache events from the block pool.
+
+        Args:
+            source: When set, attribute the drained events to this instance.
 
         Returns:
             A list of KV cache events.
@@ -980,6 +988,10 @@ class KVCacheManager:
         """
         events = self.block_pool.take_events()
         for event in events:
+            if source is not None:
+                event.source = source
+                if isinstance(event, (BlockStored, BlockRemoved)):
+                    event.sharing_scope = "instance"
             if not isinstance(event, BlockStored):
                 continue
             if event.group_idx is None:

@@ -2,6 +2,25 @@ group: Distributed
 depends_on: 
   - image-build
 steps:
+- label: ":computer: (CPU) KV Event Wire and Replay"
+  key: kv-event-wire-replay
+  depends_on:
+  - image-build-cpu
+  device: cpu-small
+  timeout_in_minutes: 10
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/config/kv_events.py
+  - vllm/distributed/kv_events.py
+  - tests/distributed/conftest.py
+  - tests/distributed/test_kv_cache_events.py
+  - tests/distributed/test_events.py
+  commands:
+  - >-
+    pytest -v -s
+    tests/distributed/test_kv_cache_events.py
+    tests/distributed/test_events.py
+
 - label: ":nvidia: (L4) Distributed Comm Ops"
   key: distributed-comm-ops
   automatic_shard: true

@@ -19,6 +19,7 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadKey,
     ReqContext,
+    SharingScope,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -158,6 +159,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
+        sharing_scope: SharingScope | None = None,
     ):
         """Args:
         offloading_spec: Offloading configuration.
@@ -176,6 +178,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             does both.
         client: Object store client: nixl-obj, nixl-azure-blob, or
             nixl-infinia.
+        sharing_scope: Resource sharing contract. Use `instance`, `shared`, or
+            `None` for unknown.
 
         """
         super().__init__(
@@ -186,6 +190,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             access_mode=access_mode,
             enable_kv_events=enable_kv_events,
             locality=locality,
+            sharing_scope=sharing_scope,
         )
         if client not in _CLIENTS:
             raise ValueError(

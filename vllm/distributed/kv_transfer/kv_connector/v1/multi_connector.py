@@ -1131,6 +1131,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             yield from c.take_events()
 
+    def bind_event_source(self, source_id: str | None = None) -> None:
+        super().bind_event_source(source_id)
+        prefix = source_id or "connector"
+        for index, connector in enumerate(self._connectors):
+            connector.bind_event_source(f"{prefix}/{index}")
+
+    def take_events_with_metadata(self) -> Iterable["KVCacheEvent"]:
+        if type(self).take_events is not MultiConnector.take_events:
+            # A custom collector may merge or synthesize events from its children.
+            yield from super().take_events_with_metadata()
+            return
+        for connector in self._connectors:
+            yield from connector.take_events_with_metadata()
+
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
 

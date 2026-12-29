@@ -76,6 +76,12 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Private address the Rust frontend reads events from, bound in addition
     to `endpoint`. Set from the engine's startup handshake, not by users."""
 
+    enable_kv_event_metadata: bool = False
+    """Include logical source and known resource sharing scope in KV events.
+    Effective only when `enable_kv_cache_events` is true. When False, both
+    fields are omitted.
+    """
+
     snapshot_endpoint: str | None = None
     """The zmq ROUTER endpoint that serves snapshots of the current KV cache
     state, so a consumer that starts late can catch up and then follow the live
@@ -99,3 +105,7 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     @property
     def enable_events(self) -> bool:
         return self.enable_kv_cache_events
+
+    @property
+    def metadata_enabled(self) -> bool:
+        return self.enable_kv_cache_events and self.enable_kv_event_metadata

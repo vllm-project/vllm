@@ -12,6 +12,7 @@ from typing import (
     Any,
     ClassVar,
     Generic,
+    Literal,
     NamedTuple,
     NewType,
     Protocol,
@@ -54,6 +55,9 @@ def get_offload_block_hash(key: OffloadKey) -> bytes:
 def get_offload_group_idx(key: OffloadKey) -> int:
     """Extract the group index from an `OffloadKey`."""
     return int.from_bytes(key[-4:], "big", signed=False)
+
+
+SharingScope = Literal["instance", "shared"]
 
 
 class Medium(Enum):
@@ -253,6 +257,7 @@ class OffloadingEvent:
     # A key without a recorded position has None.
     req_id: str | None = None
     positions: list[int | None] | None = field(default=None, repr=False)
+    sharing_scope: SharingScope | None = None
 
     @classmethod
     def stored(
@@ -263,6 +268,7 @@ class OffloadingEvent:
         medium: Medium,
         locality: Locality | None = None,
         removal_expected: bool = False,
+        sharing_scope: SharingScope | None = None,
     ) -> "OffloadingEvent":
         """Build the stored event for keys a request stored."""
         return cls(
@@ -273,6 +279,7 @@ class OffloadingEvent:
             removal_expected=removal_expected,
             req_id=req_context.req_id,
             positions=list(positions),
+            sharing_scope=sharing_scope,
         )
 
 
