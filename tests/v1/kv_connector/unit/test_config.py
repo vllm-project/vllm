@@ -14,6 +14,8 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 pytestmark = pytest.mark.cpu_test
 
@@ -189,6 +191,25 @@ def test_sleep_mode_refuses_unsupported_kv_connector(
             kv_connector_extra_config=extra_config,
             enable_sleep_mode=True,
         )
+
+
+@pytest.mark.parametrize(
+    "kv_connector", ["NixlConnector", "MooncakeConnector", "MoRIIOConnector"]
+)
+def test_kv_connectors_reject_mixed_dcp_sizes(kv_connector):
+    """A connector that assumes one DCP size would load the wrong KV shards."""
+    config = _build_config(kv_connector=kv_connector)
+    config.parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=4,
+        decode_context_parallel_group_sizes={"indexer": 4},
+    )
+    connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    with pytest.raises(ValueError, match=f"^{kv_connector} .* different DCP sizes"):
+        connector_cls(config, KVConnectorRole.SCHEDULER, kv_cache_config)
 
 
 @pytest.mark.parametrize(
