@@ -248,7 +248,7 @@ def send_recv_tensor_dict_test_worker(
         },
     }
 
-    pp = get_pp_group()
+    pp_group = get_pp_group()
     for all_gather_group in (None, get_tp_group()):
         kwargs: dict[str, Any] = {
             "all_gather_group": all_gather_group,
@@ -256,15 +256,17 @@ def send_recv_tensor_dict_test_worker(
         }
         for async_op in (False, True):
             for payload in (test_dict, {"empty": test_dict["f"]}, {"meta": 1}):
-                if not pp.is_first_rank:
+                if not pp_group.is_first_rank:
                     if async_op:
-                        received, handles, postprocess = pp.irecv_tensor_dict(**kwargs)
+                        received, handles, postprocess = pp_group.irecv_tensor_dict(
+                            **kwargs
+                        )
                         for handle in handles:
                             handle.wait()
                         for fn in postprocess:
                             fn()
                     else:
-                        received = pp.recv_tensor_dict(**kwargs)
+                        received = pp_group.recv_tensor_dict(**kwargs)
                     assert received is not None
                     assert received.keys() == payload.keys()
                     for key, value in payload.items():
@@ -274,13 +276,13 @@ def send_recv_tensor_dict_test_worker(
                             )
                         else:
                             assert received[key] == value
-                if not pp.is_last_rank:
+                if not pp_group.is_last_rank:
                     if async_op:
-                        handles = pp.isend_tensor_dict(payload, **kwargs)
+                        handles = pp_group.isend_tensor_dict(payload, **kwargs)
                         for handle in handles:
                             handle.wait()
                     else:
-                        pp.send_tensor_dict(payload, **kwargs)
+                        pp_group.send_tensor_dict(payload, **kwargs)
 
 
 @ray.remote(num_gpus=1, max_calls=1)
