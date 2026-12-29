@@ -283,7 +283,7 @@ class OnlineDerenderer:
         )
 
         chat_params = (
-            self.online_renderer.effective_chat_params(chat_request)
+            self.online_renderer.parser_chat_params(chat_request)
             if has_parser and chat_request is not None
             else None
         )

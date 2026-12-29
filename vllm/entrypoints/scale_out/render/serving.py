@@ -177,7 +177,7 @@ class ServingRender(BaseServing):
 
         # Resolve here what OpenAIServingChat passes to the engine:
         # `_grammar_from_parser` (set by `adjust_request`) is not serialized.
-        chat_params = self.online_renderer.effective_chat_params(request)
+        chat_params = self.online_renderer.parser_chat_params(request)
         chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
         reasoning_parser_kwargs = self._reasoning_parser_kwargs(
             request, chat_template_kwargs
@@ -402,7 +402,7 @@ class ServingRender(BaseServing):
         if parser_cls is None or parser_cls.reasoning_parser_cls is None:
             return None
         if chat_template_kwargs is None:
-            chat_params = self.online_renderer.effective_chat_params(request)
+            chat_params = self.online_renderer.parser_chat_params(request)
             chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
         return ReasoningParserKwargs(chat_template_kwargs=chat_template_kwargs)
 

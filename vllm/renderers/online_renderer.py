@@ -304,11 +304,15 @@ class OnlineRenderer:
             return request.messages[-1]["role"]
         return response_role
 
-    def parser_kwargs(self, chat_params: ChatParams | None) -> dict[str, Any]:
-        """Harmony renders messages without applying a chat template."""
-        if self.use_harmony or chat_params is None:
-            return {}
-        return chat_params.chat_template_kwargs
+    def parser_chat_params(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatParams | None:
+        """Harmony parsers do not use chat template parameters."""
+        return None if self.use_harmony else self.effective_chat_params(request)
+
+    @staticmethod
+    def parser_kwargs(chat_params: ChatParams | None) -> dict[str, Any]:
+        return {} if chat_params is None else chat_params.chat_template_kwargs
 
     def prepare_parser(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -316,7 +320,7 @@ class OnlineRenderer:
         """Return the parser and the resolved chat parameters used to build it."""
         if self.parser is None:
             return None, None
-        chat_params = self.effective_chat_params(request)
+        chat_params = self.parser_chat_params(request)
         return self.make_parser(request, self.parser_kwargs(chat_params)), chat_params
 
     def make_parser(
@@ -644,7 +648,8 @@ class OnlineRenderer:
     def adjust_harmony_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:
-        """Apply Harmony adjustments before rendering and building sampling params."""
+        """Validate merged chat parameters before applying Harmony adjustments."""
+        self.effective_chat_params(request)
         if self.parser is not None:
             self.make_parser(request, {}).adjust_request(request=request)
 

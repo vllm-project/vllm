@@ -502,7 +502,7 @@ class OpenAIServingChat(GenerateBaseServing):
         try:
             parser_cls = self.online_renderer.parser
             if parser_cls is not None and chat_params is None:
-                chat_params = self.online_renderer.effective_chat_params(request)
+                chat_params = self.online_renderer.parser_chat_params(request)
             chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
             processors = []
             for i in range(num_choices):
@@ -959,7 +959,7 @@ class OpenAIServingChat(GenerateBaseServing):
         total_reasoning_tokens = 0
 
         if parser is not None and chat_params is None:
-            chat_params = self.online_renderer.effective_chat_params(request)
+            chat_params = self.online_renderer.parser_chat_params(request)
         role = self.online_renderer.get_chat_response_role(
             request, self.response_role, chat_params
         )
