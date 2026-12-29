@@ -105,6 +105,8 @@ Use DCP when KV cache capacity limits concurrency or when reading long KV caches
 
 Use combined mode on a supported sparse MLA model when you need faster long-prompt prefill alongside larger KV cache capacity and lower long-context decode TPOT. The commands below run `GLM-5.2-FP8` on an 8-GPU node (`TP = 4`, `PCP = 2`, `DCP = 2`) with expert parallelism across all 8 GPUs.
 
+Combined mode supports `--dcp-comm-backend ag_rs` and `a2a`. The `a2a` backend packs attention outputs and LSEs together. When TP > 1 and DCP spans TP × PCP, it scatters heads across TP before gathering the PCP contributions. When DCP equals PCP, including TP = 1, it skips the scatter.
+
 === "NVIDIA CUDA"
 
     ```bash
@@ -122,7 +124,7 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
 
 === "AMD ROCm"
 
-    On ROCm, combined mode uses `ROCM_AITER_MLA_SPARSE` with plain `fp8` KV cache (`fp8_ds_mla` and `bfloat16` are not supported on this path) and still requires `--dcp-comm-backend ag_rs`:
+    On ROCm, combined mode uses `ROCM_AITER_MLA_SPARSE` with plain `fp8` KV cache (`fp8_ds_mla` and `bfloat16` are not supported on this path).
 
     ```bash
     vllm serve zai-org/GLM-5.2-FP8 \
@@ -137,9 +139,8 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
         --enforce-eager
     ```
 
-!!! warning "Required overrides for GLM-5.2 in combined mode"
-    - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
-    - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
+!!! warning "KV cache dtype for GLM-5.2 in combined mode"
+    Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
 
 ### Parallelism groups
 
@@ -176,7 +177,7 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 | `--prefill-context-parallel-size` | `-pcp` | `1` | Number of GPUs that split long prompts during prefill. Multiplies total GPU count by `PCP`. |
 | `--decode-context-parallel-size` | `-dcp` | `1` | Number of existing GPUs that shard each request's KV cache during decode. Adds no GPUs. |
 | `--cp-kv-cache-interleave-size` | — | `1` (auto for NIXL pull / MoRIIO when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
-| `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default; **required** for combined PCP + DCP), `a2a` (DCP-only alternative worth benchmarking), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
+| `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default), `a2a` (packed communication for DCP with or without PCP), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
 | `-tp.<group>`, `-pcp.<group>`, `-dcp.<group>` | — | Inherited | Override a group's parallelism size. See [Parallelism groups](#parallelism-groups) for examples. |
 
 !!! warning "Deprecated `--dcp-kv-cache-interleave-size` flag"
@@ -196,7 +197,7 @@ Support depends on the combination of model architecture, attention backend, har
 | Model family | PCP | DCP | Combined PCP + DCP | Notes |
 | --- | --- | --- | --- | --- |
 | **Dense MLA** (e.g., DeepSeek-R1) | Supported | Supported | Not supported | Run PCP or DCP separately. |
-| **Sparse MLA** (e.g., DeepSeek-V3.2, GLM-5.2) | Supported | Supported | Supported | Combined mode requires `--dcp-comm-backend ag_rs` and the backend's supported FP8 KV dtype. |
+| **Sparse MLA** (e.g., DeepSeek-V3.2, GLM-5.2) | Supported | Supported | Supported | Combined mode supports `ag_rs` or `a2a` and requires the backend's supported FP8 KV dtype. |
 | **Mistral Large 4** | Supported (text) | Supported | Supported (text) | Multimodal inputs carry separate PCP restrictions. |
 | **DeepSeek-V4.1** | Limited | Limited | Not supported | PCP requires `DCP = 1`; see [Prefill context parallelism (PCP)](#prefill-context-parallelism-pcp) for constraints. |
 | **GQA / MQA** (e.g., Llama, Qwen3) | Not supported | Supported | Not supported | Requires `TP > num_kv_heads` with divisible head counts. |
@@ -247,7 +248,7 @@ Before benchmarking throughput or latency, validate the deployment against a `PC
 | `TP` must be divisible by `DCP` | With `PCP = 1`, set `--decode-context-parallel-size` to a divisor of `--tensor-parallel-size`. |
 | `DCP` exceeds the supported maximum | For GQA/MQA models, reduce `--decode-context-parallel-size` to at most `TP / num_kv_heads` and confirm `(num_query_heads / num_kv_heads)` is divisible by `DCP`. |
 | PCP requires an MLA model | Omit `--prefill-context-parallel-size` (or set it to `1`). For GQA/MQA models, use DCP to increase KV cache capacity. |
-| Combined PCP + DCP rejected (sparse MLA or `ag_rs` required) | Confirm the model uses a supported sparse MLA architecture, pass `--dcp-comm-backend ag_rs`, and set `--kv-cache-dtype` to `fp8_ds_mla` (CUDA) or `fp8` (ROCm). Dense MLA models must run PCP or DCP separately. |
+| Combined PCP + DCP rejected | Confirm the model uses a supported sparse MLA architecture, select `ag_rs` or `a2a` for `--dcp-comm-backend`, and set `--kv-cache-dtype` to `fp8_ds_mla` (CUDA) or `fp8` (ROCm). Dense MLA models must run PCP or DCP separately. |
 | Selected attention backend does not support DCP | Pick a DCP-capable `--attention-backend` for your GPU and KV cache dtype, or set `--decode-context-parallel-size 1`. |
 | CUDA graph capture rejected with PCP | Start with `--enforce-eager`. Where your model and backend support decode graphs, use `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE`. |
 | Changing `--dcp-kv-cache-interleave-size` has no effect | Replace it with `--cp-kv-cache-interleave-size`. In disaggregated serving, verify the resolved interleave size on both peers. |
