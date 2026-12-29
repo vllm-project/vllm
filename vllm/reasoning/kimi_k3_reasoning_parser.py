@@ -450,7 +450,7 @@ class KimiK3ReasoningParser(ReasoningParser):
         if not self._thinking_enabled:
             return None, self._content_after_reasoning(model_output, request)
 
-        m_open = self._think_open_re.search(model_output)
+        m_open = self._think_open_re.match(model_output)
         # reasoning content begins right after think-open (or at start if the
         # open marker was already consumed as a generation prefix)
         content_start = m_open.end() if m_open is not None else 0
@@ -509,14 +509,15 @@ class KimiK3ReasoningParser(ReasoningParser):
           `think<|sep|>` arrives, the close branch hands the following response
           or tools text to the downstream parser.
         """
-        m_open = self._think_open_re.search(text)
+        m_open = self._think_open_re.match(text)
         if m_open is not None:
             text = text[m_open.end() :]
+        elif self._think_open.startswith(text):
+            return ""
         overlap = 0
         # The response markers too, so no fragment of one leaks into reasoning
         # before it is recognised as leaving the think channel.
         for marker in (
-            self._think_open,
             self._think_close,
             self._response_open,
             self._response_close,
@@ -623,7 +624,7 @@ class KimiK3ReasoningParser(ReasoningParser):
             self._last_streaming_content_token_ids = self._extract_content_ids(
                 list(current_token_ids)
             )
-            m_open = self._think_open_re.search(current_text)
+            m_open = self._think_open_re.match(current_text)
             r_start = m_open.end() if m_open is not None else 0
             if kind == _RESPONSE_CLOSE:
                 # What streamed as reasoning so far was the reply. It cannot be
@@ -647,7 +648,7 @@ class KimiK3ReasoningParser(ReasoningParser):
             self._last_streaming_content_token_ids = self._extract_content_ids(
                 list(current_token_ids)
             )
-            m_open = self._think_open_re.search(current_text)
+            m_open = self._think_open_re.match(current_text)
             r_start = m_open.end() if m_open is not None else 0
             reasoning = current_text[r_start : m_close.start()]
             already_sent = self._reasoning_text_ready_to_emit(previous_text)

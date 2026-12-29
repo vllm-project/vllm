@@ -625,3 +625,91 @@ def test_end_detection_and_token_count_follow_implicit_think_exits():
     # A skipped-channel reply holds no reasoning tokens.
     assert parser.count_reasoning_tokens([*reply, *closer]) == 0
     assert parser.count_reasoning_tokens([*reply, *opener, *reply]) == len(reply)
+
+
+@pytest.mark.parametrize(
+    ("model_output", "token_ids", "expected_reasoning", "expected_content"),
+    [
+        pytest.param(
+            f"Thinking.{THINK_CLOSE}{RESPONSE_OPEN}"
+            f"Use {THINK_OPEN} to start.{RESPONSE_CLOSE}",
+            (),
+            "Thinking.",
+            f"Use {THINK_OPEN} to start.",
+            id="after_think_close",
+        ),
+        pytest.param(
+            f"{RESPONSE_OPEN}Use {THINK_OPEN} to start.{RESPONSE_CLOSE}",
+            (),
+            None,
+            f"Use {THINK_OPEN} to start.",
+            id="response_only",
+        ),
+        pytest.param(
+            f"Thinking.{RESPONSE_OPEN}Use {THINK_OPEN} here.{RESPONSE_CLOSE}",
+            _ids(f"Thinking.{RESPONSE_OPEN}Use {THINK_OPEN} here.{RESPONSE_CLOSE}"),
+            "Thinking.",
+            f"Use {THINK_OPEN} here.",
+            id="after_implicit_response_open",
+        ),
+    ],
+)
+def test_extract_reasoning_ignores_quoted_think_open_in_content(
+    model_output, token_ids, expected_reasoning, expected_content
+):
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    request = ChatCompletionRequest(model="test-model", messages=[])
+
+    reasoning, content = parser.extract_reasoning(
+        model_output, request, token_ids=token_ids
+    )
+
+    assert reasoning == expected_reasoning
+    assert content == expected_content
+
+
+def test_streaming_ignores_quoted_think_open_across_close_delta():
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    delta_text = f"Thinking.{THINK_CLOSE}{RESPONSE_OPEN}Use {THINK_OPEN} here"
+
+    delta = parser.extract_reasoning_streaming(
+        previous_text="",
+        current_text=delta_text,
+        delta_text=delta_text,
+        previous_token_ids=[],
+        current_token_ids=[9, *CLOSE_IDS, 10],
+        delta_token_ids=[9, *CLOSE_IDS, 10],
+    )
+
+    assert delta == DeltaMessage(
+        reasoning="Thinking.",
+        content=f"{RESPONSE_OPEN}Use {THINK_OPEN} here",
+    )
+
+
+def test_quoted_think_open_inside_reasoning_is_preserved():
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    request = ChatCompletionRequest(model="test-model", messages=[])
+    thought = f"Explain {THINK_OPEN} syntax."
+    output = f"{thought}{THINK_CLOSE}{RESPONSE_OPEN}Done.{RESPONSE_CLOSE}"
+
+    assert parser.extract_reasoning(output, request) == (thought, "Done.")
+
+    first = parser.extract_reasoning_streaming(
+        previous_text="",
+        current_text="Explain ",
+        delta_text="Explain ",
+        previous_token_ids=[],
+        current_token_ids=[9],
+        delta_token_ids=[9],
+    )
+    second = parser.extract_reasoning_streaming(
+        previous_text="Explain ",
+        current_text=thought,
+        delta_text=f"{THINK_OPEN} syntax.",
+        previous_token_ids=[9],
+        current_token_ids=[9, 10],
+        delta_token_ids=[10],
+    )
+    assert first == DeltaMessage(reasoning="Explain ")
+    assert second == DeltaMessage(reasoning=f"{THINK_OPEN} syntax.")
