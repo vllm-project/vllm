@@ -470,8 +470,7 @@ pub fn calculate_multi_turn_metrics(
     let avg_turns_completed = if conversation_outputs.is_empty() {
         0.0
     } else {
-        conversation_outputs.iter().map(|c| c.turns.len() as f64).sum::<f64>()
-            / conversation_outputs.len() as f64
+        overall.completed as f64 / conversation_outputs.len() as f64
     };
 
     let avg_conversation_duration_ms = if conversation_outputs.is_empty() {
@@ -577,6 +576,38 @@ mod tests {
         let (metrics, _) = calculate_metrics(&outputs, 1.0, &[], false, &GoodputConfig::default());
 
         assert_eq!(metrics.total_input, 256);
+    }
+
+    #[test]
+    fn test_avg_turns_completed_excludes_failed_turns() {
+        let conversation = |id: &str, successes: &[bool]| ConversationOutput {
+            conversation_id: id.to_string(),
+            turns: successes
+                .iter()
+                .enumerate()
+                .map(|(turn_index, &success)| crate::multi_turn::TurnOutput {
+                    turn_index,
+                    request_output: RequestFuncOutput {
+                        success,
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            total_duration_ms: 1000.0,
+            all_success: successes.iter().all(|&ok| ok),
+        };
+        let outputs = [
+            conversation("complete", &[true, true, true]),
+            conversation("partial", &[true, false]),
+            conversation("failed", &[false]),
+        ];
+
+        let metrics =
+            calculate_multi_turn_metrics(&outputs, 3.0, &[], &GoodputConfig::default(), 3);
+
+        assert_eq!(metrics.overall.completed, 4);
+        assert_eq!(metrics.overall.failed, 2);
+        assert_eq!(metrics.avg_turns_completed, 4.0 / 3.0);
     }
 
     #[test]
