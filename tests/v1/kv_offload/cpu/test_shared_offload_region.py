@@ -951,8 +951,8 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
                 2 * huge_page,
                 huge_page + PAGE_SIZE,
             ]
-        a = regions[0].create_next_canonical_view(pool_bytes)
-        b = regions[1].create_next_canonical_view(pool_bytes)
+        a = regions[0].create_canonical_view(0, pool_bytes)
+        b = regions[1].create_canonical_view(0, pool_bytes)
         a.fill_(17)
         assert (b == 17).all()
         b[2 * huge_page - 1 : 2 * huge_page + 1] = 29
@@ -1800,7 +1800,7 @@ def test_layer_major_views_are_contiguous_and_disjoint(iid):
 
 
 def test_layer_major_rejects_chunk_major_apis(iid):
-    """create_kv_memoryview() and create_next_canonical_view() require
+    """create_kv_memoryview() and create_canonical_view() require
     chunk-major rows and must fail loudly on a layer-major region."""
     region = SharedOffloadRegion(
         engine_id=iid,
@@ -1816,7 +1816,7 @@ def test_layer_major_rejects_chunk_major_apis(iid):
         with pytest.raises(ValueError, match="chunk-major"):
             region.create_kv_memoryview()
         with pytest.raises(ValueError, match="chunk-major"):
-            region.create_next_canonical_view(PAGE_SIZE)
+            region.create_canonical_view(0, PAGE_SIZE)
     finally:
         region.cleanup()
 

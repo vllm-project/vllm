@@ -431,41 +431,56 @@ async def test_layerwise_prefix_copy_waits_for_complete_blocks_and_destination(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recurrent", [False, True])
-async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recurrent):
-    spec = (
-        MambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float16,))
-        if recurrent
-        else None
-    )
-    manager_config = (
-        MambaManager.config(num_speculative_blocks=2)
-        if recurrent
-        else CircularBufferManager.config()
-    )
-    source_blocks = (1, 2, 3) if recurrent else (1,)
-    destination_blocks = (4, 5, 6) if recurrent else (4,)
-    with _layerwise_copy_worker(spec=spec, manager_config=manager_config) as worker:
+@pytest.mark.parametrize("p_scratch", [None, 0, 3], ids=["ring", "0-3", "3-3"])
+async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(p_scratch):
+    if p_scratch is None:
+        spec = None
+        producer = consumer = CircularBufferManager.config()
+    else:
+        spec = MambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float16,))
+        producer = MambaManager.config(num_speculative_blocks=p_scratch)
+        consumer = MambaManager.config(num_speculative_blocks=3)
+    source_blocks = (1, 2, 3, 4) if p_scratch else (1,)
+    with (
+        _layerwise_copy_worker(spec=spec, manager_config=producer) as worker,
+        _layerwise_copy_worker(
+            kv_role="kv_consumer", spec=spec, manager_config=consumer
+        ) as decoder,
+    ):
+        size = worker.logical_block_size
+        config = decoder.vllm_config
+        config.cache_config.enable_prefix_caching = False
+        cache = decoder.kv_cache_config
+        scheduler = create_scheduler(config, cache.num_blocks, cache)
+        request = _remote_prefill_request(1, size)
+        scheduler.add_request(request)
+        recv = scheduler.schedule().kv_connector_metadata
+        assert isinstance(recv, MooncakeConnectorMetadata)
+        (pulls,) = recv.reqs_to_recv.values()
+        pull = pulls[request.request_id]
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+        state, *scratch = blocks.get_unhashed_block_ids_all_groups()[0]
+        assert len(scratch) == (0 if p_scratch is None else 3)
+
         name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(7)
-        source[2:4].fill_(99)
-        destination = torch.zeros_like(source)
-        remote = _copy_destination_metadata(
-            worker, [destination], {"a": destination_blocks}
-        )
+        source[2:5].fill_(99)
+        destination = decoder.device_kv_caches[name]
+        destination.zero_()
+        remote = decoder._build_pull_metadata(pulls, include_layout=True)
         socket = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
         await worker.send_kv_to_decode(b"decode", socket, remote)
-        size = worker.logical_block_size
+        assert pull.local_block_ids == [[state]]
         metadata = MooncakeConnectorMetadata()
         metadata.requests = (
             mooncake_connector.PushReqMeta(
                 "a",
-                "a",
+                pull.transfer_id,
                 (source_blocks,),
-                4 * size,
-                4 * size,
-                num_computed_tokens=3 * size,
+                pull.num_external_tokens,
+                pull.num_external_tokens,
+                num_computed_tokens=size,
             ),
         )
         worker.start_load_kv(metadata)
@@ -475,8 +490,23 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recu
         worker.save_kv_layer(name)
         worker.wait_for_save()
         worker._process_pending_transfers(wait=True)
-        assert torch.equal(destination[4], source[1])
-        assert not torch.any(destination[5:7])
+        assert torch.equal(destination[state], source[1])
+        assert not torch.any(destination[scratch])
+
+
+@pytest.mark.parametrize(
+    "shape,dtype", [((2, 4), torch.float16), ((8,), torch.bfloat16)]
+)
+def test_layerwise_rejects_different_mamba_states_of_equal_size(shape, dtype):
+    local = MambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float16,))
+    remote = MambaSpec(block_size=16, shapes=(shape,), dtypes=(dtype,))
+    with (
+        _layerwise_copy_worker(spec=local) as producer,
+        _layerwise_copy_worker(kv_role="kv_consumer", spec=remote) as consumer,
+    ):
+        metadata = consumer._build_pull_metadata({}, include_layout=True)
+        with pytest.raises(ValueError, match="Incompatible cache semantics"):
+            producer._prepare_layerwise_regions(metadata)
 
 
 @pytest.mark.asyncio
