@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -280,3 +281,164 @@ def test_hit_key_covers_lookahead_tokens(tmp_path, num_stored_tokens, lookahead)
     num_cached = len(store.slot_mapping)
     diverged = [*stored[:num_cached], -2, *stored[num_cached + 1 :], -1]
     assert connector._found_match_for_prompt(diverged, []) == (lookahead == 0)
+
+
+def _make_load_recovery_connector(tmp_path, monkeypatch, async_load: bool = True):
+    example_dir = (
+        Path(__file__).resolve().parents[4]
+        / "examples/disaggregated/kv_load_failure_recovery_offline"
+    )
+    monkeypatch.syspath_prepend(str(example_dir))
+    from load_recovery_example_connector import LoadRecoveryExampleConnector
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CacheConfig, DeviceConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    vllm_config = create_test_vllm_config(
+        cache_config=CacheConfig(block_size=16),
+        device_config=DeviceConfig("cpu"),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="LoadRecoveryExampleConnector",
+            kv_connector_module_path="load_recovery_example_connector",
+            kv_role="kv_both",
+            kv_load_failure_policy="recompute",
+            kv_connector_extra_config={
+                "shared_storage_path": str(tmp_path),
+                "async_load": async_load,
+            },
+        ),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    return LoadRecoveryExampleConnector(
+        vllm_config=vllm_config,
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=kv_cache_config,
+    )
+
+
+@pytest.mark.cpu_test
+def test_load_recovery_async_start_load_kv_injects_kv(tmp_path, monkeypatch):
+    """Async loads with attn_metadata=None must still inject KV into layers."""
+    import torch
+
+    from vllm.forward_context import ForwardContext
+
+    connector = _make_load_recovery_connector(tmp_path, monkeypatch, async_load=True)
+    from load_recovery_example_connector import LoadRecoveryExampleConnectorMetadata
+
+    block_size = 16
+
+    # Save KV for two requests (the first load is dropped to simulate failure).
+    src_kv = torch.arange(1, 1 + 4 * 2 * block_size * 4, dtype=torch.float32).reshape(
+        4, 2, block_size, 4
+    )
+    store_meta = LoadRecoveryExampleConnectorMetadata()
+    tokens_a = list(range(10, 10 + block_size + 1))
+    tokens_b = list(range(100, 100 + block_size + 1))
+    store_meta.add_request(
+        tokens_a,
+        [0],
+        block_size,
+        is_store=True,
+        mm_hashes=[],
+        num_hash_lookahead_tokens=0,
+    )
+    store_meta.add_request(
+        tokens_b,
+        [1],
+        block_size,
+        is_store=True,
+        mm_hashes=[],
+        num_hash_lookahead_tokens=0,
+    )
+    connector.bind_connector_metadata(store_meta)
+    connector.save_kv_layer("layer_0", src_kv, attn_metadata={})
+    connector.clear_connector_metadata()
+
+    # Load both requests asynchronously when forward_context.attn_metadata is None.
+    dst_kv = torch.zeros_like(src_kv)
+    layer = torch.nn.Module()
+    layer.kv_cache = dst_kv
+    forward_context = ForwardContext(
+        no_compile_layers={"layer_0": layer},
+        attn_metadata=None,
+        slot_mapping={},
+    )
+
+    load_meta = LoadRecoveryExampleConnectorMetadata()
+    load_meta.add_request(
+        tokens_a + [-1],
+        [2],
+        block_size,
+        is_store=False,
+        mm_hashes=[],
+        num_hash_lookahead_tokens=0,
+    )
+    load_meta.add_request(
+        tokens_b + [-1],
+        [3],
+        block_size,
+        is_store=False,
+        mm_hashes=[],
+        num_hash_lookahead_tokens=0,
+    )
+    connector.bind_connector_metadata(load_meta)
+    connector.start_load_kv(forward_context)
+
+    assert torch.equal(dst_kv[3], src_kv[1])
+
+
+@pytest.mark.cpu_test
+def test_load_recovery_get_block_ids_with_load_errors_returns_set(
+    tmp_path, monkeypatch
+):
+    """get_block_ids_with_load_errors must return an empty set when no load fails."""
+    connector = _make_load_recovery_connector(tmp_path, monkeypatch, async_load=True)
+    from load_recovery_example_connector import LoadRecoveryExampleConnectorMetadata
+
+    assert connector.get_block_ids_with_load_errors() == set()
+
+    connector.bind_connector_metadata(LoadRecoveryExampleConnectorMetadata())
+    assert connector.get_block_ids_with_load_errors() == set()
+
+    connector.clear_connector_metadata()
+    assert connector.get_block_ids_with_load_errors() == set()
+
+
+@pytest.mark.cpu_test
+def test_load_recovery_async_build_connector_meta_preserves_mm_hashes(
+    tmp_path, monkeypatch
+):
+    """Async build_connector_meta must forward mm_features identifiers as mm_hashes."""
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import Request
+
+    connector = _make_load_recovery_connector(tmp_path, monkeypatch, async_load=True)
+    request = Request(
+        request_id="req-mm-1",
+        prompt_token_ids=list(range(17)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="img-hash-123",
+                mm_position=PlaceholderRange(offset=0, length=1),
+            )
+        ],
+    )
+    blocks = KVCacheBlocks(([KVCacheBlock(0)],))
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+    meta = connector.build_connector_meta(SchedulerOutput.make_empty())
+
+    assert len(meta.requests) == 1
+    assert meta.requests[0].mm_hashes == ["img-hash-123"]

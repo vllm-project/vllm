@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E501
 import logging
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -50,7 +51,7 @@ class LoadRecoveryExampleConnector(ExampleConnector):
         self._async_load = vllm_config.kv_transfer_config.get_from_extra_config(
             "async_load", False
         )
-        self._invalid_block_ids: set = None
+        self._invalid_block_ids: set[int] = set()
         self._seen_requests: set = set()
         self._req_to_block_ids: dict[str, list[int]] = dict()
 
@@ -79,13 +80,13 @@ class LoadRecoveryExampleConnector(ExampleConnector):
         super().bind_connector_metadata(connector_metadata)
 
     def clear_connector_metadata(self) -> None:
-        self._invalid_block_ids = None
+        self._invalid_block_ids = set()
         super().clear_connector_metadata()
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs) -> None:
         if self._async_load and forward_context.attn_metadata is None:
-            # Bypass  sanity check in super().start_load_kv
-            forward_context.attn_metadata = "None"
+            # Bypass sanity check in super().start_load_kv
+            forward_context.attn_metadata = defaultdict(lambda: None)
 
         super().start_load_kv(forward_context, **kwargs)
 
@@ -101,7 +102,7 @@ class LoadRecoveryExampleConnector(ExampleConnector):
         return None, None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        return self._invalid_block_ids
+        return self._invalid_block_ids or set()
 
     def get_num_new_matched_tokens(
         self,
@@ -141,11 +142,11 @@ class LoadRecoveryExampleConnector(ExampleConnector):
             if self._requests_need_load:
                 for req_id, request in self._requests_need_load.items():
                     meta.add_request(
-                        token_ids=request.prompt_token_ids,
+                        token_ids=request.prompt_token_ids or [],
                         block_ids=self._req_to_block_ids[req_id],
                         block_size=self._block_size,
                         is_store=False,
-                        mm_hashes=[],
+                        mm_hashes=[f.identifier for f in request.mm_features],
                         num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
                     )
                 # Clear state
