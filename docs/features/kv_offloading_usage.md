@@ -129,17 +129,19 @@ while the offloading workers are not ready yet is dropped. Valid hints dropped
 by a bound or declined during planning are counted as `ignored`. The `applied`
 outcome is counted where a tiering manager accepts the hand-over.
 
-Promoted chunks remain evictable after the hint job settles; a prefetch does
-not pin them for the request. A `cpu.retain` action carried by the request is
-granted only when that request finishes, so it does not protect chunks during
-the lead time. Only an already-live `cpu.retain` lease moves them to the back
-of the eviction order under the built-in LRU and ARC policies; retention is
-best-effort. The
+For the eviction order, a committed hint counts as an access to its chunks, both
+the promoted ones and the ones already in the CPU tier. They remain evictable
+after the hint job settles; a prefetch does not pin them for the request. A
+`cpu.retain` action carried by the request is granted only when that request
+finishes, so it does not protect chunks during the lead time. Only an
+already-live `cpu.retain` lease makes the built-in LRU and ARC policies evict
+them after all unretained chunks; retention is best-effort. The
 `vllm:kv_offload_cpu_chunk_lifetime_seconds{reason="eviction"}` metric is a
-useful lower-tail reference: compare its 5th percentile with the lead time and
-validate the hit rate on the target workload. Sample it over your busiest hours
-before enabling hints. The right value is workload-dependent: a hint sent too
-far ahead can be evicted before its request arrives and then be read twice.
+useful lower-tail reference: keep the lead time well below its 5th percentile
+and validate the hit rate on the target workload. Sample it over your busiest
+hours before enabling hints. The right value is workload-dependent: chunks
+promoted too far ahead can be evicted before the request arrives and then be
+read twice.
 
 !!! warning
     Prefetch hints are experimental and subject to change.
