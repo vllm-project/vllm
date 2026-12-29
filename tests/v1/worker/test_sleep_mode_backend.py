@@ -125,3 +125,68 @@ class DummyBackend(SleepModeBackend):
 
     def resume(self, tags: list[str] | None = None) -> None:
         pass
+
+
+def test_platform_graph_pool_offload(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.compilation import cudagraph_pool
+    from vllm.config import CUDAGraphMode, VllmConfig
+    from vllm.device_allocator.cumem import CuMemAllocator
+    from vllm.platforms import current_platform
+
+    created = []
+
+    class DeviceAllocator(CuMemAllocator):
+        def _create_graph_pool(self):
+            pool = SimpleNamespace(id=(1, 2))
+            created.append(pool)
+            return pool, object()
+
+    allocator = DeviceAllocator()
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+    assert not current_platform.is_sleep_mode_graph_offload_available()
+
+    monkeypatch.setattr(
+        current_platform, "is_sleep_mode_graph_offload_available", lambda: True
+    )
+    monkeypatch.setattr(
+        current_platform, "get_mem_allocator_instance", lambda: allocator
+    )
+
+    config = object.__new__(VllmConfig)
+    config.model_config = SimpleNamespace(
+        enable_sleep_mode=True,
+        sleep_mode_offload_cudagraph=True,
+        sleep_mode_backend="cumem",
+    )
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+    assert config.use_cumem_cudagraph_pool
+    config.model_config.sleep_mode_backend = "other"
+    assert not config.use_cumem_cudagraph_pool
+    config.model_config.sleep_mode_backend = "cumem"
+
+    selected: list[tuple[int, int]] = []
+    monkeypatch.setattr(cudagraph_pool, "set_graph_pool_id", selected.append)
+    default = (3, 4)
+
+    with (
+        cudagraph_pool.capture_outside_cumem_pool(),
+        cudagraph_pool.capture_pool(default, config) as pool,
+    ):
+        assert pool == default
+
+    with (
+        pytest.raises(RuntimeError, match="capture failed"),
+        cudagraph_pool.capture_pool(default, config) as pool,
+    ):
+        assert pool == (1, 2)
+        assert allocator.current_tag == "cudagraph"
+        raise RuntimeError("capture failed")
+    assert allocator.current_tag == allocator.default_tag
+
+    with cudagraph_pool.capture_pool(default, config) as pool:
+        assert pool == (1, 2)
+    assert len(created) == 1
+    assert selected == [default, (1, 2), (1, 2)]
+    assert CuMemBackend()._get_allocator() is allocator
