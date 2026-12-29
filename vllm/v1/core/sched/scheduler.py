@@ -18,6 +18,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
     ECConnectorRole,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -242,7 +243,7 @@ class Scheduler(SchedulerInterface):
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
 
         self.block_size = block_size
-        self.dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_world_size = vllm_config.parallel_config.max_dcp_size
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
@@ -347,6 +348,9 @@ class Scheduler(SchedulerInterface):
         if self.ec_connector is not None and not self.is_encoder_decoder:
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds
+            )
+            self.ec_connector.bind_encoder_cache_reservation(
+                self.encoder_cache_manager.reserve_loads
             )
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
@@ -2389,6 +2393,7 @@ class Scheduler(SchedulerInterface):
         publication_inputs: list[int] | None = None,
         new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+        blocked_inputs: list[int] = []
         with self.encoder_cache_manager.plan_evictions() as evictions:
             inputs = self._try_schedule_encoder_inputs(
                 request,
@@ -2399,7 +2404,15 @@ class Scheduler(SchedulerInterface):
                 pending_evictions=evictions,
                 publication_inputs=publication_inputs,
                 new_cache_hits=new_cache_hits,
+                blocked_inputs=blocked_inputs,
             )
+        if (
+            self.ec_connector is not None
+            and not self.ec_connector.prepare_encoder_inputs(
+                request, inputs[0], blocked_inputs[0] if blocked_inputs else None
+            )
+        ):
+            return [], 0, encoder_compute_budget, [], [], []
         return (*inputs, evictions)
 
     def _try_schedule_encoder_inputs(
@@ -2413,6 +2426,7 @@ class Scheduler(SchedulerInterface):
         pending_evictions: list[tuple[str, int]] | None = None,
         publication_inputs: list[int] | None = None,
         new_cache_hits: list[int] | None = None,
+        blocked_inputs: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2540,7 +2554,9 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 cached_num_encoder_embeds = (
-                    self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
+                    self.encoder_cache_manager.get_cached_num_encoder_embeds(
+                        request, i, include_pending=True
+                    )
                 )
                 if cached_num_encoder_embeds is not None and (
                     self._reject_on_encoder_cache_embed_mismatch(
@@ -2593,25 +2609,28 @@ class Scheduler(SchedulerInterface):
 
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
-            needs_readmission = (
+            defer = (
                 i in cached_inputs
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
-            load_from_connector = (
-                not needs_readmission
-                and self.ec_connector is not None
-                and self.ec_connector.has_cache_item(item_identifier)
-            )
+            load_from_connector = False
+            if self.ec_connector is not None and not defer:
+                result = self.ec_connector.lookup_cache_item(item_identifier)
+                load_from_connector = result is ECLookupResult.HIT
+                defer = result is ECLookupResult.HIT_PENDING
+
             # External loads need cache space but consume no encoder compute.
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
-                # The encoder cache is full or the encoder budget is exhausted.
+                # The input is pending or there is insufficient cache or compute.
+                if blocked_inputs is not None:
+                    blocked_inputs.append(i)
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.

@@ -109,16 +109,18 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
                 )
             )
 
-    # TieringOffloadingSpec and FSOffloadingSpec only allow on_compute.
-    with pytest.raises(ValueError, match="Invalid store_trigger"):
-        TieringOffloadingSpec(
-            make_offloading_config(
-                spec_name="TieringOffloadingSpec",
-                cpu_bytes_to_use=1024 * 1024,
-                extra_config={"store_trigger": "on_preemption"},
-            )
+    # TieringOffloadingSpec also allows on_preemption.
+    tiering_spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1024 * 1024,
+            extra_config={"store_trigger": "on_preemption"},
         )
+    )
+    assert tiering_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert tiering_spec.offload_prompt_only is False
 
+    # FSOffloadingSpec still only allows on_compute.
     with pytest.raises(ValueError, match="Invalid store_trigger"):
         FSOffloadingSpec(
             make_offloading_config(
@@ -473,7 +475,9 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
             ),
         ),
     )
-    assert all(cpu_manager.lookup(k, req2_ctx).name == "HIT" for k in keys_stored)
+    assert all(
+        result.name == "HIT" for result in cpu_manager.lookup(keys_stored, req2_ctx)
+    )
     runner.scheduler.finish_requests([req0_id, req1_id], RequestStatus.FINISHED_ABORTED)
     assert runner.scheduler.reset_prefix_cache()
     resume_out = runner.scheduler.schedule()
@@ -1044,8 +1048,10 @@ def test_preemption_split_partial_failure_cleans_up_fences(request_runner):
         failed_jobs={bg_id},
     )
     assert not conn._block_id_to_pending_jobs
-    assert manager.lookup(keys[3], req1_ctx) is LookupResult.HIT
-    assert all(manager.lookup(k, req1_ctx) is LookupResult.MISS for k in keys[:3])
+    assert manager.lookup([keys[3]], req1_ctx) == [LookupResult.HIT]
+    assert all(
+        result is LookupResult.MISS for result in manager.lookup(keys[:3], req1_ctx)
+    )
 
 
 def test_preemption_unsupported_split_falls_back_to_whole_job(
