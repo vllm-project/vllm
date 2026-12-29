@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     KV_TRANSFER_PARAMS_KEY,
     KVChecksumPayload,
     KVChecksumScheduler,
+    _chunk_sums,
     _Pending,
     _Unverified,
 )
@@ -547,6 +548,86 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
         _Unverified, match="producer checksums do not cover all loaded blocks"
     ):
         sched._compare_group(pending, expected, 0, skipped=False)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("sent_value", "expected_bad"),
+    [(33, []), (99, [0, 1])],
+    ids=["match", "mismatch"],
+)
+def test_compare_group_handles_huge_producer_block_size(sent_value, expected_bad):
+    """A producer payload advertising a huge block_size must not trigger an
+    unbounded np.pad allocation in _chunk_sums or an O(blocks_per_chunk)
+    mismatch scan in _compare_group."""
+    sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
+    huge_block_size = BLOCK_SIZE * (1 << 50)
+    num_tokens = BLOCK_SIZE + 3
+    group_checksum = KVChecksumGroup(
+        start=0,
+        replica_keys=[(1, 0)],
+        values=np.array([[11], [22]], dtype=np.uint64),
+    )
+    record = KVChecksumRecord(
+        rank=(0, 0, 0),
+        fingerprints={0: 999},
+        skipped_groups=frozenset(),
+        checksums={"req": {0: group_checksum}},
+    )
+    payload = KVChecksumPayload(
+        tp_size=1,
+        num_tokens=num_tokens,
+        groups={
+            0: (
+                999,
+                huge_block_size,
+                0,
+                np.array([sent_value], dtype=np.uint64),
+            )
+        },
+    )
+    expected = KVChecksumPayload.from_bytes(payload.to_bytes())
+    pending = _Pending(
+        blocks=KVChecksumBlocks(num_tokens=num_tokens, groups={0: (0, [1, 2])}),
+        expected=expected,
+        reports={record.rank: ({0: group_checksum}, record)},
+    )
+    assert sched._compare_group(pending, expected, 0, skipped=False) == expected_bad
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("values", "start", "block_size", "chunk_size", "num_tokens", "expected"),
+    [
+        # Empty input.
+        ([], 0, 4, 16, 0, (0, [])),
+        # Partial tail past end of tokens is summed without padding.
+        ([10, 20, 30, 40, 50], 0, 4, 16, 18, (0, [100, 50])),
+        # Partial tail before end of tokens is excluded.
+        ([10, 20, 30, 40, 50], 0, 4, 16, 25, (0, [100])),
+        # Leading unaligned blocks are skipped; trailing partial chunk included.
+        ([1, 2, 3, 4, 5], 2, 4, 16, 28, (1, [12])),
+        # Offset past len(values) returns empty without padding or reshaping.
+        ([7], 1, 4, 4 * (1 << 50), 8, (1, [])),
+        # No complete chunk and no padding needed. Avoid reshaping
+        # an empty array with an excessively large dimension.
+        ([7], 0, 4, 4 * (1 << 60), 16, (0, [])),
+        # Huge chunk_size with partial tail allocates O(len(values)).
+        ([11, 22], 0, 4, 4 * (1 << 50), 7, (0, [33])),
+        # uint64 modular wraparound across blocks in a chunk and in a tail.
+        ([(1 << 64) - 1, 5, (1 << 64) - 2, 3], 0, 4, 8, 16, (0, [4, 1])),
+        ([(1 << 64) - 1, 5], 0, 4, 16, 8, (0, [4])),
+    ],
+)
+def test_chunk_sums_edge_cases(
+    values, start, block_size, chunk_size, num_tokens, expected
+):
+    first, sums = _chunk_sums(
+        np.array(values, dtype=np.uint64), start, block_size, chunk_size, num_tokens
+    )
+    assert first == expected[0]
+    assert sums.dtype == np.uint64
+    np.testing.assert_array_equal(sums, np.array(expected[1], dtype=np.uint64))
 
 
 @pytest.mark.cpu_test
