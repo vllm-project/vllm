@@ -5690,7 +5690,7 @@ def test_counterfactual_monotonicity_periodic_b1_guard_bank_cold_and_dp_reset():
 
         # 3. Pre-refit probe round is skipped by pairing.
         d0_before = mgr._paired_d0_cnt[0]
-        mgr._unrefitted_probe_rounds.add(21)
+        mgr._unrefitted_probe_rounds_by_bank[0].add(21)
         mgr._update_paired_counterfactual_stats(
             np.array([0], dtype=np.intp),
             t92,
@@ -5803,61 +5803,125 @@ def test_counterfactual_monotonicity_periodic_b1_guard_bank_cold_and_dp_reset():
         assert len(seen_disp) == 1
         assert seen_disp[0].tolist() == [False, False, True, True]
 
-        # 6. on_dp_reconfigured clears observed masks AND all 4 EMA seqs so
-        #    post-resize snapshots (starting at seq=1) fold cleanly, ambiguous
-        #    bank_obs_counts=None credits neither bank, unrefitted hold step is
-        #    tagged when probe grading is skipped, and normalized M1 round-trips
-        #    [0.4, 0.2] cleanly without collapsing col 1 to 0.
+        # 6. Coordinate-wise elementwise monotonicity, distinct 3-col projection,
+        #    per-bank refit gating on ambiguous G=1 probes, idle DP SKIP reset,
+        #    and on_dp_reconfigured clearing both observed masks and 4 EMA seqs.
+        # 6a. Exact elementwise monotonicity: increasing every TREE entry must
+        #     strictly increase projected CHAIN yield (no root-ratio inversion).
+        t_pair = np.array([[0.9, 0.8, 0.4]], dtype=np.float32)
+        c_pair = np.array([[0.9, 0.4, 0.2]], dtype=np.float32)
+        with _make_cpu_av_manager(
+            max_num_reqs=4,
+            max_num_batched_tokens=64,
+            num_speculative_steps=3,
+            chain_num_drafts=3,
+        ) as m_mono:
+            m_mono._update_paired_counterfactual_stats(
+                np.array([0], dtype=np.intp),
+                t_pair,
+                np.array([True]),
+                np.array([10], dtype=np.int64),
+                1,
+                c_pair,
+                np.array([True]),
+                np.array([11], dtype=np.int64),
+                1,
+            )
+            r1 = m_mono._estimate_paired_counterfactual(
+                np.array([0], dtype=np.intp),
+                np.array([[0.4, 0.35, 0.1]], dtype=np.float32),
+                3,
+                to_tree=False,
+            )
+            r2 = m_mono._estimate_paired_counterfactual(
+                np.array([0], dtype=np.intp),
+                np.array([[0.45, 0.36, 0.11]], dtype=np.float32),
+                3,
+                to_tree=False,
+            )
+            assert r1 is not None and r2 is not None
+            assert float(r2[0].sum()) > float(r1[0].sum())
+            assert np.all(r2[0] >= r1[0] - 1e-6)
+            # Distinct 3-column projections do not collapse to identical rows.
+            p15 = m_mono._estimate_paired_counterfactual(
+                np.array([0], dtype=np.intp),
+                np.array([[0.4, 0.2, 0.15]], dtype=np.float32),
+                3,
+                to_tree=True,
+            )
+            p10 = m_mono._estimate_paired_counterfactual(
+                np.array([0], dtype=np.intp),
+                np.array([[0.4, 0.2, 0.10]], dtype=np.float32),
+                3,
+                to_tree=True,
+            )
+            assert p15 is not None and p10 is not None
+            assert float(p15[0, 2]) > float(p10[0, 2]) + 1e-3
+
         low_in = np.array([[0.4, 0.2], [0.4, 0.15]], dtype=np.float32)
-        u_hi = np.array([0.0, 0.5, 0.3], dtype=np.float64)
+        b_hi = np.array([0.0, 0.3, 0.3], dtype=np.float64)
         low_t = estimate_counterfactual_survival(
-            low_in, 3, to_tree=True, d0=0.0, beta=u_hi, overlap_width=2
+            low_in, 3, to_tree=True, d0=0.0, beta=b_hi, overlap_width=2
         )
         low_rt = estimate_counterfactual_survival(
-            low_t, 2, to_tree=False, d0=0.0, beta=u_hi, overlap_width=2
+            low_t, 2, to_tree=False, d0=0.0, beta=b_hi, overlap_width=2
         )
         assert np.allclose(low_rt, low_in, atol=1e-5)
 
+        # 6b. Ambiguous mixed admission (bank_obs_counts=None) credits neither
+        #     bank AND retains per-bank awaiting-refit flags.
         mgr._tree_graded_banks = [False, False]
-        mgr.record_mode_graded(VerifyLayout.TREE, bank_obs_counts=None)
+        mgr._probe_awaiting_refit_banks = [ProposalMode.CHAIN, ProposalMode.CHAIN]
+        mgr.record_mode_graded(
+            VerifyLayout.ORDINARY_CHAIN, bank_obs_counts=None, is_probe_verify=True
+        )
         assert mgr._tree_graded_banks == [False, False]
+        assert mgr._probe_awaiting_refit_banks == [
+            ProposalMode.CHAIN,
+            ProposalMode.CHAIN,
+        ]
 
-        # Probe hold step without grading stays tagged as unrefitted.
-        mgr._probe_awaiting_refit_mode = ProposalMode.CHAIN
-        mgr._unrefitted_probe_rounds.clear()
+        # 6c. Probe hold step without grading stays tagged per bank; grading
+        #     only bank 0 releases bank 0 while keeping bank 1 unrefitted.
+        mgr._unrefitted_probe_rounds_by_bank = [set(), set()]
         mgr._draft_step_seq = 50
         dummy_batch = SimpleNamespace(idx_mapping_np=np.array([0], dtype=np.intp))
         mgr.record_confidences = lambda *a, **kw: None  # type: ignore[method-assign]
-        mgr.record_proposal_step(
-            dummy_batch,
-            7,
+        mgr.on_drafts_proposed(
             confidence_probs=torch.zeros((1, 7)),
+            input_batch=dummy_batch,
+            num_spec_tokens=7,
             proposal_mode=ProposalMode.CHAIN,
             producer_round=100,
         )
-        assert 51 in mgr._unrefitted_probe_rounds
-        # Hold step with grading skipped -> round 52 is STILL tagged unrefitted!
-        mgr.record_proposal_step(
-            dummy_batch,
-            7,
+        assert 51 in mgr._unrefitted_probe_rounds_by_bank[0]
+        assert 51 in mgr._unrefitted_probe_rounds_by_bank[1]
+        mgr.on_drafts_proposed(
             confidence_probs=torch.zeros((1, 7)),
+            input_batch=dummy_batch,
+            num_spec_tokens=7,
             proposal_mode=ProposalMode.CHAIN,
             producer_round=101,
         )
-        assert 52 in mgr._unrefitted_probe_rounds
-        # Once probe verify grades CHAIN, next draft is NOT tagged unrefitted.
+        assert 52 in mgr._unrefitted_probe_rounds_by_bank[0]
+        assert 52 in mgr._unrefitted_probe_rounds_by_bank[1]
+        # Grading bank 0 only clears bank 0, keeping bank 1 protected.
         mgr.record_mode_graded(
             VerifyLayout.ORDINARY_CHAIN, bank_obs_counts=(1, 0), is_probe_verify=True
         )
-        assert mgr._probe_awaiting_refit_mode is None
-        mgr.record_proposal_step(
-            dummy_batch,
-            7,
+        assert mgr._probe_awaiting_refit_banks == [None, ProposalMode.CHAIN]
+        mgr.on_drafts_proposed(
             confidence_probs=torch.zeros((1, 7)),
+            input_batch=dummy_batch,
+            num_spec_tokens=7,
             proposal_mode=ProposalMode.CHAIN,
             producer_round=102,
         )
-        assert 53 not in mgr._unrefitted_probe_rounds
+        assert 53 not in mgr._unrefitted_probe_rounds_by_bank[0]
+        assert 53 in mgr._unrefitted_probe_rounds_by_bank[1]
+        # Idle DP SKIP clears any lingering awaiting-refit flags.
+        mgr.on_dp_idle_round_completed(ProposalMode.SKIP, 103)
+        assert mgr._probe_awaiting_refit_banks == [None, None]
 
         mgr._gpu_confidence_observed[0] = True
         mgr._stale_observed[0][0] = True

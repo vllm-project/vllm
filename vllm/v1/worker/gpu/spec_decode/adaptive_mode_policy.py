@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, NotRequired, TypedDict
 
@@ -21,10 +22,11 @@ from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 
 _RATE_EPS = 1e-6
 _CF_PROB_EPS = 1e-4
+_CF_HAZARD_EPS = 1e-3
 _CF_LOGIT_CLAMP = 20.0
-_CF_ENV_CLAMP = 0.95
 _CF_D0_PRIOR = 8.0
-_CF_PRIOR_DEN = 0.05
+_CF_HAZARD_PRIOR = 0.1
+_CF_LOG_GAMMA_CLAMP = math.log(4.0)
 
 
 class AVProbeBatch(TypedDict):
@@ -116,12 +118,13 @@ def estimate_counterfactual_survival(
 ) -> np.ndarray:
     """Estimate inactive-mode survival from live active-mode rows (`B >= 1`).
 
-    Strictly monotone in `obs_surv` with exact analytic round-trip on
-    root-normalized overlap columns `q_j = S[j] / S[0] in [0, 1]` and bounded
-    root-scaled tail columns:
+    Coordinate-wise strictly monotone bijection on `[0, 1]` for overlap columns
+    with bounded root-scaled tail columns (preserving elementwise monotonicity
+    in both directions, exact boundaries `0 -> 0` and `1 -> 1`, and exact
+    analytic inverse on unclipped overlap columns):
       - col `0`: `logit(S_T[0]) = logit(S_C[0]) - d0`
-      - overlap `1 <= j < k_ov`: `q_T[j] = q_C[j] + u_j * (1 - q_C[j])`
-        (`u_j >= 0`), `q_C[j] * (1 + u_j)` (`u_j < 0`), `S_T[j] = S_T[0] * q_T[j]`
+      - overlap `1 <= j < k_ov`: `S_T[j] = S_C[j] ^ exp(-beta_j)` (`to_tree`),
+        `S_C[j] = S_T[j] ^ exp(+beta_j)` (`to_chain`), `|beta_j| <= ln(4)`
       - tail `j >= k_ov` (`to_tree=True`): `S_T[j] = S_T[0] * r_j`, `r_j in [0, 1]`
     """
     num_rows = obs_surv.shape[0]
@@ -148,34 +151,18 @@ def estimate_counterfactual_survival(
             else min(obs_surv.shape[1], max(1, int(overlap_width)))
         )
         ov_end = min(target_width, ov_cap)
-        src0_safe = np.maximum(src0, _CF_PROB_EPS)
         if ov_end > 1:
-            u_slice = np.zeros(ov_end - 1, dtype=np.float64)
+            log_g = np.zeros(ov_end - 1, dtype=np.float64)
             u_end = min(b_len, ov_end)
             if u_end > 1:
-                u_slice[: u_end - 1] = np.clip(
-                    beta[1:u_end], -_CF_ENV_CLAMP, _CF_ENV_CLAMP
+                log_g[: u_end - 1] = np.clip(
+                    beta[1:u_end], -_CF_LOG_GAMMA_CLAMP, _CF_LOG_GAMMA_CLAMP
                 )
-            q_ov = np.clip(
-                obs_surv[:, 1:ov_end].astype(np.float64, copy=False)
-                / src0_safe[:, None],
-                0.0,
-                1.0,
-            )
-            if to_tree:
-                q_vals = np.where(
-                    u_slice[None, :] >= 0.0,
-                    q_ov + u_slice[None, :] * (1.0 - q_ov),
-                    q_ov * (1.0 + u_slice[None, :]),
-                )
-            else:
-                q_vals = np.where(
-                    u_slice[None, :] >= 0.0,
-                    (q_ov - u_slice[None, :])
-                    / np.maximum(1.0 - u_slice[None, :], _CF_PROB_EPS),
-                    q_ov / np.maximum(1.0 + u_slice[None, :], _CF_PROB_EPS),
-                )
-            out[:, 1:ov_end] = dst0[:, None] * np.clip(q_vals, 0.0, 1.0)
+            exp_pow = np.exp(-log_g) if to_tree else np.exp(log_g)
+            src_ov = obs_surv[:, 1:ov_end].astype(np.float64, copy=False)
+            pos_ov = src_ov > 0.0
+            x_clip = np.clip(src_ov, _CF_PROB_EPS, 1.0 - _CF_PROB_EPS)
+            out[:, 1:ov_end] = np.where(pos_ov, np.power(x_clip, exp_pow[None, :]), 0.0)
         if to_tree and target_width > ov_end:
             tail_start = (
                 ov_end if overlap_width is None else max(ov_end, int(overlap_width))
@@ -185,8 +172,7 @@ def estimate_counterfactual_survival(
                 out[:, tail_start:b_len] = dst0[:, None] * r_slice[None, :]
             if ov_end < tail_start and ov_end < b_len:
                 mid_end = min(tail_start, b_len)
-                u_mid = np.clip(beta[ov_end:mid_end], 0.0, _CF_ENV_CLAMP)
-                out[:, ov_end:mid_end] = dst0[:, None] * u_mid[None, :]
+                out[:, ov_end:mid_end] = out[:, ov_end - 1 : ov_end]
     np.clip(out, 0.0, 1.0, out=out)
     out = np.minimum.accumulate(out, axis=1)
     return out.astype(np.float32, copy=False)

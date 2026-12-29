@@ -29,8 +29,9 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
     _CF_D0_PRIOR,
-    _CF_ENV_CLAMP,
-    _CF_PRIOR_DEN,
+    _CF_HAZARD_EPS,
+    _CF_HAZARD_PRIOR,
+    _CF_LOG_GAMMA_CLAMP,
     _CF_PROB_EPS,
     AsyncChainConfidenceRing,
     AVProbeBatch,
@@ -512,12 +513,12 @@ class AdaptiveVerificationManager:
         self._verify_probe_pending = False
         self._pending_probe_mode: ProposalMode | None = None
         self._pending_probe_round: int = 0
-        self._probe_awaiting_refit_mode: ProposalMode | None = None
+        self._probe_awaiting_refit_banks: list[ProposalMode | None] = [None, None]
         self._tree_graded_banks: list[bool] = [False, False]
         self._chain_graded_banks: list[bool] = [False, False]
         self._bank_cold_probed_mask: list[int] = [0, 0]
         self._last_forecast_active_banks: tuple[int, ...] = ()
-        self._unrefitted_probe_rounds: set[int] = set()
+        self._unrefitted_probe_rounds_by_bank: list[set[int]] = [set(), set()]
         self._last_completed_stale_seq = 0
         self._last_completed_stale_conf: np.ndarray | None = None
         self._last_completed_stale_obs: np.ndarray | None = None
@@ -645,18 +646,23 @@ class AdaptiveVerificationManager:
             graded_mode = ProposalMode.CHAIN
         else:
             return
-        if is_probe_verify and self._probe_awaiting_refit_mode == graded_mode:
-            self._probe_awaiting_refit_mode = None
         if bank_obs_counts is None:
-            # Ambiguous mixed-temperature admission: do not credit either bank.
+            # Ambiguous mixed-temperature admission: neither bank is proven
+            # graded, so credit neither bank and retain awaiting-refit flags.
             return
         if bank_obs_counts == _UNSPECIFIED_BANK_COUNTS:
             banks[0] = True
+            if is_probe_verify and self._probe_awaiting_refit_banks[0] == graded_mode:
+                self._probe_awaiting_refit_banks[0] = None
             return
-        if bank_obs_counts[0] > 0:
-            banks[0] = True
-        if bank_obs_counts[1] > 0:
-            banks[1] = True
+        for b in (0, 1):
+            if bank_obs_counts[b] > 0:
+                banks[b] = True
+                if (
+                    is_probe_verify
+                    and self._probe_awaiting_refit_banks[b] == graded_mode
+                ):
+                    self._probe_awaiting_refit_banks[b] = None
 
     @property
     def mode_policy_state(self) -> ModePolicyState:
@@ -706,12 +712,12 @@ class AdaptiveVerificationManager:
         self._verify_probe_pending = False
         self._pending_probe_mode = None
         self._pending_probe_round = 0
-        self._probe_awaiting_refit_mode = None
+        self._probe_awaiting_refit_banks = [None, None]
         self._tree_graded_banks = [False, False]
         self._chain_graded_banks = [False, False]
         self._bank_cold_probed_mask = [0, 0]
         self._last_forecast_active_banks = ()
-        self._unrefitted_probe_rounds.clear()
+        self._unrefitted_probe_rounds_by_bank = [set(), set()]
         self._mean_survival_ema_seq = 0
         self._mean_survival_ema_stoch_seq = 0
         self._chain_mean_survival_ema_seq = 0
@@ -2620,7 +2626,10 @@ class AdaptiveVerificationManager:
                 }
 
     def _is_adjacent_without_skip(
-        self, src_rnd: np.ndarray, dst_rnd: np.ndarray
+        self,
+        src_rnd: np.ndarray,
+        dst_rnd: np.ndarray,
+        slots: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return rows within 1 draft step with no SKIP gap or unrefitted probe."""
         adj = (src_rnd >= 0) & (dst_rnd >= 0) & (np.abs(src_rnd - dst_rnd) <= 1)
@@ -2629,11 +2638,27 @@ class AdaptiveVerificationManager:
             pair_min = np.minimum(src_rnd, dst_rnd)
             fenced = np.isin(pair_min, list(self._skip_fence_rounds))
             adj = adj & ~(diff_step & fenced)
-        if self._unrefitted_probe_rounds and bool(np.any(adj)):
-            unrefit_list = list(self._unrefitted_probe_rounds)
-            adj = (
-                adj & ~np.isin(src_rnd, unrefit_list) & ~np.isin(dst_rnd, unrefit_list)
-            )
+        if any(self._unrefitted_probe_rounds_by_bank) and bool(np.any(adj)):
+            stoch_mask = self._slot_temp_banks(slots) if slots is not None else None
+            if stoch_mask is None:
+                all_unrefit = list(
+                    self._unrefitted_probe_rounds_by_bank[0]
+                    | self._unrefitted_probe_rounds_by_bank[1]
+                )
+                adj = (
+                    adj
+                    & ~np.isin(src_rnd, all_unrefit)
+                    & ~np.isin(dst_rnd, all_unrefit)
+                )
+            else:
+                for bank, sel_b in ((0, ~stoch_mask), (1, stoch_mask)):
+                    rounds_b = self._unrefitted_probe_rounds_by_bank[bank]
+                    if rounds_b and bool(np.any(adj & sel_b)):
+                        ulist = list(rounds_b)
+                        bad_b = sel_b & (
+                            np.isin(src_rnd, ulist) | np.isin(dst_rnd, ulist)
+                        )
+                        adj = adj & ~bad_b
         return adj
 
     def _transfer_dispersion_per_bank(
@@ -2717,13 +2742,26 @@ class AdaptiveVerificationManager:
             & (np.abs(tree_round - chain_round) <= 1)
             & (pair_min > self._paired_last_pair_round)
         )
-        if self._unrefitted_probe_rounds and bool(np.any(both)):
-            unrefit_list = list(self._unrefitted_probe_rounds)
-            both = (
-                both
-                & ~np.isin(tree_round, unrefit_list)
-                & ~np.isin(chain_round, unrefit_list)
-            )
+        stoch_mask = self._slot_temp_banks(slots)
+        if any(self._unrefitted_probe_rounds_by_bank) and bool(np.any(both)):
+            if stoch_mask is None:
+                rounds_0 = self._unrefitted_probe_rounds_by_bank[0]
+                if rounds_0:
+                    ulist = list(rounds_0)
+                    both = (
+                        both
+                        & ~np.isin(tree_round, ulist)
+                        & ~np.isin(chain_round, ulist)
+                    )
+            else:
+                for bank, sel_b in ((0, ~stoch_mask), (1, stoch_mask)):
+                    rounds_b = self._unrefitted_probe_rounds_by_bank[bank]
+                    if rounds_b and bool(np.any(both & sel_b)):
+                        ulist = list(rounds_b)
+                        bad_b = sel_b & (
+                            np.isin(tree_round, ulist) | np.isin(chain_round, ulist)
+                        )
+                        both = both & ~bad_b
         if not np.any(both):
             return
         self._paired_last_seqs = (tree_seq, chain_seq)
@@ -2739,7 +2777,6 @@ class AdaptiveVerificationManager:
             else np.full(len(slots), k_t_in, dtype=np.int32)
         )
         col_idx = np.arange(full_k_t)[None, :]
-        stoch_mask = self._slot_temp_banks(slots)
         for bank in (0, 1):
             if stoch_mask is None:
                 if bank == 1:
@@ -2772,19 +2809,18 @@ class AdaptiveVerificationManager:
             den_add = np.zeros(full_k_t, dtype=np.float64)
             col_counts = np.zeros(full_k_t, dtype=np.float64)
             overlap_w = min(k_c, full_k_t)
-            pos_root = (t_rows[:, 0] > 0.0) & (c_rows[:, 0] > 0.0)
-            t0_safe = np.maximum(t_rows[:, 0], _CF_PROB_EPS)
-            c0_safe = np.maximum(c_rows[:, 0], _CF_PROB_EPS)
             if overlap_w > 1:
-                valid_ov = valid_t[:, 1:overlap_w] & pos_root[:, None]
-                qt_ov = np.clip(t_rows[:, 1:overlap_w] / t0_safe[:, None], 0.0, 1.0)
-                qc_ov = np.clip(c_rows[:, 1:overlap_w] / c0_safe[:, None], 0.0, 1.0)
-                diff_ov = np.where(valid_ov, qt_ov - qc_ov, 0.0)
-                gap_ov = np.where(diff_ov >= 0.0, 1.0 - qc_ov, qc_ov)
-                num_add[1:overlap_w] = diff_ov.sum(axis=0)
-                den_add[1:overlap_w] = np.where(valid_ov, gap_ov, 0.0).sum(axis=0)
+                t_ov = t_rows[:, 1:overlap_w]
+                c_ov = c_rows[:, 1:overlap_w]
+                valid_ov = valid_t[:, 1:overlap_w] & (t_ov > 0.0) & (c_ov > 0.0)
+                h_t = -np.log(np.clip(t_ov, _CF_HAZARD_EPS, 1.0 - _CF_HAZARD_EPS))
+                h_c = -np.log(np.clip(c_ov, _CF_HAZARD_EPS, 1.0 - _CF_HAZARD_EPS))
+                num_add[1:overlap_w] = np.where(valid_ov, h_t, 0.0).sum(axis=0)
+                den_add[1:overlap_w] = np.where(valid_ov, h_c, 0.0).sum(axis=0)
                 col_counts[1:overlap_w] = valid_ov.sum(axis=0).astype(np.float64)
             if full_k_t > overlap_w:
+                pos_root = (t_rows[:, 0] > 0.0) & (c_rows[:, 0] > 0.0)
+                t0_safe = np.maximum(t_rows[:, 0], _CF_PROB_EPS)
                 valid_tail = valid_t[:, overlap_w:] & pos_root[:, None]
                 qt_tail = np.clip(t_rows[:, overlap_w:] / t0_safe[:, None], 0.0, 1.0)
                 num_add[overlap_w:] = np.where(valid_tail, qt_tail, 0.0).sum(axis=0)
@@ -2819,7 +2855,7 @@ class AdaptiveVerificationManager:
         """Apply strictly bank-isolated paired counterfactual transfer.
 
         Returns `(cf_matrix, applied_mask)` where `applied_mask[i]` is True iff
-        row `i`'s own temperature bank has paired `(d0, u/r)` calibration.
+        row `i`'s own temperature bank has paired `(d0, log_gamma/r)` stats.
         """
         has_b0 = self._paired_d0_cnt[0] > 0.0 and self._paired_beta_num[0] is not None
         has_b1 = self._paired_d0_cnt[1] > 0.0 and self._paired_beta_num[1] is not None
@@ -2834,16 +2870,29 @@ class AdaptiveVerificationManager:
             cnt = self._paired_beta_cnt[bank]
             assert num is not None and den is not None and cnt is not None
             d0 = self._paired_d0_sum[bank] / (self._paired_d0_cnt[bank] + _CF_D0_PRIOR)
-            raw_beta = np.where(den > 0.0, num / (den + _CF_PRIOR_DEN), 0.0)
-            shrunk = raw_beta * (cnt / (cnt + 1.0))
-            beta = np.zeros_like(shrunk)
+            beta = np.zeros_like(num)
             ov_end = min(ov_w, len(beta))
             if ov_end > 1:
+                ratio = np.clip(
+                    (num[1:ov_end] + _CF_HAZARD_PRIOR)
+                    / (den[1:ov_end] + _CF_HAZARD_PRIOR),
+                    0.25,
+                    4.0,
+                )
+                shrink = cnt[1:ov_end] / (cnt[1:ov_end] + 1.0)
                 beta[1:ov_end] = np.clip(
-                    shrunk[1:ov_end], -_CF_ENV_CLAMP, _CF_ENV_CLAMP
+                    -np.log(ratio) * shrink,
+                    -_CF_LOG_GAMMA_CLAMP,
+                    _CF_LOG_GAMMA_CLAMP,
                 )
             if len(beta) > ov_end:
-                beta[ov_end:] = np.clip(shrunk[ov_end:], 0.0, 1.0)
+                raw_r = np.where(
+                    den[ov_end:] > 0.0,
+                    num[ov_end:] / (den[ov_end:] + _CF_HAZARD_PRIOR),
+                    0.0,
+                )
+                shrink_t = cnt[ov_end:] / (cnt[ov_end:] + 1.0)
+                beta[ov_end:] = np.clip(raw_r * shrink_t, 0.0, 1.0)
             return d0, beta
 
         stoch_mask = self._slot_temp_banks(slots)
@@ -3160,6 +3209,7 @@ class AdaptiveVerificationManager:
             np.empty(0, dtype=np.int32),
         )
         if self.supports_chain_mode:
+            self._probe_awaiting_refit_banks = [None, None]
             self._record_skip_pairing_fence()
 
     def make_idle_dp_forecast(self) -> DPModeForecast:
@@ -3839,7 +3889,9 @@ class AdaptiveVerificationManager:
                         and dst_rnd is not None
                         and num_sampling_reqs >= 4
                     ):
-                        adj = self._is_adjacent_without_skip(src_rnd, dst_rnd)
+                        adj = self._is_adjacent_without_skip(
+                            src_rnd, dst_rnd, slots=ctx.samp_slots
+                        )
                         keep_dst = keep_dst | (dst_fresh & adj)
                     use_cf = use_cf & ~keep_dst
                 return use_cf
@@ -4218,10 +4270,11 @@ class AdaptiveVerificationManager:
             self._pending_probe_mode = probe_mode
             self._pending_probe_round = int(serving_round)
             if probe_mode in (ProposalMode.CHAIN, ProposalMode.TREE):
-                self._probe_awaiting_refit_mode = probe_mode
                 for bank in self._last_forecast_active_banks:
+                    self._probe_awaiting_refit_banks[bank] = probe_mode
                     self._bank_cold_probed_mask[bank] |= probe_mode.bit
         if self.supports_chain_mode and publish_width == 0:
+            self._probe_awaiting_refit_banks = [None, None]
             self._record_skip_pairing_fence()
         return StepVerificationPlan(
             verify_layout=resolved_layout,
@@ -4471,16 +4524,24 @@ class AdaptiveVerificationManager:
         if eff_width > 0:
             assert confidence_probs is not None
             self._draft_step_seq += 1
-            if self.supports_chain_mode and self._probe_awaiting_refit_mode is not None:
-                if eff_mode == self._probe_awaiting_refit_mode:
-                    self._unrefitted_probe_rounds.add(self._draft_step_seq)
-                    if len(self._unrefitted_probe_rounds) > 16:
-                        min_keep = self._draft_step_seq - 16
-                        self._unrefitted_probe_rounds = {
-                            r for r in self._unrefitted_probe_rounds if r >= min_keep
-                        }
-                else:
-                    self._probe_awaiting_refit_mode = None
+            if self.supports_chain_mode:
+                for b in (0, 1):
+                    await_m = self._probe_awaiting_refit_banks[b]
+                    if await_m is None:
+                        continue
+                    if eff_mode == await_m:
+                        self._unrefitted_probe_rounds_by_bank[b].add(
+                            self._draft_step_seq
+                        )
+                        if len(self._unrefitted_probe_rounds_by_bank[b]) > 16:
+                            min_keep = self._draft_step_seq - 16
+                            self._unrefitted_probe_rounds_by_bank[b] = {
+                                r
+                                for r in self._unrefitted_probe_rounds_by_bank[b]
+                                if r >= min_keep
+                            }
+                    else:
+                        self._probe_awaiting_refit_banks[b] = None
             if eff_mode == ProposalMode.CHAIN and self.supports_chain_mode:
                 self._last_chain_draft_round = self._draft_step_seq
             else:
@@ -4495,7 +4556,7 @@ class AdaptiveVerificationManager:
         elif self.supports_chain_mode:
             # Non-draft (SKIP) steps barrier pre-SKIP snapshots from ever
             # pairing as adjacent with post-SKIP snapshots.
-            self._probe_awaiting_refit_mode = None
+            self._probe_awaiting_refit_banks = [None, None]
             self._record_skip_pairing_fence()
 
     def should_skip_next_drafts(
