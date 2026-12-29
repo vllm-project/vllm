@@ -25,6 +25,7 @@ class _KernelConfig:
 @dataclass(slots=True)
 class _CacheConfig:
     cache_dtype: str = "auto"
+    kv_cache_dtype_per_layer: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -48,6 +49,7 @@ class _EPLBConfig:
 
 @dataclass(slots=True)
 class _ParallelConfig:
+    all2all_backend: str = "allgather_reducescatter"
     eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
 
 
