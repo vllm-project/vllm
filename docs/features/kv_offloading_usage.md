@@ -304,11 +304,11 @@ kv_hints = KvHintsEnvelope(
 
 ## CPU cache occupancy metrics
 
-The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
+The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer or a waiting request pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
 
 | Prometheus metric | Numerator | What it measures |
 | --- | --- | --- |
-| `vllm:kv_offload_cpu_cache_usage_perc` | Chunks pinned by in-flight stores and loads | Transfer pressure. Sustained values near 1.0 mean stores or promotions may be dropped for lack of room. |
+| `vllm:kv_offload_cpu_cache_usage_perc` | Chunks that the next two gauges count | Transfer pressure. Sustained values near 1.0 mean stores or promotions may be dropped for lack of room. |
 | `vllm:kv_offload_cpu_cache_write_usage_perc` | Chunks pinned by in-flight stores | The store half of the gauge above. |
 | `vllm:kv_offload_cpu_cache_read_usage_perc` | Chunks read by loads or secondary tiers, or held for a load that has not started | The rest of the first gauge. With `TieringOffloadingSpec`, `vllm:kv_offload_tiering_plan_pinned_chunks` counts the chunks held for loads that have not started, such as those of requests that wait for a promotion. |
 | `vllm:kv_offload_cpu_cache_resident_perc` | Allocated chunks minus free chunks | How full the tier is, whatever the chunks are doing: 1.0 means every chunk slot holds KV. |
