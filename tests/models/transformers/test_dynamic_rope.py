@@ -75,6 +75,10 @@ def test_can_enable_torch_compile(rope_parameters, max_model_len, compilable):
     vllm_config = make_vllm_config(config, max_model_len)
     assert can_enable_torch_compile(vllm_config) is compilable
 
+    # The kernels of compressed attention can't be traced
+    config.compress_rates = {"heavily_compressed_attention": 128}
+    assert not can_enable_torch_compile(vllm_config)
+
 
 @pytest.mark.parametrize(
     "config,rotary_cls,max_model_len,ref_len",

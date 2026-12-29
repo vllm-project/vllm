@@ -11,6 +11,7 @@ import torch
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+from vllm.models.deepseek_v4.compressor import CompressorBackend
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
@@ -127,3 +128,9 @@ def test_allocation_and_warmup_follow_addressing_mode(
         assert cache.kv_cache_tensors[0].size == cache.num_blocks * sum(
             item.page_size_bytes for item in specs.values()
         )
+
+
+def test_compressor_state_pages_are_packed():
+    """Unifying the page sizes would resize the state blocks its kernels require."""
+    layouts = get_supported_kv_cache_layouts([CompressorBackend])
+    assert all(layout.is_block_outermost for layout in layouts)

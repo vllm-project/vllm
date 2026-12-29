@@ -20,6 +20,7 @@ from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadataBuilder,
+    MLADims,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -727,6 +728,7 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        mla_dims: MLADims | None = None,
     ) -> list[str]:
         invalid_reasons = super().validate_configuration(
             head_size=head_size,
@@ -749,6 +751,7 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
             use_dcp=use_dcp,
             use_rswa=use_rswa,
             use_hisparse=use_hisparse,
+            mla_dims=mla_dims,
         )
         # The DCP merge needs an LSE, which the sink and RoPE-free BF16
         # (Triton) paths do not return.

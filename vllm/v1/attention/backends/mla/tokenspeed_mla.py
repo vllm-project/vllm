@@ -14,6 +14,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonImpl,
     MLACommonMetadata,
     MLACommonMetadataBuilder,
+    MLADims,
     QueryLenSupport,
 )
 from vllm.platforms.interface import DeviceCapability
@@ -151,23 +152,22 @@ class TokenspeedMLABackend(MLACommonBackend):
                 "tokenspeed_mla package is not installed. "
                 "Install it with: `uv pip install tokenspeed-mla`"
             )
+        return None
 
-        # tokenspeed_mla CuTe DSL kernel is shape-specialized for DeepSeek R1
-        # MLA dimensions (qk_nope=128, qk_rope=64, v=128). Reject anything else.
-        from vllm.config import get_current_vllm_config
-
-        vllm_config = get_current_vllm_config()
-        if vllm_config.model_config is not None:
-            hf_text_config = vllm_config.model_config.hf_text_config
-            qk_nope_head_dim = getattr(hf_text_config, "qk_nope_head_dim", 0)
-            qk_rope_head_dim = getattr(hf_text_config, "qk_rope_head_dim", 0)
-            v_head_dim = getattr(hf_text_config, "v_head_dim", 0)
-            if qk_nope_head_dim != 128 or qk_rope_head_dim != 64 or v_head_dim != 128:
-                return (
-                    "tokenspeed_mla requires DeepSeek R1 MLA dimensions "
-                    "(qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128), "
-                    f"got ({qk_nope_head_dim}, {qk_rope_head_dim}, {v_head_dim})"
-                )
+    @classmethod
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        # The CuTe DSL kernel is shape-specialized for DeepSeek R1.
+        dims = (
+            mla_dims.qk_nope_head_dim,
+            mla_dims.qk_rope_head_dim,
+            mla_dims.v_head_dim,
+        )
+        if dims != (128, 64, 128):
+            return (
+                "tokenspeed_mla requires DeepSeek R1 MLA dimensions "
+                "(qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128), "
+                f"got {dims}"
+            )
         return None
 
 
