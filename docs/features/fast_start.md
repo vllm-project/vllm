@@ -41,6 +41,59 @@ vllm serve Qwen/Qwen4-35B-A3B \
 
 See [vllm preload](../cli/preload.md) for the full CLI reference.
 
+### Restarts and Configuration Changes
+
+What an engine does at startup depends on the vault:
+
+| The vault | The engine |
+| --- | --- |
+| Holds matching weights | Maps them and logs `Mapped <N> tensors from the weight vault via zero-copy sharing`. |
+| Is empty | Loads from disk, stores the weights and logs `Deposited <N> tensors into the weight vault`. |
+| Holds weights of another model or configuration | Discards them, then loads from disk and stores its own. |
+| Is not running | Loads from disk. The weights are only stored if the vault is up by the time loading finishes, so start the vault first. |
+
+A different revision, dtype, quantization, parallel size, kernel backend or vLLM version counts as another configuration.
+
+- The weights stay in GPU memory after the engine exits. Stop `vllm preload` to free them.
+- A restarted vault is empty. Engines that are already running are not affected, and the next one to start loads from disk again.
+- The vault keeps one set of weights per GPU, plus one for a cached draft model. Engines with different models or configurations on the same GPU replace each other's weights, so give each one its own vault with a separate `--weight-cache-socket-dir`.
+- Leave `fallback` at `true` for engines that restart automatically. With `false`, an engine fails whenever the vault is empty, including on the first start.
+- For multi-node deployments, run one `vllm preload` on each node.
+
+### Containers
+
+The vault can run in its own container. It needs no GPU and no shared IPC or PID namespace, only a directory for the socket that both containers mount. Run both from the same image and as the same user. See the [Docker](../deployment/docker.md#keep-model-weights-in-gpu-memory-across-engine-restarts) and [Kubernetes](../deployment/k8s.md#keep-model-weights-in-gpu-memory-across-engine-restarts) examples.
+
+### Quantized Models
+
+Not all quantized weights can be reused after a restart. The following combinations are supported, FP8 and MXFP8 only with dense models:
+
+| Weights | Engine options | GPUs |
+| --- | --- | --- |
+| FP8 from ModelOpt or compressed-tensors, or online `fp8_per_tensor` and `fp8_per_channel` | `--linear-backend cutlass` | Ada or newer; Hopper or newer for block-wise scales |
+| Online `fp8_per_block` | `--linear-backend cutlass` | Blackwell |
+| Online `mxfp8` | `--linear-backend flashinfer_cutlass` | Blackwell |
+| ModelOpt NVFP4, including MoE models | `--linear-backend cutlass --moe-backend cutlass` | Blackwell |
+| Kimi K3 (MXFP4) | None | Data-center Blackwell |
+
+Dense models with native `fp8` weights should also work without extra options, as should dense AWQ, GPTQ and compressed-tensors W4A16 models with `--linear-backend marlin`.
+
+Check your model before you turn on automatic restarts:
+
+1. Start the vault and the engine. If the engine logs `Could not deposit model into weight vault (...)`, the weights cannot be stored. The engine runs normally, but loads from disk on every start.
+2. Restart the engine and send a request. If either fails, the stored weights cannot be reused, and later starts will fail too. Remove `--load-format ipc_cache` and stop the vault.
+
+### Troubleshooting
+
+| Message | Cause and fix |
+| --- | --- |
+| `Weight vault RPC ... failed on <path>`, ending in `No such file or directory` or `Connection refused` | No vault is running at that path. Start `vllm preload`, and check that its `--weight-cache-socket-dir` is the engine's `socket_dir`. Between containers, this directory has to be on a shared volume. |
+| `Weight vault RPC 'put' failed on <path>`, while the vault logs `Weight vault client disconnected or timed out` | The vault probably ran out of file descriptors, which can happen with hundreds of GiB of weights. Raise its open file limit, with `ulimit -n 65536` or Docker's `--ulimit nofile=65536:65536`. |
+| `Socket directory ... is not owned by the current user` | The vault and the engine run as different users, or the directory already belonged to someone else. Use the same user, and a directory that `vllm preload` creates itself. |
+| `Vault locked: <path>` | Another `vllm preload` already uses this directory. One vault is enough for all GPUs of a host. |
+| `pre-processed weights require ...` when an engine restarts | The stored weights cannot be reused with this kernel backend. See [Quantized Models](#quantized-models). |
+| The engine loads from disk although the vault held its weights | Its configuration differs from that of the engine that stored them, so it replaced them. To find the difference, start the earlier configuration again, then the new one with `"fallback": false`. The new one fails with `WeightCacheKey mismatch: [...]`, which names the fields that differ. |
+
 ## Cross-Node Engine Replication (`ModelShare`)
 
 `ModelShare` replicates post-processed GPU weights directly from a live donor engine to a starting receiver engine over RDMA, optionally syncing warmup caches (compiled artifacts and FlashInfer autotune tables).

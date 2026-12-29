@@ -410,6 +410,47 @@ readinessProbe:
 
 Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); the Kubernetes default of 1 s can be shorter than an idle GPU probe. Don't use `/health_generate` for the liveness probe: it returns 503 while the engine sleeps, so the container would be restarted during a weight sync.
 
+## Keep model weights in GPU memory across engine restarts
+
+When an engine container crashes, Kubernetes restarts it in the same Pod, and it normally loads the model from disk again. With [Fast Start](../features/fast_start.md), a `vllm preload` sidecar keeps the weights in GPU memory, and the restarted engine maps them. The sidecar requests no GPU:
+
+```yaml
+spec:
+  initContainers:
+    - name: weight-vault
+      image: vllm/vllm-openai:latest
+      command: ["vllm", "preload", "--weight-cache-socket-dir", "/run/vllm/sockets"]
+      restartPolicy: Always  # keeps running next to the engine
+      startupProbe:
+        exec:
+          command: ["test", "-S", "/run/vllm/sockets/vllm_weight_vault.sock"]
+        periodSeconds: 2
+        failureThreshold: 60
+      volumeMounts:
+        - name: weight-vault
+          mountPath: /run/vllm
+  containers:
+    - name: vllm
+      image: vllm/vllm-openai:latest
+      args:
+        - meta-llama/Llama-3.1-8B-Instruct
+        - --load-format=ipc_cache
+        - '--model-loader-extra-config={"socket_dir": "/run/vllm/sockets"}'
+      resources:
+        limits:
+          nvidia.com/gpu: "1"
+      volumeMounts:
+        - name: weight-vault
+          mountPath: /run/vllm
+  volumes:
+    - name: weight-vault
+      emptyDir: {}
+```
+
+An init container with `restartPolicy: Always` is a [sidecar container](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/), which needs Kubernetes 1.29 or later. If the sidecar restarts or the Pod is replaced, for example by a rollout, the next engine start loads from disk.
+
+If the model is quantized, first [check that its weights can be reused](../features/fast_start.md#quantized-models). Some quantized models would fail on every start after the first.
+
 ## Serving with gRPC
 
 vLLM can serve models over gRPC instead of HTTP by passing the `--grpc` flag. This requires the optional gRPC dependencies:

@@ -75,6 +75,87 @@ docker run --rm --gpus all \
 See [Faster Startup](../configuration/optimization.md#faster-startup) for the
 mechanism and for what invalidates the cache.
 
+## Keep model weights in GPU memory across engine restarts
+
+A restarted `vllm serve` container normally loads the model from disk again.
+With [Fast Start](../features/fast_start.md), a small `vllm preload` container
+keeps the weights in GPU memory, and the restarted engine maps them:
+
+```bash
+# Holds the weights. It needs no GPU.
+docker run -d --name vllm-weight-vault --restart unless-stopped \
+    -v vllm-weight-vault:/run/vllm \
+    --entrypoint vllm \
+    vllm/vllm-openai:latest \
+    preload --weight-cache-socket-dir /run/vllm/sockets
+
+# Stores its weights on the first start and maps them on later ones.
+docker run -d --name vllm --restart unless-stopped \
+    --gpus all \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -v vllm-weight-vault:/run/vllm \
+    -p 8000:8000 \
+    vllm/vllm-openai:latest \
+    meta-llama/Llama-3.1-8B-Instruct \
+    --load-format ipc_cache \
+    --model-loader-extra-config '{"socket_dir": "/run/vllm/sockets"}'
+```
+
+`docker restart vllm`, or replacing the container with one that has the same
+configuration, now skips loading from disk. Stopping only the engine does not
+free the GPU memory: stop `vllm-weight-vault` as well.
+
+If the model is quantized, first
+[check that its weights can be reused](../features/fast_start.md#quantized-models).
+Some quantized models would fail on every start after the first.
+
+Both containers must use the same image and user. For
+[non-root containers](#run-as-a-non-root-user), replace the named volume, which
+belongs to root, with a host directory that the user can write to.
+
+The same setup with Docker Compose:
+
+```yaml
+services:
+  weight-vault:
+    image: vllm/vllm-openai:latest
+    entrypoint: ["vllm", "preload"]
+    command: ["--weight-cache-socket-dir", "/run/vllm/sockets"]
+    restart: unless-stopped
+    volumes:
+      - weight-vault:/run/vllm
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/vllm/sockets/vllm_weight_vault.sock"]
+      interval: 5s
+      start_period: 1m
+
+  vllm:
+    image: vllm/vllm-openai:latest
+    command:
+      - meta-llama/Llama-3.1-8B-Instruct
+      - --load-format=ipc_cache
+      - '--model-loader-extra-config={"socket_dir": "/run/vllm/sockets"}'
+    restart: unless-stopped
+    depends_on:
+      weight-vault:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ~/.cache/huggingface:/root/.cache/huggingface
+      - weight-vault:/run/vllm
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  weight-vault:
+```
+
 ## Run as a non-root user
 
 The CUDA `vllm/vllm-openai` image runs as root by default for backward
