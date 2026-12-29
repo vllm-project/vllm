@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import accumulate
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -75,6 +75,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.math_utils import round_down
 from vllm.utils.torch_utils import (
@@ -84,7 +85,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -101,11 +102,13 @@ def gdp_state_dtype(
     mamba_cache_dtype: MambaDType,
     mamba_ssm_cache_dtype: MambaSSMDType = "auto",
 ) -> tuple[torch.dtype, torch.dtype]:
-    """The GDP kernels read and write the recurrent state in float32."""
+    """FP16 cache storage is supported for CAKE prefill."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+    if mamba_ssm_cache_dtype == "float16":
+        return conv_state_dtype, torch.float16
     if mamba_ssm_cache_dtype not in ("auto", "float32"):
         raise ValueError(
-            "Gated DeltaProduct recurrent state supports only auto and "
+            "Gated DeltaProduct recurrent state supports only auto, float16 and "
             f"float32; got {mamba_ssm_cache_dtype}"
         )
     return (conv_state_dtype, torch.float32)
@@ -187,6 +190,32 @@ def missing_gdp_kernels() -> tuple[str, ...]:
     return tuple(missing)
 
 
+def _rounding(state: torch.Tensor, philox_rounds: int) -> dict[str, Any]:
+    """CAKE's FP16 state rounding: stochastic with Philox rounds, else to
+    nearest even (no seed)."""
+    if state.dtype != torch.float16 or not philox_rounds:
+        return {}
+    # Capture the draw so every CUDA graph replay gets a fresh seed.
+    seed = torch.empty(1, dtype=torch.int64, device=state.device).random_()
+    return dict(rand_seed=seed, philox_rounds=philox_rounds)
+
+
+def _prefill_slots(metadata: GDNAttentionMetadata) -> tuple[torch.Tensor, torch.Tensor]:
+    indices = metadata.non_spec_state_indices_tensor
+    assert indices is not None and metadata.has_initial_state is not None
+    # CAKE reads zero from -1 and skips writes to -1. A new request
+    # still needs its final state stored in the allocated slot.
+    has_state = metadata.has_initial_state
+
+    def make_slots():
+        write = indices.masked_fill(indices == NULL_BLOCK_ID, PAD_SLOT_ID)
+        return write.masked_fill(~has_state, PAD_SLOT_ID), write
+
+    if torch.cuda.is_current_stream_capturing():
+        return make_slots()
+    return metadata_cached(metadata, "gdp_prefill_slots", indices, make_slots)
+
+
 def gdp_prefill(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -197,21 +226,53 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+    slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+    philox_rounds: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
     Householder steps on dim 1 ([tokens, steps, heads, ...]); q/k are already
     L2-normalized; `decay` is the log-space decay. `gates`, if given, are the
     kernel's (g, beta) already computed (mixed_fast.gdp_gates); `decay` and
-    `beta` are then unused."""
+    `beta` are then unused. With slots, CAKE updates the FP16 pool in place,
+    with stochastic rounding if philox_rounds > 0."""
     # FlashInfer takes a token's steps as consecutive sub-token rows and the
     # decay in linear space, whose neutral value is 1.
+    g = decay.exp() if gates is None else gates[0]
+    beta_flat = beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1)
+    if slots is not None:
+        from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+        if cu_seqlens_cpu is None:
+            raise ValueError("FP16 GDP prefill requires host sequence offsets")
+        read, write = slots
+        return chunk_gated_delta_product(
+            q=query,
+            k=key.flatten(0, 1),
+            v=value.flatten(0, 1),
+            g=g,
+            beta=beta_flat,
+            num_householder=key.size(1),
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            output=out,
+            backend="cake",
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            state_indices=read,
+            output_state_indices=write,
+            output_state=initial_state,
+            **_rounding(initial_state, philox_rounds),
+        )
     return gdp_prefill_fast.gdp_prefill(
         query,
         key.flatten(0, 1),
         value.flatten(0, 1),
-        decay.exp() if gates is None else gates[0],
-        beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1),
+        g,
+        beta_flat,
         key.size(1),
         initial_state,
         cu_seqlens,
@@ -734,6 +795,33 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self._rq_gnorm = resid_quant.gated_norm_quant_ok(self.norm, self.out_proj)
 
         vllm_config = get_current_vllm_config()
+        mamba = vllm_config.mamba_config
+        # Zero disables stochastic rounding internally. The CLI default of zero
+        # with stochastic rounding enabled requests the default ten rounds.
+        self.philox_rounds = (
+            (mamba.stochastic_rounding_philox_rounds or 10)
+            if mamba.enable_stochastic_rounding
+            else 0
+        )
+        fp16_state = (
+            cache_config or vllm_config.cache_config
+        ).mamba_ssm_cache_dtype == "float16"
+        if (
+            fp16_state
+            and self.num_householder != 3
+            and current_platform.is_device_capability_family(100)
+        ):
+            raise ValueError(
+                "FP16 GDP prefill on Blackwell requires gdp_num_householder=3"
+            )
+        if fp16_state and not (
+            self.philox_rounds == 0 or 5 <= self.philox_rounds <= 16
+        ):
+            raise ValueError(
+                "FP16 GDP requires --mamba-cache-philox-rounds 0 or 5 to 16"
+            )
+
+        self._fp16_prefill = fp16_state
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -744,8 +832,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
         # stores a state per window token.
-        self._recurrence = self.num_spec > 0 and gdp_recur.supported(
-            self.num_householder, self.key_head_dim, self.head_dim
+        self._recurrence = (
+            not fp16_state
+            and self.num_spec > 0
+            and gdp_recur.supported(
+                self.num_householder, self.key_head_dim, self.head_dim
+            )
         )
         if self._recurrence:
             # NVRTC builds the kernels now: module loading is not allowed during
@@ -756,7 +848,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
         # prefill at the block boundary.
-        self._single_pass = vllm_config.cache_config.enable_prefix_caching
+        # Indexed CAKE prefill writes only the final checkpoint. Split at
+        # cache boundaries instead of exporting an intermediate cuDNN state.
+        self._single_pass = (
+            vllm_config.cache_config.enable_prefix_caching and not self._fp16_prefill
+        )
         if self._single_pass:
             # Checkpoint offsets on the prefix-cache grid: whole blocks.
             self.requires_grid_checkpoint_alignment = True
@@ -764,7 +860,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             state_len=self.conv_kernel_size - 1
         )
         scheduler_config = vllm_config.scheduler_config
-        if vllm_config.model_config is not None:  # None in mixer unit tests
+        if not self._fp16_prefill and vllm_config.model_config is not None:
             GDP_PREFILL_PLANS.register_warmup(
                 heads=self.num_heads,
                 head_dim=self.head_dim,
@@ -950,6 +1046,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             core_out.zero_()
             return
         attn_metadata = metadata
+        # Check before either branch mutates the cache, including mixed batches.
+        if self.kv_cache[1].dtype == torch.float16 and (
+            attn_metadata.num_decodes or attn_metadata.num_spec_decodes
+        ):
+            raise ValueError(
+                "FP16 GDP decode requires --use-replayssm. Use float32 state "
+                "for decode without replay."
+            )
 
         num_actual_tokens = attn_metadata.num_actual_tokens
         if core_out.size(0) > num_actual_tokens:
@@ -1497,6 +1601,22 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 ).sigmoid()
             has_initial_state = attn_metadata.has_initial_state
             assert has_initial_state is not None
+            if ssm_state.dtype == torch.float16:
+                core_out, _ = gdp_prefill(
+                    query,
+                    key,
+                    value,
+                    decay,  # type: ignore[arg-type]
+                    beta,  # type: ignore[arg-type]
+                    ssm_state,
+                    query_start_loc,
+                    out,
+                    gates=gates,
+                    cu_seqlens_cpu=attn_metadata.non_spec_query_start_loc_cpu,
+                    slots=_prefill_slots(attn_metadata),
+                    philox_rounds=self.philox_rounds,
+                )
+                return core_out
             # The gather and the zero fill in one PDL launch.
             initial_state = (
                 gdp_pdl.gather_rows(ssm_state, state_indices, has_initial_state)
