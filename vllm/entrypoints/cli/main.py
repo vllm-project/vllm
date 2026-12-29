@@ -70,7 +70,12 @@ def main():
     vllm.entrypoints.cli.benchmark.main.maybe_exec_rust_bench()
 
     # These commands do not need a device: use CPU instead of UnspecifiedPlatform
-    if sys.argv[1:2] in (["bench"], ["collect-env"], ["download-kernels"]):
+    if sys.argv[1:2] in (
+        ["bench"],
+        ["collect-env"],
+        ["download-kernels"],
+        ["preload"],
+    ):
         logger.debug(
             "Deviceless command detected, must ensure current platform is not "
             "UnspecifiedPlatform to avoid device type inference error"
