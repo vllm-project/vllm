@@ -1607,12 +1607,15 @@ class TieringOffloadingManager(OffloadingManager):
         results = self._lookup_primary(keys, req_context, stop_on_miss=True)
         end = len(results)
         prefix = keys if end == len(keys) else keys[:end]
-        located = self._locate(prefix, req_context, primary_results=results)
+        yield from self._locate(prefix, req_context, primary_results=results)
 
-        # Only probe the suffix if the first CPU miss can be served.
-        if end == len(keys) or results[-1] is not LookupResult.HIT_PENDING:
-            return located
-        return chain(located, self._locate(keys[end:], req_context))
+        # commit_hits stops consuming on failure. Grow the next batch only
+        # after every key in the previous one can be served.
+        size = 2
+        while end < len(keys):
+            yield from self._locate(keys[end : end + size], req_context)
+            end += size
+            size *= 2
 
     def _locate(
         self,

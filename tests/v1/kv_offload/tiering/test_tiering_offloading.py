@@ -612,6 +612,38 @@ def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
     assert not peer.batches
 
 
+@pytest.mark.parametrize("recording_tiers", [10], indirect=True)
+@pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
+def test_commit_stops_after_unavailable_batch(recording_tiers, answer):
+    manager, primary, first, second, peer = recording_tiers
+    keys = to_keys(range(10))
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write(keys[:2], {}, _CTX)
+    primary.complete_write(keys[:2], {}, _CTX)
+    first.answers = dict.fromkeys(keys[2:], LookupResult.HIT)
+    first.answers[keys[5]] = answer
+
+    assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
+    assert primary.batches == [keys[:3], keys[3:5], keys[5:9]]
+    assert first.batches == [keys[2:3], keys[3:5], keys[5:9]]
+    assert second.batches == peer.batches == [[keys[5]]]
+
+
+@pytest.mark.parametrize("recording_tiers", [130], indirect=True)
+def test_commit_grows_batches_after_secondary_hit(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    keys = to_keys(range(130))
+    manager.on_new_request(_CTX)
+    first.answers = dict.fromkeys(keys, LookupResult.HIT)
+
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+
+    assert plan is not None and not plan.readable
+    assert list(plan.sources) == keys
+    assert primary.batches == first.batches
+    assert [len(batch) for batch in primary.batches] == [1, 2, 4, 8, 16, 32, 64, 3]
+
+
 def test_commit_batches_residents_once(recording_tiers):
     manager, primary, first, _, _ = recording_tiers
     keys = to_keys([1, 2])
