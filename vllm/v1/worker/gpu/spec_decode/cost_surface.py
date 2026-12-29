@@ -212,7 +212,8 @@ def _update_kappa_pair_ema(
 
 
 def _layer_sliding_window(layer_obj: Any, group_reach: int) -> int | None:
-    sw = layer_obj.impl.sliding_window if layer_obj is not None else None
+    impl = getattr(layer_obj, "impl", None)
+    sw = getattr(impl, "sliding_window", None)
     if isinstance(sw, tuple) and sw:
         if sw[0] is not None and int(sw[0]) > 0:
             return int(sw[0])

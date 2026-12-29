@@ -1174,8 +1174,7 @@ class Worker(WorkerBase):
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
-            # Capture profiled step costs with only a block or two committed,
-            # so their KV reads hit L2; profile again against the final cache.
+            # Re-profile adaptive verification against the final committed cache.
             self.model_runner.profile_adaptive_verification()
             self._maybe_activate_jit_monitor()
 

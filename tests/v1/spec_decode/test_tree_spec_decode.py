@@ -5846,7 +5846,7 @@ def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape()
     ) == (0, -1)
 
 
-def test_pr3_homogeneous_bank_lower_bound_and_ling_and_zeroer_scope(monkeypatch):
+def test_homogeneous_bank_lower_bound_and_ling_and_zeroer_scope(monkeypatch):
     """Homogeneous temperature bank uses ceil(G/max_k) lower bound, Ling rejects
     tree options, and serving KVBlockZeroer excludes draft attention groups."""
     from vllm.v1.worker.gpu import model_runner as mr_mod
@@ -5915,7 +5915,7 @@ def test_pr3_homogeneous_bank_lower_bound_and_ling_and_zeroer_scope(monkeypatch)
     assert serving_zeroer.zeroed == [[1, 2]]
 
 
-def test_pr3_probe_draft_lookahead_tree_prefix_isolation_and_swa_dcp():
+def test_probe_draft_lookahead_tree_prefix_isolation_and_swa_dcp():
     """Linear and tree probes reserve draft lookahead + disjoint prefixes, L=0
     linear staging populates query blocks, and SWA/DCP sizing are exact."""
     from vllm.v1.core.single_type_kv_cache_manager import (
@@ -6230,3 +6230,65 @@ def test_padded_one_token_prompt_logprobs_emits_zero_rows_and_masks_stale_tail()
         prompt_lens_gpu=prompt_lens_gpu,
     )
     assert result == {}
+
+
+def test_mla_sliding_window_guard_ring_isolation_cleanup_and_inkling2():
+    """Verify MLA/B12x impls lacking `sliding_window`, CircularBufferManager
+    probe isolation, full pool-0 cleanup (block 0 + reserved state slots),
+    Inkling2 AV opt-out, and `InputBatch.make_dummy` active-token clamping."""
+    from vllm.models.inkling2.speculator_config import Inkling2DSparkSpeculatorConfig
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import extract_ctx_windows
+    from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+        build_dummy_mamba_slot_plan,
+        collect_touched_pool0_blocks,
+    )
+
+    assert Inkling2DSparkSpeculatorConfig.supports_adaptive_verification is False
+
+    # 1. MLA / B12x impl without `sliding_window` attribute must not crash.
+    attn_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mla_group = KVCacheGroup.from_layers(
+        {"mla.0": FullAttentionManager.layer_config(attn_spec)}
+    )
+    target_w, draft_w = extract_ctx_windows(
+        [mla_group],
+        {"mla.0": SimpleNamespace(impl=SimpleNamespace())},
+    )
+    assert len(target_w) == 1 and target_w[0][1] is None and draft_w == ()
+
+    # 2. CircularBufferManager (C2 ring) gets disjoint pool-0 slots & cleanup.
+    ring_spec = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=64, head_size_v=0, dtype=torch.float32
+    )
+    ring_group = KVCacheGroup.from_layers(
+        {"ring.0": CircularBufferManager.layer_config(ring_spec)}
+    )
+    plan = build_dummy_mamba_slot_plan([mla_group, ring_group], 16, 4)
+    assert plan is not None and plan.max_num_reqs >= 1
+    assert plan.groups[0].group_idx == 1 and plan.groups[0].n_cols == 1
+    assert collect_touched_pool0_blocks(
+        {5: 7}, plan, 16, include_null_block=True
+    ) == sorted(set(range(plan.reserved_pool0_blocks)) | {0, 5, 6})
+    assert collect_touched_pool0_blocks({}, None, 16, include_null_block=True) == [0]
+
+    # 3. make_dummy clamps num_reqs when only num_active_tokens shrinks.
+    buf = InputBuffers(16, 32, torch.device("cpu"))
+    batch = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=16,
+        input_buffers=buf,
+        max_query_len=4,
+        is_padding=False,
+        num_reqs_after_padding=8,
+        num_active_reqs=None,
+        num_active_tokens=3,
+    )
+    assert batch.num_tokens == 3 and batch.num_reqs == 3

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -258,6 +258,8 @@ def build_dummy_mamba_slot_plan(
     """
     if not kv_cache_groups or committed_blocks <= 1 or max_num_reqs <= 0:
         return None
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
     raw_groups: list[tuple[int, int, bool, int]] = []
     attn_blocks_per_req = 0
     ref_ctx = max(0, int(ref_context_len))
@@ -272,6 +274,10 @@ def build_dummy_mamba_slot_plan(
             raw_groups.append(
                 (idx, max(1, int(grp.block_size)), prefix_caching, 1 + num_spec_blocks)
             )
+        elif getattr(grp, "manager_cls", None) is not None and issubclass(
+            grp.manager_cls, CircularBufferManager
+        ):
+            raw_groups.append((idx, max(1, int(grp.block_size)), False, 1))
         elif _is_dummy_kv_group_eligible(grp, True):
             attn_blocks_per_req += _dummy_attn_group_weight(
                 grp, ref_context_len=ref_ctx, decode_width=eff_q, dcp_size=dcp_size
@@ -342,6 +348,27 @@ def populate_dummy_mamba_state_slots(
             block_table[:num_reqs].scatter_(1, col_idx, slots)
         else:
             block_table[:num_reqs, :n_cols].copy_(slots)
+
+
+def collect_touched_pool0_blocks(
+    touched_ranges: Mapping[int, int],
+    state_plan: DummyMambaSlotPlan | None,
+    committed_blocks: int,
+    *,
+    include_null_block: bool = False,
+) -> list[int]:
+    """Sorted pool-0 block IDs dirtied by state/ring slots or KV probes."""
+    if committed_blocks <= 0:
+        return []
+    state_hi = min(
+        state_plan.reserved_pool0_blocks if state_plan else 0, committed_blocks
+    )
+    ids = set(range(state_hi))
+    for lo, hi in touched_ranges.items():
+        ids.update(range(max(0, int(lo)), min(int(hi), committed_blocks)))
+    if ids or include_null_block:
+        ids.add(0)
+    return sorted(ids)
 
 
 def resolve_pool0_attn_caps(
