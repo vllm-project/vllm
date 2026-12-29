@@ -149,6 +149,51 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize(
+    ("scales", "expected"),
+    [
+        ({}, (1.0, 1.0)),
+        ({"kv_scale": 0.25}, (0.25, 0.25)),
+        ({"v_scale": 1.0, "k_scale": 0.5}, (0.5, 1.0)),
+    ],
+)
+def test_qsa_fp8_checkpoint_scales(dist_init, scales, expected):
+    """Legacy FP8 scales are shared, but an explicit V scale of 1 is valid."""
+    from transformers import Qwen4ExpTextConfig
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CacheConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    config = create_test_vllm_config(
+        Qwen4ExpTextConfig(
+            **_TINY_QSA_TEXT_CONFIG,
+            architectures=["Qwen4ExpForCausalLM"],
+            vocab_size=128,
+            num_hidden_layers=1,
+            layer_types=["indexed_attention"],
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            hc_lowrank=28,
+            ple_layer_ids=[],
+        ),
+        cache_config=CacheConfig(cache_dtype="fp8_e4m3"),
+        quant_config=Fp8Config(),
+    )
+    with set_current_vllm_config(config), torch.device("cuda"):
+        model = _qwen4_exp_model.Qwen4ExpForCausalLM(vllm_config=config)
+
+    # The loader can visit a layer multiple times for noncontiguous weights.
+    for name, value in scales.items():
+        key = f"model.language_model.layers.0.self_attn.{name}"
+        model.load_weights([(key, torch.tensor(value))])
+    attn = model.model.layers[0].self_attn
+    attn.process_weights_after_loading()
+    assert (attn._k_scale.item(), attn._v_scale.item()) == expected
+    assert (attn._k_scale_float, attn._v_scale_float) == expected
+
+
+@requires_qsa_kernels
 def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
     """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
     from transformers import Qwen4ExpTextConfig
