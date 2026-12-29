@@ -13,6 +13,14 @@ if TYPE_CHECKING:
 class LingDSparkSpeculatorConfig(DSparkSpeculatorConfig):
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        if (
+            spec.dspark_tree_num_drafts is not None
+            or spec.dspark_tree_beam_widths is not None
+        ):
+            raise ValueError(
+                "Ling MLA DSpark does not support speculative tree options "
+                "(dspark_tree_num_drafts / dspark_tree_beam_widths)."
+            )
         super().apply_options(spec)
         if spec.attention_backend is not AttentionBackendEnum.TRITON_MLA:
             raise ValueError(

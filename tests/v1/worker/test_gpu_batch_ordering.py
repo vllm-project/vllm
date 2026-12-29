@@ -92,9 +92,15 @@ def test_spec_decode_batch_is_uniform_decode():
 def test_adaptive_verification_sizes_only_batches_with_drafts():
     decodes = {"d0": (16, 16), "d1": (16, 16)}
     runner = _make_runner(decodes, decode_query_len=8)
-    manager = SimpleNamespace(
-        get_num_tokens=lambda scheduled, drafts, slots: int((scheduled - drafts).sum())
-    )
+    seen_eligible: list[bool | None] = []
+
+    def _get_num_tokens(
+        scheduled, drafts, slots, *, decode_graph_eligible: bool | None = None
+    ):
+        seen_eligible.append(decode_graph_eligible)
+        return int((scheduled - drafts).sum())
+
+    manager = SimpleNamespace(get_num_tokens=_get_num_tokens)
     runner.adaptive_verification = manager
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={req_id: 8 for req_id in decodes},
@@ -106,6 +112,7 @@ def test_adaptive_verification_sizes_only_batches_with_drafts():
     assert state is not None
     assert state.num_tokens == 16
     assert uniform_tok_count == 8
+    assert seen_eligible == []
 
     scheduler_output.scheduled_spec_decode_tokens = {
         req_id: [1, 2] for req_id in decodes
@@ -114,6 +121,7 @@ def test_adaptive_verification_sizes_only_batches_with_drafts():
     assert state is not None
     assert state.num_tokens == 12
     assert uniform_tok_count is None
+    assert seen_eligible == [True]
 
 
 def test_prompt_chunk_of_decode_query_len_is_not_uniform_decode():
@@ -308,4 +316,89 @@ def test_no_speculator_dispatches_on_query_length_alone():
     assert not offenders, (
         "these speculators classify a decode batch by query length alone; use "
         f"get_uniform_decode_token_count instead: {offenders}"
+    )
+
+
+def test_sort_batch_req_ids_keeps_padded_prefills_after_partial_decodes():
+    """Fresh or stateful padded 1-token prompts must never interleave ahead of
+    partial-width verification decodes (1 <= k < K), preserving exact CPU/GPU
+    split_decodes_and_prefills boundaries under adaptive verification."""
+    req_map = {
+        "B_fresh": (0, 1),
+        "D_partial": (16, 16),
+        "P5_chunk": (0, 5),
+        "A_full": (16, 16),
+        "P2_chunk": (0, 2),
+        "T_tail": (128, 129),
+        "Z_zero": (16, 16),
+    }
+    runner = _make_runner(req_map, decode_query_len=5)
+    runner.adaptive_verification = SimpleNamespace(
+        get_num_tokens=lambda scheduled, drafts, slots, *, decode_graph_eligible=None: (
+            int(scheduled.sum())
+        )
+    )
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={
+            "B_fresh": 5,
+            "D_partial": 3,
+            "P5_chunk": 5,
+            "A_full": 5,
+            "P2_chunk": 2,
+            "T_tail": 5,
+            "Z_zero": 1,
+        },
+        total_num_scheduled_tokens=26,
+        scheduled_spec_decode_tokens={
+            "A_full": [10, 11, 12, 13],
+            "D_partial": [20, 21],
+            "B_fresh": [-1, -1, -1, -1],
+            "T_tail": [-1, -1, -1, -1],
+        },
+    )
+    state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
+    assert state is not None
+    assert uniform_tok_count is None
+    assert state.req_ids == [
+        "A_full",
+        "D_partial",
+        "Z_zero",
+        "T_tail",
+        "B_fresh",
+        "P2_chunk",
+        "P5_chunk",
+    ]
+
+    # Under adaptive verification with draft_budget=2: CPU compact_batch splits
+    # [1, 1] across [A_full, D_partial], while GPU reallocate_drafts gives [2, 0].
+    # Because all elastic verification rows lead, CPU and GPU query_start_loc
+    # agree identically at the first prefill boundary (index 3 -> offset 5).
+    qsl_cpu = torch.tensor([0, 2, 4, 5, 6, 7, 9, 14], dtype=torch.int32)
+    qsl_gpu = torch.tensor([0, 3, 4, 5, 6, 7, 9, 14], dtype=torch.int32)
+    common = _make_common_attn_metadata([2, 2, 1, 1, 1, 2, 5])
+    common = common.replace(
+        query_start_loc=qsl_gpu,
+        query_start_loc_cpu=qsl_cpu,
+        is_prefilling=torch.from_numpy(state.is_prefilling_np),
+    )
+    num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+        split_decodes_and_prefills(
+            common,
+            decode_threshold=5,
+            treat_short_extends_as_decodes=False,
+        )
+    )
+    assert (num_decodes, num_prefills) == (3, 4)
+    assert (num_decode_tokens, num_prefill_tokens) == (5, 9)
+    query_start_loc_p = qsl_gpu[-num_prefills - 1 :] - num_decode_tokens
+    assert query_start_loc_p.tolist() == [0, 1, 2, 4, 9]
+
+    # When AV is disabled, ordering remains strictly identical to upstream.
+    runner.adaptive_verification = None
+    state_off, _ = runner.gather_batch_req_state(scheduler_output, False)
+    assert state_off is not None
+    assert state_off.req_ids == sort_batch_req_ids(
+        scheduler_output.num_scheduled_tokens,
+        scheduler_output.scheduled_spec_decode_tokens,
+        5,
     )

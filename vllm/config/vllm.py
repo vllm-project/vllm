@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -1445,14 +1445,17 @@ class VllmConfig:
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
-        if (
-            self.speculative_config is not None
-            and self.speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "AuxOutput Connector is incompatible with "
-                "adaptive speculative verification."
-            )
+        if self.speculative_config is not None:
+            if self.speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "adaptive speculative verification."
+                )
+            if self.speculative_config.tree_num_drafts is not None:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "tree speculative verification."
+                )
         if (
             self.aux_output_config.enable_return_routed_experts
             and self.parallel_config.pipeline_parallel_size > 1
@@ -1576,15 +1579,18 @@ class VllmConfig:
         if model_config is None or not model_config.return_sampling_mask:
             return
         speculative_config = self.speculative_config
-        if (
-            speculative_config is not None
-            and speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "sampling distribution replay with speculative decoding "
-                "requires fixed verification boundaries; disable adaptive "
-                "verification"
-            )
+        if speculative_config is not None:
+            if speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed verification boundaries; disable "
+                    "adaptive verification"
+                )
+            if speculative_config.tree_num_drafts is not None:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed linear verification; disable tree verification"
+                )
         if model_config.is_diffusion:
             raise ValueError(
                 "sampling distribution replay does not support diffusion models"
@@ -3777,15 +3783,10 @@ class VllmConfig:
                 "adaptive verification."
             )
 
-        cudagraph_mode = self.compilation_config.cudagraph_mode
         decode_sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
-        if (
-            decode_sizes is not None
-            and not decode_sizes
-            and cudagraph_mode.separate_routine()
-            and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-        ):
-            # Its step costs are profiled by replaying the decode graphs.
+        if decode_sizes is not None and not decode_sizes:
+            # Adaptive verification routes decode through a separate varlen FULL
+            # routine, so an explicit empty decode size list leaves zero graphs.
             raise ValueError(
                 "Adaptive verification needs decode CUDA graphs, but "
                 "decode_cudagraph_capture_request_sizes is empty. Capture decode "
@@ -3801,6 +3802,40 @@ class VllmConfig:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with pipeline parallelism"
+            )
+
+        pc = self.parallel_config
+        pcp_groups = getattr(pc, "prefill_context_parallel_group_sizes", None) or {}
+        if (
+            getattr(pc, "prefill_context_parallel_size", 1) > 1
+            or pcp_groups.get(ParallelGroup.Q_PROJ, 1) > 1
+        ):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with prefill context parallelism (PCP > 1 or -pcp.q_proj > 1)."
+            )
+
+        if getattr(pc, "use_ubatching", False) and getattr(pc, "num_ubatches", 1) > 1:
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with dual-batch overlap / microbatching (num_ubatches > 1)."
+            )
+
+        mc = getattr(self, "model_config", None)
+        if mc is not None and getattr(mc, "is_encoder_decoder", False):
+            raise ValueError(
+                "Adaptive verification is not currently compatible with "
+                "encoder-decoder cross-attention models."
+            )
+
+        speculator_cfg = getattr(spec_config, "speculator_config", None)
+        if (
+            speculator_cfg is not None
+            and not speculator_cfg.supports_adaptive_verification
+        ):
+            raise ValueError(
+                "Adaptive verification is not supported with speculative method "
+                f"{spec_config.custom_method or spec_config.method!r}."
             )
 
     def _validate_kv_checksum(self) -> None:
