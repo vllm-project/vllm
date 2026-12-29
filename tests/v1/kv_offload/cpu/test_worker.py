@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import logging
 import random
 import time
@@ -427,6 +428,75 @@ def test_load_stays_queued_until_inflight_copies_drop(
     assert [(r.job_id, r.success) for r in results] == [(1, True)]
     assert second.submitted
     assert not second.handle.ready
+
+
+def test_fatal_store_reports_a_transfer_still_waiting_in_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fatal store must drain jobs that were accepted but not submitted."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_INFLIGHT_COPY_OPS", 1)
+    handler = _submittable_handler()
+    assert _submit(handler, 1) is True
+    assert _submit(handler, 2) is True
+    first, second = handler._transfers
+    assert first.submitted and not second.submitted
+
+    def fail_poll() -> bool:
+        raise TimeoutError("peer stalled")
+
+    first.handle.done = fail_poll
+    results = handler.get_finished()
+    assert [(r.job_id, r.success, r.fatal) for r in results] == [
+        (1, False, True),
+        (2, False, True),
+    ]
+    assert not handler._transfers
+    assert not handler._job_transfers
+
+
+def test_fatal_launch_does_not_submit_the_next_queued_transfer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the direction is fatal, later accepted jobs stay unsubmitted."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_INFLIGHT_COPY_OPS", 1)
+    handler = _submittable_handler()
+    assert _submit(handler, 1) is True
+    assert _submit(handler, 2) is True
+    assert _submit(handler, 3) is True
+    first, second, third = handler._transfers
+    assert first.submitted and not second.submitted and not third.submitted
+
+    calls = {"n": 0}
+
+    def fail_next(batch, num_ops):
+        calls["n"] += 1
+        raise TimeoutError("peer stalled")
+
+    second.handle.submit_fn = fail_next
+    third.handle.submit_fn = fail_next
+    first.handle.ready = True
+    handler.get_finished()
+    assert calls["n"] == 1
+    assert second.submitted
+    assert not third.submitted
+
+
+def test_failed_abort_is_not_relaunched() -> None:
+    """A transfer whose abort failed must not be submitted a second time."""
+    calls = {"n": 0}
+
+    def fail_submit(batch, num_ops):
+        calls["n"] += 1
+        raise RuntimeError("failed at index 1")
+
+    handler = _submittable_handler(fail_submit)
+    handler._engine.abort_error = RuntimeError("device lost")
+
+    with pytest.raises(RuntimeError, match="device lost"):
+        _submit(handler, 7)
+    with contextlib.suppress(RuntimeError):
+        handler.get_finished()
+    assert calls["n"] == 1
 
 
 def test_fatal_submit_error_disables_the_direction() -> None:

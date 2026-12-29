@@ -516,6 +516,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return True
 
     def _submit_ready(self, force: bool = False) -> None:
+        if self._fatal is not None:
+            return
         for transfer in self._transfers:
             if transfer.submitted or transfer.failed:
                 continue
@@ -526,6 +528,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             ):
                 return
             self._launch(transfer)
+            if self._fatal is not None:
+                return
 
     def _launch(self, transfer: Transfer) -> None:
         handle = transfer.handle
@@ -545,6 +549,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             # assure job will start only after the previous one completes
             handle.wait_for(previous.handle)
 
+        abort_error: Exception | None = None
         try:
             handle.submit(transfer.batch, transfer.op_idx)
         except RuntimeError:
@@ -553,7 +558,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 self._direction_name,
                 transfer.job_id,
             )
-            handle.abort()
+            try:
+                handle.abort()
+            except Exception as e:
+                abort_error = e
             transfer.failed = True
             transfer.num_bytes = 0
         except Exception as e:
@@ -567,6 +575,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             transfer.num_bytes = 0
         transfer.submitted = True
         self._inflight_ops += transfer.op_idx
+        if abort_error is not None:
+            raise abort_error
 
     def get_finished(self) -> list[TransferResult]:
         # A fatal load may still write device blocks. Completing it would let
@@ -579,7 +589,16 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         while self._transfers:
             transfer = self._transfers[0]
             if not transfer.submitted:
-                break
+                if self._fatal is None or not self.device_to_cpu:
+                    break
+                # Accepted before the fatal error, but never submitted, so no
+                # copy is in flight. Report it so the scheduler can drain it.
+                self._transfers.popleft()
+                self._job_transfers.pop(transfer.job_id, None)
+                results.append(
+                    TransferResult(job_id=transfer.job_id, success=False, fatal=True)
+                )
+                continue
             if self._fatal is not None:
                 if not self.device_to_cpu:
                     raise self._fatal
