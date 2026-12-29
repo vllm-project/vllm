@@ -631,24 +631,27 @@ def _gen_mm_extra_hash_keys(
     return extra_keys, curr_mm_idx
 
 
-def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, str, str]]:
+def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, ...]]:
     """Generate extra keys related to LoRA for block hash computation.
 
-    The adapter path is included so that re-pointing a LoRA name at a different
-    adapter does not reuse KV computed with the previous one.
+    The adapter path and version are included so that re-pointing a LoRA name at
+    a different adapter does not reuse KV computed with the previous one.
 
     Args:
         request: The request object.
 
     Returns:
-        Return the LoRA name and path of the request if it is a LoRA request.
-        Return empty list otherwise.
+        Return the LoRA name, path and version (if set) of the request if it is
+        a LoRA request. Return empty list otherwise.
 
     """
     lora_request = request.lora_request
     if not lora_request:
         return []
-    return [("lora", lora_request.lora_name, lora_request.lora_path)]
+    key = ("lora", lora_request.lora_name, lora_request.lora_path)
+    if lora_request.lora_version is not None:
+        return [(*key, lora_request.lora_version)]
+    return [key]
 
 
 def _gen_prompt_embeds_extra_hash_keys(
@@ -883,7 +886,7 @@ def resolve_kv_cache_block_sizes(
       hashing is inactive, or prefix caching is off for a mamba group.
     """
     cache_config = vllm_config.cache_config
-    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    dcp = vllm_config.parallel_config.max_dcp_size
     groups = kv_cache_config.kv_cache_groups
 
     if len(groups) <= 1:
@@ -1007,7 +1010,7 @@ def resolve_cache_hit_alignment_tokens(
     if partial_hash_hits_enabled(
         groups,
         hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
+        vllm_config.parallel_config.max_dcp_size,
         manager_classes,
     ):
         return hash_block_size
