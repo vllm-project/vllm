@@ -434,12 +434,31 @@ class AdaptiveVerificationManager:
             CpuGpuBuffer(max_num_reqs, dtype=torch.int32, device=self.req_states.device)
             for _ in self._stale_confidences
         ]
+        self._reset_early_exit_estimates()
+
+    def _reset_early_exit_estimates(self) -> None:
+        self._draft_stop_threshold = 0.0
         for slot in self._stale_num_drafted:
             slot.np.fill(self.num_speculative_steps)
         self._stale_slots = [
             np.zeros(0, dtype=np.intp) for _ in self._stale_confidences
         ]
-        self._undrafted = UndraftedConfidence(max_num_reqs, self.num_speculative_steps)
+        self._undrafted = UndraftedConfidence(
+            self.req_states.max_num_reqs, self.num_speculative_steps
+        )
+
+    def reset_confidences(self) -> None:
+        """Forget proposals from the previous drafter, keeping profiled costs."""
+        # Wait for outstanding D2H copies before overwriting the host slots.
+        with gpu_sync_allowed():
+            self._copy_stream.synchronize()
+        self._confidence_probs.fill_(1.0)
+        for slot, resets in zip(self._stale_confidences, self._pending_resets):
+            slot.np.fill(1.0)
+            resets.clear()
+        self._batch_budget = None
+        if self._early_exit is not None:
+            self._reset_early_exit_estimates()
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
