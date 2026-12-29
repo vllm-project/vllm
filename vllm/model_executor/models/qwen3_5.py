@@ -327,8 +327,16 @@ class Qwen3_5ForCausalLMBase(
     # Some community text-only checkpoints keep the extraneous
     # `model.language_model.` prefix inherited from the VL training stack.
     # Strip it so both prefixed and clean checkpoints load correctly.
+    # Pooling checkpoints saved from the VL classes also carry the vision tower,
+    # and the bare `Qwen3_5Model` layout has no leading `model.`.
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_prefix={"model.language_model.": "model.", "mtp.": None},
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "model.visual.": None,
+            "language_model.": "model.",
+            "visual.": None,
+            "mtp.": None,
+        },
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):

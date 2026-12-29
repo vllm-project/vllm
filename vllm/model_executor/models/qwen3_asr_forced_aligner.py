@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_classify
 from vllm.model_executor.models.interfaces_base import default_pooling_type
 from vllm.model_executor.models.qwen3_asr import (
@@ -16,7 +17,11 @@ from vllm.model_executor.models.qwen3_asr import (
     Qwen3ASRMultiModalProcessor,
     Qwen3ASRProcessingInfo,
 )
-from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    WeightsMapper,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
@@ -77,12 +82,15 @@ class Qwen3ASRForcedAlignerForTokenClassification(
         # Classification head replaces lm_head for time-bin prediction.
         # Use model dtype (not head_dtype which defaults to float32 for
         # pooling models) to match the hidden state dtype.
-        self.classifier = nn.Linear(
-            config.text_config.hidden_size,
-            self.classify_num,
-            bias=False,
-            dtype=vllm_config.model_config.dtype,
-        )
+        if get_pp_group().is_last_rank:
+            self.classifier = nn.Linear(
+                config.text_config.hidden_size,
+                self.classify_num,
+                bias=False,
+                dtype=vllm_config.model_config.dtype,
+            )
+        else:
+            self.classifier = PPMissingLayer()
 
         # Token-level pooler to split per-token logits per request
         pooler_config = vllm_config.model_config.pooler_config
@@ -96,7 +104,7 @@ class Qwen3ASRForcedAlignerForTokenClassification(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
 
@@ -107,6 +115,8 @@ class Qwen3ASRForcedAlignerForTokenClassification(
             intermediate_tensors,
             inputs_embeds=inputs_embeds,
         )
+        if not get_pp_group().is_last_rank:
+            return hidden_states
 
         # Apply classification head -> [num_tokens, classify_num]
         return self.classifier(hidden_states)
