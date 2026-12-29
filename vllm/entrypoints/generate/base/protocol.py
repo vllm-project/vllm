@@ -38,6 +38,30 @@ TopLogprobsParam: TypeAlias = Annotated[
     BeforeValidator(lambda v: 0 if v is None else v, json_schema_input_type=int | None),
 ]
 
+# Keep request flags separate from template defaults until the renderer merges them.
+AddGenerationPromptParam: TypeAlias = Annotated[
+    bool | None,
+    Field(
+        description=(
+            "If true, add a generation prompt to start a new assistant message. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to true unless continuing the final message."
+        ),
+    ),
+]
+
+ContinueFinalMessageParam: TypeAlias = Annotated[
+    bool | None,
+    Field(
+        description=(
+            "If true, leave the final message open without an EOS token, "
+            "allowing the model to continue a prefilled response. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to false. Cannot be true when `add_generation_prompt` is true."
+        ),
+    ),
+]
+
 MMPayload: TypeAlias = Literal["tensors", "metadata", "none"]
 
 # Range of a request priority, in the body or the `X-Vllm-Priority` header:
