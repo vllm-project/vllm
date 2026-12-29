@@ -1062,6 +1062,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         scheduler_config = vllm_config.scheduler_config
         if vllm_config.model_config is not None:
+            # Replay auto stores FP16 checkpoints even when the default
+            # prefill computation is FP32. Warm the actual indexed path for
+            # an explicit FP16 prefill override.
+            if self.use_gdp_replayssm:
+                assert cache_config is not None
+                storage_dtype = gdp_replay_state_dtype(
+                    vllm_config.model_config.dtype,
+                    cache_config.mamba_cache_dtype,
+                    cache_config.mamba_ssm_cache_dtype,
+                ).checkpoint
             GDP_PREFILL_PLANS.register_warmup(
                 heads=self.num_heads,
                 head_dim=self.head_dim,
@@ -1071,7 +1081,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 max_num_seqs=scheduler_config.max_num_seqs,
                 max_num_tokens=scheduler_config.max_num_batched_tokens,
                 state_dtype=state_dtype,
-                indexed=fp16_state and fp16_prefill,
+                indexed=fp16_prefill and storage_dtype == torch.float16,
                 philox_rounds=self.philox_rounds,
             )
 
