@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FP8 MoE combine (VLLM_MOE_AG_RS_FP8_COMBINE): how far its result is from
-the exact sum, in eager mode and replayed from a CUDA graph, for 2..8 ranks with
-uneven token counts, and that it is off by default and under
-VLLM_BATCH_INVARIANT."""
+"""FP8 MoE combine (VLLM_MOE_AG_RS_FP8_COMBINE), for 2..8 ranks with uneven
+token counts, in eager mode and replayed from a CUDA graph. Routing and
+numerical error are checked separately: the exchange must give the same bits as
+the same kernels with the all-to-all done by slicing, and the result must be
+within the FP8 rounding bound of the exact fp32 sum. Also that it is off by
+default and under VLLM_BATCH_INVARIANT."""
 
 import os
 
@@ -46,9 +48,10 @@ def _contributions(sizes: list[int], world_size: int, device) -> list[torch.Tens
 
 
 def _check(result, contributions, sizes, rank, reference=None):
-    """`result` is within the FP8 rounding of the peer rows (half an e4m3 ulp,
-    or half the subnormal step) plus the bf16 rounding of the sum; `reference`
-    (a bf16 reduce-scatter) is within its own bf16 rounding of the sum."""
+    """Numerical error: `result` is within the FP8 rounding of the peer rows
+    (half an e4m3 ulp, or half the subnormal step) plus the bf16 rounding of the
+    exact fp32 sum; `reference` (a bf16 reduce-scatter) is within its own bf16
+    rounding of the sum."""
     start, rows = sum(sizes[:rank]), sizes[rank]
     parts = [c[start : start + rows].float() for c in contributions]
     exact = torch.stack(parts).sum(0)
@@ -69,6 +72,23 @@ def _check(result, contributions, sizes, rank, reference=None):
         print(f"rank {rank} sizes {sizes}: relative error of the sum {rel:.4f}")
 
 
+def _local_combine(contributions, sizes, rank):
+    """What the combine returns on `rank`, with the all-to-all done by slicing:
+    each peer's rows for `rank` quantized, in rank order, then summed with the
+    rank's own rows. The kernels work row by row, so a correct exchange gives
+    the same bits."""
+    start, rows = sum(sizes[:rank]), sizes[rank]
+    received = torch.cat(
+        [
+            quantize_rows(c[start : start + rows])
+            for peer, c in enumerate(contributions)
+            if peer != rank
+        ]
+    )
+    own = contributions[rank][start : start + rows]
+    return dequant_sum(own, received, len(contributions), rank)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs a GPU.")
 @pytest.mark.parametrize("sizes", [[64, 64], [7, 0, 33], [16, 1, 0, 40], [9] * 8])
 def test_dequant_sum(sizes):
@@ -84,16 +104,7 @@ def test_dequant_sum(sizes):
             rtol=0,
             atol=0,
         )
-        received = torch.cat(
-            [
-                quantize_rows(c[start : start + rows])
-                for peer, c in enumerate(contributions)
-                if peer != rank
-            ]
-        )
-        own = contributions[rank][start : start + rows]
-        result = dequant_sum(own, received, world_size, rank)
-        _check(result, contributions, sizes, rank)
+        _check(_local_combine(contributions, sizes, rank), contributions, sizes, rank)
 
 
 def _fp8_combine_worker(env, world_size, sizes):
@@ -113,9 +124,14 @@ def _fp8_combine_worker(env, world_size, sizes):
         comm.moe_combine(hidden_states, sizes), reference, rtol=0, atol=0
     )
 
+    # Routing is checked exactly, so a wrong split, row or peer cannot hide
+    # within the FP8 rounding; numerical error is checked on its own.
     os.environ["VLLM_MOE_AG_RS_FP8_COMBINE"] = "1"
     eager = comm.moe_combine(hidden_states, sizes)
     torch.accelerator.synchronize()
+    torch.testing.assert_close(
+        eager, _local_combine(contributions, sizes, rank), rtol=0, atol=0
+    )
     _check(eager, contributions, sizes, rank, reference)
 
     # Split sizes are fixed at capture; replay with fresh inputs into a
@@ -128,10 +144,10 @@ def _fp8_combine_worker(env, world_size, sizes):
     hidden_states.copy_(contributions[rank])
     graph.replay()
     torch.accelerator.synchronize()
-    _check(output, contributions, sizes, rank)
     torch.testing.assert_close(
-        output, comm.moe_combine(hidden_states, sizes), rtol=0, atol=0
+        output, _local_combine(contributions, sizes, rank), rtol=0, atol=0
     )
+    _check(output, contributions, sizes, rank)
 
     # Batch-invariant mode keeps its exact reduce-scatter.
     os.environ["VLLM_BATCH_INVARIANT"] = "1"
