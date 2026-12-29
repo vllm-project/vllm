@@ -293,7 +293,7 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
             touched_ranges,
             mamba_plan,
             local_blocks,
-            include_null_block=ran_probes,
+            include_null_block=ran_probes and bool(kv_groups),
         )
         if block_ids:
             runner._zero_probe_blocks(0, 0, block_ids=block_ids)

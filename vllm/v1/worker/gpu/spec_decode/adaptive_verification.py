@@ -4270,8 +4270,11 @@ class AdaptiveVerificationManager:
             self._pending_probe_mode = probe_mode
             self._pending_probe_round = int(serving_round)
             if probe_mode in (ProposalMode.CHAIN, ProposalMode.TREE):
+                # Mark BOTH banks awaiting refit so a bank joining mid-probe on
+                # the hold step cannot pair unrefitted predictions if only the
+                # other bank was graded on step 1.
+                self._probe_awaiting_refit_banks = [probe_mode, probe_mode]
                 for bank in self._last_forecast_active_banks:
-                    self._probe_awaiting_refit_banks[bank] = probe_mode
                     self._bank_cold_probed_mask[bank] |= probe_mode.bit
         if self.supports_chain_mode and publish_width == 0:
             self._probe_awaiting_refit_banks = [None, None]

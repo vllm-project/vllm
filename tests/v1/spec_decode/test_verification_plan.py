@@ -5856,7 +5856,7 @@ def test_counterfactual_monotonicity_periodic_b1_guard_bank_cold_and_dp_reset():
                 to_tree=True,
             )
             assert p15 is not None and p10 is not None
-            assert float(p15[0, 2]) > float(p10[0, 2]) + 1e-3
+            assert float(p15[0][0, 2]) > float(p10[0][0, 2]) + 1e-3
 
         low_in = np.array([[0.4, 0.2], [0.4, 0.15]], dtype=np.float32)
         b_hi = np.array([0.0, 0.3, 0.3], dtype=np.float64)
@@ -5881,8 +5881,22 @@ def test_counterfactual_monotonicity_periodic_b1_guard_bank_cold_and_dp_reset():
             ProposalMode.CHAIN,
         ]
 
-        # 6c. Probe hold step without grading stays tagged per bank; grading
-        #     only bank 0 releases bank 0 while keeping bank 1 unrefitted.
+        # 6c. Probe fired with only bank 0 active still arms BOTH banks for
+        #     refit protection so a bank 1 joining on the hold step stays
+        #     tagged unrefitted when only bank 0 is graded on step 1.
+        mgr._last_forecast_active_banks = (0,)
+        mgr._probe_awaiting_refit_banks = [None, None]
+        mgr.build_step_verification_plan(
+            agreed_mode=ProposalMode.CHAIN,
+            probe_mode=ProposalMode.CHAIN,
+            serving_round=100,
+            local_skip_drafts=False,
+            num_spec_tokens_to_schedule=7,
+        )
+        assert mgr._probe_awaiting_refit_banks == [
+            ProposalMode.CHAIN,
+            ProposalMode.CHAIN,
+        ]
         mgr._unrefitted_probe_rounds_by_bank = [set(), set()]
         mgr._draft_step_seq = 50
         dummy_batch = SimpleNamespace(idx_mapping_np=np.array([0], dtype=np.intp))
