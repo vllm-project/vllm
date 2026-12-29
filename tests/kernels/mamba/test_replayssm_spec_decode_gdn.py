@@ -236,3 +236,79 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="Requires the Hopper ReplaySSM kernel",
+)
+@pytest.mark.parametrize("ring_len", [WINDOW + 8, WINDOW + 9])
+def test_gdn_replayssm_fused_verify(ring_len):
+    """Check gated outputs and resume from a rejected suffix across a flush."""
+    set_random_seed(0)
+    device = current_platform.device_type
+    slot = 1
+    slots = torch.tensor([slot, NULL_BLOCK_ID], device=device, dtype=torch.int32)
+    trackers = torch.zeros(2, 4, dtype=torch.int32, device=device)
+    start, live = trackers[:, 0], trackers[:, 1]
+    start[slot] = ring_len - 2
+    state = torch.randn(2, HV, V, K, device=device)
+    expected = state[slot].double()
+    d_cache = torch.full((2, HV, ring_len, V), float("nan"), device=device)
+    k_cache = torch.full((2, H, ring_len, K), float("nan"), device=device)
+    g_cache = torch.full((2, HV, ring_len), float("nan"), device=device)
+    A_log = torch.linspace(-4.0, 1.0, HV, device=device)
+    bias = torch.randn(HV, device=device)
+    weight = torch.randn(V, device=device)
+    eps = 1e-6
+    for length, accepted in [(8, 6), (5, 4), (8, 1), (1, 1), (8, 8)]:
+        # Use the strided gate view from the packed QKVZ projection.
+        shape = (length + 1, 2 * H * K + 2 * HV * V)
+        packed = torch.randn(shape, device=device, dtype=torch.bfloat16)
+        x, z = packed.split([2 * H * K + HV * V, HV * V], dim=-1)
+        gate = z.view(-1, HV, V)
+        a, b = torch.randn(length + 1, 2 * HV, device=device, dtype=x.dtype).chunk(
+            2, -1
+        )
+        cu = torch.tensor([0, length, length + 1], device=device, dtype=torch.int32)
+        out = torch.full_like(gate, float("nan"), memory_format=torch.contiguous_format)
+        before = trackers.clone()
+        torch.ops._C.gdn_fp32_ring_verify(
+            x,
+            a,
+            b,
+            A_log,
+            bias,
+            state,
+            d_cache,
+            k_cache,
+            g_cache,
+            start,
+            live,
+            slots,
+            cu,
+            out,
+            gate,
+            weight,
+            eps,
+            NULL_BLOCK_ID,
+        )
+        assert torch.equal(trackers, before)
+        assert out[length].eq(0).all()
+        q, k, v, g, beta = _ref_inputs(x, a, b, A_log, bias, K**-0.5)
+        current = expected
+        for i in range(length):
+            current, y = _step_ref(current, q[i], k[i], v[i], g[i], beta[i])
+            if i + 1 == accepted:
+                expected = current
+            y = F.rms_norm(y.bfloat16().float(), (V,), weight, eps)
+            y *= F.silu(gate[i].float())
+            assert _rel(out[i], y) < 1e-2
+        if int(live[slot]) + length > WINDOW:
+            start[slot] = (start[slot] + live[slot]) % ring_len
+            live[slot] = 0
+        live[slot] += accepted
+        resumed = _ring_state(
+            state, d_cache, k_cache, g_cache, slot, int(start[slot]), int(live[slot])
+        )
+        assert _rel(resumed, expected) < TOL[torch.float32][0]

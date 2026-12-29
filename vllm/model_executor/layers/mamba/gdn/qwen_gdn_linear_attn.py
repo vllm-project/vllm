@@ -1201,6 +1201,22 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
+        self.use_fused_replayssm_verify = (
+            self.use_replayssm
+            and self.num_spec == 7
+            and self.num_v_heads % self.num_k_heads == 0
+            and self._fused_gdn_gated_rms_norm is None
+            and self.dt_bias.dtype in (torch.float32, torch.bfloat16)
+            and self.A_log.dtype == torch.float32
+            and hasattr(torch.ops._C, "gdn_fp32_ring_verify")
+            and self.get_state_dtype()[1] == torch.float32
+            and self.replayssm_buffer_len == 16
+            and self.norm.activation == "silu"
+            and self.beta_scale == 1.0
+            and self.head_k_dim == self.head_v_dim == 128
+            and not self.gqa_interleaved_layout
+            and current_platform.is_device_capability(90)
+        )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1781,7 +1797,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
 
         use_fused_gdn_spec_decode = (
-            self.enable_fused_gdn_spec_decode
+            (self.enable_fused_gdn_spec_decode or self.use_fused_replayssm_verify)
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
@@ -2387,6 +2403,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
         *,
         skip_spec: bool = False,
+        replay_gate: torch.Tensor | None = None,
     ) -> None:
         """Core conv1d + recurrent attention (standard path).
 
@@ -2397,6 +2414,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out: Pre-allocated output buffer for attention results.
             skip_spec: If True, skip the contiguous spec prefix (already
                 computed by the caller) and run only the non-spec tail.
+            replay_gate: SiLU gate for fused ReplaySSM verification and RMSNorm.
 
         """
         forward_context = get_forward_context()
@@ -2739,7 +2757,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if run_spec and self.use_replayssm:
+        if run_spec and replay_gate is not None:
+            assert self.use_replayssm and spec_slice is not None
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
+            assert mixed_qkv_spec is not None
+            n = attn_metadata.num_spec_decodes
+            assert attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0
+            # Keep the upstream page format and acceptance logic. Only a pure
+            # speculative batch can skip the external gated RMS normalization.
+            torch.ops._C.gdn_fp32_ring_verify(
+                mixed_qkv_spec,
+                a_spec,
+                b_spec,
+                self.A_log,
+                self.dt_bias,
+                *self.kv_cache[1:5],
+                self._replayssm_ring_start,
+                self._replayssm_prev_num_accepted,
+                spec_state_indices_tensor[:n, 0],
+                spec_query_start_loc[: n + 1],
+                core_attn_out[spec_slice],
+                replay_gate[spec_slice],
+                self.norm.weight,
+                self.layer_norm_epsilon,
+                NULL_BLOCK_ID,
+            )
+            core_attn_out_spec, last_recurrent_state = None, None
+        elif run_spec and self.use_replayssm:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert mixed_qkv_spec is not None
@@ -3651,6 +3696,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         # No zero fill in either branch: the kernels write every actual row,
         # and padding rows only feed row-wise ops (same as forward_cuda).
+        if (
+            self.use_fused_replayssm_verify
+            and attn_metadata.spec_sequence_masks is not None
+            and attn_metadata.num_prefills == attn_metadata.num_decodes == 0
+            and attn_metadata.num_spec_decodes > 0
+        ):
+            self._forward_core(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+                replay_gate=output_gate,
+            )
+            return
         if self._can_use_fused_gdn_mtp_decode(attn_metadata) and (
             attn_metadata.num_prefills == 0 or attn_metadata.is_spec_prefix_contiguous
         ):
