@@ -56,6 +56,7 @@ class NvFp4MoeBackend(Enum):
     MARLIN = "MARLIN"
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
+    FLYDSL = "FLYDSL"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
@@ -161,6 +162,12 @@ def backend_to_kernel_cls(
             HummingGroupedExperts,
             HummingIndexedExperts,
         ]
+    elif backend == NvFp4MoeBackend.FLYDSL:
+        from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.experts import (
+            Rdna4FlydslNvFp4Experts,
+        )
+
+        return [Rdna4FlydslNvFp4Experts]
     elif backend == NvFp4MoeBackend.EMULATION:
         from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
             Nvfp4QuantizationEmulationTritonExperts,
@@ -190,6 +197,7 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "marlin": NvFp4MoeBackend.MARLIN,
         "humming": NvFp4MoeBackend.HUMMING,
         "emulation": NvFp4MoeBackend.EMULATION,
+        "flydsl": NvFp4MoeBackend.FLYDSL,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -251,6 +259,7 @@ def select_nvfp4_moe_backend(
     # FLASHINFER_B12X is intentionally excluded from auto-selection until
     # the upstream CUTLASS SM121 MMA op guard is resolved; use
     # moe_backend="flashinfer_b12x" to opt in explicitly.
+    # FlyDSL uses FP8 activations. Keep it explicit opt-in via --moe-backend.
     AVAILABLE_BACKENDS = [
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
@@ -522,8 +531,11 @@ def convert_to_nvfp4_moe_kernel_format(
         # for other experts - other selection strategies may be used.
         a13_scale = 1.0 / a13_scale.max().to(torch.float32)
         a2_scale = 1.0 / a2_scale.max().to(torch.float32)
-    elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
-        # The megakernel transforms the checkpoint tensors itself at init.
+    elif nvfp4_backend in (
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLYDSL,
+    ):
+        # The megakernel transforms weights itself. FlyDSL reads checkpoint order.
         pass
     else:
         raise ValueError(f"Unknown NvFp4 backend for MoE: {nvfp4_backend}")
@@ -579,6 +591,17 @@ def make_nvfp4_moe_quant_config(
             gemm1_alpha=swiglu_alpha,
             gemm1_beta=swiglu_beta,
             gemm1_clamp_limit=swiglu_limit,
+        )
+    elif backend == NvFp4MoeBackend.FLYDSL:
+        return FusedMoEQuantConfig.make(
+            quant_dtype=torch.float8_e4m3fn,
+            weight_dtype="nvfp4",
+            per_act_token_quant=True,
+            g1_alphas=w13_scale_2,
+            g2_alphas=w2_scale_2,
+            w1_scale=w13_scale,
+            w2_scale=w2_scale,
+            is_scale_swizzled=False,
         )
     elif backend == NvFp4MoeBackend.EMULATION:
         return nvfp4_moe_quant_config(

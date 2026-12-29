@@ -9,6 +9,10 @@ This is a per-TP-shard benchmark: it times the routed experts (including
 alignment, activation QDQ, and the local top-k sum), not routing, shared
 experts, or TP communication. Tuning distributes token counts across the
 visible GPUs, with one copy of the same TP shard per worker.
+
+On gfx1201, --compare-flydsl compares the existing per-token NVFP4 emulation
+benchmark to the opt-in FlyDSL backend on identical weights and routes.
+The latter uses FP8 activations, so output equality is not expected.
 """
 
 import argparse
@@ -19,6 +23,7 @@ import statistics
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -294,9 +299,12 @@ def benchmark_on_gpu(
     args: argparse.Namespace, gpu_id: int, batch_sizes: list[int]
 ) -> dict[int, dict[str, Config]]:
     torch.accelerator.set_device_index(gpu_id)
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1201
 
-    if not on_gfx950():
+    if args.compare_flydsl:
+        if not on_gfx1201():
+            raise RuntimeError("--compare-flydsl requires ROCm gfx1201")
+    elif not on_gfx950():
         raise RuntimeError("This benchmark requires ROCm gfx950")
     torch.manual_seed(args.seed)
     config = {}
@@ -369,6 +377,26 @@ def benchmark_on_gpu(
     # Recover the original software decode and generic launch settings.
     baseline.use_gfx950_fp4_cvt = False
 
+    flydsl = None
+    if args.compare_flydsl:
+        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+            make_nvfp4_moe_quant_config,
+            select_nvfp4_moe_backend,
+        )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kNvfp4Dynamic,
+            kNvfp4Static,
+        )
+
+        # The tuner uses a placeholder beta of 1.0. Forward only the actual
+        # checkpoint overrides to the capability checks.
+        requested = replace(
+            moe, moe_backend="flydsl", swiglu_beta=config.get("swiglu_beta")
+        )
+        backend, cls = select_nvfp4_moe_backend(requested, kNvfp4Static, kNvfp4Dynamic)
+        quant = make_nvfp4_moe_quant_config(backend, s1, s2, g1, g2, a_scale, a_scale)
+        flydsl = cls(requested, quant)
+
     def benchmark_batch(m: int) -> dict[str, Config]:
         torch.manual_seed(args.seed)
         x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16)
@@ -386,9 +414,13 @@ def benchmark_on_gpu(
         weights = weights * config.get("routed_scaling_factor", 1.0)
         out = torch.empty_like(x)
         workspace13 = torch.empty(m * top_k * width, device="cuda", dtype=x.dtype)
-        workspace2 = torch.empty(
-            m * top_k * max(hidden, 2 * width), device="cuda", dtype=x.dtype
-        )
+        size = m * top_k * max(hidden, 2 * width)
+        if flydsl is not None:
+            _, (scratch,), _ = flydsl.workspace_shapes(
+                m, 2 * width, hidden, top_k, num_experts, num_experts, None, activation
+            )
+            size = max(size, scratch)
+        workspace2 = torch.empty(size, device="cuda", dtype=x.dtype)
 
         def run(experts):
             experts.apply(
@@ -415,6 +447,36 @@ def benchmark_on_gpu(
         def matches():
             return torch.equal(reference, out.view(torch.int16))
 
+        def compare(candidate):
+            times = [[], []]
+            arms = (baseline, candidate)
+            for i in range(4):
+                for arm in (i % 2, 1 - i % 2):
+                    times[arm].append(benchmark_us(partial(run, arms[arm]), repeats=40))
+            base_us, tuned_us = map(statistics.median, times)
+            return {
+                "m": m,
+                "gpu": gpu_id,
+                "rank": args.rank,
+                "baseline_us": round(base_us, 2),
+                "tuned_us": round(tuned_us, 2),
+                "speedup": round(base_us / tuned_us, 3),
+            }
+
+        if flydsl is not None:
+            run(flydsl)
+            ref = reference.view(x.dtype).float()
+            if not torch.isfinite(out).all() or not torch.isfinite(ref).all():
+                raise RuntimeError(f"Non-finite output at M={m}")
+            # Measures the effect of changing activation precision. Correctness
+            # against a matching FP8 reference is checked in the kernel tests.
+            delta = (out.float() - ref).norm() / ref.norm().clamp_min(1e-12)
+            result = compare(flydsl)
+            result["flydsl_us"] = result.pop("tuned_us")
+            result["relative_l2_vs_emulation"] = delta.item()
+            print(json.dumps(result), flush=True)
+            return {}
+
         tuned.configs = None
         seed = tuned._get_gemm_configs(w1, w2, x.dtype, m, top_k)
         # Tune hardware decode last so its config is exported as before.
@@ -430,21 +492,8 @@ def benchmark_on_gpu(
             equal = matches()
             if not equal:
                 raise RuntimeError(f"Non-bitwise result at M={m}, TP rank {args.rank}")
-            times = [[], []]
-            arms = (baseline, tuned)
-            for i in range(4):
-                for arm in (i % 2, 1 - i % 2):
-                    times[arm].append(benchmark_us(partial(run, arms[arm]), repeats=40))
-            base_us, tuned_us = map(statistics.median, times)
-            result = {
-                "m": m,
-                "gpu": gpu_id,
-                "rank": args.rank,
-                "baseline_us": round(base_us, 2),
-                "tuned_us": round(tuned_us, 2),
-                "speedup": round(base_us / tuned_us, 3),
-                "bitwise_equal": equal,
-            }
+            result = compare(tuned)
+            result["bitwise_equal"] = equal
             if args.tune:
                 result["use_gfx950_fp4_cvt"] = use_fp4_cvt
             print(json.dumps(result), flush=True)
@@ -459,7 +508,9 @@ def benchmark_on_gpu(
 
 def main(args: argparse.Namespace) -> None:
     if not current_platform.is_rocm():
-        raise SystemExit("This benchmark requires ROCm gfx950")
+        raise SystemExit("This benchmark requires ROCm")
+    if args.compare_flydsl and (args.tune or args.output is not None):
+        raise SystemExit("--compare-flydsl cannot be used with --tune or --output")
     if not 0 <= args.rank < args.tp_size:
         raise SystemExit("--rank must be in [0, --tp-size)")
     if any(m <= 0 for m in args.batch_sizes):
@@ -549,5 +600,10 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--output", type=Path, help="Write the selected configs as JSON"
+    )
+    parser.add_argument(
+        "--compare-flydsl",
+        action="store_true",
+        help="Compare per-token NVFP4 emulation and FP8 FlyDSL experts on gfx1201",
     )
     main(parser.parse_args())

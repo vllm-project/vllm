@@ -54,6 +54,39 @@ Explicit activation overrides and backend choices take precedence. For example,
 emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
 requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
 
+## RDNA4 NVFP4 MoE with FlyDSL
+
+On ROCm gfx1201, select the FlyDSL experts explicitly with
+`--moe-backend flydsl`. Install `flydsl>=0.5.5` in the vLLM environment.
+For example, on a single Radeon AI PRO R9700, run
+
+```bash
+vllm serve nvidia/Qwen3-30B-A3B-NVFP4 --moe-backend flydsl --dtype bfloat16 \
+    --max-model-len 4096 --max-num-seqs 16 --max-num-batched-tokens 2048
+```
+
+The experts read packed NVFP4 weights and one E4M3 scale per 16 values.
+They expand the weights to FP8 in registers and quantize each input and
+intermediate row to FP8 dynamically. The model still receives BF16 outputs.
+This changes the activation precision from NVFP4 and can change generated
+tokens. `VLLM_STRICT_QUANT_SCHEME=1` rejects this change. Leave
+`--moe-backend` at `auto` to keep the default selection.
+
+The selector uses the local dimensions below and the number of input tokens.
+It processes larger batches in chunks of up to 8192 tokens.
+
+| Hidden size | Intermediate size per rank | Local experts | Top-k |
+| ---: | ---: | ---: | ---: |
+| 2048 | 512 | 256 | 8 |
+| 2048 | 768 | 128 | 8 |
+| 2304 | 1152 | 128 | 8 |
+| 2560 | 640 | 512 | 10 |
+| 2816 | 704 | 128 | 8 |
+
+Use BF16 inputs, standard activation layout and gated SiLU, tanh GELU or SiTU.
+Explicit requests fail for other shapes, expert parallelism, expert bias,
+LoRA, SwiGLU clamps or custom SwiGLU parameters, and per-token NVFP4 overrides.
+
 ## Hadamard Input Transforms (QuIP)
 
 Compressed-tensors NVFP4 checkpoints with a QuIP-style Hadamard input transform (`transform_config` with `type: hadamard` and `head_dim` of 16, 32, 64, or 128) run on the Humming backend by default on compute capability 10.0 and newer. The Hadamard is fused with input quantization, and the activation dtype declared by the checkpoint is used, with no fallback to 16-bit activations.
