@@ -28,6 +28,7 @@ from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -246,6 +247,12 @@ class EngineCoreClient(ABC):
     def get_weight_version(self) -> str:
         raise NotImplementedError
 
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        raise NotImplementedError
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        raise NotImplementedError
+
     async def execute_dummy_batch_async(self) -> None:
         raise NotImplementedError
 
@@ -259,6 +266,14 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def get_weight_version_async(self) -> str:
+        raise NotImplementedError
+
+    async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
+        raise NotImplementedError
+
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
         raise NotImplementedError
 
     def abort_requests(self, request_ids: list[str]) -> None:
@@ -516,6 +531,14 @@ class InprocClient(EngineCoreClient):
 
     def get_weight_version(self) -> str:
         return self.engine_core.get_weight_version()
+
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        return WeightUpdateState.merge_info([self.engine_core.get_weight_info()])
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.engine_core.finish_weight_update(weight_version)
+        if weight_version is not None:
+            self.engine_core.set_weight_version(weight_version, True)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.engine_core.add_lora(lora_request)
@@ -1201,6 +1224,14 @@ class SyncMPClient(MPClient):
     def get_weight_version(self) -> str:
         return self.call_utility("get_weight_version")
 
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        return WeightUpdateState.merge_info([self.call_utility("get_weight_info")])
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.call_utility("finish_weight_update", weight_version)
+        if weight_version is not None:
+            self.call_utility("set_weight_version", weight_version, True)
+
     def collective_rpc(
         self,
         method: str | Callable[..., _R],
@@ -1508,6 +1539,18 @@ class AsyncMPClient(MPClient):
 
     async def get_weight_version_async(self) -> str:
         return await self.call_utility_consensus_async("get_weight_version")
+
+    async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
+        return WeightUpdateState.merge_info(
+            await self.call_utility_all_async("get_weight_info")
+        )
+
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        await self.call_utility_async("finish_weight_update", weight_version)
+        if weight_version is not None:
+            await self.call_utility_async("set_weight_version", weight_version, True)
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
         return await self.call_utility_consensus_async("add_lora", lora_request)
