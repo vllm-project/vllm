@@ -679,9 +679,9 @@ class ReLUSquaredActivation(CustomOp):
 # --8<-- [start:xielu]
 @CustomOp.register("xielu")
 class XIELU(CustomOp):
-    """Applies the xIELU activation function introduced in https://arxiv.org/abs/2411.13010
-    If the user has installed the nickjbrowning/XIELU, we import xIELU CUDA
-    Otherwise, we emit a single warning and use xIELU Python
+    """Applies the xIELU activation introduced in https://arxiv.org/abs/2411.13010.
+
+    Falls back to Python if the optional CUDA implementation is unavailable.
     """
 
     # --8<-- [end:xielu]
