@@ -139,12 +139,35 @@ def _num_draft_slots(model_runner: GPUModelRunner) -> int:
     return spec_config.max_num_new_slots_for_drafting if spec_config is not None else 0
 
 
+def _max_warmup_spec_reqs(
+    model_runner: GPUModelRunner, base_reqs: int | None = None
+) -> int:
+    """Maximum requests whose draft queries and reserved slots fit max_num_tokens."""
+    cap = model_runner.max_num_reqs if base_reqs is None else base_reqs
+    sched_cfg = getattr(model_runner, "scheduler_config", None) or getattr(
+        model_runner.vllm_config, "scheduler_config", None
+    )
+    active_cap = getattr(sched_cfg, "max_num_active_seqs", None)
+    if active_cap is not None:
+        cap = min(cap, active_cap)
+    speculator = getattr(model_runner, "speculator", None)
+    num_query_per_req = (
+        0
+        if getattr(speculator, "context_kv_only", False)
+        else getattr(speculator, "num_query_per_req", None)
+    )
+    if isinstance(num_query_per_req, int) and num_query_per_req > 0:
+        per_req = num_query_per_req + _num_draft_slots(model_runner)
+        cap = min(cap, max(1, model_runner.max_num_tokens // per_req))
+    return max(1, cap)
+
+
 def _cap_num_warmup_reqs(
     model_runner: GPUModelRunner, num_reqs: int, num_tokens_per_req: int
 ) -> int:
     """Limit synthetic requests to the scheduler's token budget."""
     return min(
-        num_reqs,
+        _max_warmup_spec_reqs(model_runner, num_reqs),
         model_runner.max_num_tokens
         // (num_tokens_per_req + _num_draft_slots(model_runner)),
     )
@@ -278,7 +301,8 @@ def run_mixed_prefill_decode_warmup(
     prefill_only_fallback, the prefills run alone when request slots rather
     than tokens limit them, including on a runner limited to one request.
     """
-    with_decode = model_runner.max_num_reqs >= 2
+    max_warmup_reqs = _max_warmup_spec_reqs(model_runner)
+    with_decode = max_warmup_reqs >= 2
     if model_runner.is_pooling_model or not (with_decode or prefill_only_fallback):
         return False
 
@@ -289,17 +313,17 @@ def run_mixed_prefill_decode_warmup(
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
     if spread_prefills:
-        num_requested = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
+        num_requested = _cap_num_warmup_reqs(model_runner, max_warmup_reqs, 1)
         if num_requested <= cdiv(num_tokens, max_prefill_len):
             return False
     else:
         num_requested = cdiv(num_tokens - decode_query_len, max_prefill_len)
     if with_decode and prefill_only_fallback:
         # The decode request takes a slot a further prefill could fill.
-        with_decode = num_requested < model_runner.max_num_reqs
+        with_decode = num_requested < max_warmup_reqs
     num_decode_reqs = int(with_decode)
     decode_scheduled_tokens = num_decode_reqs * decode_query_len
-    max_prefill_reqs = model_runner.max_num_reqs - num_decode_reqs
+    max_prefill_reqs = max(0, max_warmup_reqs - num_decode_reqs)
     if spread_prefills:
         # As the scheduler admits them: a token and its draft slots each.
         num_prefill_reqs = min(
@@ -704,9 +728,14 @@ def _warmup_kernels(
     prompt_len = decode_query_len + 1
     prompt_token_ids = list(range(prompt_len))
     # Upper bound on the decode steps built in `decode_steps` below.
+    warm_mixed_tree = (
+        not model_runner.is_pooling_model
+        and num_spec_steps > 0
+        and getattr(model_runner, "spec_tree_inputs", None) is not None
+    )
     num_decode_steps = 1
     if not model_runner.is_pooling_model:
-        num_decode_steps = 5 if num_spec_steps > 0 else 3
+        num_decode_steps = (6 if warm_mixed_tree else 5) if num_spec_steps > 0 else 3
     # Size the block allocation for the worst case: every request advancing
     # decode_query_len tokens on every decode step.
     decode_len = prompt_len + num_decode_steps * decode_query_len
@@ -792,11 +821,15 @@ def _warmup_kernels(
         for i in range(num_reqs)
     ]
 
+    run_mixed_tree_step = warm_mixed_tree and num_reqs >= 2
+    initial_new_reqs = new_reqs[:-1] if run_mixed_tree_step else new_reqs
+    initial_req_ids = req_ids[:-1] if run_mixed_tree_step else req_ids
+
     prefill_output = SchedulerOutput.make_empty()
     prefill_output.num_spec_tokens_to_schedule = num_spec_steps
-    prefill_output.scheduled_new_reqs = new_reqs
-    prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
-    prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+    prefill_output.scheduled_new_reqs = initial_new_reqs
+    prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in initial_req_ids}
+    prefill_output.total_num_scheduled_tokens = prompt_len * len(initial_req_ids)
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
@@ -812,12 +845,13 @@ def _warmup_kernels(
             vocab_size = model_runner.model_config.get_vocab_size()
             bitmask_width = (vocab_size + 31) // 32
             grammar_bitmask = np.full(
-                (len(req_ids) * model_runner.decode_query_len, bitmask_width),
+                (len(initial_req_ids) * model_runner.decode_query_len, bitmask_width),
                 fill_value=-1,
                 dtype=np.int32,
             )
             grammar_output = GrammarOutput(
-                structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
+                structured_output_request_ids=initial_req_ids,
+                grammar_bitmask=grammar_bitmask,
             )
 
         worker_sample_tokens(grammar_output)
@@ -825,6 +859,42 @@ def _warmup_kernels(
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
+
+        if run_mixed_tree_step:
+            # Warm mixed prefill + tree decode so slot-masking and mixed
+            # dual-plane tree kernels compile before the JIT monitor activates,
+            # independent of FlashInfer or extensible KV cache sizing.
+            mixed_cached = CachedRequestData.make_empty()
+            mixed_cached.req_ids = [req_ids[0]]
+            mixed_cached.num_computed_tokens = [req_computed[0]]
+            mixed_cached.num_output_tokens = [1]
+            after0 = req_computed[0] + decode_query_len
+            deltas0 = [
+                block_count(after0, spec) - held
+                for spec, held in zip(kv_cache_groups, req_blocks[0])
+            ]
+            mixed_cached.new_block_ids = [
+                tuple(map(list, blocks.alloc(deltas0))) if any(deltas0) else None
+            ]
+            req_blocks[0] = [
+                held + delta for held, delta in zip(req_blocks[0], deltas0)
+            ]
+
+            mixed_output = SchedulerOutput.make_empty()
+            mixed_output.num_spec_tokens_to_schedule = num_spec_steps
+            mixed_output.scheduled_new_reqs = [new_reqs[-1]]
+            mixed_output.scheduled_cached_reqs = mixed_cached
+            mixed_output.num_scheduled_tokens = {
+                req_ids[0]: decode_query_len,
+                req_ids[-1]: prompt_len,
+            }
+            mixed_output.scheduled_spec_decode_tokens = {
+                req_ids[0]: [0] * num_spec_steps
+            }
+            mixed_output.total_num_scheduled_tokens = decode_query_len + prompt_len
+            worker_execute_model(mixed_output)
+            worker_sample_tokens(None)
+            req_computed[0] += decode_query_len
 
         def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""

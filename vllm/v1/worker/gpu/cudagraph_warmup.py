@@ -36,12 +36,13 @@ def _warmup_regime(
     compile_ranges: Sequence[Range],
 ) -> WarmupRegime | None:
     """Return a shared regime key, or None to warm `desc` individually."""
-    if (
+    if desc.tree_verify or (
         desc.cg_mode == CUDAGraphMode.FULL
         and desc.uniform_token_count is None
         and desc.max_query_len is None
     ):
-        # Unbounded mixed FULL graphs use num_tokens as max_query_len.
+        # Unbounded mixed FULL graphs use num_tokens as max_query_len, and
+        # tree verify selects 2D vs 3D Triton kernels per batch geometry.
         return None
     compile_range: Range | None = None
     if compilation_config.mode == CompilationMode.VLLM_COMPILE:

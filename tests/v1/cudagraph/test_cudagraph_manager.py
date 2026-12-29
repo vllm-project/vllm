@@ -996,7 +996,8 @@ def _dispatch_dp_pair(manager, batches, parallel_config=None):
     votes = []
     for num_reqs, num_tokens, query_len in batches:
         desc = manager.dispatch(num_reqs, num_tokens, query_len, num_active_loras=0)
-        # Tokens, mode, uniform length, max query length, ubatching, requests, drafts.
+        # Tokens, mode, uniform length, max query length, ubatching, requests, drafts,
+        # tree_verify vote (1 = active ordinary attention).
         votes.append(
             torch.tensor(
                 [
@@ -1007,6 +1008,7 @@ def _dispatch_dp_pair(manager, batches, parallel_config=None):
                     int(allow_ubatching),
                     num_reqs,
                     0,
+                    1,
                 ],
                 dtype=torch.int32,
             )
@@ -1222,6 +1224,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
                 0,
                 4,
                 0,
+                1,
             ]
         )
 

@@ -132,6 +132,8 @@ class PromptLogprobsWorker:
         num_computed_tokens: torch.Tensor,
         # [max_num_reqs]
         prompt_lens: np.ndarray,
+        # [max_num_reqs]
+        prompt_lens_gpu: torch.Tensor | None = None,
     ) -> dict[str, LogprobsTensors]:
         idx_mapping_np = input_batch.idx_mapping_np
         needs_prompt_logprobs = self.uses_prompt_logprobs[idx_mapping_np]
@@ -166,6 +168,7 @@ class PromptLogprobsWorker:
             input_batch.idx_mapping,
             num_computed_tokens,
             all_token_ids,
+            prompt_lens=prompt_lens_gpu,
         )
         prompt_token_ids, prompt_logprobs, prompt_ranks = (
             compute_prompt_logprobs_with_chunking(
@@ -194,7 +197,13 @@ class PromptLogprobsWorker:
                 f"start_idx ({start_idx}) >= end_idx ({end_idx})"
             )
             if not req_is_prompt_chunked:
-                end_idx -= 1
+                # Cap at real prompt tokens minus the final sampled token so
+                # fixed-width speculative prefill padding never exposes
+                # trailing padded rows from a reused request slot.
+                real_prompt_rows = max(
+                    0, int(prompt_lens[i]) - int(computed_prefill[i]) - 1
+                )
+                end_idx = min(end_idx - 1, start_idx + real_prompt_rows)
             # Skip rows before prompt_logprob_start.
             start_idx += max(int(prompt_logprob_start[i]) - int(computed_prefill[i]), 0)
 
@@ -241,6 +250,8 @@ def _prompt_logprobs_token_ids_kernel(
     num_computed_tokens_ptr,
     all_token_ids_ptr,
     all_token_ids_stride,
+    prompt_lens_ptr,
+    HAS_PROMPT_LENS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
@@ -251,15 +262,18 @@ def _prompt_logprobs_token_ids_kernel(
     query_len = query_end - query_start
 
     num_computed_tokens = tl.load(num_computed_tokens_ptr + req_state_idx)
+    prompt_len = tl.load(prompt_lens_ptr + req_state_idx) if HAS_PROMPT_LENS else 0
     for i in range(0, query_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < query_len
         # NOTE(woosuk): We should shift the pos by one
         # because the logprob is computed for the next token.
         target_pos = num_computed_tokens + 1 + block
+        load_mask = mask & (target_pos < prompt_len) if HAS_PROMPT_LENS else mask
         token_ids = tl.load(
             all_token_ids_ptr + req_state_idx * all_token_ids_stride + target_pos,
-            mask=mask,
+            mask=load_mask,
+            other=0,
         )
         tl.store(
             prompt_logprobs_token_ids_ptr + query_start + block, token_ids, mask=mask
@@ -272,9 +286,11 @@ def get_prompt_logprobs_token_ids(
     idx_mapping: torch.Tensor,
     num_computed_tokens: torch.Tensor,
     all_token_ids: torch.Tensor,
+    prompt_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     token_ids = torch.empty(num_tokens, dtype=torch.int64, device=idx_mapping.device)
     num_reqs = idx_mapping.shape[0]
+    has_prompt_lens = prompt_lens is not None
     _prompt_logprobs_token_ids_kernel[(num_reqs,)](
         token_ids,
         query_start_loc,
@@ -282,6 +298,8 @@ def get_prompt_logprobs_token_ids(
         num_computed_tokens,
         all_token_ids,
         all_token_ids.stride(0),
+        prompt_lens if has_prompt_lens else num_computed_tokens,
+        HAS_PROMPT_LENS=has_prompt_lens,
         BLOCK_SIZE=1024,
     )
     return token_ids
