@@ -824,7 +824,9 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
 @pytest.mark.parametrize(
     "generation_paused", [False, True], ids=["ft", "generation+ft"]
 )
-def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
+def test_survivors_can_resume_after_scale_down(
+    monkeypatch, generation_paused, caplog_vllm
+):
     core, _ = _cadenced_dp_engine_core(
         monkeypatch, [(False, generation_paused), (False, False)], 1
     )
@@ -850,6 +852,8 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     sentinel.on_fault(FaultTolerancePause())
     core.model_executor.collective_rpc.assert_not_called()
     sentinel.scale_down(FaultToleranceRequest("scale_down", {"removed_dp_ranks": [1]}))
+    assert "instruction=scale_down status -> HEALTHY" in caplog_vllm.text
+    assert "cumulative dead_dp_ranks=[1]" in caplog_vllm.text
 
     if generation_paused:
         # Resume as soon as recovery completes, before the next engine step.

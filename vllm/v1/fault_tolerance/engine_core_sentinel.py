@@ -129,6 +129,8 @@ class EngineCoreSentinel:
             )
         elif ft_request.instruction == "pause":
             result = self.pause(ft_request)
+            if not result.success:
+                logger.warning("%s failed: %s", context, result.reason)
         elif self.status_type != EngineStatusType.UNHEALTHY:
             reason = (
                 f"[FT] Rejecting {ft_request.instruction} on engine "
@@ -150,12 +152,14 @@ class EngineCoreSentinel:
                 )
 
         if result.success:
-            logger.info(
-                "%s completed; status=%s; elapsed=%.3fs",
-                context,
-                self.status_type.name,
-                time.monotonic() - start_time,
-            )
+            if ft_request.instruction == "pause":
+                logger.info("%s accepted", context)
+            else:
+                logger.info(
+                    "%s completed; elapsed=%.3fs",
+                    context,
+                    time.monotonic() - start_time,
+                )
 
         uo = UtilityOutput(call_id)
         uo.result = UtilityResult(msgspec.structs.asdict(result))
@@ -166,7 +170,10 @@ class EngineCoreSentinel:
     def on_fault(self, exc: Exception):
         """Called by the wrapper when the busy loop raises an exception."""
         self.resumed.clear()
-        logger.warning("[FT] Busy loop failed; waiting for recovery", exc_info=exc)
+        if isinstance(exc, FaultTolerancePause):
+            logger.info("[FT] Busy loop paused; waiting for recovery")
+        else:
+            logger.warning("[FT] Busy loop failed; waiting for recovery", exc_info=exc)
 
         engine = self.engine
         scheduler = cast(Scheduler, engine.scheduler)
@@ -413,7 +420,7 @@ class EngineCoreSentinel:
         engine = cast("DPEngineCoreProc", self.engine)
         if not engine.ignore_start_dp_wave:
             engine.engines_running = True
-        logger.debug(
+        logger.info(
             "[FT] request_id=%s scale_down completed: removed %s, "
             "cumulative dead_dp_ranks=%s",
             ft_request.request_id,
@@ -584,6 +591,11 @@ class EngineCoreSentinel:
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         with self._status_lock:
             self.status_type = EngineStatusType.HEALTHY
+            logger.info(
+                "[FT] request_id=%s instruction=%s status -> HEALTHY",
+                ft_request.request_id,
+                ft_request.instruction,
+            )
             self.resumed.set()
             self._push_status()
         return FaultToleranceResult(request_id=ft_request.request_id, success=True)
