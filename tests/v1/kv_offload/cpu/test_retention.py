@@ -531,6 +531,23 @@ def test_unfinished_request_with_retain_keeps_the_chunks_it_reuses(
     assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
 
 
+def test_unfinished_request_with_retain_keeps_the_head_that_the_gpu_covers(
+    clock: _FakeClock,
+) -> None:
+    """A head in the GPU cache is neither loaded nor stored, only reported."""
+    mgr = CPUOffloadingManager(num_chunks=3)
+    k1, k2, k3, k4 = (_key(n) for n in range(1, 5))
+    _store(mgr, [k3], retain="other session")
+    _store(mgr, [k1, k2])
+
+    turn = _ctx(_act("cpu.retain", lease_id="session"))
+    mgr.on_new_request(turn)
+    mgr.on_request_keys([k1, k2], [16, 32], turn)
+    mgr.prepare_load([k2], [32], turn)
+    mgr.complete_load([k2], turn)
+    assert _store(mgr, [k4]) == [k3]
+
+
 def test_unfinished_request_with_retain_keeps_a_chunk_another_request_stored(
     clock: _FakeClock,
 ) -> None:

@@ -261,6 +261,9 @@ class RetentionLeases:
         pending = self._pending_retains.get(req_context.req_id)
         if pending is not None:
             pending.keys.update(zip(keys, positions, strict=True))
+            # The GPU cache can cover the head of the prompt, which is then
+            # neither loaded nor stored.
+            self.hold(req_context, keys)
 
     def hold(self, req_context: ReqContext, keys: Iterable[OffloadKey]) -> None:
         """Retain the resident chunks among `keys` until the request finishes, if
