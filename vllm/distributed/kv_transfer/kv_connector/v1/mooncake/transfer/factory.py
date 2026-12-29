@@ -86,6 +86,7 @@ def create_transfer_backend(
     device_name: str,
     transfer_timeout_s: float | None = None,
     overrides: Mapping[str, Any] | None = None,
+    protocol_explicit: bool = False,
 ) -> TransferBackend:
     if kind == TE:
         if engine_cls is None:
@@ -108,4 +109,5 @@ def create_transfer_backend(
         if transfer_timeout_s is None
         else transfer_timeout_s,
         overrides=overrides,
+        protocol_explicit=protocol_explicit,
     )
