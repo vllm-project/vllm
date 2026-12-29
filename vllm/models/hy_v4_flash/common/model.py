@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Vendor-neutral HYV4 Flash Engram setup and checkpoint loading."""
 
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from typing import Any
@@ -25,7 +26,8 @@ from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?|\.input_scale|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?"
+    r"|\.input_scale|_packed|_scale(?:_inv)?)?"
 )
 
 
@@ -96,10 +98,9 @@ class HYV4FlashModelMixin(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         parameters = dict(self.named_parameters())
-        expert_mapping = {
-            weight_name: (param_name, expert_id, shard)
-            for param_name, weight_name, expert_id, shard in self.get_expert_mapping()
-        }
+        expert_mapping: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        for param_name, weight_name, expert_id, shard in self.get_expert_mapping():
+            expert_mapping[weight_name].append((param_name, expert_id, shard))
         loaded: set[str] = set()
         for name, value in HYV4_WEIGHTS_MAPPER.apply(weights):
             if is_pp_missing_parameter(name, self):
@@ -161,30 +162,34 @@ class HYV4FlashModelMixin(nn.Module):
                         else tensor.chunk(len(projections), dim=-2)
                     )
                     for projection, piece in zip(projections, pieces):
-                        param_name, mapped_expert, shard = expert_mapping[
-                            f"experts.{index}.{projection}."
-                        ]
+                        mapping = expert_mapping.get(f"experts.{index}.{projection}.")
+                        if not mapping:
+                            raise ValueError(f"Unknown Flash expert weight: {name}")
                         # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
                         leaf = (
                             "input_scale"
                             if suffix == ".input_scale"
                             else f"weight{suffix}"
                         )
-                        target = f"{prefix}.{param_name}{leaf}"
-                        if target not in parameters:
-                            raise ValueError(f"Unknown Flash expert weight: {name}")
-                        parameter = parameters[target]
-                        success = parameter.weight_loader(
-                            parameter,
-                            piece,
-                            target,
-                            shard_id=shard,
-                            expert_id=mapped_expert,
-                            return_success=True,
-                        )
-                        if success:
-                            self._record_part(target, (mapped_expert, shard))
-                            loaded.add(target)
+                        for param_name, mapped_expert, shard in mapping:
+                            target = f"{prefix}.{param_name}{leaf}"
+                            if target not in parameters:
+                                raise ValueError(
+                                    f"Missing Flash expert parameter {target} "
+                                    f"for checkpoint weight {name}"
+                                )
+                            parameter = parameters[target]
+                            success = parameter.weight_loader(
+                                parameter,
+                                piece,
+                                target,
+                                shard_id=shard,
+                                expert_id=mapped_expert,
+                                return_success=True,
+                            )
+                            if success:
+                                self._record_part(target, (mapped_expert, shard))
+                                loaded.add(target)
                 continue
             if name not in parameters:
                 raise ValueError(f"Unknown Flash checkpoint weight: {name}")
@@ -244,7 +249,9 @@ class HYV4FlashModelMixin(nn.Module):
             ):
                 # Global input scales: every expert's row feeds one amax reduction.
                 expected = {
-                    (i, s) for i in range(self.config.num_experts) for s in shards
+                    (i, s)
+                    for i in range(module.expert_map_manager.global_num_experts)
+                    for s in shards
                 }
             if not (expected <= parts if per_tensor else parts == expected):
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
@@ -311,8 +318,18 @@ class HYV4FlashForCausalLMMixin(nn.Module):
                     raise ValueError(
                         f"Missing Flash checkpoint weights: {sorted(missing)}"
                     )
+                loaded = self._loaded_weights.copy()
+                # Fused packed compressed-tensors checkpoints (e.g. W4A8
+                # gate_up_proj_packed / down_proj_packed) do not store unused
+                # per-expert weight_shape metadata tensors.
+                for name, _ in self.named_parameters():
+                    if (
+                        name.endswith((".w13_weight_shape", ".w2_weight_shape"))
+                        and name.replace("_weight_shape", "_weight_packed") in loaded
+                    ):
+                        loaded.add(name)
                 DefaultModelLoader(self._load_config).track_weights_loading(
-                    self, self._loaded_weights.copy(), quantized=True
+                    self, loaded, quantized=True
                 )
                 self.model.verify_loaded_parts()
         finally:
@@ -359,6 +376,8 @@ class HYV4FlashForCausalLMMixin(nn.Module):
                             (
                                 "mtp_fusion.",
                                 "hidden_correction.",
+                                "logit_correction.",
+                                "lm_head.",
                                 "final_norm.",
                                 "norm.",
                                 "embed_tokens.",

@@ -190,15 +190,15 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
 
 
 def test_canonical_endpoint_slices_rows_per_slot(iid):
-    """Under the canonical layout, rows are sliced into the row's slots, not
-    per device tensor."""
+    """Under the canonical layout, rows are sliced into the row's slots at
+    explicit offsets, not per device tensor."""
     with _region(iid, num_chunks=4, cpu_page_size=2 * PAGE_SIZE) as region:
         endpoint = LocalCPUEndpoint(
             kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
             blocks_per_chunk=1,
             num_cpu_chunks=4,
             mmap_region=region,
-            canonical_slot_sizes=(4096, 2048),
+            canonical_slots=((0, 4096), (4096, 2048), (0, 6144)),
             runtime=MagicMock(spec=DeviceRuntime),
         )
 
@@ -207,6 +207,7 @@ def test_canonical_endpoint_slices_rows_per_slot(iid):
         assert [(rows.base - base, rows.size) for rows in endpoint.cpu_rows] == [
             (0, 4096),
             (4096, 2048),
+            (0, 6144),
         ]
         endpoint.cleanup()
 

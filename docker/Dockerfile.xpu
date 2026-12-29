@@ -26,18 +26,17 @@ COPY tools/build_rust.sh tools/build_rust.sh
 ENV CARGO_BUILD_JOBS=4
 
 # Build with a stable version so this target snapshot is keyed only by Rust
-# inputs. The child stage below relinks the crates that embed the exact version.
+# inputs. The child stage below stamps the exact version into the binary.
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+docker.cache" bash tools/build_rust.sh
 
-# Relink with the exact Git-derived package version.
+# Stamp the exact Git-derived package version into the cached binary.
 FROM rust-build-cache AS rust-build
 
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
-    --mount=type=cache,target=/root/.cargo/git,sharing=locked \
-    --mount=type=bind,source=.git,target=.git \
-    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
+RUN --mount=type=bind,source=.git,target=.git \
+    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" \
+    python3 tools/build_rust.py --stamp vllm/vllm-rs
 
 FROM ubuntu:24.04 AS vllm-base
 
@@ -47,7 +46,7 @@ WORKDIR /workspace/
 
 ARG PYTHON_VERSION=3.14
 ARG PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/xpu"
-ARG INTEL_OMIX_VERSION=0.4.1
+ARG INTEL_OMIX_VERSION=0.5.0
 ARG REFRESH=ubuntu:24.04+python${PYTHON_VERSION}+omix${INTEL_OMIX_VERSION}+2026-11-20
 
 # By parameterizing the Deadsnakes repository URL, we allow third-party to use
@@ -227,7 +226,8 @@ COPY --from=ucx-nixl-build /tmp/nixl_wheels /tmp/nixl_wheels
 
 ENV LD_LIBRARY_PATH=/opt/ucx/lib:${LD_LIBRARY_PATH}
 
-# Install RDMA runtime libraries (no build tools) and the pre-built NIXL wheel.
+# Install RDMA/hwloc runtime libraries (no build tools) and the pre-built NIXL wheel.
+# libhwloc15 is required by DeepSymm's native topology and moe_ep extensions.
 # Do not uninstall/reinstall large Python packages here to avoid extra layer
 # churn; final package resolution remains in the later app install step.
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -241,6 +241,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     libmlx4-1 \
     ibverbs-providers \
     librdmacm1t64 \
+    libhwloc15 \
     && rm -rf /var/lib/apt/lists/* \
     && uv pip install --no-deps /tmp/nixl_wheels/nixl*.whl \
     && uv pip install --no-deps nixl==${NIXL_VERSION} \
@@ -256,6 +257,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-build-isolation -r /vllm-workspace/requirements/test/xpu.txt && \
     uv pip install --no-build-isolation --require-hashes --no-deps \
         -r /vllm-workspace/requirements/test/kv_connectors_xpu.txt
+
+# Workaround: install the DeepSymm wheel for PYTHON_VERSION directly until abi3
+# wheels are available and can be moved to requirements/xpu.txt.
+ARG PYTHON_VERSION=3.14
+ARG DEEPSYMM_VERSION=1.0.0
+ARG DEEPSYMM_COMMIT=098adaf
+RUN --mount=type=cache,target=/root/.cache/uv \
+    PYV_NODOT=$(echo "${PYTHON_VERSION}" | tr -d '.') && \
+    uv pip install --no-deps \
+        "https://github.com/intel/DeepSymm/releases/download/v${DEEPSYMM_VERSION}/deep_symm-${DEEPSYMM_VERSION}+${DEEPSYMM_COMMIT}-cp${PYV_NODOT}-cp${PYV_NODOT}-linux_x86_64.whl"
 
 # Keep source-dependent layers near the end so frequent code-only changes
 # don't invalidate heavy dependency and UCX/NIXL layers.

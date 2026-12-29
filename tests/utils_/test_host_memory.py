@@ -19,12 +19,12 @@ def test_failed_registration_does_not_fail_next_kernel():
     host_memory.pin_tensor(tensor)
     try:
         # Registering the same range again fails on CUDA and ROCm.
-        with pytest.raises(RuntimeError, match="cudaHostRegister failed"):
+        with pytest.raises(RuntimeError, match="Host memory registration failed"):
             host_memory.pin_tensor(tensor)
         x = torch.arange(1024, device="cuda", dtype=torch.float32)
         assert (x * 2).sum().item() == 1023 * 1024
     finally:
         host_memory.unpin_tensor(tensor)
-    with pytest.raises(RuntimeError, match="cudaHostUnregister failed"):
+    with pytest.raises(RuntimeError, match="Host memory unregistration failed"):
         host_memory.unpin_tensor(tensor)
     assert torch.ones(8, device="cuda").sum().item() == 8

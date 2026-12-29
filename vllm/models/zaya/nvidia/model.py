@@ -248,6 +248,15 @@ class ZayaModel(nn.Module):
 
 
 class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
+    packed_modules_mapping = {
+        "qkv_proj.proj": [
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj_current",
+            "qkv_proj.v_proj_delayed",
+        ]
+    }
+
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
         return _cca_state_shapes(vllm_config)

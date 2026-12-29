@@ -11,12 +11,20 @@ row holds the canonical pages of the whole model's layers, so each pipeline
 stage fills only its own layers' slots.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.config.cache import _layout_from_name
+from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -25,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
@@ -32,7 +41,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 2
+CANONICAL_FORMAT_VERSION = 3
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -70,6 +79,12 @@ class _RankContext:
     def total_cp_rank(self) -> int:
         pcp_rank = self.rank // self.tp_size
         return pcp_rank * self.dcp_size + self.tp_rank % self.dcp_size
+
+    @property
+    def portable(self) -> bool:
+        # Under PCP > 1, KV tokens remain replicated across PCP-only ranks and
+        # shard by dcp_size rather than cp_size, so pages are not topology-free.
+        return self.pcp_size == 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,43 +283,92 @@ def _attention_byte_regions(
     return None
 
 
-def _head_sharding(spec: AttentionSpec, ctx: _RankContext) -> tuple[int, int] | None:
-    """(number of head shards, ranks holding each shard) of a TP-sharded
-    attention layer, or None when its heads do not shard evenly."""
-    if spec.kv_quant_mode.is_per_token_head:
-        return None
-    total, tp = ctx.total_kv_heads, ctx.tp_size
-    if spec.num_kv_heads != max(1, total // tp):
-        return None
-    if total >= tp:
-        sharding = None if total % tp else (tp, 1)
-    else:
-        sharding = None if tp % total else (total, tp // total)
-    # DCP shards tokens across ranks holding replicated KV
-    if sharding is None or sharding[1] % ctx.dcp_size:
-        return None
-    return sharding
-
-
-def _certified_page_size(spec: KVCacheSpec, ctx: _RankContext) -> int | None:
-    """Canonical page size of a layer whose spec certifies, or None."""
+def certify_canonical_layer(
+    spec: KVCacheSpec,
+    manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
+    *,
+    tp_size: int,
+    dcp_size: int,
+    pcp_size: int = 1,
+    interleave: int = 1,
+    total_kv_heads: int = 0,
+    kv_cache_layout: str | None = None,
+) -> int | None:
+    """Certified writer count for one canonical layer, or None (fail closed)."""
     if not isinstance(spec, AttentionSpec):
         return None
-    bs, page = spec.block_size, spec.real_page_size_bytes
-    if ctx.cp_size > 1 and (ctx.interleave > bs or bs % ctx.interleave):
-        return None
-    if isinstance(spec, MLAAttentionSpec):
-        # TP-replicated latent; CP shards its tokens across the DCP groups
-        if (
-            spec.tokens_per_state != 1
-            or page % bs
-            or ctx.tp_size % ctx.dcp_size
-            or spec.kv_quant_mode.is_per_token_head
+    if kv_cache_layout is not None:
+        layout = _layout_from_name(kv_cache_layout)
+        # A single MLA head stays contiguous even when H precedes L or B.
+        if not layout.is_block_compact and not (
+            type(spec) is MLAAttentionSpec and spec.num_kv_heads == 1
         ):
             return None
-        return ctx.cp_size * page
-    sharding = _head_sharding(spec, ctx)
-    return None if sharding is None else ctx.cp_size * sharding[0] * page
+    if spec.kv_quant_mode.is_per_token_head or spec.tokens_per_state != 1:
+        return None
+    alignment = spec.block_stride_alignment
+    if (
+        isinstance(alignment, MultipleOf)
+        and math.gcd(alignment.base, spec.block_size) != spec.block_size
+        and (
+            type(spec) is not MLAAttentionSpec
+            or spec.page_size_bytes != spec.real_page_size_bytes
+        )
+    ):
+        return None
+    cp_size = dcp_size * pcp_size
+    bs = spec.block_size
+    page = spec.real_page_size_bytes
+    if dcp_size > 1 and (not spec.dcp_sharded or spec.page_size_bytes != page):
+        return None
+    if cp_size > 1 and (interleave > bs or bs % interleave != 0):
+        return None
+
+    if type(spec) is MLAAttentionSpec:
+        # TP-replicated latent; CP shards its tokens across the DCP groups.
+        # Sparse indexer pages pack all tokens' keys before their scales
+        # ([K_0..K_{bs-1}][S_0..S_{bs-1}]), so they are not uniform token rows
+        # and cannot be token-interleaved across CP ranks yet.
+        if (
+            not issubclass(manager_cls, FullAttentionManager)
+            or spec.num_head_slots is not None
+            or page % bs != 0
+            or tp_size % dcp_size != 0
+            or (
+                cp_size > 1
+                and (
+                    spec.cache_role is SparseCacheRole.INDEXER
+                    or spec.alignment is not None
+                )
+            )
+        ):
+            return None
+        return tp_size // dcp_size
+    if isinstance(spec, MLAAttentionSpec):
+        return None
+
+    if not issubclass(manager_cls, (FullAttentionManager, SlidingWindowManager)):
+        return None
+    if (
+        spec.num_head_slots is not None
+        or spec.state_content_bytes is not None
+        or spec.head_size_v != spec.head_size
+    ):
+        return None
+    if total_kv_heads <= 0 or spec.num_kv_heads != max(1, total_kv_heads // tp_size):
+        return None
+    if total_kv_heads >= tp_size:
+        if total_kv_heads % tp_size != 0:
+            return None
+        replication = 1
+    else:
+        if tp_size % total_kv_heads != 0:
+            return None
+        replication = tp_size // total_kv_heads
+    # DCP shards tokens across ranks holding replicated KV.
+    if replication % dcp_size != 0:
+        return None
+    return replication // dcp_size
 
 
 def _layer_mapping(
@@ -312,30 +376,58 @@ def _layer_mapping(
     kv_cache: torch.Tensor | list[torch.Tensor] | None,
     num_blocks: int,
     ctx: _RankContext,
+    manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
+    kv_cache_layout: str | None = None,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
-    canonical_size = _certified_page_size(spec, ctx)
-    if canonical_size is None:
+    num_writers = certify_canonical_layer(
+        spec,
+        manager_cls,
+        tp_size=ctx.tp_size,
+        dcp_size=ctx.dcp_size,
+        pcp_size=ctx.pcp_size,
+        interleave=ctx.interleave,
+        total_kv_heads=ctx.total_kv_heads,
+        kv_cache_layout=kv_cache_layout,
+    )
+    if num_writers is None:
         return None
     assert isinstance(spec, AttentionSpec)
-    bs, page = spec.block_size, spec.real_page_size_bytes
+    bs = spec.block_size
+    page = spec.real_page_size_bytes
+    canonical_size = (ctx.tp_size * ctx.pcp_size * page) // num_writers
 
     if isinstance(spec, MLAAttentionSpec):
         row = page // bs
+        if kv_cache is not None:
+            if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim != 4:
+                return None
+            elem = kv_cache.element_size()
+            kbs = kv_cache.shape[2]
+            if (
+                row % elem
+                or kbs <= 0
+                or bs % kbs
+                or tuple(kv_cache.shape)
+                != (num_blocks * (bs // kbs), 1, kbs, row // elem)
+                or kv_cache.stride(3) != 1
+                or (kbs > 1 and kv_cache.stride(2) * elem != row)
+                or (kbs < bs and kv_cache.stride(0) * elem != kbs * row)
+            ):
+                return None
         return CanonicalPageMapping(
             canonical_page_size_bytes=canonical_size,
             local_page_size_bytes=page,
             runs=_interleave_cp_tokens([ByteRegion(0, 0, row, row)], bs, ctx),
-            num_writers=ctx.tp_size // ctx.dcp_size,
+            num_writers=num_writers,
             writer_index=ctx.tp_rank // ctx.dcp_size,
-            parallelism_agnostic=ctx.cp_size == 1,
+            parallelism_agnostic=ctx.portable,
         )
 
     if not isinstance(kv_cache, torch.Tensor):
         return None
-    sharding = _head_sharding(spec, ctx)
-    assert sharding is not None
-    num_head_shards, replication = sharding
+    replication = num_writers * ctx.dcp_size
+    num_head_shards = ctx.tp_size // replication
     head_shard = ctx.tp_rank // replication
     regions = _attention_byte_regions(
         kv_cache, spec, num_blocks, head_shard, num_head_shards, ctx.cp_size
@@ -346,9 +438,9 @@ def _layer_mapping(
         canonical_page_size_bytes=canonical_size,
         local_page_size_bytes=page,
         runs=_interleave_cp_tokens(regions, bs, ctx),
-        num_writers=replication // ctx.dcp_size,
+        num_writers=num_writers,
         writer_index=(ctx.tp_rank % replication) // ctx.dcp_size,
-        parallelism_agnostic=ctx.cp_size == 1,
+        parallelism_agnostic=ctx.portable,
     )
 
 
@@ -420,7 +512,7 @@ def _rank_context(vllm_config: "VllmConfig", rank: int) -> _RankContext:
     parallel_config = vllm_config.parallel_config
     return _RankContext(
         tp_size=parallel_config.tensor_parallel_size,
-        dcp_size=parallel_config.decode_context_parallel_size,
+        dcp_size=parallel_config.max_dcp_size,
         pcp_size=parallel_config.prefill_context_parallel_size,
         interleave=parallel_config.cp_kv_cache_interleave_size,
         total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
@@ -428,43 +520,103 @@ def _rank_context(vllm_config: "VllmConfig", rank: int) -> _RankContext:
     )
 
 
-def _canonical_page_size(spec: KVCacheSpec, ctx: _RankContext) -> int | None:
+def _canonical_layout_name(vllm_config: "VllmConfig") -> str | None:
+    raw_layout = vllm_config.cache_config.kv_cache_layout
+    return raw_layout if isinstance(raw_layout, str) else None
+
+
+def _is_packed_canonical_layout(kv_cache_layout: str | None) -> bool:
+    return (
+        kv_cache_layout is not None
+        and _layout_from_name(kv_cache_layout).is_block_outermost
+    )
+
+
+def _canonical_page_size(
+    spec: KVCacheSpec,
+    manager_cls: type[SingleTypeKVCacheManager],
+    ctx: _RankContext,
+    kv_cache_layout: str | None = None,
+) -> int | None:
     """Canonical page size of a layer, from its spec alone: the certified page,
     else the opaque fallback page; None for a layer without pages."""
-    size = _certified_page_size(spec, ctx)
     page = _unpadded_page_size(spec)
-    if size is None and page is not None:
-        size = _opaque_fallback_mapping(page, ctx).canonical_page_size_bytes
-    return size
+    if page is None:
+        return None
+    num_writers = certify_canonical_layer(
+        spec,
+        manager_cls,
+        tp_size=ctx.tp_size,
+        dcp_size=ctx.dcp_size,
+        pcp_size=ctx.pcp_size,
+        interleave=ctx.interleave,
+        total_kv_heads=ctx.total_kv_heads,
+        kv_cache_layout=kv_cache_layout,
+    )
+    return (ctx.tp_size * ctx.pcp_size * page) // (num_writers or 1)
 
 
-def spec_certifies(vllm_config: "VllmConfig", spec: KVCacheSpec) -> bool:
-    """Whether a layer's spec alone certifies its canonical page."""
-    return _certified_page_size(spec, _rank_context(vllm_config, rank=0)) is not None
+def _canonical_row_layout(
+    vllm_config: "VllmConfig", kv_cache_groups: Sequence[KVCacheGroup]
+) -> tuple[tuple[tuple[int, int], ...], dict[str, int]]:
+    """Canonical `(offset, size)` bytes per block of each slot of the CPU chunk
+    row of the whole model's offloaded KV cache groups, and each layer's slot
+    index.
+
+    For layer-outer layouts (`LBNHC` / `LBHNC`), slot i holds the i-th layer of
+    every group in `group.kv_cache_specs` order, sized by its largest layer,
+    and slots sit consecutively from byte 0. For block-outer (packed) layouts
+    (`BLHNC` / `BLNHC`), each group starts at byte 0 with each layer's own
+    canonical page size so mixed-page-size groups fit within the row. Specs
+    alone decide it, so the scheduler and the workers of every pipeline stage
+    derive the same row.
+    """
+    ctx = _rank_context(vllm_config, rank=0)
+    kv_cache_layout = _canonical_layout_name(vllm_config)
+    layer_slots: dict[str, int] = {}
+    if _is_packed_canonical_layout(kv_cache_layout):
+        slots: list[tuple[int, int]] = []
+        for group in kv_cache_groups:
+            offset = 0
+            for layer_name, spec in group.kv_cache_specs.items():
+                size = (
+                    _canonical_page_size(spec, group.manager_cls, ctx, kv_cache_layout)
+                    or 0
+                )
+                layer_slots[layer_name] = len(slots)
+                slots.append((offset, size))
+                offset += size
+        return tuple(slots), layer_slots
+
+    slot_sizes = [0] * max((len(g.kv_cache_specs) for g in kv_cache_groups), default=0)
+    for group in kv_cache_groups:
+        for slot, (layer_name, spec) in enumerate(group.kv_cache_specs.items()):
+            size = (
+                _canonical_page_size(spec, group.manager_cls, ctx, kv_cache_layout) or 0
+            )
+            slot_sizes[slot] = max(slot_sizes[slot], size)
+            layer_slots[layer_name] = slot
+    slots = []
+    offset = 0
+    for size in slot_sizes:
+        slots.append((offset, size))
+        offset += size
+    return tuple(slots), layer_slots
 
 
 def canonical_row(
     vllm_config: "VllmConfig", kv_cache_groups: Sequence[KVCacheGroup]
-) -> tuple[int, ...]:
-    """Canonical bytes per block of each slot of the CPU chunk row of the whole
-    model's offloaded KV cache groups. Slot i holds the i-th layer of each group
-    in `group.kv_cache_specs` order, as a chunk holds blocks of one group, and
-    is as large as the canonical page of its largest layer. Specs alone decide
-    it, so the scheduler and the workers of every pipeline stage derive the
-    same row."""
-    ctx = _rank_context(vllm_config, rank=0)
-    slot_sizes = [0] * max((len(g.kv_cache_specs) for g in kv_cache_groups), default=0)
-    for group in kv_cache_groups:
-        for slot, spec in enumerate(group.kv_cache_specs.values()):
-            size = _canonical_page_size(spec, ctx) or 0
-            slot_sizes[slot] = max(slot_sizes[slot], size)
-    return tuple(slot_sizes)
+) -> tuple[tuple[int, int], ...]:
+    """Canonical `(offset, size)` bytes per block of each slot of the CPU chunk
+    row of the whole model's offloaded KV cache groups."""
+    return _canonical_row_layout(vllm_config, kv_cache_groups)[0]
 
 
 def derive_canonical_mappings(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+    group_ids: Sequence[int] | None = None,
 ) -> dict[str, CanonicalPageMapping]:
     """Per-layer canonical page mappings for this worker, each in the slot of
     the layer's position in its group across the whole model.
@@ -480,19 +632,31 @@ def derive_canonical_mappings(
     # Workers are ordered by PP rank, then by PCP and TP rank.
     my_rank = pc.rank % group_size
     num_blocks = kv_cache_config.num_blocks
+    kv_cache_layout = _canonical_layout_name(vllm_config)
+
+    global_groups = (
+        kv_cache_config.global_kv_cache_groups or kv_cache_config.kv_cache_groups
+    )
+    selected_ids = (
+        tuple(range(len(global_groups))) if group_ids is None else tuple(group_ids)
+    )
+    _, layer_slots = _canonical_row_layout(
+        vllm_config, [global_groups[i] for i in selected_ids]
+    )
 
     mappings: dict[str, CanonicalPageMapping] = {}
-    for kv_cache_group, global_group in zip(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.global_kv_cache_groups,
-        strict=True,
-    ):
-        slots = {name: slot for slot, name in enumerate(global_group.layer_names)}
+    for group_id in selected_ids:
+        kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
             per_rank: list[CanonicalPageMapping] = []
             for ctx in contexts:
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx
+                    spec,
+                    kv_caches.get(layer_name),
+                    num_blocks,
+                    ctx,
+                    kv_cache_group.manager_cls,
+                    kv_cache_layout,
                 )
                 if mapping is None:
                     break
@@ -505,9 +669,11 @@ def derive_canonical_mappings(
                 # The row sizes the slot by the spec, so a certified layer of
                 # unrecognized layout fits only if its opaque page is that size.
                 if per_rank[0].canonical_page_size_bytes != _canonical_page_size(
-                    spec, contexts[0]
+                    spec, kv_cache_group.manager_cls, contexts[0], kv_cache_layout
                 ):
                     continue
             _verify_tiling(layer_name, per_rank)
-            mappings[layer_name] = replace(per_rank[my_rank], slot=slots[layer_name])
+            mappings[layer_name] = replace(
+                per_rank[my_rank], slot=layer_slots[layer_name]
+            )
     return mappings

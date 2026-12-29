@@ -132,19 +132,19 @@ class LocalCPUEndpoint(CPUEndpoint):
         blocks_per_chunk: int,
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
-        canonical_slot_sizes: tuple[int, ...] = (),
+        canonical_slots: tuple[tuple[int, int], ...] = (),
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
     ):
-        """Non-empty canonical_slot_sizes, the canonical bytes per block of
-        each slot of a row, selects the canonical layout: rows of mmap_region
-        are sliced per slot instead of per device tensor. defer_host_setup
-        leaves pre-faulting and pinning mmap_region to start(); prefault_shard
-        is then the share this worker pre-faults first, and pin_pace paces its
-        pinning (see pin_mmap_region)."""
-        canonical_layout = bool(canonical_slot_sizes)
+        """Non-empty canonical_slots, the canonical `(offset, size)` bytes per
+        block of each slot of a row, selects the canonical layout: rows of
+        mmap_region are sliced per slot instead of per device tensor.
+        defer_host_setup leaves pre-faulting and pinning mmap_region to
+        start(); prefault_shard is then the share this worker pre-faults first,
+        and pin_pace paces its pinning (see pin_mmap_region)."""
+        canonical_layout = bool(canonical_slots)
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
         self._layer_refs = kv_caches.group_data_refs
@@ -179,8 +179,10 @@ class LocalCPUEndpoint(CPUEndpoint):
             if canonical_layout:
                 assert mmap_region is not None
                 self._cpu_tensors = [
-                    mmap_region.create_next_canonical_view(size * blocks_per_chunk)
-                    for size in canonical_slot_sizes
+                    mmap_region.create_canonical_view(
+                        offset * blocks_per_chunk, size * blocks_per_chunk
+                    )
+                    for offset, size in canonical_slots
                 ]
             else:
                 logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))

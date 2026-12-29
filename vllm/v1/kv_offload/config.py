@@ -10,6 +10,26 @@ from enum import Enum
 from typing import Any
 
 
+def check_bool_option(key: str, value: Any) -> bool:
+    """Return the value of a boolean option, rejecting any other type."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
+def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
+    """Read a boolean option, rejecting any other type."""
+    return check_bool_option(key, extra_config.get(key, default))
+
+
+def get_int_option(extra_config: Mapping[str, Any], key: str, default: int) -> int:
+    value = extra_config.get(key, default)
+    try:
+        return int(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{key} must be an integer, got {value!r}") from None
+
+
 class OffloadAccessMode(Enum):
     """Direction(s) in which an offloading connector may transfer data.
 
@@ -64,6 +84,9 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # This group's layer names on each pipeline stage, by PP rank. Empty with
+    # one stage.
+    stage_layer_names: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +145,7 @@ class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
     # CPU bytes reserved for each worker per block, the same on every pipeline
     # stage: the largest stage's KV bytes per block. The canonical layout sizes
-    # its rows by canonical_slot_sizes instead.
+    # its rows by canonical_slots instead.
     worker_kv_bytes_per_block: int
     # Whether the scheduler emits KV cache events. When true,
     # the offloading backend should emit events as well.
@@ -136,17 +159,16 @@ class OffloadingConfig:
     parallel: OffloadingParallelConfig
     # True when the offloaded bytes of every worker are expected to be
     # byte-identical per block (pure-MLA model, single-node TP-only
-    # parallelism), or when the workers of a single node store one canonical
-    # copy of an MLA latent (any TP and PP), enabling a single-copy host layout
-    # in backends that support it. Aggregate layout decision; per-layer
-    # replication metadata is planned for CanonicalKVCacheRef (#48408).
+    # parallelism), enabling a single-copy host layout in backends that
+    # support it. Aggregate layout decision; per-layer replication metadata
+    # is planned for CanonicalKVCacheRef (#48408).
     replicated_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
-    # Canonical bytes per block of each slot of a CPU chunk row, in row order,
-    # for the whole model's layers; set when the canonical layout was
-    # requested via kv_connector_extra_config.
-    canonical_slot_sizes: tuple[int, ...] = ()
+    # Canonical `(offset, size)` bytes per block of each slot of a CPU chunk
+    # row for the whole model's offloaded layers; set when the canonical layout
+    # was requested via kv_connector_extra_config.
+    canonical_slots: tuple[tuple[int, int], ...] = ()
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
 
@@ -154,4 +176,4 @@ class OffloadingConfig:
     def canonical_layout(self) -> bool:
         """Whether CPU rows hold canonical pages, certified per layer at
         worker registration."""
-        return bool(self.canonical_slot_sizes)
+        return bool(self.canonical_slots)

@@ -12,6 +12,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.inputs import EngineInput, PromptType
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -29,6 +30,7 @@ from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceR
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
     from vllm.v1.engine import PauseMode
 
 
@@ -313,7 +315,9 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
+    async def compute_weight_checksums(
+        self, model: "WeightCheckerModel" = "target"
+    ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
 
@@ -362,7 +366,7 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
+        """Finish the weight update and optionally commit its version (idempotent)."""
         raise NotImplementedError
 
     async def update_weight_version(self, new_version: str) -> None:
@@ -371,4 +375,8 @@ class EngineClient(ABC):
 
     async def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
+        raise NotImplementedError
+
+    async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        """Return the committed weight version and weight update state."""
         raise NotImplementedError
