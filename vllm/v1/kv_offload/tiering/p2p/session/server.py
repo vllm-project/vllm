@@ -401,6 +401,8 @@ class ServerRole:
                 self._finalize_outbound(kv_request_id, round_seq, success=False)
                 return
             req.lookup_hits.clear()
+            # Lookup rounds get their first supply from _claim_fetch.
+            assert not req.available
             req.add_fetch_demand(keys, block_indexes)
             self._pending_fetches[kv_request_id, round_seq] = _PendingFetch(
                 deadline=time.monotonic() + _PENDING_SERVE_TIMEOUT_S
@@ -514,17 +516,18 @@ class ServerRole:
                 self._maybe_prune(kv_request_id)
 
         if self._pending_fetches:
+            can_eager_poll = not self._inflight
             for (kv_request_id, round_seq), fetch in list(
                 self._pending_fetches.items()
             ):
-                was_idle = not self._inflight
                 self._claim_fetch(kv_request_id, round_seq, fetch, parent)
                 if (
-                    was_idle
+                    can_eager_poll
                     and self._inflight
                     and (kv_request_id, round_seq) not in self._pending_fetches
                 ):
                     self._poll_transfers(self._pending_store_results)
+                    can_eager_poll = not self._inflight
 
         if self._finished_lookup_ctxs:
             for ctx in self._finished_lookup_ctxs:
@@ -616,6 +619,7 @@ class ServerRole:
         job = claim.job
         if claim.missing_keys or claim.rejected_keys:
             if job is not None:
+                # The claim pinned this job even though we won't send it.
                 self._store_jobs[job.job_id] = time.monotonic()
                 rnd.pending_job_ids.add(job.job_id)
             self._fail_pending_fetch(kv_request_id, round_seq, rnd, parent)
@@ -1119,6 +1123,8 @@ class ServerRole:
         req = st.outbound[round_key]
         if req.cancelled and req.inflight:
             return
+        # Finalizing early could let either peer reuse a slot while
+        # an inflight WRITE still accesses it.
         assert req.inflight == 0, (
             f"finalizing round with {req.inflight} inflight transfer(s)"
         )

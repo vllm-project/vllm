@@ -3907,7 +3907,7 @@ def _peer_hits(
         list(consumer.get_finished_jobs())
         if consumer.lookup(keys, ctx) == [LookupResult.HIT] * len(keys):
             return ctx
-        time.sleep(0.005)
+        time.sleep(0.001)
     raise AssertionError(f"peer lookup for {keys} did not reach HIT")
 
 
@@ -3928,7 +3928,9 @@ def test_streaming_fetch_releases_resident_pin_before_pending_lands(manager_lock
 
         ctx = _peer_hits(consumer, tiering, [key_a, key_b], "req-stream")
         consumer.submit_load(
-            _job_metadata(7, [key_a, key_b], [0, 1], ctx.kv_transfer_params)
+            _job_metadata(
+                7, [key_a, key_b], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
         )
         tiering.on_schedule_end(step_end)
         tiering.on_schedule_end(step_end)
@@ -3961,7 +3963,9 @@ def test_streaming_fetch_reuses_resident_slot_for_async_secondary_promotion(
 
     class _AsyncSecondaryTier(ExampleSecondaryTierManager):
         def __init__(self, parent_ctx: ParentContext) -> None:
-            super().__init__(SimpleNamespace(), parent_ctx, "async-sec")
+            super().__init__(
+                CPUOffloadingSpec(make_offloading_config()), parent_ctx, "async-sec"
+            )
             chunks = self.chunks
 
             class _Lookup(AsyncLookupManager):
@@ -4014,14 +4018,16 @@ def test_streaming_fetch_reuses_resident_slot_for_async_secondary_promotion(
 
         ctx = _peer_hits(consumer, tiering, [key_a, key_b], "req-one-slot")
         consumer.submit_load(
-            _job_metadata(7, [key_a, key_b], [0, 1], ctx.kv_transfer_params)
+            _job_metadata(
+                7, [key_a, key_b], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
         )
         results: list[JobResult] = []
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not results:
             tiering.on_schedule_end(step_end)
             results = list(consumer.get_finished_jobs())
-            time.sleep(0.005)
+            time.sleep(0.001)
         assert results == [JobResult(7, True)]
     finally:
         tiering.shutdown()

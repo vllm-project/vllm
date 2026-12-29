@@ -2294,8 +2294,10 @@ class TestServerLookupHandling:
         _serve(session, cb)
         assert list(transport._transfers) == [0, 1]
 
+        transport._cancel_still_inflight.add(1)
         transport._poll_failed.append(0)
         assert session.poll().stores == [StoreResult(1000, False)]
+        assert session.poll().stores == []
         assert not self._done_pairs(conn)
 
         cb.pending.clear()
@@ -2303,6 +2305,7 @@ class TestServerLookupHandling:
         _serve(session, cb)
         assert self._finish_count(cb) == 2
         assert self._claim_calls(cb) == [(a, b, c), (b,)]
+        assert session.poll().stores == []
         assert not self._done_pairs(conn)
 
         transport._poll_done.append(1)
@@ -2412,13 +2415,42 @@ class TestServerLookupHandling:
         assert self._done_pairs(conn) == [(0, True)]
         assert session.poll().stores == [StoreResult(1001, True)]
 
-    def test_terminal_empty_fetch_drains_inflight_streaming_round(self):
-        """Terminal empty FetchMsg holds inflight WRITE pins until completion."""
+    def test_partial_claim_does_not_block_sibling_eager_poll(self):
+        """A partial fetch does not suppress eager poll for a full sibling."""
+        a, b, c = OffloadKey(b"hA"), OffloadKey(b"hB"), OffloadKey(b"hC")
+        cb = FakeParent(stored={a: 7, c: 8}, pending={b})
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-a", [a, b])
+        _send_lookup(conn, "req-b", [c])
+        session.poll()
+        _serve(session, cb)
+        _fetch(conn, "req-a", [a, b], [20, 21])
+        _fetch(conn, "req-b", [c], [30])
+        session.poll()
+
+        transport._poll_done.append(1)
+        _serve(session, cb)
+        assert transport._poll_done == []
+        dones = [
+            (m[TransferDoneMsg.KV_REQUEST_ID], m[TransferDoneMsg.SUCCESS])
+            for m in conn._sent
+            if m[TYPE_KEY] == TransferDoneMsg.TYPE
+        ]
+        assert dones == [("req-b", True)]
+        assert session.poll().stores == [StoreResult(1001, True)]
+
+    @pytest.mark.parametrize("trigger", ["empty_fetch", "local_finish"])
+    def test_streaming_fetch_finish_drains_inflight_and_releases_ctx(self, trigger):
+        """Mid-stream empty FetchMsg or local finish releases ctx and drains WRITE."""
         a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
         session, conn, transport, cb = self._start_streaming_fetch({a: 7}, {b}, [a, b])
         assert transport._transfers == {0: ("peer:8000", [7], [20])}
 
-        _fetch(conn, "req-1", [], [], round_seq=1)
+        if trigger == "empty_fetch":
+            _fetch(conn, "req-1", [], [], round_seq=1)
+        else:
+            session.finish_request("req-1")
         assert session.poll().stores == []
         assert not self._done_pairs(conn)
 
@@ -2446,27 +2478,6 @@ class TestServerLookupHandling:
         assert result.failed_stores == []
         assert len(result.failed_serves) == 1
         assert ":req-1:" in result.failed_serves[0].req_id
-
-    def test_streaming_fetch_finish_request_drains_inflight_and_releases_ctx(self):
-        """Mid-stream finish_request releases ctx and drains inflight WRITE."""
-        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
-        session, conn, transport, cb = self._start_streaming_fetch({a: 7}, {b}, [a, b])
-        assert transport._transfers == {0: ("peer:8000", [7], [20])}
-
-        session.finish_request("req-1")
-        assert session.poll().stores == []
-        assert not self._done_pairs(conn)
-
-        cb.pending.clear()
-        cb.stored[b] = 8
-        _serve(session, cb)
-        assert self._finish_count(cb) == 2
-        assert self._claim_calls(cb) == [(a, b)]
-
-        transport._poll_done.append(0)
-        assert session.poll().stores == [StoreResult(1000, True)]
-        assert self._done_pairs(conn) == [(0, False)]
-        assert not session.has_pending_work
 
     def test_pending_key_is_claimed_again_once_it_stops_landing(self):
         key = OffloadKey(b"hA")
