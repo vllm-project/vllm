@@ -462,7 +462,8 @@ vllm bench serve --save-result --save-detailed \
   --custom-ensure-client-side-data
 ```
 
-Note that we need to use the `openai-chat` backend and `/v1/chat/completions` endpoint for multimodal inputs.
+For the [Responses API](#responses-api-benchmark), use `--backend openai-responses --endpoint /v1/responses` with a vision model.
+The client sends both `image_files` and interleaved `content` rows as a user message with `input_text` and `input_image` parts.
 
 #### VisionArena Benchmark for Vision Language Models
 

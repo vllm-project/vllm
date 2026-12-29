@@ -146,7 +146,7 @@ async def _serve(
     await server.start_server()
     try:
         request_input = RequestFuncInput(
-            prompt="Why is the sky blue?",
+            prompt=request_kwargs.pop("prompt", "Why is the sky blue?"),
             api_url=str(server.make_url("/v1/responses")),
             prompt_len=5,
             output_len=16,
@@ -217,6 +217,33 @@ def test_request_payload_is_accepted_by_the_server_schema():
     }
     assert set(seen["payload"]) <= set(ResponsesRequest.model_fields)
     ResponsesRequest.model_validate(seen["payload"])
+
+
+@pytest.mark.parametrize("layout", ["image_files", "content", "chat"])
+def test_responses_image_input(layout):
+    url = "https://example.com/chart.png"
+    image = {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
+    text = {"type": "text", "text": "Read this chart."}
+    parts = [image, text]
+    if layout == "image_files":
+        inputs = {"prompt": text["text"], "multi_modal_content": image}
+    elif layout == "content":
+        inputs = {"prompt": parts}
+    else:
+        inputs = {"prompt": [{"role": "user", "content": parts}]}
+
+    seen: dict = {}
+    output = run([text_delta("42"), usage_event(8, 1)], seen=seen, **inputs)
+
+    assert output.success
+    input_image = {"type": "input_image", "image_url": url, "detail": "low"}
+    input_text = {"type": "input_text", "text": "Read this chart."}
+    content = (
+        [input_text, input_image]
+        if layout == "image_files"
+        else [input_image, input_text]
+    )
+    assert seen["payload"]["input"] == [{"role": "user", "content": content}]
 
 
 def test_latency_accounting_matches_the_other_endpoints():

@@ -594,6 +594,38 @@ _RESPONSES_TERMINAL_EVENTS = frozenset(
 _RESPONSES_ERROR_EVENTS = frozenset({"error", "response.failed"})
 
 
+def _get_responses_input(request: RequestFuncInput):
+    prompt = request.prompt
+    # Image datasets can supply separate media, interleaved parts or chat messages.
+    is_content = (
+        isinstance(prompt, list)
+        and prompt
+        and isinstance(prompt[0], dict)
+        and prompt[0].get("type") in ("text", "image_url")
+    )
+    if not (request.multi_modal_content or is_content or _is_chat_messages(prompt)):
+        return prompt
+
+    def convert_part(part: dict[str, Any]) -> dict[str, Any]:
+        if part.get("type") == "text":
+            return {"type": "input_text", "text": part["text"]}
+        if part.get("type") == "image_url":
+            image = part["image_url"]
+            return {
+                "type": "input_image",
+                "image_url": image["url"],
+                "detail": image.get("detail", "auto"),
+            }
+        return part
+
+    return [
+        {**message, "content": [convert_part(part) for part in message["content"]]}
+        if isinstance(message["content"], list)
+        else message
+        for message in _get_chat_messages(request)
+    ]
+
+
 async def async_request_openai_responses(
     request_func_input: RequestFuncInput,
     session: aiohttp.ClientSession,
@@ -606,7 +638,7 @@ async def async_request_openai_responses(
         "model": request_func_input.model_name
         if request_func_input.model_name
         else request_func_input.model,
-        "input": request_func_input.prompt,
+        "input": _get_responses_input(request_func_input),
         "max_output_tokens": request_func_input.output_len,
         "stream": True,
         # `store` defaults to true. A server started with
