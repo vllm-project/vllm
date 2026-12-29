@@ -742,6 +742,43 @@ async def test_request_reaching_draining_engine_is_retryable():
 
 
 @pytest.mark.asyncio
+async def test_renderer_stays_open_during_drain():
+    """Building an echo response with logprobs uses the renderer after generation
+    ends, so a request in flight at SIGTERM needs it until the drain is over."""
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        "60",
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        client = remote_server.get_async_client(timeout=60)
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=4000,
+                echo=True,
+                logprobs=1,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"))
+        remote_server.proc.send_signal(signal.SIGTERM)
+
+        response = await inflight_request
+        assert response.choices[0].finish_reason == "length"
+
+
+@pytest.mark.asyncio
 async def test_multi_api_server_shutdown():
     """Verify shutdown works with multiple API servers."""
     server_args = [
