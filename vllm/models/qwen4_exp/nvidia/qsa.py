@@ -761,11 +761,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         static_context[self.layer_name] = self
 
     def process_weights_after_loading(self) -> None:
-        # The FP8 mapper loads a legacy shared kv_scale as K only. Wait for
-        # all shards so an explicit V scale (even 1.0) always takes precedence.
+        # The FP8 mapper loads a legacy kv_scale as K only. Remember the
+        # checkpoint's scale names across reloads: a reused plan writes
+        # directly to the buffers without calling load_weights again.
         if self._loaded_kv_scales == {"_k_scale"}:
             self._v_scale.copy_(self._k_scale)
-        self._loaded_kv_scales.clear()
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
 
