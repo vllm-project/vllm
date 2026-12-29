@@ -162,9 +162,9 @@ class GPUTrace2Graph:
         """Figure out if new file should be generated from base_file."""
         self.is_valid_file(base_file)
         if (
-            os.path.exists(new_file)
+            os.path.isfile(new_file)
             and (os.path.getmtime(new_file) > os.path.getmtime(base_file))
-            and (os.path.getsize(base_file) > 0)
+            and (os.path.getsize(new_file) > 0)
         ):
             logger.info("reusing %s", new_file)
             return False
@@ -210,7 +210,8 @@ class GPUTrace2Graph:
             except Exception:
                 logger.error("%s failed; Use --nsys_cmd to specify nsys path", cmd_str)
                 exit(1)
-            logger.info("generating non-overalapped sum %s", sum_file)
+
+        if self.should_gen_file(sum_file, nsys_stats_file):
             self.gen_nonoverlapped_sum_from_gputrace(nsys_stats_file, sum_file)
         self.is_valid_file(sum_file)
         logger.info("Finished generating %s", sum_file)
