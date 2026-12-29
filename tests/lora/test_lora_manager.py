@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import os
 from dataclasses import replace
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -1213,6 +1215,51 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
     )
     assert punica_wrapper is not None
     assert punica_wrapper.device == device
+
+    # Tensors that a weight update sent load like a file, also after eviction.
+    with open(f"{dummy_lora_files}/adapter_config.json") as f:
+        peft_config = json.load(f)
+    receiver = worker_adapter_manager.weight_receiver
+    tensors = load_file(f"{dummy_lora_files}/adapter_model.safetensors")
+    in_memory = LoRARequest("20", 20, "memory://20", load_inplace=True)
+    for scale in (1, 2):  # an update replaces the previous one
+        receiver.start("20", peft_config)
+        sent = {name: t.to(device) * scale for name, t in tensors.items()}
+        receiver.load_weights(sent.items())
+        kept = {t.data_ptr() for t in receiver.adapter["_lora_tensors"].values()}
+        for tensor in sent.values():
+            tensor.zero_()  # engines reuse their receive buffers
+        finalize_model_weights(receiver)
+        worker_adapter_manager.add_adapter(in_memory)
+    updated = worker_adapter_manager._adapter_manager.get_adapter(20)
+    assert {lora.lora_a.data_ptr() for lora in updated.loras.values()} <= kept
+    worker_adapter_manager.add_adapter(in_memory)  # a retry
+    assert receiver.received == {"memory://20": {}}  # no second copy is kept
+    # An update can be refused before, or while, it replaces the adapter.
+    for bad in ({}, {name: t.repeat(1, 2) for name, t in tensors.items()}):
+        receiver.start("20", peft_config)
+        receiver.load_weights(bad.items())
+        finalize_model_weights(receiver)
+        for _ in range(2):
+            with pytest.raises((ValueError, RuntimeError)):
+                worker_adapter_manager.add_adapter(in_memory)
+        in_use = LoRARequest("20", 20, "memory://20")
+        worker_adapter_manager.set_active_adapters([in_use], mapping)
+        assert worker_adapter_manager._adapter_manager.get_adapter(20) is updated
+    for i in range(9, 14):
+        request = LoRARequest(str(i), i, dummy_lora_files)
+        worker_adapter_manager.set_active_adapters([request], mapping)
+    assert 20 not in worker_adapter_manager.list_adapters()
+    # The refused update isn't used, even for a request from before all updates.
+    request = LoRARequest("20", 20, "/path/before/the/update")
+    worker_adapter_manager.set_active_adapters([request], mapping)
+    assert worker_adapter_manager._adapter_manager.get_adapter(20) is updated
+    on_disk = worker_adapter_manager._adapter_manager.get_adapter(13).loras
+    for name, lora in updated.loras.items():
+        assert torch.equal(lora.lora_b, on_disk[name].lora_b * 2)
+    request = LoRARequest("20", 20, dummy_lora_files, load_inplace=True)
+    worker_adapter_manager.add_adapter(request)
+    assert receiver.get_loaded(in_use) not in (None, updated)  # the file replaced it
 
 
 @pytest.mark.parametrize("device", DEVICES)

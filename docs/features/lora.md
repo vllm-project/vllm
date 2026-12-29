@@ -303,6 +303,8 @@ Generation requests still select the adapter by name only. Offline, set `lora_ve
 
 Finish or abort the adapter's in-flight requests before replacing its weights: `lora_version` does not recompute their KV. The SageMaker `/adapters` endpoint does not support `lora_version`.
 
+A trainer can also send adapter tensors directly, without files, through the weight-transfer API. See [Updating a LoRA Adapter](../training/weight_updates/README.md#updating-a-lora-adapter).
+
 ## New format for `--lora-modules`
 
 In the previous version, users would provide LoRA modules via the following format, either as a key-value pair or in JSON format. For example:

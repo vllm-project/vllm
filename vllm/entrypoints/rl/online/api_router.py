@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from vllm import envs
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdatePayload,
@@ -206,6 +207,24 @@ async def start_draft_weight_update(raw_request: Request):
     with weight_operation_metrics().record("start_draft"):
         await engine_client(raw_request).start_draft_weight_update()
     return JSONResponse(content={"message": "Draft weight update started"})
+
+
+@router.post("/start_lora_weight_update")
+async def start_lora_weight_update(
+    raw_request: Request,
+    lora_name: Annotated[str, Body()],
+    peft_config: Annotated[dict[str, Any], Body()],
+):
+    if not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+        raise HTTPException(
+            status_code=400,
+            detail="LoRA weight updates need VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
+        )
+    with weight_operation_metrics().record("start_lora"):
+        await engine_client(raw_request).start_lora_weight_update(
+            lora_name, peft_config
+        )
+    return JSONResponse(content={"message": "LoRA weight update started"})
 
 
 @router.post("/update_weights")

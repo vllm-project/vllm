@@ -360,6 +360,12 @@ class EngineClient(ABC):
         """Start a new weight update targeting the speculative draft model."""
         raise NotImplementedError
 
+    async def start_lora_weight_update(
+        self, lora_name: str, peft_config: dict[str, Any]
+    ) -> None:
+        """Start to receive a LoRA adapter, to load from `memory://<lora_name>`."""
+        raise NotImplementedError
+
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:
         """Batched weight update for RL training."""
         raise NotImplementedError

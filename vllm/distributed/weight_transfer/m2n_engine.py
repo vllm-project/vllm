@@ -224,7 +224,7 @@ class M2NWeightTransferEngine(
     update_info_cls = M2NWeightTransferUpdateInfo
     # The destination plan is resolved against the model this engine was built
     # for, so it cannot be retargeted at a draft model mid-flight.
-    supports_draft_weight_update = False
+    supports_retargeting = False
 
     def __init__(
         self,

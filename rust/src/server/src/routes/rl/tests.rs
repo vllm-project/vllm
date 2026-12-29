@@ -693,7 +693,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
             let mut calls = Vec::new();
-            for _ in 0..15 {
+            for _ in 0..18 {
                 let utility = recv_engine_message(dealer).await;
                 assert_eq!(utility[0].as_ref(), &[0x03]);
                 let payload = decode_value(&utility[1]).expect("decode utility");
@@ -724,6 +724,9 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
                     "finish_weight_update [\"step-1\"]",
                     "set_weight_version [\"step-1\",true]",
+                    "collective_rpc [\"staging_status\",null,[],{}]",
+                    "collective_rpc [\"start_lora_weight_update\",null,[],{\"lora_name\":\"policy\",\"peft_config\":{\"r\":8}}]",
+                    "finish_weight_update [null]",
                     "collective_rpc [\"staging_status\",null,[],{}]",
                     "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
                     "finish_weight_update [null]",
@@ -778,6 +781,12 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             "/finish_weight_update",
             Some(json!({"weight_version": "step-1"})),
         ),
+        (
+            "POST",
+            "/start_lora_weight_update",
+            Some(json!({"lora_name": "policy", "peft_config": {"r": 8}})),
+        ),
+        ("POST", "/finish_weight_update", None),
         ("POST", "/start_draft_weight_update", None),
         ("POST", "/finish_weight_update", None),
         (
@@ -811,7 +820,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
     for (operation, count) in [
         ("stage", 1.0),
         ("update", 2.0),
-        ("finish", 2.0),
+        ("finish", 3.0),
         ("shutdown", 1.0),
     ] {
         assert_eq!(
@@ -839,6 +848,8 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             "{\"message\":\"Weight update started\"}",
             "{\"message\":\"Weights updated\"}",
             "{\"message\":\"Weights updated\"}",
+            "{\"message\":\"Weight update finished\"}",
+            "{\"message\":\"LoRA weight update started\"}",
             "{\"message\":\"Weight update finished\"}",
             "{\"message\":\"Draft weight update started\"}",
             "{\"message\":\"Weight update finished\"}",
@@ -959,6 +970,12 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         ("/init_weight_transfer_engine", "{}"),
         ("/init_weight_transfer_engine", r#"{"init_info":null}"#),
         ("/init_weight_transfer_engine", r#"{"init_info":[]}"#),
+        ("/start_lora_weight_update", "{}"),
+        ("/start_lora_weight_update", r#"{"lora_name":"policy"}"#),
+        (
+            "/start_lora_weight_update",
+            r#"{"lora_name":"policy","peft_config":1}"#,
+        ),
         ("/update_weights", "{"),
         ("/update_weights", "{}"),
         ("/update_weights", r#"{"update_info":null}"#),
@@ -987,7 +1004,7 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}: {body}");
     }
     let metrics_after = METRICS.render().unwrap();
-    for operation in ["init", "stage", "update", "finish"] {
+    for operation in ["init", "stage", "start_lora", "update", "finish"] {
         assert_eq!(
             metric_delta(
                 &metrics_before,

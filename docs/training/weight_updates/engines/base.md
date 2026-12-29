@@ -469,8 +469,9 @@ wraps the dicts for you, and `HTTPVLLMWeightSyncClient` posts them as JSON.
 
 At the LLM/API layer, call `start_draft_weight_update()` instead of
 `start_weight_update()` to target the speculative draft model;
-`update_weights` / `finish_weight_update` are unchanged. Engines that cannot
-support this set `supports_draft_weight_update = False`.
+`update_weights` / `finish_weight_update` are unchanged. Engines that can only
+update the model they were built for set `supports_retargeting = False`, which
+also rules out LoRA adapters.
 
 ### Implementing a Custom Engine
 

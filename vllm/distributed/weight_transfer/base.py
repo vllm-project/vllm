@@ -14,6 +14,7 @@ from typing import (
     Any,
     ClassVar,
     Generic,
+    Literal,
     Protocol,
     Self,
     TypeVar,
@@ -37,6 +38,7 @@ TInitInfo = TypeVar("TInitInfo", bound="WeightTransferInitInfo")
 TUpdateInfo = TypeVar("TUpdateInfo", bound="WeightTransferUpdateInfo")
 TTrainerInitInfo = TypeVar("TTrainerInitInfo", bound="TrainerInitInfo")
 WeightTransferUpdatePayload = dict[str, Any] | list[dict[str, Any]]
+WeightUpdateTarget = Literal["base", "draft", "lora"]
 
 
 def _stack_key(name: str) -> tuple[str, int] | None:
@@ -446,7 +448,8 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
     init_info_cls: type[TInitInfo]
     update_info_cls: type[TUpdateInfo]
 
-    supports_draft_weight_update: bool = True
+    supports_retargeting: bool = True
+    """Whether updates can go to another target, as for draft models and LoRA."""
 
     supports_staging: ClassVar[bool] = False
     """Whether `stage_weights` does anything; see its docstring."""
@@ -724,7 +727,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
 
         Stays paused on failure, so partial weights never serve.
         """
-        if not self.is_sender:
+        # vLLM loads a LoRA adapter between two steps, so it needs no pause.
+        if not self.is_sender or getattr(self.client, "lora_adapter", None):
             yield
             return
         client = self.client

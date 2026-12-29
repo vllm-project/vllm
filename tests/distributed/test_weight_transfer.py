@@ -2533,6 +2533,12 @@ class TestTrainerManagedPause:
         assert client.order == ["pause:keep", "start", "update", "finish"]
         assert client.paused
 
+        # A LoRA adapter needs no pause.
+        client.lora_adapter = {"lora_name": "a", "peft_config": {}}
+        client.order.clear()
+        engine.send_weights()
+        assert client.order == ["start", "update", "finish"]
+
 
 class TestModuleSource:
     """`ModuleSource` metadata vs. its iteration modes (dense, no GPU)."""
@@ -3685,7 +3691,7 @@ def mx_worker(mx_client, monkeypatch):
     worker.vllm_config = worker.weight_transfer_engine.vllm_config
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
-    worker._weight_update_is_draft = False
+    worker._weight_update_target = "base"
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker._staging_future = None
@@ -3781,7 +3787,7 @@ def test_native_engine_applies_and_releases_exact_versions(mx_client):
         modelexpress_engine.ModelExpressWeightTransferUpdateInfo
         is mx_engine.ModelExpressWeightTransferUpdateInfo
     )
-    assert not engine.supports_draft_weight_update
+    assert not engine.supports_retargeting
     engine.init_transfer_engine(engine.parse_init_info({}))
 
     for version_id in ("version-a", "version-b"):

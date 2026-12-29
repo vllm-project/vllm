@@ -383,7 +383,7 @@ def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
     engine.finish_weight_update("step-1")
     worker_calls.clear()
     engine.finish_weight_update("step-1")
-    assert worker_calls == ["has_incomplete_weight_update"]
+    assert worker_calls == ["has_unfinished_weight_update"]
     assert engine.get_weight_version() == "default"
     engine.set_weight_version("step-1", from_finish=True)
     assert engine.get_weight_version() == "step-1"

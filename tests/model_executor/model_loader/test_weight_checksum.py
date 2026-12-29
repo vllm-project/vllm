@@ -121,9 +121,7 @@ def _make_worker(
     worker.model_runner = SimpleNamespace(
         get_model=lambda: target, get_draft_model=lambda: draft
     )
-    worker.weight_transfer_engine = SimpleNamespace(
-        supports_draft_weight_update=draft_updates
-    )
+    worker.weight_transfer_engine = SimpleNamespace(supports_retargeting=draft_updates)
     worker.synchronize_device = lambda: None
     return worker
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
@@ -20,6 +20,12 @@ use crate::utils::utility_call_error;
 #[derive(Deserialize)]
 pub(crate) struct InitWeightTransferRequest {
     init_info: Option<JsonValue>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct StartLoraWeightUpdateRequest {
+    lora_name: String,
+    peft_config: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +177,29 @@ pub async fn start_draft_weight_update(
 
     Ok(Json(MessageResponse {
         message: "Draft weight update started",
+    }))
+}
+
+/// Receive a LoRA adapter for `/load_lora_adapter` to load from `memory://<lora_name>`.
+pub async fn start_lora_weight_update(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<StartLoraWeightUpdateRequest>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let engine_core = state.engine_core();
+    if !engine_core.is_some_and(|core| core.config.allow_runtime_lora_updating) {
+        return Err(invalid_request!(
+            "LoRA weight updates need VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
+        ));
+    }
+    let _recorder = METRICS.api_server.record_weight_operation("start_lora");
+    state
+        .engine_core_client()
+        .start_lora_weight_update(json!(body))
+        .await
+        .map_err(|error| utility_call_error("start_lora_weight_update", error))?;
+
+    Ok(Json(MessageResponse {
+        message: "LoRA weight update started",
     }))
 }
 

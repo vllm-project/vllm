@@ -9,6 +9,7 @@ session is active. These tests verify that delegation and the session guard.
 
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,6 +18,7 @@ import torch.nn as nn
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.lora.worker_manager import LoRAWeightReceiver
 from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.v1.worker import gpu_worker
@@ -34,9 +36,10 @@ class _RecordingEngine:
         self.finished = False
         self.closed = False
         self.reset_count = 0
-        self.supports_draft_weight_update = False
+        self.supports_retargeting = False
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
+        self.model: nn.Module | None = None
 
     def _record_config(self) -> None:
         self.seen_configs.append(get_current_vllm_config())
@@ -58,8 +61,12 @@ class _RecordingEngine:
             raise ValueError("boom")
         self.finished = True
 
+    def set_weight_update_target(self, model: nn.Module, model_config) -> None:
+        self.model = model
+
     def reset_weight_update_target(self) -> None:
         self.reset_count += 1
+        self.model = None
 
     def shutdown(self) -> None:
         self.closed = True
@@ -69,6 +76,10 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
+        self.lora_manager = SimpleNamespace(weight_receiver=LoRAWeightReceiver())
+
+    def _ensure_lora_enabled(self) -> None:
+        pass
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
@@ -86,10 +97,11 @@ class _RecordingModelRunner:
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker = object.__new__(Worker)
     worker.vllm_config = VllmConfig()
+    worker.model_config = worker.vllm_config.model_config
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
-    worker._weight_update_is_draft = False
+    worker._weight_update_target = "base"
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -289,7 +301,7 @@ def test_rank_local_update_uses_data_parallel_index_after_reconfigure():
 
 def test_finish_draft_session_skips_the_target_hook(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     # Stub the bound method on a hand-built worker: retargeting needs a real model.
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
@@ -303,7 +315,7 @@ def test_finish_draft_session_skips_the_target_hook(monkeypatch):
 
 def test_refused_draft_start_keeps_weights_complete(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
 
     def refuse() -> None:
@@ -318,7 +330,7 @@ def test_refused_draft_start_keeps_weights_complete(monkeypatch):
 
 def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     engine = _RecordingEngine(raise_on_update=True)
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
 
@@ -331,9 +343,40 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     assert Worker.has_incomplete_weight_update(worker)
 
 
+def test_lora_update_leaves_base_incomplete():
+    engine = _RecordingEngine(raise_on_update=True)
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
+    with pytest.raises(RuntimeError, match="does not support lora"):
+        Worker.start_lora_weight_update(worker, **lora_adapter)
+    engine.supports_retargeting = True
+    Worker.start_lora_weight_update(worker, **lora_adapter)
+    receiver = worker.model_runner.lora_manager.weight_receiver
+    assert engine.model is receiver
+    receiver.load_weights([("w", torch.ones(1))])
+    # Another adapter's update drops the unfinished one.
+    Worker.start_lora_weight_update(worker, "b", {"r": 8})
+    assert receiver.path == "memory://b" and not receiver.adapter["_lora_tensors"]
+    Worker.finish_weight_update(worker)
+    assert Worker.has_incomplete_weight_update(worker)
+    assert isinstance(worker.model_runner, _RecordingModelRunner)
+    assert worker.model_runner.target_hook_calls == 0
+
+    # A finish with the last version must not take an open LoRA update for finished.
+    worker._incomplete_weight_updates.clear()
+    assert not Worker.has_unfinished_weight_update(worker)
+    Worker.start_lora_weight_update(worker, **lora_adapter)
+    assert Worker.has_unfinished_weight_update(worker)
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     draft_model = nn.Linear(1, 1)
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
@@ -373,14 +416,14 @@ def test_start_while_active_restarts_the_update(received_chunk):
 
 def test_draft_start_abandons_an_open_target_update(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
 
     Worker.start_weight_update(worker)
     Worker.start_draft_weight_update(worker)
     assert engine.start_count == 2
-    assert worker._weight_update_is_draft is True
+    assert worker._weight_update_target == "draft"
     Worker.finish_weight_update(worker)
     assert Worker.has_incomplete_weight_update(worker)
 
