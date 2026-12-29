@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import lru_cache
-
 import torch
 import torch.distributed as dist
 
@@ -16,25 +14,40 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 
 
-@lru_cache
-def _has_fused_matmul_reduce_scatter() -> bool:
-    try:
-        import torch.distributed._symmetric_memory  # noqa: F401
-    except ImportError:
+def _supports_fused_sp_config(vllm_config: VllmConfig) -> bool:
+    if envs.VLLM_RESIDUAL_SP_MIN_TOKENS <= 0 or envs.VLLM_BATCH_INVARIANT:
         return False
-    return hasattr(torch.ops.symm_mem, "fused_matmul_reduce_scatter")
+
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.tensor_parallel_size <= 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_ubatching
+    ):
+        return False
+
+    # Fused projections access BF16 weights directly, bypassing LoRA and quantization.
+    speculative = vllm_config.speculative_config
+    return (
+        vllm_config.model_config.dtype == torch.bfloat16
+        and vllm_config.quant_config is None
+        and vllm_config.lora_config is None
+        and vllm_config.compilation_config.mode == CompilationMode.NONE
+        and (speculative is None or not speculative.uses_aux_hidden_states)
+    )
 
 
-def _supports_sp_fusion() -> bool:
+def _all_ranks_support_sp_fusion() -> bool:
     tp = get_tp_group()
     symm_mem = getattr(tp.device_communicator, "symm_mem_comm", None)
-    enabled = symm_mem is not None and not symm_mem.disabled
-    # Symmetric memory setup can fail locally. All ranks must use the same
-    # collective for each projection, including ranks without symmetric memory.
+    # Symmetric memory setup can fail locally. All ranks must agree on fusion.
     supported = torch.tensor(
-        enabled
+        symm_mem is not None
+        and not symm_mem.disabled
         and _has_fused_all_gather_matmul()
-        and _has_fused_matmul_reduce_scatter(),
+        and hasattr(torch.ops.symm_mem, "fused_matmul_reduce_scatter"),
         dtype=torch.int32,
         device="cpu",
     )
@@ -42,51 +55,27 @@ def _supports_sp_fusion() -> bool:
     return bool(supported.item())
 
 
-def fused_sp_min_tokens(vllm_config: VllmConfig) -> int | None:
-    """Dense SP is dynamic. MoE can fuse attention only on its existing SP path."""
-    parallel_config = vllm_config.parallel_config
+def _fused_sp_min_tokens(vllm_config: VllmConfig) -> int:
     compilation_config = vllm_config.compilation_config
-    speculative_config = vllm_config.speculative_config
-    model_type = vllm_config.model_config.hf_text_config.model_type
-    if not (
-        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
-        and parallel_config.tensor_parallel_size > 1
-        and parallel_config.pipeline_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and (
-            model_type == "qwen3_5_text"
-            or (
-                model_type == "qwen3_5_moe_text"
-                and parallel_config.use_sequence_parallel_moe
-            )
-        )
-        and vllm_config.model_config.dtype == torch.bfloat16
-        and vllm_config.quant_config is None
-        and compilation_config.mode == CompilationMode.NONE
-        and not parallel_config.use_ubatching
-        # LoRA wrappers do not use the explicit SP projections.
-        and vllm_config.lora_config is None
-        and (
-            speculative_config is None or not speculative_config.uses_aux_hidden_states
-        )
-        and not envs.VLLM_BATCH_INVARIANT
-        and _supports_sp_fusion()
-    ):
-        return None
-
     max_graph_tokens = (
         compilation_config.max_cudagraph_capture_size or 0
         if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         else 0
     )
     # Padding to a multiple of TP can supply the last row of each shard.
-    first_fused_batch = (
-        _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK - 1
-    ) * parallel_config.tensor_parallel_size + 1
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    first_fused_batch = (_FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK - 1) * tp_size + 1
     return max(
         envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1, first_fused_batch
     )
+
+
+def init_fused_sp_min_tokens(vllm_config: VllmConfig) -> int | None:
+    if not _supports_fused_sp_config(vllm_config):
+        return None
+    if not _all_ranks_support_sp_fusion():
+        return None
+    return _fused_sp_min_tokens(vllm_config)
 
 
 def use_fused_sp(num_tokens: int, min_tokens: int | None) -> bool:

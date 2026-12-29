@@ -139,7 +139,7 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm_quant,
 )
 from .ops.gemm_rs import gemm_rs
-from .sequence_parallel import fused_sp_min_tokens, use_fused_sp
+from .sequence_parallel import init_fused_sp_min_tokens, use_fused_sp
 
 
 def _norm_quant_spec(
@@ -604,8 +604,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
-        self.fused_sp_min_tokens = fused_sp_min_tokens(vllm_config)
-
         def get_layer(prefix: str):
             return Qwen3_5DecoderLayer(
                 vllm_config,
@@ -615,6 +613,12 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
+        )
+        # Dense can switch to SP dynamically. MoE requires an existing SP layout.
+        self.fused_sp_min_tokens = (
+            init_fused_sp_min_tokens(vllm_config)
+            if config.model_type == "qwen3_5_text" or self.use_sequence_parallel
+            else None
         )
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP

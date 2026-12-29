@@ -3,6 +3,7 @@
 """Tests for dense Qwen3.5 sequence parallelism (`VLLM_RESIDUAL_SP_MIN_TOKENS`)."""
 
 import pytest
+import torch
 
 from tests.models.registry import _HfExamplesInfo
 from tests.models.utils import check_logprobs_close
@@ -15,10 +16,6 @@ MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
 
 def _observe_prefill(worker):
     from vllm.distributed import get_tp_group
-    from vllm.models.common.ops.sequence_parallel import _has_fused_all_gather_matmul
-    from vllm.models.qwen3_5.nvidia.sequence_parallel import (
-        _has_fused_matmul_reduce_scatter,
-    )
 
     model = worker.get_model().model
 
@@ -34,8 +31,8 @@ def _observe_prefill(worker):
     return (
         comm is not None
         and not comm.disabled
-        and _has_fused_all_gather_matmul()
-        and _has_fused_matmul_reduce_scatter()
+        and hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
+        and hasattr(torch.ops.symm_mem, "fused_matmul_reduce_scatter")
     )
 
 
