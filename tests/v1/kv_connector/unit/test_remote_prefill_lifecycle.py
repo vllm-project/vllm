@@ -966,8 +966,11 @@ def test_async_load_reserves_blocks_for_inflight():
     assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert req_b.status == RequestStatus.WAITING
 
-    assert any(scheduler.kv_cache_manager.get_block_ids(req_a.request_id))
-    assert not any(scheduler.kv_cache_manager.get_block_ids(req_b.request_id))
+    manager = scheduler.kv_cache_manager
+    (loaded,) = manager.get_block_ids(req_a.request_id)
+    assert len(loaded) == 1
+    assert not any(manager.get_block_ids(req_b.request_id))
+    assert manager.get_num_free_blocks() == 6
 
 
 def test_async_loads_both_admitted_when_pool_fits():

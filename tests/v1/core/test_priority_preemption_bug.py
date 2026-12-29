@@ -252,7 +252,7 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(preempt):
         )
 
     tokens_a = [10 + i for i in range(248)]
-    tokens_b = [1000 + i for i in range(192)]
+    tokens_b = [1000 + i for i in range(76)]
     req_a = _req("A", tokens_a, priority=9, arrival=1.0)
     req_b = _req("B", tokens_b, priority=0, arrival=2.0)
 
@@ -269,7 +269,8 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(preempt):
     assert [r.request_id for r in scheduler.running] == ["A", "B"]
 
     # A [192, 248) needs six blocks, including a checkpoint at 240.
-    # B [64, 128) needs five more. With only seven free, B preempts A.
+    # B needs two more blocks to finish prefill. With seven free, only the checkpoint
+    # tips the step over capacity and forces B to preempt A.
     out3 = scheduler.schedule()
     manager = scheduler.kv_cache_manager
     ckpt_hash_240 = req_a.block_hashes[240 // hash_block_size - 1]

@@ -117,6 +117,10 @@ def test_invalid_blocks_evicted_prevents_cache_pollution(
             cached_id = manager.get_cached_block_id(request1.block_hashes[idx], 0)
             assert cached_id == (block_id if idx < invalid_block_idx else None)
 
+    # Removing the valid copies must not expose a stale duplicate.
+    manager.evict_blocks(set(req_block_ids[:invalid_block_idx]))
+    assert not any(manager.has_cached_block(h, 0) for h in request1.block_hashes)
+
 
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 def test_blocks_computed_over_shared_invalid_block_evicted(policy: str):
