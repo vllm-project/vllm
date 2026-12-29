@@ -926,6 +926,7 @@ class ServerRole:
         store_results: list[StoreResult] = []
         seen_job_ids: set[int] = set()
         for result in self._pending_store_results:
+            # Defensive only: retained transfers can only hold active jobs.
             if result.job_id in held:
                 continue
             if result.job_id in seen_job_ids:
