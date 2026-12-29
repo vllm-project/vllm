@@ -3161,13 +3161,15 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("num_tokens", [14, 18])
+@pytest.mark.parametrize(
+    "num_tokens,defer_anchor", [(14, False), (18, False), (18, True)]
+)
 @pytest.mark.parametrize(
     "reply,expected",
     [(LookupResult.HIT, 12), (LookupResult.MISS, 8), (LookupResult.RETRY, 8)],
 )
 def test_partial_lookup_retries_longer_tail_before_using_shorter_hit(
-    num_tokens, reply, expected
+    num_tokens, defer_anchor, reply, expected
 ):
     """A shorter resident tail must not end an outstanding longer lookup."""
     scheduler = _make_partial_tail_scheduler()
@@ -3184,7 +3186,14 @@ def test_partial_lookup_retries_longer_tail_before_using_shorter_hit(
             return longer if get_offload_group_idx(key) == 0 else LookupResult.HIT
         return LookupResult.HIT if end == 8 else LookupResult.MISS
 
-    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    manager_lookup = _as_mock(scheduler.manager.lookup)
+    if defer_anchor:
+        # Waiting on the complete chunk must not consume the tail's turn.
+        manager_lookup.side_effect = _lookup_all(LookupResult.RETRY)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    manager_lookup.side_effect = _as_batched(lookup)
+    if defer_anchor:
+        scheduler.refresh_request(request.request_id)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     longer = reply
     assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, True)
