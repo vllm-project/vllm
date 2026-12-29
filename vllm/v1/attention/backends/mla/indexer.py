@@ -706,6 +706,9 @@ class DeepseekV32IndexerPrefillMetadata:
     # over those tokens.
     shardq_split: ShardQMetadata | None = None
     shardq_query_start_loc_cpu: torch.Tensor | None = None
+    # Short verification queries scored by the prefill kernel still write
+    # through the request's Kpool tail. Offsets refer to the unsplit batch.
+    kpool_verify_slices: tuple[slice, ...] = ()
 
 
 @dataclass(slots=True)
@@ -1081,13 +1084,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # fused_mqa_topk on budget-planned chunks.
         model_config = self.vllm_config.model_config
         cfg = model_config.hf_text_config if model_config is not None else None
+        self.index_kpool = getattr(cfg, "index_kpool", None) or 1
         self.fused_mqa_topk_eligible = cfg is not None and use_fused_mqa_topk(
             query_shape=(
                 getattr(cfg, "index_n_heads", 0),
                 getattr(cfg, "index_head_dim", 0),
             ),
-            topk=getattr(cfg, "index_topk", 0)
-            // (getattr(cfg, "index_kpool", None) or 1),
+            topk=getattr(cfg, "index_topk", 0) // self.index_kpool,
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
@@ -1657,10 +1660,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
             max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-            # Upper bound is exact for prefill rows (the `[num_decodes:]`
-            # slice below).
-            assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             req_idx = None
             shard_rows = None
             if common_attn_metadata.pcp_partitioned and self.dcp_world_size > 1:
@@ -1732,6 +1731,20 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if split is not None
                 else None,
             )
+
+            is_prefilling = common_attn_metadata.is_prefilling
+            if self.index_kpool > 1 and is_prefilling is not None:
+                # The native query kernel requires a uniform decode prefix.
+                # Use request state, not the async CPU length bound, for writes.
+                starts = common_attn_metadata.query_start_loc_cpu[
+                    num_decodes : num_reqs + 1
+                ].numpy()
+                verify = ~is_prefilling[num_decodes:num_reqs].numpy()
+                prefill_metadata.kpool_verify_slices = tuple(
+                    slice(int(starts[i]), int(starts[i + 1]))
+                    for i in np.flatnonzero(verify)
+                    if starts[i + 1] > starts[i]
+                )
 
         decode_metadata = None
         if num_decodes > 0:

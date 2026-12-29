@@ -240,43 +240,67 @@ def sparse_attn_indexer_kpool(
     if not skip_k_cache_insert:
         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         if index_kpool > 1 and gate_score is not None and compress_ape is not None:
-            # kpool prefill write: pool kpool consecutive prefill tokens via
-            # softmax(gate+ape)-weighted sum -> Hadamard -> fp8 -> pool slots.
-            # Decode tokens (the first num_decode_tokens in the batch) cannot be
-            # pooled here — their pool's earlier tokens are not in this batch —
-            # so they are deferred to the tail-buffer kernel in has_decode.
-            # compress_ratio == index_kpool makes slot_mapping pool-granular.
-            n_prefill = num_tokens - num_decode_tokens
-            if n_prefill > 0:
-                # decode tokens are batched first; prefill tokens follow.
-                prefill_slice = slice(num_decode_tokens, num_tokens)
-                _kpool_compress_insert(
-                    k[prefill_slice],
-                    gate_score[prefill_slice],
-                    compress_ape,
-                    kv_cache,
-                    slot_mapping[prefill_slice],
-                    index_kpool,
-                    head_dim,
-                    round_scale=(scale_fmt is not None),
+            if num_tokens > num_decode_tokens:
+                tail = (
+                    attn_metadata.get(_resolve_layer_name(tail_prefix))
+                    if tail_prefix is not None and tail_kv_cache is not None
+                    else None
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+
+                if tail is not None:
+                    assert isinstance(tail, DeepseekV32IndexerMetadata)
+
+                def write_prefill(start: int, end: int) -> None:
+                    if start == end:
+                        return
+                    rows = slice(start, end)
+                    _kpool_compress_insert(
+                        k[rows],
+                        gate_score[rows],
+                        compress_ape,
+                        kv_cache,
+                        slot_mapping[rows],
+                        index_kpool,
+                        head_dim,
+                        round_scale=scale_fmt is not None,
+                    )
+                    if tail is not None and tail_kv_cache is not None:
                         kpool_ops.kpool_seed_tail_cache(
                             tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
+                            k[rows],
+                            gate_score[rows],
+                            tail.slot_mapping[rows],
                             index_kpool,
                             head_dim,
                         )
+
+                start = num_decode_tokens
+                prefill = attn_metadata_narrowed.prefill
+                if (
+                    prefill is not None
+                    and tail is not None
+                    and tail_kv_cache is not None
+                    and positions is not None
+                ):
+                    for rows in prefill.kpool_verify_slices:
+                        # Do not slide a prefill window across a verification row.
+                        # The device slots determine which rejected pools to replace.
+                        write_prefill(start, rows.start)
+                        kpool_ops.kpool_decode_update_and_maybe_write_cache_batched(
+                            kv_cache,
+                            tail_kv_cache,
+                            tail.slot_mapping[None, rows],
+                            k[None, rows],
+                            gate_score[None, rows],
+                            compress_ape,
+                            slot_mapping[None, rows],
+                            positions[None, rows],
+                            index_kpool,
+                            head_dim,
+                            round_scale=scale_fmt is not None,
+                        )
+                        start = rows.stop
+                write_prefill(start, num_tokens)
         else:
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
