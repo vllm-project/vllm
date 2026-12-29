@@ -2190,6 +2190,7 @@ def _offload_test_configs(
         cache_config=SimpleNamespace(
             enable_prefix_caching=enable_prefix_caching,
             block_size=block_size,
+            prefix_caching_hash_algo="sha256",
             prefix_cache_retention_interval=None,
             prefix_match_unit=None,
             cache_dtype="auto",
