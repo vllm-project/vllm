@@ -817,15 +817,17 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def _warm_prefill_running_reserve(
-        self, req_index: int, already_reserved: bool, can_admit_waiting: bool
+        self, req_index: int, already_reserved: bool, reserve_for_waiting: bool
     ) -> int:
         """Token budget a multi-step running prefill leaves for other requests."""
         reserve = self.warm_prefill_reserve_tokens
-        if can_admit_waiting:
+        if reserve_for_waiting:
             return reserve // 2 if already_reserved else reserve
-        # With no waiting work to admit, reserve only what trailing running
-        # requests need (capped at `reserve`) so running decodes or short
-        # prefills make progress without leaving unused token budget.
+        # When not reserving a slice for waiting requests (no waiting work to
+        # admit, or waiting warm-slice is in cooldown), reserve only what
+        # trailing running requests need (capped at `reserve`) so running
+        # decodes or short prefills keep making progress without leaving unused
+        # token budget.
         trailing_tokens = 0
         for other_req in self.running[req_index + 1 :]:
             trailing_tokens += max(
@@ -925,13 +927,19 @@ class Scheduler(SchedulerInterface):
             and len(self.running) + self.num_waiting_for_streaming_input
             < self.max_num_active_reqs
         )
-        warm_slice_active = (
+        warm_prefill_enabled = (
             self.warm_prefill_reserve_tokens > 0
             and not defer_prefills
-            and (can_admit_waiting or len(self.running) > 1)
             and token_budget > self.warm_prefill_reserve_tokens
+        )
+        warm_slice_active = (
+            warm_prefill_enabled
+            and can_admit_waiting
             and (self.current_step - self._warm_prefill_miss_step)
             >= self._WARM_PREFILL_COOLDOWN_STEPS
+        )
+        warm_running_reserve_active = warm_prefill_enabled and (
+            warm_slice_active or len(self.running) > 1
         )
         reserved_from_running = False
 
@@ -974,11 +982,11 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
-            if warm_slice_active:
+            if warm_running_reserve_active:
                 effective_budget = min(token_budget, input_budget - draft_slots)
                 if num_new_tokens > effective_budget:
                     reserve_cur = self._warm_prefill_running_reserve(
-                        req_index, reserved_from_running, can_admit_waiting
+                        req_index, reserved_from_running, warm_slice_active
                     )
                     min_chunk = (
                         max(self.prefill_chunk_alignment, self.block_size)

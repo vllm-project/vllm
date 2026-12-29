@@ -476,7 +476,7 @@ def test_all_giant_waiting_triggers_cooldown_with_multiple_running_reqs():
         warm_prefill_max_skips=4,
     )
     g1, g2 = create_requests(
-        num_requests=2, num_tokens=1800, max_tokens=4, req_ids=["g1", "g2"]
+        num_requests=2, num_tokens=2000, max_tokens=4, req_ids=["g1", "g2"]
     )
     short_running = create_requests(
         num_requests=1, num_tokens=32, max_tokens=1, req_ids=["short_running"]
@@ -494,7 +494,10 @@ def test_all_giant_waiting_triggers_cooldown_with_multiple_running_reqs():
 
     # Next step: g1 still running alongside a tiny running req while only g2 waits.
     tiny = create_requests(
-        num_requests=1, num_tokens=16, max_tokens=4, req_ids=["tiny"]
+        num_requests=1,
+        num_tokens=16,
+        max_tokens=scheduler._WARM_PREFILL_COOLDOWN_STEPS + 4,
+        req_ids=["tiny"],
     )[0]
     scheduler.add_request(tiny)
     _step_scheduler(scheduler)  # tiny admitted into running (now len(running) == 2)
@@ -506,11 +509,18 @@ def test_all_giant_waiting_triggers_cooldown_with_multiple_running_reqs():
     assert out_miss.num_scheduled_tokens["tiny"] == 1
     assert [r.request_id for r in scheduler.waiting] == ["g2"]
 
-    # Cooldown steps give g1 full budget minus tiny's 1 decode token (255 + 1 = 256).
+    # Cooldown skips the waiting-queue slice but still keeps the trailing-only
+    # running reservation so tiny decodes every step (255 + 1 = 256).
     for _ in range(scheduler._WARM_PREFILL_COOLDOWN_STEPS - 1):
         out_cd = _step_scheduler(scheduler)
+        assert out_cd.num_scheduled_tokens == {"g1": 255, "tiny": 1}
         assert out_cd.total_num_scheduled_tokens == 256
         assert [r.request_id for r in scheduler.waiting] == ["g2"]
+
+    # Once cooldown expires, the waiting-queue probe fires again.
+    out_reprobe = _step_scheduler(scheduler)
+    assert out_reprobe.num_scheduled_tokens == {"g1": 192, "tiny": 1}
+    assert [r.request_id for r in scheduler.waiting] == ["g2"]
 
 
 def test_async_kv_load_request_is_not_skipped_during_warm_slice():
