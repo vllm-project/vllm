@@ -10,6 +10,7 @@ resident reuse, CUDA-safe retirement, and pressure-driven reclamation.
 from __future__ import annotations
 
 import bisect
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+_RETAINED_PRODUCER_POOLS = []
 
 
 @dataclass(slots=True)
@@ -73,6 +75,10 @@ class ContiguousAllocator:
         self._free = [(0, capacity)]
         self.tensor: torch.Tensor | None = None
         self._disabled = False
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
 
     def prepare(self, device: torch.device, transfer: MooncakeTransfer) -> None:
         if self.tensor is not None or self._disabled:
@@ -285,6 +291,10 @@ class ProducerMemoryPool:
         self._allocator = ContiguousAllocator(capacity)
         self._lock = threading.Lock()
         self._local = threading.local()
+        self._pool_ready: torch.cuda.Event | None = None
+        self._poisoned = False
+        self._readers: dict[int, int] = {}
+        self._retained = []
 
     @property
     def tensor(self) -> torch.Tensor | None:
@@ -302,10 +312,16 @@ class ProducerMemoryPool:
         staged: list[torch.Tensor] = []
         regions: list[tuple[int, int]] = []
         with self._lock:
+            if self._poisoned:
+                return None
             allocator.prepare(tensors[0].device, self._transfer)
             pool = allocator.tensor
             if pool is None:
                 return None
+            if pool.device.type == "cuda" and self._pool_ready is None:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(pool.device))
+                self._pool_ready = ready
             for tensor in tensors:
                 region = allocator.allocate(tensor.nbytes)
                 if region is None:
@@ -317,28 +333,89 @@ class ProducerMemoryPool:
                         region[0], tensor.nbytes, tuple(tensor.shape), tensor.dtype
                     )
                 )
-        if pool.device.type == "cuda":
-            stream = getattr(self._local, "stream", None)
-            if stream is None:
-                stream = torch.cuda.Stream(device=pool.device)
-                self._local.stream = stream
-            with torch.cuda.stream(stream):
+        result = StagedSources(staged, regions)
+        try:
+            if pool.device.type == "cuda":
+                stream = getattr(self._local, "stream", None)
+                if stream is None:
+                    stream = torch.cuda.Stream(device=pool.device)
+                    assert self._pool_ready is not None
+                    stream.wait_event(self._pool_ready)
+                    self._local.stream = stream
+                with torch.cuda.stream(stream):
+                    for destination, source in zip(staged, tensors):
+                        destination.copy_(source, non_blocking=True)
+                stream.synchronize()
+            else:
                 for destination, source in zip(staged, tensors):
-                    destination.copy_(source, non_blocking=True)
-            stream.synchronize()
-        else:
-            for destination, source in zip(staged, tensors):
-                destination.copy_(source)
-        return StagedSources(staged, regions)
+                    destination.copy_(source)
+        except BaseException:
+            self.poison(result)
+            with self._lock:
+                self._retained.extend(tensors)
+            raise
+        return result
+
+    def retain(
+        self,
+        staged: StagedSources,
+        indices: list[int] | None = None,
+    ) -> StagedSources:
+        """Borrow only selected object regions; the original remains P2P-owned."""
+        with self._lock:
+            if self._poisoned or not staged.regions:
+                raise RuntimeError("Cannot retain an unavailable producer lease")
+            selected = (
+                range(len(staged.regions))
+                if indices is None
+                else dict.fromkeys(indices)
+            )
+            regions, tensors = [], []
+            for index in selected:
+                region = staged.regions[index]
+                regions.append(region)
+                tensors.append(staged.tensors[index])
+            for offset, _ in regions:
+                self._readers[offset] = self._readers.get(offset, 1) + 1
+            return StagedSources(tensors, regions)
+
+    def poison(self, staged: StagedSources) -> None:
+        with self._lock:
+            if not self._poisoned:
+                _RETAINED_PRODUCER_POOLS.append(self)
+                self._poisoned = True
+                logger.error(
+                    "Producer pool has unconfirmed I/O; retaining its buffers. "
+                    "Subsequent staging will fall back to original tensors.",
+                    exc_info=sys.exc_info()[0] is not None,
+                    stack_info=True,
+                )
+            self._retained.append(staged)
 
     def release(self, staged: StagedSources) -> None:
         if not staged.regions:
             return
         with self._lock:
-            self._free_regions(staged.regions)
+            if self._poisoned:
+                return
+            free = []
+            for region in staged.regions:
+                offset, _ = region
+                readers = self._readers.get(offset, 1) - 1
+                if readers:
+                    self._readers[offset] = readers
+                else:
+                    self._readers.pop(offset, None)
+                    free.append(region)
+            self._free_regions(free)
+            staged.regions.clear()
 
     def close(self) -> None:
         with self._lock:
+            if self._poisoned or self._readers:
+                raise RuntimeError(
+                    "Cannot close producer pool with unconfirmed readers"
+                )
             self._allocator.close(self._transfer)
 
 
@@ -357,6 +434,10 @@ class ConsumerMemoryPool:
         self._pending_frees: list[tuple[torch.Event, MemoryAllocation]] = []
         self._reclaimed: set[str] = set()
         self.lock = threading.RLock()
+
+    @property
+    def capacity(self) -> int:
+        return self._allocator.capacity
 
     @property
     def tensor(self) -> torch.Tensor | None:
@@ -456,6 +537,15 @@ class ConsumerMemoryPool:
                 raise ValueError("conflicting cached tensor for mm_hash")
             return self._residents.acquire(mm_hash)
 
+    def acquire_resident_lease(
+        self, mm_hash: str, tensor: torch.Tensor
+    ) -> ResidentLease[MemoryAllocation] | None:
+        with self.lock:
+            allocation = self._residents.get(mm_hash)
+            if allocation is None or allocation.tensor is not tensor:
+                return None
+            return self._residents.acquire(mm_hash)
+
     def take_resident(
         self, mm_hash: str, shape: tuple[int, ...], dtype_name: str
     ) -> torch.Tensor | None:
@@ -512,6 +602,18 @@ class ConsumerMemoryPool:
                 if released is not None:
                     self._defer_or_free(released, self._record_release_event())
                 return canonical
+            resident = self._residents.get(mm_hash)
+            if (
+                resident is not None
+                and resident is not allocation
+                and resident.tensor.shape == allocation.tensor.shape
+                and resident.tensor.dtype == allocation.tensor.dtype
+            ):
+                if pin:
+                    self._residents.pin(mm_hash)
+                    self._retire_events.pop(mm_hash, None)
+                self._free(allocation)
+                return resident
             previous = self._residents.peek(mm_hash)
             displaced = self._residents.insert(mm_hash, allocation)
             if not pin:

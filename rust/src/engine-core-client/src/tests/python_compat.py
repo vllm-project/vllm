@@ -76,6 +76,7 @@ class LoRARequest(
     base_model_name: str | None = None
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    lora_version: str | None = None
 
 
 class EngineCoreRequest(
@@ -240,6 +241,7 @@ lora_request = EngineCoreRequest(
         base_model_name="base-model",
         load_inplace=True,
         is_3d_lora_weight=True,
+        lora_version="step-1",
     ),
 )
 inplace_lora_request = LoRARequest(
@@ -549,6 +551,9 @@ class KVEventsConfig:
     hwm: int
     max_queue_size: int
     topic: str
+    snapshot_endpoint: str | None = None
+    snapshot_max_blocks: int = 1_000_000
+    snapshot_max_response_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -595,6 +600,7 @@ class EngineCoreReadyResponse:
     is_kv_consumer: bool = False
     writes_aux_objects: bool = False
     max_mm_embeds_per_request: int | None = None
+    max_mm_embeds_per_item: int | None = None
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
@@ -641,6 +647,7 @@ ready_response = EngineCoreReadyResponse(
         hwm=100_000,
         max_queue_size=100_000,
         topic="kv",
+        snapshot_endpoint="tcp://127.0.0.1:5559",
     ),
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},
@@ -656,6 +663,7 @@ ready_response = EngineCoreReadyResponse(
     is_kv_consumer=True,
     writes_aux_objects=True,
     max_mm_embeds_per_request=16384,
+    max_mm_embeds_per_item=16384,
     device_type="cpu",
     kv_connectors=["NixlConnector", "OffloadingConnector"],
     kv_cache_metrics=True,

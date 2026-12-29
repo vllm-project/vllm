@@ -46,15 +46,13 @@ pub struct VideoIoKwargs {
     num_frames: Option<u32>,
 }
 
-const MAX_VIDEO_FRAMES: u32 = 256;
-
 fn frame_budget<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<u32>, D::Error> {
     let value = Option::<u32>::deserialize(deserializer)?;
-    if value.is_some_and(|count| !(1..=MAX_VIDEO_FRAMES).contains(&count)) {
+    if value == Some(0) {
         return Err(serde::de::Error::custom(
-            "video.num_frames must be in [1, 256]",
+            "video.num_frames must be positive",
         ));
     }
     Ok(value)
@@ -97,13 +95,13 @@ impl VideoIoKwargs {
     pub(super) fn sampling(
         self,
         sampling: FrameSampling,
-        profiling_frame_limit: Option<usize>,
+        effective: Self,
     ) -> Result<FrameSampling> {
         let max = match sampling {
             FrameSampling::UpTo { max_frames } | FrameSampling::UpToThenRate { max_frames, .. } => {
-                profiling_frame_limit.map_or(max_frames, |limit| max_frames.min(limit))
+                self.num_frames.map_or(max_frames, |n| n as usize)
             }
-            _ if self.num_frames.is_none() => return Ok(sampling),
+            _ if effective.num_frames.is_none() => return Ok(sampling),
             _ => {
                 return Err(Error::UnsupportedMultimodalContent(
                     "video.num_frames for this model's sampler",
@@ -112,7 +110,7 @@ impl VideoIoKwargs {
         };
         // Omitting num_frames (including an FPS-only override) must not
         // restore a larger budget than the engine profiled for.
-        let requested = self.num_frames.map_or(max, |n| n as usize);
+        let requested = effective.num_frames.map_or(max, |n| n as usize);
         if requested > max {
             return Err(Error::VideoFrameBudgetExceeded { requested, max });
         }
@@ -145,7 +143,6 @@ mod tests {
             r#"{"video":[]}"#,
             r#"{"video":{"backend":"pynvvideocodec"}}"#,
             r#"{"video":{"num_frames":0}}"#,
-            r#"{"video":{"num_frames":257}}"#,
             r#"{"video":{"num_frames":2.5}}"#,
             r#"{"video":{"fps":30}}"#,
         ] {
@@ -155,7 +152,10 @@ mod tests {
             );
         }
         let error = options(r#"{"video":{"num_frames":8}}"#)
-            .sampling(FrameSampling::EvenRounded, None)
+            .sampling(
+                FrameSampling::EvenRounded,
+                options(r#"{"video":{"num_frames":8}}"#),
+            )
             .unwrap_err();
         assert!(matches!(
             error.kind(),
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn overrides_cannot_raise_either_loader_budget() {
+    fn startup_budget_replaces_loader_default_and_bounds_requests() {
         for model in [
             FrameSampling::UpTo { max_frames: 32 },
             FrameSampling::UpToThenRate {
@@ -172,48 +172,41 @@ mod tests {
                 rate_max_frames: 16,
             },
         ] {
-            assert_eq!(
-                VideoIoKwargs::default().sampling(model, None).unwrap(),
-                model
-            );
-            assert_eq!(
-                options(r#"{"video":{"num_frames":32}}"#).sampling(model, None).unwrap(),
-                model
-            );
-            assert_eq!(
-                options(r#"{"video":{"num_frames":8}}"#).sampling(model, None).unwrap(),
-                model.with_frame_budget(Some(8))
-            );
-            let error =
-                options(r#"{"video":{"num_frames":33}}"#).sampling(model, Some(48)).unwrap_err();
-            assert_eq!(
-                error.kind(),
-                vllm_text::ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
-            );
-        }
-    }
-
-    #[test]
-    fn profiled_frame_limit_survives_fps_only_override() {
-        let model = FrameSampling::UpTo { max_frames: 32 };
-        let startup = options(r#"{"video":{"num_frames":2}}"#);
-        let request = options(r#"{"video":{"fps":2}}"#);
-        let expected = FrameSampling::UpTo { max_frames: 4 };
-        assert_eq!(
-            VideoIoKwargs::default().sampling(model, Some(4)).unwrap(),
-            expected
-        );
-        assert_eq!(
-            startup.merge(request).sampling(model, Some(4)).unwrap(),
-            expected
-        );
-        let error = options(r#"{"video":{"num_frames":5}}"#).sampling(model, Some(4)).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::VideoFrameBudgetExceeded {
-                requested: 5,
-                max: 4
+            let empty = VideoIoKwargs::default();
+            let fps = options(r#"{"video":{"fps":5}}"#);
+            assert_eq!(empty.sampling(model, fps).unwrap(), model);
+            for count in [4, 128, 256, 512] {
+                let startup = VideoIoKwargs {
+                    num_frames: Some(count),
+                    ..empty
+                };
+                let budget = model.with_frame_budget(Some(count as usize));
+                assert_eq!(startup.sampling(model, startup).unwrap(), budget);
+                assert_eq!(startup.sampling(model, fps).unwrap(), budget);
+                let smaller = VideoIoKwargs {
+                    num_frames: Some(2),
+                    ..empty
+                };
+                assert_eq!(
+                    startup.sampling(model, smaller).unwrap(),
+                    model.with_frame_budget(Some(2))
+                );
+                let larger = VideoIoKwargs {
+                    num_frames: Some(count + 1),
+                    ..empty
+                };
+                assert_eq!(
+                    startup.sampling(model, larger).unwrap_err().kind(),
+                    vllm_text::ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
+                );
             }
-        ));
+            assert!(matches!(
+                empty.sampling(model, options(r#"{"video":{"num_frames":33}}"#)),
+                Err(Error::VideoFrameBudgetExceeded {
+                    requested: 33,
+                    max: 32
+                })
+            ));
+        }
     }
 }
