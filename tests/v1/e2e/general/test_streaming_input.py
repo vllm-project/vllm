@@ -697,6 +697,8 @@ async def test_streaming_input_overflow_chunk_dropped_session_continues(
         and not out.outputs[0].text
     ]
     assert len(empty_turns) == 1, "the dropped chunk must end one empty reply"
+    assert empty_turns[0].prompt_token_ids == outputs[0].prompt_token_ids
+    assert outputs[-1].prompt == first_chunk + fitting_chunk
     assert not engine.output_processor.has_unfinished_requests()
 
 
