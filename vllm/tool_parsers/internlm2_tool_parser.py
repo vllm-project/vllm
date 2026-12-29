@@ -219,7 +219,7 @@ class Internlm2ToolParser(ToolParser):
         text = model_output
         tools = self.tools or [
             tool
-            for tool in (request.tools if request else [])
+            for tool in (request.tools if request and request.tools else [])
             if isinstance(tool, (ChatCompletionToolsParam, FunctionTool))
         ]
         if "<|action_start|><|plugin|>" in text:

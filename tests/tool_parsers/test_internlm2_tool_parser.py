@@ -5,7 +5,6 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
-from vllm.tokenizers import TokenizerLike
 
 from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
@@ -17,6 +16,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.internlm2_tool_parser import Internlm2ToolParser
 
 
@@ -308,3 +308,15 @@ def test_extract_tool_calls_checks_responses_function_tool_names(
     rejected = parser.extract_tool_calls(unknown, request=request)
     assert rejected.tools_called is False
     assert rejected.tool_calls == []
+
+
+def test_extract_tool_calls_without_request_tools(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
+    parser = Internlm2ToolParser(default_tokenizer)
+
+    result = parser.extract_tool_calls("Hello", request=request)
+
+    assert not result.tools_called
+    assert result.content == "Hello"
