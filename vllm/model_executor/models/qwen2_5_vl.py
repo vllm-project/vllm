@@ -1584,6 +1584,7 @@ class Qwen2_5_VLForConditionalGeneration(
         num_computed_tokens: int,
         *,
         multimodal_ranges: Sequence[PlaceholderRange] | None = None,
+        prefill_delta: int | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -1599,6 +1600,7 @@ class Qwen2_5_VLForConditionalGeneration(
                 sequence
             num_computed_tokens: A number of computed tokens so far.
             multimodal_ranges: Unused. Media boundaries are inferred from input IDs.
+            prefill_delta: Unused. Recomputed from the pruned positions.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,

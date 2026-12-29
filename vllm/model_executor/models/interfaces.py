@@ -598,6 +598,7 @@ class SupportsMultiModalPruning(Protocol):
         num_computed_tokens: int,
         *,
         multimodal_ranges: Sequence["PlaceholderRange"] | None = None,
+        prefill_delta: int | None = None,
     ) -> tuple[Sequence[torch.Tensor], Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -616,6 +617,7 @@ class SupportsMultiModalPruning(Protocol):
             num_computed_tokens: A number of computed tokens so far.
             multimodal_ranges: Full request-local placeholder ranges, one
                 per gathered embedding, including passthrough text.
+            prefill_delta: Staged decode offset for this request, if available.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,

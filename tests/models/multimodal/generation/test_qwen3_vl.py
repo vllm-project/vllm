@@ -328,6 +328,53 @@ def _embed_dummy_video(worker) -> torch.Tensor:
     return embedding.float().cpu()
 
 
+@torch.inference_mode()
+def _check_evs_empty_frame(model) -> None:
+    """EVS must retain the markers and grid extent of a fully pruned frame."""
+    from vllm.tokenizers.registry import cached_tokenizer_from_config
+
+    device = next(model.parameters()).device
+    width = model.visual_dim + model.multiscale_dim
+    # Two patches per frame. Only the final right patch changes.
+    video = torch.arange(2 * width, device=device).remainder(13).add_(1)
+    video = video.to(model.visual.dtype).view(2, width).repeat(3, 1)
+    video[-1].neg_()
+    grid = torch.tensor([[3, 2, 4]], device="cpu")
+    timestamps = [0.0, 1.0, 2.0]
+    mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        with torch.device(device):
+            (output,) = model.embed_multimodal(
+                video_embeds=video, video_grid_thw=grid, timestamps=[timestamps]
+            )
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+
+    # Build the unpruned prompt, then drop only the three discarded patches.
+    tokenizer = cached_tokenizer_from_config(model.model_config)
+    prompt = "".join(
+        f"<{t:.1f} seconds><|vision_start|>{VIDEO_PLACEHOLDER * 2}<|vision_end|>"
+        for t in timestamps
+    )
+    with torch.device("cpu"):
+        ids = torch.tensor(tokenizer.encode(prompt, add_special_tokens=False))
+        is_video = ids == model.config.video_token_id
+        rows = is_video.nonzero().flatten()
+        text = model.language_model.embed_input_ids(ids.to(device)).cpu()
+        expected = text.new_zeros((len(ids), width + 5))
+        expected[:, : model.visual_dim] = text
+        expected[rows, :width] = video.cpu()
+        # On a 1x2 grid only W advances for the right patch.
+        expected[:, -5:-2] = torch.arange(len(ids))[:, None]
+        expected[rows[1::2], -5:-3] -= 1
+        expected[:, -2] = ids == model.config.vision_start_token_id
+        expected[:, -1] = is_video
+        keep = torch.ones_like(ids, dtype=torch.bool)
+        keep[rows[2:5]] = False
+        torch.testing.assert_close(output.cpu(), expected[keep], rtol=0, atol=0)
+
+
 @pytest.mark.core_model
 @pytest.mark.parametrize(
     "model_id",
@@ -355,6 +402,8 @@ def test_encoder_only_matches_full_model_for_pruned_video(
         ) as model:
             (embedding,) = model.llm.collective_rpc(_embed_dummy_video)
             embeddings.append(embedding)
+            if model_id == MODEL and not mm_encoder_only and current_platform.is_cuda():
+                model.llm.apply_model(_check_evs_empty_frame)
 
     full, encoder_only = embeddings
     torch.testing.assert_close(encoder_only, full)

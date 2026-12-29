@@ -90,6 +90,7 @@ class MultiModalPruner:
                 mrope_positions=mrope_positions,
                 num_computed_tokens=num_computed,
                 multimodal_ranges=ranges,
+                prefill_delta=self.rope_state.get_prefill_delta(req_idx),
             )
             self.rope_state.update_prefill_positions(req_idx, new_positions, delta)
             cleaned.extend(

@@ -465,7 +465,8 @@ def _video_embedding(
 
 
 @pytest.mark.parametrize("split", [1, 4, -3], ids=["timestamp", "video", "last-frame"])
-def test_pruned_video_chunked_prefill(split: int):
+@pytest.mark.parametrize("staged", [False, True])
+def test_pruned_video_chunked_prefill(split: int, staged: bool):
     """The positions consumed by each chunk must match the retained rows."""
     grid = (4, 2, 2)
     tokens, features, _, next_pos = _build_prompt(["video"], grid, 1, 8)
@@ -482,7 +483,9 @@ def test_pruned_video_chunked_prefill(split: int):
     start, end = placeholder.offset, placeholder.offset + placeholder.length
     embedding = _video_embedding(ids[keep], expected, placeholder)
     model = Qwen3VLForConditionalGeneration
-    positions, _ = model._get_mrope_input_positions(tokens, features, DummyConfig())
+    positions, initial_delta = model._get_mrope_input_positions(
+        tokens, features, DummyConfig()
+    )
     boundary = start + split if split > 0 else end + split
     for lo, hi in [(0, boundary), (boundary, len(tokens))]:
         chunk = embedding[max(lo, start) - start : min(hi, end) - start]
@@ -495,6 +498,7 @@ def test_pruned_video_chunked_prefill(split: int):
             IMAGE_TOKEN_ID,
             VIDEO_TOKEN_ID,
             multimodal_ranges=get_mm_embedding_ranges(features, lo, hi),
+            prefill_delta=initial_delta if staged else None,
         )
         torch.testing.assert_close(
             positions[:, lo:hi], expected[:, lo:hi], rtol=0, atol=0
@@ -567,3 +571,22 @@ def test_pruned_video_bf16_end_position(suffix: int):
     )
     assert new_delta == delta
     torch.testing.assert_close(updated[:, end - 1 :], positions[:, end - 1 :])
+
+
+@pytest.mark.parametrize("delta", [0, -2])
+def test_pruned_video_prefill_delta_no_sync(delta: int):
+    """Meta tensors fail on scalar reads, including a device-to-host .item()."""
+    model = Qwen3VLForConditionalGeneration
+    _, positions, updated_delta = model._recompute_mrope_positions(
+        input_ids=torch.empty(7, dtype=torch.long, device="meta"),
+        multimodal_embeddings=[torch.empty(4, 6, device="meta")],
+        mrope_positions=torch.empty(3, 7, dtype=torch.long, device="meta"),
+        num_computed_tokens=3,
+        vision_start_token_id=VISION_START_TOKEN_ID,
+        image_token_id=IMAGE_TOKEN_ID,
+        video_token_id=VIDEO_TOKEN_ID,
+        multimodal_ranges=[PlaceholderRange(offset=1, length=6)],
+        prefill_delta=delta,
+    )
+    assert updated_delta == delta
+    assert positions.shape == (3, 7)

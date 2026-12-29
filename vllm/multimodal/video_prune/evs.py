@@ -163,6 +163,7 @@ def recompute_mrope_positions(
     video_token_id: int,
     *,
     multimodal_ranges: list[PlaceholderRange] | None = None,
+    prefill_delta: int | None = None,
 ) -> tuple[torch.LongTensor, int]:
     """Update part of input mrope positions.
     Original mrope_positions are computed incorrectly, so once we prune media
@@ -202,6 +203,7 @@ def recompute_mrope_positions(
         video_token_id: Video token id
         multimodal_ranges: Full placeholder ranges in the request for Qwen3-VL
             slices, including any timestamps before the first vision token.
+        prefill_delta: Initial decode offset for the full-grid range path.
 
     Returns:
         Tuple of (mrope_positions, mrope_position_delta).
@@ -227,6 +229,10 @@ def recompute_mrope_positions(
                     mm_pos[:3, : end - start] + mrope_positions[0, span.offset]
                 )
 
+        # Only interior positions changed. Reuse the staged decode offset
+        # instead of synchronizing the GPU to read the final position.
+        if prefill_delta is not None:
+            return positions, prefill_delta
         # Earlier rows can round past the final position.
         delta = int(positions[:, -1].max().item()) + 1 - N if N else 0
         return positions, delta
