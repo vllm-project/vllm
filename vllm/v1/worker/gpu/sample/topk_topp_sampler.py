@@ -285,13 +285,13 @@ def flashinfer_sample(
     assert not (k is None and p is None)
     if k is None:
         # Top-p only.
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
+        probs = flashinfer.sampling.softmax(logits)
         next_token_ids = flashinfer.sampling.top_p_sampling_from_probs(
             probs, p, deterministic=True
         )
     elif p is None:
         # Top-k only.
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
+        probs = flashinfer.sampling.softmax(logits)
         next_token_ids = flashinfer.sampling.top_k_sampling_from_probs(
             probs, k, deterministic=True
         )
