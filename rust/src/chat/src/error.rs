@@ -309,11 +309,13 @@ impl From<llm_multimodal::TransformError> for Error {
         use llm_multimodal::TransformError::DecodedTooLarge;
         match error {
             DecodedTooLarge {
+                stage: "resampled",
                 bytes,
                 limit,
                 knob: RESAMPLE_KERNEL_LIMIT,
             } => Self::AudioResampleKernelTooLarge { bytes, limit },
             DecodedTooLarge {
+                stage: "resampled",
                 bytes,
                 limit,
                 knob: RESAMPLE_OUTPUT_LIMIT,
@@ -361,7 +363,9 @@ fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
         TransformError::InvalidShape { .. }
         | TransformError::EmptyBatch
         | TransformError::InconsistentShapes
-        | TransformError::ShapeError(_) => ErrorKind::Internal,
+        | TransformError::ShapeError(_)
+        | TransformError::ReserveRefused(_)
+        | TransformError::CpuBudgetExhausted(_) => ErrorKind::Internal,
     }
 }
 
@@ -425,6 +429,7 @@ mod tests {
                 "image slot refers to a slot that was never fetched".to_string(),
             )),
             Error::from(TransformError::DecodedTooLarge {
+                stage: "decoded",
                 bytes: 2048,
                 limit: 1024,
                 knob: "SMG_AUDIO_MAX_DECODED_BYTES",

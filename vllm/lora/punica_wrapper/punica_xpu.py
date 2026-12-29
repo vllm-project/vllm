@@ -590,8 +590,6 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_map: torch.Tensor | None,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         num_tokens: int,
         top_k_num: int,
         max_loras: int,
@@ -649,8 +647,9 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         else:
             get_config = functools.partial(
                 try_get_optimal_moe_lora_config,
-                w1_shape=w1.shape,
-                w2_shape=w2.shape,
+                num_experts=lora_a_stacked[0].shape[1],
+                hidden_size=x.shape[-1],
+                moe_intermediate_size=lora_b_stacked[0].shape[-2],
                 rank=max_lora_rank,
                 top_k=top_k,
                 dtype=config_dtype,
@@ -733,8 +732,6 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         num_tokens_post_padded_lora: torch.Tensor | None,
         token_lora_mapping: torch.Tensor | None,
         num_tokens: int,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         top_k_num: int,
         max_loras: int,
         adapter_enabled: torch.Tensor,
@@ -784,8 +781,9 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         else:
             get_config = functools.partial(
                 try_get_optimal_moe_lora_config,
-                w1_shape=w1.shape,
-                w2_shape=w2.shape,
+                num_experts=lora_a_stacked[0].shape[1],
+                hidden_size=y.shape[-1],
+                moe_intermediate_size=lora_a_stacked[0].shape[-1],
                 rank=max_lora_rank,
                 top_k=top_k,
                 dtype=config_dtype,

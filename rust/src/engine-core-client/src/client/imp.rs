@@ -26,7 +26,9 @@ use crate::client::state::{
 use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
 use crate::client::{AbortCause, AbortRequest};
 use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_output};
-use crate::metrics::{EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder};
+use crate::metrics::{
+    EngineLoadReport, EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder,
+};
 use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
 use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::stats::SchedulerStats;
@@ -118,6 +120,12 @@ impl ClientInner {
     /// labeling.
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    /// The engines' combined latest load report, `None` when engines do not
+    /// record stats or none has sent them yet.
+    pub fn load_report(&self) -> Option<EngineLoadReport> {
+        (self.scheduler_stats_recorder.as_ref()).and_then(SchedulerStatsRecorder::load_report)
     }
 
     /// Record a completed sleep or wake transition in
@@ -705,6 +713,7 @@ pub(crate) async fn run_output_dispatcher_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::time::Duration;
 
     use tokio::runtime::Builder;
@@ -773,10 +782,7 @@ mod tests {
             // after spawning the send but before Add can enter the socket queue.
             assert!(futures::poll!(send.as_mut()).is_pending());
             drop(send);
-            assert!(matches!(
-                abort_rx.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ));
+            assert_matches!(abort_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
             let abort = std::thread::scope(|scope| {
                 scope
@@ -810,16 +816,10 @@ mod tests {
         health.changed().await.expect("health sender remains open");
         assert!(!inner.is_healthy());
         assert!(!*health.borrow());
-        assert!(matches!(
-            inner.health_error().as_deref(),
-            Some(Error::EngineCoreDead)
-        ));
+        assert_matches!(inner.health_error().as_deref(), Some(Error::EngineCoreDead));
         assert!(!*inner.subscribe_health().borrow());
 
         inner.close_registries(Arc::new(client_closed!("shutdown")));
-        assert!(matches!(
-            inner.health_error().as_deref(),
-            Some(Error::EngineCoreDead)
-        ));
+        assert_matches!(inner.health_error().as_deref(), Some(Error::EngineCoreDead));
     }
 }

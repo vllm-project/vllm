@@ -50,7 +50,7 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import (
-    ChatParams,
+    RawChatParams,
     ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
@@ -672,20 +672,24 @@ class ChatCompletionRequest(OpenAIBaseModel):
             return parser.is_reasoning_end(prompt_token_ids)
         return None
 
-    def build_chat_params(self) -> ChatParams:
+    def build_chat_params(
+        self, *, tools: list[dict[str, Any]] | None = None
+    ) -> RawChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
         )
 
-        return ChatParams(
+        return RawChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
+            tools=tools,
             media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
             reasoning_effort=self.reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
@@ -1238,6 +1242,22 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 "`kv_transfer_params['prompt_token_ids']`: one pre-tokenized "
                 "prompt cannot serve several conversations.",
                 parameter="kv_transfer_params.prompt_token_ids",
+            )
+        messages = data.get("messages")
+        if (
+            isinstance(kv_transfer_params, dict)
+            and (
+                kv_transfer_params.get("do_remote_prefill")
+                or kv_transfer_params.get("do_remote_decode")
+            )
+            and isinstance(messages, list)
+            and len(messages) > 1
+        ):
+            raise VLLMValidationError(
+                "Batch chat completions with P/D `kv_transfer_params` take a "
+                "single conversation: one KV transfer cannot serve several "
+                "conversations.",
+                parameter="kv_transfer_params",
             )
         response_format = data.get("response_format")
         if response_format is not None:

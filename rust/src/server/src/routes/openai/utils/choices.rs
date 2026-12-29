@@ -5,6 +5,7 @@
 //! choices: `n > 1`, or a batch of prompts.
 
 use asynk_strim_attr::{TryYielder, try_stream};
+use futures::future::Either;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 
 use super::types::Usage;
@@ -53,8 +54,20 @@ pub(crate) fn merge_choice_chunk_streams<C: ChoiceChunk + Send + 'static>(
 /// Like [`merge_choice_chunk_streams`], for a batch of prompts: the choices come
 /// grouped by prompt, are indexed in prompt-major order, and each prompt counts
 /// once in the final usage.
+pub(crate) fn merge_batch_choice_chunk_streams<C: ChoiceChunk + Send + 'static>(
+    mut choices_by_prompt: Vec<Vec<impl Stream<Item = Result<C, ApiError>> + Send + 'static>>,
+) -> impl Stream<Item = Result<C, ApiError>> + Send + 'static {
+    // A single choice is already indexed 0 and ends with its own final usage.
+    if let [choices] = &mut choices_by_prompt[..]
+        && choices.len() == 1
+    {
+        return Either::Left(choices.pop().expect("one choice"));
+    }
+    Either::Right(merge_choices(choices_by_prompt))
+}
+
 #[try_stream]
-pub(crate) async fn merge_batch_choice_chunk_streams<C: ChoiceChunk + Send + 'static>(
+async fn merge_choices<C: ChoiceChunk + Send + 'static>(
     choices_by_prompt: Vec<Vec<impl Stream<Item = Result<C, ApiError>> + Send + 'static>>,
     mut y: TryYielder<C, ApiError>,
 ) -> Result<(), ApiError> {
@@ -71,7 +84,6 @@ pub(crate) async fn merge_batch_choice_chunk_streams<C: ChoiceChunk + Send + 'st
             })
             .boxed()
     }));
-    let single_choice = chunks.len() == 1;
     let mut final_usage_chunk: Option<C> = None;
 
     while let Some(chunk) = chunks.next().await {
@@ -85,9 +97,7 @@ pub(crate) async fn merge_batch_choice_chunk_streams<C: ChoiceChunk + Send + 'st
             Some(merged) if count_prompt => merged.add_prompt(usage),
             Some(merged) => merged.add_choice(usage),
             None => {
-                if !single_choice {
-                    chunk.clear_metrics();
-                }
+                chunk.clear_metrics();
                 final_usage_chunk = Some(chunk);
             }
         }

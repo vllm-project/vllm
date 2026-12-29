@@ -121,6 +121,7 @@ fn checked_buffer_len(
     let bytes = values.saturating_mul(size_of::<f32>() as u128);
     if bytes > limit as u128 {
         return Err(TransformError::DecodedTooLarge {
+            stage: "resampled",
             bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
             limit,
             knob,
@@ -138,9 +139,12 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use llm_multimodal::TransformError;
     use thiserror_ext::AsReport;
 
-    use super::*;
+    use super::{bandlimited_resample, output_len};
 
     const MAX_BYTES: usize = 1024;
 
@@ -159,10 +163,10 @@ mod tests {
 
     #[test]
     fn resampled_output_limit_precedes_narrowing() {
-        assert!(matches!(
+        assert_matches!(
             output_len(usize::MAX, 1, usize::MAX, usize::MAX),
             Err(TransformError::DecodedTooLarge { .. })
-        ));
+        );
     }
 
     #[test]
@@ -243,11 +247,11 @@ mod tests {
     #[test]
     fn bandlimited_resample_rejects_zero_rates() {
         for (source_rate, destination_rate) in [(0, 16_000), (16_000, 0)] {
-            assert!(matches!(
+            assert_matches!(
                 bandlimited_resample(&[0.0], source_rate, destination_rate, MAX_BYTES),
                 Err(TransformError::ShapeError(message))
                     if message == "audio resampling rates must be positive"
-            ));
+            );
         }
     }
 }

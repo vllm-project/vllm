@@ -177,6 +177,8 @@ impl AudioPreProcessor for MuseSparkAudioProcessor {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use thiserror_ext::AsReport;
 
     use super::*;
@@ -199,7 +201,7 @@ mod tests {
             ..MuseSparkAudioProcessor::from_config(&feature_extractor)
         };
         let output = processor.preprocess_decoded_clips(vec![decoded(160, 16000)]).unwrap();
-        assert_eq!(output.encoder_input.len(), 80);
+        assert_eq!(output.encoder_input.as_f32().len(), 80);
         assert_eq!(output.feature_token_counts, vec![1]);
     }
 
@@ -213,14 +215,14 @@ mod tests {
         assert_eq!(output.encoder_input.shape(), &[24000 + 1921]);
         // ceil(24000/1920) = 13, ceil(1921/1920) = 2
         assert_eq!(output.feature_token_counts, vec![13, 2]);
-        assert!(matches!(
+        assert_matches!(
             output.model_specific.get("audio_token_counts"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![13, 2]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             output.model_specific.get("audio_sample_counts"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![24000, 1921]
-        ));
+        );
         assert!(output.encoder_input.as_f32().iter().all(|&v| (v - 0.25).abs() < 1e-6));
     }
 
@@ -246,7 +248,7 @@ mod tests {
             }
             .preprocess_decoded_clips(vec![decoded(3, 16_000)])
         };
-        assert_eq!(process(20).unwrap().encoder_input.len(), 5);
+        assert_eq!(process(20).unwrap().encoder_input.as_f32().len(), 5);
         let error = crate::Error::from(process(19).unwrap_err());
         assert!(error.kind().is_invalid_request());
         assert_eq!(
@@ -258,11 +260,11 @@ mod tests {
     #[test]
     fn rejects_empty_and_nonfinite() {
         let processor = MuseSparkAudioProcessor::default();
-        assert!(processor.preprocess_decoded_clips(vec![decoded(0, 24_000)]).is_err());
+        processor.preprocess_decoded_clips(vec![decoded(0, 24_000)]).unwrap_err();
         let bad = DecodedAudio {
             samples: vec![f32::NAN],
             sample_rate: 24_000,
         };
-        assert!(processor.preprocess_decoded_clips(vec![bad]).is_err());
+        processor.preprocess_decoded_clips(vec![bad]).unwrap_err();
     }
 }

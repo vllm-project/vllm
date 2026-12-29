@@ -283,7 +283,7 @@ impl DelimitedReasoningParser {
         loop {
             if !self.pending_after.is_empty() {
                 if self.buffer.text.starts_with(self.pending_after) {
-                    let _ = self.buffer.drain_prefix(self.pending_after.len());
+                    self.buffer.discard_prefix(self.pending_after.len());
                 } else if !finishing && self.pending_after.starts_with(&self.buffer.text) {
                     break;
                 }
@@ -322,7 +322,7 @@ impl DelimitedReasoningParser {
                     self.current_in_reasoning = !self.current_in_reasoning;
                     self.pending_after = match boundary {
                         Boundary::Delimiter(len) => {
-                            let _ = self.buffer.drain_prefix(len);
+                            self.buffer.discard_prefix(len);
                             if self.current_in_reasoning {
                                 self.after_start
                             } else {

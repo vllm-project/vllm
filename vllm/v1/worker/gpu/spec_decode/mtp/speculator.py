@@ -23,6 +23,15 @@ class MTPSpeculator(TargetDependentARSpeculator):
             # by prepare_prefill_inputs, including rejected and padded rows.
             draft_model.model.set_prefill_rows(self.last_token_indices)
         spec_config = self.vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.use_local_argmax_reduction is None
+            and not self.use_draft_logits
+            and not self.use_acceptance_estimator
+        ):
+            self.use_local_argmax_reduction = getattr(
+                draft_model, "prefer_local_argmax_reduction", False
+            )
         draft_hf_config = (
             spec_config.draft_model_config.hf_config
             if spec_config is not None
