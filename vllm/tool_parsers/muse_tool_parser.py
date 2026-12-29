@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 
 import regex as re
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
@@ -69,6 +70,34 @@ from vllm.tool_parsers.schema_types import (
 )
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _StreamInvoke:
+    """One invoke re-derived from the cumulative text.
+
+    ``name`` is None for an open tag without a usable name attribute; such
+    entries are scanned (so later invokes are found) but never emitted.
+    ``args`` is the canonical arguments JSON built so far: it is always a
+    prefix of the value the next delta will compute (it only ever grows),
+    and ends with the closing brace exactly once the invoke is closed.
+    """
+
+    name: str | None
+    args: str = ""
+    closed: bool = False
+
+
+class _StreamCallState:
+    """Emission cursor for one invoke (parallel to the scan entries)."""
+
+    __slots__ = ("tc_id", "index", "args_emitted", "name")
+
+    def __init__(self, tc_id: str, index: int, name: str) -> None:
+        self.tc_id = tc_id
+        self.index = index
+        self.args_emitted = 0
+        self.name = name
 
 # --- Message framing -------------------------------------------------------
 # An assistant message header. All three parts are optional except the
@@ -103,6 +132,78 @@ _PARAM_RE = re.compile(
     re.DOTALL,
 )
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+
+# --- Streaming scanner (partial-invoke support) ------------------------------
+# A COMPLETE open tag: element name, attributes containing no angle brackets,
+# and the closing angle. An open tag still being written (no closing angle
+# yet) does not match, so it is held back for free.
+_INVOKE_OPEN_RE = re.compile(r"<atem:invoke\b[^<>]*>")
+_PARAM_OPEN_RE = re.compile(r"<atem:parameter\b[^<>]*>")
+_NAME_ATTR_RE = re.compile(r'\bname="([^"]+)"')
+_PARAM_CLOSE = "</atem:parameter>"
+_INVOKE_CLOSE = "</atem:invoke>"
+# A still-open parameter value is terminated ONLY by these two tags, so its
+# tail may be held back while it still prefixes one of them; once the final
+# angle bracket arrives the same text is a close tag, not value text.
+_CLOSE_MARKERS = (_PARAM_CLOSE, _INVOKE_CLOSE)
+_MAX_CLOSE_LEN = max(len(m) for m in _CLOSE_MARKERS)
+
+
+def _trailing_partial_close_len(text: str) -> int:
+    """Length of the longest suffix of *text* that prefixes a close tag."""
+    max_overlap = min(len(text), _MAX_CLOSE_LEN - 1)
+    for overlap in range(max_overlap, 0, -1):
+        suffix = text[-overlap:]
+        if any(marker.startswith(suffix) for marker in _CLOSE_MARKERS):
+            return overlap
+    return 0
+
+
+def _json_unquoted(s: str) -> str:
+    """JSON-escape *s* without the surrounding quotes.
+
+    Using the standard encoder (rather than hand-rolled escaping) keeps
+    streamed string fragments byte-identical to what the buffered path's
+    final ``json.dumps`` would produce.
+    """
+    return json.dumps(s, ensure_ascii=False)[1:-1]
+
+
+def _iter_invoke_params(block: str) -> Iterator[tuple[str, str]]:
+    """Yield ``(key, raw)`` parameter pairs from one complete invoke block.
+
+    A parameter value normally ends at its own close tag. The model
+    sometimes omits the close tag of the FINAL parameter and closes the
+    invoke instead; that value is recovered here (dropping the one
+    separating newline) so the buffered result keeps a call that would
+    otherwise be silently lost. A parameter open tag without a name
+    attribute is skipped, matching the previous regex behaviour.
+    """
+    open_m = _INVOKE_OPEN_RE.match(block)
+    if open_m is None:
+        return
+    close_at = block.rfind(_INVOKE_CLOSE)
+    pos = open_m.end()
+    while True:
+        po = _PARAM_OPEN_RE.search(block, pos)
+        if po is None or po.start() >= close_at:
+            return
+        name_m = _NAME_ATTR_RE.search(po.group(0))
+        if name_m is None:
+            pos = po.end()
+            continue
+        key = name_m.group(1)
+        value_start = po.end()
+        pc = block.find(_PARAM_CLOSE, value_start)
+        if pc != -1 and pc < close_at:
+            yield key, block[value_start:pc]
+            pos = pc + len(_PARAM_CLOSE)
+        else:
+            raw = block[value_start:close_at]
+            if raw.endswith("\n"):
+                raw = raw[:-1]
+            yield key, raw
+            return
 
 
 def _decode_value(raw: str):
@@ -210,6 +311,13 @@ class MuseToolParser(ToolParser):
         self._streamed_content_len: int = 0
         self._streamed_reasoning_len: int = 0
         self._emitted_tool_calls: int = 0
+        # Per-invoke emission state, parallel to the scan entries: entry i
+        # holds the call state for the i-th invoke seen (None while it is
+        # still skipped/unemitted). Invokes only ever appear at the end of
+        # the list, so the alignment is stable across deltas.
+        self._stream_state: list[_StreamCallState | None] = []
+        # Next OpenAI tool-call index to hand out (one per EMITTED call).
+        self._stream_index: int = 0
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -328,6 +436,19 @@ class MuseToolParser(ToolParser):
             return {}  # MuseGlimmer keeps legacy decoding, so it never walks.
         return self._parameter_types_cache.for_tools(getattr(request, "tools", None))
 
+    def _parameter_types_walked(
+        self, request: ChatCompletionRequest | ResponsesRequest | None
+    ) -> dict[str, ParameterTypes]:
+        """Schema types for the request's tools, always walked.
+
+        The streaming scanner needs the schema even when
+        ``_preserve_string_parameters`` is off (it decides which parameters
+        may stream as raw text), and the buffered decode uses it too so that
+        both paths agree: a parameter whose schema admits exactly the string
+        type keeps its raw text in both.
+        """
+        return self._parameter_types_cache.for_tools(getattr(request, "tools", None))
+
     @staticmethod
     def _normalize_name(emitted: str, registered: set[str]) -> str:
         """Map an emitted ATEM invoke name back to a registered tool name.
@@ -384,8 +505,7 @@ class MuseToolParser(ToolParser):
             name = cls._normalize_name(name_m.group(1), registered)
             props, extra = (types or {}).get(name, ({}, None))
             args: dict = {}
-            for pm in _PARAM_RE.finditer(invoke):
-                key, raw = pm.group("key"), pm.group("value")
+            for key, raw in _iter_invoke_params(invoke):
                 args[key] = convert_value(raw, props.get(key, extra), _decode_value)
             tool_calls.append(
                 ToolCall(
@@ -408,6 +528,144 @@ class MuseToolParser(ToolParser):
             return text or None
         return None
 
+    # ---------------- streaming scanner ----------------
+
+    @staticmethod
+    def _param_part(
+        key: str, raw: str, props: dict[str, set[str] | None], extra: set[str] | None
+    ) -> str:
+        """One finalized ``"key": value`` JSON member for a complete value."""
+        value = convert_value(raw, props.get(key, extra), _decode_value)
+        return (
+            json.dumps(key, ensure_ascii=False)
+            + ": "
+            + json.dumps(value, ensure_ascii=False)
+        )
+
+    def _scan_stream_invokes(
+        self,
+        text: str,
+        registered: set[str],
+        types: dict[str, ParameterTypes],
+        prev_state: list[_StreamCallState | None],
+    ) -> list[_StreamInvoke]:
+        """Re-derive every invoke seen so far (open or closed) from *text*.
+
+        Entries only ever appear at the end of the list and an entry's
+        ``args`` only ever grows, so the per-entry cursors stay valid across
+        deltas. A parameter value ends at its own close tag -- or at the
+        invoke close tag, which recovers a final parameter whose close the
+        model omitted (dropping the one separating newline, the same rule as
+        the buffered path) -- so an invoke open tag written INSIDE a still
+        open value (e.g. file content containing ATEM markup) is value text,
+        not a new invoke.
+
+        ``prev_state`` supplies the normalized name of already-emitted
+        invokes so ``_normalize_name`` (and its warning) runs exactly once,
+        when the invoke first appears.
+        """
+        entries: list[_StreamInvoke] = []
+        n = len(text)
+        pos = 0
+        i = 0
+        while True:
+            open_m = _INVOKE_OPEN_RE.search(text, pos)
+            if open_m is None:
+                break
+            name_m = _NAME_ATTR_RE.search(open_m.group(0))
+            raw_name = name_m.group(1) if name_m else None
+            prev = prev_state[i] if i < len(prev_state) else None
+            name = prev.name if prev is not None else (
+                self._normalize_name(raw_name, registered) if raw_name else None
+            )
+            props, extra = (types or {}).get(name, ({}, None)) if name else ({}, None)
+
+            close_at = text.find(_INVOKE_CLOSE, open_m.end())
+            parts: list[str] = []
+            open_key: str | None = None
+            open_raw = ""
+            invoke_closed = False
+            scan_pos = open_m.end()
+            while True:
+                po = _PARAM_OPEN_RE.search(text, scan_pos)
+                if po is None:
+                    # No more parameters: the invoke is closed iff its close
+                    # tag has arrived; the rest of the message is free text.
+                    invoke_closed = close_at != -1
+                    scan_pos = (close_at + len(_INVOKE_CLOSE)) if invoke_closed else n
+                    break
+                if close_at != -1 and po.start() >= close_at:
+                    # The invoke closed before this open tag: it belongs to a
+                    # later invoke (or is garbage after a closed invoke).
+                    invoke_closed = True
+                    scan_pos = close_at + len(_INVOKE_CLOSE)
+                    break
+                key_m = _NAME_ATTR_RE.search(po.group(0))
+                if key_m is None:
+                    # Open tag without a name attribute: skip it, matching
+                    # the buffered path's regex behaviour.
+                    scan_pos = po.end()
+                    continue
+                key = key_m.group(1)
+                value_start = po.end()
+                pc = text.find(_PARAM_CLOSE, value_start)
+                if pc != -1 and (close_at == -1 or pc < close_at):
+                    parts.append(
+                        self._param_part(key, text[value_start:pc], props, extra)
+                    )
+                    scan_pos = pc + len(_PARAM_CLOSE)
+                else:
+                    if close_at != -1 and (pc == -1 or pc > close_at):
+                        # The model omitted this parameter's close tag and
+                        # closed the invoke instead: recover the value.
+                        raw = text[value_start:close_at]
+                        if raw.endswith("\n"):
+                            raw = raw[:-1]
+                        parts.append(self._param_part(key, raw, props, extra))
+                        invoke_closed = True
+                        scan_pos = close_at + len(_INVOKE_CLOSE)
+                    else:
+                        # The value is still growing (no invoke close yet).
+                        raw = text[value_start:n]
+                        if props.get(key, extra) == {"string"}:
+                            # Hold back a trailing fragment that could still
+                            # turn out to be a close tag split across deltas
+                            # (the value ends at a close tag, so a partial
+                            # close at the tail is not value text yet), then
+                            # hold back one trailing newline: if the invoke
+                            # close follows, it was a separator and is
+                            # dropped; otherwise it is emitted as value text
+                            # on the next delta.
+                            partial = _trailing_partial_close_len(raw)
+                            held = raw[: len(raw) - partial] if partial else raw
+                            if held.endswith("\n"):
+                                held = held[:-1]
+                            open_key = key
+                            open_raw = held
+                        # Non-string parameters stay buffered until complete.
+                        scan_pos = n
+                    break
+
+            args = ""
+            if parts:
+                args += ",".join(parts)
+            if open_key is not None:
+                if args:
+                    args += ","
+                args += (
+                    json.dumps(open_key, ensure_ascii=False)
+                    + ": \""
+                    + _json_unquoted(open_raw)
+                )
+            if invoke_closed:
+                args += "}"
+            args = "{" + args
+
+            entries.append(_StreamInvoke(name=name, args=args, closed=invoke_closed))
+            i += 1
+            pos = scan_pos
+        return entries
+
     # ---------------- non-streaming ----------------
 
     def extract_tool_calls(
@@ -425,7 +683,7 @@ class MuseToolParser(ToolParser):
         try:
             registered = self._registered_names(request)
             tool_calls = self._parse_tool_calls(
-                model_output, registered, self._parameter_types(request)
+                model_output, registered, self._parameter_types_walked(request)
             )
             if not tool_calls:
                 # A tool block was opened but no COMPLETE
@@ -477,9 +735,13 @@ class MuseToolParser(ToolParser):
         not emit -- including the `to=user` final answer -- never reaches the
         client. Hence content is emitted here, not left to the reasoning parser.
 
-        Tool calls are surfaced only when an `<atem:invoke>` block becomes
-        complete: the XML is opaque until closed and Muse parameters are not
-        incremental JSON, so there is nothing meaningful to stream before then.
+        Tool calls stream incrementally: the name is emitted once the invoke
+        open tag is complete, string-only parameters stream as escaped
+        JSON-string fragments as their values arrive, and other parameters
+        are flushed once complete (decoded as the buffered path decodes
+        them). Everything is re-derived from the cumulative text each delta,
+        so the emitted prefix only ever grows and the concatenated fragments
+        equal the non-streaming result.
         """
         if not previous_text:
             # First delta of the tool phase (parse_delta resets previous_text
@@ -487,19 +749,17 @@ class MuseToolParser(ToolParser):
             self._streamed_content_len = 0
             self._streamed_reasoning_len = 0
             self._emitted_tool_calls = 0
+            self._stream_state = []
+            self._stream_index = 0
 
         try:
             registered = self._registered_names(request)
-            # Only parse on the delta that completes an `</atem:invoke>` (the window
-            # also covers a closing tag split across deltas).
-            close = "</atem:invoke>"
-            tail = current_text[max(0, len(previous_text) - len(close) + 1) :]
-            calls = (
-                self._parse_tool_calls(
-                    current_text, registered, self._parameter_types(request)
-                )
-                if close in tail
-                else []
+            types = self._parameter_types_walked(request)
+            entries = self._scan_stream_invokes(
+                self._tool_channel_text(current_text),
+                registered,
+                types,
+                self._stream_state,
             )
             content, reasoning, content_open, reasoning_open = self._visible_channels(
                 current_text
@@ -515,28 +775,63 @@ class MuseToolParser(ToolParser):
             content_delta = content[self._streamed_content_len :]
             reasoning_delta = reasoning[self._streamed_reasoning_len :]
 
+            # Invokes only ever appear at the end of the entry list, and an
+            # entry's args only ever grow, so the parallel state list stays
+            # aligned; pad it for new entries.
+            if len(self._stream_state) < len(entries):
+                self._stream_state += [None] * (len(entries) - len(self._stream_state))
+
             tool_deltas: list[DeltaToolCall] = []
-            for i in range(self._emitted_tool_calls, len(calls)):
-                fn = calls[i].function
-                tool_deltas.append(
-                    DeltaToolCall(
-                        index=i,
-                        type="function",
-                        id=make_tool_call_id(),
-                        function=DeltaFunctionCall(
-                            name=fn.name,
-                            arguments=fn.arguments,
-                        ).model_dump(exclude_none=True),
+            emitted = 0
+            for i, entry in enumerate(entries):
+                if entry.name is None:
+                    continue  # open tag without a usable name: never emitted
+                # A bare "{" (open tag complete, no parameter yet) carries no
+                # information: emit it as "no arguments yet", like the Rust
+                # frontend's name-only delta.
+                eff = entry.args
+                if not entry.closed and eff == "{":
+                    eff = ""
+                st = self._stream_state[i]
+                if st is None:
+                    st = _StreamCallState(
+                        make_tool_call_id(), self._stream_index, entry.name
                     )
-                )
+                    self._stream_index += 1
+                    self._stream_state[i] = st
+                    st.args_emitted = len(eff)
+                    tool_deltas.append(
+                        DeltaToolCall(
+                            index=st.index,
+                            type="function",
+                            id=st.tc_id,
+                            function=DeltaFunctionCall(
+                                name=entry.name,
+                                arguments=eff or None,
+                            ).model_dump(exclude_none=True),
+                        )
+                    )
+                    emitted += 1
+                else:
+                    new_args = eff[st.args_emitted :]
+                    if new_args:
+                        tool_deltas.append(
+                            DeltaToolCall(
+                                index=st.index,
+                                function=DeltaFunctionCall(
+                                    arguments=new_args,
+                                ).model_dump(exclude_none=True),
+                            )
+                        )
+                    st.args_emitted = len(eff)
+                    emitted += 1
 
             if not content_delta and not reasoning_delta and not tool_deltas:
                 return None
 
             self._streamed_content_len = len(content)
             self._streamed_reasoning_len = len(reasoning)
-            # Never walk back, since `calls` is empty on non-parsing deltas.
-            self._emitted_tool_calls = max(self._emitted_tool_calls, len(calls))
+            self._emitted_tool_calls = emitted
 
             message = DeltaMessage()
             if content_delta:
