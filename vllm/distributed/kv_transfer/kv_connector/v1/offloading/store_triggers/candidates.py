@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -20,8 +22,10 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
+    SupportsChunkSelection,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -37,7 +41,6 @@ class KeyChunk(NamedTuple):
 class StoreCandidates(NamedTuple):
     """The computed chunks of a request that a trigger can store."""
 
-    num_offloadable_tokens: int
     keys: list[OffloadKey]
     positions: list[int]
     # the chunk of each key
@@ -51,7 +54,7 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
-) -> StoreCandidates:
+) -> StoreCandidates | None:
     """Select the computed chunks of a request, from the given chunk of each group.
 
     Args:
@@ -62,22 +65,33 @@ def select_store_candidates(
             not store yet.
 
     Returns:
-        The keys and positions of the reachable chunks, and the chunk range of
-        each group.
+        Return None only for a running request when no group can advance.
+        Otherwise return the reachable chunks and each group's range. A drain
+        needs the ranges to report dropped chunks even when no keys remain.
 
     """
     blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
+    finished = req.is_finished()
 
     if req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
-    elif req.is_finished():
+    elif finished:
         num_tokens_after_batch = _committed_num_tokens(req)
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
 
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
+    # At finish, a sliding-window group can revisit an earlier tail.
+    if not finished and all(
+        start >= req_status.storable_chunks(group, state, num_offloadable_tokens)
+        for group, state, start in zip(
+            config.kv_group_configs, req_status.group_states, start_chunk_idxs
+        )
+    ):
+        return None
+
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
 
     # Filter out chunks skipped due to sliding window attention / SSM
@@ -102,14 +116,14 @@ def select_store_candidates(
         )
         final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
         reconsider_final_swa_tail = (
-            req.is_finished()
+            finished
             and num_chunks != prompt_horizon_chunks
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
         )
         if config.retention_interval is not None:
             store_horizon_chunks = None
-        elif req.is_finished():
+        elif finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -162,11 +176,93 @@ def select_store_candidates(
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
-        num_offloadable_tokens,
         new_offload_keys,
         positions,
         new_offload_key_chunks,
         group_store_ranges,
+    )
+
+
+@dataclass(slots=True)
+class _StoreBucket:
+    chunks: list[list[tuple[int, OffloadKey]]]
+    positions: dict[OffloadKey, int]
+    spec_indices: list[int]
+
+    @classmethod
+    def empty(cls, num_groups: int) -> "_StoreBucket":
+        return cls(
+            chunks=[[] for _ in range(num_groups)],
+            positions={},
+            spec_indices=[],
+        )
+
+
+def _emit_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    store_chunks: Sequence[Sequence[tuple[int, OffloadKey]]],
+    positions: Mapping[OffloadKey, int],
+    dst_spec: LoadStoreSpec,
+    sink: StoreJobSink,
+) -> None:
+    """Build the GPU spec and fencing lists for one job and add it to the sink."""
+    req = req_status.req
+    blocks_per_chunk = config.blocks_per_chunk
+    group_sizes: list[int] = []
+    block_indices: list[int] = []
+    src_block_ids: list[int] = []
+    fenced_block_ids: list[int] = []
+    deferred_fence_block_ids: list[int] = []
+
+    for group_config, group_state, chunks in zip(
+        config.kv_group_configs,
+        req_status.group_states,
+        store_chunks,
+    ):
+        fence_now = group_config.frees_running_blocks
+        block_ids = group_state.block_ids
+        num_group_blocks = 0
+        start_gpu_block_idx: int | None = None
+        for chunk_idx, offload_key in chunks:
+            gpu_block_idx = chunk_idx * blocks_per_chunk
+            if start_gpu_block_idx is None:
+                start_gpu_block_idx = gpu_block_idx
+            live_suffix_start = 0
+            for i in range(blocks_per_chunk):
+                block_id = block_ids[gpu_block_idx + i]
+                # Keep null pages inside the chunk as placeholders so
+                # later blocks retain their logical offsets in the CPU
+                # chunk. The null GPU block is zeroed and can be copied
+                # safely; it must not be fenced as a live allocation.
+                src_block_ids.append(block_id)
+                num_group_blocks += 1
+                if block_id == 0:
+                    live_suffix_start = i + 1
+                    continue
+                if fence_now:
+                    fenced_block_ids.append(block_id)
+                else:
+                    deferred_fence_block_ids.append(block_id)
+            events_tracker.record_store(
+                req, group_config, chunk_idx, offload_key, live_suffix_start
+            )
+
+        group_sizes.append(num_group_blocks)
+        block_indices.append(start_gpu_block_idx or 0)
+
+    sink.add_job(
+        req.request_id,
+        positions,
+        GPULoadStoreSpec(
+            src_block_ids,
+            group_sizes=group_sizes,
+            block_indices=block_indices,
+        ),
+        dst_spec,
+        fenced_block_ids=fenced_block_ids or None,
+        deferred_fence_block_ids=deferred_fence_block_ids or None,
     )
 
 
@@ -179,69 +275,73 @@ def add_store_job(
     offered_chunks: Sequence[KeyChunk],
     store_output: PrepareStoreOutput,
     sink: StoreJobSink,
+    *,
+    write_candidate_block_ids: AbstractSet[int] = frozenset(),
 ) -> None:
-    """Build the GPU spec and fencing lists for accepted keys and add the job."""
-    req = req_status.req
-    blocks_per_chunk = config.blocks_per_chunk
+    """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
+
+    When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
+    implements `SupportsChunkSelection`, accepted chunks whose source GPU
+    blocks intersect `write_candidate_block_ids` are emitted in a separate job
+    from untouched chunks so only conflicting chunks need an immediate flush.
+    """
     # The manager can accept a subset. Keep its order and deduplicate keys.
-    offered = dict(zip(offered_keys, offered_positions, strict=True))
-    accepted = {key: offered[key] for key in store_output.keys_to_store}
+    offered = {
+        key: (pos, chunk)
+        for key, pos, chunk in zip(
+            offered_keys, offered_positions, offered_chunks, strict=True
+        )
+    }
+    can_split = bool(
+        write_candidate_block_ids
+        and isinstance(store_output.store_spec, SupportsChunkSelection)
+    )
+    num_groups = len(config.kv_group_configs)
+    blocks_per_chunk = config.blocks_per_chunk
+    bg = _StoreBucket.empty(num_groups)
+    urgent = _StoreBucket.empty(num_groups) if can_split else None
 
-    store_chunks: list[list[tuple[int, OffloadKey]]] = [
-        [] for _ in config.kv_group_configs
-    ]
-    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
-        if key in accepted:
-            store_chunks[group_idx].append((chunk_idx, key))
+    for spec_idx, key in enumerate(store_output.keys_to_store):
+        if key in bg.positions or (urgent is not None and key in urgent.positions):
+            continue
+        pos, (group_idx, chunk_idx) = offered[key]
+        bucket = bg
+        if urgent is not None:
+            block_ids = req_status.group_states[group_idx].block_ids
+            start = chunk_idx * blocks_per_chunk
+            if any(
+                bid != 0 and bid in write_candidate_block_ids
+                for bid in block_ids[start : start + blocks_per_chunk]
+            ):
+                bucket = urgent
+        bucket.chunks[group_idx].append((chunk_idx, key))
+        bucket.positions[key] = pos
+        bucket.spec_indices.append(spec_idx)
 
-    group_sizes: list[int] = []
-    block_indices: list[int] = []
-    src_block_ids: list[int] = []
-    fenced_block_ids: list[int] = []
-    deferred_fence_block_ids: list[int] = []
-    for group_config, group_state, chunks in zip(
-        config.kv_group_configs,
-        req_status.group_states,
-        store_chunks,
-    ):
-        fence_now = group_config.sliding_window_size_in_chunks is not None
-        block_ids = group_state.block_ids
-        num_group_blocks = 0
-        start_gpu_block_idx: int | None = None
-        for chunk_idx, offload_key in chunks:
-            events_tracker.record_store(req, group_config, chunk_idx, offload_key)
-            gpu_block_idx = chunk_idx * blocks_per_chunk
-            if start_gpu_block_idx is None:
-                start_gpu_block_idx = gpu_block_idx
-            for i in range(blocks_per_chunk):
-                block_id = block_ids[gpu_block_idx + i]
-                # Keep null pages inside the chunk as placeholders so
-                # later blocks retain their logical offsets in the CPU
-                # chunk. The null GPU block is zeroed and can be copied
-                # safely; it must not be fenced as a live allocation.
-                src_block_ids.append(block_id)
-                num_group_blocks += 1
-                if block_id == 0:
-                    continue
-                if fence_now:
-                    fenced_block_ids.append(block_id)
-                else:
-                    deferred_fence_block_ids.append(block_id)
+    if urgent is not None and urgent.positions and bg.positions:
+        store_spec = store_output.store_spec
+        assert isinstance(store_spec, SupportsChunkSelection)
+        for bucket in (urgent, bg):
+            _emit_store_job(
+                config,
+                events_tracker,
+                req_status,
+                bucket.chunks,
+                bucket.positions,
+                store_spec.select_chunks(bucket.spec_indices),
+                sink,
+            )
+        return
 
-        group_sizes.append(num_group_blocks)
-        block_indices.append(start_gpu_block_idx or 0)
-
-    sink.add_job(
-        req.request_id,
-        accepted,
-        GPULoadStoreSpec(
-            src_block_ids,
-            group_sizes=group_sizes,
-            block_indices=block_indices,
-        ),
+    only = urgent if urgent is not None and urgent.positions else bg
+    _emit_store_job(
+        config,
+        events_tracker,
+        req_status,
+        only.chunks,
+        only.positions,
         store_output.store_spec,
-        fenced_block_ids=fenced_block_ids or None,
-        deferred_fence_block_ids=deferred_fence_block_ids or None,
+        sink,
     )
 
 
@@ -288,19 +388,20 @@ def iter_store_chunks(
         reachable_boundaries=reachable_boundaries,
     )
 
+    # Leading nulls are safe only outside both the store mask and the reader's suffix.
+    required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
-        # The mask is relative to the selected range. A null page outside
-        # the reachable window is a placeholder, not a missing KV block.
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
             block_mask[offset + b] for b in range(blocks_per_chunk)
         ):
             continue
         if any(
-            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
+            block_ids[start + b] == 0
+            and (block_mask is None or b >= required_from or block_mask[offset + b])
             for b in range(blocks_per_chunk)
         ):
             continue

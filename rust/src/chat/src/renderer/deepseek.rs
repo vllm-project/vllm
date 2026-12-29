@@ -20,11 +20,13 @@ use vllm_text::tokenizer::DynTokenizer;
 
 use super::MediaPartSource;
 use super::prompt_writer::{PromptWriter, SpecialTokenizer, control};
+use super::python_json;
 use crate::EffortValue;
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
-    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, OperatorRole, OperatorText,
+    ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
@@ -212,7 +214,11 @@ pub(super) fn render_request_with_media_order(
             || synthetic_tool_system
             || matches!(
                 messages.first(),
-                Some(ChatMessage::System { .. } | ChatMessage::Developer { .. })
+                Some(
+                    ChatMessage::System { .. }
+                        | ChatMessage::Developer { .. }
+                        | ChatMessage::ToolDeclaration { .. }
+                )
             ))
     {
         out.control(SYSTEM_SP_TOKEN);
@@ -222,7 +228,7 @@ pub(super) fn render_request_with_media_order(
     }
 
     // Whether the tool instructions are already in the prompt: request tools
-    // are listed before any later developer message.
+    // are listed before any later tool declaration.
     let mut tools_introduced = !request_tools.is_empty();
     let mut render_index = 0isize;
     if synthetic_tool_system {
@@ -248,7 +254,9 @@ pub(super) fn render_request_with_media_order(
         render_index += 1;
 
         match message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { .. }
+            | ChatMessage::Developer { .. }
+            | ChatMessage::ToolDeclaration { .. } => {
                 // As deepseek-recipe, V4.1 renders a developer message as a
                 // system turn (V4 has none left: `v4_messages`). One that
                 // opens the conversation takes the request tools; otherwise
@@ -264,15 +272,12 @@ pub(super) fn render_request_with_media_order(
                 render_system_message(
                     &mut out,
                     tool_context,
-                    Some((message_index, content)),
+                    message.content().map(|content| (message_index, content)),
                     tools,
                     dialect,
                     &mut media_order,
                 )?;
-                if let ChatMessage::Developer {
-                    tools: Some(tools), ..
-                } = message
-                {
+                if let ChatMessage::ToolDeclaration { tools, .. } = message {
                     // Deferred tools wait for a tool search result, as
                     // request tools do.
                     let listed = tools.iter().filter(|tool| !is_deferred(tool)).collect::<Vec<_>>();
@@ -311,7 +316,7 @@ pub(super) fn render_request_with_media_order(
                 // An assistant turn after another entry opens with the
                 // assistant token, as deepseek-recipe writes it, also after
                 // the synthetic tool system or another assistant turn (both
-                // appear when V4 drops a developer message). One that opens
+                // appear when V4 drops a message). One that opens
                 // the conversation keeps Python's bare form.
                 if current_render_index > 0 {
                     write_assistant_transition(
@@ -354,8 +359,8 @@ pub(super) fn render_request_with_media_order(
     }
 
     // The generation prompt follows any last message but an assistant turn.
-    // Check the request's own messages: a trailing developer message that V4
-    // drops still asks for it.
+    // Check the request's own messages: a trailing message that V4 drops
+    // still asks for it.
     if request.chat_options.add_generation_prompt()
         && !matches!(request.messages.last(), Some(ChatMessage::Assistant { .. }))
     {
@@ -433,22 +438,40 @@ fn invalid_v41_reasoning_effort() -> Error {
 
 /// V4 has no developer turn. As deepseek-recipe converts a developer message
 /// for V4, its content becomes user content, joined with the user content
-/// next to it, and its tools are listed up front with the request tools
-/// (`ResolvedToolContext::listed_tools`). One with no content renders nothing.
-/// The returned messages keep no developer message. Dropping one shifts the
-/// message indices after it, which is safe because V4 addresses nothing by
+/// next to it. One with no content renders nothing. A tool declaration is
+/// converted as the message its text is, and renders nothing without text: its
+/// tools are listed up front with the request tools
+/// (`ResolvedToolContext::listed_tools`).
+/// The returned messages keep neither. Dropping one shifts the message
+/// indices after it, which is safe because V4 addresses nothing by
 /// message index: it renders no media, the only index-addressed input.
 fn v4_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
-    if !messages.iter().any(|message| matches!(message, ChatMessage::Developer { .. })) {
+    let is_converted = |message: &ChatMessage| {
+        matches!(
+            message,
+            ChatMessage::Developer { .. } | ChatMessage::ToolDeclaration { .. }
+        )
+    };
+    if !messages.iter().any(is_converted) {
         return Cow::Borrowed(messages);
     }
     messages
         .iter()
         .filter_map(|message| match message {
-            ChatMessage::Developer { content, .. } if content.is_empty() => None,
-            ChatMessage::Developer { content, .. } => Some(ChatMessage::User {
+            ChatMessage::Developer { content } if content.is_empty() => None,
+            ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::Developer,
+                        content,
+                    }),
+                ..
+            } => Some(ChatMessage::User {
                 content: content.clone(),
             }),
+            // System text stays a system message.
+            ChatMessage::ToolDeclaration { text, .. } => text.clone().map(ChatMessage::from),
             message => Some(message.clone()),
         })
         .collect()
@@ -462,22 +485,17 @@ fn needs_synthetic_tool_system(messages: &[ChatMessage], request_tools: &[ChatTo
     !request_tools.is_empty()
         && !matches!(
             messages.first(),
-            Some(ChatMessage::System { .. } | ChatMessage::Developer { .. })
+            Some(
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
+            )
         )
 }
 
 /// Return whether any rendered message carries tool schemas.
 fn rendered_tools_present(messages: &[ChatMessage], request_tools: &[ChatTool]) -> bool {
-    !request_tools.is_empty()
-        || messages.iter().any(|message| {
-            matches!(
-                message,
-                ChatMessage::Developer {
-                    tools: Some(tools),
-                    ..
-                } if !tools.is_empty()
-            )
-        })
+    !request_tools.is_empty() || messages.iter().any(|message| message.declared_tools().is_some())
 }
 
 /// Find the last user-like turn after inline tool-response merging.
@@ -527,7 +545,9 @@ fn is_user_like_entry(message: &ChatMessage, message_index: usize, dialect: DsDi
             && message_index > 0
             && matches!(
                 message,
-                ChatMessage::System { .. } | ChatMessage::Developer { .. }
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
             ))
 }
 
@@ -589,7 +609,7 @@ Otherwise, output directly after </think> with tool calls or final response.
         if index > 0 {
             out.control("\n");
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool, dialect)?;
     }
 
     out.control(
@@ -599,8 +619,12 @@ Otherwise, output directly after </think> with tool calls or final response.
 }
 
 /// Serialize one typed tool schema into the JSON shape embedded in the prompt.
-fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()> {
-    out.ordinary(&json_dumps(&RenderedToolSchema::from(tool))?);
+fn render_tool_schema(
+    out: &mut PromptWriter<'_>,
+    tool: &ChatTool,
+    dialect: DsDialect,
+) -> Result<()> {
+    out.ordinary(&json_dumps(&RenderedToolSchema::from(tool), dialect)?);
     Ok(())
 }
 
@@ -640,7 +664,7 @@ impl<'a> UpdatedToolSchemas<'a> {
 
     fn serialize(&mut self, tool: &ChatTool) -> Result<&str> {
         self.bytes.clear();
-        match json_format().format_to_writer(&mut *self, &RenderedToolSchema::from(tool)) {
+        match python_json::dump(&RenderedToolSchema::from(tool), &mut *self) {
             Ok(()) => {
                 Ok(std::str::from_utf8(&self.bytes).expect("JSON serialization writes UTF-8"))
             }
@@ -717,7 +741,7 @@ fn write_tool_schema_lines<'a>(
         if index > 0 {
             out.control("\n");
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool, DsDialect::V41)?;
     }
     Ok(())
 }
@@ -972,7 +996,7 @@ fn encode_arguments_to_dsml(
 
         match value {
             Value::String(value) => write_text(out, value),
-            value => write_text(out, &json_dumps(value)?),
+            value => write_text(out, &json_dumps(value, dialect)?),
         }
 
         control!(out, "</{DSML_TOKEN}{parameter_tag}>");
@@ -1045,7 +1069,7 @@ fn write_assistant_reasoning(out: &mut PromptWriter<'_>, content: &[AssistantCon
 /// blank line like any other content parts.
 fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     let texts = content.iter().filter_map(|block| match block {
-        AssistantContentBlock::Text { text } => Some(text.as_str()),
+        AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
         _ => None,
     });
     for (index, text) in texts.enumerate() {
@@ -1056,18 +1080,21 @@ fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentB
     }
 }
 
-/// Compact JSON serialization used by this renderer for exact prompt text.
-fn json_dumps<T: Serialize>(value: &T) -> Result<String> {
-    json_format().format_to_string(value).map_err(deepseek_json_error)
-}
-
-fn json_format() -> JsonFormat {
+/// JSON as deepseek-recipe writes it in prompts: V4.1 spells floats as Python
+/// does, V4 keeps `serde_json`'s spelling. The V4 checkpoint's own encoder uses
+/// Python's, but the model rarely writes `1e-05` unless the prompt does.
+fn json_dumps<T: Serialize>(value: &T, dialect: DsDialect) -> Result<String> {
+    if dialect == DsDialect::V41 {
+        return Ok(python_json::dumps(value));
+    }
     JsonFormat::new()
         .comma(", ")
         .expect("literal comma separator is valid JSON")
         .colon(": ")
         .expect("literal colon separator is valid JSON")
         .ascii(false)
+        .format_to_string(value)
+        .map_err(deepseek_json_error)
 }
 
 fn deepseek_json_error(error: serde_json::Error) -> Error {
@@ -1084,12 +1111,17 @@ mod tests {
     #[test]
     fn limits_referenced_schema_bytes_across_blocks() {
         let mut request = tool_search_request(&["get_time"]);
+        let mut tools = request.initial_tools().to_vec();
+        let tool = tools.iter_mut().find(|t| t.name == "get_time").unwrap();
+        tool.parameters["minimum"] = serde_json::json!(1e-5);
+        request.tool_context =
+            ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
         let first = request.messages.len() - 1;
         request.messages.extend_from_within(..);
         let second = request.messages.len() - 1;
 
         let schema =
-            json_dumps(&RenderedToolSchema::from(request.tool("get_time").unwrap())).unwrap();
+            python_json::dumps(&RenderedToolSchema::from(request.tool("get_time").unwrap()));
         let total = 2 * schema.len();
         let block = format!("{SYSTEM_SP_TOKEN}\n\n### Updated Tool Schemas\n\n{schema}");
 

@@ -69,6 +69,9 @@ class MockModelConfig:
     def get_hidden_size(self) -> int:
         return self.hidden_size
 
+    def get_vocab_size(self) -> int:
+        return 100000
+
 
 @dataclass(slots=True)
 class MockParallelConfig:
