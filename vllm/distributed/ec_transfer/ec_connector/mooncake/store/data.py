@@ -51,3 +51,11 @@ def build_embedding_namespace(vllm_config: VllmConfig) -> str:
         f"@dtype:{model_config.dtype}"
         f"@protocol:{EMBEDDING_CACHE_KEY_VERSION}"
     )
+
+
+@dataclass(frozen=True)
+class StoreLoadSpec:
+    identifier: str
+    output: TensorSpec
+    offset: int
+    request_id: str = ""
