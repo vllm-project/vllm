@@ -49,6 +49,9 @@ class LaunchKey:
     trail_qsa_qkv: bool = False
     qsa_qkv_dim: int = 0
     has_gdn: bool = True
+    fuse_lm_head: bool = False
+    lm_head_vocab: int = 0
+    lm_head_fp8_mode: int = 0
 
 
 # Keep strong refs to loaded ExternalBinaryModule objects alongside callables
@@ -197,6 +200,9 @@ class SM90MonoRunner:
             trail_qsa_qkv=key.trail_qsa_qkv,
             qsa_qkv_dim=key.qsa_qkv_dim,
             has_gdn=key.has_gdn,
+            fuse_lm_head=key.fuse_lm_head,
+            lm_head_vocab=key.lm_head_vocab,
+            lm_head_fp8_mode=key.lm_head_fp8_mode,
         )
         z = Int64(self._dummy.data_ptr())
         fn = cute.compile(

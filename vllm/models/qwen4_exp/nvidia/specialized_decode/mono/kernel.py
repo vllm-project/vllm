@@ -24,6 +24,7 @@ from .config import THREADS
 from .layout import compute_scratch_layout
 from .stages.gdn import run_gdn_stage, stage_gdn_out_proj
 from .stages.hc import run_hc_stage
+from .stages.lm_head import stage_lm_head
 from .stages.moe import run_moe_stage
 from .stages.qsa_proj import stage_qsa_qkv_proj
 from .sync import (
@@ -73,6 +74,9 @@ def build_mono_launcher(
     trail_qsa_qkv: bool = False,
     qsa_qkv_dim: int = 0,
     has_gdn: bool = True,
+    fuse_lm_head: bool = False,
+    lm_head_vocab: int = 0,
+    lm_head_fp8_mode: int = 0,
 ):
     """Build and return a `@cute.jit` launcher for one specialized launch topology."""
     num_tokens = nreq * ntok
@@ -690,6 +694,22 @@ def build_mono_launcher(
                 peer_bases_addr,
                 last_slot_off,
             )
+            if cutlass.const_expr(
+                fuse_lm_head and num_tokens == 1 and lm_head_vocab > 0
+            ):
+                phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+                stage_lm_head(
+                    blk_out_ext_addr,
+                    ld_global_i64(p + Int64(29 * 8)),
+                    ld_global_i64(p + Int64(31 * 8)),
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_blocks,
+                    lm_head_vocab,
+                    ld_global_i64(p + Int64(30 * 8)),
+                    lm_head_fp8_mode,
+                )
 
     @cute.jit
     def launcher(

@@ -490,6 +490,8 @@ class Qwen4ExpMTP(
         self.lm_head: ParallelLMHead | None = None
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        if self.model.mono is not None:
+            self.model.mono.attach_parent(self)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -523,6 +525,12 @@ class Qwen4ExpMTP(
         assert self.lm_head is not None, (
             "lm_head must be shared from the target model before inference"
         )
+        if self.model.mono is not None:
+            fused = self.model.mono.try_consume_fused_logits(
+                hidden_states, self.logits_processor, self.lm_head
+            )
+            if fused is not None:
+                return fused
         return self.logits_processor(self.lm_head, hidden_states)
 
     @classmethod

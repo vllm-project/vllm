@@ -4,13 +4,13 @@ A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent de
 
 ## Architecture
 
-- **Target Model (`SM90MonoDecode`)**: Collapses all **30 Gated DeltaNet (GDN) layers**, **40 MoE blocks (256 routed experts top-8 + sigmoid-gated shared expert)**, **81 HyperConnection modules**, all **10 QSA `qkv_proj` (+ fused indexer Q/K) + `o_proj` projections**, and (for `TP > 1`) **all 80/80 cross-GPU AllReduces** into **11 persistent SM90 launches** (`2 CTAs/SM × 512 threads`), leaving only Embedding, PLE, and the 10 QSA indexer + sparse-attention cores (`forward_core_only`) in stock vLLM inside the same FULL CUDA graph:
+- **Target Model (`SM90MonoDecode`)**: Collapses all **30 Gated DeltaNet (GDN) layers**, **40 MoE blocks (256 routed experts top-8 + sigmoid-gated shared expert)**, **81 HyperConnection modules**, all **10 QSA `qkv_proj` (+ fused indexer Q/K) + `o_proj` projections**, **fused `Final HC Combine + Final GemmaRMSNorm + Final HC Mix + LM Head` (`M == 1`, `3.72–3.75 TB/s` across `TP=1/2/4/8`, BF16 & FP8)**, and (for `TP > 1`) **all 80/80 cross-GPU AllReduces** into **11 persistent SM90 launches** (`2 CTAs/SM × 512 threads`), leaving only Embedding, PLE, and the 10 QSA indexer + sparse-attention cores (`forward_core_only`) in stock vLLM inside the same FULL CUDA graph:
 
 ```
-[0,1,2 | QSA3_hc+qkv] -> QSA3_core -> [QSA3_o+P2P+moe | 4,5,6 | QSA7_hc+qkv] -> ... -> [QSA39_o+P2P+moe | final_mix]
+[0,1,2 | QSA3_hc+qkv] -> QSA3_core -> [QSA3_o+P2P+moe | 4,5,6 | QSA7_hc+qkv] -> ... -> [QSA39_o+P2P+moe | final_hc+norm+mix+lm_head]
 ```
 
-- **MTP Draft Model (`SM90MonoMTP`)**: Collapses each `Qwen4ExpMultiTokenPredictor` draft step (`attn_hc` unit-combine + `qsa.qkv_proj` → stock `QSA_core` → `qsa.o_proj` + `mlp_hc` + `MoE` + `hyper_connection_mixer`, plus both draft NVLink P2P AllReduces) into **2 persistent SM90 launches per draft step** (fusing **82/82 AllReduces** across target + draft on `TP=2/4/8`).
+- **MTP Draft Model (`SM90MonoMTP`)**: Collapses each `Qwen4ExpMultiTokenPredictor` draft step (`attn_hc` unit-combine + `qsa.qkv_proj` → stock `QSA_core` → `qsa.o_proj` + `mlp_hc` + `MoE` + `final_hc+norm+mix+lm_head`, plus both draft NVLink P2P AllReduces) into **2 persistent SM90 launches per draft step** (fusing **82/82 AllReduces** across target + draft on `TP=2/4/8`, and fusing all 3 `M == 1` draft `LM Head` projections into Launch 2 with zero standalone `lm_head` kernels).
 
 ### Key Innovations
 1. **Zero-Reset Monotonic Acquire/Release Grid Barrier (`mono/sync.py`)**:
@@ -36,7 +36,7 @@ A pure CuTe-DSL (`cutlass.cute`, zero `nvcc` required) multi-layer persistent de
 
 ## Verification & Benchmarks (NVIDIA H20 SM90, NV18 NVSwitch, 40L Qwen4-35B-A3B)
 
-- **Unit & Parity Tests**: `pytest tests/kernels/test_qwen4_sm90_monokernel.py` — **59/59 passed** (layout, split plan, HC `M=1,4,8,16`, BF16 + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16` `qkv_dim=9856,5248,3200,2176`, plus on-disk binary cache + CUDA Graph replay roundtrip).
+- **Unit & Parity Tests**: `pytest tests/kernels/test_qwen4_sm90_monokernel.py` — **65/65 passed** (layout, split plan, HC `M=1,4,8,16`, BF16 + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16` `qkv_dim=9856,5248,3200,2176`, BF16 + FP8 per-tensor/block-128 `LM Head` exact & tail vocab sizes, plus on-disk binary cache + CUDA Graph replay roundtrip).
 - **2× H20 NV18 P2P AllReduce (70× in CUDA Graph)**: **`4.46 µs/AllReduce`**, `max_err = 1e-6`, `sync_err = 0`.
 - **End-to-End 40-Layer Parity** (`load_format="dummy"`, FULL CUDA Graph, `VLLM_GPU_SYNC_CHECK=error` clean): **100% bit-exact 32-token greedy match** vs stock vLLM across:
   - BF16 decode: `TP=1`, `TP=2` (`c=1, 2, 4`)

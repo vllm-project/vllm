@@ -914,6 +914,8 @@ class Qwen4ExpForCausalLM(
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        if self.model.mono is not None and not isinstance(self.lm_head, PPMissingLayer):
+            self.model.mono.attach_lm_head(self.lm_head, self.logits_processor)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -1084,6 +1086,12 @@ class Qwen4ExpForCausalLM(
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if self.model.mono is not None and not isinstance(self.lm_head, PPMissingLayer):
+            fused = self.model.mono.try_consume_fused_logits(
+                hidden_states, self.logits_processor, self.lm_head
+            )
+            if fused is not None:
+                return fused
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:

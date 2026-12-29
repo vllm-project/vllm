@@ -435,6 +435,66 @@ def _populate_hc_moe_row(
             row[28] = w2_sc[C.N_EXPERTS].data_ptr()
 
 
+def _try_extract_lm_head(
+    aux: list[torch.Tensor],
+    lm_head,
+    logits_processor,
+) -> tuple[int, int, int, int] | None:
+    """Return `(vocab_local, lm_head_fp8_mode, w_ptr, s_ptr)` or None."""
+    if lm_head is None or logits_processor is None:
+        return None
+    if getattr(lm_head, "bias", None) is not None:
+        return None
+    if (
+        getattr(logits_processor, "logits_as_input", False)
+        or getattr(logits_processor, "soft_cap", None) is not None
+        or getattr(logits_processor, "scale", 1.0) != 1.0
+    ):
+        return None
+    head_dtype = getattr(logits_processor, "head_dtype", None)
+    if head_dtype is not None and head_dtype != torch.bfloat16:
+        return None
+    w_raw = getattr(lm_head, "weight", None)
+    if w_raw is None or w_raw.ndim != 2 or not w_raw.is_cuda:
+        return None
+    if w_raw.dtype == torch.bfloat16:
+        lm_fp8 = 0
+    elif w_raw.dtype == torch.float8_e4m3fn:
+        lm_fp8 = 2 if getattr(lm_head, "weight_scale_inv", None) is not None else 1
+    else:
+        return None
+    if w_raw.shape[1] == C.HIDDEN:
+        vocab_local = int(w_raw.shape[0])
+    elif w_raw.shape[0] == C.HIDDEN:
+        vocab_local = int(w_raw.shape[1])
+    else:
+        return None
+    if vocab_local <= 0:
+        return None
+    try:
+        w = _row_major_weight_tensor(aux, w_raw, vocab_local, C.HIDDEN)
+        s_ptr = 0
+        if lm_fp8 != 0:
+            sc = _fp8_linear_scale_tensor(aux, lm_head, lm_fp8, vocab_local, C.HIDDEN)
+            s_ptr = sc.data_ptr()
+    except AssertionError:
+        return None
+    return vocab_local, lm_fp8, w.data_ptr(), s_ptr
+
+
+def _consume_fused_logits(
+    logits_buf: torch.Tensor,
+    logits_processor,
+    lm_head,
+) -> torch.Tensor | None:
+    logits = logits_buf[:1]
+    if lm_head.tp_size > 1:
+        logits = logits_processor._gather_logits(logits)
+    if logits is not None:
+        logits = logits[..., : logits_processor.org_vocab_size]
+    return logits
+
+
 def _detect_fp8_mode(layer0) -> int:
     ex0 = _routed_experts(layer0.mlp.experts)
     if ex0.w13_weight.dtype == torch.float8_e4m3fn:
@@ -491,6 +551,14 @@ class SM90MonoDecode:
         self.qsa_qkv_dim: int = 0
         self.qsa_num_heads: int = 0
         self.qsa_head_dim: int = 0
+        self.fuse_lm_head: bool = False
+        self.lm_head_vocab: int = 0
+        self.lm_head_fp8_mode: int = 0
+        self._lm_head_mod = None
+        self._logits_processor = None
+        self._captured_fused_lm_head: bool = False
+        self._step_fused_lm_head: bool = False
+        self._last_eager_fused_lm_head: bool = False
         # Keep small FP32/contiguous parameter views alive for the lifetime of the model
         self._aux_tensors: list[torch.Tensor] = []
         self._layer_static_ptrs: dict[int, list[int]] = {}
@@ -507,10 +575,16 @@ class SM90MonoDecode:
         self.blk_buf: torch.Tensor | None = None
         self.inj_buf: torch.Tensor | None = None
         self.sample_out: torch.Tensor | None = None
+        self.logits_buf: torch.Tensor | None = None
         self.qsa_qkv_buf: torch.Tensor | None = None
         self.qsa_attn_buf: torch.Tensor | None = None
         self.sidx: torch.Tensor | None = None
         self.nacc: torch.Tensor | None = None
+
+    def attach_lm_head(self, lm_head, logits_processor) -> None:
+        """Register target LM head & logits processor for fused M==1 tail."""
+        self._lm_head_mod = lm_head
+        self._logits_processor = logits_processor
 
     def build(self) -> None:
         """Capture weight pointers, setup NVLink P2P (TP>1), and allocate buffers."""
@@ -662,7 +736,7 @@ class SM90MonoDecode:
         self.qsa_num_heads = qsa_num_heads if self.fuse_qsa_proj else 0
         self.qsa_head_dim = qsa_head_dim if self.fuse_qsa_proj else 0
 
-        # Final mixer pointers
+        # Final mixer (+ optional fused M==1 LM Head) pointers
         fm = self.model.hyper_connection_mixer
         assert fm is not None
         f_row = [0] * PTRS_PER_LAYER
@@ -675,6 +749,24 @@ class SM90MonoDecode:
         f_row[2] = _keep_contiguous_tensor(
             self._aux_tensors, fm.input_mix_weight_up.weight
         ).data_ptr()
+
+        lm_info = _try_extract_lm_head(
+            self._aux_tensors, self._lm_head_mod, self._logits_processor
+        )
+        if lm_info is not None:
+            vl, lm_fp8, w_lm_p, s_lm_p = lm_info
+            self.fuse_lm_head = True
+            self.lm_head_vocab = vl
+            self.lm_head_fp8_mode = lm_fp8
+            self.logits_buf = torch.empty(1, vl, dtype=torch.bfloat16, device=dev)
+            f_row[29] = w_lm_p
+            f_row[30] = s_lm_p
+            f_row[31] = self.logits_buf.data_ptr()
+        else:
+            self.fuse_lm_head = False
+            self.lm_head_vocab = 0
+            self.lm_head_fp8_mode = 0
+            self.logits_buf = None
         self._final_mix_ptrs = f_row
 
         # Fixed working buffers (tiny: < 1 MB total!)
@@ -709,13 +801,14 @@ class SM90MonoDecode:
         ]
         logger.info(
             "Qwen4 SM90 monokernel ready (dtype=%s, TP=%d, rank=%d, NVLink P2P=%s, "
-            "fused_qsa_proj=%s): %d launches (%d CTAs = %dx%d SMs), up to %d reqs "
-            "x %d tok, zero extra expert weight copies.",
+            "fused_qsa_proj=%s, fused_lm_head=%s): %d launches (%d CTAs = %dx%d SMs), "
+            "up to %d reqs x %d tok, zero extra expert weight copies.",
             mode_name,
             self.tp_size,
             self.tp_rank,
             self.p2p is not None,
             self.fuse_qsa_proj,
+            self.fuse_lm_head,
             len(self.specs),
             self.runner.num_blocks,
             self.runner.ctas_per_sm,
@@ -789,6 +882,7 @@ class SM90MonoDecode:
     def _launch_key(self, spec: _LaunchSpec, nreq: int) -> LaunchKey:
         assert self._conv_strides is not None and self.sidx is not None
         has_gdn = bool(spec.gdn_layers)
+        do_lm = self.fuse_lm_head and spec.final_mix and (nreq * self.L == 1)
         return LaunchKey(
             nreq=nreq if has_gdn else nreq * self.L,
             ntok=self.L if has_gdn else 1,
@@ -809,7 +903,70 @@ class SM90MonoDecode:
             trail_qsa_qkv=self.fuse_qsa_proj and (spec.trail_qsa is not None),
             qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
             has_gdn=has_gdn,
+            fuse_lm_head=do_lm,
+            lm_head_vocab=self.lm_head_vocab if do_lm else 0,
+            lm_head_fp8_mode=self.lm_head_fp8_mode if do_lm else 0,
         )
+
+    def on_prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        attn_metadata: dict,
+        *,
+        for_capture: bool = False,
+    ) -> None:
+        """Track whether the upcoming FULL CUDA graph replay fuses M==1 LM Head."""
+        from vllm.config import CUDAGraphMode
+
+        self._step_fused_lm_head = False
+        self._last_eager_fused_lm_head = False
+        if for_capture or not self.fuse_lm_head or self.L != 1:
+            return
+        if cudagraph_mode != CUDAGraphMode.FULL or not self._captured_fused_lm_head:
+            return
+        if (
+            input_batch.num_reqs != 1
+            or input_batch.num_tokens != 1
+            or input_batch.num_tokens_after_padding != 1
+            or input_batch.num_draft_tokens != 0
+        ):
+            return
+        g0 = self.model.layers[self.first_gdn_layer].linear_attn
+        m = attn_metadata.get(g0.prefix)
+        if m is not None and m.num_prefills == 0 and m.num_decodes == 1:
+            self._step_fused_lm_head = True
+
+    def can_bypass_sample_select(self, input_batch) -> bool:
+        return (
+            (self._step_fused_lm_head or self._last_eager_fused_lm_head)
+            and self.fuse_lm_head
+            and self.sample_out is not None
+            and input_batch.num_reqs == 1
+            and input_batch.num_tokens == 1
+            and input_batch.num_draft_tokens == 0
+        )
+
+    def try_consume_fused_logits(
+        self,
+        hidden_states: torch.Tensor,
+        logits_processor,
+        lm_head,
+    ) -> torch.Tensor | None:
+        if not (self._step_fused_lm_head or self._last_eager_fused_lm_head):
+            return None
+        if (
+            not self.fuse_lm_head
+            or self.logits_buf is None
+            or self.sample_out is None
+            or hidden_states.ndim != 2
+            or hidden_states.shape != (1, C.HIDDEN)
+            or hidden_states.data_ptr() != self.sample_out.data_ptr()
+        ):
+            return None
+        self._step_fused_lm_head = False
+        self._last_eager_fused_lm_head = False
+        return _consume_fused_logits(self.logits_buf, logits_processor, lm_head)
 
     def try_forward(
         self,
@@ -996,7 +1153,15 @@ class SM90MonoDecode:
             model._mtp_hidden_buffer[:S].copy_(h_cur)
 
         if _is_capture_warmup():
+            self._last_eager_fused_lm_head = False
             return None
+        if S == 1 and self.fuse_lm_head:
+            if torch.cuda.is_current_stream_capturing():
+                self._captured_fused_lm_head = True
+            else:
+                self._last_eager_fused_lm_head = True
+        else:
+            self._last_eager_fused_lm_head = False
         return self.sample_out[:S]
 
 
@@ -1022,6 +1187,11 @@ class SM90MonoMTP:
         self.qsa_qkv_dim: int = 0
         self.qsa_num_heads: int = 0
         self.qsa_head_dim: int = 0
+        self.fuse_lm_head: bool = False
+        self.lm_head_vocab: int = 0
+        self.lm_head_fp8_mode: int = 0
+        self._parent_mtp = None
+        self._lm_head_bound: bool = False
         self._aux_tensors: list[torch.Tensor] = []
         self._layer_tables: list[torch.Tensor] = []
 
@@ -1029,10 +1199,66 @@ class SM90MonoMTP:
         self.blk_buf: torch.Tensor | None = None
         self.inj_buf: torch.Tensor | None = None
         self.sample_out: torch.Tensor | None = None
+        self.logits_buf: torch.Tensor | None = None
         self.multi_out: torch.Tensor | None = None
         self.qsa_qkv_buf: torch.Tensor | None = None
         self.qsa_attn_buf: torch.Tensor | None = None
         self._dummy_i32: torch.Tensor | None = None
+
+    def attach_parent(self, parent_mtp) -> None:
+        """Register owning `Qwen4ExpMTP` so shared `lm_head` can be bound."""
+        self._parent_mtp = parent_mtp
+
+    def _maybe_bind_lm_head(self) -> None:
+        if (
+            self._lm_head_bound
+            or self._parent_mtp is None
+            or self.runner is None
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        lm_head = getattr(self._parent_mtp, "lm_head", None)
+        lp = getattr(self._parent_mtp, "logits_processor", None)
+        if lm_head is None:
+            return
+        self._lm_head_bound = True
+        lm_info = _try_extract_lm_head(self._aux_tensors, lm_head, lp)
+        if lm_info is None:
+            return
+        vl, lm_fp8, w_lm_p, s_lm_p = lm_info
+        self.fuse_lm_head = True
+        self.lm_head_vocab = vl
+        self.lm_head_fp8_mode = lm_fp8
+        self.logits_buf = torch.empty(
+            1, vl, dtype=torch.bfloat16, device=self.runner.device
+        )
+        logits_p = self.logits_buf.data_ptr()
+        for tbl in self._layer_tables:
+            tbl[1, 29] = w_lm_p
+            tbl[1, 30] = s_lm_p
+            tbl[1, 31] = logits_p
+        logger.info(
+            "Qwen4 SM90 MTP draft fused LM Head enabled (vocab_local=%d, fp8_mode=%d).",
+            vl,
+            lm_fp8,
+        )
+
+    def try_consume_fused_logits(
+        self,
+        hidden_states: torch.Tensor,
+        logits_processor,
+        lm_head,
+    ) -> torch.Tensor | None:
+        if (
+            not self.fuse_lm_head
+            or self.logits_buf is None
+            or self.sample_out is None
+            or hidden_states.ndim != 2
+            or hidden_states.shape != (1, C.HIDDEN)
+            or hidden_states.data_ptr() != self.sample_out.data_ptr()
+        ):
+            return None
+        return _consume_fused_logits(self.logits_buf, logits_processor, lm_head)
 
     def build(self) -> None:
         from vllm.distributed.parallel_state import get_tp_group
@@ -1181,6 +1407,7 @@ class SM90MonoMTP:
             trail_qsa_qkv=self.fuse_qsa_proj,
             qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
         )
+        do_lm = self.fuse_lm_head and num_tokens == 1
         k2 = LaunchKey(
             **base,
             lead_moe=True,
@@ -1191,6 +1418,9 @@ class SM90MonoMTP:
             lead_unit_inj=False,
             trail_qsa_qkv=False,
             qsa_qkv_dim=0,
+            fuse_lm_head=do_lm,
+            lm_head_vocab=self.lm_head_vocab if do_lm else 0,
+            lm_head_fp8_mode=self.lm_head_fp8_mode if do_lm else 0,
         )
         return k1, k2
 
@@ -1244,6 +1474,7 @@ class SM90MonoMTP:
             and self._dummy_i32 is not None
         )
 
+        self._maybe_bind_lm_head()
         self.h_buf[0, :S].copy_(hidden_states)
         self.blk_buf[0, :S].copy_(prev_block_output)
         k1, k2 = self._keys(S)

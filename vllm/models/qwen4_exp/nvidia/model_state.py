@@ -31,6 +31,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        lm = getattr(model, "language_model", model)
+        inner = getattr(lm, "model", None)
+        self._mono = getattr(inner, "mono", None)
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         if not self.uses_ngram_embedding:
@@ -67,6 +70,41 @@ class Qwen4ExpModelState(MambaHybridModelState):
             if isinstance(module, Qwen4ExpNGramEmbedding)
             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
         ]
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings: torch.Tensor,
+        attn_groups,
+        kv_cache_config,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any]:
+        attn_metadata = super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+        )
+        if self._mono is not None:
+            self._mono.on_prepare_attn(
+                input_batch, cudagraph_mode, attn_metadata, for_capture=for_capture
+            )
+        return attn_metadata
+
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        if self._mono is not None and self._mono.can_bypass_sample_select(input_batch):
+            assert self._mono.sample_out is not None
+            return self._mono.sample_out[:1]
+        return super().select_sample_hidden_states(hidden_states, input_batch)
 
     def _prepare_ngram_context(
         self,

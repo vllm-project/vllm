@@ -667,7 +667,7 @@ def _dequant_fp8(
     n, k = q.shape
     out = torch.empty_like(qf)
     shard_n = n // split_shards
-    nb_shard = max(1, shard_n // 128)
+    nb_shard = (shard_n + 127) // 128
     for sh in range(split_shards):
         for bi in range(nb_shard):
             r0 = sh * shard_n + bi * 128
@@ -1391,3 +1391,77 @@ def test_sm90_runner_disk_cache_roundtrip(tmp_path, monkeypatch):
     assert torch.equal(h_out1, h_out2)
     assert torch.equal(blk_out1, blk_out2)
     assert torch.equal(inj_out1, inj_out2)
+
+
+@pytest.mark.parametrize(
+    "fp8_mode,vocab_local",
+    [
+        (0, 31040),
+        (0, 1000),  # non-multiple of 16 tail check
+        (1, 31040),
+        (1, 1000),
+        (2, 31040),
+        (2, 1000),
+    ],
+)
+def test_sm90_lm_head_stage_parity(fp8_mode: int, vocab_local: int):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.lm_head import (
+        stage_lm_head,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(404 + fp8_mode * 31 + vocab_local)
+
+    x = torch.randn(1, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.5
+    w_bf = torch.randn(vocab_local, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    if fp8_mode == 0:
+        w_in = w_bf
+        s_in = torch.ones(1, dtype=torch.float32, device=dev)
+        ref = F.linear(x, w_bf)
+    elif fp8_mode == 1:
+        w_in, s_in = _quantize_fp8_per_tensor(w_bf)
+        ref = F.linear(x, _dequant_fp8(w_in, s_in, 1))
+    else:
+        w_in, s_in = _quantize_fp8_block128(w_bf)
+        ref = F.linear(x, _dequant_fp8(w_in, s_in, 2))
+
+    out = torch.empty(1, vocab_local, dtype=torch.bfloat16, device=dev)
+
+    @cute.kernel
+    def k(xa: Int64, wa: Int64, oa: Int64, sa: Int64):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        stage_lm_head(xa, wa, oa, sf, bidx, tidx, num_blocks, vocab_local, sa, fp8_mode)
+
+    @cute.jit
+    def ll(xa: Int64, wa: Int64, oa: Int64, sa: Int64, st: CUstream):
+        k(xa, wa, oa, sa).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(w_in.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(s_in.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    max_err = (out.float() - ref.float()).abs().max().item()
+    assert max_err <= 2e-2, f"LM Head parity failed: max_err={max_err}"
