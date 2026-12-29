@@ -129,6 +129,9 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     # The `--linear-backend` value that selects this kernel, if any.
     backend: ClassVar[LinearBackend | None] = None
 
+    # Whether the kernel can run on weights another process post-processed.
+    supports_pre_processed_weights: ClassVar[bool] = False
+
     def __init__(self, config: _LinearConfigT) -> None:
         assert self.can_implement(config)[0]
         assert self.is_supported()[0]
@@ -215,6 +218,11 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Convert the loaded weights on `layer` in place to the kernel's format."""
         raise NotImplementedError
+
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        """Rebuild what `process_weights_after_loading` keeps outside the parameters,
+        for a `layer` whose weights are already in the kernel's format."""
+        return None
 
     @abstractmethod
     def apply_weights(

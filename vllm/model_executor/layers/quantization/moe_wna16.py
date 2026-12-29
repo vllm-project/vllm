@@ -45,7 +45,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4StaticGroupScale,
     kInt8StaticGroupScale,
 )
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    replace_parameter,
+    set_weight_attrs,
+)
 from vllm.platforms import current_platform
 
 
@@ -272,6 +276,9 @@ class MoeWNA16Method(FusedMoEMethodBase):
             may_have_zp=self.quant_config.has_zp,
             may_have_bias=False,
         )
+        self.supports_pre_processed_weights = (
+            self.wna16_backend == WNA16MoEBackend.HUMMING
+        )
 
     def create_weights(
         self,
@@ -434,6 +441,10 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if is_weights_pre_processed():
+            self._setup_kernel(layer)
+            return
+
         has_zp = self.quant_config.has_zp
         converted = convert_to_wna16_moe_kernel_format(
             backend=self.wna16_backend,

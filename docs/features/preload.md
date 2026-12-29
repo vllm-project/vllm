@@ -666,8 +666,8 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   fused-projection scales and output padding. This does not enable ModelOpt
   block FP8, FP8 MoE, or other FP8 linear backends.
   Serialized ModelOpt `INT8_PB_WO` linear layers can also reuse pre-processed
-  weights with the Marlin backend and FP16/BF16 activations. Humming and
-  ModelOpt INT8 MoE layers are not covered.
+  weights with the Marlin backend and FP16/BF16 activations. ModelOpt INT8 MoE
+  layers are not covered.
   Serialized `compressed-tensors` W8A8 FP8 linear layers with 128×128
   weight blocks and dynamic per-token group-128 activations support CUDA IPC
   when both processes select the CUTLASS block-FP8 backend on a supported GPU.
@@ -677,8 +677,12 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   schemes, block sizes, transform wrappers, linear backends and MoE are not
   enabled by this support.
   Serialized `compressed-tensors` WNA16 linear layers can reuse Marlin-packed
-  weights with FP16/BF16 activations. Humming, other WNA16 backends and MoE
-  are not enabled by this support.
+  weights with FP16/BF16 activations. Marlin WNA16 MoE is not enabled by this
+  support.
+  The Humming backend supports the dense linear layers listed here, plus AWQ
+  and GPTQ ones, and the MoE layers of AWQ, GPTQ, `compressed-tensors` WNA16,
+  `fp8`, MXFP4 and ModelOpt NVFP4 checkpoints. The daemon also sends the engine
+  Humming's configuration of each layer.
   Serialized `compressed-tensors` MXFP8 dense linear layers support CUDA IPC
   with the FlashInfer CUTLASS and CuTe-DSL MXFP8 backends. Use the same
   linear backend on the daemon and engine to reuse processed weights and

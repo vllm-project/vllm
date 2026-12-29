@@ -767,7 +767,6 @@ class HummingMoEMethod(FusedMoEMethodBase):
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         return get_humming_moe_quant_config(
             layer,
-            self.humming_configs,
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
@@ -779,7 +778,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         self.processed = True
 
         # Convert weights to Humming kernel format
-        self.humming_configs = convert_to_humming_moe_kernel_format(
+        convert_to_humming_moe_kernel_format(
             layer=layer,
             sublayer_configs=layer.sublayer_configs,
             weight_schema=self.weight_schema,

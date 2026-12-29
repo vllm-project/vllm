@@ -1063,6 +1063,28 @@ def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
     run_cold_start_and_warm_restart(vllm_runner, NVFP4_CASE, tmp_path)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "RedHatAI/Qwen3-0.6B-FP8-BLOCK",
+        "RedHatAI/Qwen3-30B-A3B-quantized.w4a16",
+        "nvidia/Qwen3-30B-A3B-NVFP4",
+    ],
+)
+def test_ipc_cache_humming(vllm_runner, model, tmp_path, monkeypatch):
+    """Engines take Humming's layer configs from the daemon: they depend on the
+    checkpoint weights, which the packed ones no longer show."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    kernel_config = {"moe_backend": "humming", "linear_backend": "humming"}
+    llm_kwargs = {**NVFP4_CASE.llm_kwargs, "kernel_config": kernel_config}
+    daemon_args = [*NVFP4_CASE.daemon_args[:-1], json.dumps(kernel_config)]
+    case = replace(
+        NVFP4_CASE, model=model, llm_kwargs=llm_kwargs, daemon_args=daemon_args
+    )
+    run_cold_start_and_warm_restart(vllm_runner, case, tmp_path)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
 )

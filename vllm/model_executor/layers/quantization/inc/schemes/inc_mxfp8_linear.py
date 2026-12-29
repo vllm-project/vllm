@@ -81,6 +81,7 @@ class INCMxfp8LinearScheme(INCLinearScheme):
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError("INC MXFP8 backend cannot use pre-processed weights")
+            self.kernel.restore_pre_processed_weights(layer)
             return
         self.kernel.process_weights_after_loading(layer)
 

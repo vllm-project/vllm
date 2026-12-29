@@ -12,6 +12,7 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -74,12 +75,28 @@ DaemonRole = Literal["target", "draft"]
 EXPORTED_MODEL_ATTRS = tuple(SupportsEagleBase.__annotations__)
 
 
-def export_model_attrs(model: Any) -> dict[str, bool]:
-    return {
+def export_model_attrs(model: torch.nn.Module) -> dict[str, Any]:
+    """JSON-serializable state the tensors do not carry, by dotted path: the flags
+    above, each module's `processed_state` and each parameter's `retired` flag."""
+    attrs: dict[str, Any] = {
         name: bool(getattr(model, name))
         for name in EXPORTED_MODEL_ATTRS
         if hasattr(model, name)
     }
+    for name, module in model.named_modules():
+        if (state := getattr(module, "processed_state", None)) is not None:
+            attrs[f"{name}.processed_state"] = state
+    for name, param in model.named_parameters():
+        if getattr(param, "retired", False):
+            attrs[f"{name}.retired"] = True
+    return attrs
+
+
+def import_model_attrs(model: torch.nn.Module, attrs: dict[str, Any]) -> None:
+    """Set what `export_model_attrs` returned for the source model on `model`."""
+    for path, value in attrs.items():
+        owner, _, name = path.rpartition(".")
+        setattr(attrgetter(owner)(model) if owner else model, name, value)
 
 
 def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bool:

@@ -3,6 +3,7 @@
 """Map Humming schemas and handle shared checkpoint quantization settings."""
 
 import dataclasses
+from enum import Enum
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,20 @@ if TYPE_CHECKING:
         HummingWeightSchema,
     )
     from vllm.utils.humming import dtypes as humming_dtypes
+
+
+def humming_to_json(config: Any) -> dict[str, Any]:
+    """The JSON-serializable constructor arguments of a Humming layer config or
+    schema."""
+    from vllm.utils.humming import DataType
+
+    kwargs = {f.name: getattr(config, f.name) for f in dataclasses.fields(config)}
+    for name, value in kwargs.items():
+        if isinstance(value, Enum):
+            kwargs[name] = value.value
+        elif isinstance(value, DataType):
+            kwargs[name] = str(value)
+    return kwargs
 
 
 def humming_update_schema_hadamard_block_size(

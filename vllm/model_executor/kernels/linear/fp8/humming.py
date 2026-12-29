@@ -4,6 +4,7 @@
 import torch
 
 from vllm.model_executor.layers.quantization.utils.humming import (
+    HummingLinearKernelMixin,
     convert_linear_layer_to_humming_standard,
     prepare_humming_linear,
 )
@@ -17,7 +18,7 @@ from .base import (
 )
 
 
-class HummingFp8LinearKernel(Fp8LinearKernel):
+class HummingFp8LinearKernel(HummingLinearKernelMixin, Fp8LinearKernel):
     """Humming GEMM Kernel for FP8."""
 
     backend = "humming"
@@ -80,14 +81,6 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         self.humming = prepare_humming_linear(layer, quant_config)
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.humming(x, skip_bias_add=bias is None)
 
     def apply_scaled_mm(
         self,

@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
+    humming_to_json,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import (
     get_live_param,
+    is_weights_pre_processed,
     kernel_parameters,
     move_parameter,
     replace_parameter,
@@ -315,12 +317,16 @@ class HummingLinearForward:
                     hd.float8e8m0,
                 ) if layer_config.use_block_scaled_mma:
                     quant_key, scale_layout = kMxfp8Dynamic, ScaleLayout.ROW_MAJOR
-        if quant_key == kNvfp4Dynamic:
+        if quant_key == kNvfp4Dynamic and not is_weights_pre_processed():
             scale2 = tensors["input_scale_2"]
             assert scale2 is not None
             set_kernel_parameter(
                 layer, "input_global_scale_inv", scale2.reshape(()).reciprocal()
             )
+        layer.processed_state = {
+            "layer_config": humming_to_json(layer_config),
+            "hadamard_block_size": hadamard_block_size,
+        }
         fwd = cls(
             layer_config=layer_config,
             compute_config=json.dumps(
@@ -343,6 +349,16 @@ class HummingLinearForward:
         # Read by maybe_humming_act_quant to quantize this layer's input early.
         layer.humming_forward = fwd
         return fwd
+
+    @classmethod
+    def from_processed_layer(cls, layer: torch.nn.Module) -> "HummingLinearForward":
+        """`from_layer` for a layer another process prepared."""
+        state = layer.processed_state
+        return cls.from_layer(
+            layer,
+            _hm.LayerConfig(**state["layer_config"]),
+            state["hadamard_block_size"],
+        )
 
     def __call__(
         self, x: torch.Tensor | QuantizedActivation, skip_bias_add: bool
@@ -380,3 +396,22 @@ class HummingLinearForward:
             **self.tensors,
         )
         return output.view(*orig_shape[:-1], output.size(-1))
+
+
+class HummingLinearKernelMixin:
+    """The parts all Humming linear kernels share."""
+
+    supports_pre_processed_weights = True
+
+    humming: HummingLinearForward
+
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        self.humming = HummingLinearForward.from_processed_layer(layer)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.humming(x, skip_bias_add=bias is None)

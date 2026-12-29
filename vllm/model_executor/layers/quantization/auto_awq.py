@@ -433,8 +433,10 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return isinstance(self.kernel, MarlinLinearKernel) and (
-            self.kernel.config.act_type in (torch.float16, torch.bfloat16)
+        return self.kernel is not None and (
+            self.kernel.supports_pre_processed_weights
+            or isinstance(self.kernel, MarlinLinearKernel)
+            and self.kernel.config.act_type in (torch.float16, torch.bfloat16)
         )
 
     def create_weights(
@@ -527,9 +529,10 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError(
-                    "Pre-processed AWQ/GPTQ weights require Marlin with "
-                    "FP16 or BF16 activations"
+                    "Pre-processed AWQ/GPTQ weights require Humming, or Marlin "
+                    "with FP16 or BF16 activations"
                 )
+            self.kernel.restore_pre_processed_weights(layer)
             return
         # AWQ checkpoints use a non-standard packing order and pack qweight
         # along the output dimension. Convert to the standard format
@@ -568,6 +571,9 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
             may_have_zp=self.quant_config.zero_point,
             may_have_bias=True,
             allow_tile_padding=True,
+        )
+        self.supports_pre_processed_weights = (
+            self.wna16_moe_backend == WNA16MoEBackend.HUMMING
         )
 
     def create_weights(
@@ -667,6 +673,9 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_qzeros, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if is_weights_pre_processed():
+            self._setup_kernel(layer)
+            return
         converted = convert_to_wna16_moe_kernel_format(
             backend=self.wna16_moe_backend,
             layer=layer,

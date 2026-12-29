@@ -36,7 +36,7 @@ from vllm.model_executor.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
-from vllm.preload.utils import is_draft_model_cacheable
+from vllm.preload.utils import import_model_attrs, is_draft_model_cacheable
 from vllm.tracing import instrument
 from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -529,10 +529,9 @@ def build_model_from_processed_weights(
             )
         check_ipc_quant_support(model)
         _register_processed_tensors(model, tensors, manifest, aliases)
-        # Flags that load_weights would have set (e.g. EAGLE ownership of
+        # State that loading would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
-        for name, value in attrs.items():
-            setattr(model, name, value)
+        import_model_attrs(model, attrs)
         with weights_already_processed():
             process_weights_after_loading(model, model_config, target_device)
         _materialize_remaining_meta_tensors(model, resolved_device)
