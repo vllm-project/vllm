@@ -3512,6 +3512,14 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends, out, positions[:, :1], 2**31)
 
 
+def _skip_unordered_gfx950_decode(top_k: int) -> None:
+    """On gfx950, unit-stride decode with k = 512 runs the topK512 kernel, which
+    keeps the sorting path and is not index-ordered (nor is the k = 1024 split
+    kernel for 64 < rows <= 256, which these tests do not reach)."""
+    if top_k == 512 and _on_gfx950():
+        pytest.skip("gfx950's k = 512 decode kernel is not index-ordered")
+
+
 def _canonical_topk_reference(
     logits: torch.Tensor,
     row_ends: torch.Tensor,
@@ -3548,7 +3556,9 @@ def _canonical_topk_reference(
     return ref
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize(
     "num_rows,num_cols,top_k",
     [
@@ -3600,7 +3610,9 @@ def test_top_k_per_row_prefill_canonical_and_repeatable(
         assert torch.equal(run(), first)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048), (262144, 2048)])
 @pytest.mark.parametrize("ties", [False, True])
 @torch.inference_mode()
@@ -3608,6 +3620,7 @@ def test_top_k_per_row_decode_canonical_and_repeatable(
     num_cols: int, top_k: int, ties: bool
 ) -> None:
     """Same contract for decode rows, including the split path (>= 200K)."""
+    _skip_unordered_gfx950_decode(top_k)
     set_random_seed(0)
     batch_size = 32
     logits = torch.randn(batch_size, num_cols, device="cuda", dtype=torch.float32)
@@ -3639,7 +3652,9 @@ def test_top_k_per_row_decode_canonical_and_repeatable(
         assert torch.equal(run(), first)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize(
     "num_rows,num_cols,top_k",
     [(64, 4096, 512), (16, 32768, 2048), (13000, 4096, 2048)],
@@ -3694,7 +3709,9 @@ def test_top_k_per_row_prefill_canonical_layouts(
         assert torch.equal(run(), first)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048), (262144, 2048)])
 @torch.inference_mode()
 def test_top_k_per_row_decode_canonical_strided(num_cols: int, top_k: int) -> None:
@@ -3778,7 +3795,9 @@ def _special_value_rows(num_cols: int, top_k: int) -> torch.Tensor:
     return rows
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize(
     "kernel,num_cols,top_k",
     [
@@ -3795,6 +3814,8 @@ def test_top_k_per_row_nan_and_special_values(
 ) -> None:
     """NaNs of either sign and payload rank as the largest values and tie with
     each other (lowest index first), as in torch.sort; every slot is filled."""
+    if kernel == "decode":
+        _skip_unordered_gfx950_decode(top_k)
     logits = _special_value_rows(num_cols, top_k)
     if kernel == "prefill_radix":
         set_random_seed(0)
@@ -3831,7 +3852,9 @@ def test_top_k_per_row_nan_and_special_values(
         assert torch.equal(run(), first)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize("kernel", ["prefill", "decode"])
 @pytest.mark.parametrize("nan_bits", [0x7FC00000, -0x400000])  # +NaN, sign-set NaN
 @torch.inference_mode()
@@ -3850,7 +3873,9 @@ def test_top_k_per_row_nan_short_row(kernel: str, nan_bits: int) -> None:
     assert out.tolist() == [[0, 1]]
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
 @pytest.mark.parametrize("top_k", [1024, 2048, 4096])
 @torch.inference_mode()
 def test_top_k_per_row_decode_split_special_values(top_k: int) -> None:

@@ -825,7 +825,12 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
   __shared__ int smemFoundTopKValues[1];
 
   // Rows, split chunks and the merge emit their selection in index order
-  // (see emitOrdered): no atomic output slots, no sort of the output.
+  // (see emitOrdered): no atomic output slots, no sort of the output. The
+  // ROCm gfx950 decode kernels keep the sorting path (deviceLengthAware or
+  // useTopK512Optimization): topKPerRowDecode512DeviceLengthAware for k = 512
+  // and topKPerRowDecodeDeviceLengthAware for split decode with k = 1024 and
+  // 64 < rows <= 256. They return a top-k, but not in index order, and which
+  // columns tied with the k-th logit are taken can vary from call to call.
   constexpr bool deterministic = !deviceLengthAware && !useTopK512Optimization;
   // Deterministic mode: elements above the threshold bin, the k-th key and
   // the number of elements tied with it that are taken.
@@ -1404,6 +1409,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
   int seqLensIs2D = seqLens.numel() == numRows ? 1 : 0;
 
 #ifdef USE_ROCM
+  // Not index-ordered (see deterministic in topKPerRowJob).
   if (useGfx950TopK512(topK, stride1, numRows, numColumns)) {
     launchGfx950TopK512(logits, seqLens, indices, numRows, stride0, next_n,
                         seqLensIs2D, stream);
@@ -1444,6 +1450,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
         topK == 1024 && numRows > 64 && numRows <= 256 &&
         std::strncmp(get_device_prop()->gcnArchName, "gfx950", 6) == 0;
     if (useGfx950DeviceLengthAwareTopK1024) {
+      // Not index-ordered (see deterministic in topKPerRowJob).
       // Keep three blocks for short FULL-graph replays, but let each row use
       // two blocks once its live device length reaches the long-context
       // crossover. The grid and workspace shapes remain capture-stable.
