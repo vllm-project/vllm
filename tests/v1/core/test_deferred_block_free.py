@@ -746,6 +746,10 @@ def test_reset_prefix_cache_without_preempt_deferred_frees():
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert manager.get_num_free_blocks() == num_free_initially
+    assert all(
+        info.block_hash is None
+        for info in manager.iter_free_block_hashes(num_free_initially)
+    )
 
 
 def test_reset_prefix_cache_still_fails_with_remote_kv_and_deferred_frees():

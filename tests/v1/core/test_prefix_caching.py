@@ -4545,28 +4545,90 @@ def test_evict_blocks_removes_invalid_duplicates_from_index():
 
 def test_block_pool_reset_prefix_cache_multi_pool_deferred_blocks():
     """BlockPool.reset_prefix_cache counts only deferred blocks belonging to
-    that pool and rejects blocks that still have an active reference outside
-    deferred_blocks.
+    that pool, requires exact ref_cnt coverage, ignores pool-less blocks, and
+    clears hashes on fenced blocks so they drain as uncached.
     """
     pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     pool_b = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    req = make_request("r", list(range(16)), 16, sha256)
     (blk_a,) = pool_a.get_new_blocks(1)
     (blk_b,) = pool_b.get_new_blocks(1)
+    pool_a.cache_full_blocks(req, [blk_a], 0, 1, 16, 0)
+    pool_b.cache_full_blocks(req, [blk_b], 0, 1, 16, 0)
+    assert blk_a.block_hash is not None
+    assert blk_b.block_hash is not None
 
     # Extra active ref on blk_a not covered by deferred_blocks must fail pool_a.
+    # Foreign-pool blocks, pool-less synthetic blocks, unallocated free blocks
+    # (ref_cnt=0), and over-counted duplicates must not satisfy the check.
     pool_a.touch([blk_a])
-    assert pool_a.reset_prefix_cache([blk_a, blk_b]) is False
-    assert pool_b.reset_prefix_cache([blk_a, blk_b]) is True
+    free_blk_a = pool_a.blocks[2]
+    assert free_blk_a.ref_cnt == 0
+    synthetic_blk = KVCacheBlock(block_id=99)
+    assert pool_a.reset_prefix_cache([blk_a, blk_b, free_blk_a, synthetic_blk]) is False
+    assert pool_a.reset_prefix_cache([blk_a, blk_a, blk_a]) is False
+    assert pool_b.reset_prefix_cache([blk_a, blk_b, synthetic_blk]) is True
     assert blk_b.ref_cnt == 1
+    assert blk_b.block_hash is None
 
     # Passing both refs for blk_a accounts for all refs on pool_a.
-    assert pool_a.reset_prefix_cache([blk_a, blk_a, blk_b]) is True
+    assert pool_a.reset_prefix_cache([blk_a, blk_a, blk_b, synthetic_blk]) is True
     assert blk_a.ref_cnt == 2
+    assert blk_a.block_hash is None
 
     pool_a.free_blocks([blk_a, blk_a])
     pool_b.free_blocks([blk_b])
     assert pool_a.get_num_free_blocks() == 3
     assert pool_b.get_num_free_blocks() == 3
+    assert pool_a.get_num_uncached_free_blocks(4) == 3
+    assert pool_b.get_num_uncached_free_blocks(4) == 3
+
+
+def test_hisparse_reset_prefix_cache_atomic_across_pools():
+    """KVCacheCoordinator.reset_prefix_cache must not partially clear one pool
+    or emit AllBlocksCleared when another pool still has uncovered active refs.
+    """
+    manager = make_kv_cache_manager(
+        make_hisparse_kv_cache_config(32, 16),
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        enable_kv_cache_events=True,
+    )
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    req = make_request("r", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, req, num_new_tokens=len(tokens)) is not None
+    _publish_hisparse_pages(manager)
+    manager.take_events()
+
+    deferred = manager.coordinator.pop_blocks_for_free(req)
+    host_pool = manager.coordinator.single_type_managers[0].block_pool
+    gpu_pool = manager.block_pool
+    hisparse_coord = get_hisparse_coordinator(manager)
+
+    host_cache_before = len(host_pool.cached_block_hash_to_block)
+    gpu_cache_before = len(gpu_pool.cached_block_hash_to_block)
+    assert host_cache_before > 0 and gpu_cache_before > 0
+    assert hisparse_coord.gpu_copies
+
+    # Hold one extra host block outside deferred_blocks so host_pool cannot
+    # reset while gpu_pool's active refs are fully covered by deferred_blocks.
+    (extra_host_blk,) = host_pool.get_new_blocks(1)
+    assert manager.reset_prefix_cache(deferred) is False
+    assert len(host_pool.cached_block_hash_to_block) == host_cache_before
+    assert len(gpu_pool.cached_block_hash_to_block) == gpu_cache_before
+    assert hisparse_coord.gpu_copies
+    assert manager.take_events() == []
+
+    # Releasing the extra host ref allows both pools to reset cleanly.
+    host_pool.free_blocks([extra_host_blk])
+    assert manager.reset_prefix_cache(deferred) is True
+    assert not host_pool.cached_block_hash_to_block
+    assert not gpu_pool.cached_block_hash_to_block
+    assert not hisparse_coord.gpu_copies
+    assert any(isinstance(e, AllBlocksCleared) for e in manager.take_events())
+
+    gpu_pool.free_blocks(deferred)
 
 
 def test_maybe_evict_cached_block():
