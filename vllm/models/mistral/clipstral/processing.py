@@ -25,7 +25,7 @@ from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
 IMAGE_MEAN: tuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073)
 IMAGE_STD: tuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711)
-DEVICE_NORM_SCALE = 128
+DEVICE_NORM_SCALE = 64
 
 DEFAULT_PATCH_SIZE = 14
 DEFAULT_SPATIAL_MERGE_SIZE = 2
@@ -105,23 +105,24 @@ def _resize_chw_tensor(
     new_w: int,
     use_cv2_resize: bool,
 ) -> torch.Tensor:
-    """Resize a `(3, H, W)` tensor using cv2 INTER_AREA or bicubic."""
+    """Resize a float32 `(3, H, W)` tensor using cv2 INTER_AREA or bicubic."""
     if use_cv2_resize:
         import cv2
 
         np_img = img.permute(1, 2, 0).numpy()
         np_img = cv2.resize(np_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
         return torch.from_numpy(np_img).permute(2, 0, 1).contiguous()
-    out = F.interpolate(
-        img.unsqueeze(0).float(),
-        size=(new_h, new_w),
-        mode="bicubic",
-        align_corners=False,
-        antialias=True,
-    ).squeeze(0)
-    if img.dtype == torch.uint8:
-        out = out.round_().clamp_(0, 255).to(torch.uint8)
-    return out.contiguous()
+    return (
+        F.interpolate(
+            img.unsqueeze(0),
+            size=(new_h, new_w),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        )
+        .squeeze(0)
+        .contiguous()
+    )
 
 
 def _center_crop_chw(img: torch.Tensor, crop_h: int, crop_w: int) -> torch.Tensor:
@@ -154,7 +155,7 @@ def transform_image(
     if do_rescale and img.dtype == torch.uint8:
         img = img.float().div_(255.0)
     elif not do_rescale and img.dtype != torch.uint8:
-        img = img.mul(255.0).round_().clamp_(0, 255)
+        img = img.mul(255.0).clamp_(0, 255)
     elif not do_rescale:
         img = img.float()
     _, h, w = img.shape
@@ -177,12 +178,7 @@ def transform_image(
 
     if not do_normalize:
         if not do_rescale:
-            return (
-                img.mul_(DEVICE_NORM_SCALE)
-                .round_()
-                .clamp_(0, 255 * DEVICE_NORM_SCALE)
-                .to(torch.int16)
-            )
+            return img.mul_(DEVICE_NORM_SCALE).round_().to(torch.int16)
         return img
     mean = torch.tensor(IMAGE_MEAN).view(3, 1, 1)
     std = torch.tensor(IMAGE_STD).view(3, 1, 1)

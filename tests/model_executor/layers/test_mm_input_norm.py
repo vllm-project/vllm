@@ -217,10 +217,11 @@ class TestFusedMMInputNormDtypes:
     @pytest.mark.parametrize("layout", ["pcl", "bchw"])
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
     def test_int16_input(self, layout: InputLayout, out_dtype: torch.dtype):
-        scale = 128
+        set_random_seed(0)
+        scale = 64
         shape = (32, 3 * 16) if layout == "pcl" else (4, 3, 8, 16)
         pixel_values = torch.randint(
-            0, 255 * scale + 1, shape, dtype=torch.int16, device=_DEVICE
+            -100 * scale, 355 * scale + 1, shape, dtype=torch.int16, device=_DEVICE
         )
         _check_against_reference(
             pixel_values,

@@ -58,7 +58,7 @@ with:
     weight[c] = rescale_factor / image_std[c]
     bias[c]   = -image_mean[c] / image_std[c]
 
-The kernel accepts `uint8`, `int16`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Clipstral instead resizes in float32 and transports Q8.7 fixed-point `int16` pixels (scaled by 128) to preserve fractional resize values. Compute is always done in fp32 inside the kernel.
+The kernel accepts `uint8`, `int16`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Clipstral instead resizes in float32 and transports signed Q9.6 fixed-point `int16` pixels (scaled by 64) to preserve fractional resize values and bicubic overshoot. Compute is always done in fp32 inside the kernel.
 
 #### Optimized Data Path
 
