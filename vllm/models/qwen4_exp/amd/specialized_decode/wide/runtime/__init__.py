@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8-Flash-Next specialized decode at TP1 on MI355X and MI350P, enabled by
-`--monokernel` (`KernelConfig.monokernel`). The kernels are also built for TP2
-(`L.TPS`), which is refused at startup (`SERVED_TPS`).
+"""Qwen3.8-Flash-Next specialized decode (`--monokernel`) at TP1 on MI355X and
+MI350P. The kernels also build for TP2 (`L.TPS`), which is refused (`SERVED_TPS`).
 
-`specialized_decode_config` runs in the model's `__init__`, before the
-weights load. It returns None for the stock decode, and raises with every
-reason from `unsupported` when `--monokernel` is set for a deployment the
-kernels cannot serve (default-deny). Checks that need the loaded model run when
-the executor is built (`decode.SpecializedDecode`), those that need the GDN
-states at every KV cache bind (`decode.SpecializedDecode.bind_caches`)."""
+`specialized_decode_config` runs before the weights load and raises with every
+reason from `unsupported`. What needs the loaded model is checked in
+`decode.SpecializedDecode`, what needs the GDN states in its `bind_caches`."""
 
 from dataclasses import dataclass
 
@@ -134,14 +130,8 @@ def unsupported(vllm_config) -> list[str]:
         (vllm_config.weight_transfer_config is not None, "weight updates"),
         # the GDN phase runs plain decode rows, one token a request
         (vllm_config.speculative_config is not None, "speculative decoding"),
-        # The GDN phase reads and writes one state slot a request in place, the
-        # slot `non_spec_state_indices_tensor` names. With GDN prefix caching that
-        # is the slot of the request's current block: the GDN builder fills the
-        # captured index buffer from `mamba_aligned_state_indices`, and the model
-        # state copies every state to the new block's slot before the forward when
-        # a request crosses a block boundary, leaving the old slot as the cached
-        # prefix. A decode step then updates one slot in place, as without prefix
-        # caching, so prefix caching needs no refusal here.
+        # GDN prefix caching needs no refusal: vLLM copies the state to a new block's
+        # slot before the forward, and a step updates that one slot in place.
         (cc.use_replayssm, "ReplaySSM"),
         (
             MambaStateDtypeCalculator.gated_delta_net_state_dtype(

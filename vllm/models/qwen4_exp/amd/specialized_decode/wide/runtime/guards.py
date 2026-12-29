@@ -249,13 +249,10 @@ def cache_reasons(model, tp: int) -> list[str]:
 
 
 class FailStop:
-    """Stops every TP rank at the same step once any of them gave up an in-kernel
-    wait (its health word FAILED, `wide.abi`). Each step queues a D2H copy of
-    this rank's word and keeps the newest copy that has landed, without blocking;
-    every CHECK_EVERY steps the ranks agree on those over the TP CPU group and all
-    raise together. A rank that raised alone would leave the others in the next
-    collective for ever. A failure is seen within about CHECK_EVERY steps; the
-    error names the waits this rank's CTAs gave up on (`wide.abi` records)."""
+    """Stops every TP rank at the same step once an in-kernel wait gave up on any.
+    Each step queues a copy of this rank's FAILED word without blocking; every
+    CHECK_EVERY steps the ranks agree on the newest ones and raise together, since a
+    rank that raised alone would leave the others in the next collective."""
 
     CHECK_EVERY = 16
 

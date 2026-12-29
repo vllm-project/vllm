@@ -1,33 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Batch-tiled GEMMs on the bf16 matrix unit.
+"""Batch-tiled GEMMs on the bf16 matrix unit: `C[token, row] = sum_k X[token, k] *
+W[row, k]`, a CTA 64 x `mtiles` weight rows over a slice of K and every row of the
+step.
 
-A CTA computes `C[token, row] = sum_k X[token, k] * W[row, k]` for 64 x
-`mtiles` weight rows (16-row tiles, one a wave per `mtiles` step) over a
-slice of K and every row of the step. Activations stream through LDS in
-`CHUNK`-wide K steps shared by the four waves, double buffered; weights go
-from global memory straight to the A operand registers, `DEPTH` chunks
-ahead. The step's rows are the N dimension of `v_mfma_f32_16x16x32_bf16`:
-`ceil(S / 16)` token tiles reuse each weight load, and the staged
-activations never grow past two chunks. Up to `RESIDENT_MAX` rows a unit
-instead stages its whole K slice of the real rows once and keeps every
-chunk's weights in flight, with no barrier per chunk (`Gemm._resident`);
-its first weights may be issued before the phase's grid wait (`pending`,
-`issue_unit`), and a 16-row tile may share its K slice among the four
-waves (`SplitK(kwaves=True)`, `Gemm.run_kwaves`).
+Activations stream through LDS in `CHUNK`-wide K steps, double buffered; weights go
+straight to registers, `DEPTH` chunks ahead, and all `ceil(S / 16)` token tiles reuse
+them. Up to `RESIDENT_MAX` rows a unit stages its whole K slice once, with no barrier
+a chunk (`Gemm._resident`). `SplitK` cuts a GEMM too narrow for the grid along K; its
+f32 partials are summed in split order (`fold`, or a later phase).
 
-The MFMA operand ABI (explicit, it is the instruction's): lane `l` of a wave
-holds weight row `l % 16` and, for K slice `m` (0..3) of a chunk, the 8
-K elements at `koff(m, l // 16)`; its accumulator of token tile `t` holds
-rows `4 (l // 16) + e` (e = 0..3) of token `16 t + l % 16`. A weight
-source picks `koff` so a lane's loads are contiguous in its format: bf16
-rows take `32 m + 8 g` (a load instruction's four lanes of a row read 64
-contiguous bytes), MXFP4 rows `32 g + 8 m` (a lane's one 16-byte load is
-its 32 K values). The B operand is read from LDS at the same `koff`.
-
-A split-K plan (`SplitK`) cuts a GEMM too narrow to fill the grid along K;
-its partials `[split, token, row]` (f32) are summed in split order by a
-later phase or by the row group's last arriving unit (`fold`).
+Operands of `v_mfma_f32_16x16x32_bf16`: lane `l` holds weight row `l % 16` and, for K
+slice `m` of a chunk, the 8 elements at `koff(m, l // 16)`; its accumulator of token
+tile `t` holds rows `4 (l // 16) + e` (e = 0..3) of token `16 t + l % 16`. `koff`
+makes a lane's weight loads contiguous: `32 m + 8 g` for bf16, `32 g + 8 m` for MXFP4.
 """
 
 from __future__ import annotations
@@ -66,10 +52,9 @@ XSTRIDE = CHUNK // 2 + 4  # LDS row stride in i32 words: 16 pad bytes stagger th
 DEPTH = 2  # chunks of loads in flight (2 beat 1 and 3 at 128 rows)
 UNROLL = 4  # K chunks up to which the chunk loop is unrolled
 RESIDENT_MAX = 16  # widths whose GEMM units stage their whole K slice once
-# widths past RESIDENT_MAX up to which a phase's weights are loaded in an
-# earlier phase (``Gemm.preload``): wider, the held registers and the drain of
-# the loads at that phase's barrier cost more than the preload hides (measured
-# at 128 rows)
+# up to this width a phase's weights are loaded in an earlier phase
+# (``Gemm.preload``): wider, holding and draining them costs more than it hides
+# (measured at 128 rows)
 PRELOAD_ROWS = 96
 
 
@@ -623,12 +608,9 @@ def issue_unit(bid, tid, weights, plan):
 
 
 def unit_preload(gemm, weights, plan, bid):
-    """Past `RESIDENT_MAX`, the weight loads of `run`'s first chunks
-    (`Gemm.preload`) of CTA `bid`'s unit of `plan`, for
-    `gemm_units(pending=...)`: issued in an earlier phase (weights do not
-    depend on it), so they land while the grid waits. They are the CTA's first
-    unit's (`gemm_units` runs its others without); a CTA without one issues no
-    request."""
+    """Past `RESIDENT_MAX`, the loads of the first weight chunks of CTA `bid`'s first
+    unit, for `gemm_units(pending=...)`: issued in an earlier phase, they land while the
+    grid waits. A CTA without a unit issues none."""
     live = bid < i32(plan.units)
     _, split, _, rows = unit_rows(plan, live.select(bid, i32(0)), gemm.tid)
     return gemm.preload(weights, rows, split * i32(plan.per), plan.per, live)
@@ -648,12 +630,10 @@ def _gemm_unit(gemm, source, weights, plan, epilogue, after, unit, pending):
 def gemm_units(
     bid, workers, gemm, source, weights, plan, epilogue, after=None, pending=None
 ):
-    """Run every unit of `plan` over the grid: CTA `bid` takes units
-    `bid, bid + workers, ...`. `epilogue(unit, split, first_row, lane, acc)`
-    finishes a weight tile's accumulators; `after(group, split)`, when given,
-    runs once a unit behind all waves' epilogues (CTA-uniform). `pending`:
-    the first unit's weights, `issue_unit`'s at the resident widths,
-    `unit_preload`'s at the others."""
+    """Run `plan` over the grid: CTA `bid` takes units `bid, bid + workers, ...`.
+    `epilogue(unit, split, first_row, lane, acc)` finishes a weight tile;
+    `after(group, split)` runs once a unit behind all waves' epilogues. `pending`: the
+    first unit's weights (`issue_unit` or `unit_preload`)."""
     start = bid
     if const_expr(pending is not None):
         if bid < i32(plan.units):
@@ -703,15 +683,11 @@ def sum_partials4(part, plan, tokens: int, token, row):
 
 
 def fold(g, gemm, plan, part, counter0, finish, done=None, other=None, begin=None):
-    """Split-K units whose row group's last arriving unit sums the group's
-    partials and finishes them: `finish(group, first_row, lane, acc)` with the
-    summed accumulators of each weight tile, in the epilogue's layout, then
-    `done(group)` (CTA-uniform, when given). `begin(group, first_row,
-    lane)` (when given) runs on the last arriver before each tile's partial
-    loads, to issue loads `finish` needs alongside them. With two splits,
-    `other(group)` (CTA-uniform, when given) runs on the group's first
-    arriver instead. Returns the (epilogue, after) pair of `gemm_units`;
-    `counter0` is the first of the plan's `groups` fold counters."""
+    """The (epilogue, after) of `gemm_units` for split-K units: a row group's last
+    arriving unit sums the partials and calls `finish(group, first_row, lane, acc)` a
+    weight tile, then `done(group)`. `begin(group, first_row, lane)` runs before each
+    tile's partial loads. With two splits, `other(group)` runs on the first arriver.
+    `counter0`: the first of the plan's `groups` fold counters."""
     assert other is None or plan.splits == 2, plan.splits
     epilogue = partial_epilogue(gemm, plan, part)
 

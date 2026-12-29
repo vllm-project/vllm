@@ -1,25 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The sparse MoE block (`Qwen4ExpSparseMoeBlock` with the shared expert
-fused as routed expert `EXPERTS`) as grid phases: an expert-major W4A4
-MoE whose units stream one expert's weights each.
+"""The sparse MoE block (`Qwen4ExpSparseMoeBlock`, the shared expert fused as routed
+expert `EXPERTS`), expert-major: a unit streams one expert's weights.
 
 - `router`: `logits = x @ [W_gate; w_shared_gate].T` (bf16) in K slices.
-- `route`: a wave a row sums the slices in order and rounds to bf16 (the
-  stock GEMM's output), takes the top-k (renormalized softmax weights) and
-  the shared expert's `sigmoid` weight, into `route` (`[rows, SLOTS]`
-  expert ids, then the weights' f32 bits); the other threads quantize `x`
-  to MXFP4 (`x4` codes, `x4s` scale codes), AITER's activation scaling.
-- `experts`: every CTA builds the same (expert, <= 16 tokens) unit list
-  (a counting sort of the `rows * SLOTS` assignments in LDS); a CTA runs a
-  whole unit: the tokens' `x4` rows into LDS, gate/up on the scaled fp4
-  MFMA, `silu(gate) * up` requantized to MXFP4 in LDS, down, and one f32
-  partial a (row, slot) to `part`. The experts are vLLM's tensors in place
-  (`AITER_MXFP4_MXFP4`: `shuffle_weight(16, 16)` codes, `e8m0_shuffle`
-  scales; each of gate and up padded from `ri` to `rip` rows, the down
-  projection's K likewise); the padded rows are skipped.
-- `combine`: a wave a TP exchange line, `y = sum_j w_j part_j` in slot
-  order, rounded to bf16 and pushed to every rank.
+- `route`: a wave a row takes the top-k and the shared expert's sigmoid weight into
+  `route` (`SLOTS` expert ids, then the weights' f32 bits); the other threads
+  quantize `x` to MXFP4 with AITER's activation scaling.
+- `experts`: every CTA builds the same list of (expert, <= 16 tokens) units and runs
+  its own: gate/up, `silu(gate) * up` requantized, down, one f32 partial a (row,
+  slot). The weights are vLLM's tensors in place (AITER's shuffled MXFP4 layout);
+  their padding, rows `ri .. rip`, is skipped.
+- `combine`: `y = sum_j w_j part_j` in slot order, rounded to bf16, to every rank.
 """
 
 from __future__ import annotations
@@ -415,10 +407,8 @@ def unit_slot(bid):
     return (i // XCD_RUN) * (XCDS * XCD_RUN) + (bid % XCDS) * XCD_RUN + i % XCD_RUN
 
 
-# A half piece: half the intermediate rows of a unit (gate, up and the down
-# projection's K), `Shape.half_tiles` 16-row tiles of each of gate and up over
-# the waves, the first `half_tiles % WAVES` one more: (first, count) = (0, 3),
-# (3, 3), (6, 2), (8, 2) at TP2, (5 * wave, 5) at TP1.
+# A half piece: half of a unit's intermediate rows, `Shape.half_tiles` 16-row tiles
+# of each of gate and up, shared over the waves (5 a wave at TP1).
 
 
 def pieces(n):
@@ -562,10 +552,8 @@ def unit(
             for proj in range_constexpr(2):
                 for pair in range_constexpr(s.up_tiles // 2 + 1):
                     if const_expr(s.up_tiles % 2 == 0):
-                        # an even first tile leaves the wave's last pair
-                        # unused; unclamped, the last wave's would read past
-                        # the projection: the next expert's scales, or past
-                        # the scale tensor's end after the last expert
+                        # clamped: an even first tile leaves the wave's last pair
+                        # unused, and the last wave's would read past the projection
                         tp = fx.min(base_tile // 2 + pair, i32(rip_tiles // 2 - 1))
                         tp = tp + proj * (rip_tiles // 2)
                     else:
@@ -772,26 +760,17 @@ def combine(g, xch, route_buf, part, part2, flags, rows: int):
 # the small-batch path (rows <= SMALL_MAX)
 # --------------------------------------------------------------------------
 #
-# A step of a few rows routes ~10 experts a row onto 256 CUs: whole units leave
-# most CUs idle while each streams a whole expert. Here the work is cut by
-# weight bytes instead, over three phases:
+# A few rows route to too few experts to fill the grid with whole units, so the work
+# is cut by weight bytes:
 #
-# - ``router``: whole bf16 logits, a CTA two or three gate rows over all of K
-#   (no split-K partials to fold or sum).
-# - ``route+experts_up``: every CTA routes every row itself from the logits
-#   (no route phase) and builds the unit schedule (the shared expert is one
-#   more unit); pieces (unit, 32 intermediate rows) run over the grid: the
-#   unit's token rows of ``x`` quantized to MXFP4 in LDS, a wave a 16-row gate
-#   or up tile over all of K (every load issued up front), ``silu(gate) * up``
-#   requantized to the tokens' MXFP4 activation rows ``act4``.
-# - ``experts_down+allreduce``: CTA ``t`` owns output rows ``16 t ..`` of
-#   every unit's down projection (its waves split the units), the (row, slot)
-#   results summed in slot order with the routing weights to ``y``; the last
-#   of a line group's four owners pushes its exchange lines.
+# - ``router``: whole logits, a few gate rows a CTA.
+# - ``route+experts_up``: every CTA routes every row itself and builds the unit
+#   schedule; a piece is 32 intermediate rows of a unit.
+# - ``experts_down+allreduce``: a CTA owns 16 output rows of every unit, and a line
+#   group's last owner pushes its lines.
 #
-# The arithmetic is the whole unit's: the same router sums, top-k, MXFP4
-# quantization and MFMA K order, so a row's result matches the expert-major
-# path's unsplit units.
+# Sums, top-k, quantization and K order are the whole unit's, so a row's result
+# matches the expert-major path's.
 
 SMALL_MAX = 12  # widest step the small-batch path runs (16: mixed, measured)
 # the router barrier runs ``stage_rows`` in its wait (``mlp``), and the layer
@@ -866,12 +845,10 @@ ROUTER_STRIDE = (
 
 
 def small_work(s: Shape) -> dict[str, int]:
-    """Word offsets in the small path's LDS work area, aliased by phase: every
-    row's e2m1 codes `x` and scale codes `xs` (written in the router phase,
-    read in the gate/up phase); the router's staged gate rows `rw`, rows of
-    `x` `rx` and wave sums `red`, then a piece's f32 gate | up
-    `panel`; every assignment's act4 | act4s rows `acts` and the down
-    results `contrib`. `words`: its size."""
+    """Word offsets in the small path's LDS work area, aliased by phase. `x`, `xs`:
+    every row's e2m1 and scale codes; `rw`, `rx`, `red`: the router's gate rows, rows of
+    `x` and wave sums; `panel`: a piece's gate | up; `acts`: the act4 | act4s rows;
+    `contrib`: the down results."""
     A = s.assignments
     acts = -(-A * (s.ri // 8 + s.agroups) // 4) * 4
     x4 = s.rows * (HIDDEN // 8) + s.rows * XGROUPS
@@ -924,12 +901,10 @@ def lds_struct(s: Shape):
 
 
 def mlp(g, s: Shape, gemm, ml, x, w: Weights, b: Bufs, xch, end_phase, pre=None):
-    """The MoE of `x` ([rows, HIDDEN] bf16) into exchange `xch`, with
-    `end_phase(between=None)` after each phase but the last (the phase's grid
-    barrier, `between()` run in its wait, as `grid_sync`'s: on the small path
-    the router's quantizes `x` there, `stage_rows`). `ml`: the `lds_struct`
-    view; `pre`: the router's weights in flight, on the small path `prefetch`'s
-    (issued here if None), else the CTA's `tiled.unit_preload` of
+    """The MoE of `x` ([rows, HIDDEN] bf16) into exchange `xch`.
+    `end_phase(between=None)` ends each phase but the last (`grid_sync`). `ml`: the
+    `lds_struct` view; `pre`: the router's weights in flight, `prefetch`'s on the
+    small path (issued here if None), else `tiled.unit_preload`'s of
     `router_weights` (or None)."""
     if const_expr(small(s.rows)):
         work = {k: ml.work.ptr + v for k, v in small_work(s).items() if k != "words"}
@@ -1022,12 +997,9 @@ def prefetch(g, s: Shape, w: Weights):
 
 @traced
 def router_gemv(g, lds, wl, x, part, rows: int):
-    """The router logits whole: CTA `c` the gate rows `c, c + BLOCKS, ..`
-    (`wl`: `prefetch`'s loads) and every row of `x`, staged in LDS by
-    whole 16-byte loads; the rows the A operand of one 16 x 16 MFMA tile, the
-    tokens its columns, wave `w` K quarter `w`; the quarters summed in wave
-    order and rounded to bf16 into `part[token * padded + e]` (`route`'s
-    logits)."""
+    """The router logits without split-K partials: CTA `c` takes gate rows `c, c +
+    BLOCKS, ..` (`wl`: `prefetch`'s loads) and every row of `x`, wave `w` K quarter `w`.
+    The quarters are summed in wave order and rounded to `part[token * padded + e]`."""
     plan = router_plan()
     lane, wave = g.lane, g.wave
     chunks = HIDDEN // 8  # 16-byte pieces of a bf16 row
@@ -1421,12 +1393,9 @@ def small_up(g, s, lds, x, w, b, sc):
 
 @traced
 def small_down(g, s, lds, w, b, sc, xch):
-    """CTA `t` < OWNERS, with the route and schedule it built in LDS in the
-    previous phase: output rows `16 t ..` of every unit into LDS by
-    (row, slot), their slot-order sum
-    with the routing weights to `y`; the line group's last owner pushes its
-    lines. The first units' down weights depend only on the schedule: they
-    are issued with the activation rows' loads (`stage_acts`)."""
+    """CTA `t` < OWNERS: output rows `16 t ..` of every unit, summed in slot order with
+    the routing weights to `y`; a line group's last owner pushes its lines. The first
+    units' down weights are issued with the activation rows' loads (`stage_acts`)."""
     A = s.assignments
     assert A <= THREADS, "a thread an assignment"
     tile = g.bid
@@ -1437,10 +1406,9 @@ def small_down(g, s, lds, w, b, sc, xch):
         if const_expr(OWNERS <= BLOCKS):
             _own_arrive(g, xch, sc, tile, s.rows)
     if const_expr(OWNERS > BLOCKS):
-        # on fewer CTAs than owners a CTA owns tiles `bid, bid + BLOCKS, ..`,
-        # on the activation rows it staged for its first; every tile's sums
-        # are stored before its first arrival (arriving between tiles broke
-        # the later tiles' sums)
+        # on fewer CTAs than owners a CTA owns tiles `bid, bid + BLOCKS, ..`. Store
+        # every tile's sums before the first arrival: arriving between tiles broke
+        # the later tiles' sums
         for tile in range(g.bid + BLOCKS, OWNERS, BLOCKS):
             fx.barrier()  # the previous tile's sums read `contrib`
             _own_tile(g, s, lds, w, sc, tile, down_issue(g, s, lds, w, tile))

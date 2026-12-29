@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Device primitives of the wide kernels: global accesses through buffer
-descriptors with explicit cache policies, LDS vectors, wave reductions,
-activations, bf16 packing and the clock.
+"""Device primitives of the wide kernels.
 
-Kernels take raw `Int64` byte addresses. A buffer descriptor's offset is 32
-bits, so a pool past 4 GiB (the GDN state) is addressed from a 64-bit base per
-slot. Offsets here count elements of the access's dtype.
+Kernels take raw `Int64` byte addresses; offsets count elements of the access's
+dtype. A buffer descriptor's offset is 32 bits, so a pool past 4 GiB (the GDN state)
+is addressed from a 64-bit base a slot.
 
-Cache policy (gfx950 `CPol`): data one CTA writes and another CTA reads in
-the same launch goes through `CM_DEV` (sc1) on both sides, past the per-XCD
-caches; peer data through `CM_SYS` (sc0 | sc1). Weights a launch reads once
-stream with `CM_NT`.
+Cache policy: data one CTA writes and another reads in the same launch uses `CM_DEV`
+on both sides, peer data `CM_SYS`, weights read once `CM_NT`.
 """
 
 from __future__ import annotations

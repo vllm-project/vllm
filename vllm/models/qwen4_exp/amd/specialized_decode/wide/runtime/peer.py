@@ -24,17 +24,11 @@ class _DeviceBytes:
 
 
 class PeerBuffer:
-    """One uncached buffer per rank, every rank holding every peer's address
-    (`addresses`, int64, indexed by TP rank). What lives where, and why no rank
-    overwrites a peer's unread data, is the model's layout's to say.
+    """One uncached buffer a rank, mapped by every peer (`addresses`: int64, by TP
+    rank). Never zeroed between steps: the kernels' tags carry the epoch.
 
-    `bytes` is the whole buffer: the kernels tag every pair with the step's
-    epoch, so it is never zeroed between steps.
-
-    The constructor is collective over `group` (the handle exchange, then an
-    agreement that every rank mapped every peer): every rank must reach it, so a
-    runner reaches it only after `tp_agree`. A failed mapping on any rank raises
-    `RuntimeError` on all of them.
+    The constructor is collective over `group`: call it only after `tp_agree`. A failed
+    mapping on any rank raises `RuntimeError` on all.
     """
 
     def __init__(
@@ -90,13 +84,9 @@ class PeerBuffer:
             self.local = 0
 
 
-# Decisions every TP rank must take alike.
-#
-# A mono kernel waits in-kernel on every peer rank, so a rank that turned mono off
-# alone -- or failed to build what the others launch -- leaves the others spinning
-# on the GPU for ever. Each such decision is a local verdict agreed on over the TP
-# group's CPU group before anything collective (peer handshake, launch) follows.
-#
+# A kernel waits on every peer rank, so a rank that ran vLLM's forward alone would
+# leave the others spinning. Every such decision is agreed on over the TP group's CPU
+# group first.
 
 
 def tp_agree(ok: bool, group) -> bool:

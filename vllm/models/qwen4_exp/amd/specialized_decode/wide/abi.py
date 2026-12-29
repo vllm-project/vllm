@@ -2,15 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The words the kernels and the host share outside the kernels' arguments.
 
-A rank's health words: word FAILED is set once any in-kernel wait of the rank
-gave up (sticky: its later waits exit at once, so a failed step runs to its
-end), then a record a CTA of the first wait it gave up on (`RECORD_FIELDS`;
-`decode_records` reads them back).
+Health words, one set a rank: FAILED, set once any in-kernel wait of the rank gave
+up (sticky, so the failed step runs to its end), then a record a CTA of the first
+wait it gave up on (`decode_records`).
 
-The output rank's flags: one int32 word a TP rank in the first PEER_HEAD bytes
-of rank 0's peer buffer. A rank whose wait gives up raises its word there and
-drains the store before it sets FAILED. `wide.runtime.guards.FailStop` reads
-them after every step.
+Flags, on the output rank: one int32 a TP rank in the first PEER_HEAD bytes of its
+peer buffer. A rank raises its flag, and drains that store, before it sets FAILED.
 """
 
 from typing import Any

@@ -1,19 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""T2 model/layer tests for Qwen3.8-Flash-Next specialized decode at TP1:
-
-- Two-sided decode accuracy across widths (1, 5, 16, 48): `SpecializedDecode`
-  and stock `Qwen4ExpForCausalLM.forward` against a pure-torch float64
-  reference on identical weights and caches, with execution proof (`epoch`
-  increment and `SpecializedDecode.run` call count).
-- Clean fallback at `Shard.MAX_TOKENS + 1` (65, or 129 on 128 CUs) and at an
-  uncaptured width (`M = 7`).
-- Weight-reload refusal (`model.load_weights([])` raises `RuntimeError`).
-- Padded `FULL_DECODE_ONLY` CUDA-graph capture & replay (`5 -> 8`, `45 -> 48`)
-  with `NULL_BLOCK_ID` / `-1` state-slot padding.
-- A late workgroup at TP1: with one workgroup's fold arrivals delayed, the step's
-  output is bit-identical to an undelayed step's, and no in-kernel wait gives up.
-"""
+"""Model-level tests of the Qwen3.8-Flash-Next specialized decode at TP1: a GDN,
+GDN, QSA model's steps, eager and as padded CUDA graphs, against vLLM's forward
+and a float64 reference on the same weights and caches."""
 
 import os
 from contextlib import contextmanager
@@ -724,12 +713,10 @@ def _ref_model_f64(
     return ref.bf((torch.sigmoid(gate) * xn).view(rows, L.HC, L.HIDDEN).sum(1) / L.HC)
 
 
-# A workgroup late at its fold arrivals. At 16 rows and fewer the GDN projection
-# and the GDN output run in one phase; while they shared fold counters and a
-# partial buffer, these (rows, workgroup) cases changed the output or left a wait
-# without its arrival, by grid. A wait that gives up spoils the following
-# launches, so its cases come last. All cases were found on MI350X, 128's with the
-# grid forced to 128. The delay must outlast the other workgroups' output units.
+# (rows, workgroup) cases by grid that changed the output, or left a wait without
+# its arrival, while the GDN projection and output shared fold counters. The last
+# ones made a wait give up, which spoils later launches. Found on MI350X (128: with
+# the grid forced). The delay must outlast the other workgroups' output units.
 LATE_US = 250
 # words of the health header no kernel uses: the late workgroup's fold arrivals,
 # and those after every other arrival of their fold

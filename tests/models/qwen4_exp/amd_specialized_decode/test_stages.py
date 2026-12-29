@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The wide decode's stages on MI355X against float64 references with the
-stock path's rounding points, at the shapes of Qwen3.8-Flash-Next, one GPU (the
-TP exchange with one rank): the batch-tiled GEMM on each weight format, the
-gated residual (stats, mix, combine), the gated delta net (input projection +
-conv, recurrence + gated norm, out_proj into the exchange) and
-the MoE (router, routing, AITER-layout experts in place, combine).
+"""The wide decode's stages on one GPU against float64 references with the stock
+path's rounding points, at the shapes of Qwen3.8-Flash-Next, and the checks that
+refuse a deployment.
 
-Tolerances: an output rounded to bf16 is within one bf16 ulp (2^-8 relative)
-of the reference rounded at the same points, two where it follows another
-bf16-rounded value; a max-relative bound of 1e-2 covers that. Routing is
-compared as sets: bf16 logits tie at the top-k boundary, so a few rows may
-pick different experts; their outputs are excluded from the MoE bound."""
+Tolerances: an output rounded to bf16 is within one bf16 ulp (2^-8 relative) of
+the reference, two where it follows another bf16-rounded value; 1e-2 covers that.
+bf16 router logits tie at the top-k boundary, so a few rows may pick other
+experts: routing is compared as sets, and those rows leave the MoE bound."""
 
 import pytest
 import torch

@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The launches of one decoder layer: vLLM's modules and tensors in, the
-kernels' arguments out (`Launcher`), and `qsa_core`, vLLM's QSA attention
-up to o_proj's input.
+"""The launches of one decoder layer: vLLM's modules and tensors in, the kernels'
+arguments out (`Launcher`), and `qsa_core`, vLLM's QSA attention up to o_proj's
+input.
 
-`Launcher` holds the per-rank state every launch reads: the scratch every
-width shares (launches of a step run in order), the block-input buffer, the
-two barrier slots the launches of a step alternate (`wide.common.grid`), the
-fold counters, the step epoch (bumped once a step; a CUDA graph captures the
-bump, and the TP exchange tags carry it), the health words and the peer
-mailboxes of the TP exchange."""
+`Launcher` holds what every launch of a rank shares: scratch, the two barrier slots
+they alternate, fold counters, health words, the exchange's mailboxes, and the step
+epoch in its tags (a CUDA graph captures the bump)."""
 
 from typing import Any
 

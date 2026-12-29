@@ -2,20 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from the Kimi-K3 decode's ``mono/common/plan.py`` (after ROCm/ATOM
 # a526f0d, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.).
-"""A kernel build's parameters, all of them in FlyDSL's JIT cache key, and a
-kernel's argument list, named once.
+"""A kernel build's parameters and a kernel's argument list, each named once.
 
-FlyDSL keys a compiled kernel by the scalars its launcher's closures capture;
-a parameter used only by build-time Python would not be keyed, and two builds
-differing only there would share one binary. So a build's parameters are one
-frozen dataclass of scalars, `key_tuple` turns it into one (name, value)
-tuple, and the launcher references that tuple. The tuple also carries the
-digest of the kernel sources (`source_digest`): FlyDSL does not reach every
-helper's source when it hashes a kernel.
+FlyDSL keys a compiled kernel by the scalars its launcher captures, so a parameter
+only build-time Python reads would not be keyed. `key_tuple` therefore puts every
+parameter, and the digest of the kernel sources, into one captured tuple.
 
-A FlyDSL kernel and its launcher each spell out their positional parameters
-and the host passes them by position, so `KernelAbi` is the one list of
-names: the build checks both signatures against it and the host packs by name.
+Kernel, launcher and host pass arguments by position: `KernelAbi` checks both
+signatures against one list of names, and the host packs by name.
 """
 
 import enum

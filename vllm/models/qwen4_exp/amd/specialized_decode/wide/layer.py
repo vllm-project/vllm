@@ -1,25 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The wide decode's launches: one persistent kernel per GDN layer, and two per
-QSA layer around vLLM's attention (`LayerBuild.kind`):
+"""The wide decode's launches, one a GDN layer and two a QSA layer:
 
-    gdn        [stats] attn mix -> GDN proj + conv -> recurrence + gated norm
-               -> out_proj -> TP exchange -> attn combine
-               -> mlp mix -> router -> route + quantize -> experts
-               -> TP exchange -> mlp combine
-    qsa_front  [stats] attn mix -> x -> qkv_proj + index_qk_proj
+    gdn        attn mix -> GDN -> out_proj -> TP exchange -> attn combine
+               -> mlp mix -> MoE -> TP exchange -> mlp combine
+    qsa_front  attn mix -> x -> qkv_proj + index_qk_proj
                (vLLM's QSA attention follows)
     qsa_back   o_proj (gated) -> TP exchange -> attn combine -> the MLP half
 
-Phases are separated by grid barriers; an exchange's readers wait on its line
-flags instead. Up to `tiled.RESIDENT_MAX` rows a mix is one phase and so is
-GDN proj -> out_proj -> attn combine: their hand-offs are tagged pairs
-(`stages.tagged`), and each GEMM's first weights are issued inside the
-barrier before it. A launch reads the multi-stream state, updates it in place
-(`state`, [rows, HC * HIDDEN] bf16, materialized: the next launch, a PLE
-layer and the final mixer read it as is) and leaves `rrms` of every (row,
-stream) in its scratch for the next launch's mix; `stats` computes them
-first when the state comes from vLLM (layer 0, after a PLE layer).
+Grid barriers separate the phases; an exchange's readers wait on its line flags. Up
+to `tiled.RESIDENT_MAX` rows, a mix is one phase and so is GDN proj -> attn combine:
+they hand over tagged pairs (`stages.tagged`).
+
+A launch updates the multi-stream state (`state`, [rows, HC * HIDDEN] bf16) in place
+and leaves its `rrms` for the next launch's mix. `stats` computes them first when
+the state comes from vLLM (layer 0, after a PLE layer).
 """
 
 from dataclasses import dataclass
@@ -80,9 +75,7 @@ class LayerBuild:
     stats: bool = False  # the input state came from vLLM: compute its rrms first
     qkvz_shuffled: bool = False  # in_proj_qkvz on AITER's ASM FP4 GEMM layout
     out_shuffled: bool = False  # out_proj likewise
-    # the experts' padded intermediate rows a rank: TP2's by default; a TP1
-    # caller passes the weights'
-    rip: int = 384
+    rip: int = 640  # the experts' padded intermediate rows a rank
     hc_eps: float = 1e-6
     gdn_eps: float = 1e-6
 
@@ -365,14 +358,9 @@ def build(key: LayerBuild):
             tag = ep * 128 + layer * 2 + kind + 1
             return ex_.Exchange(bases, own, rank, tp, slot, tag, S)
 
-        # Past ``tiled.RESIDENT_MAX`` and up to ``tiled.PRELOAD_ROWS``, a GEMM
-        # phase's static weights are issued in an earlier phase, where the grid
-        # waits (``tiled.unit_preload``), and reach the GEMM as its
-        # ``pending``: mix_up's while mix_down runs (they land in its GEMM, not
-        # at the reduce's barrier), the GDN input projection's and the router's
-        # while mix_reduce runs, out_proj's while the recurrence runs, the MLP
-        # mix's W_di while the attention combine waits for the peer. Above it,
-        # mix_up's loads are issued as mix_reduce starts (``hc.UpLoads``).
+        # Up to ``tiled.PRELOAD_ROWS`` a GEMM phase's weights are issued in an
+        # earlier phase, to land while the grid waits (``tiled.unit_preload``),
+        # and reach the GEMM as its ``pending``.
         early = tiled.RESIDENT_MAX < S <= tiled.PRELOAD_ROWS
 
         def ahead(weights, plan):

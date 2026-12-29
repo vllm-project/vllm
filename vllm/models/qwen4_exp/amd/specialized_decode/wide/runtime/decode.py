@@ -1,29 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Qwen3.8-Flash-Next specialized decode executor (step mode): one routing
-decision per step, then the whole forward on the wide kernels.
+"""The Qwen3.8-Flash-Next specialized decode executor: `plan` decides once a step,
+`run` runs the whole forward on the wide kernels (`wide.layer`).
 
-Built by the model state once the weights are loaded (`Qwen4ExpModelState`):
-checks the loaded model, builds the per-rank launch state (`Launcher`) and
-compiles every kernel build of every width, before memory profiling and graph
-capture. `bind_caches` checks the GDN states vLLM binds (the CUDA-graph
-memory-profiling cache, then the real one). Each step `plan` returns a
-`Step` or None, and `run` runs a planned step's forward. Weight reloads are
-not supported.
+`Qwen4ExpModelState` builds it once the weights are loaded: every kernel of every
+width compiles before memory profiling and graph capture. Weight reloads are not
+supported.
 
-A planned step runs one persistent launch per GDN layer and two per QSA layer
-around vLLM's attention (`wide.layer`):
-
-    GDN layer   gdn        attn mix, GDN, out_proj + all-reduce + combine,
-                           MLP mix, MoE + all-reduce + combine
-    QSA layer   qsa_front  attn mix -> x, qkv_proj + index_qk_proj
-                (vLLM)     QSA attention -> attention output, gate
-                qsa_back   o_proj + all-reduce + combine, MLP half
-
-The PLE layer, the final mixer and the embedding stay vLLM's. The kernels keep
-the multi-stream state materialized (stock defers each combine to the next
-mix, with the same bf16 rounding), so the PLE layer and the final mixer read a
-plain state."""
+The embedding, the PLE layer, the QSA attention and the final mixer stay vLLM's. The
+kernels keep the multi-stream state materialized, where stock defers each combine to
+the next mix with the same bf16 rounding, so those read a plain state."""
 
 from typing import Any, NamedTuple
 
@@ -154,22 +140,13 @@ class SpecializedDecode:
         positions: torch.Tensor,
         intermediate_tensors,
     ) -> Step | None:
-        """This step's plan, or None to run vLLM's forward.
+        """This step's plan, or None to run vLLM's forward: for stage inputs, before a
+        KV cache is bound, for PIECEWISE steps (their graphs serve the prefills of that
+        size), at a width without a build, and for anything but a pure decode step.
 
-        Steps that run vLLM's forward:
-        - pipeline-parallel stage inputs, and steps before a KV cache is bound
-          (profiling, dummy runs);
-        - PIECEWISE steps: they run (or capture) the compiled stock model's
-          graphs, and taking one would leave them uncaptured for the prefills
-          of that size;
-        - widths without a build (`DecodeConfig.widths`);
-        - steps that are not pure decode steps (`step_reason`).
-
-        Eager steps of a built width run the kernels too. Every predicate is the
-        same on all TP ranks: the kernels' exchanges need every rank on one
-        path. Under FULL graphs this runs at capture only and the plan is baked
-        in; a replay with fewer requests than its graph pads rows with
-        NULL_BLOCK_ID state slots, whose GDN state the kernels leave alone."""
+        Every predicate is the same on all TP ranks. Under FULL graphs this runs at
+        capture only; a replay with fewer requests pads rows with NULL_BLOCK_ID state
+        slots, which the kernels leave alone."""
         if intermediate_tensors is not None or self._kv is None or input_ids is None:
             return None
         # the kernels do not return the layers' (auxiliary) hidden states

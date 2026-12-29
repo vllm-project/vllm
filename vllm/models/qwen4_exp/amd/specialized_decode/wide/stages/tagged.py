@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""(value, tag) hand-offs between the CTAs of one launch, without a grid
-barrier.
+"""(value, tag) hand-offs between the CTAs of one launch, without a grid barrier.
 
-A producer stores each 32-bit value next to a tag, a pair a 64-bit half of
-one store (`put`); a consumer re-loads its pairs until every tag is the
-hand-off's (`poll`). A hand-off then costs one round trip after the
-producer's store lands: no store drain, flag or grid barrier. A tag is unique
-to a step, a layer and a hand-off of that layer, so no pair from an earlier
-step or layer passes, and a buffer holds one hand-off's pairs at a time.
-Producers and consumers must not wait on each other in a cycle; every CTA of
-the grid is co-resident.
+A producer stores each 32-bit value next to a tag in one 64-bit half of a store
+(`put`); a consumer re-loads until every tag matches (`poll`). A tag is unique to a
+step, a layer and a hand-off, so stale pairs never pass. Producers and consumers must
+not wait on each other in a cycle.
 """
 
 from __future__ import annotations

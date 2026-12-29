@@ -1,31 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The tensor-parallel exchange of a block's output: every rank's partial
-`y_r [rows, HIDDEN]` (bf16) lands in every rank's mailbox, and a reader sums
-the ranks' copies in rank order, so every rank holds the same bf16 sum.
+`[rows, HIDDEN]` (bf16) lands in every rank's mailbox, and readers sum the copies in
+rank order, so every rank holds the same bf16 sum.
 
-Lines: a partial is stored as lines ordered by
-(column group, token block): group `g` is columns `64 g .. 64 g + 63` (one
-row group of the output GEMM, whose last arriving unit pushes it), a line
-eight tokens of one group. Lane `l` of the wave that writes a line holds
-token `l // 8` of the block, columns `8 (l % 8) ..`. A step whose rows are
-not a multiple of eight ends each group with a partial line: only its rows'
-tokens are stored and read (a one-row step moves 128 B a line), at the same
-addresses as in a whole line. A line is 256 dwords (1 KiB) of exact bf16, a
-lane's four packed dwords.
+A line is eight tokens of one 64-column group (1 KiB): lane `l` of the wave that
+writes it holds token `l // 8`, columns `8 (l % 8) ..`. The last line of a group may
+be partial, at the same addresses. After its payload a wave drains its stores and
+sets the line's flag to the use's tag; readers poll the flag first.
 
-After its payload a wave drains its stores and sets the line's flag to the
-use's tag, in every rank's mailbox; a reader polls the flags of the lines it
-needs and gates its payload loads on them. Payload and flags carry 99.6 %
-payload on the link, where tagged pairs would carry half.
-
-A rank's mailbox (uncached, peer-mapped): `SLOTS` slots, a slot a row per
-source rank of the widest step's payload, then one flag a line at a fixed
-offset (`FLAGS_AT`): a flag word is never a narrower or wider step's
-payload, so it only ever holds a tag. A layer's two
-exchanges (attention, MLP) and the layer's parity pick the slot: a rank can be
-at most one layer ahead of its peer, so a slot is never rewritten before every
-reader of its previous use is done.
+A mailbox is `SLOTS` payload slots, then the flags at a fixed offset, so a flag word
+never holds payload. The exchange (attention, MLP) and the layer's parity pick the
+slot: a rank is at most one layer ahead of its peer, so no slot is rewritten while a
+reader still needs it.
 """
 
 from __future__ import annotations

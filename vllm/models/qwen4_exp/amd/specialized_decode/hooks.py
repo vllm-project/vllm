@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The specialized decode's hooks on `Qwen4ExpForCausalLM`, kept here so the
-model only calls them: `init_specialized_decode` in `__init__` (the config
-check, before any module allocates weights), then `plan_specialized_decode`
-and `run_specialized_decode` in `forward` (and in the multimodal wrapper's
-`forward`, through its language model). The model state (`Qwen4ExpModelState`)
-builds the executor after load and calls its `after_step`."""
+"""The specialized decode's hooks on `Qwen4ExpForCausalLM`: the config check in
+`__init__`, before any module allocates weights, and the plan and run calls in
+`forward`. `Qwen4ExpModelState` builds the executor and calls its `after_step`."""
 
 from typing import TYPE_CHECKING
 

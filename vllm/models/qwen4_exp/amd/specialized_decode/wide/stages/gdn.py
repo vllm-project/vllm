@@ -1,32 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The gated delta net of a GDN layer (vLLM's `QwenGatedDeltaNetAttention`
-decode on one rank) as grid phases over every row of the step.
+"""The gated delta net of a GDN layer (`QwenGatedDeltaNetAttention`, one rank).
 
-- `proj`: `[q | k | v | z] = x @ W_qkvz.T` (MXFP4) in `PROJ_SPLITS` K slices a
-  64-row group, folded by the group's last arriving unit, whose epilogue runs
-  the causal conv on `q | k | v` with its state update:
-  `silu(w0 s0 + w1 s1 + w2 s2 + w3 x)`, new state `[s1, s2, x]`, `x`
-  the projection rounded to bf16 (the stock GEMM's output); `z` is stored
-  as is. The `[b | a]` rows (bf16 `W_ba`) are one-chunk units
-  whose partials the recurrence sums, run by the first arrivers of the
-  first groups, so no last arriver's conv waits behind one; at one split, which
-  has no first arriver, by the first groups' units after their fold.
-- `recur`: a unit is (row, key head), a CTA: the key head's three value
-  heads in turn, each the gated delta rule on its 128 x 128 fp32 state in
-  place, then the gated RMSNorm of the output (`RMSNormGated` with the
-  model's sigmoid output gate: `norm(o) w sigmoid(z)`). A row whose state slot is
-  the null block (<= 0, CUDA graph padding) skips its state and outputs zeros,
-  as stock does.
-- `out`: `core @ W_out.T` (MXFP4; bf16 for a QSA layer's `o_proj`, the
-  output gate applied as its activations are staged) in six K slices a
-  64-column group, folded by the group's last arriver, which pushes the group
-  to the TP exchange.
-
-Up to `tiled.RESIDENT_MAX` rows the three are one phase: a recurrence unit
-is (row, value head), and the projection's outputs and the recurrence's
-reach their consumers as tagged pairs (`tagged`) instead of through grid
-barriers; the `[b | a]` chunks ride on the projection units' stages.
+- `proj`: `[q | k | v | z] = x @ W_qkvz.T` in K slices a 64-row group. The group's
+  last arriving unit folds them and runs the causal conv and its state update on
+  q | k | v. The `[b | a]` rows are one-chunk units whose partials `recur` sums.
+- `recur`: the gated delta rule on each value head's 128 x 128 fp32 state in place,
+  then the gated RMSNorm. A row on the null block's slot (<= 0, CUDA graph padding)
+  skips its state and outputs zeros, as stock does.
+- `out`: `core @ W_out.T`, or a QSA layer's gated `o_proj`, in K slices a 64-column
+  group; the last arriver folds them and pushes the group to the exchange.
 """
 
 from __future__ import annotations
@@ -150,23 +133,16 @@ def ba_weights(w):
 
 
 def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
-    """The input projection and its conv. `w`: `qkvz` / `qkvz_s` (MXFP4,
-    `shuffled` its layout), `ba` (bf16), `conv` ([CONV_DIM, 4] bf16);
-    `b`: `x`, `qkv`, `z`, `ba` (partials), `part`, `st_idx`,
-    `conv_state` (a slot [3, CONV_DIM] bf16, slots `conv_stride` elements
-    apart). Fold counters `fold0 ..`. `pending`: the first unit's weights,
-    at the resident widths `proj_issue`'s, else the CTA's
-    `tiled.unit_preload` of `proj_weights`.
+    """The input projection and its conv.
 
-    At the resident widths the [b | a] chunk `c` of 64-row block `r` is
-    multiplied by the unit of split `c // per` and group `r per + c % per`,
-    whose stage holds it, before the unit's fold (`_ba_block`); wider steps
-    run it as one-chunk units on the first arrivers of the projection's groups
-    (`_proj_streamed`; at one split after the fold). With `tag`
-    (resident widths) the outputs are tagged pairs (`tagged`) the
-    recurrence polls, with no grid barrier between: `qkv` holds `[rows,
-    QKVZ / 2]` (bf16 pair, tag) pairs, z included, `ba` the partials'
-    (value, tag) pairs."""
+    `w`: `qkvz` / `qkvz_s` (MXFP4, `shuffled` its layout), `ba` (bf16), `conv`
+    ([CONV_DIM, 4] bf16); `b`: `x`, `qkv`, `z`, `ba` (partials), `part`, `st_idx`,
+    `conv_state` (slots of [3, CONV_DIM] bf16, `conv_stride` elements apart).
+    `pending`: the first unit's weights, `proj_issue`'s at the resident widths, else
+    `tiled.unit_preload`'s.
+
+    With `tag` (resident widths) the outputs are tagged pairs `recur` polls: `qkv` holds
+    `[rows, QKVZ / 2]` (bf16 pair, tag), z included, and `ba` (value, tag)."""
     plan = proj_plan(b)
     source = tiled.Source(b.x, HIDDEN)
     if not gemm.resident:
@@ -222,15 +198,10 @@ def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
 
 
 def _proj_streamed(g, gemm, w, b, rows: int, fold0: int, pending, plan, source):
-    """`proj` past `tiled.RESIDENT_MAX`. The conv's inputs do not depend on
-    the projection, so they leave the group's fold chain: the slots load
-    before the GEMM. Up to `CONV_LATE_ROWS` the last arriver issues the taps
-    and states with its partial loads (`tiled.fold`'s `begin`), so their
-    round trips overlap; above, every unit issues them after its partials,
-    before the fold arrival, which then drains them. The `[b | a]` units run
-    on the first arrivers of groups `0 ..`, which have nothing else to do in
-    the phase; at one split, which has no first arriver, on groups `0 ..`
-    after their fold."""
+    """`proj` past `tiled.RESIDENT_MAX`. The conv's inputs do not depend on the
+    projection: up to `CONV_LATE_ROWS` the last arriver loads them with its partials,
+    above that every unit loads them before its fold arrival. The `[b | a]` units run on
+    the first arrivers of groups `0 ..`, which are idle (at one split, after it)."""
     tokens, _ = _conv_tokens(rows, gemm.lane, gemm.tiles)
     slots = [ld(b.st_idx, tk, fx.Int32, cm=CM_DEV) for tk in tokens]
     late = rows <= CONV_LATE_ROWS
@@ -385,14 +356,10 @@ def conv_loads(w, b, row, tokens, slots=None):
 
 @traced
 def conv_rows(w, b, rows: int, row, lane, acc, tiles: int, tag=None, loads=None):
-    """Projection rows `row .. row + 3` of every token (a fold's summed
-    accumulators): conv + silu with the state update for q | k | v, the plain
-    store for z. A group of four never straddles the two. `loads`: the rows'
-    `conv_loads`, issued before the summed partials were loaded; without
-    them every token tile's slot and state loads are issued here before the
-    first use. A padding token's lane reads the last token's and stores
-    nothing. With `tag` q | k | v and z are stored as tagged pairs
-    (`proj`)."""
+    """Conv, silu and state update for projection rows `row .. row + 3` of every token
+    (q | k | v), or the plain store (z). `loads`: the rows' `conv_loads`, if already
+    issued. A padding token's lane reads the last token's state and stores nothing.
+    With `tag` the results are stored as tagged pairs."""
     tokens, valid = _conv_tokens(rows, lane, tiles)
     if row < b.CONV_DIM:
         if const_expr(loads is None):
@@ -458,11 +425,9 @@ def conv_rows(w, b, rows: int, row, lane, acc, tiles: int, tag=None, loads=None)
 # recurrence + gated RMSNorm
 # --------------------------------------------------------------------------
 
-# The state of a value head is [DV rows (value), DK cols (key)] fp32, key
-# contiguous. Lane ``l`` of wave ``w`` holds key quad ``l % 32`` of rows ``8 i
-# + 2 w + l // 32`` (i = 0..15): every access is 16 bytes a lane and a wave
-# instruction covers two whole rows (1 KiB). Dots over the key dimension
-# reduce over the 32 lanes of a row.
+# A value head's state is [DV rows (value), DK cols (key)] fp32. Lane ``l`` of wave
+# ``w`` holds key quad ``l % 32`` of rows ``8 i + 2 w + l // 32`` (i = 0..15): a
+# wave's access is two whole rows, and dots over the key reduce over 32 lanes.
 ROWS_PER_THREAD = GDN_DV // 8
 
 
@@ -479,16 +444,14 @@ def _state_offsets(g):
 
 
 def recur(g, w, b, lds, rows: int, eps: float, first=None, tag=None):
-    """`w`: `a_log` (f32), `dt_bias` (bf16), `norm` ([GDN_DV] bf16);
-    `b`: `qkv`, `z`, `ba` (partials), `st_idx`, `ssm` (a slot [NV,
-    DV, DK] f32, slots `ssm_stride` apart), `core` [rows, VALUE_DIM] bf16; `lds`:
-    `recur_lds_words()` f32 words. A unit is a CTA: (row, key head), its
-    three value heads in turn, or at the resident widths (row, value head),
-    three times the units; the next head's state loads are in flight while a
-    head computes. At the resident widths (`tag` required) the projection's
-    outputs are tagged pairs (`proj`), `core` is published as (bf16 pair,
-    tag) pairs, and `first` may be the first unit's state loads
-    (`recur_first`)."""
+    """The recurrence and the gated norm. A unit is a (row, key head), its three value
+    heads in turn; at the resident widths a (row, value head).
+
+    `w`: `a_log` (f32), `dt_bias` (bf16), `norm` ([GDN_DV] bf16); `b`: `qkv`, `z`, `ba`
+    (partials), `st_idx`, `ssm` (slots of [NV, DV, DK] f32, `ssm_stride` apart), `core`
+    [rows, VALUE_DIM] bf16; `lds`: `recur_lds_words()` f32 words. With `tag` (required
+    at the resident widths) `proj`'s outputs and `core` are tagged pairs; `first`:
+    `recur_first`'s loads."""
     if tiled.resident(rows):
         if tag is None:
             raise ValueError("the resident widths' recurrence takes tagged pairs")

@@ -2,14 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MXFP4 activations on the scaled fp4 matrix instruction (gfx950).
 
-A 32-value group is sixteen bytes of e2m1 codes (low nibble first) and one
-E8M0 scale code. The scale follows AITER's activation quantization (the stock
-MoE's, `_mxfp4_quant_op`): `amax` rounded on its top mantissa bits
-(`+ 0x200000`, the mantissa then dropped), the code that exponent minus 2,
-so values past 6 x scale saturate. `mfma_f4` (`common.ops`) multiplies two
-16 x 128 operands of such groups: a lane holds row (token) `lane % 16` and
-the 32 values of K block `lane // 16`, the block's scale code in the low byte
-of a register.
+A 32-value group is sixteen bytes of e2m1 codes (low nibble first) and one E8M0 scale
+code, scaled as AITER's `_mxfp4_quant_op` does: values past 6 x scale saturate.
+`mfma_f4` multiplies two 16 x 128 operands: a lane holds row `lane % 16` and K block
+`lane // 16`, the block's scale code in the low byte of a register.
 """
 
 from __future__ import annotations
