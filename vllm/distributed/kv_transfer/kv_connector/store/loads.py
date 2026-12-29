@@ -244,7 +244,7 @@ class StoreLoadPlanner:
     ):
         self.store = store
         groups = kv_cache_config.kv_cache_groups
-        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_size = vllm_config.parallel_config.max_dcp_size
         self._dcp_world_sizes = tuple(
             dcp_size if group.dcp_sharded else 1 for group in groups
         )
