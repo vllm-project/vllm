@@ -21,7 +21,8 @@
 # This script launches `vllm serve` under a deliberately KV-constrained config
 # and a decode-heavy workload, sweeping the watermark across several values, and
 # reports the preemption count (scraped from /metrics), throughput, and latency
-# percentiles for each. It then plots the results.
+# percentiles for each. It then plots the results. The sweep stops if the
+# preemption counters are unavailable, change labels, or decrease during a run.
 #
 # Default workload: concurrency 200, input ~300 tokens, output ~4000 tokens
 # (+/- 20% variance), sized to run each config for ~5 minutes.
@@ -72,18 +73,37 @@ cleanup() { [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
 scrape_preemptions() {
-  # Sum the vllm:num_preemptions_total counter across engines.
-  python - "${URL}/metrics" <<'PY'
-import sys, urllib.request
-total = 0.0
+  # Capture each series separately so a reset cannot hide behind another engine.
+  python - "${URL}/metrics" "${1:-}" <<'PY'
+import json, sys, urllib.request
+from prometheus_client.parser import text_string_to_metric_families
+
+counts = {}
 try:
-    body = urllib.request.urlopen(sys.argv[1], timeout=10).read().decode("utf-8", "replace")
-    for line in body.splitlines():
-        if line.startswith("vllm:num_preemptions_total"):
-            total += float(line.rsplit(" ", 1)[-1])
-except Exception as e:  # noqa: BLE001
-    print(f"scrape error: {e}", file=sys.stderr)
-print(int(total))
+    with urllib.request.urlopen(sys.argv[1], timeout=10) as response:
+        body = response.read().decode("utf-8")
+    for family in text_string_to_metric_families(body):
+        for sample in family.samples:
+            if sample.name != "vllm:num_preemptions_total":
+                continue
+            key = json.dumps(sample.labels, sort_keys=True)
+            value = int(sample.value)
+            if key in counts or value < 0 or value != sample.value:
+                sys.exit("Invalid preemption counter")
+            counts[key] = value
+except (OSError, ValueError, OverflowError) as e:
+    sys.exit(f"Failed to scrape preemptions: {e}")
+if not counts:
+    sys.exit("Missing preemption counters in /metrics")
+if not sys.argv[2]:
+    print(json.dumps(counts))
+else:
+    before = json.loads(sys.argv[2])
+    if counts.keys() != before.keys():
+        sys.exit("Preemption counter labels changed during the benchmark")
+    if any(counts[k] < before[k] for k in counts):
+        sys.exit("Preemption counter decreased during the benchmark")
+    print(sum(counts.values()) - sum(before.values()))
 PY
 }
 
@@ -115,7 +135,7 @@ run_one() {
   wait_for_server
   sleep 5
 
-  local pre post
+  local pre preemptions
   pre=$(scrape_preemptions)
   vllm bench serve \
     --backend vllm \
@@ -133,8 +153,8 @@ run_one() {
     --save-result \
     --result-dir "$OUTDIR" \
     --result-filename "bench_${label}.json"
-  post=$(scrape_preemptions)
-  echo "${label} ${watermark} $((post - pre))" >>"${OUTDIR}/preemptions.txt"
+  preemptions=$(scrape_preemptions "$pre")
+  echo "${label} ${watermark} ${preemptions}" >>"${OUTDIR}/preemptions.txt"
 
   kill "$SERVER_PID" 2>/dev/null || true
   for _ in $(seq 1 60); do curl -s "${URL}/health" >/dev/null 2>&1 || break; sleep 2; done
