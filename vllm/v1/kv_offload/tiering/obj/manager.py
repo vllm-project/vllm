@@ -118,9 +118,7 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         super().__init__(tier_type=tier_type)
         self._tier = tier
 
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         descriptors = [
             (
                 _PROBE_ADDR,
