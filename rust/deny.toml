@@ -24,7 +24,8 @@ deny = [
     { name = "aead" },
     { name = "cipher" },
     { name = "signature" },
-    # Versions held back because they change output for a model in use. Remove
-    # an entry once its reason no longer applies.
+    # Versions held back because they break behavior in use. Remove an entry once
+    # its reason no longer applies.
     { crate = "unicode-segmentation:>=1.14", reason = "Unicode 18 grapheme boundaries tokenize real Hindi and Bengali text differently from Python `tokenizers` on XLM-R tokenizers such as BAAI/bge-m3" },
+    { crate = "h2:>=0.4.16", reason = "one slow reader closes the gRPC connection that all remote generation requests share. Needs a release with hyperium/h2#1016 and per-request buffering in `GrpcLlm`. Holds back the fix for RUSTSEC-2026-0258" },
 ]
