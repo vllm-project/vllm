@@ -41,6 +41,7 @@ class MambaBase(AttentionLayerBase):
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
+    separate_ring_materializer: type | None = None
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
 

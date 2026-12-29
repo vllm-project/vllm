@@ -429,7 +429,8 @@ class ReplaySSMModelContext:
     ring_buffer_len: int
     materialize_prefixes: bool
     # Publishes all canonical prefix states in one launch; takes num_reqs.
-    materialize: Callable[[int], None]
+    materialize: Callable[[int], None] | None
+    separate_rings: Any
 
     @classmethod
     def create(
@@ -441,6 +442,7 @@ class ReplaySSMModelContext:
         mixers = [mixer for group, _, _ in grouped for mixer in group]
         first = mixers[0]
         first_spec = grouped[0][1]
+        factory = first.separate_ring_materializer
         # Homogeneous groups share cache-hit lookup, logical columns, and replay
         # transitions. The scheduler still assigns each group its own slots.
         assert all(spec == first_spec for _, spec, _ in grouped), (
@@ -475,7 +477,11 @@ class ReplaySSMModelContext:
         )
         # Equal specs mean one layer type, which checks its layers' page layout
         # and supplies the launch.
-        materialize = first.make_replayssm_materializer(mixers, plan)
+        materialize = separate_rings = None
+        if factory is None:
+            materialize = first.make_replayssm_materializer(mixers, plan)
+        elif materialize_prefixes:
+            separate_rings = factory(grouped)
         layer_offsets = [0]
         for group, _, _ in grouped:
             layer_offsets.append(layer_offsets[-1] + len(group))
@@ -517,6 +523,7 @@ class ReplaySSMModelContext:
             ring_buffer_len=first.kv_cache[-4].size(2),
             materialize_prefixes=materialize_prefixes,
             materialize=materialize,
+            separate_rings=separate_rings,
         )
 
     def prefilling_rows(
@@ -604,6 +611,14 @@ class ReplaySSMModelContext:
         )
         if not self.materialize_prefixes:
             return
+        self.apply_plan(idx_mapping, live_cols, num_reqs)
+
+    def apply_plan(
+        self,
+        idx_mapping: torch.Tensor | None,
+        live_cols: torch.Tensor | None,
+        num_reqs: int,
+    ) -> None:
         _compact_replayssm_requests_kernel[(1,)](
             self.plan_flush_count,
             self.active_request_indices,
@@ -611,7 +626,11 @@ class ReplaySSMModelContext:
             MAX_NUM_REQS=self.max_num_reqs,
             BLOCK_SIZE=triton.next_power_of_2(self.max_num_reqs),
         )
-        self.materialize(num_reqs)
+        if self.separate_rings is not None:
+            self.separate_rings(self, idx_mapping, live_cols, num_reqs)
+        else:
+            assert self.materialize is not None
+            self.materialize(num_reqs)
 
 
 def _cuda_i64_ptrs(tensors: list[torch.Tensor]) -> torch.Tensor:

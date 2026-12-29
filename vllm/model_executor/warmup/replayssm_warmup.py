@@ -189,9 +189,19 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
             torch.ones(1, dtype=torch.int32, device=device) if prefix_caching else None
         )
         if prefix_caching:
+            assert live_cols is not None
+            src_cols = torch.full_like(live_cols, -1)
+            if context.separate_rings is not None:
+                if num_slots < 2:
+                    return
+                # Column one is the live checkpoint's ring block.
+                live_cols.zero_()
+                context.separate_rings.fold_before_copy(
+                    context, idx_mapping, src_cols, live_cols, 1
+                )
             context.reset_new_slots(
                 idx_mapping=idx_mapping,
-                src_cols=torch.full((1,), -1, dtype=torch.int32, device=device),
+                src_cols=src_cols,
                 dst_cols=live_cols,
                 num_reqs=1,
             )

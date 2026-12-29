@@ -787,7 +787,8 @@ def _run_step(
         lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
     )
     out = torch.empty(1, num_tokens, HEADS, D, device=device, dtype=torch.bfloat16)
-    layer._forward(qkv, gate, beta, out, out_gate)
+    f_a, g_a = projected[:, -2 * D :].split(D, dim=-1)
+    layer._forward(qkv, gate, beta, out, out_gate, f_a, g_a)
     return out, conv, recurrent
 
 
@@ -938,29 +939,13 @@ def test_resolve_kda_prefill_conv(monkeypatch):
         assert kda._resolve_kda_prefill_conv("planar", 4, bf16, bf16) == "planar"
 
 
-@pytest.fixture(scope="module")
-def glm5next_model_dir(tmp_path_factory) -> str:
-    """A one-layer GLM-5.3-Flash config, as test_kda_flashinfer.py builds it."""
-    from transformers import Glm5NextTextConfig
-
-    from tests.models.glm5next.test_kda_flashinfer import HIDDEN
-
-    path = tmp_path_factory.mktemp("glm5next")
-    config = Glm5NextTextConfig(
-        hidden_size=HIDDEN, num_hidden_layers=1, layer_types=["linear_attention"]
-    )
-    config.architectures = ["Glm5NextForCausalLM"]
-    config.save_pretrained(path)
-    return str(path)
-
-
 # The prefill consumers of the planar output: the Triton chunk path and
 # FlashInfer's CuTe DSL prefill, which skips where unsupported.
 @pytest.mark.parametrize("prefill", ["triton", "flashinfer"])
 @pytest.mark.usefixtures("dist_init")
 @torch.inference_mode()
 def test_planar_prefill_conv_with_flashinfer_decode(
-    glm5next_model_dir, workspace_init, monkeypatch, prefill
+    model_dir, workspace_init, monkeypatch, prefill
 ):
     """A mixed step whose decode rows go through FlashInfer's fused decode
     (conv, recurrence and norm in one launch): `_forward` then hands the conv
@@ -983,9 +968,9 @@ def test_planar_prefill_conv_with_flashinfer_decode(
         _require_flashinfer_prefill(torch.float32)
     # "auto" resolves to the fused decode on SM10x with FlashInfer's kernel
     # and the test skips elsewhere; an explicit "flashinfer" would raise there.
-    stock = _make_layer(glm5next_model_dir, heads, decode="auto", prefill=prefill)
+    stock = _make_layer(model_dir, heads, decode="auto", prefill=prefill)
     _require_flashinfer_decode(stock[0])
-    planar = _make_layer(glm5next_model_dir, heads, decode="auto", prefill=prefill)
+    planar = _make_layer(model_dir, heads, decode="auto", prefill=prefill)
     assert planar[0].kda_decode_backend == "flashinfer"
     stock[0].kda_prefill_conv = "causal_conv1d"
     planar[0].kda_prefill_conv = "planar"

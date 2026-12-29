@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import CacheConfig
 from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
 from vllm.models.glm5next.common.model import (
     Glm5NextForCausalLM,
@@ -21,11 +22,7 @@ from vllm.models.glm5next.common.model import (
 )
 def test_kda_recurrent_state_dtype_follows_ssm_cache_dtype(ssm_dtype, expected):
     model_config = SimpleNamespace(dtype=torch.bfloat16)
-    cache_config = SimpleNamespace(
-        mamba_cache_dtype="auto",
-        mamba_ssm_cache_dtype=ssm_dtype,
-        use_kda_recoverssm=False,
-    )
+    cache_config = CacheConfig(mamba_ssm_cache_dtype=ssm_dtype)
     vllm_config = SimpleNamespace(model_config=model_config, cache_config=cache_config)
     want = (torch.bfloat16, expected)
 
