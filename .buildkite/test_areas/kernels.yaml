@@ -417,7 +417,7 @@ steps:
 
 - label: ":nvidia: (B200) Ergo NVFP4 Checkpoint"
   key: ergo-nvfp4-test-b200
-  timeout_in_minutes: 40
+  timeout_in_minutes: 30
   device: b200-k8s
   num_devices: 1
   source_file_dependencies:

@@ -52,6 +52,71 @@ def _boundary_reference(partials, stream, w, eps, parts):
     return stream, out.bfloat16()
 
 
+def _tp_experts_reference(
+    rows, permuted, ids, weights, shared, scales, shared_scale, eps
+):
+    """The routes summed over ranks and rounded, each normed with its expert's
+    scale and rounded, then weighted and summed in FP32 with the normed shared
+    row."""
+    valid = (ids >= 0) & (permuted >= 0)
+    summed = rows.float().sum(0).bfloat16().float()[permuted.clamp_min(0).long()]
+    normed = summed * torch.rsqrt(summed.pow(2).mean(-1, keepdim=True) + eps)
+    normed = normed * scales.view(E, H)[ids.clamp_min(0).long()]
+    routed = normed.bfloat16().float() * (weights * valid)[..., None]
+    shared_sum = shared.float().sum(0).bfloat16().float()
+    var = shared_sum.pow(2).mean(-1, keepdim=True)
+    shared_out = shared_sum * torch.rsqrt(var + eps) * shared_scale
+    return (routed.sum(1) + shared_out).bfloat16()[None]
+
+
+def _check_early_send(fb, bound, inputs, stream0):
+    """Stand in for FC2's own sends by filling every route's slot. The rowless
+    send must keep the live routes and replace the shared partial."""
+    rows, permuted, ids, weights, shared = inputs
+    results = []
+    for early in (False, True):
+        stream = stream0.clone()
+        out = torch.empty_like(stream, dtype=torch.bfloat16)
+        if early:
+            live = permuted.clamp_min(0), ids.clamp_min(0)
+            fb.tp_send(rows, *live, shared + 1)
+            fb.tp_send(None, permuted, ids, shared)
+            # No owner may poll the values that get replaced.
+            torch.accelerator.synchronize()
+            dist.barrier()
+            bound.publish(None, permuted, ids, weights)
+        else:
+            bound.publish(*inputs)
+        bound.run(None, stream, out)
+        results.append((stream, out))
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][1], results[1][1])
+
+
+def _check_rotated_owners(bound, inputs, stream0):
+    """Rotate the masked batch across owners through a mailbox wrap."""
+    from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common import (
+        primitives,
+    )
+
+    rows, *per_token = inputs
+    stream = stream0.clone()
+    out = torch.empty_like(stream, dtype=torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        bound.publish(rows, *per_token)
+        bound.run(None, stream, out)
+    graph.replay()
+    expected = stream.clone(), out.clone()
+    for _ in range(primitives.LAMPORT_GENERATIONS + 1):
+        for tensor in (*per_token, stream0, *expected):
+            tensor.copy_(tensor.roll(1, 0))
+        stream.copy_(stream0)
+        graph.replay()
+        assert torch.equal(stream, expected[0])
+        assert torch.equal(out, expected[1])
+
+
 def _boundary(rank, dev):
     from vllm.model_executor.layers.fused_moe.post_expert_norm import (
         fused_post_expert_finalize,
@@ -178,22 +243,9 @@ def _boundary(rank, dev):
             bound.run(partial, stream, out)
             torch.accelerator.synchronize()
             if tp_experts:
-                # The routes summed over ranks and rounded, each normed with
-                # its expert's scale and rounded, then weighted and summed in
-                # FP32 with the normed shared row.
-                valid = (ids >= 0) & (permuted >= 0)
-                summed = (
-                    rows.float().sum(0).bfloat16().float()[permuted.clamp_min(0).long()]
+                partials = _tp_experts_reference(
+                    rows, permuted, ids, weights, partials, scales, w[4], expert_eps
                 )
-                normed = summed * torch.rsqrt(
-                    summed.pow(2).mean(-1, keepdim=True) + expert_eps
-                )
-                normed = normed * scales.view(E, H)[ids.clamp_min(0).long()]
-                routed = normed.bfloat16().float() * (weights * valid)[..., None]
-                shared_sum = partials.float().sum(0).bfloat16().float()
-                var = shared_sum.pow(2).mean(-1, keepdim=True)
-                shared_out = shared_sum * torch.rsqrt(var + expert_eps) * w[4]
-                partials = (routed.sum(1) + shared_out).bfloat16()[None]
             ref_stream, ref_out = _boundary_reference(
                 partials, stream0, w, eps, 1 if tp_experts else parts
             )
@@ -245,41 +297,9 @@ def _boundary(rank, dev):
                         assert torch.equal(snapshot, stream.bfloat16())
 
             if tp_experts and m == replay_rows:
-                # Rotate the masked batch across owners through a mailbox wrap.
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    bound.publish(rows[rank], permuted, ids, weights, shared)
-                    bound.run(None, stream, out)
-                expected = stream.clone(), out.clone()
-                for _ in range(primitives.LAMPORT_GENERATIONS + 1):
-                    for tensor in (permuted, ids, weights, shared, stream0, *expected):
-                        tensor.copy_(tensor.roll(1, 0))
-                    stream.copy_(stream0)
-                    graph.replay()
-                    assert torch.equal(stream, expected[0])
-                    assert torch.equal(out, expected[1])
-
-            if tp_experts and m == replay_rows:
-                # Stand in for FC2's own sends by filling every route's slot.
-                # The rowless send must keep the live routes and replace the
-                # shared partial.
-                results = []
-                for early in (False, True):
-                    stream.copy_(stream0)
-                    if early:
-                        live = permuted.clamp_min(0), ids.clamp_min(0)
-                        fb.tp_send(rows[rank], *live, shared + 1)
-                        fb.tp_send(None, permuted, ids, shared)
-                        # No owner may poll the values that get replaced.
-                        torch.accelerator.synchronize()
-                        dist.barrier()
-                        bound.publish(None, permuted, ids, weights)
-                    else:
-                        bound.publish(rows[rank], permuted, ids, weights, shared)
-                    bound.run(None, stream, out)
-                    results.append((stream.clone(), out.clone()))
-                assert torch.equal(results[0][0], results[1][0])
-                assert torch.equal(results[0][1], results[1][1])
+                inputs = rows[rank], permuted, ids, weights, shared
+                _check_early_send(fb, bound, inputs, stream0)
+                _check_rotated_owners(bound, inputs, stream0)
 
 
 @pytest.mark.parametrize("tp", (4, 8))

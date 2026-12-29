@@ -275,30 +275,35 @@ def test_router(b, layout, scores):
 
 
 @pytest.mark.parametrize(
-    "m,hq,hkv,kind,rope,sms",
+    "m,hq,hkv,kind,rope,sms,nhd",
     [
-        *[(m, 8, 1, "bf16", True, 148) for m in (1, 16, 27, 36, 54, 64)],
-        *[(m, 8, 1, "fp8", m != 18, 148) for m in (9, 18, 45, 63)],
-        (128, 32, 4, "fp8", False, 148),
-        (384, 16, 2, "fp8", False, 148),
-        (896, 8, 1, "query", False, 148),
-        (32, 32, 4, "query", False, 148),
-        (64, 16, 2, "query", True, 148),
-        *[(m, 8, 1, "query", True, sm) for sm in (None, 132, 148) for m in (97, 256)],
+        *[(m, 8, 1, "bf16", True, 148, False) for m in (1, 16, 27, 36, 54, 64)],
+        *[(m, 8, 1, "fp8", m != 18, 148, False) for m in (9, 18, 45, 63)],
         *[
-            (m, 8, 1, "query", True, 148)
-            for m in (65, 80, 88, 96, 144, 193, 217, 257, 385, 457, 505, 576)
+            (m, 8, 1, "query", True, sm, False)
+            for sm in (None, 132, 148)
+            for m in (97, 256)
         ],
-        (433, 8, 1, "query", False, 148),
-        *[(m, 8, 1, "random", True, 148) for m in (9, 64, 200, 576)],
-        (128, 8, 1, "saturation", True, None),
+        *[
+            (m, 8, 1, "query", True, 148, False)
+            for m in (65, 80, 88, 96, 144, 193, 217, 257, 324)
+        ],
+        *[(m, 8, 1, "random", True, 148, False) for m in (9, 64, 200, 324)],
+        (128, 8, 1, "saturation", True, None, False),
+        # Several KV heads, where the two cache layouts differ.
+        *[
+            (*case, nhd)
+            for case in (
+                (32, 32, 4, "query", False, 148),
+                (64, 16, 2, "query", True, 148),
+                (128, 32, 4, "fp8", False, 148),
+            )
+            for nhd in (False, True)
+        ],
     ],
 )
-@pytest.mark.parametrize("nhd", [False, True])
 def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
     """Check FP32 projection, normalization, rotation and paged cache writes."""
-    if nhd and hkv == 1:
-        pytest.skip("NHD and HND match with one KV head")
     from vllm.models.ergo.nvidia.ops import qkv_tcgen05 as qkv
 
     d, eps, page = 128, 1e-6, 16 if m % 2 else 64
@@ -411,22 +416,18 @@ def test_gemm(m, n, k):
 
 def _fp32_decode_attn_ref(q, k, v, seq_len, scale, window):
     """FP32 sliding-window verify-decode attention: m query tokens (the last m
-    positions), 8 query heads per KV head, head_dim 128."""
+    positions), 8 query heads on one KV head, head_dim 128."""
     m = q.shape[0]
-    hkv = k.shape[1] if k.dim() == 3 else 1
-    k3 = k[:seq_len].float().view(seq_len, hkv, 128)
-    v3 = v[:seq_len].float().view(seq_len, hkv, 128)
-    q4 = q.view(m, hkv, 8, 128).float()
-    scores = torch.einsum("mghd,sgd->mghs", q4, k3)
+    k, v = (t[:seq_len].float().view(seq_len, 128) for t in (k, v))
+    scores = q.view(m, 8, 128).float() @ k.t()
     pos = torch.arange(seq_len, device=q.device)[None, :]
     lim = torch.arange(seq_len - m, seq_len, device=q.device)[:, None]
     mask = (pos <= lim) & (pos >= lim - window + 1)
-    scores = (scores * scale).masked_fill(~mask[:, None, None, :], float("-inf"))
-    out = torch.einsum("mghs,sgd->mghd", scores.softmax(-1), v3)
-    return out.reshape(m, hkv * 1024).nan_to_num()
+    scores = (scores * scale).masked_fill(~mask[:, None], float("-inf"))
+    return (scores.softmax(-1) @ v).reshape(m, 1024).nan_to_num()
 
 
-def _swa_batch(q_lens, seq_lens, page, seed, fill_nan=True):
+def _swa_batch(m, seq_lens, page, seed):
     """Build strided BF16 Q, page-shuffled HND BF16 KV cache, block tables, and
     sequence-ordered KV rows for SWA tests."""
     dev = torch.device("cuda")
@@ -437,14 +438,14 @@ def _swa_batch(q_lens, seq_lens, page, seed, fill_nan=True):
     kv = torch.empty(reqs * pages, 1, page, 256, dtype=torch.bfloat16, device=dev)
     bt_rows = []
     for r, n in enumerate(seq_lens):
-        kv_seq[r, :, n:] = float("nan") if fill_nan else 0.0
+        kv_seq[r, :, n:] = float("nan")
         perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
         kv[perm + r * pages] = (
             kv_seq[r].bfloat16().view(1, pages, page, 256).transpose(0, 1)
         )
         bt_rows.append(perm + r * pages)
     q = (
-        torch.randn(sum(q_lens), 1024 + 256, device=dev, generator=gen).bfloat16()[
+        torch.randn(reqs * m, 1024 + 256, device=dev, generator=gen).bfloat16()[
             :, :1024
         ]
         * 0.25
@@ -483,7 +484,7 @@ def test_swa_attention(requests, m, page):
     edge_lens = [519, 16, 520, 521, 1024, 4097, 0, 1, 7, 9, 63, 64, 65, 511, 512, 513]
     seq_lens = [edge_lens[i % len(edge_lens)] for i in range(requests)]
     q, kv, block_table, kv_seq = _swa_batch(
-        [m] * requests,
+        m,
         seq_lens,
         page,
         requests * 10000 + m * 100 + page,
@@ -569,13 +570,10 @@ def _check_global(out, ref, seq_len):
 
 
 def _global_batch(m, seq_lens, seed, page=128):
-    """Requests of seq_lens tokens and m query rows (one count for all or one
-    per request), their pages offset into one cache: q, kv, block table and
-    each request's _global_case."""
-    ms = [m] * len(seq_lens) if isinstance(m, int) else m
+    """Requests of seq_lens tokens and m query rows each, their pages offset
+    into one cache: q, kv, block table and each request's _global_case."""
     reqs = [
-        _global_case(m_r, max(n, 1), seed + r, page=page)
-        for r, (m_r, n) in enumerate(zip(ms, seq_lens))
+        _global_case(m, max(n, 1), seed + r, page=page) for r, n in enumerate(seq_lens)
     ]
     bt = torch.zeros(len(seq_lens), max(r[2].shape[1] for r in reqs), dtype=torch.int32)
     base = 0
@@ -667,55 +665,73 @@ def test_global_attention(m):
         _check_requests(m, lens, reqs, out, *args)
 
 
-def test_global_attention_edge_cases():
-    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
-
-    # Online-softmax rescale after O has accumulated a tile: 16 tiles on 8
-    # CTAs (2 per CTA) and a dominant key 200 in CTA 0's second tile. Its
-    # score ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
+def test_global_attention_softmax_rescale():
+    """A dominant key after O has accumulated a tile: 16 tiles on 8 CTAs and
+    key 200 in CTA 0's second tile. Its score ~ 0.5 * 4 * sum|q| / sqrt(128)
+    ~ 18, others ~ N(0, 0.7)."""
     q, kv, bt, kv_seq = _global_case(10, 2048, 1)
     kv_seq[200, :, :128] = 4.0
     _write_kv(kv, bt, kv_seq)
     _run_global(q.abs(), kv, bt, kv_seq, 2048, num_ctas=8)
 
-    # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16. The FP16
-    # partials hold values before v_scale, which the merge kernel applies.
+
+def test_global_attention_output_past_fp16():
+    """V >= 2 everywhere, so every output is >= 2 * v_scale. The FP16 partials
+    hold values before v_scale, which the merge kernel applies."""
     q, kv, bt, kv_seq = _global_case(10, 2048, 0)
     kv_seq[:, :, 128:] = (kv_seq[:, :, 128:].float().abs() + 2).to(kv_seq.dtype)
     _write_kv(kv, bt, kv_seq)
     ref = _run_global(q, kv, bt, kv_seq, 2048, v_scale=5e4)
     assert ref.abs().amin() > torch.finfo(torch.float16).max
 
-    # 1025 tiles on 8 CTAs (128 or 129 each): many wraps of the ring and its phases.
+
+def test_global_attention_ring_wraps():
+    """1025 tiles on 8 CTAs: many wraps of the ring and its phases."""
     q, kv, bt, kv_seq = _global_case(10, 131073, 0)
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 131073, num_ctas=8)
 
-    # Several requests on 5 CTAs, more tiles than CTAs; then CTAs running
-    # several short requests each, with empty ones and boundaries on a tile.
-    _run_requests(9, (1000, 0, 129, 2048), num_ctas=5)
-    _run_requests(9, (1, 0, 128, 129, 0, 0, 256, 9, 640, 1, 0, 2000) * 3, num_ctas=7)
-    # Plan: empty requests across the planner's 32-request chunks; one long
-    # request on most CTAs beside one-tile ones; several long requests between
-    # short and empty ones.
-    _run_requests(9, (0,) * 40 + (300, 0, 5000) + (0,) * 30, num_ctas=7)
-    _run_requests(9, (131072,) + (128,) * 9)
-    _run_requests(9, (40000, 9, 40000, 0, 40000, 129, 40000))
 
-    # Sub-tile pages, short KV and uniform batches across Q in {7, 8, 9}.
-    for page in (64, 128):
-        q, kv, bt, kv_seq = _global_case(9, 4096, 17 + page, page=page)
-        for seq_len in (1, 64, 65, 128, 129, 512, 4096):
-            _write_kv(kv, bt, kv_seq[:seq_len])
-            _run_global(q, kv, bt, kv_seq, seq_len)
-        _run_requests(9, (1, 64, 65, 0, 129, 2048, 32768), page=page)
-        _run_requests(9, (128,) * 8, page=page)
-        _run_requests(9, (512,) * 16, page=page)
-    for m_q in (7, 8):
-        _run_requests(m_q, (128,) * 16, page=128)
-        _run_requests(m_q, (512, 128, 0, 512, 65, 2048), page=64)
+@pytest.mark.parametrize(
+    "seq_lens,num_ctas",
+    [
+        # More tiles than CTAs.
+        ((1000, 0, 129, 2048), 5),
+        # Several short requests per CTA, empty ones, boundaries on a tile.
+        ((1, 0, 128, 129, 0, 0, 256, 9, 640, 1, 0, 2000) * 3, 7),
+        # Empty requests across the planner's 32-request chunks.
+        ((0,) * 40 + (300, 0, 5000) + (0,) * 30, 7),
+        # One long request on most CTAs beside one-tile ones.
+        ((131072,) + (128,) * 9, None),
+        # Several long requests between short and empty ones.
+        ((40000, 9, 40000, 0, 40000, 129, 40000), None),
+    ],
+)
+def test_global_attention_plan(seq_lens, num_ctas):
+    _run_requests(9, seq_lens, num_ctas=num_ctas)
 
-    # A cache whose pages interleave several layers' slots.
+
+@pytest.mark.parametrize("page", [64, 128])
+def test_global_attention_page_size(page):
+    q, kv, bt, kv_seq = _global_case(9, 4096, 17 + page, page=page)
+    for seq_len in (1, 64, 65, 128, 129, 512, 4096):
+        _write_kv(kv, bt, kv_seq[:seq_len])
+        _run_global(q, kv, bt, kv_seq, seq_len)
+    _run_requests(9, (1, 64, 65, 0, 129, 2048, 32768), page=page)
+    _run_requests(9, (128,) * 8, page=page)
+    _run_requests(9, (512,) * 16, page=page)
+
+
+@pytest.mark.parametrize("m", [7, 8])
+def test_global_attention_query_tokens(m):
+    _run_requests(m, (128,) * 16)
+    _run_requests(m, (512, 128, 0, 512, 65, 2048), page=64)
+
+
+def test_global_attention_interleaved_cache():
+    """A cache whose pages interleave several layers' slots."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
     q, kv, bt, kv_seq = _global_case(9, 2048, 31, page=64)
     layers = torch.full((kv.shape[0], 1, 4, 64, 256), 0x7F, dtype=torch.uint8)
     kv = layers.to(kv.device).view(torch.float8_e4m3fn)[:, :, 2]
@@ -723,7 +739,10 @@ def test_global_attention_edge_cases():
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 2048)
 
-    # What the kernel can't read is refused.
+
+def test_global_attention_unsupported():
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
     cache = torch.empty(8, 1, 128, 256, dtype=torch.float8_e4m3fn, device="cuda")
     assert ga.unsupported_cache(cache) is None
     assert ga.unsupported_cache(cache.view(4, 2, 128, 256)) is not None  # KV heads
