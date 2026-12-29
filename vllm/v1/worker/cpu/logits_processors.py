@@ -12,7 +12,7 @@ import torch
 
 import vllm.envs as envs
 from vllm import _cpu_ops as ops
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import MAX_DRY_EXTRA_MATCH_LEN, DRYParams, SamplingParams
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -330,6 +330,84 @@ class CPUPenalties(_CPULogitsProcessor):
         presence = presence_by_row[output_rows]
         flat_logits[output_ids_flat] -= frequency * counts + presence
         return logits
+
+
+class CPUDRY(_CPULogitsProcessor):
+    def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState):
+        super().__init__(vllm_config, req_states)
+        self.params: list[tuple[DRYParams, frozenset[int]] | None] = [
+            None
+        ] * req_states.max_num_reqs
+
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        dry = sampling_params.dry
+        if dry is None or dry.multiplier == 0.0:
+            self.params[req_idx] = None
+            return False
+        breakers = frozenset(sampling_params._dry_sequence_breaker_ids or ())
+        self.params[req_idx] = (dry, breakers)
+        return True
+
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        for row, req_idx in self._request_rows(ctx):
+            params = self.params[req_idx]
+            if params is None:
+                continue
+            dry, breakers = params
+            total_len = int(self.req_states.total_len[req_idx])
+            first_row = row - int(ctx.expanded_local_pos[row])
+            context = torch.cat(
+                (
+                    self.req_states.all_token_ids[req_idx, :total_len],
+                    ctx.input_ids[first_row + 1 : row + 1].to(torch.int32),
+                )
+            )
+            if dry.range > 0:
+                context = context[-dry.range :]
+            penalty = _dry_penalty(context, dry, breakers, logits.shape[1])
+            if penalty is not None:
+                logits[row] -= penalty
+        return logits
+
+
+def _dry_penalty(
+    context: torch.Tensor, dry: DRYParams, breakers: frozenset[int], vocab_size: int
+) -> torch.Tensor | None:
+    """Per-token DRY penalty for the token following `context`, or None."""
+    n = context.numel()
+    tail = context.flip(0).tolist()
+    # Repeats can't extend past a sequence breaker at the end of the context.
+    max_len = min(n - 1, dry.allowed_length + MAX_DRY_EXTRA_MATCH_LEN)
+    for k in range(max_len):
+        if tail[k] in breakers:
+            max_len = k
+            break
+    if max_len < dry.allowed_length:
+        return None
+
+    # match_len[j - 1]: how far the tokens before position j match the tokens
+    # at the end of the context.
+    candidate_pos = torch.arange(1, n)
+    alive = torch.ones(n - 1, dtype=torch.bool)
+    match_len = torch.zeros(n - 1, dtype=torch.int64)
+    for k in range(max_len):
+        p = candidate_pos - 1 - k
+        alive &= (p >= 0) & (context[p.clamp(min=0)] == tail[k])
+        if not alive.any():
+            break
+        match_len += alive
+
+    repeated = match_len >= dry.allowed_length
+    tokens = context[1:][repeated].long()
+    in_vocab = (tokens >= 0) & (tokens < vocab_size)
+    if not in_vocab.any():
+        return None
+    exponent = (match_len[repeated][in_vocab] - dry.allowed_length).float()
+    values = dry.multiplier * torch.pow(dry.base, exponent)
+    # A token repeated by several positions is penalized by its longest repeat.
+    return torch.zeros(vocab_size).scatter_reduce_(
+        0, tokens[in_vocab], values, reduce="amax"
+    )
 
 
 class CPUBadWords(_CPULogitsProcessor):

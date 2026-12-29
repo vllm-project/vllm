@@ -210,6 +210,84 @@ class RepetitionDetectionParams:
             )
 
 
+MAX_DRY_SEQUENCE_BREAKERS = 32
+"""Upper bound on `DRYParams.sequence_breakers` list length. Must match the
+per-request row width allocated by the sampler's `DRYState`."""
+
+MAX_DRY_EXTRA_MATCH_LEN = 64
+"""DRY measures repeats up to `allowed_length + MAX_DRY_EXTRA_MATCH_LEN` tokens,
+which bounds the cost on degenerate (e.g. single-token) contexts. With the
+default base, the penalty at the cap is ~1e15."""
+
+# The samplers keep DRY parameters in 32-bit buffers.
+_DRY_MAX_INT = 2**31 - 1
+_DRY_MAX_FLOAT = float(np.finfo(np.float32).max)
+
+
+@dataclass
+class DRYParams:
+    """Parameters for DRY ("Don't Repeat Yourself") sampling.
+
+    DRY penalizes tokens that would extend a sequence that already occurred
+    earlier in the context. A token that would extend a repeat of length
+    `n >= allowed_length` has `multiplier * base ** (n - allowed_length)`
+    subtracted from its logit.
+    """
+
+    multiplier: float = 0.0
+    """Strength of the penalty. Set to 0 to disable."""
+
+    base: float = 1.75
+    """How fast the penalty grows with the repeat length. Must be >= 1."""
+
+    allowed_length: int = 2
+    """Longest repeat that is not penalized. Must be >= 1."""
+
+    sequence_breakers: list[str] = field(default_factory=lambda: ["\n", ":", '"', "*"])
+    """Strings that end a repeat: matching stops at their tokens, so text
+    such as list markers and dialogue prefixes may repeat freely. Each string
+    maps to the last token of its tokenization."""
+
+    range: int = 0
+    """Number of most recent context tokens (prompt included) to search for
+    repeats. Set to 0 to search the whole context."""
+
+    def __post_init__(self):
+        if not 0.0 <= self.multiplier <= _DRY_MAX_FLOAT:
+            raise VLLMValidationError(
+                f"DRY multiplier must be in [0, {_DRY_MAX_FLOAT}], "
+                f"got {self.multiplier}.",
+                parameter="dry.multiplier",
+                value=self.multiplier,
+            )
+        if not 1.0 <= self.base <= _DRY_MAX_FLOAT:
+            raise VLLMValidationError(
+                f"DRY base must be in [1, {_DRY_MAX_FLOAT}], got {self.base}.",
+                parameter="dry.base",
+                value=self.base,
+            )
+        if not 1 <= self.allowed_length <= _DRY_MAX_INT:
+            raise VLLMValidationError(
+                f"DRY allowed_length must be in [1, {_DRY_MAX_INT}], "
+                f"got {self.allowed_length}.",
+                parameter="dry.allowed_length",
+                value=self.allowed_length,
+            )
+        if not 0 <= self.range <= _DRY_MAX_INT:
+            raise VLLMValidationError(
+                f"DRY range must be in [0, {_DRY_MAX_INT}], got {self.range}.",
+                parameter="dry.range",
+                value=self.range,
+            )
+        if len(self.sequence_breakers) > MAX_DRY_SEQUENCE_BREAKERS:
+            raise VLLMValidationError(
+                f"Too many DRY sequence_breakers: {len(self.sequence_breakers)}. "
+                f"The max number is {MAX_DRY_SEQUENCE_BREAKERS}.",
+                parameter="dry.sequence_breakers",
+                value=self.sequence_breakers,
+            )
+
+
 class RequestOutputKind(Enum):
     # Return entire output so far in every RequestOutput
     CUMULATIVE = 0
@@ -451,6 +529,11 @@ class SamplingParams(
     '\\emoji \\emoji \\emoji ...'). This feature can detect such behavior
     and terminate early, saving time and tokens."""
 
+    dry: DRYParams | None = None
+    """Parameters for DRY ("Don't Repeat Yourself") sampling, which penalizes
+    tokens that would extend a sequence repeated from earlier in the context."""
+    _dry_sequence_breaker_ids: list[int] | None = None
+
     # Debugging / RL-specific parameters. Not intended for production serving.
     routed_experts_prompt_start: int = 0
     """When enable_return_routed_experts is active, skip the first
@@ -507,6 +590,7 @@ class SamplingParams(
         extra_args: dict[str, Any] | None = None,
         skip_clone: bool = False,
         repetition_detection: RepetitionDetectionParams | None = None,
+        dry: DRYParams | None = None,
         logprob_token_ids: list[int] | None = None,
         routed_experts_prompt_start: int = 0,
         aux_output_start: int | None = None,
@@ -578,6 +662,7 @@ class SamplingParams(
             extra_args=extra_args,
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
+            dry=dry,
             routed_experts_prompt_start=routed_experts_prompt_start,
             aux_output_start=aux_output_start,
             aux_output_end=aux_output_end,
@@ -872,6 +957,15 @@ class SamplingParams(
                     self.stop_token_ids = list(eos_ids)
 
     def update_from_tokenizer(self, tokenizer: TokenizerLike) -> None:
+        if self.dry is not None:
+            # Prefix a letter so the breaker isn't tokenized as a word start.
+            self._dry_sequence_breaker_ids = list(
+                {
+                    tokenizer.encode(text="a" + s, add_special_tokens=False)[-1]
+                    for s in self.dry.sequence_breakers
+                    if s
+                }
+            )
         if not self.bad_words:
             return
         self._bad_words_token_ids = []
@@ -1523,6 +1617,8 @@ class SamplingParams(
             min_tokens=2,
             logit_bias={0: -1.0, 1: 0.5},
             _bad_words_token_ids=[[0], [1, 2]],
+            dry=DRYParams(multiplier=0.8),
+            _dry_sequence_breaker_ids=[0],
             logprobs=5,
             prompt_logprobs=1,
             watermarking=True,

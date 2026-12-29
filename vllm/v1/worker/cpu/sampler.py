@@ -21,6 +21,7 @@ from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
 from vllm.v1.worker.cpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.cpu.logits_processors import (
+    CPUDRY,
     CPUBadWords,
     CPULogitBiasState,
     CPUPenalties,
@@ -561,6 +562,7 @@ class CPUSampler:
         self.logits_processors: list[LogitsProcessor] = [
             logit_bias_state,
             self.penalties_state,
+            CPUDRY(vllm_config, lp_req_state),
             bad_words_state,
         ]
 
