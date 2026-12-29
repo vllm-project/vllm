@@ -73,6 +73,22 @@ def test_rejects_canonical_layout(tmp_path):
         OffloadingSpecFactory.create_spec(config)
 
 
+@pytest.mark.parametrize(
+    "budget,match",
+    [
+        (1 << 30, "sync_load_budget_bytes is not supported by FSOffloadingSpec"),
+        ("1GiB", "sync_load_budget_bytes must be an integer, got '1GiB'"),
+    ],
+)
+def test_rejects_sync_loads(tmp_path, budget, match):
+    with pytest.raises(ValueError, match=match):
+        _make_spec(tmp_path, sync_load_budget_bytes=budget)
+
+
+def test_accepts_zero_sync_load_budget(tmp_path):
+    _make_spec(tmp_path, sync_load_budget_bytes=0)
+
+
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])
 def test_invalid_access_mode_raises_at_construction(tmp_path, access_mode):
     with pytest.raises(ValueError, match="Invalid access_mode"):
@@ -93,7 +109,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(
-        [key], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
+        [key], [16], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
     )
 
     assert output is not None
@@ -127,15 +143,15 @@ def test_store_events_need_the_global_and_tier_flags(
     )
     manager = spec.get_manager(None)
     stored, failed = make_offload_key(b"a", 0), make_offload_key(b"b", 0)
-    ctx = ReqContext(req_id="r1", _offload_key_positions={stored: 16, failed: 32})
+    ctx = ReqContext(req_id="r1")
     trigger = StoreTrigger.ON_COMPUTE
-    manager.prepare_store([stored, failed], ctx, trigger=trigger)
+    manager.prepare_store([stored, failed], [16, 32], ctx, trigger=trigger)
 
     result = manager.on_step_end(
         StepEndContext(
             transfers=[
-                CompletedTransfer([stored], ctx, trigger=trigger),
-                CompletedTransfer([failed], ctx, trigger=trigger, success=False),
+                CompletedTransfer([stored], [16], ctx, trigger=trigger),
+                CompletedTransfer([failed], [32], ctx, trigger=trigger, success=False),
             ]
         )
     )

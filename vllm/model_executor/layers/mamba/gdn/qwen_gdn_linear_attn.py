@@ -1236,6 +1236,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
         num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
+        logical_window = self.replayssm_buffer_len
+        assert logical_window is not None
 
         def materialize(num_reqs: int) -> None:
             gdn_replayssm_materialize(
@@ -1249,6 +1251,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
                 ring_buffer_len=ring_buffer_len,
+                logical_window=logical_window,
             )
 
         return materialize
@@ -3068,7 +3071,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if use_cp:
             # A fresh sequence reads its own slot: zero it first (the others
-            # zero the unused null slot).
+            # zero the null slot).
             ssm_state.index_fill_(
                 0,
                 torch.where(has_initial_state, NULL_BLOCK_ID, state_indices).long(),
@@ -3076,9 +3079,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             read_indices, write_indices = state_indices, None
         else:
-            # A fresh sequence reads row -1, the zero state.
+            # A fresh sequence reads row -1, the zero state. Dummy rows point at
+            # the null block, which must stay clean: they write row -1, i.e.
+            # nothing.
             read_indices = torch.where(has_initial_state, state_indices, -1)
-            write_indices = state_indices
+            write_indices = state_indices.masked_fill(
+                state_indices == NULL_BLOCK_ID, -1
+            )
         state_checkpoints = None
         if plan is not None:
             (state_checkpoints,) = current_workspace_manager().get_simultaneous(
@@ -3104,6 +3111,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             state_indices=read_indices,
             output_state_indices=write_indices,
         )
+        if use_cp:
+            # The CP route writes every row in place, dummy rows included.
+            ssm_state[NULL_BLOCK_ID].zero_()
         if plan is None:
             return core_out
         assert attn_metadata.checkpoint is not None
@@ -3117,6 +3127,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
             recurrent_rows=plan.rows,
+            trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out
 
@@ -3169,6 +3180,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_checkpoint=checkpoint_state,
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
+            trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out
 
@@ -3233,6 +3245,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_checkpoint=checkpoint_state,
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
+            trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out, final_state
 
@@ -3598,24 +3611,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         out: torch.Tensor,
     ) -> None:
         from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-            layer_norm_fwd,
+            rms_norm_gated_per_head,
         )
 
-        num_tokens, num_heads, head_dim = x.shape
-        assert output_gate.shape == x.shape
-        assert out.shape == x.shape
-        # A row per token, a group per head: reads the strided gate in place.
-        layer_norm_fwd(
-            x.view(num_tokens, num_heads * head_dim),
-            self.norm.weight.expand(num_heads, head_dim),
-            self.norm.bias,
+        rms_norm_gated_per_head(
+            x,
+            output_gate,
+            self.norm.weight,
             self.norm.eps,
-            z=output_gate.flatten(-2),
-            out=out.view(num_tokens, num_heads * head_dim),
-            group_size=head_dim,
-            norm_before_gate=self.norm.norm_before_gate,
-            is_rms_norm=True,
-            activation=self.norm.activation,
+            self.norm.norm_before_gate,
+            self.norm.activation,
+            bias=self.norm.bias,
+            out=out,
         )
 
     def _forward_core_fused_norm(

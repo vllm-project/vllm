@@ -169,9 +169,10 @@ class Sm100BF16x3RouterGemm:
         # tmem "allocation"
         # acc_main is for the 1st BF16 term. acc_res is for the 2nd and 3rd
         # BF16 terms, which are much smaller than the first term.
-        acc_main = 0
-        acc_res = BN
-        w_tmem_base = BN * 2
+        TMEM_COLS = 512
+        acc_main_off = 0
+        acc_res_off = BN
+        w_tmem_off = BN * 2
 
         if warp_id == 0:
             with cute.arch.elect_one():
@@ -222,6 +223,11 @@ class Sm100BF16x3RouterGemm:
 
         elif warp_id == 8:
             # MMA warp
+            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            acc_main = tmem_base + acc_main_off
+            acc_res = tmem_base + acc_res_off
+            w_tmem_base = tmem_base + w_tmem_off
             tma_stage_id = 0
             tma_parity = 0
 
@@ -271,6 +277,9 @@ class Sm100BF16x3RouterGemm:
 
         elif warp_id >= 4:
             # prep warps: decompose FP32 W into 3xBF16
+            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            w_tmem_base = tmem_base + w_tmem_off
             warp_id_ = warp_id % 4
 
             stage_id = 0
@@ -321,8 +330,10 @@ class Sm100BF16x3RouterGemm:
         else:
             # epilogue warps
             if warp_id == 0:
-                _tcgen05.alloc(taddr)
-            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=128)
+                _tcgen05.alloc(taddr, TMEM_COLS)
+                cute.arch.relinquish_tmem_alloc_permit()
+            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
 
             tiles_local = cute.ceil_div(k_tiles - bid_k, split_k)
             num_chunks = cute.ceil_div(tiles_local, num_tmem_acc)
@@ -338,9 +349,13 @@ class Sm100BF16x3RouterGemm:
                 w_row_idx = bid_m * BM + tid
                 for i in cutlass.range_constexpr(BN // WIDTH):
                     tcol = i * WIDTH
-                    main_regs.store(_tcgen05.ld(warp_id * 32, tcol, "32x32b", WIDTH))
+                    main_regs.store(
+                        _tcgen05.ld(warp_id * 32, tmem_base + tcol, "32x32b", WIDTH)
+                    )
                     res_regs.store(
-                        _tcgen05.ld(warp_id * 32, BN + tcol, "32x32b", WIDTH)
+                        _tcgen05.ld(
+                            warp_id * 32, tmem_base + BN + tcol, "32x32b", WIDTH
+                        )
                     )
                     _tcgen05.wait_ld()
 
@@ -360,7 +375,7 @@ class Sm100BF16x3RouterGemm:
                 # chunk 0: pure TMEM load, no accumulation.
                 cute.arch.mbarrier_wait(acc_full_mbar, 0)
                 _tcgen05.fence_after_thread_sync()
-                master_acc.store(_tcgen05.ld(warp_id * 32, 0, "32x32b", BN))
+                master_acc.store(_tcgen05.ld(warp_id * 32, tmem_base, "32x32b", BN))
                 _tcgen05.wait_ld()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(acc_empty_mbar)
@@ -373,7 +388,7 @@ class Sm100BF16x3RouterGemm:
                     for i in cutlass.range_constexpr(BN // WIDTH):
                         tcol = i * WIDTH
                         main_regs.store(
-                            _tcgen05.ld(warp_id * 32, tcol, "32x32b", WIDTH)
+                            _tcgen05.ld(warp_id * 32, tmem_base + tcol, "32x32b", WIDTH)
                         )
                         _tcgen05.wait_ld()
                         # CuteDSL refuses to compile
@@ -390,7 +405,9 @@ class Sm100BF16x3RouterGemm:
                 for i in cutlass.range_constexpr(BN // WIDTH):
                     tcol = i * WIDTH
                     res_regs.store(
-                        _tcgen05.ld(warp_id * 32, BN + tcol, "32x32b", WIDTH)
+                        _tcgen05.ld(
+                            warp_id * 32, tmem_base + BN + tcol, "32x32b", WIDTH
+                        )
                     )
                     _tcgen05.wait_ld()
                     master_view = cute.local_tile(master_acc, (WIDTH,), (i,))
@@ -406,7 +423,7 @@ class Sm100BF16x3RouterGemm:
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
             if warp_id == 0:
-                _tcgen05.dealloc()
+                _tcgen05.dealloc(tmem_base, TMEM_COLS)
 
     @cache
     @staticmethod
