@@ -628,6 +628,9 @@ def get_safetensors_index_weights_by_file(
     index did not assign to it, which happens when a checkpoint reuses a shard
     from another model. Detecting this reads safetensors headers, not tensor
     data.
+
+    Files that the index does not list are ignored here and are loaded as is,
+    so the result does not depend on the order of `hf_weights_files`.
     """
     index_file_name = os.path.join(hf_folder, index_file)
     if not os.path.isfile(index_file_name):
@@ -644,9 +647,10 @@ def get_safetensors_index_weights_by_file(
     for st_file in hf_weights_files:
         indexed_weights = weights_by_file.get(os.path.normpath(st_file))
         if indexed_weights is None:
-            # Shard is not covered by the index, so there is nothing to
-            # enforce. Leave the existing behavior untouched.
-            return None
+            # File is not covered by the index (for example, one picked up by
+            # `allow_patterns_overrides`). It is loaded as is and must not
+            # decide whether the indexed shards are filtered.
+            continue
         with safe_open(st_file, framework="pt") as f:
             stored_weights = set(f.keys())
         if stored_weights - indexed_weights:
@@ -1256,12 +1260,8 @@ def safetensors_weights_iterator(
     ):
         indexed_weights = None
         if indexed_weights_by_file is not None:
+            # A file the index does not list is loaded as is.
             indexed_weights = indexed_weights_by_file.get(os.path.normpath(st_file))
-            if indexed_weights is None:
-                raise ValueError(
-                    f"Safetensors shard {st_file!r} is not present in the "
-                    "checkpoint index"
-                )
         if safetensors_load_strategy == "eager":
             with open(st_file, "rb") as f:
                 state_dict = load(f.read())
@@ -1325,15 +1325,12 @@ def multi_thread_safetensors_weights_iterator(
     def _load_file(st_file: str):
         result = load_file(st_file, device="cpu")
         if indexed_weights_by_file is not None:
+            # A file the index does not list is loaded as is.
             indexed_weights = indexed_weights_by_file.get(os.path.normpath(st_file))
-            if indexed_weights is None:
-                raise ValueError(
-                    f"Safetensors shard {st_file!r} is not present in the "
-                    "checkpoint index"
-                )
-            for name in list(result):
-                if name not in indexed_weights:
-                    del result[name]
+            if indexed_weights is not None:
+                for name in list(result):
+                    if name not in indexed_weights:
+                        del result[name]
         return result
 
     if shuffle_safetensors_files:
