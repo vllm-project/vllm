@@ -40,14 +40,17 @@ logger = init_logger(__name__)
 
 @contextmanager
 def preserve_serving_state(model_runner: GPUModelRunner) -> Generator[None]:
-    """Keep a warmup out of the request pool and the KV cache."""
+    """Keep warmup requests out of the request pool, KV cache and seed stream."""
     # After the drain only parked streaming sessions still hold a slot, and
     # those are re-added from NewRequestData on their next chunk.
     _remove_all_requests(model_runner)
+    # Like unseeded requests, dummy sampler requests draw seeds from NumPy.
+    rng_state = np.random.get_state()
     model_runner.block_tables.redirect_writes_to_null_block = True
     try:
         yield
     finally:
+        np.random.set_state(rng_state)
         _remove_all_requests(model_runner)
         model_runner.block_tables.redirect_writes_to_null_block = False
         if model_runner.kv_block_zeroer is not None:
