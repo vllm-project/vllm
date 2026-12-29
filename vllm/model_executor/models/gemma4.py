@@ -28,8 +28,14 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    CompilationMode,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -37,6 +43,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
+from vllm.kernels.triton.fused_norm_add import fused_norm_add_norm, fused_norm_add_scale
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
@@ -690,6 +697,25 @@ class Gemma4Attention(nn.Module):
         return output
 
 
+def _use_fused_layer_tail(config) -> bool:
+    """Whether the fused norm-add kernels compute what the eager BI norms would."""
+    vllm_config = get_current_vllm_config()
+    model_config = vllm_config.model_config
+    # Bit-equality is validated on Hopper for dense layers without per-layer input.
+    return (
+        envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and vllm_config.compilation_config.mode == CompilationMode.NONE
+        and model_config is not None
+        and model_config.dtype == torch.bfloat16
+        and RMSNorm.enabled()
+        and config.hidden_size in (3840, 5376)
+        and getattr(config, "num_experts", None) is None
+        and not getattr(config, "hidden_size_per_layer_input", 0)
+    )
+
+
 class Gemma4DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -842,6 +868,7 @@ class Gemma4DecoderLayer(nn.Module):
 
         # Layer scalar (loaded from checkpoint) — applies to ALL text layers
         self.register_buffer("layer_scalar", torch.ones(1))
+        self.fuse_layer_tail = _use_fused_layer_tail(config)
 
     def forward(
         self,
@@ -864,12 +891,20 @@ class Gemma4DecoderLayer(nn.Module):
             **kwargs,
         )
 
-        hidden_states = self.post_attention_layernorm(hidden_states)
-
         # MLP runs unconditionally (same inputs for MoE and non-MoE).
-        hidden_states, residual = self.pre_feedforward_layernorm(
-            hidden_states, residual
-        )
+        if self.fuse_layer_tail:
+            hidden_states, residual = fused_norm_add_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight.data,
+                self.pre_feedforward_layernorm.weight.data,
+                self.post_attention_layernorm.variance_epsilon,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states, residual = self.pre_feedforward_layernorm(
+                hidden_states, residual
+            )
         hidden_states = self.mlp(hidden_states)
 
         if self.enable_moe_block:
@@ -887,6 +922,16 @@ class Gemma4DecoderLayer(nn.Module):
 
             # Combine MLP and MoE outputs
             hidden_states = hidden_states_1 + hidden_states_2
+
+        if self.fuse_layer_tail:
+            hidden_states = fused_norm_add_scale(
+                hidden_states,
+                residual,
+                self.post_feedforward_layernorm.weight.data,
+                self.layer_scalar,
+                self.post_feedforward_layernorm.variance_epsilon,
+            )
+            return hidden_states, None
 
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = hidden_states + residual

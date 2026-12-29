@@ -1064,6 +1064,8 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/kernels/triton/fused_norm_add.py
+    - vllm/model_executor/models/gemma4.py
     - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
@@ -1072,6 +1074,7 @@ steps:
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+    - VLLM_BATCH_INVARIANT=1 pytest -v -s tests/v1/determinism/test_fused_norm_add_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
     - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
