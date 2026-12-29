@@ -5568,6 +5568,8 @@ def test_fusion_pass_op_priority():
     [
         ("deepep_v2", False, True),
         ("deepep_v2", True, False),
+        ("mooncake_ep_v2", False, True),
+        ("mooncake_ep_v2", True, False),
         ("deepep_low_latency", False, False),
     ],
 )

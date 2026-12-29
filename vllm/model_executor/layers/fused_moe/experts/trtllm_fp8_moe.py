@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -119,6 +120,13 @@ class TrtLlmFp8ExpertsBase:
         )
         if not supported:
             return supported, reason
+        if moe_config.use_mooncake_ep_v2_kernels:
+            config = get_current_vllm_config_or_none()
+            if (weight_key, activation_key) != (
+                kFp8Static128BlockSym,
+                kFp8Dynamic128Sym,
+            ) or (config is not None and config.kernel_config.deepep_v2_do_expand):
+                return False, "Mooncake EP V2 requires contiguous Block FP8 dispatch"
         if (
             moe_config.swiglu_limit is not None
             or moe_config.swiglu_alpha is not None
@@ -241,7 +249,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
     """Fp8 TRTLLM-Gen MoE kernels. Supports modular interface.
 
     The TRTLLM-Gen kernel skips padding rows at tile granularity, so it can
-    consume the padded contiguous layout produced by DeepEP v2.
+    consume the padded contiguous layout produced by DeepEP V2 or Mooncake EP V2.
     """
 
     @staticmethod
@@ -254,6 +262,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
             not moe_parallel_config.use_all2all_kernels
             or moe_parallel_config.use_ag_rs_all2all_kernels
             or moe_parallel_config.use_deepep_v2_kernels
+            or moe_parallel_config.use_mooncake_ep_v2_kernels
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
             or moe_parallel_config.use_fi_nvl_two_sided_kernels
         )
