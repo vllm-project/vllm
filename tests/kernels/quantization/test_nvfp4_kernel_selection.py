@@ -74,12 +74,6 @@ def _cuda_selection(capability: int = 100):
             "vllm.platforms.current_platform.get_device_capability",
             return_value=DeviceCapability(capability // 10, capability % 10),
         ),
-        # Skipped by the W4A16 auto preference on SM100.
-        patch.object(
-            FlashInferCuteDslNvFp4W4A16LinearKernel,
-            "is_supported",
-            return_value=(False, "patched"),
-        ),
         ExitStack() as stack,
     ):
         for kernel_cls in registry:

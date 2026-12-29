@@ -259,6 +259,15 @@ def _keep_left_out(
 
 def _module_refusal(model: torch.nn.Module) -> str | None:
     """Why the model's modules cannot reload directly, if they cannot."""
+    from vllm.model_executor.kernels.linear.mxfp6.humming import (
+        HummingMxFp6LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.nvfp4.humming import (
+        HummingNvFp4LinearKernel,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingExpertsBase,
+    )
     from vllm.model_executor.layers.quantization.humming import (
         HummingLinearMethod,
         HummingMoEMethod,
@@ -285,6 +294,14 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
             # its post-load processing runs once per quant method (a guard on
             # the method, not the module): a reload would keep checkpoint bytes
             return f"humming ({name})"
+        # their conversion looks checkpoint tensors up by names it changes
+        experts_cls = getattr(method, "experts_cls", None)
+        kernels = getattr(getattr(module, "scheme", method), "__dict__", {}).values()
+        if (experts_cls and issubclass(experts_cls, HummingExpertsBase)) or any(
+            isinstance(k, (HummingNvFp4LinearKernel, HummingMxFp6LinearKernel))
+            for k in kernels
+        ):
+            return f"humming kernels ({name})"
     return None
 
 

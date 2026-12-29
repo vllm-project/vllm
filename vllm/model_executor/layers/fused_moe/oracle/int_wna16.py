@@ -41,7 +41,6 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     make_moe_kernel,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     check_moe_marlin_supports_config,
     marlin_moe_padded_intermediate,
@@ -177,7 +176,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
     if current_platform.is_xpu():
         return [WNA16MoEBackend.XPU]
 
-    backends = [
+    return [
         # Native HIP kernels, gated on gfx11 / gfx1100 by
         # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
@@ -188,13 +187,12 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         # HIP decode + Triton prefill, gated on gfx115x.
         WNA16MoEBackend.RDNA_HYBRID,
         WNA16MoEBackend.FLASHINFER_TRTLLM,
+        WNA16MoEBackend.HUMMING,
         WNA16MoEBackend.MARLIN,
         WNA16MoEBackend.BATCHED_MARLIN,
         WNA16MoEBackend.TRITON,
-        WNA16MoEBackend.HUMMING,
         WNA16MoEBackend.EMULATION,
     ]
-    return prioritize_humming(backends)
 
 
 # int4 runs as DA8W4 and int8 as DA8W8. The op infers which from the pack factor

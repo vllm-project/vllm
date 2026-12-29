@@ -29,7 +29,6 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
-from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_nvfp4_moe_layer_for_marlin,
 )
@@ -257,11 +256,10 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
         NvFp4MoeBackend.VLLM_CUTLASS,
-        NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.HUMMING,
+        NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.EMULATION,
     ]
-    AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
     per_token_activation = activation_key == kNvfp4DynamicToken
     if per_token_activation:
         AVAILABLE_BACKENDS = [

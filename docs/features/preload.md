@@ -679,6 +679,10 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   Serialized `compressed-tensors` WNA16 linear layers can reuse Marlin-packed
   weights with FP16/BF16 activations. Humming, other WNA16 backends and MoE
   are not enabled by this support.
+  Automatic selection prefers Humming to Marlin on NVIDIA GPUs, so reusing
+  Marlin-packed weights, including those of `fp8` checkpoints on GPUs without
+  FP8 support, requires `--linear-backend marlin` (and `--moe-backend marlin`
+  for MoE) on both the daemon and engine.
   Serialized `compressed-tensors` MXFP8 dense linear layers support CUDA IPC
   with the FlashInfer CUTLASS and CuTe-DSL MXFP8 backends. Use the same
   linear backend on the daemon and engine to reuse processed weights and

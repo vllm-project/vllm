@@ -11,6 +11,11 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear import (
+    HummingLinearKernel,
+    MarlinLinearKernel,
+    MPLinearLayerConfig,
+)
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     GPTQ_MARLIN_TILE,
@@ -45,6 +50,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
+from vllm.utils.import_utils import has_humming
 
 # (size_n, size_k) rank-local shapes that violate Marlin tile alignment,
 # e.g. produced by TP-sharding dims that are valid at TP=1.
@@ -509,6 +515,34 @@ def test_awq_zp_marlin_padded_round_trip(shape):
 
     assert output.shape == (8, size_n)
     torch.testing.assert_close(output, ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(
+    _gpu_marlin_unsupported() or not has_humming(),
+    reason="needs a Marlin GPU and humming",
+)
+@pytest.mark.parametrize(
+    "size_k,size_n,act_type,supported",
+    [
+        (520, 520, torch.bfloat16, True),
+        (512, 500, torch.bfloat16, False),
+        (500, 512, torch.bfloat16, False),
+        (520, 512, torch.int8, False),
+    ],
+)
+def test_wna16_shapes_humming_rejects(size_k, size_n, act_type, supported):
+    """Humming's kernel generator asserts on vectors that are not 16-byte aligned."""
+    config = MPLinearLayerConfig(
+        full_weight_shape=(size_k, size_n),
+        partition_weight_shape=(size_k, size_n),
+        weight_type=scalar_types.uint4b8,
+        act_type=act_type,
+        group_size=-1,
+        zero_points=False,
+    )
+    assert HummingLinearKernel.can_implement(config)[0] is supported
+    if act_type == torch.bfloat16:
+        assert MarlinLinearKernel.can_implement(config)[0]
 
 
 class _FakeLinear:

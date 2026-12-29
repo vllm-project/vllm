@@ -32,6 +32,7 @@ from vllm.model_executor.utils import (
     get_live_param,
     kernel_parameters,
     move_parameter,
+    refill_derived,
     replace_parameter,
     retire_parameter,
     set_kernel_parameter,
@@ -101,6 +102,19 @@ def replace_layer_parameters(
         retire_parameter(layer, name)
     for name, tensor in tensors.items():
         set_kernel_parameter(layer, name, tensor)
+
+
+def check_humming_linear_shape(
+    size_n: int, size_k: int, activation_bits: int = 16
+) -> tuple[bool, str | None]:
+    """Whether Humming's input and output vector alignment admits the weight."""
+    align_k = 128 // activation_bits
+    if size_n % 8 or size_k % align_k:
+        return False, (
+            f"Humming requires output size {size_n} to be a multiple of 8 and "
+            f"input size {size_k} a multiple of {align_k}"
+        )
+    return True, None
 
 
 def convert_linear_layer_to_humming_standard(
@@ -330,7 +344,9 @@ class HummingLinearForward:
                     "gemm_type": "dense",
                 }
             ),
-            locks=_hm.create_humming_locks(layer.weight.device),
+            locks=refill_derived(
+                layer, "_humming_locks", _hm.create_humming_locks(layer.weight.device)
+            ),
             tensors=tensors,
             input_scale=input_scale,
             bias=get_live_param(layer, "bias"),

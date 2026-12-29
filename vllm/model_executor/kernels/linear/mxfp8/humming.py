@@ -5,6 +5,7 @@ import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
+    check_humming_linear_shape,
     convert_linear_layer_to_humming_standard,
     humming_executed_input_quant_key,
     prepare_humming_linear,
@@ -50,7 +51,7 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
 
     @classmethod
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
-        return True, None
+        return check_humming_linear_shape(*c.weight_shape)
 
     @classmethod
     def executed_activation_key(

@@ -450,8 +450,8 @@ def test_constrain_cdna_tiles_sets_the_kernel_flags(
 def test_gpt_oss_priority_triton_vs_marlin(
     monkeypatch: pytest.MonkeyPatch, family: int | None, marlin_first: bool
 ):
-    """MARLIN stays the default on SM110 (unbenchmarked) and SM12x (small tiles
-    only) while TRITON remains selectable explicitly."""
+    """MARLIN stays ahead of TRITON on SM110 (unbenchmarked) and SM12x (small
+    tiles only) while TRITON remains selectable explicitly."""
     monkeypatch.setattr(mxfp4_oracle.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
         mxfp4_oracle.current_platform,

@@ -31,7 +31,6 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
 )
-from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     _swizzle_mxfp4,
 )
@@ -471,9 +470,9 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         # TRITON_UNFUSED has bug with MTP support
         # TODO re-enable after kernel is fixed
         # TRITON_UNFUSED
+        Mxfp4MoeBackend.HUMMING,
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
-        Mxfp4MoeBackend.HUMMING,
         Mxfp4MoeBackend.ZEN_CPU,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.EMULATION,
@@ -485,24 +484,18 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         # Keep TRITON as an opt-in. Consumer Blackwell: the OAI Triton kernels
         # run but their 99KB shared memory budget caps them at small tiles, so
         # MARLIN prefills ~10% faster at equal decode throughput. Jetson Thor
-        # (SM110): MARLIN stays the default as it has not been benchmarked.
+        # (SM110) has not been benchmarked.
         _AVAILABLE_BACKENDS.remove(Mxfp4MoeBackend.TRITON)
         _AVAILABLE_BACKENDS.insert(
             _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.BATCHED_MARLIN) + 1,
             Mxfp4MoeBackend.TRITON,
         )
-    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
-        _AVAILABLE_BACKENDS.remove(Mxfp4MoeBackend.HUMMING)
-        _AVAILABLE_BACKENDS.insert(
-            _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.MARLIN),
-            Mxfp4MoeBackend.HUMMING,
-        )
-    return prioritize_humming(_AVAILABLE_BACKENDS)
+    return _AVAILABLE_BACKENDS
 
 
 def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     """Get available backends in priority order. SM100+ prefers DeepGEMM FP4 /
-    TRTLLM MXFP8; SM90 falls through to Humming or Marlin (the
+    TRTLLM MXFP8; SM90 falls through to Humming, then Marlin (the
     backend-level `is_supported_config` check filters by device capability).
     """
     if current_platform.is_rocm():
@@ -516,18 +509,17 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [Mxfp4MoeBackend.XPU]
     if current_platform.is_cpu():
         return [Mxfp4MoeBackend.ZEN_CPU, Mxfp4MoeBackend.CPU]
-    _AVAILABLE_BACKENDS = [
+    return [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
         # TRITON_UNFUSED has bug with MTP support
         # TODO re-enable after kernel is fixed
         # TRITON_UNFUSED
+        Mxfp4MoeBackend.HUMMING,
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
-        Mxfp4MoeBackend.HUMMING,
     ]
-    return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
