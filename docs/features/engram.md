@@ -81,6 +81,16 @@ the low nibble. If specified, `engram_embed_block_size` must be `32`,
 match `engram_layer_ids`. Mixed per-layer table formats are not supported.
 These fields are read from checkpoint metadata.
 
+DeepSeek V4.1 normally assigns whole hash heads to each shard. The shard count
+is the TP size, multiplied by the Engram DP size when the table is also
+DP-sharded. If this leaves any rank without a head, vLLM instead assigns every
+rank a balanced, contiguous range of the flattened table rows. Each rank looks
+up every hash head, writes zeros for rows outside its range, and sums the
+partial results with all-reduce. For example, 24 heads over 16 ranks use row
+ranges of approximately 1.5 heads each instead of leaving four ranks empty.
+This balances table storage, while every rank performs lookup work and the
+Engram DP and TP groups exchange full lookup results.
+
 ## CPU offload
 
 Engram tables dwarf typical embedding weights: [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)

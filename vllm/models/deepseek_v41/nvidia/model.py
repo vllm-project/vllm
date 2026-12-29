@@ -1537,6 +1537,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if getattr(layer, "engram", None) is not None
             and layer.engram.embed_tokens.tp_size > 1
             and layer.engram.embed_tokens.dp_size == 1
+            and not layer.engram.embed_tokens.row_wise
             and layer.engram._batch is None
         ]
         if not engrams:

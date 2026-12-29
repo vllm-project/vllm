@@ -41,6 +41,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.device_communicators.shm_broadcast import (
     SHM_PATH,
@@ -511,8 +512,8 @@ def _engram_head_shard_weight_loader(
     *,
     max_copy_bytes: int | None = None,
 ) -> None:
-    """Load this rank's complete head buckets. ue8m0 scales arrive as
-    float8_e8m0fnu; keep the raw bytes (the param stores uint8)."""
+    """Load this rank's complete head buckets or contiguous row range.
+    ue8m0 scales arrive as float8_e8m0fnu; keep the raw bytes."""
     part_rows = param.shape[0]
     if loaded_weight.dtype == torch.float8_e8m0fnu:
         loaded_weight = loaded_weight.view(torch.uint8)
@@ -584,8 +585,9 @@ def _engram_lookup_kernel(
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
 
-    Only this rank's heads are read; padded heads write zeros for all-gather.
-    `weight`/`scales` may address pinned host memory through UVA. If SORTED,
+    Only rows in this rank's range are read; unowned rows and padded heads
+    write zeros for all-reduce or all-gather. `weight`/`scales` may address
+    pinned host memory through UVA. If SORTED,
     `ids` holds rows relative to vocab_start in table order and `sorted_dst`
     their output rows. SOFTWARE_FP8 (GPUs below SM89, which Triton gives no
     FP8 type): `weight` holds the E4M3 bytes as uint8 and they are decoded
@@ -698,10 +700,10 @@ def _engram_lookup_kernel(
 
 
 def engram_head_shard_rank() -> int:
-    """This rank's slot among the hash-head shards of one engram table.
+    """This rank's slot among the head or row shards of one engram table.
 
-    TP-major, so the shards a DP gather brings in are contiguous heads and
-    the following TP gather completes the head order.
+    TP-major, so head-wise DP gathers and the TP gather complete head order;
+    row-wise shards use the same slots for balanced ranges.
     """
     dp_group = get_engram_dp_group()
     dp_size = dp_group.world_size if dp_group is not None else 1
@@ -1026,9 +1028,10 @@ class ParallelEngramEmbedding(nn.Module):
 
     Heads are TP-sharded, and additionally DP-sharded across a node-local
     group unless the table lives in (DP-shared) pinned host memory or its rows
-    are split over the DP group's HBM. MXFP4 rows are E2M1 values, two per
-    byte (even column in the low nibble), stored as uint8 since torch has no
-    4-bit dtype.
+    are split over the DP group's HBM. If whole-head sharding leaves a rank
+    empty, all shards instead own balanced row ranges and reduce their lookup
+    results. MXFP4 rows are E2M1 values, two per byte (even column in the low
+    nibble), stored as uint8 since torch has no 4-bit dtype.
     """
 
     _weight_loader: Callable[[nn.Parameter, torch.Tensor], None] = staticmethod(
@@ -1104,17 +1107,24 @@ class ParallelEngramEmbedding(nn.Module):
         self.block_size = block_size
         self.n_hash_cols = len(head_sizes)
         self.tp_size = get_tensor_model_parallel_world_size()
-        num_shards, head_rank = self._get_shard_info()
+        num_shards, shard_rank = self._get_shard_info()
         self.part_n_hash_cols = triton.cdiv(self.n_hash_cols, num_shards)
-        # TODO: Support row-wise sharding when there are too few hash heads.
-        assert (num_shards - 1) * self.part_n_hash_cols < self.n_hash_cols, (
-            f"Engram sharding leaves ranks without hash heads: "
-            f"{self.n_hash_cols} heads over {num_shards} shards"
-        )
-        self.head_start = head_rank * self.part_n_hash_cols
-        head_end = self.head_start + self.part_n_hash_cols
-        self.vocab_start_idx = sum(head_sizes[: self.head_start])
-        self.vocab_end_idx = sum(head_sizes[:head_end])
+        self.row_wise = (num_shards - 1) * self.part_n_hash_cols >= self.n_hash_cols
+        if self.row_wise:
+            self.part_n_hash_cols = self.n_hash_cols
+            self.head_start = 0
+            rows_per_shard, remainder = divmod(sum(head_sizes), num_shards)
+            self.vocab_start_idx = shard_rank * rows_per_shard + min(
+                shard_rank, remainder
+            )
+            self.vocab_end_idx = (
+                self.vocab_start_idx + rows_per_shard + (shard_rank < remainder)
+            )
+        else:
+            self.head_start = shard_rank * self.part_n_hash_cols
+            head_end = self.head_start + self.part_n_hash_cols
+            self.vocab_start_idx = sum(head_sizes[: self.head_start])
+            self.vocab_end_idx = sum(head_sizes[:head_end])
         self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
         # Peer tables keep the full lookup range but store one row slice.
         self.peer_rows, row_start = 0, self.vocab_start_idx
@@ -1298,7 +1308,7 @@ class ParallelEngramEmbedding(nn.Module):
     def lookup(
         self, indices: torch.Tensor, out: torch.Tensor, background: bool = False
     ) -> None:
-        """Look up local heads into BF16, or packed FP8 bytes followed by scales.
+        """Look up local rows into BF16, or packed FP8 bytes followed by scales.
 
         `background` limits the grid to leave SMs for concurrent work.
         """
@@ -1375,7 +1385,7 @@ class ParallelEngramEmbedding(nn.Module):
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         """indices: [num_tokens, n_hash_cols] -> [num_tokens, n_hash_cols, dim]
-        bf16, gathered from all shards for this replica's tokens."""
+        bf16, gathered or reduced from all shards for this replica's tokens."""
         num_tokens = indices.shape[0]
         if self.dp_size > 1:
             indices = gather_engram_hashes(indices)
@@ -1385,6 +1395,21 @@ class ParallelEngramEmbedding(nn.Module):
             device=indices.device,
         )
         self.lookup(indices, out)
+        if self.row_wise:
+            if out.numel() == 0:
+                return out
+            if self.dp_size > 1:
+                group = get_engram_dp_group()
+                assert group is not None
+                out = group.all_reduce(out)
+            if self.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            if self.dp_size > 1:
+                assert group is not None
+                slot = out.shape[0] // self.dp_size
+                start = group.rank_in_group * slot
+                out = out[start : start + num_tokens]
+            return out
         if self.dp_size > 1:
             out = _gather_engram_rows(out, num_tokens)
         if self.tp_size > 1:
@@ -1661,6 +1686,7 @@ class EngramBatch:
         table = layers[0].embed_tokens
         if (
             table.dp_size == 1
+            or table.row_wise
             or any(layer.embed_tokens.packed_fp4 for layer in layers)
             or table.tp_size > 1
             or table.dim % 128
@@ -1887,6 +1913,12 @@ class Engram(nn.Module):
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
+            if self.embed_tokens.row_wise:
+                if staged.numel() == 0:
+                    return staged
+                group = get_engram_dp_group()
+                assert group is not None
+                return group.all_reduce(staged)
             return _gather_engram_rows(staged, num_tokens)
         return self.staged_rows[:num_tokens]
 
@@ -1901,10 +1933,35 @@ class Engram(nn.Module):
         self.wkv.gather_output = False
 
     def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
-        """Gather heads, returning only local tokens when SP is enabled."""
-        rows = self._ready_rows(hash_ids.shape[0])
-        if self.embed_tokens.tp_size == 1:
+        """Gather heads or reduce rows, returning local tokens when SP is on."""
+        num_tokens = hash_ids.shape[0]
+        rows = self._ready_rows(num_tokens)
+        if self.embed_tokens.tp_size == 1 and not self.embed_tokens.row_wise:
             return rows[:, : self.embed_tokens.n_hash_cols]
+        if self.embed_tokens.row_wise:
+            if rows.numel() == 0:
+                return rows
+            rows = tensor_model_parallel_all_reduce(rows)
+            if self.embed_tokens.dp_size > 1:
+                group = get_engram_dp_group()
+                assert group is not None
+                slot = rows.shape[0] // self.embed_tokens.dp_size
+                start = group.rank_in_group * slot
+                rows = rows[start : start + num_tokens]
+            if self.use_sequence_parallel:
+                tp_size = self.embed_tokens.tp_size
+                num_tokens, _, dim = rows.shape
+                chunk = (num_tokens + tp_size - 1) // tp_size
+                out = rows.new_empty((chunk, self.embed_tokens.n_hash_cols, dim))
+                _engram_select_rows(
+                    rows,
+                    out,
+                    num_tokens,
+                    get_tensor_model_parallel_rank() * chunk,
+                    self.embed_tokens.n_hash_cols * dim,
+                )
+                return out
+            return rows
         if self._gather_columns is not None:
             dim = rows.shape[-1]
             rows = self._gather_columns(rows.flatten(1)).unflatten(1, (-1, dim))
