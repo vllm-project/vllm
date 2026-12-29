@@ -50,7 +50,6 @@ from vllm.v1.worker.replayssm_utils import (
     ReplaySSMModelContext,
     _compact_replayssm_requests_kernel,
     _postprocess_replayssm_kernel,
-    assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -103,7 +102,9 @@ def _kv_cache_config_with_ssu(
         num_blocks=1,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroup.from_layers({"l0": MambaManager.layer_config(spec)})
+            KVCacheGroup.from_layers(
+                {"layers.0.mixer": MambaManager.layer_config(spec)}
+            )
         ],
     )
 
@@ -762,7 +763,9 @@ def test_replayssm_postprocess_commits_staged_transition(post_step):
 
 def test_replayssm_backend_reinitialization(checkpointing_kernel, monkeypatch):
     kv = _kv_cache_config_with_ssu()
-    config = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+    config = MambaConfig(
+        backend=MambaBackendEnum.FLASHINFER, enable_stochastic_rounding=True
+    )
     initialize_mamba_ssu_backend(config, kv)
     backend = get_mamba_ssu_backend()
     assert isinstance(backend, FlashInferSSUBackend)
@@ -770,8 +773,16 @@ def test_replayssm_backend_reinitialization(checkpointing_kernel, monkeypatch):
     initialize_mamba_ssu_backend(config, kv, use_replayssm=True)
     assert get_mamba_ssu_backend() is backend
     assert backend._replay_kernel is checkpointing_kernel
+    assert backend._seed_buffer is not None
     initialize_mamba_ssu_backend(config, kv)
     assert backend._replay_kernel is None
+    assert backend._seed_buffer is None and not backend._replay_seeds
+
+    initialize_mamba_ssu_backend(
+        config, _kv_cache_config_with_ssu(MambaAttentionBackendEnum.GDN_ATTN)
+    )
+    with pytest.raises(RuntimeError, match="not been initialized"):
+        get_mamba_ssu_backend()
 
     monkeypatch.setitem(sys.modules, "flashinfer.mamba.checkpointing_ssu", None)
     with pytest.raises(ImportError, match="FlashInfer ReplaySSM"):
@@ -915,91 +926,110 @@ def test_replayssm_mixer_selects_flashinfer_layout(
     assert kwargs["max_seqlen"] == expected_max_seqlen
 
 
-def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel, device):
     kv = _kv_cache_config_with_ssu()
-    spec = kv.kv_cache_groups[0].kv_cache_specs["l0"]
+    spec = kv.kv_cache_groups[0].kv_cache_specs["layers.0.mixer"]
     assert isinstance(spec, MambaSpec)
-    names = [f"layers.{i}.mixer" for i in range(4)]
-    kv.kv_cache_groups = [
+    names = [f"layers.{i}.mixer" for i in (2, 5, 8, 10)]
+    draft = "draft.layers.0.mixer"
+    groups = [
         KVCacheGroup.from_layers(
-            {names[i]: MambaManager.layer_config(spec) for i in group}
+            {name: MambaManager.layer_config(spec) for name in group}
         )
-        for group in ((3, 1), (2, 0))
+        for group in ((names[3], names[1]), (names[2], names[0]), (draft,))
     ]
-    slots = torch.tensor([1], dtype=torch.int32)
-    scratch = FlashInferReplayWorkspace(*(torch.empty(1) for _ in range(3)))
+    kv.kv_cache_groups = groups
+    slots = torch.tensor([1], dtype=torch.int32, device=device)
+    x = torch.empty(1, 1, 1, device=device)
+    scratch = FlashInferReplayWorkspace(x, x, x)
     batch = Mamba2ReplayBatchMetadata(slots, None, 1, 16, None, scratch)
-    x = torch.empty(1, 1, 1)
-    layers = {}
-    for name in reversed(names):
-        cache = (
-            x,
-            x,
-            torch.empty(2, 1, 17, 1),
-            x,
-            x,
-            torch.zeros(2, 2, dtype=torch.int32),
-        )
-        layer = _replayssm_mixer(cache, x)
-        layer.use_replayssm = layer.use_replayssm_trackers = True
-        layers[name] = layer
+    ring = torch.empty(2, 1, 17, 1, device=device)
+    history = TrackerReplayState(slots, slots)
 
-    pointers = []
+    def initialize(config):
+        initialize_mamba_ssu_backend(
+            config,
+            kv,
+            use_replayssm=True,
+            device=x.device,
+            target_layer_names=set(names),
+        )
+        backend = get_mamba_ssu_backend()
+        assert isinstance(backend, FlashInferSSUBackend)
+        return backend
+
+    def decode(name):
+        ctx = Mamba2ReplayDecodeContext(batch, ring, x, x, history, None, name)
+        backend.replay_update(
+            x, x, x, x, x, x, None, None, dt_softplus=True, out=x, ctx=ctx
+        )
+        kwargs = checkpointing_kernel.call_args.kwargs
+        assert kwargs["philox_rounds"] == (
+            config.stochastic_rounding_philox_rounds or 10
+        )
+        return kwargs["rand_seed"]
+
+    rng_state = torch.cuda.get_rng_state if device == "cuda" else torch.get_rng_state
+    generator = torch.Generator(device=device)
+
+    def expected_seeds():
+        return torch.empty(len(names), dtype=torch.int64, device=device).random_(
+            0, 2**32, generator=generator
+        )
+
+    base_ptr = None
     for rounds in (0, 5):
         config = MambaConfig(
             backend=MambaBackendEnum.FLASHINFER,
             enable_stochastic_rounding=True,
             stochastic_rounding_philox_rounds=rounds,
         )
-        initialize_mamba_ssu_backend(config, kv, use_replayssm=True)
-        for layer in layers.values():
-            layer.mamba_config = config
-        assign_replayssm_decode_planners(kv, layers)
-        generator = torch.Generator().set_state(torch.get_rng_state())
-        expected = torch.empty(4, dtype=torch.int64).random_(
-            0, 2**32, generator=generator
-        )
-        seeds = []
-        for name in names:
-            layer = layers[name]
-            ctx = Mamba2ReplayDecodeContext(
-                batch,
-                *layer.kv_cache[-4:-1],
-                layer._replayssm_tracker,
-                None,
-                layer._replayssm_seeds,
-            )
-            get_mamba_ssu_backend().replay_update(
-                x, x, x, x, x, x, None, None, dt_softplus=True, out=x, ctx=ctx
-            )
-            kwargs = checkpointing_kernel.call_args.kwargs
-            assert kwargs["philox_rounds"] == (rounds or 10)
-            seeds.append(kwargs["rand_seed"])
-        assert torch.equal(torch.cat(seeds), expected)
-        assert torch.equal(torch.get_rng_state(), generator.get_state())
-        for i, seed in enumerate(seeds):
-            assert seed.data_ptr() == seeds[0].data_ptr() + i * seed.element_size()
-        pointers.append(seeds[0].data_ptr())
-    assert pointers[0] == pointers[1]
+        backend = initialize(config)
+        generator.set_state(rng_state())
+        for _ in range(2):
+            expected = expected_seeds()
+            for i, name in enumerate(names):
+                seed = decode(name)
+                assert torch.equal(seed, expected[i : i + 1])
+                assert torch.equal(rng_state(), generator.get_state())
+                if base_ptr is None:
+                    base_ptr = seed.data_ptr()
+                assert seed.untyped_storage().data_ptr() == base_ptr
+                assert seed.data_ptr() == base_ptr + i * seed.element_size()
 
-    groups = kv.kv_cache_groups
+    assert decode(draft).untyped_storage().data_ptr() != base_ptr
+
+    if device == "cuda":
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = [decode(name).clone() for name in names]
+        backend = initialize(config)
+        assert backend._seed_buffer is not None
+        assert backend._seed_buffer.data_ptr() == base_ptr
+        generator.set_state(rng_state())
+        for _ in range(2):
+            graph.replay()
+            assert torch.equal(torch.cat(captured), expected_seeds())
+            assert torch.equal(rng_state(), generator.get_state())
+
     kv.kv_cache_groups = groups[:1]
-    assign_replayssm_decode_planners(kv, layers)
-    for i, name in enumerate(names):
-        assert (layers[name]._replayssm_seeds is not None) == (i in (1, 3))
-
-    # A new first layer can take over the same captured seed buffer.
-    old = layers[names[1]]._replayssm_seeds
-    assert old is not None and old.refresh_buffer is not None
-    kv.kv_cache_groups = groups[1:]
-    assign_replayssm_decode_planners(kv, layers)
-    new = layers[names[0]]._replayssm_seeds
-    assert new is not None and new.refresh_buffer is old.refresh_buffer
-    assert layers[names[1]]._replayssm_seeds is None
+    backend = initialize(config)
+    assert set(backend._replay_seeds) == {names[1], names[3]}
+    old = decode(names[1])
+    kv.kv_cache_groups = groups[1:2]
+    backend = initialize(config)
+    assert set(backend._replay_seeds) == {names[0], names[2]}
+    assert decode(names[0]).data_ptr() == old.data_ptr()
 
     config.enable_stochastic_rounding = False
-    assign_replayssm_decode_planners(kv, layers)
-    assert all(layer._replayssm_seeds is None for layer in layers.values())
+    backend = initialize(config)
+    assert backend._seed_buffer is None and not backend._replay_seeds
+    before = rng_state()
+    assert decode(names[0]) is None
+    assert torch.equal(before, rng_state())
 
 
 def test_replayssm_ring_shape_extends_groups_for_head_shards():
@@ -1192,6 +1222,7 @@ def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
         ),
         _kv_cache_config_with_ssu(),
         use_replayssm=True,
+        device=torch.device("cuda"),
     )
     backend = get_mamba_ssu_backend()
     source, factors = _source(dtype)
@@ -1232,7 +1263,7 @@ def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
             torch.tensor([0, 0, 16], device="cuda", dtype=torch.int32),
         ),
         state_scale=scale,
-        seeds=None,
+        layer_name="layers.0.mixer",
     )
     args = dict(
         state=payload,

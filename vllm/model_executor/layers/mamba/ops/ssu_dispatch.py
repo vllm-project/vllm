@@ -40,11 +40,6 @@ class Mamba2ReplayBatchMetadata(NamedTuple):
     workspace: ReplaySSMWorkspace | None
 
 
-class ReplaySSMSeeds(NamedTuple):
-    seed: torch.Tensor
-    refresh_buffer: torch.Tensor | None
-
-
 class Mamba2ReplayDecodeContext(NamedTuple):
     """Batch inputs and the current layer's page views."""
 
@@ -55,7 +50,7 @@ class Mamba2ReplayDecodeContext(NamedTuple):
     # Standard decode only needs a cursor on the group's planner layer.
     history: TrackerReplayState | torch.Tensor | None
     state_scale: torch.Tensor | None
-    seeds: ReplaySSMSeeds | None
+    layer_name: str
 
     def tracker(self) -> TrackerReplayState:
         assert isinstance(self.history, TrackerReplayState)
@@ -99,8 +94,11 @@ class MambaSSUBackend(ABC):
         is_blackwell: bool = False,
     ) -> None: ...
 
-    def initialize_replayssm(self, enabled: bool) -> None:
-        if enabled:
+    def initialize_replayssm(
+        self, layer_names: list[str] | None, device: torch.device | None
+    ) -> None:
+        """Bind target layers for replay, or disable replay when given None."""
+        if layer_names is not None:
             raise NotImplementedError(self.name)
 
     @classmethod
@@ -108,11 +106,6 @@ class MambaSSUBackend(ABC):
         cls, spec: MambaSpec, vllm_config: VllmConfig, device: torch.device
     ) -> ReplaySSMWorkspace | None:
         raise NotImplementedError(cls.__name__)
-
-    def create_replayssm_seeds(
-        self, count: int, device: torch.device, previous: torch.Tensor | None
-    ) -> list[ReplaySSMSeeds] | None:
-        return None
 
     def replay_update(
         self,
@@ -198,8 +191,10 @@ class TritonSSUBackend(MambaSSUBackend):
             cache_philox_rounds=self._mamba_config.stochastic_rounding_philox_rounds,
         )
 
-    def initialize_replayssm(self, enabled: bool) -> None:
-        if not enabled:
+    def initialize_replayssm(
+        self, layer_names: list[str] | None, device: torch.device | None
+    ) -> None:
+        if layer_names is None:
             self._spec_kernel = self._output_kernel = None
             return
 
@@ -320,6 +315,11 @@ class FlashInferReplayWorkspace(NamedTuple):
         )
 
 
+class _ReplaySeed(NamedTuple):
+    seed: torch.Tensor
+    refresh_buffer: torch.Tensor | None
+
+
 class FlashInferSSUBackend(MambaSSUBackend):
     """FlashInfer-based SSU backend."""
 
@@ -336,6 +336,8 @@ class FlashInferSSUBackend(MambaSSUBackend):
         logger.info_once("Using FlashInfer Mamba SSU algorithm: %s", self._algorithm)
         self._kernel = _fi_ssu
         self._replay_kernel: Callable[..., torch.Tensor] | None = None
+        self._seed_buffer: torch.Tensor | None = None
+        self._replay_seeds: dict[str, _ReplaySeed] = {}
 
     @property
     def _algorithm(self) -> MambaSSUAlgorithm:
@@ -395,17 +397,39 @@ class FlashInferSSUBackend(MambaSSUBackend):
             algorithm=self._algorithm,
         )
 
-    def initialize_replayssm(self, enabled: bool) -> None:
+    def initialize_replayssm(
+        self, layer_names: list[str] | None, device: torch.device | None
+    ) -> None:
         self._replay_kernel = None
-        if enabled:
-            try:
-                from flashinfer.mamba.checkpointing_ssu import checkpointing_ssu
-            except ImportError as e:
-                raise ImportError(
-                    "FlashInfer ReplaySSM requires flashinfer-python with "
-                    "checkpointing_ssu"
-                ) from e
-            self._replay_kernel = checkpointing_ssu
+        self._replay_seeds.clear()
+        if layer_names is None:
+            self._seed_buffer = None
+            return
+        try:
+            from flashinfer.mamba.checkpointing_ssu import checkpointing_ssu
+        except ImportError as e:
+            raise ImportError(
+                "FlashInfer ReplaySSM requires flashinfer-python with checkpointing_ssu"
+            ) from e
+        self._replay_kernel = checkpointing_ssu
+        if not layer_names or not self._mamba_config.enable_stochastic_rounding:
+            self._seed_buffer = None
+            return
+
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        # Resolve unindexed devices before comparing with the captured buffer.
+        device = torch.empty(0, device=device).device
+        count = len(layer_names)
+        seeds = self._seed_buffer
+        if seeds is None or seeds.numel() != count or seeds.device != device:
+            seeds = self._seed_buffer = torch.zeros(
+                count, dtype=torch.int64, device=device
+            )
+        for i, name in enumerate(sorted(layer_names, key=extract_layer_index)):
+            self._replay_seeds[name] = _ReplaySeed(
+                seeds[i : i + 1], seeds if i == 0 else None
+            )
 
     @classmethod
     def create_replayssm_workspace(
@@ -431,29 +455,14 @@ class FlashInferSSUBackend(MambaSSUBackend):
             )
         )
 
-    def create_replayssm_seeds(
-        self, count: int, device: torch.device, previous: torch.Tensor | None
-    ) -> list[ReplaySSMSeeds] | None:
-        if (
-            self._replay_kernel is None
-            or not self._mamba_config.enable_stochastic_rounding
-        ):
-            return None
-        # Reuse the captured buffer across KV cache rebinds.
-        seeds = previous
-        if seeds is None or seeds.numel() != count or seeds.device != device:
-            seeds = torch.zeros(count, dtype=torch.int64, device=device)
-        return [
-            ReplaySSMSeeds(seeds[i : i + 1], seeds if i == 0 else None)
-            for i in range(count)
-        ]
-
     def _replay_seed(
-        self, binding: ReplaySSMSeeds | None, device: torch.device
+        self, layer_name: str, device: torch.device
     ) -> torch.Tensor | None:
         if not self._mamba_config.enable_stochastic_rounding:
             return None
+        binding = self._replay_seeds.get(layer_name)
         if binding is None:
+            # Draft layers run separately from the target decode.
             return torch.randint(0, 2**32, (1,), device=device, dtype=torch.int64)
         if binding.refresh_buffer is not None:
             binding.refresh_buffer.random_(0, 2**32)
@@ -517,7 +526,7 @@ class FlashInferSSUBackend(MambaSSUBackend):
             dt_softplus=dt_softplus,
             state_batch_indices=batch.state_batch_indices,
             pad_slot_id=NULL_BLOCK_ID,
-            rand_seed=self._replay_seed(ctx.seeds, state.device),
+            rand_seed=self._replay_seed(ctx.layer_name, state.device),
             philox_rounds=self._mamba_config.stochastic_rounding_philox_rounds or 10,
             cu_seqlens=cu_seqlens,
             max_seqlen=length if cu_seqlens is not None else None,
@@ -650,23 +659,32 @@ def initialize_mamba_ssu_backend(
     kv_cache_config: KVCacheConfig,
     *,
     use_replayssm: bool = False,
+    device: torch.device | None = None,
+    target_layer_names: set[str] | None = None,
 ) -> None:
     """Initialize the Mamba SSU backend and optional ReplaySSM kernels."""
-    if not any(
-        isinstance(spec, MambaSpec)
+    global _mamba_ssu_backend
+    backend = _mamba_ssu_backend
+    _mamba_ssu_backend = None
+    layer_names = [
+        name
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+        if isinstance(spec, MambaSpec)
         and spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
-        for g in kv_cache_config.kv_cache_groups
-        for spec in g.kv_cache_specs.values()
-    ):
+    ]
+    if not layer_names:
         return
 
-    global _mamba_ssu_backend
     backend_cls = resolve_mamba_ssu_backend(mamba_config, use_replayssm=use_replayssm)
-    backend = _mamba_ssu_backend
-    if not isinstance(backend, backend_cls) or backend._mamba_config != mamba_config:
+    if not isinstance(backend, backend_cls):
         backend = backend_cls(mamba_config)
         logger.info("Using %s Mamba SSU backend.", backend.name)
-    backend.initialize_replayssm(use_replayssm)
+    else:
+        backend._mamba_config = mamba_config
+    if target_layer_names is not None:
+        layer_names = [name for name in layer_names if name in target_layer_names]
+    backend.initialize_replayssm(layer_names if use_replayssm else None, device)
     _mamba_ssu_backend = backend
     if use_replayssm:
         logger.info("Using %s ReplaySSM backend.", backend.name)

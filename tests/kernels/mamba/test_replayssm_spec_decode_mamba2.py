@@ -93,7 +93,7 @@ def test_replayssm_spec_decode_matches_recurrence(
     pad_x = torch.randn(NHEADS, HEADDIM, device=device).to(act_dtype)
 
     backend = TritonSSUBackend(MambaConfig())
-    backend.initialize_replayssm(True)
+    backend.initialize_replayssm(["layers.0.mixer"], torch.device(device))
     for _ in range(num_steps):
         seqlens = torch.randint(1, T + 1, (batch,)).tolist()
         cu_seqlens = torch.tensor(
@@ -124,7 +124,7 @@ def test_replayssm_spec_decode_matches_recurrence(
                 dt_cache,
                 TrackerReplayState(ring_start, num_committed),
                 state_scale=None,
-                seeds=None,
+                layer_name="layers.0.mixer",
             ),
             D=D[:, None].expand(-1, HEADDIM),
             dt_bias=dt_bias[:, None].expand(-1, HEADDIM),

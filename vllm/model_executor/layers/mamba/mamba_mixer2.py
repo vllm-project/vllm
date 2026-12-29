@@ -59,7 +59,6 @@ from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     Mamba2ReplayDecodeContext,
-    ReplaySSMSeeds,
     get_mamba_ssu_backend,
     selective_state_update,
 )
@@ -329,8 +328,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
     """
 
     # --8<-- [end:mamba_mixer2]
-
-    _replayssm_seeds: ReplaySSMSeeds | None = None
 
     def __init__(
         self,
@@ -936,7 +933,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             self.kv_cache[-2],
             history,
             self.ssm_state_scale if self.ssm_state_quantized else None,
-            self._replayssm_seeds,
+            self.prefix,
         )
 
     def conv_ssm_forward(
@@ -1347,27 +1344,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.MAMBA2
-
-    @classmethod
-    def bind_replayssm_layers(cls, layers: Sequence[tuple[Self, bool]]) -> None:
-        previous = None
-        participants: list[Self] = []
-        for layer, active in layers:
-            binding = layer._replayssm_seeds
-            if binding is not None and binding.refresh_buffer is not None:
-                previous = binding.refresh_buffer
-            layer._replayssm_seeds = None
-            if active and layer.use_replayssm_trackers:
-                participants.append(layer)
-        if not participants:
-            return
-
-        bindings = get_mamba_ssu_backend().create_replayssm_seeds(
-            len(participants), participants[0].kv_cache[1].device, previous
-        )
-        if bindings is not None:
-            for layer, binding in zip(participants, bindings, strict=True):
-                layer._replayssm_seeds = binding
 
     def make_replayssm_materializer(
         self, layers: Sequence[Self], plan: ReplaySSMPlan

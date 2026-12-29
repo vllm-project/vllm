@@ -205,7 +205,7 @@ def test_shared_plan_graph_replay(two_dimensional):
 
 def test_backend_advances_only_the_group_planner_cursor():
     backend = TritonSSUBackend(MambaConfig())
-    backend.initialize_replayssm(True)
+    backend.initialize_replayssm(["layers.0.mixer"], torch.device(DEVICE))
     slots = torch.tensor([[2], [NULL_BLOCK_ID]], device=DEVICE, dtype=torch.int32)
     plan = ReplayDecodePlan(
         torch.empty(2, device=DEVICE, dtype=torch.int32),
@@ -229,7 +229,7 @@ def test_backend_advances_only_the_group_planner_cursor():
             torch.zeros(3, 1, 16, device=DEVICE),
             cursor if planner else None,
             state_scale=None,
-            seeds=None,
+            layer_name="layers.0.mixer",
         )
         out = torch.zeros_like(x)
         backend.replay_update(

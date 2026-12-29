@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-owned ReplaySSM state and request lifecycle."""
 
-from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,8 +19,7 @@ def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
     forward_context: Mapping[str, object],
 ) -> None:
-    """Select a planner per cache group and bind layer data across groups."""
-    active: dict[str, MambaBase] = {}
+    """Select the first ReplaySSM layer in each cache group as its planner."""
     for group in kv_cache_config.kv_cache_groups:
         layers = {
             name: layer
@@ -31,20 +29,9 @@ def assign_replayssm_decode_planners(
         }
         if not layers:
             continue
-        active.update(layers)
         planner = min(layers, key=extract_layer_index)
         for name, layer in layers.items():
             layer._plans_replayssm_decode = name == planner
-
-    by_type: dict[type[MambaBase], list[tuple[MambaBase, bool]]] = defaultdict(list)
-    for name in sorted(active, key=extract_layer_index):
-        layer = active[name]
-        by_type[type(layer)].append((layer, True))
-    for name, layer in forward_context.items():
-        if isinstance(layer, MambaBase) and name not in active:
-            by_type[type(layer)].append((layer, False))
-    for layer_cls, entries in by_type.items():
-        layer_cls.bind_replayssm_layers(entries)
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
