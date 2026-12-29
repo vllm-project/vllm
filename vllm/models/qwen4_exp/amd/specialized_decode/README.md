@@ -29,8 +29,9 @@ Wider steps run vLLM's forward; include graph capture sizes up to
 `--max-num-seqs` to avoid uncaptured decode steps on that path.
 
 A QSA layer's indexer and attention run vLLM's own, between `qsa_front` and
-`qsa_back` (`wide/runtime/layers.py`, `qsa_core`). The TP exchange stays a
-round trip through the rank's own mailbox, to keep one kernel structure.
+`qsa_back` (`wide/runtime/layers.py`, `qsa_core`), on `qsa_front`'s two
+projections. The TP exchange stays a round trip through the rank's own mailbox,
+to keep one kernel structure.
 
 The kernels are built from an expert-major fused W4A4 MoE, batch-tiled
 MFMA GEMMs with split-K folded by the last arriver, a line-based in-kernel TP

@@ -882,6 +882,13 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
             return orig_run(self, *args, **kwargs)
 
         SpecializedDecode.run = _tracked_run  # type: ignore[method-assign]
+        # calls of vLLM's own index_qk_proj, which qsa_front already computes
+        projections: list[str] = []
+        for name, module in model.named_modules():
+            if name.endswith(".index_qk_proj"):
+                module.register_forward_hook(
+                    lambda *_, name=name: projections.append(name)
+                )
 
         # (a) T2 two-sided accuracy & execution proof across widths
         for width in (1, 5, 16, 48):
@@ -896,6 +903,7 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
             torch.accelerator.synchronize()
             assert decode.launch.epoch[0].item() == prev_epoch + 1
             assert run_calls == prev_calls + 1
+            assert not projections, f"projected twice: {projections}"
 
             _restore_caches(model, snap)
             model.specialized_decode = None
@@ -903,6 +911,8 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
                 stock_out = model(ids, pos)
             torch.accelerator.synchronize()
             model.specialized_decode = decode
+            assert projections, "vLLM's step did not project"
+            projections.clear()
 
             # Two-sided comparison against pure-torch unquantized float64
             # reference (RFC #68016 T2 contract: |mono - f64| <= |stock - f64|).

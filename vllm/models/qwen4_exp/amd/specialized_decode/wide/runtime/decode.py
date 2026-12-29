@@ -226,7 +226,9 @@ class SpecializedDecode:
                 seq = la.launch(keys[0], i, seq, dyn)
             else:
                 seq = la.launch(keys[0], i, seq, dyn)
-                attn, gate = qsa_core(layer.self_attn, x, la.qkv[:rows], positions)
+                attn, gate = qsa_core(
+                    layer.self_attn, x, la.qkv[:rows], la.ixqk[:rows], positions
+                )
                 seq = la.launch(keys[1], i, seq, dyn | {"attn": attn, "gate": gate})
             stats = False
         _, h, _ = model.hyper_connection_mixer.mix(state)

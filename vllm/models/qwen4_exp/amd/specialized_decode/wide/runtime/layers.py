@@ -210,11 +210,14 @@ class Launcher:
         return seq + 1
 
 
-def qsa_core(attn, x, qkv, positions) -> tuple[torch.Tensor, torch.Tensor]:
-    """`Qwen4ExpQSAAttention.attend_gated` with `qkv` = `attn.qkv_proj(x)` from
-    qsa_front -> (attention output, gate), both [rows, heads * head_dim]."""
+def qsa_core(attn, x, qkv, ixqk, positions) -> tuple[torch.Tensor, torch.Tensor]:
+    """`Qwen4ExpQSAAttention.attend_gated` with qsa_front's projections, `qkv` =
+    `attn.qkv_proj(x)` and `ixqk` = `attn.indexer.index_qk_proj(x)` ->
+    (attention output, gate), both [rows, heads * head_dim]."""
     n = x.shape[0]
     out = qkv.new_empty(n, attn.num_heads, attn.head_dim)
     gate = torch.empty_like(out)
-    attn._run_qsa(x, positions, None, None, None, out, qkv=qkv, gate=gate)
+    attn._run_qsa(
+        x, positions, None, None, None, out, qkv=qkv, gate=gate, index_qk=ixqk
+    )
     return out.view(n, -1), gate.view(n, -1)
