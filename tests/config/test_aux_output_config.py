@@ -19,6 +19,9 @@ def _config(
     pp: int = 1,
     dcp: int = 1,
     pcp: int = 1,
+    distributed_executor_backend: str = "mp",
+    object_key_prefix: str | None = None,
+    sequence_parallel_moe: bool = False,
     runner_type: str = "generate",
     is_moe: bool = True,
     sliding_window: int | None = None,
@@ -37,8 +40,12 @@ def _config(
             pipeline_parallel_size=pp,
             decode_context_parallel_size=dcp,
             prefill_context_parallel_size=pcp,
+            distributed_executor_backend=distributed_executor_backend,
+            use_sequence_parallel_moe=sequence_parallel_moe,
         ),
-        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix=object_key_prefix
+        ),
         cache_config=SimpleNamespace(
             enable_prefix_caching=enable_prefix_caching,
         ),
@@ -56,6 +63,43 @@ def test_aux_output_config_defaults():
     assert not config.enabled
     assert not config.enable_return_routed_experts
     assert config.max_bytes is None
+
+
+@pytest.mark.parametrize("layers", [[], [-2], [-1, 1], [-1, -1], [2, 1], [1, 1]])
+def test_hidden_state_layer_ids_reject_invalid_order_or_indices(layers):
+    with pytest.raises(ValueError):
+        AuxOutputConfig(hidden_state_layer_ids=layers, object_key_prefix="aux")
+
+
+def test_hidden_state_layer_ids_validation_and_pp_compatibility():
+    with pytest.raises(ValueError, match="require object_key_prefix"):
+        AuxOutputConfig(hidden_state_layer_ids=[1, 2])
+    config = AuxOutputConfig(hidden_state_layer_ids=[1, 2], object_key_prefix="aux")
+    assert config.enabled
+    assert config.aux_fields == frozenset({"hidden_states"})
+    assert config.intermediate_hidden_state_layers == (1, 2)
+    assert hash_config(config) != hash_config(AuxOutputConfig())
+    assert hash_config(config) != hash_config(
+        AuxOutputConfig(hidden_state_layer_ids=[1], object_key_prefix="aux")
+    )
+
+    combined = AuxOutputConfig(
+        hidden_state_layer_ids=[1, 2, -1], object_key_prefix="aux"
+    )
+    assert combined.aux_fields == frozenset({"hidden_states"})
+    assert combined.intermediate_hidden_state_layers == (1, 2)
+
+    final_only = AuxOutputConfig(hidden_state_layer_ids=[-1], object_key_prefix="aux")
+    assert final_only.aux_fields == frozenset({"hidden_states"})
+    assert final_only.intermediate_hidden_state_layers == ()
+    pp_final_cfg = _config(is_moe=False, pp=2)
+    pp_final_cfg.aux_output_config = final_only
+    VllmConfig._verify_aux_output_compatibility(pp_final_cfg)
+
+    pp_cfg = _config(is_moe=False, pp=2)
+    pp_cfg.aux_output_config = combined
+    with pytest.raises(ValueError, match="pipeline parallelism"):
+        VllmConfig._verify_aux_output_compatibility(pp_cfg)
 
 
 def test_aux_output_capture_changes_compilation_hash():
@@ -103,8 +147,18 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
             "adaptive speculative verification",
         ),
         ({"pp": 2}, "pipeline parallelism"),
-        ({"pcp": 2}, "prefill context parallelism"),
-        ({"dcp": 2, "pcp": 2}, "prefill context parallelism"),
+        (
+            {"pcp": 2, "distributed_executor_backend": "external_launcher"},
+            "external_launcher",
+        ),
+        (
+            {
+                "pcp": 2,
+                "distributed_executor_backend": "external_launcher",
+                "object_key_prefix": "run-1",
+            },
+            "external_launcher",
+        ),
     ],
 )
 def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
@@ -115,6 +169,20 @@ def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
 @pytest.mark.parametrize("dcp", [2, 4])
 def test_aux_output_config_allows_decode_context_parallelism(dcp):
     VllmConfig._verify_aux_output_compatibility(_config(dcp=dcp))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"pcp": 2},
+        {"pcp": 4},
+        {"pcp": 2, "dcp": 2},
+        {"sequence_parallel_moe": True},
+        {"pcp": 2, "sequence_parallel_moe": True},
+    ],
+)
+def test_aux_output_config_allows_prefill_context_parallelism(kwargs):
+    VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
 
 
 @pytest.mark.parametrize(
