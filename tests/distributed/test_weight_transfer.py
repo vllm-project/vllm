@@ -58,6 +58,8 @@ from vllm.distributed.weight_transfer.ipc_engine import (
     IPCWeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
+    build_manifest,
+    check_manifest,
     run_trainer_rendezvous,
     uid_init_process_group,
 )
@@ -436,9 +438,7 @@ class TestNCCLEngineParsing:
         engine = self._make_engine()
         engine.model_update_group = MagicMock()
         engine._plan = MagicMock()
-        engine._plan_manifest = nccl_engine_mod._manifest(
-            [ParamMeta("w", torch.float32, (4,))]
-        )
+        engine._plan_manifest = build_manifest([ParamMeta("w", torch.float32, (4,))])
         consumed = []
         monkeypatch.setattr(
             nccl_engine_mod,
@@ -462,9 +462,9 @@ class TestNCCLEngineParsing:
 
 @pytest.mark.parametrize("backend", ["nccl", "sparse_nccl"])
 def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
-    """The dense backend without metadata, and the sparse backend, refuse
-    `use_load_plan` after the group forms, so the error reaches the trainer,
-    and destroy the group."""
+    """Both dense and sparse NCCL backends refuse `use_load_plan` without
+    metadata after the group forms, so the error reaches the trainer, and
+    destroy the group."""
     import vllm.distributed.weight_transfer.nccl_engine as nccl_engine_mod
     import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
 
@@ -489,23 +489,17 @@ def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
         world_size=2,
         use_load_plan=True,
     )
-    match = "dense NCCL backend" if sparse else "metadata"
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="metadata"):
         engine.init_transfer_engine(init_info)
     group.destroy.assert_called_once()
     assert engine.model_update_group is None
 
 
 def test_nccl_update_must_match_the_load_plan_manifest():
-    from vllm.distributed.weight_transfer.nccl_engine import (
-        _check_manifest,
-        _manifest,
-    )
-
-    manifest = _manifest(
+    manifest = build_manifest(
         [ParamMeta("w", torch.float32, (4,)), ParamMeta("v", torch.float32, (4,))]
     )
-    _check_manifest(manifest, [("w", torch.float32, [4])])  # a subset
+    check_manifest(manifest, [("w", torch.float32, [4])])  # a subset
     for sent in (
         ("x", torch.float32, [4]),
         ("w", torch.bfloat16, [4]),
@@ -513,7 +507,7 @@ def test_nccl_update_must_match_the_load_plan_manifest():
     ):
         problem = "not declared" if sent[0] == "x" else "declared at init as"
         with pytest.raises(ValueError, match=f"{sent[0]!r}.*{problem}.*re-init"):
-            _check_manifest(manifest, [sent])
+            check_manifest(manifest, [sent])
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -1128,6 +1122,15 @@ def trainer_send_from_source(
         def finish_weight_update(self, weight_version=None):
             pass
 
+        def pause_generation(self, mode="keep", clear_cache=True):
+            pass
+
+        def resume_generation(self):
+            pass
+
+        def is_paused(self):
+            return False
+
     engine = WeightTransferTrainerFactory.trainer_init(
         NCCLTrainerInitInfo(
             master_address=master_address,
@@ -1218,6 +1221,15 @@ def test_sparse_nccl_checkpoint_chunks_to_ep_local_experts_cpu(monkeypatch):
 
         def finish_weight_update(self):
             self.order.append("finish")
+
+        def pause_generation(self, mode="keep", clear_cache=True):
+            pass
+
+        def resume_generation(self):
+            pass
+
+        def is_paused(self):
+            return False
 
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_, **__: None)
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
@@ -1341,7 +1353,7 @@ def _sparse_test_patch(name, indices, values, dtype, full_shape=(4,)):
     )
 
 
-def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
+def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=False):
     """Send patches over a fake wire. Returns the receiving toy model, the wire, the
     tensors received, the number received at each load, and the receive call."""
     monkeypatch.setattr(
@@ -1392,37 +1404,56 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
     receiver.model_update_group = MagicMock()
     receiver.model_update_group.device = torch.device("cpu")
     receiver.model_update_group.broadcast.side_effect = receive_broadcast
+    if use_load_plan:
+        from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+        from vllm.model_executor.model_loader.reload.direct import (
+            record_checkpoint_layout,
+        )
+
+        metas = {
+            p.name: ParamMeta(p.name, p.values.dtype, p.full_shape) for p in patches
+        }
+        record_checkpoint_layout(model)
+        receiver._plan = SparsePlan(plan_loads(model, metas.values(), in_place=True))
+        receiver._plan_manifest = build_manifest(metas.values())
+        loads.clear()
     info = SparseNCCLWeightTransferUpdateInfo(**client.last_update_info)
     return model, wire, received, loads, lambda: receiver.receive_weights(info)
 
 
+@pytest.mark.parametrize("use_load_plan", [False, True])
 @pytest.mark.parametrize(
     ("batch_bytes", "received_at_each_load"),
     [(1, [2, 4, 6]), (18, [2, 4]), (1 << 20, [3, 3])],
 )
 def test_sparse_nccl_wire_batches_land_every_patch_cpu(
-    monkeypatch, batch_bytes, received_at_each_load
+    monkeypatch, batch_bytes, received_at_each_load, use_load_plan
 ):
     """Each batch is applied before the next is received, and every patch lands in
-    input order, including one name sent in two dtypes."""
+    input order, including a repeated name; a plan scatters without the loader."""
     model, _, _, loads, receive = _replay_sparse_patches(
         monkeypatch,
         [
             _sparse_test_patch("a", [0, 1, 2], [1.0, 2.0, 3.0], torch.bfloat16),
             _sparse_test_patch("b", [3], [4.0], torch.float32, (2, 2)),
-            _sparse_test_patch("a", [0], [5.0], torch.float32),
+            # A planned name must keep the dtype declared at init.
+            _sparse_test_patch(
+                "a", [0], [5.0], torch.bfloat16 if use_load_plan else torch.float32
+            ),
         ],
         batch_bytes,
+        use_load_plan,
     )
 
     receive()
 
-    assert loads == received_at_each_load
+    assert loads == ([] if use_load_plan else received_at_each_load)
     assert model.a.tolist() == [5.0, 2.0, 3.0, -1.0]
     assert model.b.tolist() == [[-1.0, -1.0], [-1.0, 4.0]]
 
 
-def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
+@pytest.mark.parametrize("use_load_plan", [False, True])
+def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch, use_load_plan):
     """A failed batch skips the rest of the update but raises only once every
     broadcast has its receive, since an unmatched one would hang the trainer."""
     model, wire, received, _, receive = _replay_sparse_patches(
@@ -1433,6 +1464,7 @@ def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
             _sparse_test_patch("b", [3], [7.0], torch.float32, (2, 2)),
         ],
         1,
+        use_load_plan,
     )
 
     with pytest.raises(ValueError, match="NaN"):
@@ -1596,6 +1628,15 @@ class _SparseDiskServer:
 
     def finish_weight_update(self, weight_version=None):
         self.engine.finish_weight_update()
+
+    def pause_generation(self, mode="keep", clear_cache=True):
+        pass
+
+    def resume_generation(self):
+        pass
+
+    def is_paused(self):
+        return False
 
 
 @pytest.fixture
@@ -2202,7 +2243,7 @@ def _packed_ipc_engine(monkeypatch, bufs: list[torch.Tensor]):
 
     monkeypatch.setattr(packed_mod, "rebuild_cuda_tensor", lambda *a: bufs[a[0]])
     monkeypatch.setattr(reload_mod, "start_reload", lambda model: None)
-    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args: None)
+    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args, **kwargs: None)
     model = MagicMock(spec=torch.nn.Module)
     model.load_weights = MagicMock()
     engine = IPCWeightTransferEngine(
@@ -2264,6 +2305,7 @@ class RecordingClient:
     def init_weight_transfer_engine(self, init_info: dict) -> None:
         self.order.append("init")
         self.last_init_info = init_info
+        self.paused_at_init = self.paused
 
     def start_weight_update(self) -> None:
         self.order.append("start")
@@ -2274,6 +2316,33 @@ class RecordingClient:
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.order.append("finish")
+
+    # Pauses are tracked apart from `order`, which records the update lifecycle.
+    paused = False
+
+    def pause_generation(self, mode="keep", clear_cache=True) -> None:
+        self.paused = True
+
+    def resume_generation(self) -> None:
+        self.paused = False
+
+    def is_paused(self) -> bool:
+        return self.paused
+
+    def stage_weights(self, update_info: dict) -> None:
+        self.order.append("stage")
+
+
+class PausingRecordingClient(RecordingClient):
+    """A RecordingClient that also records pauses in `order`."""
+
+    def pause_generation(self, mode="keep", clear_cache=True) -> None:
+        self.order.append(f"pause:{mode}")
+        super().pause_generation(mode, clear_cache)
+
+    def resume_generation(self) -> None:
+        self.order.append("resume")
+        super().resume_generation()
 
 
 def _module_with(*pairs):
@@ -2301,6 +2370,20 @@ class TestTrainerClients:
 
     def test_recording_client_is_protocol(self):
         assert isinstance(RecordingClient(), VLLMWeightSyncClient)
+
+    def test_clients_forward_pause_mode(self, monkeypatch):
+        """The server defaults to `abort`, so the mode must reach it."""
+        captured: dict = {}
+
+        def fake_post(self, path, json=None, params=None, wait_forever=False):
+            captured.update(path=path, params=params)
+
+        monkeypatch.setattr(HTTPVLLMWeightSyncClient, "_post", fake_post)
+        HTTPVLLMWeightSyncClient("http://x").pause_generation("keep", False)
+        assert captured == {
+            "path": "pause",
+            "params": {"mode": "keep", "clear_cache": "false"},
+        }
 
     def test_http_client_is_protocol(self):
         assert isinstance(
@@ -2394,6 +2477,61 @@ class TestTrainerClients:
         with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
             client.finish_weight_update(baseline=baseline)
         assert captured["json"] == {"baseline": baseline}
+
+        draft_baseline = {"draft:dp0:pp0:pcp0:tp0:w": "0" * 64}
+        with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
+            client.finish_weight_update(baseline=draft_baseline, model="draft")
+        assert captured["json"] == {"baseline": draft_baseline, "model": "draft"}
+
+
+class TestTrainerManagedPause:
+    """`send_weights` pauses only around the apply (`_pause_for_update`)."""
+
+    class _Engine(TrainerWeightTransferEngine):
+        @classmethod
+        def trainer_init(cls, init_info, *, client, source=None):
+            engine = cls(client=client)
+            engine._apply_pause_config(init_info)
+            return engine
+
+        def send_weights(self):
+            with self._pause_for_update():
+                self.client.start_weight_update()
+                self.client.update_weights({"names": []})
+                self.client.finish_weight_update()
+
+    def _engine(self, client):
+        return self._Engine.trainer_init(TrainerInitInfo(rank=0), client=client)
+
+    def test_pauses_around_apply_and_stays_paused_on_failure(self):
+        class FailingUpdate(PausingRecordingClient):
+            fail = True
+
+            def update_weights(self, update_info):
+                if self.fail:
+                    raise RuntimeError("boom")
+                super().update_weights(update_info)
+
+        client = FailingUpdate()
+        engine = self._engine(client)
+        with pytest.raises(RuntimeError, match="boom"):
+            engine.send_weights()
+        assert client.paused
+        assert "resume" not in client.order
+
+        # A successful retry pauses again and resumes.
+        client.fail = False
+        client.order.clear()
+        engine.send_weights()
+        assert client.order == ["pause:keep", "start", "update", "finish", "resume"]
+        assert not client.paused
+
+        # A pause the caller made before the update outlasts it.
+        client.paused = True
+        client.order.clear()
+        engine.send_weights()
+        assert client.order == ["pause:keep", "start", "update", "finish"]
+        assert client.paused
 
 
 class TestModuleSource:
@@ -2527,7 +2665,7 @@ class TestTrainerFactory:
         try:
             WeightTransferTrainerFactory.register_engine("dummy", _DummyTrainerEngine)
             engine = WeightTransferTrainerFactory.trainer_init(
-                MagicMock(backend="dummy"),  # backend read from the init info
+                MagicMock(backend="dummy", pause_mode="keep"),  # read from init info
                 client=RecordingClient(),
                 source=ModuleSource(_module_with(("w", torch.zeros(2)))),
             )
@@ -2553,7 +2691,7 @@ class TestTrainerFactory:
             return module
 
         monkeypatch.setattr(factory.importlib, "import_module", import_module)
-        init_info = MagicMock(backend="connex")
+        init_info = MagicMock(backend="connex", pause_mode="keep")
         client = RecordingClient()
         source = ModuleSource(_module_with(("w", torch.zeros(2))))
 
@@ -2765,6 +2903,8 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
     assert engine.packed is packed
     assert engine.model_update_group is group
     assert client.order == ["init"]
+    # The worker-side group creation is a collective: no live traffic alongside.
+    assert client.paused_at_init and not client.paused
     assert client.last_init_info == {
         "master_address": "127.0.0.1",
         "master_port": 29500,
@@ -2776,6 +2916,16 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
         "use_load_plan": use_load_plan,
         **({"metadata": [("w", "float32", [4])]} if use_load_plan else {}),
     }
+    # A pause the caller made before init outlasts it.
+    client.paused = True
+    WeightTransferTrainerFactory.trainer_init(
+        init_info=NCCLTrainerInitInfo(
+            master_address="127.0.0.1", master_port=29500, world_size=3, rank=0
+        ),
+        client=client,
+        source=ModuleSource(_module_with(("w", torch.zeros(4)))),
+    )
+    assert client.paused
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -3291,6 +3441,8 @@ def test_sparse_nccl_trainer_init_ships_worker_init_info(monkeypatch):
     assert isinstance(engine, SparseNCCLTrainerWeightTransferEngine)
     assert engine.model_update_group is group
     assert client.order == ["init"]
+    # The worker-side group creation is a collective: no live traffic alongside.
+    assert client.paused_at_init and not client.paused
     assert client.last_init_info == {
         "master_address": "127.0.0.1",
         "master_port": 29500,
@@ -3536,6 +3688,7 @@ def mx_worker(mx_client, monkeypatch):
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
+    worker._staging_future = None
     worker.model_runner = MagicMock(extensible_kv_cache=None)
     return worker
 

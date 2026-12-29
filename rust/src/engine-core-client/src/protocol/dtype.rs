@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_numpy_dtypes() {
         for wire in ["", "object", "<c8", "<bf2"] {
-            assert!(serde_json::from_value::<NumpyDtype>(serde_json::json!(wire)).is_err());
+            serde_json::from_value::<NumpyDtype>(serde_json::json!(wire)).unwrap_err();
         }
     }
 
