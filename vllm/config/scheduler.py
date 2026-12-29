@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "shortest_prefill_first"]
 
 
 @config
@@ -210,7 +210,20 @@ class SchedulerConfig:
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+      The order applies to waiting requests and to running requests that are
+      still prefilling, so a waiting request is admitted ahead of the next
+      chunk of a lower-priority prefill when a request slot and KV cache
+      blocks are free for it.
+    - "shortest_prefill_first" means requests with fewer prompt tokens left to
+      prefill are handled first: waiting requests by the tokens their prefix
+      cache hit leaves, and running prefill chunks by the tokens not yet
+      computed, in one order. With a KV connector, a waiting request's hit is
+      known once it has been looked up; until then it follows the others in
+      order of arrival. Requests waiting longer than
+      `shortest_prefill_first_max_wait` go first; preempted requests are
+      ordered as any other.
+      `cache_aware_admission_window` has no effect under this policy."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -302,6 +315,15 @@ class SchedulerConfig:
     admission order without an eviction to avoid, which is a fairness cost for
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
+
+    shortest_prefill_first_max_wait: float = Field(default=120.0, ge=0.0)
+    """Under the "shortest_prefill_first" policy, seconds since arrival after
+    which a request is no longer passed over by shorter ones: such requests go
+    first, in arrival order, except that a waiting one still goes ahead of a
+    running prefill chunk only with fewer tokens left. It is the only bound on
+    the wait of a preempted request. Lower values bound the worst-case TTFT more
+    tightly but give up more of the policy's TTFT gain under load; compare
+    TTFT p50 and p99 against "fcfs". 0 disables the bound."""
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
@@ -400,6 +422,7 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "shortest_prefill_first_max_wait",
             "async_scheduling",
             "stream_interval",
         }

@@ -141,13 +141,32 @@ single loop handles chunked prefill, prefix caching and speculative decoding.
 
 ### Scheduling Policies
 
-Two policies are supported via `--scheduling-policy`:
+Three policies are supported via `--scheduling-policy`:
 
-- **FCFS** (default): requests are scheduled first-come, first-served. When
-    the KV cache is exhausted, the last-admitted running request is preempted.
-- **Priority**: requests carry an integer `priority` field. When the KV cache
-    is exhausted, the running request with the lowest priority (highest
-    `priority` value, then latest arrival time) is preempted.
+- **FCFS** (default): requests are scheduled first-come, first-served.
+    Running requests that are still prefilling take the token budget ahead of
+    waiting requests. When the KV cache is exhausted, the last-admitted
+    running request is preempted.
+- **Priority**: requests carry an integer `priority` field and are scheduled
+    by `(priority, arrival_time)`. After the running decodes, waiting requests
+    and running requests that are still prefilling take the rest of the token
+    budget in that one order: a waiting request goes ahead of the next chunk
+    of a lower-priority prefill, provided a request slot and KV cache blocks
+    are free for it, and running prefills continue in priority order rather
+    than in the order they started. When the KV cache is exhausted, the
+    running request with the lowest priority (highest `priority` value, then
+    latest arrival time) is preempted.
+- **Shortest prefill first**: requests with the fewest prompt tokens left to
+    prefill go first. For a waiting request this is what its prefix cache hit
+    leaves to compute; for a running prefill, the tokens not yet computed. The
+    two take their turn in one order, so a short waiting request goes ahead of
+    the next chunk of a long running prefill, provided a request slot and KV
+    cache blocks are free for it. With a KV connector, waiting requests whose
+    hit has not been looked up yet follow the others in order of arrival.
+    Requests that arrived more than `--shortest-prefill-first-max-wait`
+    seconds ago go ahead of the others, except that a waiting one still goes
+    ahead of a running prefill only with fewer tokens left. Preemption takes
+    the last running request, as under FCFS.
 
 ### Preemption
 
@@ -158,7 +177,8 @@ blocks are free:
 1. The preempted request's KV cache blocks are freed.
 2. Its progress is reset and it returns to the waiting queue. Under FCFS it
     goes to the front of the queue; under Priority it is reinserted by
-    `(priority, arrival_time)`.
+    `(priority, arrival_time)`; under Shortest prefill first, by the tokens
+    it has left to prefill.
 3. When re-admitted, it is recomputed rather than swapped back from CPU
     memory. Prefix caching or a KV connector can restore part of its progress
     immediately.
