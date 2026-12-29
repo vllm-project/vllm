@@ -411,6 +411,7 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     assert [n for n in read if not _same_bytes(rebuilt[n], read[n])] == []
 
     kept = {n: getattr(experts, n) for n in experts.kept_constants}
+    ptrs = {n: t.data_ptr() for n, t in kept.items()}
     fc2_input_scale = kept["_fc2_input_scale"]
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
@@ -421,7 +422,7 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     assert reloaded is not experts
     for n, t in kept.items():
         assert getattr(reloaded, n) is t, n
-        assert getattr(reloaded, n).data_ptr() == t.data_ptr(), n
+        assert t.data_ptr() == ptrs[n], n
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
 
