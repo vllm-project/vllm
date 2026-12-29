@@ -89,6 +89,18 @@ def checkpointing_kernel(monkeypatch):
     return kernel
 
 
+def _flashinfer_seed_config(philox_rounds: int = 0) -> MambaConfig:
+    # The mocked FlashInfer kernel needs no hardware stochastic rounding support.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(current_platform, "is_rocm", lambda: False)
+        mp.setattr(current_platform, "is_cuda", lambda: True)
+        return MambaConfig(
+            backend=MambaBackendEnum.FLASHINFER,
+            enable_stochastic_rounding=True,
+            stochastic_rounding_philox_rounds=philox_rounds,
+        )
+
+
 def _kv_cache_config_with_ssu(
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2,
 ) -> KVCacheConfig:
@@ -763,9 +775,7 @@ def test_replayssm_postprocess_commits_staged_transition(post_step):
 
 def test_replayssm_backend_reinitialization(checkpointing_kernel, monkeypatch):
     kv = _kv_cache_config_with_ssu()
-    config = MambaConfig(
-        backend=MambaBackendEnum.FLASHINFER, enable_stochastic_rounding=True
-    )
+    config = _flashinfer_seed_config()
     initialize_mamba_ssu_backend(config, kv)
     backend = get_mamba_ssu_backend()
     assert isinstance(backend, FlashInferSSUBackend)
@@ -982,11 +992,7 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel, devic
 
     base_ptr = None
     for rounds in (0, 5):
-        config = MambaConfig(
-            backend=MambaBackendEnum.FLASHINFER,
-            enable_stochastic_rounding=True,
-            stochastic_rounding_philox_rounds=rounds,
-        )
+        config = _flashinfer_seed_config(rounds)
         backend = initialize(config)
         generator.set_state(rng_state())
         for _ in range(2):
