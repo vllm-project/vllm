@@ -73,6 +73,7 @@ from .utils import (
     assert_runtime_defaults_resolved,
     config,
     get_field,
+    get_from_deprecated_env_if_set,
     is_runtime_default,
     replace,
 )
@@ -2672,18 +2673,25 @@ class VllmConfig:
         if not current_platform.support_hybrid_kv_cache():
             # Hybrid KV cache manager is not supported on non-GPU platforms.
             need_disable_hybrid_kv_cache_manager = True
-        if (
-            self.model_config is not None
-            and self.model_config.attention_chunk_size is not None
-            and not envs.VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE
-        ):
-            logger.warning(
-                "There is a latency regression when using chunked local"
-                " attention with the hybrid KV cache manager. Disabling"
-                " it, by default. To enable it, set the environment "
-                "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE=1."
+        if envs.is_set("VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE"):
+            allow_chunked_local_attn = (
+                envs.VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE
             )
-            need_disable_hybrid_kv_cache_manager = True
+            get_from_deprecated_env_if_set(
+                "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE",
+                removal_version="v0.38.0",
+                field_name=(
+                    None
+                    if allow_chunked_local_attn
+                    else "--disable-hybrid-kv-cache-manager"
+                ),
+            )
+            if (
+                not allow_chunked_local_attn
+                and self.model_config is not None
+                and self.model_config.attention_chunk_size is not None
+            ):
+                need_disable_hybrid_kv_cache_manager = True
 
         if self.scheduler_config.disable_hybrid_kv_cache_manager is None:
             # Auto-disable HMA only when the connector config does not support it.

@@ -1359,6 +1359,79 @@ def test_hisparse_rejects_disabled_hybrid_kv_cache_manager(monkeypatch):
         )
 
 
+def test_deprecated_allow_chunked_local_attn_with_hybrid_kv_cache_env(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm, disable_log_dedup
+):
+    """`VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE` is deprecated in
+    favor of `--disable-hybrid-kv-cache-manager`, while preserving behavior
+    for chunked-local-attention models during the deprecation window."""
+    monkeypatch.setattr(current_platform, "support_hybrid_kv_cache", lambda: True)
+    chunked_model = create_test_model_config(
+        hf_overrides={"attention_chunk_size": 1024}
+    )
+    plain_model = create_test_model_config()
+
+    # Default (unset): HMA stays enabled and emits no deprecation warning.
+    monkeypatch.delenv(
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE", raising=False
+    )
+    caplog_vllm.clear()
+    default_cfg = VllmConfig(model_config=chunked_model)
+    assert default_cfg.scheduler_config.disable_hybrid_kv_cache_manager is False
+    assert not any(
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE" in msg
+        for msg in caplog_vllm.messages
+    )
+
+    # Deprecated ENV=0 disables HMA for chunked local attention models and
+    # points users at --disable-hybrid-kv-cache-manager without stale wording.
+    monkeypatch.setenv("VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE", "0")
+    caplog_vllm.clear()
+    disabled_cfg = VllmConfig(model_config=chunked_model)
+    assert disabled_cfg.scheduler_config.disable_hybrid_kv_cache_manager is True
+    assert any(
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE" in msg
+        and "v0.38.0" in msg
+        and "--disable-hybrid-kv-cache-manager" in msg
+        for msg in caplog_vllm.messages
+    )
+    assert not any("Disabling it, by default" in msg for msg in caplog_vllm.messages)
+
+    # Deprecated ENV=0 does not disable HMA for non-chunked models.
+    caplog_vllm.clear()
+    plain_cfg = VllmConfig(model_config=plain_model)
+    assert plain_cfg.scheduler_config.disable_hybrid_kv_cache_manager is False
+    assert any(
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE" in msg and "v0.38.0" in msg
+        for msg in caplog_vllm.messages
+    )
+
+    # Deprecated ENV=0 still conflicts with explicit --enable-hybrid-kv-cache-manager.
+    with pytest.raises(
+        ValueError, match="Hybrid KV cache manager was explicitly enabled"
+    ):
+        VllmConfig(
+            model_config=chunked_model,
+            scheduler_config=SchedulerConfig(
+                max_model_len=2048,
+                is_encoder_decoder=False,
+                disable_hybrid_kv_cache_manager=False,
+            ),
+        )
+
+    # Deprecated ENV=1 warns without misleadingly suggesting --disable-*.
+    monkeypatch.setenv("VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE", "1")
+    caplog_vllm.clear()
+    enabled_cfg = VllmConfig(model_config=chunked_model)
+    assert enabled_cfg.scheduler_config.disable_hybrid_kv_cache_manager is False
+    assert any(
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE" in msg
+        and "v0.38.0" in msg
+        and "--disable-hybrid-kv-cache-manager" not in msg
+        for msg in caplog_vllm.messages
+    )
+
+
 def test_hisparse_rejects_disabled_full_isl_reservation(monkeypatch):
     monkeypatch.setattr(
         current_platform,
