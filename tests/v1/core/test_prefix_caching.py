@@ -2597,6 +2597,33 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_gro
     manager.free(req1)
 
 
+@pytest.mark.parametrize("deferred_free", [False, True])
+def test_free_clears_request_bookkeeping(deferred_free):
+    manager = KVCacheManager(
+        _make_hybrid_kv_cache_config(16, 16, ["full", "sliding_window"]),
+        max_model_len=64,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=True,
+    )
+    req = make_request("r", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, 32) is not None
+    groups = manager.coordinator.single_type_managers
+    for group in groups:
+        assert req.request_id in group.req_to_blocks
+        assert req.request_id in group.num_cached_block
+
+    if deferred_free:
+        blocks = manager.pop_blocks_for_free(req)
+    else:
+        manager.free(req)
+    for group in groups:
+        assert not group.req_to_blocks
+        assert not group.num_cached_block
+    if deferred_free:
+        manager.free_blocks(blocks)
+
+
 def test_get_blocks_snapshots_request_table():
     manager = KVCacheManager(
         make_kv_cache_config(16, 16),
