@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -3779,15 +3779,10 @@ class VllmConfig:
                 "adaptive verification."
             )
 
-        cudagraph_mode = self.compilation_config.cudagraph_mode
         decode_sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
-        if (
-            decode_sizes is not None
-            and not decode_sizes
-            and cudagraph_mode.separate_routine()
-            and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-        ):
-            # Its step costs are profiled by replaying the decode graphs.
+        if decode_sizes is not None and not decode_sizes:
+            # Adaptive verification routes decode through a separate varlen FULL
+            # routine, so an explicit empty decode size list leaves zero graphs.
             raise ValueError(
                 "Adaptive verification needs decode CUDA graphs, but "
                 "decode_cudagraph_capture_request_sizes is empty. Capture decode "
@@ -3803,6 +3798,30 @@ class VllmConfig:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with pipeline parallelism"
+            )
+
+        pc = self.parallel_config
+        pcp_groups = getattr(pc, "prefill_context_parallel_group_sizes", None) or {}
+        if (
+            getattr(pc, "prefill_context_parallel_size", 1) > 1
+            or pcp_groups.get(ParallelGroup.Q_PROJ, 1) > 1
+        ):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with prefill context parallelism (PCP > 1 or -pcp.q_proj > 1)."
+            )
+
+        if getattr(pc, "use_ubatching", False) and getattr(pc, "num_ubatches", 1) > 1:
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with dual-batch overlap / microbatching (num_ubatches > 1)."
+            )
+
+        mc = getattr(self, "model_config", None)
+        if mc is not None and getattr(mc, "is_encoder_decoder", False):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with encoder-decoder models."
             )
 
     def _validate_kv_checksum(self) -> None:

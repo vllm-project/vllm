@@ -880,6 +880,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if self.adaptive_verification is not None and (
+            not cudagraph_mode.has_full_cudagraphs()
+            or not self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
+                self.decode_query_len
+            )
+        ):
+            raise ValueError(
+                "Adaptive verification requires non-empty full decode CUDA "
+                f"graphs, but resolved cudagraph_mode={cudagraph_mode.name} "
+                "with no varlen decode capture sizes. Pass "
+                "enable_adaptive_verification=false in the speculative config."
+            )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -1458,11 +1470,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
-        for req_id, num_computed_tokens, req_new_block_ids in zip(
-            reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids
+        min_num_output_tokens = reqs.min_num_output_tokens
+        min_num_output_tokens_np = self.req_states.min_num_output_tokens
+        for i, (req_id, num_computed_tokens, req_new_block_ids) in enumerate(
+            zip(reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids)
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            if min_num_output_tokens is not None:
+                min_num_output_tokens_np[req_index] = min_num_output_tokens[i]
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
@@ -1509,8 +1525,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
+        needs_av_ordering = self.adaptive_verification is not None
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
+            num_tokens_per_req,
+            draft_tokens,
+            self.decode_query_len,
+            self.req_states if needs_av_ordering else None,
+            strip_prefill_drafts=needs_av_ordering,
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -1630,8 +1651,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # compact_batch's budget is only primed when drafts are scheduled.
         adaptive_verification = self.adaptive_verification if draft_tokens else None
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
+        tight_scheduled_ub = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification is not None:
+            tight_scheduled_ub = (
+                adaptive_verification.get_scheduled_tokens_upper_bound()
+            )
             # num_scheduled_tokens represents the draft budget evenly distributed across
             # all verification requests, `reallocate_drafts` will unevenly assign the
             # draft budget to requests on the GPU side only.
@@ -1722,7 +1747,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
-            num_scheduled_tokens_upper_bound,
+            tight_scheduled_ub,
             out=seq_lens_cpu_upper_bound_np[:num_reqs],
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
@@ -1769,9 +1794,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
             max_query_len=(
-                int(num_scheduled_tokens_upper_bound.max())
-                if adaptive_verification is not None
-                else None
+                batch_desc.max_query_len
+                if (
+                    adaptive_verification is not None
+                    and batch_desc.cg_mode == CUDAGraphMode.FULL
+                    and batch_desc.max_query_len is not None
+                )
+                else (
+                    int(tight_scheduled_ub.max())
+                    if adaptive_verification is not None
+                    else None
+                )
             ),
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
@@ -2485,6 +2518,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.all_token_ids.gpu,
             self.req_states.num_computed_tokens.gpu,
             self.req_states.prompt_len.np,
+            self.req_states.prompt_len.gpu,
         )
         prompt_token_id_logprobs_dict = (
             self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
@@ -2834,12 +2868,42 @@ def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],
     draft_tokens: dict[str, list[int]],
     decode_query_len: int,
+    req_states: RequestState | None = None,
+    *,
+    strip_prefill_drafts: bool = False,
 ) -> list[str]:
     # Order verification/decode -> short_extend -> prefill;
     # split_decodes_and_prefills relies on decode-like requests leading.
-    key = lambda r: (
-        not draft_tokens.get(r),
-        (num := num_tokens_per_req[r]) != decode_query_len,
-        num,
-    )
+    if req_states is None:
+
+        def legacy_key(r: str) -> tuple[bool, bool, int]:
+            num = num_tokens_per_req[r]
+            return (not draft_tokens.get(r), num != decode_query_len, num)
+
+        return sorted(num_tokens_per_req, key=legacy_key)
+
+    req_id_to_index = req_states.req_id_to_index
+    num_computed_prefill = req_states.num_computed_prefill_tokens
+    prefill_len = req_states.prefill_len.np
+
+    def key(r: str) -> tuple[int, bool, bool, int]:
+        idx = req_id_to_index[r]
+        computed = int(num_computed_prefill[idx])
+        prefill = int(prefill_len[idx])
+        num = num_tokens_per_req[r]
+        num_drafts = len(draft_tokens.get(r, ()))
+        if computed < prefill:
+            num_new = num - num_drafts
+            # Fresh prompts (computed == 0) have no prior state and never run
+            # as decodes, even when padded with -1 placeholder drafts; multi-
+            # token extends also stay in the prefill tail.
+            if computed == 0 or num_new > 1:
+                return (2, True, True, num_new)
+            # Stateful 1-token prompt tail: keeps K+1 decode shape unless AV
+            # or PCP strips/partitions prefill rows.
+            if num_drafts > 0 and not strip_prefill_drafts:
+                return (0, False, num != decode_query_len, num)
+            return (1, True, True, 1)
+        return (0, num_drafts == 0, num != decode_query_len, num)
+
     return sorted(num_tokens_per_req, key=key)

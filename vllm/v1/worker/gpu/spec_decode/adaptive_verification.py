@@ -4,7 +4,7 @@
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -93,7 +93,10 @@ def _assign_draft_token_budget_kernel(
                 mask=mask,
                 other=0.0,
             )
-            survival *= prob
+            prob = tl.where(
+                (prob > 0.0) & (prob < float("inf")), tl.minimum(prob, 1.0), 0.0
+            )
+            survival = survival * prob + 0.0
             bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
     tl.debug_barrier()
@@ -318,14 +321,35 @@ def fill_undrafted(
     return np.where(undrafted, estimates, confidences)
 
 
-class AdmittedDraftCounts:
-    """Per-request admitted draft counts, in flight to the host."""
+class _BatchDraftBudget(NamedTuple):
+    eligible_drafts: np.ndarray
+    num_non_draft_tokens: np.ndarray
+    draft_budget: int
+    raw_total_drafts: int
 
-    def __init__(self, cpu: torch.Tensor, event: torch.Event):
+
+class AdmittedDraftCounts:
+    """Per-request admitted draft counts, either already on host or in flight."""
+
+    def __init__(
+        self,
+        cpu: torch.Tensor | None = None,
+        event: torch.Event | None = None,
+        *,
+        ready_np: np.ndarray | None = None,
+    ):
         self._cpu = cpu
         self._event = event
+        self._ready_np = ready_np
+
+    @classmethod
+    def from_cpu(cls, counts: np.ndarray) -> "AdmittedDraftCounts":
+        return cls(ready_np=counts)
 
     def wait(self) -> np.ndarray:
+        if self._ready_np is not None:
+            return self._ready_np
+        assert self._cpu is not None and self._event is not None
         with gpu_sync_allowed():
             self._event.synchronize()
         return self._cpu.numpy()
@@ -357,7 +381,7 @@ class AdaptiveVerificationManager:
         self.kv_cost_ms_per_token = 0.0
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
+        self._batch_budget: _BatchDraftBudget | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -597,6 +621,30 @@ class AdaptiveVerificationManager:
         assert self.cost_tables is not None
         num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
+        # Cap per-request verifiable drafts for linear speculative chains by
+        # the deterministic remaining max_tokens upper bound (minus the
+        # guaranteed bonus token(s) produced this step). Keeps
+        # scheduled_drafts intact for non-draft token accounting and
+        # scheduler rollback. Note: branching tree verification requires
+        # bounding useful depth rather than total node count, so this
+        # scalar cap applies only to linear chains.
+        ctx_lens_np = self.req_states.num_computed_tokens_np[slots]
+        prefill_lens_np = self.req_states.prefill_len.np[slots]
+        # Only rows that have already finished prefill carry real drafts;
+        # scheduler-padded drafts on prefilling rows (e.g. fresh 1-token
+        # prompts padded for FULL CUDA graphs) are -1 placeholders that are
+        # always rejected and must never enter the cross-request draft budget.
+        is_decode_req = ctx_lens_np >= prefill_lens_np
+        max_tokens = (
+            self.req_states.max_seq_len[slots] - self.req_states.prompt_len.np[slots]
+        )
+        remaining_output = np.maximum(
+            0, max_tokens - self.req_states.min_num_output_tokens[slots]
+        )
+        max_useful_drafts = np.maximum(0, remaining_output - self.num_bonus_tokens)
+        eligible_drafts = np.where(
+            is_decode_req, np.minimum(scheduled_drafts, max_useful_drafts), 0
+        ).astype(np.int32, copy=False)
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         if self._undrafted is not None:
             stale_confidences = fill_undrafted(
@@ -604,13 +652,18 @@ class AdaptiveVerificationManager:
                 self._stale_num_drafted[self._stale_idx].np[slots],
                 self._undrafted.mean(slots),
             )
-        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
+        clean_confidences = np.where(
+            np.isfinite(stale_confidences) & (stale_confidences > 0.0),
+            np.minimum(stale_confidences, 1.0),
+            0.0,
+        )
+        survival_probability = np.cumprod(clean_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
-        valid = steps[None, :] < scheduled_drafts[:, None]
+        valid = steps[None, :] < eligible_drafts[:, None]
         scores = np.sort(survival_probability[valid])[::-1]
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
         max_draft_budget = min(
-            int(scheduled_drafts.sum()),
+            int(eligible_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
         scores = scores[:max_draft_budget]
@@ -648,7 +701,12 @@ class AdaptiveVerificationManager:
         draft_budget, self._draft_stop_threshold = get_tp_group().broadcast_object(
             (draft_budget, draft_stop_threshold), src=0
         )
-        self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
+        self._batch_budget = _BatchDraftBudget(
+            eligible_drafts=eligible_drafts,
+            num_non_draft_tokens=num_non_draft_tokens,
+            draft_budget=draft_budget,
+            raw_total_drafts=int(scheduled_drafts.sum()),
+        )
         return num_non_draft_tokens_total + draft_budget
 
     def refill_draft_budget(
@@ -670,17 +728,27 @@ class AdaptiveVerificationManager:
             or num_tokens >= batch_desc.num_tokens
         ):
             return num_tokens
-        drafts, non_drafts, budget = batch_budget
+        drafts = batch_budget.eligible_drafts
+        non_drafts = batch_budget.num_non_draft_tokens
+        budget = batch_budget.draft_budget
         num_non_draft_tokens = int(non_drafts.sum())
         budget_limit = min(
             int(drafts.sum()),
-            self._max_total_logits - len(drafts) * self.num_bonus_tokens,
+            self._max_total_logits - drafts.shape[0] * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
         if budget_limit > budget:
-            self._batch_budget = (drafts, non_drafts, budget_limit)
+            self._batch_budget = batch_budget._replace(draft_budget=budget_limit)
             budget = budget_limit
         return num_non_draft_tokens + budget
+
+    def get_scheduled_tokens_upper_bound(self) -> np.ndarray:
+        """Tight per-request CPU upper bound on tokens executed after reallocation."""
+        batch_budget = self._batch_budget
+        assert batch_budget is not None
+        return batch_budget.num_non_draft_tokens + np.minimum(
+            batch_budget.eligible_drafts, np.int32(batch_budget.draft_budget)
+        )
 
     def compact_batch(
         self,
@@ -696,7 +764,9 @@ class AdaptiveVerificationManager:
         """
         batch_budget = self._batch_budget
         assert batch_budget is not None
-        _, _, draft_budget = batch_budget
+        draft_budget = batch_budget.draft_budget
+        eligible_drafts = batch_budget.eligible_drafts
+        eligible_total = int(eligible_drafts.sum())
         num_drafts = int(num_draft_tokens_per_req.sum())
         if draft_budget == num_drafts:
             return num_scheduled_tokens, cu_num_logits_np
@@ -712,14 +782,31 @@ class AdaptiveVerificationManager:
             )
             return num_non_draft_tokens, cu_num_logits_np
 
-        is_verification_request = num_draft_tokens_per_req > 0
-        num_verification_reqs = int(is_verification_request.sum())
-        # sort_batch_req_ids keeps verification requests at the front.
-        assert np.all(is_verification_request[:num_verification_reqs])
-        # for the CPU side buffer we distribute draft tokens evenly
+        # Preserve raw scheduled cu_num_logits_np whenever draft_budget > 0:
+        # BatchSharder derives per-request logits as
+        #   diff(cu_num_logits_np) - raw_drafts + admitted_drafts,
+        # so tightening cu_num_logits_np here would double-subtract capped
+        # drafts and produce negative local logit counts on TP > 1.
+        if draft_budget >= eligible_total:
+            return num_non_draft_tokens + eligible_drafts, cu_num_logits_np
+
+        # Distribute draft_budget evenly across eligible verification rows
+        # without assigning drafts to capped-to-0 rows or exceeding any row cap.
+        ver_idx = np.flatnonzero(eligible_drafts > 0)
         draft_lens_cpu = np.zeros_like(num_non_draft_tokens)
-        draft_lens_cpu[:num_verification_reqs] = draft_budget // num_verification_reqs
-        draft_lens_cpu[: draft_budget % num_verification_reqs] += 1
+        remaining = draft_budget
+        active = ver_idx
+        while remaining > 0:
+            caps = eligible_drafts[active] - draft_lens_cpu[active]
+            share = remaining // len(active)
+            if share > 0:
+                add = np.minimum(caps, share)
+                draft_lens_cpu[active] += add
+                remaining -= int(add.sum())
+                active = active[caps > add]
+            else:
+                draft_lens_cpu[active[:remaining]] += 1
+                remaining = 0
         return num_non_draft_tokens + draft_lens_cpu, cu_num_logits_np
 
     def reallocate_drafts(
@@ -730,7 +817,9 @@ class AdaptiveVerificationManager:
         """
         batch_budget, self._batch_budget = self._batch_budget, None
         assert batch_budget is not None
-        scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
+        eligible_drafts = batch_budget.eligible_drafts
+        num_non_draft_tokens = batch_budget.num_non_draft_tokens
+        draft_budget = batch_budget.draft_budget
         num_reqs = idx_mapping.shape[0]
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
         if self._early_exit is not None:
@@ -741,11 +830,13 @@ class AdaptiveVerificationManager:
         # capacities enters holding each request's valid draft count (the kernel
         # uses it to bound eligible slots) and leaves holding the admitted count.
         capacities = self._batch_draft_capacity[:num_reqs]
+        eligible_total = int(eligible_drafts.sum())
+        needs_gpu_ranking = 0 < draft_budget < eligible_total
         if draft_budget == 0:
             capacities.zero_()
         else:
-            async_tensor_h2d(scheduled_drafts, out=capacities)
-            if draft_budget < int(scheduled_drafts.sum()):
+            async_tensor_h2d(eligible_drafts, out=capacities)
+            if needs_gpu_ranking:
                 assign_draft_token_budget(
                     self._confidence_probs,
                     idx_mapping,
@@ -773,18 +864,23 @@ class AdaptiveVerificationManager:
         self.query_start_loc[num_reqs + 1 :].fill_(num_tokens)
 
         admitted_drafts = None
-        if self._copy_admitted_drafts_to_host and (
-            0 < draft_budget < int(scheduled_drafts.sum())
-        ):
-            admitted_cpu = self._admitted_drafts_cpu[:num_reqs]
-            current_stream = torch.accelerator.current_stream(self.req_states.device)
-            self._copy_stream.wait_stream(current_stream)
-            with stream(self._copy_stream, current_stream):
-                admitted_cpu.copy_(capacities, non_blocking=True)
-                self._admitted_drafts_event.record()
-            admitted_drafts = AdmittedDraftCounts(
-                admitted_cpu, self._admitted_drafts_event
-            )
+        if self._copy_admitted_drafts_to_host and draft_budget > 0:
+            if needs_gpu_ranking:
+                admitted_cpu = self._admitted_drafts_cpu[:num_reqs]
+                current_stream = torch.accelerator.current_stream(
+                    self.req_states.device
+                )
+                self._copy_stream.wait_stream(current_stream)
+                with stream(self._copy_stream, current_stream):
+                    admitted_cpu.copy_(capacities, non_blocking=True)
+                    self._admitted_drafts_event.record()
+                admitted_drafts = AdmittedDraftCounts(
+                    admitted_cpu, self._admitted_drafts_event
+                )
+            elif draft_budget < batch_budget.raw_total_drafts:
+                # Every eligible draft was admitted without GPU ranking, so the
+                # host already knows the exact per-request admitted counts.
+                admitted_drafts = AdmittedDraftCounts.from_cpu(eligible_drafts)
         return (
             self._cu_num_logits[: num_reqs + 1],
             self.query_start_loc,
