@@ -25,9 +25,11 @@ frontend = [
     "dep:vllm-remote-llm",
     "dep:vllm-server",
     "dep:vllm-text",
+    # Measures the frontend's own preprocessing, so it needs both features.
+    "vllm-bench?/mm-processor",
 ]
 # Command `bench`, and the `vllm-bench` binary.
-bench = ["dep:vllm-bench", "dep:vllm-chat"]
+bench = ["dep:vllm-bench"]
 native-tls-vendored = ["dep:native-tls-vendored"]
 
 [dependencies]

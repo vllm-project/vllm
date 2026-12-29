@@ -10,6 +10,7 @@ mod datasets;
 mod error;
 mod hub;
 mod metrics;
+#[cfg(feature = "mm-processor")]
 mod mm_processor;
 mod multi_run;
 mod multi_turn;
@@ -26,6 +27,7 @@ pub use cli::{
     BackendKind, BenchServeArgs, DatasetName, LoraAssignment, RampUpStrategy, SpeedBenchConfig,
 };
 use config::BenchConfig;
+#[cfg(feature = "mm-processor")]
 pub use mm_processor::{MmProcessorArgs, run_mm_processor};
 
 /// Prepare process-wide resources for a benchmark run.

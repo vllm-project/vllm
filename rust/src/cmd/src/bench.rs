@@ -21,6 +21,7 @@ pub enum BenchCommand {
     /// Benchmark online serving throughput.
     Serve(vllm_bench::BenchServeArgs),
     /// Offline multimodal preprocessing latency benchmark.
+    #[cfg(feature = "frontend")]
     MmProcessor(vllm_bench::MmProcessorArgs),
 }
 
@@ -40,6 +41,7 @@ impl BenchCommand {
                 vllm_bench::prepare_process();
                 execute(vllm_bench::run(args))
             }
+            #[cfg(feature = "frontend")]
             Self::MmProcessor(args) => {
                 // Collects the per-stage timings from the pipeline's spans.
                 let (timing_layer, timing_stats) = vllm_chat::mm_timing_layer();
