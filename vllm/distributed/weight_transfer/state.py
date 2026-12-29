@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,6 +16,17 @@ class WeightUpdateState(enum.StrEnum):
     def worst(cls, states: Iterable[str]) -> "WeightUpdateState":
         order = list(cls)
         return max(map(cls, states), key=order.index, default=cls.COMMITTED)
+
+    @classmethod
+    def merge_info(
+        cls, infos: Sequence[tuple[str, str]]
+    ) -> tuple[str, "WeightUpdateState"]:
+        version = infos[0][0]
+        if any(v != version for v, _ in infos):
+            raise RuntimeError(
+                f"Engines returned different get_weight_info results: {infos}"
+            )
+        return version, cls.worst(state for _, state in infos)
 
 
 @dataclass

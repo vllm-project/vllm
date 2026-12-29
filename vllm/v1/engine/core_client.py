@@ -533,8 +533,7 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.get_weight_version()
 
     def get_weight_info(self) -> tuple[str, WeightUpdateState]:
-        weight_version, state = self.engine_core.get_weight_info()
-        return weight_version, WeightUpdateState(state)
+        return WeightUpdateState.merge_info([self.engine_core.get_weight_info()])
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.engine_core.finish_weight_update(weight_version)
@@ -1226,8 +1225,7 @@ class SyncMPClient(MPClient):
         return self.call_utility("get_weight_version")
 
     def get_weight_info(self) -> tuple[str, WeightUpdateState]:
-        weight_version, state = self.call_utility("get_weight_info")
-        return weight_version, WeightUpdateState(state)
+        return WeightUpdateState.merge_info([self.call_utility("get_weight_info")])
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.call_utility("finish_weight_update", weight_version)
@@ -1543,12 +1541,9 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_consensus_async("get_weight_version")
 
     async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
-        infos = await self.call_utility_all_async("get_weight_info")
-        if any(version != infos[0][0] for version, _ in infos):
-            raise RuntimeError(
-                f"Engines returned different get_weight_info results: {infos}"
-            )
-        return infos[0][0], WeightUpdateState.worst(state for _, state in infos)
+        return WeightUpdateState.merge_info(
+            await self.call_utility_all_async("get_weight_info")
+        )
 
     async def finish_weight_update_async(
         self, weight_version: str | None = None
