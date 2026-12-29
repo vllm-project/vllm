@@ -45,7 +45,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
     RequestOffloadState,
     SchedulerOffloadConfig,
     parse_load_tier_filter,
-    resolve_mamba_align_size,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers import (  # noqa: E501
     OnComputeStoreHandler,
@@ -357,38 +356,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # payload is enough.
         self._info_sent = False
 
-        full_attention_groups: list[int] = []
-        sliding_window_groups: list[int] = []
-        for config_group_idx, group_config in enumerate(self.config.kv_group_configs):
-            if group_config.sliding_window_size_in_chunks is None:
-                full_attention_groups.append(config_group_idx)
-            else:
-                sliding_window_groups.append(config_group_idx)
-
-        # sort sliding window groups by window size in decreasing order
-        def _sliding_window_sort_key(i: int) -> int:
-            val = self.config.kv_group_configs[i].sliding_window_size_in_chunks
-            assert val is not None
-            return val
-
-        sliding_window_groups.sort(key=_sliding_window_sort_key, reverse=True)
-
-        # used by _lookup
-        self._full_attention_groups: tuple[int, ...] = tuple(full_attention_groups)
-        self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._cached_block_ids: CachedBlockIds | None = None
-        self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
-        # Groups whose blocks can be freed and reused while a request runs.
-        self._running_freed_groups: tuple[int, ...] = tuple(
-            i
-            for i, group_config in enumerate(self.config.kv_group_configs)
-            if group_config.frees_running_blocks
-        )
-        self._mamba_align_size: int | None = resolve_mamba_align_size(
-            spec, kv_cache_config
-        )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
         # A preemption spill stores the recurrent states itself, so the eager
@@ -616,7 +586,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> int:
         num_computed_tokens = req_status.num_locally_computed_tokens
         max_hit_size_tokens: int = req_status.req.num_tokens
-        if self._sliding_window_groups:
+        if self.config.sliding_window_groups:
             # the last prompt token has to be recomputed to get the logprobs
             # for sliding window attention, we must reduce by 1 to make sure
             # we still have a hit after reduction. Tighter caps below are
@@ -631,10 +601,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 max_hit_size_tokens,
                 num_computed_tokens + req_status.max_load_tokens,
             )
-        if self._sliding_window_groups and self._mamba_align_size is not None:
+        if (
+            self.config.sliding_window_groups
+            and self.config.mamba_align_size is not None
+        ):
             # Constrain hit-window to the mamba block size.
             max_hit_size_tokens = round_down(
-                max_hit_size_tokens, self._mamba_align_size
+                max_hit_size_tokens, self.config.mamba_align_size
             )
         return max_hit_size_tokens
 
@@ -672,7 +645,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """The keys every sliding group's scan reads first under this cap: an
         anchored group's suffix, else the tail window."""
         keys: list[OffloadKey] = []
-        for group_idx in self._sliding_window_groups:
+        for group_idx in self.config.sliding_window_groups:
             group_config = self.config.kv_group_configs[group_idx]
             scan = self._group_scan_slice(req_status, group_idx, max_hit_size_tokens)
             anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
@@ -708,32 +681,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
         max_hit_size_tokens = self._initial_max_hit_size_tokens(
             req_status, max_num_new_tokens
         )
-        if not self._lookup_groups:
+        if not self.config.lookup_groups:
             return
+        first_group = self.config.lookup_groups[0]
 
         def scan_groups(cap: int) -> dict[int, _GroupScan]:
             return {
                 group_idx: self._group_scan_slice(req_status, group_idx, cap)
-                for group_idx in self._lookup_groups
+                for group_idx in self.config.lookup_groups
             }
 
         scans = scan_groups(max_hit_size_tokens)
         # The walk skips groups with no whole chunk left, and it sees the
         # first group first: nothing below it is reachable. Sliding-only models
         # reach the tail windows in the guess, so they still need this test.
-        first_keys = scans[self._lookup_groups[0]].keys
+        first_keys = scans[first_group].keys
         if not first_keys:
             return
-        group_cap = scans[self._lookup_groups[0]].max_hit_size_tokens
+        group_cap = scans[first_group].max_hit_size_tokens
 
         # Miss test: a miss on the first uncomputed full-attention chunk settles
         # the complete prefix. The slice is sampled geometrically, so a short
         # hit costs a few probes instead of a whole-slice guess. Sliding-only
         # models have no such sentinel: their last run can sit anywhere, so
         # their tail windows are the first guess below.
-        if self._full_attention_groups:
-            first_config = self.config.kv_group_configs[self._lookup_groups[0]]
-            first_scan = scans[self._lookup_groups[0]]
+        if self.config.full_attention_groups:
+            first_config = self.config.kv_group_configs[first_group]
+            first_scan = scans[first_group]
             samples = _probe_samples(len(first_keys))
             _ensure_results(
                 self.manager,
@@ -754,7 +728,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 first_config.tokens_per_chunk * (first_scan.start_chunk_idx + stop_idx),
             )
             first_scan = self._group_scan_slice(
-                req_status, self._lookup_groups[0], max_hit_size_tokens
+                req_status, first_group, max_hit_size_tokens
             )
             capped_keys = list(first_scan.keys)
             _ensure_results(
@@ -788,7 +762,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # there self-fetches the shifted windows, then the whole slices.
         guess: list[OffloadKey] = [
             key
-            for group_idx in self._full_attention_groups[1:]
+            for group_idx in self.config.full_attention_groups[1:]
             for key in scans[group_idx].keys
         ]
         guess.extend(self._sliding_window_keys(req_status, max_hit_size_tokens))
@@ -975,7 +949,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         num_hit_tokens: int = 0
         defer_lookup = False
-        lookup_groups = self._lookup_groups
+        lookup_groups = self.config.lookup_groups
         for state in req_status.group_states:
             state.lookup_hit_end_chunk_idx = 0
 
@@ -989,7 +963,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if shifted_windows_fetched:
                 keys = [
                     key
-                    for group_idx in self._sliding_window_groups
+                    for group_idx in self.config.sliding_window_groups
                     for key in self._group_scan_slice(
                         req_status, group_idx, max_hit_size_tokens
                     ).keys
@@ -1044,11 +1018,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     sliding_window_size_in_chunks is not None
                     and not full_attention_hit_boundary
                     and not full_attention_deferred
-                    and (looked_up_full_attention or not self._full_attention_groups)
+                    and (
+                        looked_up_full_attention
+                        or not self.config.full_attention_groups
+                    )
                 ):
                     # Groups before the first sparse group are full attention.
                     full_attention_hit_boundary = (
-                        max_hit_size_tokens if self._full_attention_groups else 0
+                        max_hit_size_tokens if self.config.full_attention_groups else 0
                     )
 
                 # end index (in the sliced offload_keys) up to which we
@@ -1145,11 +1122,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         # make another iteration on all groups to check
                         # if we still need to defer lookup
                         defer_lookup = False
-                        lookup_groups = self._lookup_groups
+                        lookup_groups = self.config.lookup_groups
                     elif looked_up_sliding_window and not lookup_groups:
                         # we need another iteration to confirm previously looked up
                         # sliding window works with the new_num_hit_tokens
-                        lookup_groups = self._sliding_window_groups
+                        lookup_groups = self.config.sliding_window_groups
 
                 looked_up_sliding_window |= sliding_window_size_in_chunks is not None
                 num_hit_tokens = new_num_hit_tokens
@@ -1812,7 +1789,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         probe.readable_keys |= primary_only.readable_keys
         local_tokens = req_status.num_locally_computed_tokens
         unit = math.lcm(
-            self._mamba_align_size or 1,
+            self.config.mamba_align_size or 1,
             *(group.tokens_per_chunk for group in self.config.kv_group_configs),
         )
         # Boundary indices: `lo` commits; `hi` is refused or past the hit.
@@ -2283,7 +2260,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
-        # the i-th group in _running_freed_groups (before this step's extend).
+        # the i-th group in running_freed_groups (before this step's extend).
         # Used to detect freed blocks that got re-allocated.
         new_block_ids_end: dict[str, tuple[int, ...]] = {}
 
@@ -2295,10 +2272,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     group_state.block_ids.clear()
 
             if block_id_groups:
-                if self._running_freed_groups:
+                if self.config.running_freed_groups:
                     new_block_ids_end[req_id] = tuple(
                         len(req_status.group_states[config_group_idx].block_ids)
-                        for config_group_idx in self._running_freed_groups
+                        for config_group_idx in self.config.running_freed_groups
                     )
                 req_status.update_block_id_groups(block_id_groups)
                 local_prefix_tokens = 0
@@ -2384,7 +2361,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             block_ids[chunk_start:chunk_end] = [0] * (
                                 chunk_end - chunk_start
                             )
-            if self._running_freed_groups:
+            if self.config.running_freed_groups:
                 preempted = (
                     scheduler_output.preempted_req_ids or ()
                     if StoreTrigger.ON_PREEMPTION in self._store_handlers
@@ -2402,7 +2379,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         else req_status.offload_token_limit
                     )
                     for group_pos, config_group_idx in enumerate(
-                        self._running_freed_groups
+                        self.config.running_freed_groups
                     ):
                         group_state = req_status.group_states[config_group_idx]
                         start = self._first_live_block_idx(req_status, config_group_idx)
@@ -2974,7 +2951,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Checked before anything is reset, so an unbound scheduler fails
         # without leaving the manager and request state half reset.
         core_block_ids = self._core_block_ids
-        if self._running_freed_groups:
+        if self.config.running_freed_groups:
             assert core_block_ids is not None, "bind_core_block_ids was not called"
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
@@ -3010,11 +2987,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # In groups that free running blocks, blocks before its progress may
             # have been freed and reused without being zeroed, so take the
             # scheduler's ids.
-            if self._running_freed_groups:
+            if self.config.running_freed_groups:
                 # reset_cache checked the binding before anything was reset.
                 assert core_block_ids is not None
                 core_ids = core_block_ids(req_id)
-                for config_group_idx in self._running_freed_groups:
+                for config_group_idx in self.config.running_freed_groups:
                     group_config = self.config.kv_group_configs[config_group_idx]
                     ids = core_ids[group_config.group_idx]
                     block_ids = status.group_states[config_group_idx].block_ids

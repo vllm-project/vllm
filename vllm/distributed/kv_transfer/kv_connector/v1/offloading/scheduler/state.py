@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import islice
 from math import gcd
 from typing import Any, NamedTuple, overload
@@ -115,29 +116,8 @@ class GroupOffloadConfig(NamedTuple):
         return window
 
 
-def resolve_mamba_align_size(
-    spec: "OffloadingSpec", kv_cache_config: KVCacheConfig
-) -> int | None:
-    """Scan all KV cache groups in *spec* and return the single mamba alignment
-    size, or None if no group requires mamba alignment.
-
-    For Mamba groups with prefix caching the hit window must be rounded down
-    to a multiple of the offloaded chunk size. Asserts that all such groups
-    agree on the same value.
-    """
-    mamba_align_size: int | None = None
-    for group in spec.config.groups:
-        tokens_per_block = group.tokens_per_block
-        if is_mamba_prefix_caching_group(
-            kv_cache_config.kv_cache_groups[group.group_id]
-        ):
-            tokens_per_chunk = tokens_per_block * spec.blocks_per_chunk
-            assert mamba_align_size is None or mamba_align_size == tokens_per_chunk
-            mamba_align_size = tokens_per_chunk
-    return mamba_align_size
-
-
-class SchedulerOffloadConfig(NamedTuple):
+@dataclass(frozen=True)
+class SchedulerOffloadConfig:
     kv_group_configs: tuple[GroupOffloadConfig, ...]
     blocks_per_chunk: int
     tokens_per_hash: int
@@ -161,6 +141,51 @@ class SchedulerOffloadConfig(NamedTuple):
     def supports_handoff(self) -> bool:
         """Whether the KV cache manager can hand off state blocks."""
         return any(cfg.requires_cow_source for cfg in self.kv_group_configs)
+
+    @cached_property
+    def full_attention_groups(self) -> tuple[int, ...]:
+        """Indices into kv_group_configs of full-attention groups."""
+        return tuple(
+            i
+            for i, config in enumerate(self.kv_group_configs)
+            if config.sliding_window_size_in_chunks is None
+        )
+
+    @cached_property
+    def sliding_window_groups(self) -> tuple[int, ...]:
+        """Indices into kv_group_configs, sorted by window size, largest first."""
+        sized: list[tuple[int, int]] = []
+        for i, config in enumerate(self.kv_group_configs):
+            window = config.sliding_window_size_in_chunks
+            if window is not None:
+                sized.append((window, i))
+        sized.sort(key=lambda item: item[0], reverse=True)
+        return tuple(i for _, i in sized)
+
+    @cached_property
+    def running_freed_groups(self) -> tuple[int, ...]:
+        """Indices into kv_group_configs of groups that free running blocks."""
+        return tuple(
+            i
+            for i, config in enumerate(self.kv_group_configs)
+            if config.frees_running_blocks
+        )
+
+    @cached_property
+    def mamba_align_size(self) -> int | None:
+        """Chunk size the hit window is rounded down to for Mamba prefix caching."""
+        sizes = {
+            config.tokens_per_chunk
+            for config in self.kv_group_configs
+            if config.requires_cow_source
+        }
+        assert len(sizes) <= 1
+        return next(iter(sizes), None)
+
+    @cached_property
+    def lookup_groups(self) -> tuple[int, ...]:
+        """Lookup order: full-attention groups, then sliding-window groups."""
+        return self.full_attention_groups + self.sliding_window_groups
 
     @property
     def partial_tail_block_size(self) -> int:
@@ -315,7 +340,7 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
-        return cls(
+        config = cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
             blocks_per_chunk=spec.blocks_per_chunk,
@@ -342,6 +367,9 @@ class SchedulerOffloadConfig(NamedTuple):
             scheduler_block_size=scheduler_block_size,
             store_triggers=store_triggers,
         )
+        # Evaluate at construction so disagreeing mamba groups fail here.
+        _ = config.mamba_align_size
+        return config
 
 
 class _ChunkKeys(Sequence[OffloadKey]):
