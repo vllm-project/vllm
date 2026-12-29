@@ -42,28 +42,29 @@ class AsyncOutputFuture(Future):
 class UniProcExecutor(Executor):
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
-        self.driver_worker = WorkerWrapperBase(rpc_rank=0)
-        distributed_init_method, rank, local_rank = self._distributed_args()
-        kwargs = dict(
-            vllm_config=self.vllm_config,
-            local_rank=local_rank,
-            rank=rank,
-            distributed_init_method=distributed_init_method,
-            is_driver_worker=True,
-            shared_worker_lock=Lock(),
-        )
+        with current_platform.worker_call_context():
+            self.driver_worker = WorkerWrapperBase(rpc_rank=0)
+            distributed_init_method, rank, local_rank = self._distributed_args()
+            kwargs = dict(
+                vllm_config=self.vllm_config,
+                local_rank=local_rank,
+                rank=rank,
+                distributed_init_method=distributed_init_method,
+                is_driver_worker=True,
+                shared_worker_lock=Lock(),
+            )
 
-        # Set net device env vars for the worker if VLLM_GPU_NIC_PCIE_MAPPING is set
-        set_worker_net_device(local_rank, self.vllm_config)
+            # Set net device env vars for the worker if VLLM_GPU_NIC_PCIE_MAPPING is set
+            set_worker_net_device(local_rank, self.vllm_config)
 
-        self.driver_worker.init_worker(all_kwargs=[kwargs])
-        self.driver_worker.init_device()
+            self.driver_worker.init_worker(all_kwargs=[kwargs])
+            self.driver_worker.init_device()
 
-        if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-            self.driver_worker.elastic_ep_execute("load_model")
-        else:
-            self.driver_worker.load_model()
-        current_platform.update_block_size_for_backend(self.vllm_config)
+            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+                self.driver_worker.elastic_ep_execute("load_model")
+            else:
+                self.driver_worker.load_model()
+            current_platform.update_block_size_for_backend(self.vllm_config)
 
     def _distributed_args(self) -> tuple[str, int, int]:
         """Return (distributed_init_method, rank, local_rank)."""
@@ -82,25 +83,26 @@ class UniProcExecutor(Executor):
         non_block: bool = False,
         single_value: bool = False,
     ) -> Any:
-        if kwargs is None:
-            kwargs = {}
+        with current_platform.worker_call_context():
+            if kwargs is None:
+                kwargs = {}
 
-        if not non_block:
-            result = run_method(self.driver_worker, method, args, kwargs)
-            if isinstance(result, AsyncModelRunnerOutput):
-                result = result.get_output()
-            return result if single_value else [result]
+            if not non_block:
+                result = run_method(self.driver_worker, method, args, kwargs)
+                if isinstance(result, AsyncModelRunnerOutput):
+                    result = result.get_output()
+                return result if single_value else [result]
 
-        try:
-            result = run_method(self.driver_worker, method, args, kwargs)
-            if isinstance(result, AsyncModelRunnerOutput):
-                return AsyncOutputFuture(result, single_value)
-            future = Future[Any]()
-            future.set_result(result if single_value else [result])
-        except Exception as e:
-            future = Future[Any]()
-            future.set_exception(e)
-        return future
+            try:
+                result = run_method(self.driver_worker, method, args, kwargs)
+                if isinstance(result, AsyncModelRunnerOutput):
+                    return AsyncOutputFuture(result, single_value)
+                future = Future[Any]()
+                future.set_result(result if single_value else [result])
+            except Exception as e:
+                future = Future[Any]()
+                future.set_exception(e)
+            return future
 
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False

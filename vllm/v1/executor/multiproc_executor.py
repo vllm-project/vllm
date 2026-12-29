@@ -834,59 +834,60 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
     ):
-        self.rank = rank
-        wrapper = WorkerWrapperBase(rpc_rank=local_rank, global_rank=rank)
-        # TODO: move `init_worker` to executor level as a collective rpc call
-        all_kwargs: list[dict] = [
-            {} for _ in range(vllm_config.parallel_config.world_size)
-        ]
-        all_kwargs[local_rank] = {
-            "vllm_config": vllm_config,
-            "local_rank": local_rank,
-            "rank": rank,
-            "distributed_init_method": distributed_init_method,
-            "is_driver_worker": is_driver_worker,
-            "shared_worker_lock": shared_worker_lock,
-        }
-        wrapper.init_worker(all_kwargs)
-        self.worker = wrapper
+        with current_platform.worker_call_context():
+            self.rank = rank
+            wrapper = WorkerWrapperBase(rpc_rank=local_rank, global_rank=rank)
+            # TODO: move `init_worker` to executor level as a collective rpc call
+            all_kwargs: list[dict] = [
+                {} for _ in range(vllm_config.parallel_config.world_size)
+            ]
+            all_kwargs[local_rank] = {
+                "vllm_config": vllm_config,
+                "local_rank": local_rank,
+                "rank": rank,
+                "distributed_init_method": distributed_init_method,
+                "is_driver_worker": is_driver_worker,
+                "shared_worker_lock": shared_worker_lock,
+            }
+            wrapper.init_worker(all_kwargs)
+            self.worker = wrapper
 
-        self.setup_proc_title_and_log_prefix(
-            enable_ep=vllm_config.parallel_config.enable_expert_parallel
-        )
-
-        # Load model
-        self.worker.init_device()
-        # Update process title now that parallel groups are initialized
-        self.setup_proc_title_and_log_prefix(
-            enable_ep=vllm_config.parallel_config.enable_expert_parallel
-        )
-        if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-            self.worker.elastic_ep_execute("load_model")
-        else:
-            self.worker.load_model()
-
-        scheduler_config = vllm_config.scheduler_config
-        self.use_async_scheduling = scheduler_config.async_scheduling
-        if self.use_async_scheduling:
-            self.async_output_queue: queue.Queue = queue.Queue()
-            self.async_output_copy_thread = Thread(
-                target=self.async_output_busy_loop,
-                daemon=True,
-                name="WorkerAsyncOutputCopy",
+            self.setup_proc_title_and_log_prefix(
+                enable_ep=vllm_config.parallel_config.enable_expert_parallel
             )
-            self.async_output_copy_thread.start()
 
-        # Set block size based on the attention backends
-        current_platform.update_block_size_for_backend(vllm_config)
+            # Load model
+            self.worker.init_device()
+            # Update process title now that parallel groups are initialized
+            self.setup_proc_title_and_log_prefix(
+                enable_ep=vllm_config.parallel_config.enable_expert_parallel
+            )
+            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+                self.worker.elastic_ep_execute("load_model")
+            else:
+                self.worker.load_model()
 
-        # Initialize message queues after init_device() since multi-node setups
-        # (nnodes_within_dp > 1) require distributed groups to be initialized
-        self._init_message_queues(input_shm_handle, vllm_config)
+            scheduler_config = vllm_config.scheduler_config
+            self.use_async_scheduling = scheduler_config.async_scheduling
+            if self.use_async_scheduling:
+                self.async_output_queue: queue.Queue = queue.Queue()
+                self.async_output_copy_thread = Thread(
+                    target=self.async_output_busy_loop,
+                    daemon=True,
+                    name="WorkerAsyncOutputCopy",
+                )
+                self.async_output_copy_thread.start()
 
-        # Enable environment variable cache (e.g. assume no more
-        # environment variable overrides after this point)
-        enable_envs_cache()
+            # Set block size based on the attention backends
+            current_platform.update_block_size_for_backend(vllm_config)
+
+            # Initialize message queues after init_device() since multi-node setups
+            # (nnodes_within_dp > 1) require distributed groups to be initialized
+            self._init_message_queues(input_shm_handle, vllm_config)
+
+            # Enable environment variable cache (e.g. assume no more
+            # environment variable overrides after this point)
+            enable_envs_cache()
 
     @staticmethod
     def make_worker_process(
@@ -1271,32 +1272,33 @@ class WorkerProc:
         ],
     ) -> None:
         """Execute one RPC in a separate frame from the dequeue loop."""
-        call_id, method, args, kwargs, output_rank = rpc_request
-        try:
-            if isinstance(method, str):
-                func = getattr(self.worker, method)
-            elif isinstance(method, bytes):
-                func = partial(cloudpickle.loads(method), self.worker)
+        with current_platform.worker_call_context():
+            call_id, method, args, kwargs, output_rank = rpc_request
+            try:
+                if isinstance(method, str):
+                    func = getattr(self.worker, method)
+                elif isinstance(method, bytes):
+                    func = partial(cloudpickle.loads(method), self.worker)
 
-            watchdog = get_watch_dog()
-            watchdog.feed()
-            output = func(*args, **kwargs)
-            # Feed again: the RPC itself may run close to the watchdog
-            # timeout, so the pre-call feed can go stale while the result
-            # is serialized/enqueued in handle_output().
-            watchdog.feed()
+                watchdog = get_watch_dog()
+                watchdog.feed()
+                output = func(*args, **kwargs)
+                # Feed again: the RPC itself may run close to the watchdog
+                # timeout, so the pre-call feed can go stale while the result
+                # is serialized/enqueued in handle_output().
+                watchdog.feed()
 
-            if output_rank is None or self.rank == output_rank:
-                self.handle_output(output, call_id)
-        except Exception as e:
-            # Notes have been introduced in python 3.11
-            if hasattr(e, "add_note"):
-                e.add_note(traceback.format_exc())
-            logger.exception("WorkerProc hit an exception.")
-            # enqueue_output converts the exception to a FAILURE response
-            # containing its string representation before transport.
-            if output_rank is None or self.rank == output_rank:
-                self.handle_output(e, call_id)
+                if output_rank is None or self.rank == output_rank:
+                    self.handle_output(output, call_id)
+            except Exception as e:
+                # Notes have been introduced in python 3.11
+                if hasattr(e, "add_note"):
+                    e.add_note(traceback.format_exc())
+                logger.exception("WorkerProc hit an exception.")
+                # enqueue_output converts the exception to a FAILURE response
+                # containing its string representation before transport.
+                if output_rank is None or self.rank == output_rank:
+                    self.handle_output(e, call_id)
 
     @staticmethod
     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:

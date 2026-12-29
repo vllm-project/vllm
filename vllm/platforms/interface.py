@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import enum
 import functools
 import itertools
@@ -7,6 +8,7 @@ import math
 import os
 import platform
 import sys
+from collections.abc import Generator
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
@@ -660,6 +662,12 @@ class Platform:
         back to `torch.no_grad` by overriding this method.
         """
         return torch.inference_mode(mode=True)
+
+    @classmethod
+    @contextlib.contextmanager
+    def worker_call_context(cls) -> Generator[None]:
+        """Apply platform settings for the duration of a worker call."""
+        yield
 
     @classmethod
     def set_device(cls, device: torch.device) -> None:
