@@ -300,11 +300,7 @@ def _gather_shardq_topk(attn, attn_metadata, num_tokens: int) -> None:
     sizes = list(split.num_tokens_per_rank)
     local = topk_buffer[start : start + sizes[group.rank_in_group], :topk_tokens]
     gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
-    if (rows := prefill.shardq_rows) is None:
-        rows = torch.as_tensor(
-            split.token_ids, dtype=torch.long, device=topk_buffer.device
-        )
-        prefill.shardq_rows = rows
+    rows = split.token_ids.to(dtype=torch.long)
     topk_buffer[start + rows, :topk_tokens] = gathered
 
 
