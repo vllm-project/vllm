@@ -42,6 +42,14 @@ following `quantization.quant_algo` values:
   the looked-up rows are dequantized; the model must build its embedding with
   the checkpoint prefix, as Nemotron-H does. Such an embedding cannot be tied to
   the LM head, so checkpoints that tie it are rejected.
+- `PRQ1`, `PRQ2`, and `PRQ3` are per-layer formats for `MIXED_PRECISION` on
+  SM120/SM121. [ModelOpt exports these formats](https://github.com/NVIDIA/Model-Optimizer/pull/3809).
+  Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
+  or 256 weights. G64, G256, and routed PRQ1/PRQ3 require
+  [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
+  PRQ quantizes weights only: dense layers and routed ReLU2 experts run with
+  BF16 activations. Routed experts use the b12x MoE backend, which supports
+  tensor parallelism without expert parallelism.
 
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
 when required by the GPU, for example on AMD MI300.

@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     KV_TRANSFER_PARAMS_KEY,
     KVChecksumPayload,
     KVChecksumScheduler,
+    _chunk_sums,
     _Pending,
     _Unverified,
 )
@@ -328,13 +329,13 @@ def _state_block(
     at position 0, skipping the trailing speculative scratch slot."""
     if engine.mamba_group is None:
         return None
-    row = engine.scheduler.kv_cache_manager.get_blocks(req_id).blocks
+    row = engine.scheduler.kv_cache_manager.get_block_ids(req_id)
     state_block = row[engine.mamba_group][-1 - MAMBA_SPEC_BLOCKS]
     scheduled = output.kv_checksum_scheduled
     assert scheduled is not None
     blocks = (scheduled.reqs_to_send if send else scheduled.reqs_to_recv)[req_id]
-    assert blocks.groups[engine.mamba_group] == (0, [state_block.block_id])
-    return state_block.block_id
+    assert blocks.groups[engine.mamba_group] == (0, [state_block])
+    return state_block
 
 
 def _prefill(producer: _Engine, request: Request) -> _Transfer:
@@ -439,8 +440,8 @@ def _load(
     if output.kv_checksum_scheduled is None:
         # Checksums-off control: read the same allocated blocks directly.
         start = 0
-        rows = consumer.scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
-        block_ids = [block.block_id for block in rows[0]]
+        rows = consumer.scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        block_ids = rows[0]
         state_block = None
     else:
         start, block_ids = _block_ids(output, request.request_id, send=False)
@@ -496,7 +497,7 @@ def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
     )
     return KVChecksumScheduler(
@@ -547,6 +548,86 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
         _Unverified, match="producer checksums do not cover all loaded blocks"
     ):
         sched._compare_group(pending, expected, 0, skipped=False)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("sent_value", "expected_bad"),
+    [(33, []), (99, [0, 1])],
+    ids=["match", "mismatch"],
+)
+def test_compare_group_handles_huge_producer_block_size(sent_value, expected_bad):
+    """A producer payload advertising a huge block_size must not trigger an
+    unbounded np.pad allocation in _chunk_sums or an O(blocks_per_chunk)
+    mismatch scan in _compare_group."""
+    sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
+    huge_block_size = BLOCK_SIZE * (1 << 50)
+    num_tokens = BLOCK_SIZE + 3
+    group_checksum = KVChecksumGroup(
+        start=0,
+        replica_keys=[(1, 0)],
+        values=np.array([[11], [22]], dtype=np.uint64),
+    )
+    record = KVChecksumRecord(
+        rank=(0, 0, 0),
+        fingerprints={0: 999},
+        skipped_groups=frozenset(),
+        checksums={"req": {0: group_checksum}},
+    )
+    payload = KVChecksumPayload(
+        tp_size=1,
+        num_tokens=num_tokens,
+        groups={
+            0: (
+                999,
+                huge_block_size,
+                0,
+                np.array([sent_value], dtype=np.uint64),
+            )
+        },
+    )
+    expected = KVChecksumPayload.from_bytes(payload.to_bytes())
+    pending = _Pending(
+        blocks=KVChecksumBlocks(num_tokens=num_tokens, groups={0: (0, [1, 2])}),
+        expected=expected,
+        reports={record.rank: ({0: group_checksum}, record)},
+    )
+    assert sched._compare_group(pending, expected, 0, skipped=False) == expected_bad
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("values", "start", "block_size", "chunk_size", "num_tokens", "expected"),
+    [
+        # Empty input.
+        ([], 0, 4, 16, 0, (0, [])),
+        # Partial tail past end of tokens is summed without padding.
+        ([10, 20, 30, 40, 50], 0, 4, 16, 18, (0, [100, 50])),
+        # Partial tail before end of tokens is excluded.
+        ([10, 20, 30, 40, 50], 0, 4, 16, 25, (0, [100])),
+        # Leading unaligned blocks are skipped; trailing partial chunk included.
+        ([1, 2, 3, 4, 5], 2, 4, 16, 28, (1, [12])),
+        # Offset past len(values) returns empty without padding or reshaping.
+        ([7], 1, 4, 4 * (1 << 50), 8, (1, [])),
+        # No complete chunk and no padding needed. Avoid reshaping
+        # an empty array with an excessively large dimension.
+        ([7], 0, 4, 4 * (1 << 60), 16, (0, [])),
+        # Huge chunk_size with partial tail allocates O(len(values)).
+        ([11, 22], 0, 4, 4 * (1 << 50), 7, (0, [33])),
+        # uint64 modular wraparound across blocks in a chunk and in a tail.
+        ([(1 << 64) - 1, 5, (1 << 64) - 2, 3], 0, 4, 8, 16, (0, [4, 1])),
+        ([(1 << 64) - 1, 5], 0, 4, 16, 8, (0, [4])),
+    ],
+)
+def test_chunk_sums_edge_cases(
+    values, start, block_size, chunk_size, num_tokens, expected
+):
+    first, sums = _chunk_sums(
+        np.array(values, dtype=np.uint64), start, block_size, chunk_size, num_tokens
+    )
+    assert first == expected[0]
+    assert sums.dtype == np.uint64
+    np.testing.assert_array_equal(sums, np.array(expected[1], dtype=np.uint64))
 
 
 @pytest.mark.cpu_test
@@ -913,24 +994,55 @@ def test_hybrid_model_verifies_mamba_state(connector, corrupt):
 
 
 @pytest.mark.cpu_test
-def test_loads_reported_failed_are_not_verified():
+@pytest.mark.parametrize("early_checksums", [False, True])
+def test_loads_reported_failed_are_not_verified(early_checksums):
     """A load the connector reports failed, by request or by its blocks, is
-    left to the scheduler's own handling, even if it finishes in a later step."""
+    not verified even if its checksums arrived before the failure."""
     sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
     for req_id, block_ids in (
         ("invalid", [1, 2]),
-        ("unverified", [3, 4]),
+        ("control", [3, 4]),
         ("failed", [5, 6]),
     ):
         sched._recvs[req_id] = _Pending(
             KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
         )
+    values = np.array([11, 22], dtype=np.uint64)
+    if early_checksums:
+        payload = KVChecksumPayload(
+            tp_size=1,
+            num_tokens=2 * BLOCK_SIZE,
+            groups={0: (999, BLOCK_SIZE, 0, values)},
+        ).to_bytes()
+        early = KVChecksumRecord(
+            rank=(0, 0, 0),
+            checksums={},
+            skipped_groups=frozenset(),
+            fingerprints={0: 999},
+            received=dict.fromkeys(("invalid", "control", "failed"), payload),
+        )
+        output = KVConnectorOutput(kv_checksums=[early])
+        sched.update_from_output(output)
+        assert not output.failed_recving
+
     output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
     sched.update_from_output(output)
     assert output.failed_recving == {"failed"}
-    output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})
+    assert output.invalid_block_ids == {2}
+
+    # Only the control has a local checksum, so it needs the early report to
+    # verify. Verifying either failed load would add it to failed_recving.
+    local = KVChecksumRecord(
+        rank=(0, 0, 0),
+        checksums={"control": {0: KVChecksumGroup(0, [(1, 0)], values[:, None])}},
+        skipped_groups=frozenset(),
+        fingerprints={0: 999},
+    )
+    output = KVConnectorOutput(
+        finished_recving={"invalid", "control", "failed"}, kv_checksums=[local]
+    )
     sched.update_from_output(output)
-    assert output.failed_recving == {"unverified"}
+    assert output.failed_recving == (set() if early_checksums else {"control"})
 
 
 @_NEEDS_TRITON

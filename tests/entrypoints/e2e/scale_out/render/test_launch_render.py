@@ -15,7 +15,7 @@ from tokenizers.models import WordLevel
 from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
-from vllm.multimodal.utils import encode_video_url
+from vllm.multimodal.utils import encode_audio_url, encode_video_url
 
 pytestmark = pytest.mark.skip_rust_frontend(
     "`vllm launch render` does not start the Rust frontend yet"
@@ -346,6 +346,47 @@ async def client(server):
 # -- Chat Completion Render --
 
 
+@pytest.mark.parametrize(
+    "model,budget,error_text",
+    [
+        ("Qwen/Qwen3-ASR-0.6B", 1_000_000, "Qwen3-ASR audio preprocessing exceeds"),
+        (
+            "Qwen/Qwen2-Audio-7B-Instruct",
+            20_000_000,
+            "Qwen2-Audio preprocessing exceeds",
+        ),
+    ],
+)
+def test_chat_render_rejects_audio_preprocessing_over_budget(model, budget, error_text):
+    audio_url = encode_audio_url(np.zeros(16000, dtype=np.float32), 16000)
+
+    with RemoteLaunchRenderServer(
+        model,
+        [],
+        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": str(budget)},
+    ) as srv:
+        for count, expected_status in [(1, 200), (4, 400)]:
+            response = httpx.post(
+                srv.url_for("v1/chat/completions/render"),
+                json={
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "audio_url", "audio_url": {"url": audio_url}}
+                                for _ in range(count)
+                            ],
+                        }
+                    ],
+                },
+                timeout=60,
+            )
+            assert response.status_code == expected_status, response.text[:300]
+            if count == 4:
+                assert error_text in response.text
+
+
 @pytest.mark.asyncio
 async def test_chat_render_basic(client):
     response = await client.post(
@@ -513,6 +554,22 @@ async def test_render_invalid_model_error_is_bounded(
         "param": "model",
         "code": 404,
     }
+
+
+def test_render_skip_model_name_validation(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "hf", "--skip-model-name-validation"]
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={
+                "model": "gateway-alias",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+            timeout=10,
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["token_ids"] == [3]
 
 
 @pytest.mark.asyncio

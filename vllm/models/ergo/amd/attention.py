@@ -7,7 +7,12 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, get_current_vllm_config
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+    tensor_model_parallel_all_gather,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -16,8 +21,15 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 
 from ..configs import ErgoConfig
+from .akr_attention import ErgoAttentionKernels, decode_only
+from .ops.sequence_parallel import sp_reduce_scatter_fp32
+
+# Smaller token-sharded steps all-gather and reduce-scatter around attention:
+# Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
+ULYSSES_MIN_TOKENS = 4096
 
 
 class ErgoAttention(nn.Module):
@@ -84,9 +96,78 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
+        # `--monokernel`: the launch of the MoE layer before this one writes
+        # this layer's k / v to the cache and runs attention with key=None
+        # (`mono.runtime`), where the backend supports a model-written cache.
+        if get_current_vllm_config().kernel_config.monokernel:
+            from .mono.runtime import launch_writes_kv
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        qkv, _ = self.wqkv(x)
+            backend = self.attn.attn_backend
+            self.attn.kv_cache_update_bypass = (
+                launch_writes_kv(config, layer_id)
+                and backend.supports_kv_cache_update_bypass
+                and not backend.forward_includes_kv_cache_update
+            )
+        self.akr = ErgoAttentionKernels(self, is_local)
+        # Set by `ErgoModel` for `ulysses_prefill`.
+        self.ulysses = False
+        self.ulysses_min_tokens = ULYSSES_MIN_TOKENS
+        self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def process_weights_after_loading(self) -> None:
+        if self.ulysses:
+            self._gather_ulysses_weights()
+        self.akr.load(self)
+
+    def _gather_ulysses_weights(self) -> None:
+        """Gather the full QKV (per rank `[q|k|v]`, in rank order) and O weights,
+        before `akr.load` packs them. A reload refills them in place."""
+        if {self.wqkv.weight.dtype, self.wo.weight.dtype} != {torch.bfloat16}:
+            raise ValueError("Ergo ulysses_prefill needs BF16 attention weights.")
+        qkv = tensor_model_parallel_all_gather(self.wqkv.weight.data.contiguous(), 0)
+        o = tensor_model_parallel_all_gather(self.wo.weight.data.contiguous(), 1)
+        if self.ulysses_weights is None:
+            self.ulysses_weights = (qkv, o)
+        else:
+            for held, new in zip(self.ulysses_weights, (qkv, o)):
+                held.copy_(new)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        num_tokens = positions.shape[0]
+        if (
+            sequence_parallel
+            and self.ulysses_weights is not None
+            and num_tokens >= self.ulysses_min_tokens
+        ):
+            qkv_weight, o_weight = self.ulysses_weights
+            qkv = _to_heads(torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight))
+            qkv = qkv[:num_tokens]
+            self.qk_norm_rope(qkv, positions)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            return torch.ops.vllm.rocm_unquantized_gemm(
+                _to_tokens(self.attn(q, k, v), x.shape[0]), o_weight
+            )
+        if sequence_parallel:
+            x = sp_all_gather(x)[:num_tokens]
+        output = self.akr.wo_proj(self, self.core(positions, x))
+        return sp_reduce_scatter_fp32(output) if sequence_parallel else output
+
+    def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """The attention output before `wo` (its input)."""
+        qkv, kv_inserted = self.akr.qkv_proj(self, positions, x)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if kv_inserted and decode_only(self.attn.layer_name):
+            k = v = None
+        return self.attn(q, k, v)
+
+    def qk_norm_rope(self, qkv: torch.Tensor, positions: torch.Tensor) -> None:
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
             qkv,
@@ -101,6 +182,27 @@ class ErgoAttention(nn.Module):
             False,
             None if rope is None else positions,
         )
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        output, _ = self.wo(self.attn(q, k, v))
-        return output
+
+
+def _to_heads(x: torch.Tensor) -> torch.Tensor:
+    """`[rows, tp * cols]` `sp_shard` rows, columns grouped by owning rank ->
+    `[tp * rows, cols]`: every token's columns of the current rank, padding last."""
+    tp = get_tensor_model_parallel_world_size()
+    send = x.view(x.shape[0], tp, -1).transpose(0, 1).contiguous()
+    return _all_to_all(send).flatten(0, 1)
+
+
+def _to_tokens(x: torch.Tensor, rows: int) -> torch.Tensor:
+    """`[num_tokens, cols]` -> `[rows, tp * cols]`: the current rank's `sp_shard`
+    rows with every rank's columns, in rank order."""
+    tp = get_tensor_model_parallel_world_size()
+    x = torch.nn.functional.pad(x, (0, 0, 0, rows * tp - x.shape[0]))
+    send = x.view(tp, rows, -1).contiguous()
+    recv = _all_to_all(send)
+    return recv.transpose(0, 1).reshape(rows, -1)
+
+
+def _all_to_all(x: torch.Tensor) -> torch.Tensor:
+    comm = get_tp_group().device_communicator
+    assert comm is not None
+    return comm.all_to_all_single(x)

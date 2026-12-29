@@ -4,20 +4,19 @@ meta:
   provider: "PaddlePaddle"
   description: "PaddleOCR-VL (0.9B) — compact vision-language model for document parsing, OCR, tables, formulas, charts"
   date_added: 2025-11-04
-  date_updated: 2026-11-05
+  date_updated: 2026-12-27
   tasks:
     - multimodal
   related_recipes: []
 
 model:
   model_id: "PaddlePaddle/PaddleOCR-VL"
-  min_vllm_version: "0.11.1"
+  min_vllm_version: "0.20.0"
   architecture: dense
   parameter_count: "0.9B"
   active_parameters: "0.9B"
   context_length: 131072
   base_args:
-    - "--trust-remote-code"
     - "--max-num-batched-tokens"
     - "16384"
     - "--no-enable-prefix-caching"
@@ -26,6 +25,8 @@ model:
   base_env: {}
 
 dependencies:
+  - note: "The vLLM server uses the native PaddleOCR-VL processor in Transformers 5."
+    command: 'uv pip install "transformers>=5.5.1"'
   - note: "PaddlePaddle runtime (install in a separate venv from vllm to avoid conflicts)"
     command: "uv pip install paddlepaddle-gpu==3.2.1 --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/"
     optional: true
@@ -84,7 +85,7 @@ guide: |
   ## Prerequisites
 
   - Hardware: one compatible accelerator; see the platform-specific requirements below
-  - vLLM >= 0.11.1
+  - vLLM >= 0.20.0 with Transformers >= 5.5.1 in the server environment
   - AMD ROCm wheels require Python 3.12, ROCm 7.2.3, and glibc >= 2.35.
 
   OCR workloads do not benefit much from prefix caching or image reuse, so the

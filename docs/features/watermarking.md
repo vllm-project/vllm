@@ -143,9 +143,9 @@ generation.
 
 Watermarking requires speculative decoding to use standard rejection sampling
 and a model-based method (`dflash`, `dspark`, `eagle`, `eagle3`, or `mtp`).
-Parallel drafting is supported only by `dflash` and `dspark`. DFlash drafters
-with a candidate head (`DFlash2DraftModel`, `LiLiCorrDraftModel`) are not
-supported.
+Parallel drafting is supported only by `dflash`, including DFlash2
+(`DFlash2DraftModel`), and `dspark`. LiLiCorr (`LiLiCorrDraftModel`)
+and DSpine (`DSpineDraftModel`) drafters are not supported.
 
 With greedy drafts, which are the default, a draft is accepted only when it
 equals the token that non-speculative watermarked decoding would sample. Every
@@ -302,10 +302,15 @@ random vectors are not treated as independent evidence. Keep
 `deduplicate_contexts=True` unless the detector's calibration has been adjusted
 for correlated scores.
 
-The reported p-value is calibrated under the assumption that scored PRF inputs
-are independent. A deployment uses one fixed key, so repeated structures across
-documents reuse the same PRF values and can make the realized false-positive
-rate key-dependent even when contexts are deduplicated within each document.
+The p-value calculation assumes that scored PRF inputs are independent.
+For `alpha` values other than `0`, `0.5`, or `1`, the dual-key Gumbel null
+score does not follow a Gamma distribution exactly. To estimate the p-value,
+the detector uses a Gamma distribution with the same mean and variance as
+the null score.
+
+A deployment uses one fixed key, so repeated structures across documents reuse
+the same PRF values and can make the empirical false-positive rate key-dependent
+even when contexts are deduplicated within each document.
 Measure the false-positive rate on representative unwatermarked traffic with the
 deployed key before relying on `is_watermarked` for decisions.
 
