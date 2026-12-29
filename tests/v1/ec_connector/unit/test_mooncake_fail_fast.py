@@ -1168,3 +1168,26 @@ def test_cleanup_capacity_limits_reserve_and_recovers(
     assert [entry["write"] for entry in follower_reservations] == [False, False]
     producer._retry_cancel_reservations(follower.spec, follower_reservations)
     producer._retry_cancel_reservations(recovered.spec, reservations)
+
+
+def test_scheduler_close_does_not_wait_for_an_unresponsive_shard(
+    live_consumer, monkeypatch
+):
+    """A control request without a reply cannot hold up close()."""
+    with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as silent_shard:
+        silent_shard.setsockopt(zmq.LINGER, 0)
+        port = silent_shard.bind_to_random_port("tcp://127.0.0.1")
+        cfg = replace(live_consumer.cfg, control_addr=f"tcp://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            config_mod.MooncakeECConfig,
+            "from_vllm_config",
+            classmethod(lambda cls, v: cfg),
+        )
+        sched = scheduler_mod.ECMooncakeScheduler(SimpleNamespace(model_config=None))
+        sched.ensure_cache_available(_request("req", ("h", "t")), 0)
+        assert silent_shard.poll(timeout=5000)
+
+        timeout_s = cfg.control_timeout_ms / 1000
+        t0 = time.monotonic()
+        sched.close()
+        assert time.monotonic() - t0 < timeout_s / 2

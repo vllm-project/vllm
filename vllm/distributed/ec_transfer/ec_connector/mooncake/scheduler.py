@@ -881,6 +881,8 @@ class ECMooncakeScheduler:
         if self._store_lookup_client is not None:
             self._store_lookup_client.close()
             self._store_lookup_client = None
-        self._control_executor.shutdown(wait=True, cancel_futures=True)
+        self._control_executor.shutdown(wait=False, cancel_futures=True)
+        # Closing the client wakes requests blocked on an unresponsive shard.
         self._control_client.close()
+        self._control_executor.shutdown(wait=True)
         self._event_inbox.close()
