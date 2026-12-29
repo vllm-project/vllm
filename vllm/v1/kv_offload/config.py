@@ -81,6 +81,9 @@ class OffloadingGroupConfig:
     # True when this group's KV is the same on every TP rank, so the CPU tier
     # keeps one copy for all ranks.
     replicated_layout: bool = False
+    # This group's layer names on each pipeline stage, by PP rank. Empty with
+    # one stage.
+    stage_layer_names: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
