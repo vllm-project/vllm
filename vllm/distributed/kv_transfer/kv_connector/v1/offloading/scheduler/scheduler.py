@@ -2155,6 +2155,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # connector or to sparse groups (Mamba, SWA).
             # Skip nulls (sentinel / out-of-retention padding).
             first_fresh_gpu_block_idx = cdiv(start, tokens_per_block)
+            if (
+                load_start_token is not None
+                and group_config.sliding_window_size_in_chunks is not None
+            ):
+                # A sibling restores the window at the end of the prefix.
+                first_fresh_gpu_block_idx = num_gpu_blocks
             load_start_gpu_block_idx = num_gpu_blocks
             for i in range(first_fresh_gpu_block_idx, num_gpu_blocks):
                 # Sync-load blocks are hashed at allocation: match by position.

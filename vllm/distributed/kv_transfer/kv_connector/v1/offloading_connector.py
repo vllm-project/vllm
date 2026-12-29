@@ -49,7 +49,10 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -236,8 +239,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is None:
             return False
         groups = self.scheduler.config.kv_group_configs
-        return len(groups) == len(self._kv_cache_config.kv_cache_groups) and all(
-            g.manager_cls is FullAttentionManager for g in groups
+        managers = {g.manager_cls for g in groups}
+        return (
+            len(groups) == len(self._kv_cache_config.kv_cache_groups)
+            and FullAttentionManager in managers
+            and managers <= {FullAttentionManager, SlidingWindowManager}
         )
 
     def update_state_after_alloc_for_range(

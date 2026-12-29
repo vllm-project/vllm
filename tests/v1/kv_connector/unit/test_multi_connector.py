@@ -974,6 +974,56 @@ def test_cpu_offload_failure_releases_split_load_blocks(range_scheduler):
 
 
 @pytest.mark.cpu_test
+def test_cpu_offload_split_load_leaves_window_to_peer():
+    config = _cpu_range_config({"lookup_responses": [0, 111], "windows": {"111": [1]}})
+    scheduler = create_scheduler(config, kv_cache_config=_range_cache("swa"))
+    try:
+        seed = create_request(num_tokens=96, common_prefix_len=96, max_tokens=1)
+        scheduler.add_request(seed)
+        output = scheduler.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        cpu = meta.metadata[0]
+        assert isinstance(cpu, OffloadingConnectorMetadata)
+        (store_id,) = cpu.store_jobs
+        done = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                [seed],
+                kv_connector_worker_meta=MultiKVConnectorWorkerMetadata((done, None)),
+            ),
+        )
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+
+        req = create_request(num_tokens=128, common_prefix_len=128)
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        multi = scheduler.connector
+        assert isinstance(multi, MultiConnector)
+        peer = multi.sub_connectors[1]
+        assert isinstance(peer, RangeTransport)
+        assert peer.loads[-1] == KVLoadRange(
+            96, 111, window_group_ids=(1,), window_end_token=111
+        )
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        cpu = meta.metadata[0]
+        assert isinstance(cpu, OffloadingConnectorMetadata)
+        ((load_id, load),) = cpu.load_jobs.items()
+        assert isinstance(load.dst_spec, GPULoadStoreSpec)
+        full, window = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+        assert window[5]
+        assert load.dst_spec.block_ids.tolist() == full[:6]
+        report = OffloadingWorkerMetadata()
+        report.mark_completed(load_id)
+        _finish_range_load(scheduler, req, output, report)
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 17}
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
 def test_step_scoped_match_is_polled_again_before_alloc():
     connector = _range_connector(
         [
