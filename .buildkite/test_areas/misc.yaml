@@ -1054,6 +1054,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Batch Invariance"
   key: batch-invariance-h100
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 60
   device: h100
@@ -1108,6 +1109,7 @@ steps:
 
 - label: ":nvidia: (B200) Batch Invariance"
   key: batch-invariance-b200
+  gpu_memory_gib: 89
   automatic_shard: true
   timeout_in_minutes: 45
   device: b200-k8s
@@ -1167,6 +1169,7 @@ steps:
 # test_fused_allreduce_rms_norm_batch_invariant.py hardcodes nprocs=2.
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)"
   key: batch-invariance-distributed-2xh100
+  gpu_memory_gib: 13
   automatic_shard: true
   timeout_in_minutes: 20
   device: h100
@@ -1258,6 +1261,7 @@ steps:
 - label: ":nvidia: (H100) [Nightly] Acceptance Length"
   device: h100
   key: acceptance-length-test-large-models
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 45
   optional: true
