@@ -333,7 +333,7 @@ def test_single_rank_lookup_ignores_other_ranks(tmp_path):
     _write_file(mapper, key)
     lookup = FsAsyncLookupManager(mapper, tier_type="fs")
     try:
-        assert list(lookup.batch_lookup([key], _CTX)) == [True]
+        assert list(lookup.batch_lookup([key])) == [True]
     finally:
         lookup.shutdown()
 
@@ -358,7 +358,7 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
     try:
         keys = [only_r1, only_r0, both]
-        assert list(lookup.batch_lookup(keys, _CTX)) == [False, False, True]
+        assert list(lookup.batch_lookup(keys)) == [False, False, True]
         assert (only_r1, 1) not in mapped
     finally:
         lookup.shutdown()
