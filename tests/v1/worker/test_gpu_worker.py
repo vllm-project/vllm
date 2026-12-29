@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config import ParallelConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -149,6 +150,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
+        model_share_engine=None,
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
@@ -216,18 +218,15 @@ def test_weight_reload_releases_the_checkpoint_page_cache(monkeypatch):
     the reload instead of staying cached for the life of the process."""
     log: list[str] = []
     monkeypatch.setattr(
-        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
+        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release_pages")
     )
-    worker = object.__new__(gpu_worker.Worker)
-    worker.vllm_config = SimpleNamespace(
-        load_config=SimpleNamespace(release_weight_page_cache=True)
+    worker = _weight_update_worker(
+        monkeypatch, free_bytes=4 * GiB, layer_bytes=GiB, reclaimable=False, log=log
     )
-    worker.model_runner = SimpleNamespace(
-        reload_weights=lambda *args: log.append("reload")
-    )
+    worker.vllm_config.load_config.release_weight_page_cache = True
     with patch.object(gpu_worker, "set_current_vllm_config", nullcontext):
         worker.reload_weights(is_checkpoint_format=False)
-    assert log == ["reload", "release"]
+    assert log == ["reload", "release_pages"]
 
 
 @pytest.mark.skipif(
@@ -778,6 +777,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_run=dummy_run,
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
+        model_share_engine=None,
         _maybe_activate_jit_monitor=lambda: None,
     )
 
@@ -1381,6 +1381,7 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         load_config=SimpleNamespace(), model_config=None
     )
     runner.load_config = runner.vllm_config.load_config
+    runner.parallel_config = ParallelConfig()
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
     runner.speculator = None

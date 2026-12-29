@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use fs_err as fs;
 use indicatif::{ProgressBar, ProgressStyle};
 use thiserror_ext::AsReport as _;
 use tokio::sync::Semaphore;
@@ -1225,7 +1226,7 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
 
         // Create result directory if needed
         if let Some(ref dir) = config.result_dir {
-            std::fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir)?;
         }
 
         if config.append_result {
@@ -1323,9 +1324,9 @@ async fn run_warmup(
     let start = Instant::now();
 
     let mut handles = Vec::with_capacity(num_warmups);
-    for i in 0..num_warmups {
+    for delay in schedule.delays {
         // Wait until scheduled time
-        let target = std::time::Duration::from_secs_f64(schedule.delays[i]);
+        let target = std::time::Duration::from_secs_f64(delay);
         let elapsed = start.elapsed();
         if target > elapsed {
             tokio::time::sleep(target - elapsed).await;

@@ -120,8 +120,12 @@ def initialize_layerwise_reload(
 
         info = get_layerwise_info(layer)
 
-        # Skip if the layer has already been initialized
+        # Drop buffered state from an aborted update while keeping saved tensors
         if info.can_load():
+            info.load_numel = 0
+            info.loaded_weights.clear()
+            info.defer_processing = defer_processing
+            LOADING_LAYERS.discard(layer)
             continue
 
         # Save current tensors for later copying

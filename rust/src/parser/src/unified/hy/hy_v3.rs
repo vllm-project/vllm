@@ -65,7 +65,7 @@ impl UnifiedParser for HyV3UnifiedParser {
         self.inner.finish()
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -138,13 +138,15 @@ mod tests {
         }
         output.append(parser.finish().unwrap());
 
+        let pieces = decode_chunks(
+            tokenizer.as_ref(),
+            &["reasoning", "</think:opensource>", "answer"],
+        );
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Reasoning(
-                    decode_chunks(tokenizer.as_ref(), &["reasoning"]).remove(0),
-                ),
-                UnifiedParserEvent::Text("answer".to_string()),
+                UnifiedParserEvent::Reasoning(pieces[0].clone()),
+                UnifiedParserEvent::text(pieces[2].clone()),
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),
@@ -168,6 +170,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
                 tool_choice: &ToolChoice::required(),
+                commentary: None,
             })
             .unwrap()
             .unwrap();
@@ -198,6 +201,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 })
                 .unwrap()
                 .unwrap();
