@@ -79,6 +79,14 @@ class UVAOffloader(BaseOffloader):
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
 
+    def _offload(self, data: torch.Tensor) -> torch.Tensor:
+        cpu_data = data.to(device="cpu")
+        if self.pin_memory:
+            cpu_data = cpu_data.pin_memory()
+        if not self.uva_offloading:
+            return cpu_data
+        return current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
+
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
         if (params := next(module.parameters(), None)) is None:
@@ -118,15 +126,11 @@ class UVAOffloader(BaseOffloader):
                 )
                 continue
 
-            cpu_data = p.data.to(device="cpu")
-            if self.pin_memory:
-                cpu_data = cpu_data.pin_memory()
-
-            if not self.uva_offloading:
-                p.data = cpu_data
-            else:
-                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
+            p.data = self._offload(p.data)
+            if self.uva_offloading:
                 p._vllm_is_uva_offloaded = True
+                # read by `replace_parameter`: a repacked result stays offloaded
+                p._vllm_reoffload = self._offload
 
             self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
             offloaded_parameters = True
