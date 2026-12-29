@@ -4581,7 +4581,8 @@ def test_kv_cache_events(blocks_to_cache: int):
     assert len(manager.block_pool.cached_block_hash_to_block) == 0
 
 
-def test_null_parent_block_hash():
+@pytest.mark.parametrize("block_mask, stored", [(None, [2, 3]), ([False, True], [3])])
+def test_null_parent_block_hash(block_mask, stored):
     block_size = 1
     num_cached_blocks = 2
     num_full_blocks = 4
@@ -4606,8 +4607,8 @@ def test_null_parent_block_hash():
     # still exists in `request.block_hashes[num_cached_blocks - 1]`.
     assert pool.null_block.block_hash is None
     new_blocks = pool.get_new_blocks(num_full_blocks - 1)
-    blocks: list[Any] = [
-        new_blocks[: num_cached_blocks - 1],
+    blocks = [
+        *new_blocks[: num_cached_blocks - 1],
         pool.null_block,  # physical parent
         *new_blocks[num_cached_blocks - 1 :],
     ]
@@ -4619,6 +4620,7 @@ def test_null_parent_block_hash():
         num_full_blocks=num_full_blocks,
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
+        block_mask=block_mask,
     )
 
     events = pool.take_events()
@@ -4632,20 +4634,17 @@ def test_null_parent_block_hash():
     assert event.parent_block_hash == expected_parent
     assert event.parent_block_hash is not None
 
-    expected_new_hashes = [
-        kv_cache_utils.maybe_convert_block_hash(h)
-        for h in req.block_hashes[num_cached_blocks:num_full_blocks]
+    assert event.token_ids == [12, 13]
+    assert event.block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(req.block_hashes[i]) for i in stored
     ]
-    assert event.block_hashes == expected_new_hashes
     assert event.group_idx == kv_cache_group_id
     assert event.kv_cache_spec_kind is None
     assert event.kv_cache_spec_sliding_window is None
 
     # Ensure we didn't accidentally assign a hash to the null block.
     assert pool.null_block.block_hash is None
-    # Sanity check: newly cached physical blocks should have hashes assigned.
-    assert blocks[num_cached_blocks].block_hash is not None
-    assert blocks[num_full_blocks - 1].block_hash is not None
+    assert [i for i, b in enumerate(blocks) if b.block_hash is not None] == stored
 
 
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
