@@ -101,7 +101,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             kv_cache_config,
             connector_config=connector_config,
         )
-        self._layout_by_peer: OrderedDict[tuple, TransferPlan] = OrderedDict()
+        self._plans_by_peer: OrderedDict[tuple, TransferPlan] = OrderedDict()
         # Decode side: worker addresses that echoed the current layout_id.
         self._acked_layout_peers: set[str] = set()
         # Non-sending PCP replicas track armed sends to report completion on
@@ -117,7 +117,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 self._event_executor = ThreadPoolExecutor(
                     max_workers=1,
                     thread_name_prefix="vllm-mooncake-kv-ready",
-                    initializer=self._bind_sender_thread_device,
+                    initializer=self._bind_transfer_thread_device,
                 )
 
         if connector_config.layerwise:
@@ -177,7 +177,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             event_executor.shutdown(wait=False)
 
     def _invalidate_peer_layouts(self) -> None:
-        self._layout_by_peer.clear()
+        self._plans_by_peer.clear()
         self._acked_layout_peers.clear()
 
     def _prepare_kv_layout(self, candidate_layout: TransferLayout) -> Any:
@@ -232,7 +232,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 status=MooncakeXferResponseStatus.ERROR, err_msg=msg
             )
         if meta.layout_id and not meta.regions:
-            stored = self._lookup_peer_layout(meta)
+            stored = self._lookup_peer_plan(meta)
             if stored is None:
                 return None, MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.LAYOUT_MISS,
@@ -625,7 +625,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
         )
         try:
             while True:
-                metadata = self._build_pull_metadata(
+                metadata = self._build_decode_metadata(
                     pull_metas, include_layout=include_layout
                 )
                 encoded_data = self._encoder.encode(metadata)
@@ -661,7 +661,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                         ret_msg = await control._recv_unless_lost(sock, monitor)
                         if ret_msg is None:
                             self._acked_layout_peers.discard(worker_addr)
-                            self._forget_peer_agents(worker_addr)
+                            self._peer_directory.forget_peer(worker_addr)
                             self._handle_failed_recv(
                                 pull_metas,
                                 req_ids,
@@ -710,8 +710,8 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
             return
 
-    def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
-        super()._complete_pull_task(pull_meta)
+    def _complete_peer_receive(self, pull_meta: PullReqMeta) -> None:
+        super()._complete_peer_receive(pull_meta)
         if self._layerwise_engine is not None and pull_meta.pull_tasks_count == 0:
             self._layerwise_engine.received_layers.pop(pull_meta.d_req_id, None)
 
@@ -741,7 +741,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             if pull_meta is not None:
                 if (checksums := kv_checksums.get(req_id)) is not None:
                     self._received_kv_checksums.put((pull_meta.d_req_id, checksums))
-                self._complete_pull_task(pull_meta)
+                self._complete_peer_receive(pull_meta)
         if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
 
@@ -839,10 +839,10 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
         plan = self._plan_layer_copies(self._layout, TransferLayout.from_peer(meta))
         if meta.layout_id:
             key = self._peer_layout_key(meta)
-            self._layout_by_peer[key] = plan
-            self._layout_by_peer.move_to_end(key)
-            if len(self._layout_by_peer) > _MAX_PEER_LAYOUTS:
-                self._layout_by_peer.popitem(last=False)
+            self._plans_by_peer[key] = plan
+            self._plans_by_peer.move_to_end(key)
+            if len(self._plans_by_peer) > _MAX_PEER_LAYOUTS:
+                self._plans_by_peer.popitem(last=False)
         return plan
 
     def _peer_layout_key(self, meta: MooncakeXferMetadata) -> tuple:
@@ -855,20 +855,32 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             meta.layout_id,
         )
 
-    def _lookup_peer_layout(self, meta: MooncakeXferMetadata) -> TransferPlan | None:
+    def _lookup_peer_plan(self, meta: MooncakeXferMetadata) -> TransferPlan | None:
         key = self._peer_layout_key(meta)
-        stored = self._layout_by_peer.get(key)
+        stored = self._plans_by_peer.get(key)
         if stored is not None:
-            self._layout_by_peer.move_to_end(key)
+            self._plans_by_peer.move_to_end(key)
         return stored
 
-    def _build_pull_metadata(
+    def _build_decode_metadata(
         self,
         pull_metas: dict[ReqId, PullReqMeta],
         *,
         include_layout: bool,
     ) -> MooncakeXferMetadata:
-        meta = super()._build_pull_metadata(pull_metas, include_layout=include_layout)
+        req_blocks = {
+            req_id: (
+                pull_meta.transfer_id,
+                self._filter_host_block_ids(pull_meta.local_block_ids),
+            )
+            for req_id, pull_meta in pull_metas.items()
+        }
+        meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
+        meta.remote_pp_rank = self.pp_rank
+        meta.remote_pcp_rank = self.pcp_rank
+        meta.remote_pcp_size = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size
+        )
         if self._layerwise_engine is not None:
             meta.protocol_version = 1
             meta.req_num_external_tokens = {

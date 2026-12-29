@@ -168,15 +168,15 @@ class MooncakeBaseWorker:
     # Direct delegations to PeerDirectory (single source of truth).
     @property
     def _remote_agents(self) -> dict[EngineId, dict[int, dict[int, str]]]:
-        return self._peers.agents
+        return self._peer_directory.agents
 
     @_remote_agents.setter
     def _remote_agents(self, value: dict[EngineId, dict[int, dict[int, str]]]) -> None:
-        self._peers.agents = value
+        self._peer_directory.agents = value
 
     @property
     def _tp_size(self) -> dict[EngineId, int]:
-        return self._peers.tp_sizes
+        return self._peer_directory.tp_sizes
 
     def __init__(
         self,
@@ -295,17 +295,17 @@ class MooncakeBaseWorker:
             self._sender_executor = ThreadPoolExecutor(
                 max_workers=cfg.num_workers,
                 thread_name_prefix="vllm-mooncake-sender",
-                initializer=self._bind_sender_thread_device,
+                initializer=self._bind_transfer_thread_device,
             )
             logger.debug(
                 "Mooncake Prefiller: use %d workers to send kvcaches",
                 cfg.num_workers,
             )
             self.sender_loop = asyncio.new_event_loop()
-            self._sender_listener_t = threading.Thread(
+            self._sender_thread = threading.Thread(
                 target=control._async_loop, args=(self.sender_loop,), daemon=True
             )
-            self._sender_listener_t.start()
+            self._sender_thread.start()
 
             if (
                 cfg.needs_bootstrap_registration
@@ -323,10 +323,10 @@ class MooncakeBaseWorker:
 
         if not self.is_kv_producer:
             self.receiver_loop = asyncio.new_event_loop()
-            self._mooncake_receiver_t = threading.Thread(
+            self._receiver_thread = threading.Thread(
                 target=control._async_loop, args=(self.receiver_loop,), daemon=True
             )
-            self._mooncake_receiver_t.start()
+            self._receiver_thread.start()
             logger.debug("Mooncake Decoder: start receiver thread")
 
         # Filled from the sender and receiver loops, drained from the worker
@@ -368,7 +368,7 @@ class MooncakeBaseWorker:
             total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
             attn_backends=self.attn_backends,
         )
-        self._peers = control.PeerDirectory(
+        self._peer_directory = control.PeerDirectory(
             local_engine_id=self.engine_id,
             local_tp_size=self.tp_size,
             transfer_topo=self.transfer_topo,
@@ -396,7 +396,7 @@ class MooncakeBaseWorker:
         loops_stopped = True
         if not getattr(self, "is_kv_consumer", True):
             sender_loop = getattr(self, "sender_loop", None)
-            sender_t = getattr(self, "_sender_listener_t", None)
+            sender_t = getattr(self, "_sender_thread", None)
             if sender_loop is not None and sender_t is not None:
                 loops_stopped = (
                     control._stop_loop(sender_loop, sender_t) and loops_stopped
@@ -406,7 +406,7 @@ class MooncakeBaseWorker:
                 bootstrap.shutdown()
         if not getattr(self, "is_kv_producer", True):
             recv_loop = getattr(self, "receiver_loop", None)
-            recv_t = getattr(self, "_mooncake_receiver_t", None)
+            recv_t = getattr(self, "_receiver_thread", None)
             if recv_loop is not None and recv_t is not None:
                 loops_stopped = control._stop_loop(recv_loop, recv_t) and loops_stopped
         self._shutdown_executors()
@@ -432,7 +432,7 @@ class MooncakeBaseWorker:
     def _shutdown_executors(self) -> None:
         """Hook for subclasses to shut down additional executors after loops stop."""
 
-    def _bind_sender_thread_device(self) -> None:
+    def _bind_transfer_thread_device(self) -> None:
         """Bind each pool thread to this worker's CUDA device."""
         current_platform.set_device(self.device_id)
 
@@ -508,7 +508,7 @@ class MooncakeBaseWorker:
         try:
             control.wait_listener_ready(
                 self.sender_loop,
-                self._mooncake_sender_listener(ready_event),
+                self._run_sender_listener(ready_event),
                 ready_event,
                 connector_timeout=self.worker_config.connector_timeout,
             )
@@ -542,7 +542,7 @@ class MooncakeBaseWorker:
             timeout=cfg.connector_timeout,
         )
 
-    async def _mooncake_sender_listener(self, ready_event: threading.Event) -> None:
+    async def _run_sender_listener(self, ready_event: threading.Event) -> None:
         def _set_port(port: int) -> None:
             self.side_channel_port = port
 
@@ -678,7 +678,9 @@ class MooncakeBaseWorker:
         orphan_transfer_ids: list[TransferId] = []
         expired_transfer_ids: list[TransferId] = []
         for transfer_id, send_meta in self.reqs_need_send.items():
-            if send_meta.expire_time >= now or not self._send_idle(transfer_id):
+            if send_meta.expire_time >= now or not self._can_expire_transfer(
+                transfer_id
+            ):
                 continue
             if not send_meta.p_req_id:
                 orphan_transfer_ids.append(transfer_id)
@@ -712,7 +714,7 @@ class MooncakeBaseWorker:
                 break
             del self._expired_transfer_ids[transfer_id]
 
-    def _send_idle(self, transfer_id: TransferId) -> bool:
+    def _can_expire_transfer(self, transfer_id: TransferId) -> bool:
         return self.reqs_need_send[transfer_id].sending == 0
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
@@ -754,9 +756,6 @@ class MooncakeBaseWorker:
             return None
         return self.xfer_stats.clone_and_reset()
 
-    def _forget_peer_agents(self, worker_addr: str) -> None:
-        self._peers.forget_peer(worker_addr)
-
     async def receive_kv_from_single_worker(
         self,
         worker_addr: str,
@@ -776,7 +775,7 @@ class MooncakeBaseWorker:
             if pull_meta is None:
                 continue
             if pull_meta.failed:
-                self._complete_pull_task(pull_meta)
+                self._complete_peer_receive(pull_meta)
                 continue
             pull_meta.failed = True
             failed.append(req_id)
@@ -784,18 +783,18 @@ class MooncakeBaseWorker:
 
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
-                self._complete_pull_task(pull_meta)
+                self._complete_peer_receive(pull_meta)
                 continue
             if self._is_hma_required:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
                 self._invalid_block_ids.put(invalid)
-            self._complete_pull_task(pull_meta)
+            self._complete_peer_receive(pull_meta)
 
         if failed:
             logger.error("pulling kv_caches for %s failed: %s", failed, reason)
 
-    def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
+    def _complete_peer_receive(self, pull_meta: PullReqMeta) -> None:
         if pull_meta.pull_tasks_count > 0:
             pull_meta.pull_tasks_count -= 1
         if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
@@ -813,7 +812,7 @@ class MooncakeBaseWorker:
     def _select_remote_workers(
         self, remote_engine_id: EngineId
     ) -> dict[int, list[int]]:
-        return self._peers.select_workers(
+        return self._peer_directory.select_workers(
             remote_engine_id,
             local_pp_size=self.pp_size,
             local_pp_rank=self.pp_rank,
@@ -823,7 +822,7 @@ class MooncakeBaseWorker:
     def _remote_worker_addrs(
         self, remote_engine_id: EngineId, selected_remote_pp: dict[int, list[int]]
     ) -> list[str]:
-        return self._peers.worker_addrs(remote_engine_id, selected_remote_pp)
+        return self._peer_directory.worker_addrs(remote_engine_id, selected_remote_pp)
 
     def _on_receive_kv_start(self, pull_metas: dict[ReqId, PullReqMeta]) -> None:
         """Hook called right before spawning peer receive tasks."""
@@ -854,9 +853,6 @@ class MooncakeBaseWorker:
                 self.receive_kv_from_single_worker(worker_addr, pull_metas)
             )
 
-    async def _query_bootstrap(self, remote_bootstrap_addr: str) -> None:
-        await self._peers.query(remote_bootstrap_addr)
-
     async def _send_lease_heartbeat(
         self, remote_engine_id: EngineId, heartbeat: LeaseHeartbeat
     ) -> None:
@@ -864,9 +860,9 @@ class MooncakeBaseWorker:
             return
         self._inflight_heartbeats.add(remote_engine_id)
         try:
-            if not self._peers.has_engine(remote_engine_id):
-                await self._query_bootstrap(heartbeat.remote_bootstrap_addr)
-                if not self._peers.has_engine(remote_engine_id):
+            if not self._peer_directory.has_engine(remote_engine_id):
+                await self._peer_directory.query(heartbeat.remote_bootstrap_addr)
+                if not self._peer_directory.has_engine(remote_engine_id):
                     logger.warning(
                         "Skipping KV lease renewal for %d requests: remote "
                         "engine_id %s not found from bootstrap server %s.",
@@ -938,8 +934,8 @@ class MooncakeBaseWorker:
             remote_bootstrap_addr = next(
                 iter(pull_metas.values())
             ).remote_bootstrap_addr
-            await self._query_bootstrap(remote_bootstrap_addr)
-            if not self._peers.has_engine(remote_engine_id):
+            await self._peer_directory.query(remote_bootstrap_addr)
+            if not self._peer_directory.has_engine(remote_engine_id):
                 self._handle_failed_recv(
                     pull_metas,
                     list(pull_metas),
@@ -959,7 +955,7 @@ class MooncakeBaseWorker:
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
     ) -> None:
         for remote_engine_id, pull_metas in reqs_to_recv.items():
-            if not self._peers.has_engine(remote_engine_id):
+            if not self._peer_directory.has_engine(remote_engine_id):
                 asyncio.create_task(
                     self.handle_new_engine_id(remote_engine_id, pull_metas)
                 )
@@ -1063,27 +1059,6 @@ class MooncakeBaseWorker:
 
     def _filter_host_block_ids(self, block_ids: list[list[int]]) -> list[list[int]]:
         return self._kv_layout.filter_host_block_ids(block_ids)
-
-    def _build_pull_metadata(
-        self,
-        pull_metas: dict[ReqId, PullReqMeta],
-        *,
-        include_layout: bool,
-    ) -> MooncakeXferMetadata:
-        req_blocks = {
-            req_id: (
-                pull_meta.transfer_id,
-                self._filter_host_block_ids(pull_meta.local_block_ids),
-            )
-            for req_id, pull_meta in pull_metas.items()
-        }
-        meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
-        meta.remote_pp_rank = self.pp_rank
-        meta.remote_pcp_rank = self.pcp_rank
-        meta.remote_pcp_size = (
-            self.vllm_config.parallel_config.prefill_context_parallel_size
-        )
-        return meta
 
     def _build_xfer_metadata(
         self,

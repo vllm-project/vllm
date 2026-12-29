@@ -236,7 +236,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         self._reader_executor = ThreadPoolExecutor(
             max_workers=self.worker_config.num_workers,
             thread_name_prefix="vllm-mooncake-reader",
-            initializer=self._bind_sender_thread_device,
+            initializer=self._bind_transfer_thread_device,
         )
 
     def _invalidate_peer_layouts(self) -> None:
@@ -284,18 +284,18 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         self.finished_sending_reqs.add(send_meta.p_req_id)
 
     def _mark_reader_done(
-        self, send_meta: SendBlockMeta, readers_key: ReaderKey
+        self, send_meta: SendBlockMeta, reader_key: ReaderKey
     ) -> bool:
         held = self._leases.report(
-            send_meta.transfer_id, readers_key, timeout=self._read_lease_timeout()
+            send_meta.transfer_id, reader_key, timeout=self._read_lease_timeout()
         )
         self._complete_transfer_if_read_by_all(send_meta)
         return held
 
     def _mark_reader_skipped(
-        self, send_meta: SendBlockMeta, readers_key: ReaderKey
+        self, send_meta: SendBlockMeta, reader_key: ReaderKey
     ) -> bool:
-        if not self._leases.skip(send_meta.transfer_id, readers_key):
+        if not self._leases.skip(send_meta.transfer_id, reader_key):
             return False
         self._complete_transfer_if_read_by_all(send_meta)
         return True
@@ -306,7 +306,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
     def _read_lease_timeout(self) -> float:
         return self.worker_config.kv_retention_timeout
 
-    def _send_idle(self, transfer_id: TransferId) -> bool:
+    def _can_expire_transfer(self, transfer_id: TransferId) -> bool:
         return self._leases.may_release(transfer_id, self._read_lease_timeout())
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata) -> None:
@@ -358,7 +358,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         return d_req_id, send_meta
 
     def _admit_pull_transfer(
-        self, send_meta: SendBlockMeta, readers_key: ReaderKey
+        self, send_meta: SendBlockMeta, reader_key: ReaderKey
     ) -> tuple[list[list[int]] | None, str | None]:
         if (
             send_meta.aborted.is_set()
@@ -368,7 +368,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 None,
                 "The prefiller released this request before handing out its blocks.",
             )
-        if not self._leases.hand_out(send_meta.transfer_id, readers_key):
+        if not self._leases.hand_out(send_meta.transfer_id, reader_key):
             return None, "This reader already holds or reported the transfer."
         return send_meta.local_block_ids, None
 
@@ -376,13 +376,13 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         self,
         d_req_id: ReqId,
         send_meta: SendBlockMeta,
-        readers_key: ReaderKey,
+        reader_key: ReaderKey,
         resolved: dict[ReqId, tuple[TransferId, list[list[int]]]],
         kv_checksums: dict[ReqId, bytes],
         err_reqs: list[ReqId],
         err_msg: str | None,
     ) -> str | None:
-        block_ids, admit_err = self._admit_pull_transfer(send_meta, readers_key)
+        block_ids, admit_err = self._admit_pull_transfer(send_meta, reader_key)
         if admit_err is not None:
             err_reqs.append(d_req_id)
             return err_msg or admit_err
@@ -398,7 +398,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         sock: zmq.asyncio.Socket,
         request: MooncakePullRequest,
     ) -> None:
-        readers_key: ReaderKey = (request.engine_id, request.tp_rank, request.pp_rank)
+        reader_key: ReaderKey = (request.engine_id, request.tp_rank, request.pp_rank)
 
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(request.tp_size)
         if request.tp_rank not in remote_tp_ranks:
@@ -443,7 +443,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 )
 
                 if not needs_data:
-                    if not self._mark_reader_skipped(send_meta, readers_key):
+                    if not self._mark_reader_skipped(send_meta, reader_key):
                         err_reqs.append(d_req_id)
                         err_msg = (
                             err_msg
@@ -456,7 +456,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                     err_msg = self._collect_admitted_entry(
                         d_req_id,
                         send_meta,
-                        readers_key,
+                        reader_key,
                         resolved,
                         kv_checksums,
                         err_reqs,
@@ -513,7 +513,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                         ):
                             self._drop_transfer(send_meta.transfer_id, abort=True)
                         else:
-                            self._mark_reader_skipped(send_meta, readers_key)
+                            self._mark_reader_skipped(send_meta, reader_key)
                         task.cancel()
                     waiters.clear()
                     continue
@@ -523,7 +523,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                     err_msg = self._collect_admitted_entry(
                         d_req_id,
                         send_meta,
-                        readers_key,
+                        reader_key,
                         resolved,
                         kv_checksums,
                         err_reqs,
@@ -534,10 +534,10 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
                 task.cancel()
 
     def _handle_read_lease(self, message: MooncakePullReading) -> None:
-        readers_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
+        reader_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
         timeout = self._read_lease_timeout()
         for transfer_id in message.transfer_ids:
-            self._leases.renew(transfer_id, readers_key, timeout=timeout)
+            self._leases.renew(transfer_id, reader_key, timeout=timeout)
 
     async def _handle_read_done(
         self,
@@ -545,11 +545,11 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         sock: zmq.asyncio.Socket,
         message: MooncakePullDone,
     ) -> None:
-        readers_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
+        reader_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
         expired: list[TransferId] = []
         for transfer_id in message.transfer_ids:
             send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is None or not self._mark_reader_done(send_meta, readers_key):
+            if send_meta is None or not self._mark_reader_done(send_meta, reader_key):
                 expired.append(transfer_id)
         ack = MooncakePullDoneAck(
             transfer_ids=message.transfer_ids,
@@ -853,7 +853,7 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         except control._PeerLostError as e:
             if layout is not None and self._peer_layouts.get(worker_addr) is layout:
                 self._peer_layouts.pop(worker_addr, None)
-            self._forget_peer_agents(worker_addr)
+            self._peer_directory.forget_peer(worker_addr)
             self._fail_requests(pull_metas, unsettled_reqs(), str(e))
         except msgspec.DecodeError as e:
             self._fail_requests(

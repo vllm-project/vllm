@@ -194,28 +194,24 @@ def _contiguous_runs(
     return starts, np.diff(np.append(starts, len(src_ids)))
 
 
-def _normalize_paired_block_order(
-    src_ids: list[int], dst_ids: list[int]
-) -> tuple[list[int], list[int]]:
+def _normalize_paired_block_arrays(
+    src_ids: NDArray[np.int64], dst_ids: NDArray[np.int64]
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     """Reverse jointly descending consecutive runs without changing block pairs."""
     if len(src_ids) < 2:
         return src_ids, dst_ids
-
-    descending = (np.diff(np.asarray(src_ids, dtype=np.int64)) == -1) & (
-        np.diff(np.asarray(dst_ids, dtype=np.int64)) == -1
-    )
+    descending = (np.diff(src_ids) == -1) & (np.diff(dst_ids) == -1)
     if not descending.any():
         return src_ids, dst_ids
     if descending.all():
         return src_ids[::-1], dst_ids[::-1]
-
     boundaries = np.flatnonzero(np.diff(descending, prepend=False, append=False))
-    src_ids, dst_ids = src_ids.copy(), dst_ids.copy()
+    src_out, dst_out = src_ids.copy(), dst_ids.copy()
     for start, stop in boundaries.reshape(-1, 2):
         # A run of descending edges covers one more block than edges.
-        src_ids[start : stop + 1] = src_ids[start : stop + 1][::-1]
-        dst_ids[start : stop + 1] = dst_ids[start : stop + 1][::-1]
-    return src_ids, dst_ids
+        src_out[start : stop + 1] = src_out[start : stop + 1][::-1]
+        dst_out[start : stop + 1] = dst_out[start : stop + 1][::-1]
+    return src_out, dst_out
 
 
 def slice_layer_copies(
@@ -369,38 +365,40 @@ class TransferRequest:
 
 
 def _physical_block_pair(
-    src_ids: Sequence[int], dst_ids: Sequence[int], split: int
+    src_ids: Sequence[int] | NDArray[np.integer],
+    dst_ids: Sequence[int] | NDArray[np.integer],
+    split: int,
 ) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]:
     """Normalize logical pairs before expanding consecutive kernel blocks."""
-    src_list = src_ids if isinstance(src_ids, list) else list(src_ids)
-    dst_list = dst_ids if isinstance(dst_ids, list) else list(dst_ids)
-    src, dst = _normalize_paired_block_order(src_list, dst_list)
-    if not src:
+    if len(src_ids) == 0:
         empty = np.empty(0, dtype=np.uint64)
         return empty, empty
     try:
-        src_raw = np.asarray(src, dtype=np.int64)
-        dst_raw = np.asarray(dst, dtype=np.int64)
+        src_raw = np.asarray(src_ids, dtype=np.int64)
+        dst_raw = np.asarray(dst_ids, dtype=np.int64)
     except OverflowError as exc:
         raise ValueError("Block ID out of int64 range") from exc
     if (src_raw < 0).any() or (dst_raw < 0).any():
         raise ValueError("Block IDs must be non-negative")
+    src_norm, dst_norm = _normalize_paired_block_arrays(src_raw, dst_raw)
     if split == 1:
         return (
-            src_raw.astype(np.uint64, copy=False),
-            dst_raw.astype(np.uint64, copy=False),
+            src_norm.astype(np.uint64, copy=False),
+            dst_norm.astype(np.uint64, copy=False),
         )
     max_logical = (np.iinfo(np.int64).max - (split - 1)) // split
-    if (src_raw > max_logical).any() or (dst_raw > max_logical).any():
+    if (src_norm > max_logical).any() or (dst_norm > max_logical).any():
         raise ValueError("Block ID overflows physical block expansion")
     return (
-        expand_block_ids(src, split).astype(np.uint64, copy=False),
-        expand_block_ids(dst, split).astype(np.uint64, copy=False),
+        expand_block_ids(src_norm, split).astype(np.uint64, copy=False),
+        expand_block_ids(dst_norm, split).astype(np.uint64, copy=False),
     )
 
 
 def prepare_block_pair(
-    src_ids: Sequence[int], dst_ids: Sequence[int], split: int
+    src_ids: Sequence[int] | NDArray[np.integer],
+    dst_ids: Sequence[int] | NDArray[np.integer],
+    split: int,
 ) -> PreparedBlockPair:
     """Normalize and expand a block pair once for reuse across layers."""
     src, dst = _physical_block_pair(src_ids, dst_ids, split)

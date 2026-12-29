@@ -58,8 +58,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     BlockCopy,
     KVConnectorRole,
     LeaseHeartbeat,
+    MooncakeBaseWorker,
     MooncakeConnector,
     MooncakeConnectorMetadata,
+    MooncakeConnectorScheduler,
     MooncakeConnectorWorker,
     MooncakeLeaseHeartbeat,
     MooncakeXferMetadata,
@@ -86,7 +88,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     _coalesce_copies,
     _contiguous_runs,
-    _normalize_paired_block_order,
+    prepare_block_pair,
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
@@ -851,43 +853,6 @@ async def test_register_worker_raises_after_max_attempts(monkeypatch):
     assert len(calls) == 3
 
 
-@pytest.mark.asyncio
-async def test_sender_listener_failure_propagates_to_caller(monkeypatch):
-    """A terminal registration failure must surface via the Future rather than
-    leaving register_kv_caches blocked on its ready event."""
-    monkeypatch.setenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "0.1")
-    monkeypatch.setattr(control, "_BOOTSTRAP_MAX_ATTEMPTS", 1)
-
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-
-    async def failing_listener(ready_event):
-        raise RuntimeError("simulated terminal registration failure")
-
-    try:
-        ready_event = threading.Event()
-        fut = asyncio.run_coroutine_threadsafe(failing_listener(ready_event), loop)
-
-        deadline = time.monotonic() + 10.0
-        raised = None
-        while not ready_event.wait(timeout=0.1):
-            if fut.done():
-                try:
-                    fut.result()
-                except RuntimeError as e:
-                    raised = e
-                break
-            assert time.monotonic() < deadline, "caller blocked past its deadline"
-
-        assert raised is not None
-        assert "simulated terminal registration failure" in str(raised)
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
-
-
 @pytest.mark.parametrize(
     (
         "tp_rank",
@@ -1437,25 +1402,6 @@ async def test_prefill_early_abort_cleanup_is_idempotent():
     for _ in range(2):
         await worker.record_send_reqs(metadata)
         assert worker.reqs_need_send == {"unrelated": unrelated}
-
-
-def test_resolve_need_send_accounts_for_remote_tp_fanout():
-    """Producer-side completion waits for every paired consumer TP pull."""
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    _attach_test_worker_config(worker)
-    worker.async_zmq_ctx = MagicMock()
-    worker.is_kv_consumer = True
-    worker.is_kv_producer = True
-    send_meta = SendBlockMeta(
-        p_req_id="p-req-1",
-        transfer_id="xfer-req-1",
-        local_block_ids=[[1]],
-        ready=asyncio.Event(),
-    )
-
-    worker.resolve_need_send(send_meta, remote_tp_ranks=[0, 1])
-
-    assert send_meta.need_send == 2
 
 
 @pytest.mark.parametrize("ratio,raises", [(1, False), (2, True)])
@@ -2353,9 +2299,7 @@ async def test_prefill_side_channel_renews_leases(kv_lease_duration):
             # Both deadlines pass.
             send_meta.expire_time = before - 1
 
-        listener = asyncio.create_task(
-            producer._mooncake_sender_listener(threading.Event())
-        )
+        listener = asyncio.create_task(producer._run_sender_listener(threading.Event()))
         ctx = zmq.asyncio.Context()
         dealer = ctx.socket(zmq.DEALER)
         try:
@@ -2769,7 +2713,7 @@ def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
     assert [r.page_size for r in worker.registered_regions] == [packed_row] * 2
     assert [r.layer_name for r in worker.registered_regions] == list(caches)
     assert [r.group_index for r in worker.registered_regions] == [0, 1]
-    meta = worker._build_pull_metadata({}, include_layout=True)
+    meta = worker._build_decode_metadata({}, include_layout=True)
     if transfer_mode == "request":
         plan = worker._prepare_push_plan(meta)
         assert list(plan.by_group) == [((0, 0), (1, 1))]
@@ -2941,11 +2885,11 @@ def test_registration_invalidates_peer_plans():
     plan = worker._prepare_push_plan(meta)
     steady = worker._build_xfer_metadata({}, include_regions=False)
     assert not steady.regions and not steady.physical_blocks_per_group
-    assert worker._lookup_peer_layout(steady) is plan
+    assert worker._lookup_peer_plan(steady) is plan
     _, caches = _allocate_packed_mla([0, 1])
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
         worker.register_kv_caches(caches)
-    assert worker._lookup_peer_layout(meta) is None
+    assert worker._lookup_peer_plan(meta) is None
     (copy,) = worker._prepare_pull_plan(meta).by_group[((0, 0),)]
     assert copy.src == meta.regions[0].base_addr
     assert copy.dst == caches.memory.base_tensors[0].data_ptr()
@@ -3223,7 +3167,7 @@ def test_layerwise_bhlnc_keeps_each_writer_separate():
     )
     with mooncake_register_worker(config, transfer_mode="layerwise") as (worker, _):
         worker.register_kv_caches(caches)
-        meta = worker._build_pull_metadata({}, include_layout=True)
+        meta = worker._build_decode_metadata({}, include_layout=True)
         layers = worker._prepare_layerwise_regions(meta)
     assert list(layers) == names
     for name in names:
@@ -3510,7 +3454,7 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
         )
 
     plan = worker._prepare_push_plan(handshake(1))
-    assert worker._lookup_peer_layout(_short_xfer_meta(worker, 1, req_blocks)) is plan
+    assert worker._lookup_peer_plan(_short_xfer_meta(worker, 1, req_blocks)) is plan
 
     sock = MagicMock()
     sock.send_multipart = AsyncMock()
@@ -3537,11 +3481,11 @@ async def test_peer_layouts_evict_least_recently_used(monkeypatch):
 
     worker._prepare_push_plan(handshake(1))
     worker._prepare_push_plan(handshake(3))
-    assert worker._lookup_peer_layout(_short_xfer_meta(worker, 1, req_blocks))
+    assert worker._lookup_peer_plan(_short_xfer_meta(worker, 1, req_blocks))
     worker._prepare_push_plan(handshake(5))
 
-    assert worker._lookup_peer_layout(_short_xfer_meta(worker, 1, req_blocks))
-    assert worker._lookup_peer_layout(_short_xfer_meta(worker, 5, req_blocks))
+    assert worker._lookup_peer_plan(_short_xfer_meta(worker, 1, req_blocks))
+    assert worker._lookup_peer_plan(_short_xfer_meta(worker, 5, req_blocks))
     sock = MagicMock()
     sock.send_multipart = AsyncMock()
     await worker.send_kv_to_decode(b"d", sock, _short_xfer_meta(worker, 3, req_blocks))
@@ -3663,12 +3607,11 @@ def test_normalize_paired_block_order(
 ):
     """Normalize joint descending runs without sorting or changing block pairs."""
     original_source, original_destination = source.copy(), destination.copy()
-    src, dst = _normalize_paired_block_order(source, destination)
+    pair = prepare_block_pair(source, destination, split=1)
+    src, dst = pair.src.tolist(), pair.dst.tolist()
     assert src == expected_source and dst == expected_destination
     assert source == original_source and destination == original_destination
     assert sorted(zip(src, dst)) == sorted(zip(source, destination))
-    if source == expected_source and destination == expected_destination:
-        assert src is source and dst is destination
 
 
 def _layer_name(idx: int) -> str:
@@ -3930,7 +3873,14 @@ def test_config_lease_source(value, expected):
 
 @pytest.mark.parametrize(
     "key,value",
-    [("transfer_mode", None), ("kv_lease_duration", 0), ("kv_lease_duration", -1)],
+    [
+        ("transfer_mode", None),
+        ("kv_lease_duration", 0),
+        ("kv_lease_duration", -1),
+        ("kv_lease_duration", "nan"),
+        ("kv_lease_duration", "inf"),
+        ("kv_lease_duration", "-inf"),
+    ],
 )
 def test_config_rejects_invalid_shared_values(key, value):
     with pytest.raises(ValueError, match=key):
@@ -4206,9 +4156,7 @@ async def test_sender_listener_does_not_hol_block_ready_pulls(monkeypatch):
         producer.reqs_need_send["xfer-ready"] = ready_meta
 
         listener_ready = threading.Event()
-        listener = asyncio.create_task(
-            producer._mooncake_sender_listener(listener_ready)
-        )
+        listener = asyncio.create_task(producer._run_sender_listener(listener_ready))
         ctx = zmq.asyncio.Context()
         dealers: list[zmq.asyncio.Socket] = []
         try:
@@ -4727,3 +4675,292 @@ def test_far_hybrid_mamba_arms_and_settles(
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)
     assert meta.reqs_to_commit == {"xfer-4"} and meta.reqs_to_send == {}
+
+
+@pytest.mark.asyncio
+async def test_peer_directory_query_cancellation_releases_waiters(monkeypatch):
+    """Cancelling the initiator of a bootstrap query must not leave concurrent
+    waiters stuck on an unset Event."""
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def slow_query(_addr: str, *, timeout: float):
+        started.set()
+        await never.wait()
+        return {}
+
+    monkeypatch.setattr(control, "query_bootstrap_workers", slow_query)
+    directory = control.PeerDirectory(
+        local_engine_id="d0",
+        local_tp_size=1,
+        transfer_topo=MagicMock(),
+        connector_timeout=1.0,
+    )
+
+    t1 = asyncio.create_task(directory.query("http://bootstrap:9999"))
+    await started.wait()
+    t2 = asyncio.create_task(directory.query("http://bootstrap:9999"))
+    await asyncio.sleep(0)
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    await asyncio.wait_for(t2, timeout=2.0)
+    assert "http://bootstrap:9999" not in directory.pending_queries
+
+
+@pytest.mark.asyncio
+async def test_peer_directory_rejects_incomplete_pp_topology(monkeypatch):
+    """PeerDirectory skips engines with PP gaps while publishing valid ones."""
+
+    async def mixed_query(_addr: str, *, timeout: float):
+        return {
+            "0": {
+                "engine_id": "p-gap",
+                "worker_addr": {"0": {"0": "tcp://h:1", "2": "tcp://h:3"}},
+            },
+            "1": {
+                "engine_id": "p-ok",
+                "worker_addr": {"0": {"0": "tcp://h:10", "1": "tcp://h:11"}},
+            },
+        }
+
+    monkeypatch.setattr(control, "query_bootstrap_workers", mixed_query)
+    directory = control.PeerDirectory(
+        local_engine_id="d0",
+        local_tp_size=1,
+        transfer_topo=MagicMock(),
+        connector_timeout=1.0,
+    )
+    await directory.query("http://bootstrap:9999")
+    assert not directory.has_engine("p-gap")
+    assert directory.has_engine("p-ok")
+
+
+def test_registered_kv_layout_register_is_transactional():
+    """A failing backend registration must leave layout_id at 0 so a retry
+    succeeds cleanly without corrupting ownership state."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.kv_layout import (
+        RegisteredKVLayout,
+    )
+
+    kv_cfg, caches = _allocate_packed_mla([0])
+    vllm_cfg = _make_worker_vllm_config("kv_both")
+    backend = MagicMock()
+    backend.register_regions.side_effect = [RuntimeError("RDMA register failed"), None]
+    layout = RegisteredKVLayout(
+        vllm_cfg,
+        kv_cfg,
+        tp=(1, 0),
+        pp_size=1,
+        backend=backend,
+    )
+
+    with pytest.raises(RuntimeError, match="RDMA register failed"):
+        layout.register(caches)
+
+    assert layout.layout_id == 0
+    assert not layout.seen_base_addresses
+    assert not layout.regions
+
+    layout.register(caches)
+    assert layout.layout_id != 0
+    assert layout.seen_base_addresses
+    assert len(layout.regions) == 1
+
+
+def test_register_kv_caches_reuses_listener_on_reregister(monkeypatch):
+    """A second register_kv_caches() must reuse the already-running listener
+    rather than binding a new port and rolling back the active layout."""
+    listener_calls = 0
+
+    def _fake_wait_listener_ready(loop, coro, ready_event, *, connector_timeout):
+        nonlocal listener_calls
+        listener_calls += 1
+        coro.close()
+        ready_event.set()
+
+    monkeypatch.setattr(control, "wait_listener_ready", _fake_wait_listener_ready)
+    worker = MooncakeBaseWorker.__new__(MooncakeBaseWorker)
+    worker.use_mla = False
+    worker._listener_started = False
+    worker.worker_config = SimpleNamespace(  # type: ignore[assignment]
+        needs_bootstrap_registration=True, connector_timeout=5.0
+    )
+    worker._kv_layout = MagicMock()
+    worker.sender_loop = MagicMock()
+
+    worker.register_kv_caches(MagicMock())
+    worker.register_kv_caches(MagicMock())
+    assert listener_calls == 1
+    assert worker._kv_layout.register.call_count == 2
+
+
+def test_rollback_registration_preserves_state_on_unregister_failure():
+    """If unregister_regions raises during rollback, ownership state must remain
+    intact so a later shutdown() can retry cleanly."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.kv_layout import (
+        RegisteredKVLayout,
+    )
+
+    kv_cfg, _ = _allocate_packed_mla([0])
+    vllm_cfg = _make_worker_vllm_config("kv_both")
+    backend = MagicMock()
+    backend.unregister_regions.side_effect = [RuntimeError("RDMA busy"), None]
+    layout = RegisteredKVLayout(
+        vllm_cfg,
+        kv_cfg,
+        tp=(1, 0),
+        pp_size=1,
+        backend=backend,
+    )
+    layout.layout_id = 42
+    layout.seen_base_addresses = [0x1000]
+    layout._kv_data_lens = [4096]
+    layout._kv_unregistered = False
+
+    with pytest.raises(RuntimeError, match="RDMA busy"):
+        layout.rollback_registration()
+
+    assert layout.layout_id == 42
+    assert layout.seen_base_addresses == [0x1000]
+    assert layout.has_pending_unregister is True
+
+    worker = MooncakeBaseWorker.__new__(MooncakeBaseWorker)
+    worker._shutdown = False
+    worker.is_kv_consumer = True
+    worker.is_kv_producer = True
+    worker._kv_layout = layout
+    worker.transfer_backend = backend
+    worker.shutdown()
+    assert backend.unregister_regions.call_count == 2
+    assert layout.layout_id == 0
+    assert not layout.seen_base_addresses
+    assert layout.has_pending_unregister is False
+
+
+def test_worker_shutdown_drains_sender_executor_before_loop_stop(monkeypatch):
+    """Regular Push shutdown must drain _sender_executor(wait=True) before
+    stopping sender_loop/ROUTER so peers never reuse target blocks mid-write."""
+    events: list[str] = []
+
+    class _FakeExecutor:
+        def shutdown(self, wait: bool = True) -> None:
+            events.append(f"executor_shutdown(wait={wait})")
+
+    monkeypatch.setattr(
+        control,
+        "_stop_loop",
+        lambda _loop, _thread: events.append("stop_loop") or True,
+    )
+
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker._shutdown = False
+    worker.is_kv_consumer = False
+    worker.is_kv_producer = True
+    worker._sender_executor = _FakeExecutor()  # type: ignore[assignment]
+    worker._event_executor = MagicMock()
+    worker.sender_loop = MagicMock()
+    worker._sender_thread = MagicMock()
+    worker.async_zmq_ctx = MagicMock()
+    worker.transfer_backend = MagicMock()
+
+    worker.shutdown()
+    assert events == ["executor_shutdown(wait=True)", "stop_loop"]
+
+
+@pytest.mark.asyncio
+async def test_listener_ignores_malformed_multipart_frames():
+    """A malformed 3-frame ZMQ message must be dropped without killing the loop."""
+    handled: list[bytes] = []
+    done_event = asyncio.Event()
+
+    class _FakeSock:
+        def __init__(self):
+            self._msgs = [[b"id", b"extra", b"bad"], [b"id", b"good"]]
+
+        def setsockopt(self, *_args):
+            pass
+
+        def bind_to_random_port(self, _addr: str) -> int:
+            return 54321
+
+        async def recv_multipart(self):
+            if self._msgs:
+                return self._msgs.pop(0)
+            await done_event.wait()
+            raise zmq.ContextTerminated()
+
+        def close(self, linger: int = 0):
+            pass
+
+    class _FakeCtx:
+        def socket(self, _kind):
+            return _FakeSock()
+
+    ready = threading.Event()
+
+    async def _noop_register():
+        pass
+
+    async def _no_control(_id, _data, _sock):
+        return False
+
+    async def _handle(_sock, _id, data):
+        handled.append(data)
+        done_event.set()
+
+    await control.run_sender_listener(
+        _FakeCtx(),  # type: ignore[arg-type]
+        "127.0.0.1",
+        ready,
+        on_port_bound=lambda _p: None,
+        register=_noop_register,
+        handle_control=_no_control,
+        handle_request=_handle,
+        expire_loop=None,
+    )
+    assert ready.is_set()
+    assert handled == [b"good"]
+
+
+def test_scheduler_ignores_invalid_remote_prefill_route():
+    """Missing routing fields must not crash on pre-schedule cancel or clobber
+    sibling MultiConnector backends' shared flags."""
+    sched = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+    sched.is_kv_producer = False
+    sched._lease_reqs = {}
+    sched._reqs_need_recv = {}
+
+    for missing in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id"):
+        params = {
+            "do_remote_prefill": True,
+            "remote_engine_id": "p0",
+            "remote_bootstrap_addr": "http://p0:8998",
+            "transfer_id": "t-1",
+        }
+        del params[missing]
+        req = SimpleNamespace(
+            request_id=f"req-{missing}",
+            kv_transfer_params=params,
+            status=None,
+        )
+        sched.update_state_after_alloc(req, None, 0)  # type: ignore[arg-type]
+        assert params["do_remote_prefill"] is True
+        assert req.request_id not in sched._reqs_need_recv
+        assert sched.request_finished(req, ()) == (False, None)  # type: ignore[arg-type]
+        assert params["do_remote_prefill"] is True
+        assert req.request_id not in sched._reqs_need_recv
+
+    # MultiConnector mixed-role: Mooncake kv_producer sees a NIXL kv_consumer
+    # request (missing Mooncake routing fields) without raising AssertionError.
+    sched.is_kv_producer = True
+    nixl_params = {"do_remote_prefill": True, "remote_engine_id": "nixl-0"}
+    nixl_req = SimpleNamespace(
+        request_id="req-nixl", kv_transfer_params=nixl_params, status=None
+    )
+    assert sched.get_num_new_matched_tokens(nixl_req, 0) == (0, False)  # type: ignore[arg-type]
+    sched.update_state_after_alloc(nixl_req, None, 0)  # type: ignore[arg-type]
+    assert sched.request_finished(nixl_req, ()) == (False, None)  # type: ignore[arg-type]
+    assert nixl_params["do_remote_prefill"] is True

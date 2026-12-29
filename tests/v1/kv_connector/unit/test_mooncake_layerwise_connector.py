@@ -162,7 +162,7 @@ def _copy_destination_metadata(worker, destinations, requests):
         )
         for req_id, blocks in requests.items()
     }
-    metadata = worker._build_pull_metadata(pulls, include_layout=True)
+    metadata = worker._build_decode_metadata(pulls, include_layout=True)
     return msgspec.structs.replace(
         metadata,
         remote_engine_id="decode-engine",
@@ -182,13 +182,20 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
             req_id: PullReqMeta(
                 d_req_id=req_id,
                 transfer_id=req_id,
-                local_block_ids=[[block]],
-                num_external_tokens=worker.logical_block_size,
+                local_block_ids=[[block]] if block is not None else [],
+                num_external_tokens=worker.logical_block_size
+                if block is not None
+                else 0,
                 remote_engine_id="prefill-engine",
                 remote_bootstrap_addr="http://bootstrap:8998",
                 pull_tasks_count=num_peers,
             )
-            for req_id, block in (("missing", 3), ("healthy", 4), ("pending", 5))
+            for req_id, block in (
+                ("empty", None),
+                ("missing", 3),
+                ("healthy", 4),
+                ("pending", 5),
+            )
         }
         if num_peers == 2:
             worker.process_pulling_result(
@@ -205,7 +212,7 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
         responses = [
             MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.CONTINUE,
-                ok_reqs=["missing"],
+                ok_reqs=["empty", "missing"],
                 covered_layers=[names[0]],
             ),
             MooncakeXferResponse(
@@ -224,11 +231,12 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
         sock.recv.side_effect = [worker._encoder.encode(reply) for reply in responses]
         await worker.receive_kv_from_single_worker("tcp://producer:1234", pulls)
 
+        assert not pulls["empty"].failed
         assert pulls["missing"].failed
         assert not pulls["healthy"].failed
         assert not pulls["pending"].failed
         assert all(pull.pull_tasks_count == 0 for pull in pulls.values())
-        assert worker.finished_recving_reqs == set(pulls)
+        assert worker.finished_recving_reqs == {"missing", "healthy", "pending"}
         assert worker.get_block_ids_with_load_errors() == {3}
 
 
@@ -474,7 +482,7 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(p_sc
         source[2:5].fill_(99)
         destination = decoder.device_kv_caches[name]
         destination.zero_()
-        remote = decoder._build_pull_metadata(pulls, include_layout=True)
+        remote = decoder._build_decode_metadata(pulls, include_layout=True)
         socket = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
         await worker.send_kv_to_decode(b"decode", socket, remote)
         assert pull.local_block_ids == [[state]]
@@ -510,7 +518,7 @@ def test_layerwise_rejects_different_mamba_states_of_equal_size(shape, dtype):
         _layerwise_copy_worker(spec=local) as producer,
         _layerwise_copy_worker(kv_role="kv_consumer", spec=remote) as consumer,
     ):
-        metadata = consumer._build_pull_metadata({}, include_layout=True)
+        metadata = consumer._build_decode_metadata({}, include_layout=True)
         with pytest.raises(ValueError, match="Incompatible cache semantics"):
             producer._prepare_layerwise_regions(metadata)
 
@@ -1220,3 +1228,38 @@ def test_layerwise_validates_kernel_split_on_remapped_remote_group():
         )
         with pytest.raises(ValueError, match="kernel block splits"):
             worker._prepare_layerwise_regions(remapped_mismatch)
+
+
+@pytest.mark.asyncio
+async def test_layerwise_same_index_writers_become_ready_independently():
+    """Two KV writers sharing layer index 0 must not transfer the second before
+    its own save_kv_layer() fires."""
+    names = ("model.layers.0.self_attn", "model.layers.0.other_attn")
+    with _layerwise_copy_worker(names=names) as worker:
+        sources = [worker.device_kv_caches[name] for name in names]
+        sources[0][1].fill_(7)
+        sources[1][1].fill_(8)
+        destinations = [torch.zeros_like(src) for src in sources]
+        remote = _copy_destination_metadata(worker, destinations, {"a": (3,)})
+        socket = AsyncMock(send_multipart=AsyncMock())
+        await worker.send_kv_to_decode(b"decode", socket, remote)
+
+        size = worker.logical_block_size
+        metadata = MooncakeConnectorMetadata()
+        metadata.requests = (
+            mooncake_connector.PushReqMeta("a", "a", ((1,),), size, size),
+        )
+        worker.start_load_kv(metadata)
+
+        worker.save_kv_layer(names[0])
+        worker._finish_pending_send(wait=True)
+        assert torch.all(destinations[0][3] == 7)
+        assert torch.all(destinations[1][3] == 0)
+
+        worker.save_kv_layer(names[1])
+        worker._finish_pending_send(wait=True)
+        assert torch.all(destinations[0][3] == 7)
+        assert torch.all(destinations[1][3] == 8)
+
+        worker.wait_for_save()
+        worker._process_pending_transfers(wait=True)
