@@ -3410,7 +3410,7 @@ def test_batched_commit_accepted_tree_kv_matches_per_layer():
         assert torch.equal(impl.vc_batched, impl.vc_ref)
 
 
-def test_pr5_sunk_prefill_cancellation_and_tree_fixed_overhead():
+def test_sunk_prefill_cancellation_and_tree_fixed_overhead():
     """Mixed-prefill forecast cancels sunk prefill latency on DP=1 across
     SKIP/CHAIN/TREE while preserving Tree's fixed eager overhead over Ordinary
     and keeping full latency on DP > 1."""
@@ -3497,7 +3497,7 @@ def test_pr5_sunk_prefill_cancellation_and_tree_fixed_overhead():
         assert ctx_dp2.w_skip > 40.0
 
 
-def test_pr5_symmetric_kappa_inheritance_and_tree_eager_ctx_slope():
+def test_symmetric_kappa_inheritance_and_tree_eager_ctx_slope():
     """Visiting one mode propagates live kappa to unvisited sibling modes
     (preferring ORDINARY_ZERO over TREE for CHAIN), TREE eager retains its own
     eager_ctx_slope, and --enforce-eager preserves verify ctx cost."""
@@ -3605,7 +3605,7 @@ def test_pr5_symmetric_kappa_inheritance_and_tree_eager_ctx_slope():
     assert float(ctx_e[0]) > 5.0
 
 
-def test_pr5_mean_preserving_dispersion_transfer_eliminates_jensen_bias():
+def test_mean_preserving_dispersion_transfer_eliminates_jensen_bias():
     """Under asymmetric observation coverage, dispersion transfer gives the
     unobserved sibling matched per-request difficulty ranking with exact column
     means without handicapping the observed incumbent against SKIP."""
@@ -3675,7 +3675,7 @@ def test_pr5_mean_preserving_dispersion_transfer_eliminates_jensen_bias():
         assert y_chain_matched == pytest.approx(y_tree, abs=1e-5)
 
 
-def test_pr5_probe_gating_switch_before_probe_decisive_and_flipflop_cooldown():
+def test_probe_gating_switch_before_probe_decisive_and_flipflop_cooldown():
     """Dominated alternatives suppress futile periodic probes, hysteresis
     switch runs before periodic probe, decisive post-probe margin switches in 1
     step, and A->B->A flip-flop dampens probe_interval backoff."""
@@ -3741,7 +3741,7 @@ def test_pr5_probe_gating_switch_before_probe_decisive_and_flipflop_cooldown():
     assert ff_state.probe_interval >= 64
 
 
-def test_pr5_post_step_draft_ctx_and_forced_skip_fail_closed():
+def test_post_step_draft_ctx_and_forced_skip_fail_closed():
     """bind_live_proposal_plan uses post-step draft_ctx_lens and splits
     draft base/ctx components; VLLM_SPEC_DECODE_MODE=skip fails closed
     when supports_skip_drafts=False."""
@@ -3817,7 +3817,7 @@ def test_pr5_post_step_draft_ctx_and_forced_skip_fail_closed():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_pr5_refit_kernel_preserves_idle_bank_and_relaxes_active_censored_cell():
+def test_refit_kernel_preserves_idle_bank_and_relaxes_active_censored_cell():
     """_refit_kernel decays censored cells (n == 0) only on banks with
     observations this round (total_n > 0), leaving idle temperature banks intact."""
     from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
@@ -4210,14 +4210,14 @@ def test_continuing_prefill_with_placeholder_drafts_excluded_from_sampling_masks
         assert bool(mgr._chain_ring.gpu_observed[1]) is False
 
 
-def test_pr5_precision_shrinkage_fresh_probe_preserved_and_c8_t0_no_chain_inflation():
+def test_precision_shrinkage_fresh_probe_preserved_and_greedy_b8_no_chain_inflation():
     """Verify:
     1. Precision shrinkage (1 pseudo-obs) in `fill_unobserved_survival` + non-tree
        ordinary CHAIN `dp_size > 1` `np.cumprod` guard.
     2. Freshly probed `tree_surv_obs` / `chain_surv_obs` is NEVER overwritten by a
        counterfactual estimate.
-    3. `c8_t0`-like `T=0` greedy `B=8` batch NEVER inflates `Y_chain` toward
-       multi-branch `Y_tree` (both when freshly probed and when stale).
+    3. Greedy `T=0` `B=8` batch NEVER inflates `Y_chain` toward multi-branch
+       `Y_tree` (both when freshly probed and when stale).
     4. Consecutive `SKIP` steps do not evict `MODE_BIT_SKIP`, and `on_dp_reconfigured`
        resets scalar mode-round counters cleanly.
     """
@@ -4260,8 +4260,8 @@ def test_pr5_precision_shrinkage_fresh_probe_preserved_and_c8_t0_no_chain_inflat
         assert n_obs_lin == 1
         assert surv[0].tolist() == pytest.approx([0.5, 0.25, 0.125, 0.0625])
 
-    # 2 & 3. Freshly probed observations are never overwritten, and a c8_t0-like
-    #        T=0 greedy B=8 batch never inflates Y_chain toward multi-branch Y_tree.
+    # 2 & 3. Freshly probed observations are never overwritten, and a greedy
+    #        T=0 B=8 batch never inflates Y_chain toward multi-branch Y_tree.
     req_grid = np.array([1.0, 8.0], dtype=np.float64)
     tok_grid = np.array([1.0, 8.0, 64.0, 128.0], dtype=np.float64)
     v_grid = np.full((2, 4), 5.0, dtype=np.float64)
@@ -4407,7 +4407,7 @@ def test_pr5_precision_shrinkage_fresh_probe_preserved_and_c8_t0_no_chain_inflat
         assert mgr._last_chain_draft_round == 0
 
 
-def test_pr5_illegal_incumbent_adopts_best_rate_mode():
+def test_illegal_incumbent_adopts_best_rate_mode():
     """When incumbent becomes illegal (e.g. SKIP stripped on cold prompts),
     resolve_dp_mode_consensus adopts the highest-rate legal mode instead of
     blindly jumping to legal_modes[0] (TREE)."""
@@ -4442,7 +4442,7 @@ def test_pr5_illegal_incumbent_adopts_best_rate_mode():
     assert agreed_tie == ProposalMode.TREE
 
 
-def test_pr5_untimed_skip_rejects_inflated_kvc_and_allows_competitive_skip_timing():
+def test_untimed_skip_rejects_inflated_kvc_and_allows_competitive_skip_timing():
     """Verify:
     1. Active TREE/CHAIN unvisited eager/full kappas inherit sibling drift and
        seed first-timed transitions cleanly.
@@ -4594,7 +4594,7 @@ def test_pr5_untimed_skip_rejects_inflated_kvc_and_allows_competitive_skip_timin
         assert mgr._mode_policy_state.probe_hold_steps == 0
 
 
-def test_pr5_tree_eager_l1_probes():
+def test_tree_eager_l1_probes():
     """batches_to_profile emits matched eager TREE L0/L1 pairs with b_hi < T."""
     with _make_cpu_av_manager(
         max_num_reqs=128,
@@ -4626,7 +4626,7 @@ def test_pr5_tree_eager_l1_probes():
     assert len(tree_eager_l1) >= 1
 
 
-def test_pr5_measured_prefill_tree_excess_routes_heavy_mixed_prefill_to_ordinary():
+def test_measured_prefill_tree_excess_routes_heavy_mixed_prefill_to_ordinary():
     """Matched eager B=1 prefill probes measure Triton-vs-native excess cost
     without distorting decode grids, routing heavy mixed prefill to ORDINARY."""
     from vllm.v1.worker.gpu.async_utils import StepTimingSample
@@ -4955,8 +4955,8 @@ def test_run_chain_head_with_confidence_head_no_double_cumprod():
     assert torch.all(spec.draft_token_confidence_probs[:, k_chain:n_tree] == 0.0)
 
 
-def test_v13b_policy_cold_target_ring_drop_ema_and_linear_cap():
-    """Verify v13b policy invariants: cold probe does not preempt active
+def test_policy_cold_target_ring_drop_ema_and_linear_cap():
+    """Verify policy invariants: cold probe does not preempt active
     challenger, dropped ring copy preserves gpu_observed=False, narrow steps
     fold full snapshot into EMA, linear cap applies only to ORDINARY_CHAIN,
     and homogeneous bank count uses ceil(budget / max_k)."""
@@ -5158,7 +5158,7 @@ def test_v13b_policy_cold_target_ring_drop_ema_and_linear_cap():
     assert runner._count_decode_temperature_banks(batch, 4) == (1, 0)
 
 
-def test_pr5_paired_counterfactual_anti_pingpong_and_temp_bank_isolation():
+def test_paired_counterfactual_anti_pingpong_and_temp_bank_isolation():
     """Verify paired counterfactual survival transfer prevents both:
     1. B=1 hard-prompt TREE -> CHAIN ping-pong against a 3-step-old frozen CHAIN probe.
     2. C=64 T=0.8 CHAIN -> TREE bounce against a stale T=0 TREE snapshot.
@@ -5169,17 +5169,17 @@ def test_pr5_paired_counterfactual_anti_pingpong_and_temp_bank_isolation():
     )
     from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
 
-    # 1. Exact round-trip monotonicity of estimate_counterfactual_survival.
+    # 1. Exact round-trip & strict monotonicity of estimate_counterfactual_survival.
     chain_in = np.array([[0.80, 0.55, 0.35, 0.20, 0.10, 0.05, 0.02]], dtype=np.float32)
-    beta = np.array([0.0, 1.2, 1.0, 0.8, 0.6, 0.4, 0.2, 0.1], dtype=np.float64)
+    beta = np.array([0.0, 0.30, 0.25, 0.20, 0.15, 0.10, 0.08, 0.12], dtype=np.float64)
     tree_cf = estimate_counterfactual_survival(
-        chain_in, 8, to_tree=True, d0=0.0, beta=beta
+        chain_in, 8, to_tree=True, d0=0.0, beta=beta, overlap_width=7
     )
     assert tree_cf.shape == (1, 8)
     assert np.all(np.diff(tree_cf[0]) <= 1e-6)
     assert float(tree_cf[0].sum()) > float(chain_in[0].sum())
     chain_rt = estimate_counterfactual_survival(
-        tree_cf, 7, to_tree=False, d0=0.0, beta=beta
+        tree_cf, 7, to_tree=False, d0=0.0, beta=beta, overlap_width=7
     )
     assert np.allclose(chain_rt, chain_in, atol=1e-4)
 
@@ -5565,3 +5565,254 @@ def test_pr5_paired_counterfactual_anti_pingpong_and_temp_bank_isolation():
             context_lens=np.array([64], dtype=np.int32),
         )
         assert act_b1 == 0 and skip_b1 is True
+
+
+def test_counterfactual_monotonicity_periodic_b1_guard_bank_cold_and_dp_reset():
+    """Verify:
+    1. Counterfactual projection calibrated at high p0=0.92 stays strictly
+       monotone in p0 across [0.92, 0.80, 0.65, 0.40] in both directions.
+    2. Periodic probe on B=1 does not bypass enter_streak via decisive_post_probe,
+       and B=1 adjacent probes still project counterfactually.
+    3. Pre-refit probe step 1 is tagged in _unrefitted_probe_rounds and skipped
+       during pairing, while post-refit step 2 pairs cleanly.
+    4. Switching to an uncalibrated temperature bank (T=0 -> T>0) triggers an
+       immediate bank-cold probe even after bank 0 already set cold_probed_mask.
+    5. Mixed calibrated bank-0 + uncalibrated bank-1 batch applies dispersion
+       transfer to the uncalibrated bank-1 rows instead of skipping them.
+    6. on_dp_reconfigured clears *_observed masks so pre-resize slots are not
+       treated as fresh when *_obs_round resets to -1.
+    """
+    from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
+        estimate_counterfactual_survival,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import ChainVerifySurface
+    from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+        PROBE_REQUEST_COLD_OFFSET,
+    )
+
+    # 1. Monotonicity across p0 drops after p0=0.92 calibration.
+    def _curves(p: float) -> tuple[np.ndarray, np.ndarray]:
+        q2 = min(p * 0.85, (1.0 - p) * 0.55)
+        c = np.array([[p ** (j + 1) for j in range(7)]], dtype=np.float32)
+        nodes = [
+            p,
+            q2,
+            p * p,
+            p * q2,
+            q2 * p,
+            q2 * q2,
+            p**3,
+            (p**2) * q2,
+            p * q2 * p,
+            p**4,
+            (p**3) * q2,
+            p**5,
+            (p**4) * q2,
+            p**6,
+            p**7,
+        ]
+        t = np.array([sorted(nodes, reverse=True)[:15]], dtype=np.float32)
+        return t, c
+
+    with _make_cpu_av_manager(
+        max_num_reqs=8,
+        max_num_batched_tokens=256,
+        num_speculative_steps=15,
+        chain_num_drafts=7,
+    ) as mgr:
+        assert mgr._chain_ring is not None
+        t92, c92 = _curves(0.92)
+        mgr._update_paired_counterfactual_stats(
+            np.array([0], dtype=np.intp),
+            t92,
+            np.array([True]),
+            np.array([10], dtype=np.int64),
+            1,
+            c92,
+            np.array([True]),
+            np.array([11], dtype=np.int64),
+            1,
+        )
+        t_sums, c_sums = [], []
+        for p in (0.92, 0.80, 0.65, 0.40):
+            tp, cp = _curves(p)
+            res_t = mgr._estimate_paired_counterfactual(
+                np.array([0], dtype=np.intp), cp, 15, to_tree=True
+            )
+            res_c = mgr._estimate_paired_counterfactual(
+                np.array([0], dtype=np.intp), tp, 7, to_tree=False
+            )
+            assert res_t is not None and res_c is not None
+            t_sums.append(float(res_t[0].sum()))
+            c_sums.append(float(res_c[0].sum()))
+        assert all(a > b for a, b in zip(t_sums, t_sums[1:]))
+        assert all(a > b for a, b in zip(c_sums, c_sums[1:]))
+        # No collapse to zero on TREE -> CHAIN at p0=0.65.
+        assert c_sums[2] > 1.2
+
+        # 2. Periodic probe at B=1 (y_skip=1.0 < 4) must NOT bypass enter_streak.
+        st_b1 = ModePolicyState(
+            incumbent=ProposalMode.TREE,
+            just_probed_mode=ProposalMode.CHAIN,
+            just_probed_is_periodic=True,
+        )
+        f_b1 = DPModeForecast(
+            is_active_demand=1,
+            legal_mode_mask=ALL_MODES_MASK,
+            y_skip_bits=DPModeForecast.encode_y(1.0),
+            y_chain_bits=DPModeForecast.encode_y(3.0),
+            y_tree_bits=DPModeForecast.encode_y(2.0),
+            w_skip_bits=DPModeForecast.encode_w(1.0),
+            w_chain_bits=DPModeForecast.encode_w(1.0),
+            w_tree_bits=DPModeForecast.encode_w(1.0),
+        )
+        m_b1, _ = resolve_dp_mode_consensus([f_b1], st_b1, enter_streak=3)
+        assert m_b1 == ProposalMode.TREE and st_b1.challenger_streak == 1
+
+        # Same periodic probe at B=8 (y_skip=8.0 >= 4) still switches decisively.
+        st_b8 = ModePolicyState(
+            incumbent=ProposalMode.TREE,
+            just_probed_mode=ProposalMode.CHAIN,
+            just_probed_is_periodic=True,
+        )
+        f_b8 = DPModeForecast(
+            is_active_demand=1,
+            legal_mode_mask=ALL_MODES_MASK,
+            y_skip_bits=DPModeForecast.encode_y(8.0),
+            y_chain_bits=DPModeForecast.encode_y(24.0),
+            y_tree_bits=DPModeForecast.encode_y(16.0),
+            w_skip_bits=DPModeForecast.encode_w(1.0),
+            w_chain_bits=DPModeForecast.encode_w(1.0),
+            w_tree_bits=DPModeForecast.encode_w(1.0),
+        )
+        m_b8, _ = resolve_dp_mode_consensus([f_b8], st_b8, enter_streak=3)
+        assert m_b8 == ProposalMode.CHAIN
+
+        # 3. Pre-refit probe round is skipped by pairing.
+        d0_before = mgr._paired_d0_cnt[0]
+        mgr._unrefitted_probe_rounds.add(21)
+        mgr._update_paired_counterfactual_stats(
+            np.array([0], dtype=np.intp),
+            t92,
+            np.array([True]),
+            np.array([20], dtype=np.int64),
+            2,
+            c92,
+            np.array([True]),
+            np.array([21], dtype=np.int64),
+            2,
+        )
+        assert mgr._paired_d0_cnt[0] == d0_before
+        # Post-refit round 22 pairs cleanly with round 23.
+        mgr._update_paired_counterfactual_stats(
+            np.array([0], dtype=np.intp),
+            t92,
+            np.array([True]),
+            np.array([23], dtype=np.int64),
+            3,
+            c92,
+            np.array([True]),
+            np.array([22], dtype=np.int64),
+            3,
+        )
+        assert mgr._paired_d0_cnt[0] > d0_before
+
+        # 4. New temperature bank (T>0) gets immediate bank-cold probe after bank 0.
+        req_grid = np.array([1.0, 8.0], dtype=np.float64)
+        tok_grid = np.array([1.0, 8.0, 64.0, 128.0], dtype=np.float64)
+        v_grid = np.full((2, 4), 5.0, dtype=np.float64)
+        surf = CostSurface2D(
+            req_grid=req_grid,
+            token_grid=tok_grid,
+            base_grid_ms=v_grid,
+            chain_verify=ChainVerifySurface(
+                base_grid=(req_grid, tok_grid, v_grid, 0.0),
+                eager_grid=(req_grid, tok_grid, v_grid, 0.0),
+                ref_context_len=64.0,
+                ctx_slope_per_req_tok_ms=0.0,
+            ),
+            ref_context_len=64.0,
+            ctx_slope_per_req_tok_ms=0.0,
+            draft_active_ms=np.full(9, 1.8, dtype=np.float64),
+            draft_chain_ms=np.full(9, 1.5, dtype=np.float64),
+            draft_skip_ms=np.full(9, 0.3, dtype=np.float64),
+            cudagraph_limit=128,
+        )
+        mgr._cost_surface = surf
+        mgr.cost_tables = (surf.draft_active_ms, np.full(257, 5.0, dtype=np.float64))
+        mgr._temperature_np = np.array([0.0, 0.0, 0.0, 0.0, 0.8, 0.8, 0.8, 0.8])
+        mgr._mode_policy_state.incumbent = ProposalMode.TREE
+        mgr._mode_policy_state.cold_probed_mask = MODE_BIT_CHAIN | MODE_BIT_TREE
+        mgr._mode_policy_state.probe_interval = 256
+        mgr._mode_policy_state.steps_in_incumbent = 0
+        mgr._tree_graded_banks = [True, True]
+        mgr._chain_graded_banks = [True, False]
+        mgr._bank_cold_probed_mask = [MODE_BIT_CHAIN | MODE_BIT_TREE, 0]
+        mgr._stale_confidences[0].np[4] = np.full(15, 0.35, dtype=np.float32)
+        mgr._stale_observed[0][4] = True
+        mgr._stale_obs_round[0][4] = 25
+        mgr._stale_write_seq[0] = 4
+        mgr._stale_seq_counter = 4
+        mgr._draft_step_seq = 25
+        mgr._last_tree_draft_round = 25
+        fc_b1_cold = mgr.prepare_mode_forecast(
+            num_reqs=1,
+            slots=np.array([4], dtype=np.intp),
+            num_non_draft_tokens=np.array([1], dtype=np.int32),
+            ctx_lens_np=np.array([64], dtype=np.int32),
+            prefill_lens_np=np.array([16], dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert fc_b1_cold.probe_request == PROBE_REQUEST_COLD_OFFSET + int(
+            ProposalMode.CHAIN
+        )
+        m_cold, p_cold = resolve_dp_mode_consensus([fc_b1_cold], mgr._mode_policy_state)
+        assert m_cold == ProposalMode.CHAIN and p_cold == ProposalMode.CHAIN
+
+        # 5. Mixed bank-0 (calibrated) + bank-1 (uncalibrated) batch applies
+        #    dispersion transfer to bank-1 rows instead of skipping them.
+        mgr._stale_confidences[0].np[0] = t92[0]
+        mgr._stale_confidences[0].np[1] = t92[0] * 0.6
+        mgr._stale_confidences[0].np[4] = np.full(15, 0.85, dtype=np.float32)
+        mgr._stale_confidences[0].np[5] = np.full(15, 0.25, dtype=np.float32)
+        mgr._stale_observed[0][[0, 1, 4, 5]] = True
+        mgr._stale_obs_round[0][[0, 1, 4, 5]] = 26
+        mgr._stale_write_seq[0] = 5
+        mgr._stale_seq_counter = 5
+        mgr._draft_step_seq = 26
+        mgr._last_tree_draft_round = 26
+        mgr._chain_mean_survival_ema_stoch = np.full(7, 0.5, dtype=np.float32)
+        seen_disp: list[np.ndarray] = []
+        orig_disp = mgr._transfer_dispersion_per_bank
+
+        def _spy_disp(src, cur, rep, sl):
+            seen_disp.append(rep.copy())
+            return orig_disp(src, cur, rep, sl)
+
+        mgr._transfer_dispersion_per_bank = _spy_disp  # type: ignore[method-assign]
+        mgr.prepare_mode_forecast(
+            num_reqs=4,
+            slots=np.array([0, 1, 4, 5], dtype=np.intp),
+            num_non_draft_tokens=np.ones(4, dtype=np.int32),
+            ctx_lens_np=np.full(4, 64, dtype=np.int32),
+            prefill_lens_np=np.full(4, 16, dtype=np.int32),
+            scheduler_skip_drafts=False,
+            num_spec_tokens_to_schedule=15,
+        )
+        assert len(seen_disp) == 1
+        assert seen_disp[0].tolist() == [False, False, True, True]
+
+        # 6. on_dp_reconfigured clears observed masks so stale slots aren't fresh.
+        mgr._gpu_confidence_observed[0] = True
+        mgr._stale_observed[0][0] = True
+        mgr._chain_ring.gpu_observed[0] = True
+        mgr._chain_ring.stale_observed[0][0] = True
+        mgr.on_dp_reconfigured(2)
+        assert not bool(mgr._gpu_confidence_observed.any())
+        assert not bool(mgr._stale_observed[0].any())
+        assert not bool(mgr._chain_ring.gpu_observed.any())
+        assert not bool(mgr._chain_ring.stale_observed[0].any())
+        assert estimate_counterfactual_survival(
+            c92, 15, to_tree=True, d0=0.0, beta=np.zeros(15)
+        ).shape == (1, 15)

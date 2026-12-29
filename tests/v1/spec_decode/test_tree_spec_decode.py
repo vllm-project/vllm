@@ -5430,7 +5430,7 @@ def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatc
 def test_flash_attention_impl_hybrid_tree_forward_and_batched_commit_parity():
     """FlashAttentionImpl dispatches tree-verify steps to Dual-Plane Triton on
     its native [num_blocks, num_kv_heads, block_size, 2*head_size] KV cache
-    and supports PR5's 1-launch batched commit via tree_kv_commit_tensors()."""
+    and supports 1-launch batched commit via tree_kv_commit_tensors()."""
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.flash_attn import (
         FlashAttentionImpl,
@@ -5525,7 +5525,7 @@ def test_flash_attention_impl_hybrid_tree_forward_and_batched_commit_parity():
     )
     assert torch.equal(out_fa_hybrid, out_ref)
 
-    # Verify PR5's batched commit kernel commits cleanly across 2 FA layers.
+    # Verify the batched commit kernel commits cleanly across 2 FA layers.
     kv_cache_2 = torch.randn_like(kv_cache)
     k_2 = torch.randn_like(k)
     v_2 = torch.randn_like(v)
@@ -6458,7 +6458,7 @@ def test_padded_one_token_prompt_logprobs_emits_zero_rows_and_masks_stale_tail()
     assert result == {}
 
 
-def test_pr5_shortened_positive_draft_never_trains_skip_kappa_and_posinf_parity():
+def test_shortened_positive_draft_never_trains_skip_kappa_and_posinf_parity():
     """Positive-width shortened draft steps (0 < K < Kmax) must not train SKIP
     or active draft kappa, and CPU sanitize_probabilities maps +inf to 0.0."""
     from vllm.config.compilation import CUDAGraphMode
@@ -6579,7 +6579,7 @@ def test_pr5_shortened_positive_draft_never_trains_skip_kappa_and_posinf_parity(
     assert mgr._kappa_draft_skip > 1.0
 
 
-def test_pr5_probe_draft_lookahead_tree_prefix_isolation_and_swa_dcp():
+def test_probe_draft_lookahead_tree_prefix_isolation_and_swa_dcp():
     """Linear/tree probes reserve draft lookahead + disjoint prefixes, L=0
     linear staging populates query blocks, and SWA/DCP sizing are exact."""
     from vllm.v1.core.single_type_kv_cache_manager import (
@@ -6832,3 +6832,62 @@ def test_pr5_probe_draft_lookahead_tree_prefix_isolation_and_swa_dcp():
         dcp_size=2,
     )
     assert dcp_plan is not None and dcp_plan.max_num_reqs == 4
+
+
+def test_mla_sliding_window_guard_ring_isolation_cleanup_and_inkling2():
+    """Verify MLA/B12x impls lacking `sliding_window`, CircularBufferManager
+    probe isolation, full pool-0 cleanup (block 0 + reserved state slots),
+    Inkling2 AV opt-out, and `InputBatch.make_dummy` active-token clamping."""
+    from vllm.models.inkling2.speculator_config import Inkling2DSparkSpeculatorConfig
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import extract_ctx_windows
+    from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+        build_dummy_mamba_slot_plan,
+        collect_touched_pool0_blocks,
+    )
+
+    assert Inkling2DSparkSpeculatorConfig.supports_adaptive_verification is False
+
+    attn_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mla_group = KVCacheGroup.from_layers(
+        {"mla.0": FullAttentionManager.layer_config(attn_spec)}
+    )
+    target_w, draft_w = extract_ctx_windows(
+        [mla_group],
+        {"mla.0": SimpleNamespace(impl=SimpleNamespace())},
+    )
+    assert len(target_w) == 1 and target_w[0][1] is None and draft_w == ()
+
+    ring_spec = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=64, head_size_v=0, dtype=torch.float32
+    )
+    ring_group = KVCacheGroup.from_layers(
+        {"ring.0": CircularBufferManager.layer_config(ring_spec)}
+    )
+    plan = build_dummy_mamba_slot_plan([mla_group, ring_group], 16, 4)
+    assert plan is not None and plan.max_num_reqs >= 1
+    assert plan.groups[0].group_idx == 1 and plan.groups[0].n_cols == 1
+    assert collect_touched_pool0_blocks(
+        {5: 7}, plan, 16, include_null_block=True
+    ) == sorted(set(range(plan.reserved_pool0_blocks)) | {0, 5, 6})
+    assert collect_touched_pool0_blocks({}, None, 16, include_null_block=True) == [0]
+
+    buf = InputBuffers(16, 32, torch.device("cpu"))
+    batch = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=16,
+        input_buffers=buf,
+        max_query_len=4,
+        is_padding=False,
+        num_reqs_after_padding=8,
+        num_active_reqs=None,
+        num_active_tokens=3,
+    )
+    assert batch.num_tokens == 3 and batch.num_reqs == 3

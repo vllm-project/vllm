@@ -1758,18 +1758,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         start_blk: int,
         end_blk: int,
         ranges: dict[int, int] | None = None,
+        *,
+        block_ids: list[int] | None = None,
     ) -> None:
         """Zero touched manager blocks across target & draft."""
         committed = self._num_committed_kv_blocks()
         if committed <= 0:
             return
-        intervals = sorted(ranges.items()) if ranges else [(start_blk, end_blk)]
-        block_ids = [
-            b
-            for lo, hi in intervals
-            for b in range(max(start_blk, int(lo)), min(int(hi), committed))
-        ]
-        if block_ids:
+        if block_ids is not None:
+            resolved_ids = sorted(
+                {int(b) for b in block_ids if 0 <= int(b) < committed}
+            )
+        else:
+            intervals = sorted(ranges.items()) if ranges else [(start_blk, end_blk)]
+            resolved_ids = [
+                b
+                for lo, hi in intervals
+                for b in range(max(start_blk, int(lo)), min(int(hi), committed))
+            ]
+        if resolved_ids:
             has_draft_attn = isinstance(self.speculator, DraftModelSpeculator) and bool(
                 self.speculator.attn_groups
             )
@@ -1778,7 +1785,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if has_draft_attn
                 else (self.kv_block_zeroer or self._build_kv_block_zeroer())
             )
-            zeroer.zero_block_ids(block_ids)
+            zeroer.zero_block_ids(resolved_ids)
 
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
@@ -3336,7 +3343,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 bank_obs_counts=tree_bank_obs,
             )
             if self.adaptive_verification is not None and num_tree_eligible > 0:
-                self.adaptive_verification.record_mode_graded(VerifyLayout.TREE)
+                self.adaptive_verification.record_mode_graded(
+                    VerifyLayout.TREE, bank_obs_counts=tree_bank_obs
+                )
         elif (
             verification_plan is not None
             and verification_plan.is_chain_verify
@@ -3358,7 +3367,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             if self.adaptive_verification is not None and num_chain_eligible > 0:
                 self.adaptive_verification.record_mode_graded(
-                    VerifyLayout.ORDINARY_CHAIN
+                    VerifyLayout.ORDINARY_CHAIN, bank_obs_counts=chain_bank_obs
                 )
 
         if self.pp_handler is not None:

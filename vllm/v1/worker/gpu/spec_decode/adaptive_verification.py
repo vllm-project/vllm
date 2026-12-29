@@ -28,8 +28,9 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_varlen_cudagraph_unsupported_backend,
 )
 from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
-    _CF_BETA_CLAMP,
     _CF_D0_PRIOR,
+    _CF_ENV_CLAMP,
+    _CF_PRIOR_DEN,
     _CF_PROB_EPS,
     AsyncChainConfidenceRing,
     AVProbeBatch,
@@ -64,6 +65,7 @@ from vllm.v1.worker.gpu.spec_decode.verification_plan import (
     MODE_BIT_CHAIN,
     MODE_BIT_SKIP,
     MODE_BIT_TREE,
+    PROBE_REQUEST_COLD_OFFSET,
     PROBE_REQUEST_DOMINATED,
     DPModeForecast,
     ModePolicyState,
@@ -509,8 +511,11 @@ class AdaptiveVerificationManager:
         self._verify_probe_pending = False
         self._pending_probe_mode: ProposalMode | None = None
         self._pending_probe_round: int = 0
-        self._tree_graded = False
-        self._chain_graded = False
+        self._tree_graded_banks: list[bool] = [False, False]
+        self._chain_graded_banks: list[bool] = [False, False]
+        self._bank_cold_probed_mask: list[int] = [0, 0]
+        self._last_forecast_active_banks: tuple[int, ...] = ()
+        self._unrefitted_probe_rounds: set[int] = set()
         self._last_completed_stale_seq = 0
         self._last_completed_stale_conf: np.ndarray | None = None
         self._last_completed_stale_obs: np.ndarray | None = None
@@ -604,12 +609,43 @@ class AdaptiveVerificationManager:
             else False
         )
 
-    def record_mode_graded(self, verify_layout: VerifyLayout) -> None:
+    @property
+    def _tree_graded(self) -> bool:
+        return any(self._tree_graded_banks)
+
+    @_tree_graded.setter
+    def _tree_graded(self, value: bool) -> None:
+        v = bool(value)
+        self._tree_graded_banks = [v, v]
+
+    @property
+    def _chain_graded(self) -> bool:
+        return any(self._chain_graded_banks)
+
+    @_chain_graded.setter
+    def _chain_graded(self, value: bool) -> None:
+        v = bool(value)
+        self._chain_graded_banks = [v, v]
+
+    def record_mode_graded(
+        self,
+        verify_layout: VerifyLayout,
+        bank_obs_counts: tuple[int, int] | None = None,
+    ) -> None:
         """Record that a real positive-draft step completed rejection grading."""
         if verify_layout == VerifyLayout.TREE:
-            self._tree_graded = True
+            banks = self._tree_graded_banks
         elif verify_layout == VerifyLayout.ORDINARY_CHAIN:
-            self._chain_graded = True
+            banks = self._chain_graded_banks
+        else:
+            return
+        if bank_obs_counts is None:
+            banks[0] = True
+            return
+        if bank_obs_counts[0] > 0:
+            banks[0] = True
+        if bank_obs_counts[1] > 0:
+            banks[1] = True
 
     @property
     def mode_policy_state(self) -> ModePolicyState:
@@ -659,8 +695,11 @@ class AdaptiveVerificationManager:
         self._verify_probe_pending = False
         self._pending_probe_mode = None
         self._pending_probe_round = 0
-        self._tree_graded = False
-        self._chain_graded = False
+        self._tree_graded_banks = [False, False]
+        self._chain_graded_banks = [False, False]
+        self._bank_cold_probed_mask = [0, 0]
+        self._last_forecast_active_banks = ()
+        self._unrefitted_probe_rounds.clear()
         self._deferred_early_exit_updated = False
         self._consecutive_zero_verify_steps = 0
         self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
@@ -670,10 +709,20 @@ class AdaptiveVerificationManager:
         self._paired_last_seqs = (0, 0)
         self._paired_last_pair_round = -1
         self._skip_fence_rounds.clear()
+        if len(self._gpu_confidence_observed) > 0:
+            self._gpu_confidence_observed.fill(False)
         if len(self._gpu_obs_round) > 0:
             self._gpu_obs_round.fill(-1)
+        for obs_arr in self._stale_observed:
+            obs_arr.fill(False)
         for arr in self._stale_obs_round:
             arr.fill(-1)
+        for i in range(len(self._stale_write_seq)):
+            self._stale_write_seq[i] = 0
+        self._stale_seq_counter = 0
+        self._last_completed_stale_seq = 0
+        if self._last_completed_stale_obs is not None:
+            self._last_completed_stale_obs.fill(False)
         if self._last_completed_stale_obs_round is not None:
             self._last_completed_stale_obs_round.fill(-1)
         if self._chain_ring is not None:
@@ -1101,18 +1150,11 @@ class AdaptiveVerificationManager:
         assert self._chain_ring is not None
         return self._chain_ring.read_snapshot_with_round(slots, width)
 
-    def _read_stale_chain_snapshot_with_seq(
-        self, slots: np.ndarray, width: int
-    ) -> tuple[np.ndarray, np.ndarray, int]:
-        """Non-blocking read of `(chain_conf[B, width], chain_obs[B], seq)`."""
-        conf, obs, _, seq = self._read_stale_chain_snapshot_with_round(slots, width)
-        return conf, obs, seq
-
     def _read_stale_chain_snapshot(
         self, slots: np.ndarray, width: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """Non-blocking read of `(chain_conf[B, width], chain_obs[B])`."""
-        conf, obs, _ = self._read_stale_chain_snapshot_with_seq(slots, width)
+        conf, obs, _, _ = self._read_stale_chain_snapshot_with_round(slots, width)
         return conf, obs
 
     def remove_request(self, req_idx: int) -> None:
@@ -2137,18 +2179,6 @@ class AdaptiveVerificationManager:
         )
         return surv, obs_opt, obs_rnd, slot_valid, nd_opt, snap_seq
 
-    def _prepare_tree_survival_with_seq(
-        self,
-        slots: np.ndarray,
-        *,
-        max_steps: int | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int]:
-        """Read and clean the tree survival snapshot for `slots` with its seq."""
-        surv, obs_opt, _, slot_valid, nd_opt, snap_seq = (
-            self._prepare_tree_survival_with_round(slots, max_steps=max_steps)
-        )
-        return surv, obs_opt, slot_valid, nd_opt, snap_seq
-
     def _prepare_tree_survival(
         self,
         slots: np.ndarray,
@@ -2156,8 +2186,8 @@ class AdaptiveVerificationManager:
         max_steps: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
         """Read and clean the tree survival snapshot for `slots`."""
-        surv, obs_opt, slot_valid, nd_opt, _ = self._prepare_tree_survival_with_seq(
-            slots, max_steps=max_steps
+        surv, obs_opt, _, slot_valid, nd_opt, _ = (
+            self._prepare_tree_survival_with_round(slots, max_steps=max_steps)
         )
         return surv, obs_opt, slot_valid, nd_opt
 
@@ -2574,13 +2604,18 @@ class AdaptiveVerificationManager:
     def _is_adjacent_without_skip(
         self, src_rnd: np.ndarray, dst_rnd: np.ndarray
     ) -> np.ndarray:
-        """Return rows within 1 draft step with no SKIP gap between them."""
+        """Return rows within 1 draft step with no SKIP gap or unrefitted probe."""
         adj = (src_rnd >= 0) & (dst_rnd >= 0) & (np.abs(src_rnd - dst_rnd) <= 1)
         if self._skip_fence_rounds and bool(np.any(adj)):
             diff_step = src_rnd != dst_rnd
             pair_min = np.minimum(src_rnd, dst_rnd)
             fenced = np.isin(pair_min, list(self._skip_fence_rounds))
             adj = adj & ~(diff_step & fenced)
+        if self._unrefitted_probe_rounds and bool(np.any(adj)):
+            unrefit_list = list(self._unrefitted_probe_rounds)
+            adj = (
+                adj & ~np.isin(src_rnd, unrefit_list) & ~np.isin(dst_rnd, unrefit_list)
+            )
         return adj
 
     def _transfer_dispersion_per_bank(
@@ -2664,6 +2699,13 @@ class AdaptiveVerificationManager:
             & (np.abs(tree_round - chain_round) <= 1)
             & (pair_min > self._paired_last_pair_round)
         )
+        if self._unrefitted_probe_rounds and bool(np.any(both)):
+            unrefit_list = list(self._unrefitted_probe_rounds)
+            both = (
+                both
+                & ~np.isin(tree_round, unrefit_list)
+                & ~np.isin(chain_round, unrefit_list)
+            )
         if not np.any(both):
             return
         self._paired_last_seqs = (tree_seq, chain_seq)
@@ -2708,16 +2750,26 @@ class AdaptiveVerificationManager:
                     n0
                 )
 
-            p0 = 0.5 * (t_rows[:, 0] + c_rows[:, 0])
-            phi = np.clip(p0, 0.0, 1.0) * (1.0 - np.clip(p0, 0.0, 1.0))
-            c_ext = np.zeros((n, full_k_t), dtype=np.float64)
-            copy_w = min(k_c, full_k_t)
-            c_ext[:, :copy_w] = c_rows[:, :copy_w]
-            diff = np.where(valid_t, t_rows - c_ext, 0.0)
-            gap = np.where(diff >= 0.0, 1.0 - c_ext, c_ext)
-            num_add = diff.sum(axis=0)
-            den_add = np.where(valid_t, phi[:, None] * gap, 0.0).sum(axis=0)
-            col_counts = valid_t.sum(axis=0).astype(np.float64)
+            num_add = np.zeros(full_k_t, dtype=np.float64)
+            den_add = np.zeros(full_k_t, dtype=np.float64)
+            col_counts = np.zeros(full_k_t, dtype=np.float64)
+            overlap_w = min(k_c, full_k_t)
+            if overlap_w > 1:
+                valid_ov = valid_t[:, 1:overlap_w]
+                t_ov = t_rows[:, 1:overlap_w]
+                c_ov = c_rows[:, 1:overlap_w]
+                diff_ov = np.where(valid_ov, t_ov - c_ov, 0.0)
+                gap_ov = np.where(diff_ov >= 0.0, 1.0 - c_ov, c_ov)
+                num_add[1:overlap_w] = diff_ov.sum(axis=0)
+                den_add[1:overlap_w] = np.where(valid_ov, gap_ov, 0.0).sum(axis=0)
+                col_counts[1:overlap_w] = valid_ov.sum(axis=0).astype(np.float64)
+            if full_k_t > overlap_w:
+                p0 = np.clip(0.5 * (t_rows[:, 0] + c_rows[:, 0]), 0.0, 1.0)
+                valid_tail = valid_t[:, overlap_w:]
+                t_tail = t_rows[:, overlap_w:]
+                num_add[overlap_w:] = np.where(valid_tail, t_tail, 0.0).sum(axis=0)
+                den_add[overlap_w:] = np.where(valid_tail, p0[:, None], 0.0).sum(axis=0)
+                col_counts[overlap_w:] = valid_tail.sum(axis=0).astype(np.float64)
             col_decay = np.exp(-col_counts / _SURVIVAL_EMA_HALF_SAMPLES)
             prev_num = self._paired_beta_num[bank]
             prev_den = self._paired_beta_den[bank]
@@ -2747,12 +2799,14 @@ class AdaptiveVerificationManager:
         """Apply strictly bank-isolated paired counterfactual transfer.
 
         Returns `(cf_matrix, applied_mask)` where `applied_mask[i]` is True iff
-        row `i`'s own temperature bank has paired `(d0, beta)` calibration.
+        row `i`'s own temperature bank has paired `(d0, u/r)` calibration.
         """
         has_b0 = self._paired_d0_cnt[0] > 0.0 and self._paired_beta_num[0] is not None
         has_b1 = self._paired_d0_cnt[1] > 0.0 and self._paired_beta_num[1] is not None
         if not has_b0 and not has_b1:
             return None
+
+        ov_w = max(1, int(self.chain_num_drafts))
 
         def _bank_params(bank: int) -> tuple[float, np.ndarray]:
             num = self._paired_beta_num[bank]
@@ -2760,10 +2814,16 @@ class AdaptiveVerificationManager:
             cnt = self._paired_beta_cnt[bank]
             assert num is not None and den is not None and cnt is not None
             d0 = self._paired_d0_sum[bank] / (self._paired_d0_cnt[bank] + _CF_D0_PRIOR)
-            raw_beta = np.where(den > 0.0, num / np.maximum(den, 1e-3), 0.0)
-            beta = np.clip(
-                raw_beta * (cnt / (cnt + 1.0)), -_CF_BETA_CLAMP, _CF_BETA_CLAMP
-            )
+            raw_beta = np.where(den > 0.0, num / (den + _CF_PRIOR_DEN), 0.0)
+            shrunk = raw_beta * (cnt / (cnt + 1.0))
+            beta = np.zeros_like(shrunk)
+            ov_end = min(ov_w, len(beta))
+            if ov_end > 1:
+                beta[1:ov_end] = np.clip(
+                    shrunk[1:ov_end], -_CF_ENV_CLAMP, _CF_ENV_CLAMP
+                )
+            if len(beta) > ov_end:
+                beta[ov_end:] = np.clip(shrunk[ov_end:], 0.0, 1.0)
             return d0, beta
 
         stoch_mask = self._slot_temp_banks(slots)
@@ -2772,7 +2832,12 @@ class AdaptiveVerificationManager:
                 return None
             d0, beta = _bank_params(0)
             cf = estimate_counterfactual_survival(
-                obs_surv, target_width, to_tree=to_tree, d0=d0, beta=beta
+                obs_surv,
+                target_width,
+                to_tree=to_tree,
+                d0=d0,
+                beta=beta,
+                overlap_width=ov_w,
             )
             return cf, np.ones(len(slots), dtype=np.bool_)
         if bool(np.all(stoch_mask)):
@@ -2780,7 +2845,12 @@ class AdaptiveVerificationManager:
                 return None
             d0, beta = _bank_params(1)
             cf = estimate_counterfactual_survival(
-                obs_surv, target_width, to_tree=to_tree, d0=d0, beta=beta
+                obs_surv,
+                target_width,
+                to_tree=to_tree,
+                d0=d0,
+                beta=beta,
+                overlap_width=ov_w,
             )
             return cf, np.ones(len(slots), dtype=np.bool_)
         out = np.zeros((len(slots), target_width), dtype=np.float32)
@@ -2793,7 +2863,12 @@ class AdaptiveVerificationManager:
                 continue
             d0, beta = _bank_params(bank)
             out[sel] = estimate_counterfactual_survival(
-                obs_surv[sel], target_width, to_tree=to_tree, d0=d0, beta=beta
+                obs_surv[sel],
+                target_width,
+                to_tree=to_tree,
+                d0=d0,
+                beta=beta,
+                overlap_width=ov_w,
             )
             applied[sel] = True
         if not bool(np.any(applied)):
@@ -3544,6 +3619,7 @@ class AdaptiveVerificationManager:
         num_spec_tokens_to_schedule: int,
     ) -> DPModeForecast:
         """Compute rank-local integer `(Y, W)` forecast for `{SKIP, CHAIN, TREE}`."""
+        self._last_forecast_active_banks = ()
         legal_mask, draft_ctx_lens, sampling_mask, num_sampling_reqs = (
             self._resolve_forecast_legal_mask(
                 num_reqs,
@@ -3616,15 +3692,31 @@ class AdaptiveVerificationManager:
         # observation coverage (varlen request churn) compares both modes on a
         # matched mean-profile information basis without Jensen selection bias.
         inc_mode = self._mode_policy_state.incumbent
+        stoch_mask = self._slot_temp_banks(ctx.samp_slots)
+        if stoch_mask is None or not bool(np.any(stoch_mask)):
+            active_banks: tuple[int, ...] = (0,)
+        elif bool(np.all(stoch_mask)):
+            active_banks = (1,)
+        else:
+            active_banks = (0, 1)
+        self._last_forecast_active_banks = active_banks
         need_cold_chain_probe = (
             self.supports_chain_mode
             and inc_mode == ProposalMode.TREE
-            and not self._chain_graded
+            and any(
+                not self._chain_graded_banks[b]
+                and (self._bank_cold_probed_mask[b] & MODE_BIT_CHAIN) == 0
+                for b in active_banks
+            )
         )
         need_cold_tree_probe = (
             self.supports_chain_mode
             and inc_mode == ProposalMode.CHAIN
-            and not self._tree_graded
+            and any(
+                not self._tree_graded_banks[b]
+                and (self._bank_cold_probed_mask[b] & MODE_BIT_TREE) == 0
+                for b in active_banks
+            )
         )
         chain_legal = bool(legal_mask & MODE_BIT_CHAIN)
         tree_legal = bool(legal_mask & MODE_BIT_TREE)
@@ -3710,167 +3802,106 @@ class AdaptiveVerificationManager:
             # active-mode rows once paired calibration is populated; never pit
             # a live incumbent row against an out-of-phase frozen probe, never
             # overwrite a live fresh inactive-mode row from an unobserved
-            # active-mode row, and preserve adjacent (|Δrnd| <= 1) probe rows.
+            # active-mode row, and preserve adjacent (|Δrnd| <= 1) probe rows
+            # only on multi-request batches (`B >= 4`) where single-token noise
+            # averages out.
             def _replaceable_mask(
                 src_fresh: np.ndarray | None,
                 dst_fresh: np.ndarray | None,
                 src_rnd: np.ndarray | None,
                 dst_rnd: np.ndarray | None,
-                cf_applied: np.ndarray | None = None,
             ) -> np.ndarray:
-                use_cf = (
-                    cf_applied.copy()
-                    if cf_applied is not None
-                    else np.ones(num_sampling_reqs, dtype=np.bool_)
-                )
+                use_cf = np.ones(num_sampling_reqs, dtype=np.bool_)
                 if src_fresh is not None and dst_fresh is not None:
                     keep_dst = dst_fresh & ~src_fresh
-                    if src_rnd is not None and dst_rnd is not None:
+                    if (
+                        src_rnd is not None
+                        and dst_rnd is not None
+                        and num_sampling_reqs >= 4
+                    ):
                         adj = self._is_adjacent_without_skip(src_rnd, dst_rnd)
                         keep_dst = keep_dst | (dst_fresh & adj)
                     use_cf = use_cf & ~keep_dst
                 return use_cf
 
-            def _merge_cf(
-                cf: np.ndarray,
-                cur: np.ndarray,
+            def _project_inactive(
+                src_surv: np.ndarray,
+                dst_surv: np.ndarray,
+                target_width: int,
+                *,
+                to_tree: bool,
                 src_fresh: np.ndarray | None,
                 dst_fresh: np.ndarray | None,
                 src_rnd: np.ndarray | None,
                 dst_rnd: np.ndarray | None,
-                cf_applied: np.ndarray | None = None,
+                dst_well_obs: bool,
             ) -> np.ndarray:
-                use_cf = _replaceable_mask(
-                    src_fresh, dst_fresh, src_rnd, dst_rnd, cf_applied=cf_applied
+                base_rep = _replaceable_mask(src_fresh, dst_fresh, src_rnd, dst_rnd)
+                out = dst_surv
+                applied = np.zeros(num_sampling_reqs, dtype=np.bool_)
+                cf_res = self._estimate_paired_counterfactual(
+                    ctx.samp_slots, src_surv, target_width, to_tree=to_tree
                 )
-                if not bool(np.all(use_cf)):
-                    return np.where(use_cf[:, None], cf, cur)
-                return cf
+                if cf_res is not None:
+                    cf_mat, cf_applied = cf_res
+                    use_cf = base_rep & cf_applied
+                    if bool(np.all(use_cf)):
+                        return cf_mat
+                    if bool(np.any(use_cf)):
+                        out = np.where(use_cf[:, None], cf_mat, out)
+                    applied = cf_applied
+                if num_sampling_reqs > 1:
+                    disp_rep = base_rep & ~applied
+                    if dst_well_obs:
+                        disp_rep = (
+                            disp_rep & ~dst_fresh
+                            if dst_fresh is not None
+                            else np.zeros(num_sampling_reqs, dtype=np.bool_)
+                        )
+                    if bool(np.any(disp_rep)):
+                        out = self._transfer_dispersion_per_bank(
+                            src_surv, out, disp_rep, ctx.samp_slots
+                        )
+                return out
 
-            if inc_mode == ProposalMode.TREE and tree_well_obs:
-                cf_chain_res = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    tree_surv_obs[0],
-                    k_chain_eff,
-                    to_tree=False,
+            project_to_chain = tree_well_obs and (
+                inc_mode == ProposalMode.TREE or not chain_well_obs
+            )
+            project_to_tree = (
+                not project_to_chain
+                and chain_well_obs
+                and (inc_mode == ProposalMode.CHAIN or not tree_well_obs)
+            )
+            if project_to_chain:
+                chain_surv_obs = (
+                    _project_inactive(
+                        tree_surv_obs[0],
+                        chain_surv_obs[0],
+                        k_chain_eff,
+                        to_tree=False,
+                        src_fresh=eff_t_fresh,
+                        dst_fresh=eff_c_fresh,
+                        src_rnd=t_rnd_arr,
+                        dst_rnd=c_rnd_arr,
+                        dst_well_obs=chain_well_obs,
+                    ),
+                    chain_surv_obs[1],
                 )
-                if cf_chain_res is not None:
-                    cf_chain, cf_applied = cf_chain_res
-                    chain_surv_obs = (
-                        _merge_cf(
-                            cf_chain,
-                            chain_surv_obs[0],
-                            eff_t_fresh,
-                            eff_c_fresh,
-                            t_rnd_arr,
-                            c_rnd_arr,
-                            cf_applied=cf_applied,
-                        ),
-                        chain_surv_obs[1],
-                    )
-                elif not chain_well_obs and num_sampling_reqs > 1:
-                    rep = _replaceable_mask(
-                        eff_t_fresh, eff_c_fresh, t_rnd_arr, c_rnd_arr
-                    )
-                    chain_surv_obs = (
-                        self._transfer_dispersion_per_bank(
-                            tree_surv_obs[0], chain_surv_obs[0], rep, ctx.samp_slots
-                        ),
-                        chain_surv_obs[1],
-                    )
-            elif inc_mode == ProposalMode.CHAIN and chain_well_obs:
-                cf_tree_res = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    chain_surv_obs[0],
-                    k_tree_eff,
-                    to_tree=True,
+            elif project_to_tree:
+                tree_surv_obs = (
+                    _project_inactive(
+                        chain_surv_obs[0],
+                        tree_surv_obs[0],
+                        k_tree_eff,
+                        to_tree=True,
+                        src_fresh=eff_c_fresh,
+                        dst_fresh=eff_t_fresh,
+                        src_rnd=c_rnd_arr,
+                        dst_rnd=t_rnd_arr,
+                        dst_well_obs=tree_well_obs,
+                    ),
+                    tree_surv_obs[1],
                 )
-                if cf_tree_res is not None:
-                    cf_tree, cf_applied = cf_tree_res
-                    tree_surv_obs = (
-                        _merge_cf(
-                            cf_tree,
-                            tree_surv_obs[0],
-                            eff_c_fresh,
-                            eff_t_fresh,
-                            c_rnd_arr,
-                            t_rnd_arr,
-                            cf_applied=cf_applied,
-                        ),
-                        tree_surv_obs[1],
-                    )
-                elif not tree_well_obs and num_sampling_reqs > 1:
-                    rep = _replaceable_mask(
-                        eff_c_fresh, eff_t_fresh, c_rnd_arr, t_rnd_arr
-                    )
-                    tree_surv_obs = (
-                        self._transfer_dispersion_per_bank(
-                            chain_surv_obs[0], tree_surv_obs[0], rep, ctx.samp_slots
-                        ),
-                        tree_surv_obs[1],
-                    )
-            elif tree_well_obs and not chain_well_obs:
-                cf_chain_res = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    tree_surv_obs[0],
-                    k_chain_eff,
-                    to_tree=False,
-                )
-                if cf_chain_res is not None:
-                    cf_chain, cf_applied = cf_chain_res
-                    chain_surv_obs = (
-                        _merge_cf(
-                            cf_chain,
-                            chain_surv_obs[0],
-                            eff_t_fresh,
-                            eff_c_fresh,
-                            t_rnd_arr,
-                            c_rnd_arr,
-                            cf_applied=cf_applied,
-                        ),
-                        chain_surv_obs[1],
-                    )
-                elif num_sampling_reqs > 1:
-                    rep = _replaceable_mask(
-                        eff_t_fresh, eff_c_fresh, t_rnd_arr, c_rnd_arr
-                    )
-                    chain_surv_obs = (
-                        self._transfer_dispersion_per_bank(
-                            tree_surv_obs[0], chain_surv_obs[0], rep, ctx.samp_slots
-                        ),
-                        chain_surv_obs[1],
-                    )
-            elif chain_well_obs and not tree_well_obs:
-                cf_tree_res = self._estimate_paired_counterfactual(
-                    ctx.samp_slots,
-                    chain_surv_obs[0],
-                    k_tree_eff,
-                    to_tree=True,
-                )
-                if cf_tree_res is not None:
-                    cf_tree, cf_applied = cf_tree_res
-                    tree_surv_obs = (
-                        _merge_cf(
-                            cf_tree,
-                            tree_surv_obs[0],
-                            eff_c_fresh,
-                            eff_t_fresh,
-                            c_rnd_arr,
-                            t_rnd_arr,
-                            cf_applied=cf_applied,
-                        ),
-                        tree_surv_obs[1],
-                    )
-                elif num_sampling_reqs > 1:
-                    rep = _replaceable_mask(
-                        eff_c_fresh, eff_t_fresh, c_rnd_arr, t_rnd_arr
-                    )
-                    tree_surv_obs = (
-                        self._transfer_dispersion_per_bank(
-                            chain_surv_obs[0], tree_surv_obs[0], rep, ctx.samp_slots
-                        ),
-                        tree_surv_obs[1],
-                    )
 
         y_chain, w_chain, max_chain_rate_ub, chain_obs, max_chain_g = (
             self._score_forecast_mode(
@@ -3949,6 +3980,18 @@ class AdaptiveVerificationManager:
             max_chain_rate_ub=max_chain_rate_ub,
             max_tree_rate_ub=max_tree_rate_ub,
         )
+        if (
+            probe_req == int(ProposalMode.CHAIN)
+            and need_cold_chain_probe
+            and (self._mode_policy_state.cold_probed_mask & MODE_BIT_CHAIN) != 0
+        ):
+            probe_req = PROBE_REQUEST_COLD_OFFSET + int(ProposalMode.CHAIN)
+        elif (
+            probe_req == int(ProposalMode.TREE)
+            and need_cold_tree_probe
+            and (self._mode_policy_state.cold_probed_mask & MODE_BIT_TREE) != 0
+        ):
+            probe_req = PROBE_REQUEST_COLD_OFFSET + int(ProposalMode.TREE)
         # Gate futile steady-state periodic probes: if every legal non-SKIP
         # alternative's 100%-acceptance rate_ub cannot clear hysteresis against
         # the incumbent, emit PROBE_REQUEST_DOMINATED to skip wasted probe steps.
@@ -4154,6 +4197,9 @@ class AdaptiveVerificationManager:
             self._verify_probe_pending = True
             self._pending_probe_mode = probe_mode
             self._pending_probe_round = int(serving_round)
+            if probe_mode in (ProposalMode.CHAIN, ProposalMode.TREE):
+                for bank in self._last_forecast_active_banks:
+                    self._bank_cold_probed_mask[bank] |= probe_mode.bit
         if self.supports_chain_mode and publish_width == 0:
             self._record_skip_pairing_fence()
         return StepVerificationPlan(
@@ -4404,6 +4450,17 @@ class AdaptiveVerificationManager:
         if eff_width > 0:
             assert confidence_probs is not None
             self._draft_step_seq += 1
+            if (
+                self.supports_chain_mode
+                and self._pending_probe_mode == eff_mode
+                and self._pending_probe_round == rnd
+            ):
+                self._unrefitted_probe_rounds.add(self._draft_step_seq)
+                if len(self._unrefitted_probe_rounds) > 16:
+                    min_keep = self._draft_step_seq - 16
+                    self._unrefitted_probe_rounds = {
+                        r for r in self._unrefitted_probe_rounds if r >= min_keep
+                    }
             if eff_mode == ProposalMode.CHAIN and self.supports_chain_mode:
                 self._last_chain_draft_round = self._draft_step_seq
             else:

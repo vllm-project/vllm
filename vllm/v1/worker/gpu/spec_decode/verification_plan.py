@@ -32,7 +32,7 @@ MODE_BIT_CHAIN = 1 << 1
 MODE_BIT_TREE = 1 << 2
 ALL_MODES_MASK = MODE_BIT_SKIP | MODE_BIT_CHAIN | MODE_BIT_TREE
 
-# Default stability controls shared with #73223 adaptive skip hysteresis/backoff.
+# Default stability controls for adaptive skip hysteresis and probe backoff.
 BPS_DENOMINATOR = 10_000
 DEFAULT_SWITCH_HYSTERESIS_BPS = 200  # 2.00% (1.02x)
 DEFAULT_SWITCH_ENTER_STREAK = 3
@@ -354,12 +354,11 @@ class ModePolicyState:
     cold_probed_mask: int = 0
     serving_round: int = 0
     prev_incumbent: ProposalMode | None = None
-    prev_probe_interval: int = DEFAULT_PROBE_INTERVAL_MIN
     just_probed_mode: ProposalMode | None = None
+    just_probed_is_periodic: bool = False
 
     def reset_for_incumbent(self, mode: ProposalMode) -> None:
         self.prev_incumbent = self.incumbent
-        self.prev_probe_interval = self.probe_interval
         self.incumbent = mode
         self.challenger = None
         self.challenger_streak = 0
@@ -367,9 +366,11 @@ class ModePolicyState:
         self.probe_hold_mode = None
         self.probe_hold_steps = 0
         self.just_probed_mode = None
+        self.just_probed_is_periodic = False
 
 
 PROBE_REQUEST_DOMINATED = -2
+PROBE_REQUEST_COLD_OFFSET = 16
 
 
 _W_FALLBACK_DENOM = 1_000_000
@@ -456,9 +457,24 @@ def _fire_exploration_probe(
     policy_state.probe_hold_steps = 0 if is_skip_probe else 1
     policy_state.probe_warmup_steps = DEFAULT_PROBE_WARMUP_STEPS
     policy_state.just_probed_mode = None if is_skip_probe else probe_target
+    policy_state.just_probed_is_periodic = (
+        False if is_skip_probe else bool(advance_backoff)
+    )
     policy_state.challenger = None
     policy_state.challenger_streak = 0
     return probe_target, probe_target
+
+
+def _decode_mode_probe_request(raw: int) -> tuple[ProposalMode | None, bool]:
+    """Decode `(mode, is_bank_cold)` from `DPModeForecast.probe_request`."""
+    if raw >= PROBE_REQUEST_COLD_OFFSET:
+        base = raw - PROBE_REQUEST_COLD_OFFSET
+        if base in (int(ProposalMode.CHAIN), int(ProposalMode.TREE)):
+            return ProposalMode(base), True
+        return None, False
+    if raw in (int(ProposalMode.CHAIN), int(ProposalMode.TREE)):
+        return ProposalMode(raw), False
+    return None, False
 
 
 def _maybe_commit_hysteresis_switch(
@@ -468,11 +484,15 @@ def _maybe_commit_hysteresis_switch(
     group_w: dict[ProposalMode, int],
     hysteresis_bps: int,
     enter_streak: int,
+    *,
+    total_y_skip_scaled: int = 0,
 ) -> ProposalMode:
     """Confirm mode switch only after clearing hysteresis margin for `enter_streak`."""
     inc = policy_state.incumbent
     just_probed = policy_state.just_probed_mode
+    just_probed_is_periodic = policy_state.just_probed_is_periodic
     policy_state.just_probed_mode = None
+    policy_state.just_probed_is_periodic = False
     if best_mode == inc:
         policy_state.challenger = None
         policy_state.challenger_streak = 0
@@ -489,8 +509,15 @@ def _maybe_commit_hysteresis_switch(
             policy_state.challenger_streak = 1
         # Right after a freshly landed calibration probe, commit immediately on
         # a decisive margin (> 2x hysteresis) without paying 3 wasted steps.
+        # On steady-state periodic probes with tiny batches (`B < 4`), require
+        # the full `enter_streak` so single-token variance never causes a 1-step
+        # false switch.
+        allow_decisive = (
+            not just_probed_is_periodic or total_y_skip_scaled >= 4 * _W_FALLBACK_SCALED
+        )
         decisive_post_probe = (
-            just_probed == best_mode
+            allow_decisive
+            and just_probed == best_mode
             and lhs_hyst
             > (BPS_DENOMINATOR + 2 * hyst) * group_y[inc] * group_w[best_mode]
         )
@@ -635,17 +662,21 @@ def resolve_dp_mode_consensus(
     alternatives = [m for m in legal_modes if m != inc and m != ProposalMode.SKIP]
     requested: list[ProposalMode] = []
     if alternatives:
-        requested = sorted(
-            {
-                ProposalMode(f.probe_request)
-                for f in forecasts
-                if f.is_active_demand
-                and f.probe_request in (ProposalMode.CHAIN, ProposalMode.TREE)
-                and ProposalMode(f.probe_request) in alternatives
-            }
-        )
+        req_set: set[ProposalMode] = set()
+        bank_cold_set: set[ProposalMode] = set()
+        for f in forecasts:
+            if not f.is_active_demand:
+                continue
+            req_mode, is_bank_cold = _decode_mode_probe_request(int(f.probe_request))
+            if req_mode is not None and req_mode in alternatives:
+                req_set.add(req_mode)
+                if is_bank_cold:
+                    bank_cold_set.add(req_mode)
+        requested = sorted(req_set)
         cold_targets = [
-            m for m in requested if (policy_state.cold_probed_mask & m.bit) == 0
+            m
+            for m in requested
+            if (policy_state.cold_probed_mask & m.bit) == 0 or m in bank_cold_set
         ]
         if cold_targets and (
             policy_state.challenger_streak == 0 or best_mode in cold_targets
@@ -674,8 +705,17 @@ def resolve_dp_mode_consensus(
             policy_state, ProposalMode.SKIP, advance_backoff=False
         )
 
+    total_y_skip_scaled = sum(
+        _f32_bits_to_scaled_int(f.y_skip_bits) for f in forecasts if f.is_active_demand
+    )
     agreed = _maybe_commit_hysteresis_switch(
-        policy_state, best_mode, group_y, group_w, hysteresis_bps, enter_streak
+        policy_state,
+        best_mode,
+        group_y,
+        group_w,
+        hysteresis_bps,
+        enter_streak,
+        total_y_skip_scaled=total_y_skip_scaled,
     )
     if agreed != inc:
         return agreed, None

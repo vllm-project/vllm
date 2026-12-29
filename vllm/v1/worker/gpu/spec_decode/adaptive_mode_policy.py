@@ -24,7 +24,7 @@ _CF_PROB_EPS = 1e-4
 _CF_LOGIT_CLAMP = 20.0
 _CF_ENV_CLAMP = 0.95
 _CF_D0_PRIOR = 8.0
-_CF_BETA_CLAMP = 6.0
+_CF_PRIOR_DEN = 0.05
 
 
 class AVProbeBatch(TypedDict):
@@ -112,14 +112,16 @@ def estimate_counterfactual_survival(
     to_tree: bool,
     d0: float,
     beta: np.ndarray,
+    overlap_width: int | None = None,
 ) -> np.ndarray:
     """Estimate inactive-mode survival from live active-mode rows (`B >= 1`).
 
-    Uses the paired depth-1 log-odds calibration offset `d0` and exact depth-1
-    Bernoulli variance envelope `phi(p0) = p0 * (1 - p0)`:
-      - `S_T[j] = S_C[j] + u_j * (1 - S_C[j])` (`u_j >= 0`),
-        `S_C[j] * (1 + u_j)` (`u_j < 0`)
-      - with exact analytic inverse for `TREE -> CHAIN`, preserving monotonicity.
+    Strictly monotone in `obs_surv` with exact analytic round-trip on overlap
+    columns and bounded root-scaled tail columns:
+      - col `0`: `logit(S_T[0]) = logit(S_C[0]) - d0`
+      - overlap `1 <= j < k_ov`: `S_T[j] = S_C[j] + u_j * (1 - S_C[j])`
+        (`u_j >= 0`), `S_C[j] * (1 + u_j)` (`u_j < 0`), `u_j in [-0.95, 0.95]`
+      - tail `j >= k_ov` (`to_tree=True`): `S_T[j] = r_j * S_C[0]`, `r_j in [0, 1]`
     """
     num_rows = obs_surv.shape[0]
     if num_rows <= 0 or target_width <= 0:
@@ -138,30 +140,50 @@ def estimate_counterfactual_survival(
     out = np.zeros((num_rows, target_width), dtype=np.float64)
     out[:, 0] = dst0
     if target_width > 1:
-        p0_chain = src0 if to_tree else dst0
-        phi = np.clip(p0_chain, 0.0, 1.0) * (1.0 - np.clip(p0_chain, 0.0, 1.0))
         b_len = min(len(beta), target_width)
-        b_slice = np.zeros(target_width - 1, dtype=np.float64)
-        if b_len > 1:
-            b_slice[: b_len - 1] = beta[1:b_len]
-        u = np.clip(phi[:, None] * b_slice[None, :], -_CF_ENV_CLAMP, _CF_ENV_CLAMP)
-        src_ext = np.zeros((num_rows, target_width - 1), dtype=np.float64)
-        copy_w = min(obs_surv.shape[1] - 1, target_width - 1)
-        if copy_w > 0:
-            src_ext[:, :copy_w] = obs_surv[:, 1 : 1 + copy_w]
-        if to_tree:
-            vals = np.where(
-                u >= 0.0,
-                src_ext + u * (1.0 - src_ext),
-                src_ext * (1.0 + u),
+        ov_cap = (
+            obs_surv.shape[1]
+            if overlap_width is None
+            else min(obs_surv.shape[1], max(1, int(overlap_width)))
+        )
+        ov_end = min(target_width, ov_cap)
+        if ov_end > 1:
+            u_slice = np.zeros(ov_end - 1, dtype=np.float64)
+            u_end = min(b_len, ov_end)
+            if u_end > 1:
+                u_slice[: u_end - 1] = np.clip(
+                    beta[1:u_end], -_CF_ENV_CLAMP, _CF_ENV_CLAMP
+                )
+            src_ov = obs_surv[:, 1:ov_end].astype(np.float64, copy=False)
+            if to_tree:
+                vals = np.where(
+                    u_slice[None, :] >= 0.0,
+                    src_ov + u_slice[None, :] * (1.0 - src_ov),
+                    src_ov * (1.0 + u_slice[None, :]),
+                )
+            else:
+                vals = np.where(
+                    u_slice[None, :] >= 0.0,
+                    (src_ov - u_slice[None, :])
+                    / np.maximum(1.0 - u_slice[None, :], _CF_PROB_EPS),
+                    src_ov / np.maximum(1.0 + u_slice[None, :], _CF_PROB_EPS),
+                )
+            out[:, 1:ov_end] = np.clip(vals, 0.0, 1.0)
+        if to_tree and target_width > ov_end:
+            tail_start = (
+                ov_end if overlap_width is None else max(ov_end, int(overlap_width))
             )
-        else:
-            vals = np.where(
-                u >= 0.0,
-                (src_ext - u) / np.maximum(1.0 - u, _CF_PROB_EPS),
-                src_ext / np.maximum(1.0 + u, _CF_PROB_EPS),
-            )
-        out[:, 1:] = np.clip(vals, 0.0, 1.0)
+            if tail_start < b_len:
+                r_slice = np.clip(beta[tail_start:b_len], 0.0, 1.0)
+                out[:, tail_start:b_len] = (
+                    np.clip(src0, 0.0, 1.0)[:, None] * (r_slice[None, :])
+                )
+            if ov_end < tail_start and ov_end < b_len:
+                mid_end = min(tail_start, b_len)
+                u_mid = np.clip(beta[ov_end:mid_end], 0.0, _CF_ENV_CLAMP)
+                out[:, ov_end:mid_end] = (
+                    np.clip(src0, 0.0, 1.0)[:, None] * (u_mid[None, :])
+                )
     np.clip(out, 0.0, 1.0, out=out)
     out = np.minimum.accumulate(out, axis=1)
     return out.astype(np.float32, copy=False)
@@ -748,7 +770,6 @@ class AsyncChainConfidenceRing:
         cold_prior: np.ndarray | None,
     ) -> None:
         assert num_slots >= 1
-        self.width = width
         self.cold_prior = cold_prior
         self.stale_confidences = [
             CpuGpuBuffer(max_num_reqs, width, dtype=torch.float32, device=device)
@@ -864,18 +885,20 @@ class AsyncChainConfidenceRing:
             0,
         )
 
-    def read_snapshot_with_seq(
-        self, slots: np.ndarray, width: int
-    ) -> tuple[np.ndarray, np.ndarray, int]:
-        """Non-blocking read of `(chain_conf[B, width], chain_obs[B], seq)`."""
-        conf, obs, _, seq = self.read_snapshot_with_round(slots, width)
-        return conf, obs, seq
-
     def clear_obs_rounds(self) -> None:
-        """Clear all round stamps (e.g. across a drained DP resize)."""
+        """Clear all observation flags and round stamps (e.g. DP resize)."""
+        self.gpu_observed.fill(False)
         self.gpu_obs_round.fill(-1)
+        for obs_arr in self.stale_observed:
+            obs_arr.fill(False)
         for arr in self.stale_obs_round:
             arr.fill(-1)
+        for i in range(len(self.stale_write_seq)):
+            self.stale_write_seq[i] = 0
+        self.stale_seq_counter = 0
+        self.last_completed_seq = 0
+        if self.last_completed_obs is not None:
+            self.last_completed_obs.fill(False)
         if self.last_completed_obs_round is not None:
             self.last_completed_obs_round.fill(-1)
 

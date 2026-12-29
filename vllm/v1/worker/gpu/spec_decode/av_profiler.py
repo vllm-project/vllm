@@ -13,11 +13,13 @@ from vllm.distributed.parallel_state import get_dp_group
 from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.spec_decode.cost_surface import extract_ctx_windows
 from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
     build_dummy_mamba_slot_plan,
+    collect_touched_pool0_blocks,
     get_dummy_pool0_capacities,
     resolve_pool0_attn_caps,
 )
@@ -39,7 +41,7 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
 
     assert runner.adaptive_verification is not None
     assert runner.cudagraph_manager is not None
-    committed_blocks = runner._num_committed_kv_blocks()
+    local_blocks = committed_blocks = runner._num_committed_kv_blocks()
     probe_max_model_len = int(runner.max_model_len)
     if runner.dp_size > 1 and not should_skip_dp_coordination():
         dp_cpu_group = get_dp_group().cpu_group
@@ -116,6 +118,15 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
         and any(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values())
         for g in kv_groups
     )
+    has_state_groups = has_mamba_groups or (
+        bool(kv_groups)
+        and any(
+            not g.host_resident
+            and getattr(g, "manager_cls", None) is not None
+            and issubclass(g.manager_cls, CircularBufferManager)
+            for g in kv_groups
+        )
+    )
     mamba_reset_tensors: list[torch.Tensor] = []
     mamba_scale_tensors: list[torch.Tensor] = []
     if has_mamba_groups:
@@ -160,9 +171,10 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
     runner._probe_kv_touched_ranges = touched_ranges
     runner._probe_mamba_plan = mamba_plan
     runner._probe_pool0_ref_shape = (ref_l0, decode_width)
+    ran_probes = False
     try:
         with runner.step_timing.collect() as timings:
-            if not (has_mamba_groups and mamba_plan is None):
+            if not (has_state_groups and mamba_plan is None):
                 for probe_idx, batch in enumerate(
                     runner.adaptive_verification.batches_to_profile(
                         runner.cudagraph_manager.captured_token_counts(),
@@ -245,6 +257,7 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                         if explicit_probe_tree is not None
                         else default_tree_verify
                     )
+                    ran_probes = True
                     runner._dummy_run(
                         **batch,
                         skip_eplb=True,
@@ -276,11 +289,14 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                 hi = min(clear_hi, tensor.shape[0])
                 if hi > 0:
                     tensor[:hi].zero_()
-        runner._zero_probe_blocks(
-            1 if spec_tree_inputs is not None else 0,
-            0,
-            ranges=touched_ranges or None,
+        block_ids = collect_touched_pool0_blocks(
+            touched_ranges,
+            mamba_plan,
+            local_blocks,
+            include_null_block=ran_probes,
         )
+        if block_ids:
+            runner._zero_probe_blocks(0, 0, block_ids=block_ids)
     if (
         not timings
         and runner.extensible_kv_cache is not None

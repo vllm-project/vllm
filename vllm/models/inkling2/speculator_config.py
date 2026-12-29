@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
 class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
     speculator_class = "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator"
+    supports_adaptive_verification: ClassVar[bool] = False
+    supports_skip_drafts: ClassVar[bool] = False
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
