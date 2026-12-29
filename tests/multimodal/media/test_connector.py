@@ -547,12 +547,80 @@ def test_placeholder_range_get_embeds_indices_in_range(
         ),
         (0, torch.tensor([True, True, True, True]), [(0, 3)]),
         (0, torch.tensor([False, False, False, False]), []),
+        (5, torch.tensor([], dtype=torch.bool), []),
+        (7, torch.tensor([True]), [(7, 7)]),
+        (7, torch.tensor([False]), []),
+        (3, torch.tensor([True, False, True, False, True]), [(3, 3), (5, 5), (7, 7)]),
+        (1, torch.tensor([True, True, False, True, False]), [(1, 2), (4, 4)]),
+        (4, torch.tensor([False, True, True, False]), [(5, 6)]),
+        (2, torch.tensor([0, 1, 1, 0, 1], dtype=torch.int64), [(3, 4), (6, 6)]),
+        (2, torch.tensor([0, 2, 0], dtype=torch.int64), []),
     ],
 )
 def test_placeholder_range_extract_embeds_range(offset, is_embed, expected):
     length = len(is_embed) if is_embed is not None else 5
     pr = PlaceholderRange(offset=offset, length=length, is_embed=is_embed)
-    assert pr.extract_embeds_range() == expected
+    result = pr.extract_embeds_range()
+    assert result == expected
+    for start, end in result:
+        assert type(start) is int
+        assert type(end) is int
+
+
+def test_placeholder_range_extract_embeds_range_edge_cases():
+    # Non-contiguous strided slice.
+    full = torch.tensor([True, False, True, True, False, False, True, False])
+    sliced = full[::2]  # [True, True, False, True]
+    pr_slice = PlaceholderRange(offset=10, length=len(sliced), is_embed=sliced)
+    assert pr_slice.extract_embeds_range() == [(10, 11), (13, 13)]
+
+    # CUDA tensor parity when available.
+    if torch.cuda.is_available():
+        mask_cuda = torch.tensor(
+            [False, True, True, False, True], dtype=torch.bool, device="cuda"
+        )
+        pr_cuda = PlaceholderRange(offset=5, length=5, is_embed=mask_cuda)
+        assert pr_cuda.extract_embeds_range() == [(6, 7), (9, 9)]
+
+    # INT64_MIN offset regression: inclusive end must be computed before adding offset.
+    int64_min = -(1 << 63)
+    pr_min_offset = PlaceholderRange(
+        offset=int64_min,
+        length=5,
+        is_embed=torch.tensor([False, True, False, True, True], dtype=torch.bool),
+    )
+    assert pr_min_offset.extract_embeds_range() == [
+        (int64_min + 1, int64_min + 1),
+        (int64_min + 3, int64_min + 4),
+    ]
+
+    # Reject non-1D masks (both 0D and 2D).
+    for bad_mask in [
+        torch.tensor(True),
+        torch.ones((2, 2), dtype=torch.bool),
+    ]:
+        pr_bad = PlaceholderRange(offset=0, length=4, is_embed=bad_mask)
+        with pytest.raises(ValueError, match="Expected 1D is_embed"):
+            pr_bad.extract_embeds_range()
+
+    # Randomized fuzzing against PyTorch diff/nonzero reference.
+    gen = torch.Generator().manual_seed(0)
+    for n in [1, 2, 7, 32, 257]:
+        for _ in range(10):
+            mask = torch.randint(0, 2, (n,), generator=gen, dtype=torch.bool)
+            offset = int(torch.randint(0, 1000, (1,), generator=gen).item())
+            mask_i = mask.int()
+            starts = torch.nonzero(
+                torch.diff(mask_i, prepend=mask_i.new_zeros(1)) == 1
+            ).flatten()
+            ends = torch.nonzero(
+                torch.diff(mask_i, append=mask_i.new_zeros(1)) == -1
+            ).flatten()
+            expected = [
+                tuple(x) for x in (torch.stack((starts, ends), dim=1) + offset).tolist()
+            ]
+            pr = PlaceholderRange(offset=offset, length=n, is_embed=mask)
+            assert pr.extract_embeds_range() == expected
 
 
 @pytest.mark.flaky(reruns=3, reruns_delay=5)
