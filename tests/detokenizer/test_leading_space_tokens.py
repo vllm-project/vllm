@@ -219,15 +219,13 @@ def test_sampled_tokens_up_to_text_start(prompt, sampled, expected):
     )
     processor = LogprobsProcessor.from_new_request(tokenizer, request)
     processor.update_from_output(
-        EngineCoreOutput(
-            request_id="r",
-            new_token_ids=sampled_ids,
-            new_logprobs=LogprobsLists(
-                logprob_token_ids=np.array([[t, other] for t in sampled_ids]),
-                logprobs=np.zeros((len(sampled_ids), 2), dtype=np.float32),
-                sampled_token_ranks=np.ones(len(sampled_ids), dtype=np.int64),
-            ),
-        )
+        EngineCoreOutput(request_id="r", new_token_ids=sampled_ids),
+        LogprobsLists(
+            logprob_token_ids=np.array([[t, other] for t in sampled_ids]),
+            logprobs=np.zeros((len(sampled_ids), 2), dtype=np.float32),
+            sampled_token_ranks=np.ones(len(sampled_ids), dtype=np.int64),
+            cu_num_generated_tokens=[0],
+        ),
     )
     assert processor.logprobs is not None
     assert [
