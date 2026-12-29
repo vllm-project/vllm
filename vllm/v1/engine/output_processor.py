@@ -256,12 +256,18 @@ class RequestState:
         self.streaming_input = stream_input
         # Output tokens before this offset belong to earlier input chunks.
         self.streaming_output_start = 0
+        self._previous_prompt: tuple[str | None, list[int] | None, int] | None = None
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
 
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
-        # Apply the update to the request state.
+        # Keep the previous prompt until the scheduler accepts this turn.
+        self._previous_prompt = (
+            self.prompt,
+            self.prompt_token_ids,
+            self.streaming_output_start,
+        )
         self.streaming_input = not update.final
         if update.prompt:
             self.prompt = (
@@ -285,6 +291,15 @@ class RequestState:
         self.is_prefilling = True
 
     def observe_prefill(self, output: EngineCoreOutput) -> None:
+        if self._previous_prompt is not None:
+            # The scheduler ends a dropped update with an empty LENGTH output.
+            if output.finish_reason == FinishReason.LENGTH and not output.new_token_ids:
+                self.prompt, self.prompt_token_ids, self.streaming_output_start = (
+                    self._previous_prompt
+                )
+                self.prompt_len = len(self.prompt_token_ids or ())
+            self._previous_prompt = None
+
         stats = output.prefill_stats
 
         # The prefill worker's count overrides decode cache hits
