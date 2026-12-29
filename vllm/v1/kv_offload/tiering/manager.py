@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from itertools import chain
+from itertools import chain, islice
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -1117,8 +1117,8 @@ class TieringOffloadingManager(OffloadingManager):
         probe: Callable[[int, Sequence[OffloadKey]], Sequence[LookupResult]],
         hit_result: LookupResult,
         sources: list[int | None] | None = None,
-    ) -> None:
-        """Probe only unresolved keys until each has its first eligible hit."""
+    ) -> list[int]:
+        """Record the first eligible hit per key and return unresolved indices."""
         for i, tier in enumerate(self.secondary_tiers):
             if i == exclude_tier_idx or not tier.access_mode.can_read:
                 continue
@@ -1138,9 +1138,10 @@ class TieringOffloadingManager(OffloadingManager):
                     if result is LookupResult.RETRY:
                         results[idx] = result
                     remaining.append(idx)
-            if not remaining:
-                break
             unresolved = remaining
+            if not unresolved:
+                break
+        return unresolved
 
     @override
     def commit_hits(
@@ -1614,10 +1615,11 @@ class TieringOffloadingManager(OffloadingManager):
             def probe(i: int, batch: Sequence[OffloadKey]) -> Sequence[LookupResult]:
                 return self.secondary_tiers[i].lookup(batch, req_context)
 
-            # A claim needs every result, but a failed commit releases the whole plan.
-            batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
-            for batch in batches:
-                self._lookup_secondary(
+            # Claims need all results. For a commit, probe the first miss alone
+            # and grow the batch only while every key can be served.
+            size = 1 if stop_on_miss else len(keys)
+            while batch := list(islice(misses, size)):
+                remaining = self._lookup_secondary(
                     keys,
                     req_context,
                     exclude_tier_idx,
@@ -1627,8 +1629,9 @@ class TieringOffloadingManager(OffloadingManager):
                     hit_result=LookupResult.HIT_PENDING,
                     sources=sources,
                 )
-                if stop_on_miss and sources[batch[0]] is None:
+                if remaining or not stop_on_miss:
                     break
+                size *= 2
         return zip(keys, results, sources, strict=True)
 
     def _flush_pending_promotions(
