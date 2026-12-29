@@ -564,9 +564,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ):
                 logger.warning(
                     "Secondary-tier KV is only valid for engines with the same "
-                    "parallel configuration; sharing it across TP sizes needs "
-                    "canonical_layout=true in kv_connector_extra_config, "
-                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                    "parallel configuration; sharing it across TP and DCP sizes "
+                    "needs canonical_layout=true in kv_connector_extra_config, "
+                    "parallelism-agnostic KV cache layers, and no PP or PCP."
                 )
 
         return self._manager
@@ -688,8 +688,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             raise RuntimeError(
                 "canonical_layout was requested but the KV cache layout "
                 "could not be certified for canonical offload (offload "
-                "workers must be exactly the TP group, and packed / "
-                "cross-layer KV layouts are not supported). Remove "
+                "workers must be exactly the TP group, and every layer "
+                "must map cleanly to a single contiguous byte span). Remove "
                 "canonical_layout from kv_connector_extra_config."
             )
         self.all_layers_portable = all(
