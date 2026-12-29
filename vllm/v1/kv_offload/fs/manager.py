@@ -3,11 +3,12 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Sequence
 
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     LoadStoreSpec,
     Locality,
     LookupResult,
@@ -75,45 +76,70 @@ class FSOffloadingManager(OffloadingManager):
     @override
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> LookupResult:
-        if key in self._index:
-            self._index.move_to_end(key)
-            return LookupResult.HIT
-        if key in self._storing:
-            return LookupResult.HIT_PENDING
-        found = self._fs_lookup.lookup(key, req_context)
-        if found is None:
-            return LookupResult.RETRY
-        if not found:
-            return LookupResult.MISS
-        self._remember(key)
-        return LookupResult.HIT
+    ) -> Sequence[LookupResult]:
+        results = [LookupResult.MISS] * len(keys)
+        unprobed: list[int] = []
+        for i, key in enumerate(keys):
+            if key in self._index:
+                results[i] = LookupResult.HIT
+            elif key in self._storing:
+                results[i] = LookupResult.HIT_PENDING
+            else:
+                unprobed.append(i)
+        if unprobed:
+            found = self._fs_lookup.lookup([keys[i] for i in unprobed], req_context)
+            assert len(found) == len(unprobed)
+            for i, hit in zip(unprobed, found):
+                if hit is None:
+                    results[i] = LookupResult.RETRY
+                elif hit:
+                    results[i] = LookupResult.HIT
+        # Touch indexed hits and insert disk hits in input order, so a mixed
+        # batch keeps its LRU order.
+        for key, result in zip(keys, results):
+            if result is not LookupResult.HIT:
+                continue
+            if key in self._index:
+                self._index.move_to_end(key)
+            else:
+                self._remember(key)
+        return results
 
     @override
     def commit_hits(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> CommittedHits | None:
         # Nothing to pin, and the bounded index may already have dropped a key
         # the lookup just found: trust the lookup, as a missing file fails the
         # load like any other read error.
         if not keys:
             return None
-        return dict.fromkeys(keys, CacheHitSource.DISK)
+        return CommittedHits(
+            dict.fromkeys(keys, CacheHitSource.DISK),
+            readable=not any(key in self._storing for key in keys),
+        )
 
     @override
     def prepare_load(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
     ) -> LoadStoreSpec:
         return FSLoadStoreSpec(list(keys))
 
     @override
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -158,16 +184,12 @@ class FSOffloadingManager(OffloadingManager):
                 )
                 if self._enable_events and transfer.success:
                     events.append(
-                        OffloadingEvent(
-                            keys=list(transfer.keys),
-                            medium=self.medium,
-                            removed=False,
+                        OffloadingEvent.stored(
+                            transfer.keys,
+                            transfer.positions,
+                            transfer.req_context,
+                            self.medium,
                             locality=self.locality,
-                            req_id=transfer.req_context.req_id,
-                            positions=[
-                                transfer.req_context.get_offload_key_position(key)
-                                for key in transfer.keys
-                            ],
                         )
                     )
             elif not transfer.success:

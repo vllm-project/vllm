@@ -152,9 +152,8 @@ def warn_if_flashinfer_kernels_missing() -> None:
     logger.warning_once(
         "FlashInfer's precompiled kernels are missing or do not match "
         "flashinfer-python %s (%s). FlashInfer then downloads and compiles "
-        "kernels at startup, which can take several minutes, or fails to import "
-        "mismatched ones. Run `vllm download-kernels` in this Python environment "
-        "to install them.",
+        "kernels at startup, which can take several minutes. Run "
+        "`vllm download-kernels` in this Python environment to install them.",
         flashinfer_version,
         ", ".join(
             f"{name} {version or 'not installed'}"

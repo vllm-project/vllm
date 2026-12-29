@@ -208,6 +208,7 @@ class WorkerBase:
         connector = getattr(self.model_runner, "aux_output_connector", None)
         if connector is not None:
             connector.begin_step(metadata)
+            connector.flush()
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(

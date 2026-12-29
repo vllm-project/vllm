@@ -106,9 +106,29 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._forget_drain(req_id)
 
     @override
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        # Core has already truncated computed tokens to the surviving prefix.
+        # Lower the cursor so the recomputed suffix can be offered again.
+        # Request-level policy still offers every chunk, including hits.
+        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
+            return
+        req_id = req_status.req.request_id
+        floor = [
+            req_status.req.num_computed_tokens // group_config.tokens_per_chunk
+            for group_config in self._config.kv_group_configs
+        ]
+        next_idxs = self._next_stored_chunk_idxs.get(req_id)
+        if next_idxs is None:
+            self._next_stored_chunk_idxs[req_id] = floor
+            return
+        for config_group_idx, chunk_floor in enumerate(floor):
+            next_idxs[config_group_idx] = min(next_idxs[config_group_idx], chunk_floor)
+
+    @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
-        self._next_stored_chunk_idxs.clear()
+        for next_idxs in self._next_stored_chunk_idxs.values():
+            next_idxs[:] = [0] * len(next_idxs)
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
@@ -134,29 +154,37 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         return min(next_idxs[config_group_idx], tail_start)
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
-        """The next chunk to offer in each group, created at 0."""
+        """The next chunk to offer in each group."""
         req_id = req_status.req.request_id
         next_idxs = self._next_stored_chunk_idxs.get(req_id)
         if next_idxs is None:
             next_idxs = [0] * len(req_status.group_states)
+            # The chunks this admission's own lookup confirmed are readable
+            # from the offload tiers need not be stored again. This also
+            # covers a sibling connector (e.g. the decode side of PD) loading
+            # the prefix into the GPU cache instead of this connector. Lookup
+            # starts after any GPU hit, so it cannot certify that local prefix.
+            if (
+                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
+                and req_status.num_locally_computed_tokens == 0
+                and req_status.num_offload_hit_tokens > 0
+            ):
+                # The hit boundary in chunks for this admission, as recorded by
+                # update_num_hit_chunks().
+                next_idxs = [
+                    group_state.num_hit_chunks
+                    for group_state in req_status.group_states
+                ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
 
+    @staticmethod
     def _advance_stored_idx(
-        self, req_status: RequestOffloadState, num_offloadable_tokens: int
+        next_idxs: list[int], group_store_ranges: Sequence[tuple[int, int]]
     ) -> None:
-        next_idxs = self._next_idxs(req_status)
-        for config_group_idx, (group_config, group_state) in enumerate(
-            zip(self._config.kv_group_configs, req_status.group_states)
-        ):
-            # max(): the finish-time clamp can lower num_offloadable_tokens, and
-            # the index must not move back past chunks already stored.
-            next_idxs[config_group_idx] = max(
-                next_idxs[config_group_idx],
-                req_status.storable_chunks(
-                    group_config, group_state, num_offloadable_tokens
-                ),
-            )
+        # The finish-time clamp can lower the end below the stored progress.
+        for i, (_, end) in enumerate(group_store_ranges):
+            next_idxs[i] = max(next_idxs[i], end)
 
     @override
     def build_store_jobs(
@@ -260,21 +288,27 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             req_status,
             next_idxs,
         )
+        if candidates is None:
+            # Only the drain path checks the done flag.
+            return _OfferResult(True)
+
         dropped = (
             self._dropped_pending_chunks(req_status, next_idxs, candidates)
             if drain
             else frozenset()
         )
-        num_offloadable_tokens = candidates.num_offloadable_tokens
         new_offload_keys = candidates.keys
         group_store_ranges = candidates.group_ranges
 
         if not new_offload_keys:
-            self._advance_stored_idx(req_status, num_offloadable_tokens)
+            self._advance_stored_idx(next_idxs, group_store_ranges)
             return _OfferResult(True, dropped)
 
         store_output = sink.prepare_store(
-            new_offload_keys, req_status.make_req_context(), drain=drain
+            new_offload_keys,
+            candidates.positions,
+            req_status.make_req_context(),
+            drain=drain,
         )
         if store_output is None:
             if not drain:
@@ -306,22 +340,18 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 "A key is both stored and retried"
             )
 
+        self._advance_stored_idx(next_idxs, group_store_ranges)
         if not store_output.keys_to_store:
-            for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
-                next_idxs[config_group_idx] = max(
-                    next_idxs[config_group_idx], num_chunks
-                )
             return _OfferResult(not store_output.keys_to_retry, dropped)
 
-        for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
-            next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
-
-        # Non-sliding-window blocks are watched only once the request finishes.
+        # Blocks that a running request cannot free are watched only once it
+        # finishes.
         add_store_job(
             self._config,
             self._events_tracker,
             req_status,
             new_offload_keys,
+            candidates.positions,
             candidates.key_chunks,
             store_output,
             sink,
@@ -334,12 +364,15 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         start_chunk_idxs: Sequence[int],
         candidates: StoreCandidates,
     ) -> frozenset[tuple[int, int]]:
-        """The dense-group chunks past the stored progress that hold a 0.
+        """The chunks past the stored progress that hold a 0.
 
-        A dense group's storable chunks are fully allocated, so a 0 there can
-        only come from the drain zeroing a chunk whose source block was
-        reused. Reading the block table rather than the offered keys keeps
-        this independent of how the candidates are filtered.
+        Groups that free running blocks are skipped: a 0 there can be a
+        reused gap block rather than a dropped store.
+        Any other group's storable chunks are fully allocated, so a 0 there
+        can only come from the drain zeroing a chunk whose source block was
+        reused.
+        Reading the block table rather than the offered keys keeps this
+        independent of how the candidates are filtered.
 
         Args:
             req_status: the request of the pass.
@@ -357,10 +390,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 candidates.group_ranges,
             )
         ):
-            if (
-                group_config.sliding_window_size_in_chunks is not None
-                or group_config.requires_cow_source
-            ):
+            if group_config.frees_running_blocks or group_config.requires_cow_source:
                 continue
             block_ids = group_state.block_ids
             for chunk_idx in range(start_chunk_idxs[config_group_idx], num_chunks):

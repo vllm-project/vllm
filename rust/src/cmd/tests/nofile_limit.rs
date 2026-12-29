@@ -5,10 +5,14 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::common::ReservedPort;
+
+mod common;
 
 struct ChildGuard(Child);
 
@@ -32,7 +36,7 @@ fn read_http_headers(stream: &mut TcpStream) -> std::io::Result<String> {
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
+            return Ok(String::from_utf8_lossy_owned(buf));
         }
     }
 }
@@ -102,9 +106,8 @@ fn render_raises_soft_nofile_above_1024_default() {
     )
     .expect("failed to write config.json");
 
-    let port_probe = TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral port");
-    let addr = port_probe.local_addr().expect("failed to inspect port");
-    drop(port_probe);
+    let port = ReservedPort::new().expect("failed to reserve a port");
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port.port));
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vllm-rs"));
     cmd.args([

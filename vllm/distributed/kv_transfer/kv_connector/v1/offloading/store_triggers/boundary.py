@@ -35,18 +35,14 @@ def collect_finished_decode_states(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
     block_ids: tuple[list[int], ...],
+    cached_block_ids: CachedBlockIds,
 ) -> list[tuple[int, int, int]]:
-    """Select recurrent block states at the last common-grid decode boundary."""
+    """Select the last decode states, using Core's cache after preemption."""
     request = req_status.req
-    if (
-        request.num_preemptions
-        or request.resumable
-        or request.status
-        not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        )
+    if request.resumable or request.status not in (
+        RequestStatus.FINISHED_STOPPED,
+        RequestStatus.FINISHED_LENGTH_CAPPED,
+        RequestStatus.FINISHED_REPETITION,
     ):
         return []
 
@@ -55,6 +51,12 @@ def collect_finished_decode_states(
     confirmed_tokens = max(
         0, request.num_computed_tokens - request.num_in_flight_tokens
     )
+    if request.num_preemptions:
+        # Core caches valid resume states before calling request_finished.
+        # Recomputed mid-block prefill inputs are not eligible sources.
+        return resolve_cached_decode_states(
+            config, req_status, cached_block_ids, confirmed_tokens
+        )
     boundary = _last_decode_boundary(config, req_status, confirmed_tokens)
     if boundary is None:
         return []
@@ -131,8 +133,10 @@ def build_aligned_boundary_store_jobs(
             ):
                 continue
 
-            key = req_status.register_boundary_key(group_idx, boundary)
-            store_output = sink.prepare_store([key], req_status.make_req_context())
+            key = req_status.boundary_key(group_idx, boundary)
+            store_output = sink.prepare_store(
+                [key], [boundary], req_status.make_req_context()
+            )
             if store_output is None or store_output.keys_to_retry:
                 # A boundary source is offered once, including a handoff the
                 # manager cannot place and a finished decode checkpoint.
@@ -150,7 +154,7 @@ def build_aligned_boundary_store_jobs(
             )
             sink.add_job(
                 req_id,
-                [key],
+                {key: boundary},
                 GPULoadStoreSpec(
                     [block_id],
                     group_sizes=group_sizes,

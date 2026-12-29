@@ -17,6 +17,9 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    parse_transfer_timeout_s,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     BatchTransferResult,
     MemoryRegion,
@@ -67,15 +70,7 @@ class TentTransferBackend(TransferBackend):
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
         overrides: Mapping[str, Any] | None = None,
     ) -> None:
-        if (
-            isinstance(transfer_timeout_s, bool)
-            or not math.isfinite(transfer_timeout_s)
-            or transfer_timeout_s < 0
-        ):
-            raise RuntimeError(
-                "The TENT transfer timeout must be a finite non-negative number."
-            )
-        self._timeout_s = float(transfer_timeout_s)
+        self._timeout_s = parse_transfer_timeout_s(transfer_timeout_s)
         self._timeout_ms = (
             math.ceil(self._timeout_s * 1000) if self._timeout_s > 0 else 0
         )

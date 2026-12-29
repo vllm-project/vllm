@@ -182,6 +182,15 @@ impl TryFrom<u32> for SleepLevel {
     }
 }
 
+/// One worker's answer to the `staging_status` worker method, a `(done,
+/// error)` pair: whether its last `stage_weights` has finished, and the
+/// `repr` of the error that failed it.
+#[derive(Debug, Deserialize_tuple)]
+pub struct StagingStatus {
+    pub done: bool,
+    pub error: Option<String>,
+}
+
 /// Utility call id as carried on the engine-core MessagePack wire.
 ///
 /// Python emits utility ids as MessagePack integers, including values that may
@@ -381,6 +390,8 @@ impl UtilityOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use rmpv::Value;
     use serde::Serialize;
 
@@ -488,14 +499,14 @@ mod tests {
         .into_typed_result::<bool>("is_sleeping")
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::UtilityCallFailed {
                 method,
                 call_id,
                 message
             } if method == "is_sleeping" && call_id == 9 && message == "boom"
-        ));
+        );
     }
 
     #[test]

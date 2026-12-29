@@ -7,18 +7,22 @@ from typing import TYPE_CHECKING
 from vllm.preload.transport import Seedable
 
 if TYPE_CHECKING:
-    from vllm.preload.daemon import WeightCacheDaemon
+    import torch
+
     from vllm.preload.transport import SeedTransport
 
 
+# TODO(Isotr0py, liusy58): Split CompileArtifactWarmupCache out of WarmupCache.
 class WarmupCache(Seedable):
-    """One daemon warmup cache and its cache-specific D2D semantics."""
+    """One warmup cache shared across peers (daemons or engines)."""
 
-    def adopt_before_load(
-        self, daemon: "WeightCacheDaemon", transport: "SeedTransport"
+    def pull_before_load(self, transport: "SeedTransport | None") -> None:
+        """Pull artifacts that must be in place before model loading."""
+
+    def pull_before_warmup(
+        self, transport: "SeedTransport | None", model: "torch.nn.Module"
     ) -> None:
-        pass
+        """Pull artifacts keyed on the loaded model before kernel warmup."""
 
-    def warmup(
-        self, daemon: "WeightCacheDaemon", transport: "SeedTransport"
-    ) -> None: ...
+    def push(self) -> None:
+        """Push warmed-up artifacts to shared stores."""

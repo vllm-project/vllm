@@ -182,6 +182,7 @@ class RayWorkerProc(WorkerProc):
             vllm_config.parallel_config.assigned_physical_gpu_ids = (
                 assigned_physical_gpu_ids
             )
+            vllm_config.parallel_config.assigned_visible_device_ids = None
 
         self._init_kwargs["distributed_init_method"] = distributed_init_method
         self.local_rank = local_rank
