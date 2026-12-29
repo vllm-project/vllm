@@ -1691,17 +1691,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
         if not num_hit_tokens:
             return num_hit_tokens
-        if not commit_readable_hits:
-            keys = self._keys_to_commit(
-                req_status, req_status.num_locally_computed_tokens + num_hit_tokens
-            ).keys
-            if keys and probe.readable_keys.issuperset(keys):
-                # A plan that became readable is not committed again, so its
-                # pins go at the end of the step.
-                req_status.committed_plan = None
-                return num_hit_tokens
+        batch = self._keys_to_commit(
+            req_status, req_status.num_locally_computed_tokens + num_hit_tokens
+        )
+        if (
+            not commit_readable_hits
+            and batch.keys
+            and probe.readable_keys.issuperset(batch.keys)
+        ):
+            # A plan that became readable is not committed again, so its
+            # pins go at the end of the step.
+            req_status.committed_plan = None
+            return num_hit_tokens
         return self._commit_load(
-            req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
+            req_status, num_hit_tokens, batch, max_num_new_tokens, probe, inputs
         )
 
     def _recommit_pending_plan(
@@ -1727,18 +1730,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
+        batch: KeyBatch,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
         inputs: LoadPlanInputs,
     ) -> int | None:
-        """Commit the keys the load will read.
+        """Commit `batch`, the keys the load will read.
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if the set cannot be committed. A refused set falls
         back to the largest load below it that commits.
         """
-        num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
-        keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
+        keys, positions = batch
         if not keys:
             # Nothing to read from offloaded memory; prefill instead.
             return 0
@@ -2228,6 +2231,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if req_status.committed_plan is None:
             # The hit was returned uncommitted. Commit it for its sources; the
             # load below takes over the pins.
+            self._report_request_keys(req_status)
             committed = self.manager.commit_hits(keys_to_load, positions, req_context)
             assert committed is not None
             req_status.load_sources = dict(committed.sources)

@@ -3244,6 +3244,8 @@ def test_uncommitted_hit_is_committed_when_its_load_is_scheduled():
         num_external_tokens=28,
     )
     commit_hits.assert_called_once()
+    calls = [name for name, _, _ in _as_mock(scheduler.manager).mock_calls]
+    assert calls.index("on_request_keys") < calls.index("commit_hits")
     assert scheduler.get_external_cache_hit_sources(request, 28) == {
         CacheHitSource.DISK: 28
     }
@@ -12510,11 +12512,9 @@ def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
     output = runner.scheduler.schedule()
 
     assert output.num_scheduled_tokens["0"] == prompt_chunks * block_size
-    # No load job means Core really refused the hit the lookup had committed.
+    # No load job means Core refused the hit, which the lookup left uncommitted.
     assert not output.kv_connector_metadata.load_jobs
-    assert list(commit_hits.call_args_list[0].args[0]) == list(
-        group_state.offload_keys[:2]
-    )
+    commit_hits.assert_not_called()
     store_jobs = output.kv_connector_metadata.store_jobs
     [job_id] = store_jobs
     assert store_jobs[job_id].dst_spec.offload_keys == list(group_state.offload_keys)
