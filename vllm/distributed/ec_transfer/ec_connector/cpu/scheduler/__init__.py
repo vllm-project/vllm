@@ -31,6 +31,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache imp
     EmbeddingCache,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    bypasses_encoder,
     get_encoder_output_width,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
@@ -66,6 +67,7 @@ class ECCPUScheduler:
     def __init__(
         self, vllm_config: "VllmConfig", *, enable_admission_reservations: bool = True
     ) -> None:
+        self._collect_stats = True
         self._stats = ECCPUConnectorStats()
         self._fallback_inputs: dict[str, set[str]] = {}
         self._vllm_config = vllm_config
@@ -76,6 +78,11 @@ class ECCPUScheduler:
         self._is_consumer: bool = ec_config.is_ec_consumer
 
         self._region = create_ec_shared_region(vllm_config)
+        # Ray kills workers without running their cleanup, so remove the file
+        # name now that every worker has mapped the region. Other executors keep
+        # it until shutdown: CRIU cannot dump a large file that has no name.
+        if vllm_config.parallel_config.use_ray:
+            self._region.unlink()
         # Block allocator + LRU eviction policy for the shared region.
         ec_events_config = vllm_config.ec_events_config
         self._cache = EmbeddingCache(
@@ -184,8 +191,19 @@ class ECCPUScheduler:
                 self.shutdown()
                 raise
 
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        if self._collect_stats == collect_stats:
+            return
+        self._collect_stats = collect_stats
+        if not collect_stats:
+            self._stats.reset()
+
+    def _record_counter(self, name: str, value: int | float = 1) -> None:
+        if self._collect_stats:
+            self._stats.increase_counter(name, value)
+
     def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
-        if self._stats.is_empty():
+        if not self._collect_stats or self._stats.is_empty():
             return None
         stats, self._stats = self._stats, ECCPUConnectorStats()
         return stats
@@ -194,7 +212,7 @@ class ECCPUScheduler:
         pending = self._fallback_inputs.setdefault(request.request_id, set())
         if mm_hash not in pending:
             pending.add(mm_hash)
-            self._stats.increase_counter(ECCPUMetricName.LOCAL_FALLBACKS)
+            self._record_counter(ECCPUMetricName.LOCAL_FALLBACKS)
 
     def _create_data_transport(self, engine_id: str) -> "DataTransport":
         """Build the P2P data plane named by `ec_transport` (default nixl)."""
@@ -848,7 +866,7 @@ class ECCPUScheduler:
             raise
         except Exception as error:
             # Failed starts never reach the session results poll.
-            self._stats.increase_counter(ECCPUMetricName.REMOTE_FAILURES)
+            self._record_counter(ECCPUMetricName.REMOTE_FAILURES)
             logger.exception(
                 "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
             )
@@ -960,7 +978,7 @@ class ECCPUScheduler:
             )
             return True
         if request.request_id not in self._unrecoverable:
-            self._stats.increase_counter(ECCPUMetricName.UNAVAILABLE_REQUESTS)
+            self._record_counter(ECCPUMetricName.UNAVAILABLE_REQUESTS)
         self._unrecoverable.add(request.request_id)
         logger.error(
             "EC consumer: request %s needs remote encoding mm_hash=%s but %s. "
@@ -1065,7 +1083,7 @@ class ECCPUScheduler:
             (ECCPUMetricName.REMOTE_RETRIES, len(r.retryable)),
         ):
             if total:
-                self._stats.increase_counter(metric, total)
+                self._record_counter(metric, total)
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
             self._in_flight_readers.pop(mm_hash, None)
@@ -1157,8 +1175,7 @@ class ECCPUScheduler:
         return (size_bytes + block_size - 1) // block_size
 
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
-        # Prompt embeddings bypass the encoder and have no encoder output width.
-        if feature.modality == "prompt_embeds":
+        if bypasses_encoder(self._vllm_config, feature.modality):
             return
 
         mm_hash = feature.identifier
@@ -1199,7 +1216,7 @@ class ECCPUScheduler:
             # Passthrough embeddings use the same scheduling path as media.
             feature = request.mm_features[index]
             if not feature.data or f"{feature.modality}_embeds" not in feature.data:
-                self._stats.increase_counter(ECCPUMetricName.LOCAL_RECOMPUTES)
+                self._record_counter(ECCPUMetricName.LOCAL_RECOMPUTES)
         self._prepare_save(request.mm_features[index])
 
     def reserve_load(self, request: "Request", index: int) -> None:
@@ -1253,7 +1270,7 @@ class ECCPUScheduler:
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
-        meta = ECCPUConnectorMetadata()
+        meta = ECCPUConnectorMetadata(collect_stats=self._collect_stats)
         if self._is_producer:
             # CPU loads are already pinned, so republishing can only evict
             # entries that aren't needed by those loads.
