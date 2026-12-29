@@ -5803,16 +5803,79 @@ def test_counterfactual_monotonicity_periodic_b1_guard_bank_cold_and_dp_reset():
         assert len(seen_disp) == 1
         assert seen_disp[0].tolist() == [False, False, True, True]
 
-        # 6. on_dp_reconfigured clears observed masks so stale slots aren't fresh.
+        # 6. on_dp_reconfigured clears observed masks AND all 4 EMA seqs so
+        #    post-resize snapshots (starting at seq=1) fold cleanly, ambiguous
+        #    bank_obs_counts=None credits neither bank, unrefitted hold step is
+        #    tagged when probe grading is skipped, and normalized M1 round-trips
+        #    [0.4, 0.2] cleanly without collapsing col 1 to 0.
+        low_in = np.array([[0.4, 0.2], [0.4, 0.15]], dtype=np.float32)
+        u_hi = np.array([0.0, 0.5, 0.3], dtype=np.float64)
+        low_t = estimate_counterfactual_survival(
+            low_in, 3, to_tree=True, d0=0.0, beta=u_hi, overlap_width=2
+        )
+        low_rt = estimate_counterfactual_survival(
+            low_t, 2, to_tree=False, d0=0.0, beta=u_hi, overlap_width=2
+        )
+        assert np.allclose(low_rt, low_in, atol=1e-5)
+
+        mgr._tree_graded_banks = [False, False]
+        mgr.record_mode_graded(VerifyLayout.TREE, bank_obs_counts=None)
+        assert mgr._tree_graded_banks == [False, False]
+
+        # Probe hold step without grading stays tagged as unrefitted.
+        mgr._probe_awaiting_refit_mode = ProposalMode.CHAIN
+        mgr._unrefitted_probe_rounds.clear()
+        mgr._draft_step_seq = 50
+        dummy_batch = SimpleNamespace(idx_mapping_np=np.array([0], dtype=np.intp))
+        mgr.record_confidences = lambda *a, **kw: None  # type: ignore[method-assign]
+        mgr.record_proposal_step(
+            dummy_batch,
+            7,
+            confidence_probs=torch.zeros((1, 7)),
+            proposal_mode=ProposalMode.CHAIN,
+            producer_round=100,
+        )
+        assert 51 in mgr._unrefitted_probe_rounds
+        # Hold step with grading skipped -> round 52 is STILL tagged unrefitted!
+        mgr.record_proposal_step(
+            dummy_batch,
+            7,
+            confidence_probs=torch.zeros((1, 7)),
+            proposal_mode=ProposalMode.CHAIN,
+            producer_round=101,
+        )
+        assert 52 in mgr._unrefitted_probe_rounds
+        # Once probe verify grades CHAIN, next draft is NOT tagged unrefitted.
+        mgr.record_mode_graded(
+            VerifyLayout.ORDINARY_CHAIN, bank_obs_counts=(1, 0), is_probe_verify=True
+        )
+        assert mgr._probe_awaiting_refit_mode is None
+        mgr.record_proposal_step(
+            dummy_batch,
+            7,
+            confidence_probs=torch.zeros((1, 7)),
+            proposal_mode=ProposalMode.CHAIN,
+            producer_round=102,
+        )
+        assert 53 not in mgr._unrefitted_probe_rounds
+
         mgr._gpu_confidence_observed[0] = True
         mgr._stale_observed[0][0] = True
         mgr._chain_ring.gpu_observed[0] = True
         mgr._chain_ring.stale_observed[0][0] = True
+        mgr._mean_survival_ema_seq = 50
+        mgr._mean_survival_ema_stoch_seq = 50
+        mgr._chain_mean_survival_ema_seq = 50
+        mgr._chain_mean_survival_ema_stoch_seq = 50
         mgr.on_dp_reconfigured(2)
         assert not bool(mgr._gpu_confidence_observed.any())
         assert not bool(mgr._stale_observed[0].any())
         assert not bool(mgr._chain_ring.gpu_observed.any())
         assert not bool(mgr._chain_ring.stale_observed[0].any())
+        assert mgr._mean_survival_ema_seq == 0
+        assert mgr._mean_survival_ema_stoch_seq == 0
+        assert mgr._chain_mean_survival_ema_seq == 0
+        assert mgr._chain_mean_survival_ema_stoch_seq == 0
         assert estimate_counterfactual_survival(
             c92, 15, to_tree=True, d0=0.0, beta=np.zeros(15)
         ).shape == (1, 15)

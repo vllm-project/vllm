@@ -3344,7 +3344,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             if self.adaptive_verification is not None and num_tree_eligible > 0:
                 self.adaptive_verification.record_mode_graded(
-                    VerifyLayout.TREE, bank_obs_counts=tree_bank_obs
+                    VerifyLayout.TREE,
+                    bank_obs_counts=tree_bank_obs,
+                    is_probe_verify=is_probe_v,
                 )
         elif (
             verification_plan is not None
@@ -3367,7 +3369,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             if self.adaptive_verification is not None and num_chain_eligible > 0:
                 self.adaptive_verification.record_mode_graded(
-                    VerifyLayout.ORDINARY_CHAIN, bank_obs_counts=chain_bank_obs
+                    VerifyLayout.ORDINARY_CHAIN,
+                    bank_obs_counts=chain_bank_obs,
+                    is_probe_verify=verification_plan.is_probe_verify,
                 )
 
         if self.pp_handler is not None:

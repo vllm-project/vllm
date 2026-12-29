@@ -6842,9 +6842,13 @@ def test_mla_sliding_window_guard_ring_isolation_cleanup_and_inkling2():
     from vllm.v1.core.single_type_kv_cache_manager import (
         CircularBufferManager,
         FullAttentionManager,
+        SlidingWindowManager,
     )
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
     from vllm.v1.worker.gpu.spec_decode.cost_surface import extract_ctx_windows
     from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
         build_dummy_mamba_slot_plan,
@@ -6863,7 +6867,34 @@ def test_mla_sliding_window_guard_ring_isolation_cleanup_and_inkling2():
         [mla_group],
         {"mla.0": SimpleNamespace(impl=SimpleNamespace())},
     )
-    assert len(target_w) == 1 and target_w[0][1] is None and draft_w == ()
+    assert target_w == () and draft_w == ()
+    swa_group = KVCacheGroup.from_layers(
+        {"swa.0": SlidingWindowManager.layer_config(attn_spec, sliding_window=4096)}
+    )
+    mixed_w, mixed_dw = extract_ctx_windows(
+        [mla_group, swa_group],
+        {
+            "mla.0": SimpleNamespace(impl=SimpleNamespace()),
+            "swa.0": SimpleNamespace(impl=SimpleNamespace(sliding_window=(4096, 0))),
+        },
+    )
+    assert len(mixed_w) == 2 and mixed_w[0][1] == 4096 and mixed_w[1][1] is None
+    assert mixed_dw == ()
+
+    mgr_tight = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr_tight._init_runtime_state(is_tp_rank_0=True, is_tree_mode=False)
+    mgr_tight.num_speculative_steps = 8
+    mgr_tight.num_bonus_tokens = 1
+    mgr_tight.supports_chain_mode = False
+    mgr_tight.req_states = SimpleNamespace(
+        max_num_reqs=4, max_num_batched_tokens=64, max_model_len=8
+    )
+    tight_batches = list(
+        mgr_tight.batches_to_profile(
+            [1, 2, 4, 8, 16, 32], max_probe_reqs=2, max_model_len=8
+        )
+    )
+    assert tight_batches and {b["num_reqs"] for b in tight_batches}.issuperset({1, 2})
 
     ring_spec = AttentionSpec(
         block_size=8, num_kv_heads=1, head_size=64, head_size_v=0, dtype=torch.float32
