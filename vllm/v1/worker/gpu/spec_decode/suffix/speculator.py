@@ -106,17 +106,16 @@ def _suffix_local_scan_kernel(
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
     t = 0
-    # Early-exit every 4 tokens once all lanes mismatch.
     while (t < MAX_DEPTH) and (tl.max(active.to(tl.int32), axis=0) != 0):
-        for u in tl.static_range(4):
-            tail_pos = seq_len - 1 - t - u
-            tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
-            src_pos = pos - 1 - t - u
-            ok = active & (src_pos >= 0) & (tail_pos >= 0) & (t + u < MAX_DEPTH)
-            tok = tl.load(row + src_pos, mask=ok, other=-1)
-            active = ok & (tok == tail_tok)
-            match_len += active.to(tl.int64)
-        t += 4
+        # Request token t back from its end (newest first).
+        tail_pos = seq_len - 1 - t
+        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+        src_pos = pos - 1 - t
+        ok = active & (src_pos >= 0) & (tail_pos >= 0)
+        tok = tl.load(row + src_pos, mask=ok, other=-1)
+        active = ok & (tok == tail_tok)
+        match_len += active.to(tl.int64)
+        t += 1
 
     score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
     tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
@@ -284,7 +283,7 @@ def _suffix_finalize_kernel(
     DEPTH_PO2: tl.constexpr,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
-    REDUCE_BLOCK: tl.constexpr,
+    NB_PO2: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
@@ -294,12 +293,11 @@ def _suffix_finalize_kernel(
     row = token_ids_ptr + req * token_ids_stride
 
     # Best match in the request's own history.
-    nb = tl.arange(0, REDUCE_BLOCK).to(tl.int64)
-    l_score = tl.zeros((), tl.int64)
-    base = scratch_ptr + b * scratch_stride
-    for off in range(0, num_blocks, REDUCE_BLOCK):
-        scores = tl.load(base + off + nb, mask=off + nb < num_blocks, other=0)
-        l_score = tl.maximum(l_score, tl.max(scores, axis=0))
+    nb = tl.arange(0, NB_PO2).to(tl.int64)
+    l_score = tl.max(
+        tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0),
+        axis=0,
+    )
     l_len = l_score // Lp1
     l_pos = l_score - l_len * Lp1
 
@@ -531,7 +529,6 @@ class SuffixSpeculator(BaseSpeculator):
         else:
             self.block_l = max(16, triton.next_power_of_2(max(L, 1)))
         self.n_blocks = triton.cdiv(L, self.block_l)
-        self.reduce_block = min(256, max(16, triton.next_power_of_2(self.n_blocks)))
         self.scratch = torch.zeros(
             (self.max_num_reqs, self.n_blocks), dtype=torch.int64, device=device
         )
@@ -782,7 +779,7 @@ class SuffixSpeculator(BaseSpeculator):
             DEPTH_PO2=triton.next_power_of_2(self.max_depth),
             K=self.num_speculative_steps,
             K_PO2=k_po2,
-            REDUCE_BLOCK=self.reduce_block,
+            NB_PO2=max(1, triton.next_power_of_2(self.n_blocks)),
             num_warps=4,
         )
         return self.drafts[:num_reqs]
