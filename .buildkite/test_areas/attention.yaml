@@ -136,9 +136,11 @@ steps:
     - tests/v1/attention
     - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
     - csrc/attention/dcp_utils/
+    - vllm/utils/cute_dsl_aot_cache.py
+    - tests/utils_/test_cute_dsl_aot_cache.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/attention
+    - pytest -v -s tests/v1/attention tests/utils_/test_cute_dsl_aot_cache.py
     - >-
       pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py
       -k 'test_cutedsl_a2a_bit_exact_vs_cuda_op or test_cutedsl_a2a_empty_shards_get_zero_weight'
