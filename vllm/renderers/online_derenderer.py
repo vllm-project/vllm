@@ -285,7 +285,7 @@ class OnlineDerenderer:
 
         chat_params = (
             self.online_renderer.parser_chat_params(chat_request)
-            if has_parser and chat_request is not None
+            if chat_request is not None
             else None
         )
         role = self.online_renderer.get_chat_response_role(

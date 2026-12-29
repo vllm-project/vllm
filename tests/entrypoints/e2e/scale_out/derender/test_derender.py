@@ -430,6 +430,23 @@ async def test_derender_chat_metrics_passthrough(client):
 
 
 @pytest.mark.asyncio
+async def test_derender_chat_validates_flags_with_empty_messages(client):
+    response = await client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "generate_response": _make_generate_response([42]),
+            "chat_request": {
+                "messages": [],
+                "add_generation_prompt": True,
+                "chat_template_kwargs": {"continue_final_message": True},
+            },
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "Cannot set both" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_derender_chat_empty_token_ids(client):
     """Empty token_ids list returns 400."""
     response = await client.post(
