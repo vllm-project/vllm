@@ -265,7 +265,9 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager.prepare_load = lambda keys, positions, req_context: (
             MockLoadStoreSpec(keys)
         )
-        self.manager.lookup.return_value = LookupResult.MISS
+        self.manager.lookup.side_effect = lambda keys, req_context, **_: (
+            [LookupResult.MISS] * len(keys)
+        )
         self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False
@@ -630,12 +632,11 @@ class RequestRunner:
                 self.completed_loads.append(transfer_summary)
 
     def _update_gpu_blocks(self):
-        for group_idx, manager in enumerate(
-            self.scheduler.kv_cache_manager.coordinator.single_type_managers
-        ):
-            for blocks in manager.req_to_blocks.values():
-                for block_idx, block in enumerate(blocks):
-                    self.gpu_blocks[block.block_id] = GPUBlock(group_idx, block_idx)
+        manager = self.scheduler.kv_cache_manager
+        for request_id in self.scheduler.requests:
+            for group_idx, ids in enumerate(manager.get_block_ids(request_id)):
+                for block_idx, block_id in enumerate(ids):
+                    self.gpu_blocks[block_id] = GPUBlock(group_idx, block_idx)
 
     def _run(
         self,

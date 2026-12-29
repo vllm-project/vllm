@@ -131,17 +131,10 @@ class _FakeWorker(moriio_connector.MoRIIOConnectorWorker):  # type: ignore[name-
             setattr(self, k, v)
 
 
-class _FakeBlocks:
-    def __init__(self, all_groups):
-        self._all_groups = all_groups
-
-    def get_block_ids(self):
-        return self._all_groups
-
-    @property
-    def blocks(self):
-        # Blocks with no prefix-cache hit.
-        return tuple([KVCacheBlock(i) for i in group] for group in self._all_groups)
+def _make_blocks(all_groups):
+    return KVCacheBlocks(
+        tuple([KVCacheBlock(i) for i in group] for group in all_groups)
+    )
 
 
 def _slot_strided(num_slots, per_slot_shape, slot_stride, dtype=torch.bfloat16):
@@ -259,6 +252,7 @@ def _gate_vllm_config(
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
             decode_context_parallel_size=dcp_size,
+            decode_context_parallel_group_sizes={},
             data_parallel_rank=0,
             data_parallel_size_local=1,
             data_parallel_size=1,
@@ -365,7 +359,8 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
                     KVCacheBlocks(
                         tuple([KVCacheBlock(i) for i in group] for group in block_ids)
                     ),
-                    computed,
+                    # READ imports N - 1 tokens; D computes the last one.
+                    prompt - 1 if read_mode else computed,
                 )
                 assert connector.connector_scheduler is not None
                 if read_mode:
@@ -393,7 +388,13 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
             ],
         ]
     else:
-        assert results == [expected, expected]
+        # D reads only the full-attention pages holding the N - 1 prompt tokens.
+        attn_pages = cdiv(prompt - 1, 16 * dcp_size)
+        # A 1-token prompt imports nothing: one empty list per group.
+        local = [[], [], []]
+        if prompt > 1:
+            local = [expected[0], [90, 91][:attn_pages], [50]]
+        assert results == [expected, local]
     assert config.transfer_group_ids == (0, 1, 2)
 
 
@@ -583,10 +584,76 @@ def test_handshake_window_reach_mismatch(
         block_size=16,
         world_size=1,
     )
-    worker._non_mla_dcp_layer = lambda: None
-    worker._whole_block_dcp_layer = lambda _size: None
+    worker._non_mla_dcp_layer = lambda _meta: None
+    worker._whole_block_dcp_layer = lambda _size, _meta: None
     expected = (
         pytest.raises(moriio_common.HandshakeRefusedError, match="reach")
+        if refused
+        else pytest.raises(_Validated)
+    )
+    with expected:
+        worker._moriio_handshake("peer", 6001, 1, "peer", remote_tp_rank=0)
+
+
+@pytest.mark.parametrize(
+    ("pipeline_stage", "peer_attn", "peer_mamba", "refused"),
+    [
+        (True, True, True, False),
+        (True, False, True, True),
+        (True, True, False, True),
+        (False, False, False, False),
+    ],
+)
+def test_handshake_refuses_a_peer_without_strides(
+    pipeline_stage, peer_attn, peer_mamba, refused, monkeypatch
+):
+    """A pipeline stage under a block-outermost layout addresses the peer by
+    its advertised strides; a peer on an older vLLM is refused at the
+    handshake, so the decode is told instead of waiting for KV."""
+    peer = moriio_common.MoRIIOAgentMetadata(
+        engine_id="peer",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=1,
+        block_len=1,
+        attn_backend_name="x",
+        attention_block_strides={"attn": 8192} if peer_attn else {},
+        mamba_state_layouts={"kda": [512, 512, 64, 24]} if peer_mamba else {},
+    )
+
+    @contextlib.contextmanager
+    def handshake_socket(_socket_type, _path):
+        frame = [b"", msgspec.msgpack.encode(peer)]
+        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
+
+    class _Validated(Exception):
+        pass
+
+    def register_remote_engine(_metadata):
+        raise _Validated
+
+    monkeypatch.setattr(moriio_connector, "zmq_ctx", handshake_socket)
+    monkeypatch.setattr(moriio_connector, "validate_peer_dcp_layout", Mock())
+    worker = _FakeWorker(
+        mode=MoRIIOMode.WRITE,
+        _has_mamba=True,
+        sliding_window_reaches=[],
+        moriio_wrapper=SimpleNamespace(register_remote_engine=register_remote_engine),
+        dcp_size=1,
+        cp_kv_cache_interleave_size=1,
+        is_producer=True,
+        block_size=16,
+        world_size=1,
+        _block_stride_differs_from_peer=pipeline_stage,
+        attention_block_strides={"attn": 4096, "draft": 4096},
+        mamba_state_layouts={"kda": None},
+        # The peer reports only the layers it holds; "draft" is not written.
+        _transfer_layer_names={"attn", "kda"},
+    )
+    worker._non_mla_dcp_layer = lambda _meta: None
+    worker._whole_block_dcp_layer = lambda _size, _meta: None
+    expected = (
+        pytest.raises(moriio_common.HandshakeRefusedError, match="older vLLM")
         if refused
         else pytest.raises(_Validated)
     )
@@ -786,6 +853,7 @@ def test_scheduler_accepts_glm5_next_groups_with_mtp():
     assert "layers.6.tail" in groups[2].layer_names
     assert scheduler._attn_group_ids == [1, 2]
     assert scheduler._mamba_group_ids == [0]
+    assert scheduler._attn_read_block_sizes == [1024, None]
     assert scheduler.blocks_per_sw == [0, 0, 0]
     assert scheduler._num_ssm_scratch_blocks == 1
     # 1 recomputed token + 1 padded spec row + 1 drafter lookahead slot.
@@ -793,8 +861,8 @@ def test_scheduler_accepts_glm5_next_groups_with_mtp():
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("external_tokens", [0, 1500])
-def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
+@pytest.mark.parametrize("external_tokens,cached_pages", [(0, 2), (476, 1), (1500, 0)])
+def test_glm5_next_mtp_read_pairs_every_group(external_tokens, cached_pages):
     """P payload -> D alignment -> zeroing filter across all transfer groups."""
     producer = _glm5_next_mtp_scheduler("kv_producer")
     p_request = SimpleNamespace(
@@ -811,18 +879,19 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
     assert p_params["remote_block_ids"] == [[10, 11], [50], [90]]
 
     consumer = _glm5_next_mtp_scheduler()
-    d_request = _make_read_request(p_params["remote_block_ids"])
+    d_request = _make_read_request(p_params["remote_block_ids"], 1501)
     # The decode's MLA group holds one extra local block for the spec tail.
-    d_blocks = _FakeBlocks(([200, 201], [100, 101, 102], [300]))
+    d_blocks = _make_blocks(([200, 201], [100, 101, 102], [300]))
     consumer.update_state_after_alloc(
         d_request, d_blocks, num_external_tokens=external_tokens
     )
 
     local = consumer._reqs_need_recv["req"][1]
     if external_tokens:
-        assert local == [[100, 101], [300], [200]]
+        # Locally cached MLA pages are skipped; the tail ring is always read.
+        assert local == [[100, 101][cached_pages:], [300], [200]]
         assert consumer._req_kv_params["req"]["remote_block_ids"] == [
-            [10, 11],
+            [10, 11][cached_pages:],
             [50],
             [90],
         ]
@@ -832,7 +901,9 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
     output = SchedulerOutput.make_empty()
     output.new_block_ids_to_zero = [100, 101, 102, 300]
     consumer.build_connector_meta(output)
-    expected_zero = [102] if external_tokens else [100, 101, 102, 300]
+    expected_zero = (
+        [100, 101][:cached_pages] + [102] if external_tokens else [100, 101, 102, 300]
+    )
     assert output.new_block_ids_to_zero == expected_zero
 
 
@@ -1037,6 +1108,11 @@ def test_scheduler_accepts_dspark_with_multi_layer_full_attention(
         dcp_world_size=dcp_size,
     )
     imported_tokens = manager.block_size
+    assert scheduler._attn_read_block_sizes == [manager.block_size]
+    request = _make_read_request([[10, 11], [90]], 2 * manager.block_size + 1)
+    assert scheduler._select_read_attention(
+        request, manager.block_size, [100, 101, 102], [10, 11], manager.block_size
+    ) == ([101], [11])
     target_tokens = 1 + vllm_config.num_speculative_tokens
     manager.allocate_new_blocks(
         "decode",
@@ -1052,6 +1128,30 @@ def test_scheduler_accepts_dspark_with_multi_layer_full_attention(
         scheduler._align_read_blocks(
             local + [99], remote, scheduler._max_decode_tail_blocks
         )
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("draft_block_size,expected", [(4, [4, 4]), (8, [None, None])])
+def test_read_selects_pages_only_with_one_attention_lookup(draft_block_size, expected):
+    # A drafter group looked up separately (e.g. EAGLE) can hit a page shorter.
+    def full(name, block_size):
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+        return _attn_group(specs={name: spec})
+
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            _mamba_group(),
+            full("target", 4),
+            full("draft", draft_block_size),
+        ]
+    )
+    config.transfer_groups = tuple(config.kv_cache_groups)
+    scheduler = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(block_size=4), "engine", config
+    )
+    assert scheduler._attn_read_block_sizes == expected
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -1108,7 +1208,7 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
     )
     req.request_id = "req"
     sched.update_state_after_alloc(
-        req, _FakeBlocks(([10, 11, 12], [1, 2, 3])), external_tokens
+        req, _make_blocks(([10, 11, 12], [1, 2, 3])), external_tokens
     )
     if external_tokens:
         sched.send_notify_block.assert_called_once_with(
@@ -1138,20 +1238,12 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
         (0, KVLoadRange(16, 20), [10, 11], 1),
     ],
 )
+@pytest.mark.usefixtures("restore_moriio_role")
 def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
     num_cached, load, notified, num_skip_blocks
 ):
-    sched = _FakeScheduler(
-        mode=MoRIIOMode.WRITE,
-        is_producer=False,
-        _write_recvs_in_flight={},
-        _has_mamba=False,
-        block_size=16,
-        tp_size=1,
-        _is_kv_master=True,
-        request_id_to_transfer_id={},
-        transfer_id_to_request_id={},
-    )
+    connector = _range_connector([_attn_group()])
+    sched = connector.connector_scheduler
     sched.send_notify_block = Mock()
     req = _mk_request(
         list(range(40)),
@@ -1169,8 +1261,6 @@ def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
 
     blocks = KVCacheBlocks((table,))
     if isinstance(load, KVLoadRange):
-        connector = _range_connector([_group(FullAttentionManager)])
-        connector.connector_scheduler = sched
         assert connector.supports_load_range
         connector.update_state_after_alloc_for_range(req, blocks, load)
     else:
@@ -1526,13 +1616,18 @@ def _make_read_scheduler():
         _req_kv_params={},
         _write_recvs_in_flight={},
         _max_decode_tail_blocks=1,
+        _attn_read_block_sizes=[128],
     )
 
 
-def _make_read_request(remote_block_ids, num_prompt_tokens=2):
+def _make_read_request(remote_block_ids, num_prompt_tokens=None):
     return SimpleNamespace(
         request_id="req",
-        num_prompt_tokens=num_prompt_tokens,
+        num_prompt_tokens=(
+            len(remote_block_ids[0]) * 128 + 1
+            if num_prompt_tokens is None
+            else num_prompt_tokens
+        ),
         kv_transfer_params={
             "do_remote_prefill": True,
             "transfer_id": "tx",
@@ -1585,7 +1680,7 @@ def test_update_state_drops_decode_recompute_tail_block(
     sched._has_mamba = has_mamba
     remote_blocks = [[10, 11], [91]] if has_mamba else [[10, 11]]
     request = _make_read_request(remote_blocks)
-    blocks = _FakeBlocks(
+    blocks = _make_blocks(
         all_groups=([100, 101, 102], [200, 201, 202])
         if has_mamba
         else ([100, 101, 102],),
@@ -1648,7 +1743,7 @@ def test_read_meta_orders_reads_after_stream_work(
         local_blocks = ([100, 101, 102],)
     scheduler.update_state_after_alloc(
         _make_read_request(remote_blocks),
-        _FakeBlocks(local_blocks),
+        _make_blocks(local_blocks),
         num_external_tokens=num_external_tokens,
     )
     output = SchedulerOutput.make_empty()
@@ -1678,11 +1773,11 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
 ):
     assert _mamba_spec().block_size == 16
     scheduler = _glm5_next_mtp_scheduler(enable_prefix_caching=prefix_caching)
-    request = _make_read_request([[10, 11], [50], [90]])
+    request = _make_read_request([[10, 11], [50], [90]], num_computed_tokens + 1)
     request.num_computed_tokens = num_computed_tokens
     scheduler.update_state_after_alloc(
         request,
-        _FakeBlocks(([200, 201], [100, 101, 102], [300])),
+        _make_blocks(([200, 201], [100, 101, 102], [300])),
         num_external_tokens=num_computed_tokens,
     )
     output = SchedulerOutput.make_empty()
@@ -1698,7 +1793,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
 def _mixed_precision_read_step(scheduler, local_block_ids):
     scheduler.update_state_after_alloc(
         _make_read_request([[10, 11]]),
-        _FakeBlocks((local_block_ids,)),
+        _make_blocks((local_block_ids,)),
         num_external_tokens=127,
     )
     step = SchedulerOutput.make_empty()
@@ -1768,17 +1863,51 @@ def test_failed_read_destination_reused_by_a_read_is_not_zeroed():
     assert next_meta.unzeroed_read_block_ids == {100, 300}
 
 
-def test_update_state_pairs_shorter_local_blocks_with_remote_suffix():
+@pytest.mark.parametrize("local,remote", [([100], [10, 11]), ([100, 101], [10])])
+def test_update_state_rejects_incomplete_attention_tables(local, remote):
+    # Admission supplies complete tables, not an unhashed receive suffix.
     sched = _make_read_scheduler()
-    request = _make_read_request([[10, 11, 12], [92]])
-    blocks = _FakeBlocks(
-        all_groups=([102], [202]),
+    request = _make_read_request([remote, [92]], num_prompt_tokens=257)
+    with pytest.raises(moriio_common.MoRIIOError, match="do not cover"):
+        sched.update_state_after_alloc(
+            request, _make_blocks((local, [202])), num_external_tokens=128
+        )
+
+
+@pytest.mark.parametrize("local_tokens", [0, 64, 128, 192, 256])
+def test_update_state_selects_missing_attention_pages(local_tokens):
+    sched = _make_read_scheduler()
+    request = _make_read_request([[10, 11], [90]], num_prompt_tokens=257)
+    blocks = _make_blocks(([100, 101, 102], [200]))
+    external, asynchronous = sched.get_num_new_matched_tokens(request, local_tokens)
+    assert (external, asynchronous) == (256 - local_tokens, False)
+    sched.update_state_after_alloc(request, blocks, external)
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [100, 101, 102, 999]
+    meta = sched.build_connector_meta(output).reqs_to_recv["req"]
+    expected = [100, 101][local_tokens // 128 :]
+    if external:
+        assert meta.local_block_ids == [expected, [200]]
+        assert meta.remote_block_ids == [[10, 11][local_tokens // 128 :], [90]]
+    else:
+        # A full local hit reads nothing; the empty lists only release P.
+        assert meta.local_block_ids == [[], []]
+    assert output.new_block_ids_to_zero == [
+        block for block in [100, 101, 102, 999] if block not in expected
+    ]
+
+
+@pytest.mark.parametrize("external", [128, 256])
+def test_update_state_uses_final_external_token_count(external):
+    sched = _make_read_scheduler()
+    request = _make_read_request([[10, 11], [90]], num_prompt_tokens=257)
+    assert sched.get_num_new_matched_tokens(request, 128) == (128, False)
+    sched.update_state_after_alloc(
+        request, _make_blocks(([100, 101, 102], [200])), external
     )
-
-    sched.update_state_after_alloc(request, blocks, num_external_tokens=64)
-
-    assert sched._reqs_need_recv["req"][1] == [[102], [202]]
-    assert sched._req_kv_params["req"]["remote_block_ids"] == [[12], [92]]
+    assert sched._reqs_need_recv["req"][1][0] == (
+        [101] if external == 128 else [100, 101]
+    )
 
 
 def test_update_state_pairs_trimmed_mamba_state_with_remote_state():
@@ -1789,7 +1918,7 @@ def test_update_state_pairs_trimmed_mamba_state_with_remote_state():
     sched._max_decode_tail_blocks = 2
     request = _make_read_request([[10, 11], [90]])
     # Mamba group: [null, running state, scratch, scratch].
-    blocks = _FakeBlocks(all_groups=([100, 101, 102, 103], [200, 201, 202, 203]))
+    blocks = _make_blocks(all_groups=([100, 101, 102, 103], [200, 201, 202, 203]))
 
     sched.update_state_after_alloc(request, blocks, num_external_tokens=256)
 
@@ -1803,7 +1932,7 @@ def test_update_state_full_local_hit_queues_no_hybrid_reads():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100], [200])),
+        _make_blocks(all_groups=([100], [200])),
         num_external_tokens=0,
     )
 
@@ -1905,7 +2034,7 @@ def test_update_state_preserves_each_mamba_group():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100], [200], [300])),
+        _make_blocks(all_groups=([100], [200], [300])),
         num_external_tokens=64,
     )
 
@@ -1973,7 +2102,7 @@ def test_update_state_aligns_attention_only_decode_tail():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100, 101, 102],)),
+        _make_blocks(all_groups=([100, 101, 102],)),
         num_external_tokens=256,
     )
 
@@ -2000,7 +2129,7 @@ def test_read_producer_does_not_queue_write_only_save_state():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100, 101], [200])),
+        _make_blocks(all_groups=([100, 101], [200])),
         num_external_tokens=0,
     )
 
@@ -2028,7 +2157,7 @@ def test_write_producer_queues_grouped_attention_blocks():
 
     sched.update_state_after_alloc(
         request,
-        _FakeBlocks(all_groups=([100, 101],)),
+        _make_blocks(all_groups=([100, 101],)),
         num_external_tokens=0,
     )
 
@@ -2351,11 +2480,10 @@ def test_read_rematch_after_alloc_keeps_queued_transfer():
     """Clearing the flag blocks another external hit, not the queued READ."""
     sched = _make_read_scheduler()
     request = _make_read_request([[10, 11], [91]])
-    request.num_prompt_tokens = 32
-    assert sched.get_num_new_matched_tokens(request, 0) == (31, False)
+    assert sched.get_num_new_matched_tokens(request, 0) == (256, False)
 
     sched.update_state_after_alloc(
-        request, _FakeBlocks(all_groups=([100, 101], [200])), num_external_tokens=31
+        request, _make_blocks(all_groups=([100, 101], [200])), num_external_tokens=256
     )
 
     assert sched._reqs_need_recv["req"][1] == [[100, 101], [200]]
@@ -2538,6 +2666,102 @@ def test_worker_compute_mamba_offsets_caches_and_matches_template():
             assert current_template is cached_template
 
     assert "kda.0" in worker._mamba_offset_templates
+
+
+def _kda_layer(page_bytes):
+    """A KDA layer whose state slots are `page_bytes` apart, as in a
+    block-outermost layout where a slot is a whole block row."""
+    split = _gdn_split_info()
+    spec = moriio_connector.MambaSpec(
+        block_size=1,
+        shapes=((sum(split.local_proj_dims), split.conv_rows), (2, 4, 4)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+        page_size_padded=page_bytes,
+    )
+    pages = torch.zeros((8, 1, 1, page_bytes), dtype=torch.uint8)
+    conv, ssm = moriio_layout.kda_conv_ssm(pages, spec)
+    return pages, spec, moriio_layout.get_mamba_state_layout(conv, ssm, split)
+
+
+def _kda_peer_meta(page_bytes):
+    meta = moriio_common.MoRIIOAgentMetadata(
+        engine_id="peer",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=8,
+        block_len=1,
+        attn_backend_name="x",
+        mamba_state_layouts={"kda.0": _kda_layer(page_bytes)[2].to_wire()},
+    )
+    return msgspec.msgpack.decode(
+        msgspec.msgpack.encode(meta), type=moriio_common.MoRIIOAgentMetadata
+    )
+
+
+@pytest.mark.parametrize("pipeline_stage", [False, True])
+@pytest.mark.parametrize("mode", ["read", "write"])
+@pytest.mark.parametrize("peer_page_bytes", [256, 320])
+def test_kda_state_is_addressed_by_the_peers_slot_stride(
+    pipeline_stage, mode, peer_page_bytes
+):
+    """At equal TP the peer's slots may be farther apart than ours (a decode
+    with an extra draft layer, or a pipeline stage holding fewer layers under
+    a block-outermost layout): slot 5 starts at 5 * the peer's stride."""
+    engine = importlib.import_module(
+        "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine"
+    )
+    pages, spec, layout = _kda_layer(256)
+    worker = _FakeWorker(
+        kv_caches={"kda.0": pages},
+        layer_to_spec={"kda.0": spec},
+        _conv_decomp=_gdn_split_info(),
+        _mamba_offset_templates={},
+        mamba_state_layouts={"kda.0": layout},
+        world_size=1,
+        _block_stride_differs_from_peer=pipeline_stage,
+        _hybrid_payload_index_by_layer={"kda.0": 1},
+        kv_region_mr_offsets={},
+        _region_session_indices=lambda _: [0, 1],
+    )
+    meta = _kda_peer_meta(peer_page_bytes)
+    if mode == "read":
+        worker._post_read_with_backoff = Mock(return_value="done")
+        worker._post_mamba_reads(
+            "kda.0", ["conv", "ssm"], [0, 1], [1], [5], 1, "r", 99, meta, "peer"
+        )
+        offsets = [
+            (call.args[2], call.args[3], call.args[1])
+            for call in worker._post_read_with_backoff.call_args_list
+        ]
+    else:
+        writer = object.__new__(engine.MoRIIOWriter)
+        writer._worker_ref = lambda: worker
+        task = SimpleNamespace(
+            layer_name="kda.0",
+            local_block_ids=[[], [1]],
+            remote_tp_size=1,
+            request_id="r",
+            transfer_id="t",
+        )
+        plans = writer._prepare_mamba_transfer_plans(
+            task, SimpleNamespace(block_ids=[[], [5]]), None, meta, "peer"
+        )
+        offsets = [
+            (p.transfer_local_offsets, p.transfer_remote_offsets, p.transfer_sizes)
+            for p in plans
+        ]
+    # Conv sub-projections Q, K, V (24, 24 and 48 bytes), then the SSM state.
+    remote_base = 5 * peer_page_bytes
+    assert offsets == [
+        (
+            [256, 280, 304],
+            [remote_base, remote_base + 24, remote_base + 48],
+            [24, 24, 48],
+        ),
+        ([256], [remote_base], [64]),
+    ]
+    # A peer strided like us keeps the cached template.
+    assert ("kda.0" in worker._mamba_offset_templates) == (peer_page_bytes == 256)
 
 
 @pytest.mark.parametrize("remote_tp_size", [1, None])
@@ -2784,19 +3008,45 @@ def test_write_completes_divergent_hits(attrs, transferred, expected):
     assert connector.supports_divergent_local_hybrid_hits is expected
 
 
-def _group(manager_cls, block_size=16):
-    return SimpleNamespace(
-        manager_cls=manager_cls, block_size=block_size, dcp_sharded=False
-    )
-
-
 def _range_connector(groups):
-    """MoRIIO on D in WRITE mode; a mock scheduler records the range load."""
-    sched = Mock(mode=MoRIIOMode.WRITE, is_producer=False)
-    connector = _FakeConnector(sched)
-    connector.connector_worker = None
-    connector._kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
-    connector._vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    return moriio_connector.MoRIIOConnector(
+        _gate_vllm_config(read_mode=False),
+        moriio_connector.KVConnectorRole.SCHEDULER,
+        KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
     )
-    return connector
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("start,skip", [(112, 7), (127, 8)])
+def test_write_range_restores_window_and_ring(start, skip, monkeypatch):
+    """Even when another source owns the partial last block, P must still write."""
+    swa = SlidingWindowManager.layer_config(_tail_spec(16), sliding_window=48)
+    ring = CircularBufferManager.layer_config(_tail_spec(8))
+    connector = _range_connector(
+        [
+            _attn_group(),
+            KVCacheGroup.from_layers({"swa": swa}),
+            KVCacheGroup.from_layers({"ring": ring}),
+        ]
+    )
+    sock = Mock()
+    monkeypatch.setattr(moriio_connector, "make_zmq_socket", lambda **kw: sock)
+    req = create_request(num_tokens=128, do_remote_prefill=True)
+    req.kv_transfer_params.update(remote_host="127.0.0.2", remote_notify_port=7000)
+    assert connector.get_num_new_matched_tokens(req, 96) == (31, True)
+    assert connector.get_loadable_window_group_ids(req, 126) == ()
+    assert connector.get_loadable_window_group_ids(req, 127) == (1, 2)
+    blocks = KVCacheBlocks(
+        (
+            _hit_blocks(range(10, 18), 6),
+            _hit_blocks([0] * 5 + [25, 26, 27], 1),
+            _hit_blocks([30], 0),
+        )
+    )
+    connector.update_state_after_alloc_for_range(
+        req, blocks, KVLoadRange(start, 127, (1, 2), 127)
+    )
+    notify = msgpack.loads(sock.send.call_args.args[0])
+    assert notify["num_skip_blocks_per_group"] == [skip, 1, 0]
+    assert notify["block_notify_list"][1:] == [[25, 26, 27], [30]]
+    assert req.request_id in connector.connector_scheduler._write_recvs_in_flight
