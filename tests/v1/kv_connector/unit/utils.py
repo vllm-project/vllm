@@ -29,6 +29,7 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    ForwardAnchoredSends,
     contiguous_byte_ranges,
     pair_shards,
     serialize_layer_meta_tensors,
@@ -889,7 +890,7 @@ def make_nixl_scheduler(
         num_reprefillable_tokens=0,
         num_hash_lookahead_tokens=0,
         cache_config=CacheConfig(block_size=16),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         kv_transfer_config=None,
     )
 
@@ -964,12 +965,14 @@ def make_nixl_push_scheduler(
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
+    sched.far = ForwardAnchoredSends(sched.kv_cache_config, enabled=False)
 
     # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
     # `_prefill_backoff` on both the P and D prefill paths.
     vllm_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.max_dcp_size = 1
     vllm_config.cache_config = CacheConfig(block_size=16)
     vllm_config.num_prefill_lookahead_tokens = 0
     vllm_config.num_reprefillable_tokens = 0
