@@ -366,7 +366,9 @@ def _rebuild_moe_quant_configs(worker) -> int:
     return len(layers)
 
 
-@pytest.mark.parametrize("checkpoint", ["modelopt", "compressed-tensors"])
+@pytest.mark.parametrize(
+    "checkpoint", ["modelopt", "compressed-tensors", "compressed-tensors-w4a16"]
+)
 def test_flashinfer_b12x_fc2_input_scale_stays_one(
     checkpoint: str, default_vllm_config, dist_init, monkeypatch
 ) -> None:
@@ -394,6 +396,7 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     quant_config = {
         "modelopt": lambda: ModelOptNvFp4Config(**NVFP4, exclude_modules=[]),
         "compressed-tensors": lambda: _ct(*CT_NVFP4),
+        "compressed-tensors-w4a16": lambda: _ct(*CT_NVFP4[:3], False),
     }[checkpoint]
     layer, method, names = _cold_start(
         lambda: _moe(quant_config()), default_vllm_config, seed=0
