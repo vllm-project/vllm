@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use fs_err as fs;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -338,14 +339,14 @@ pub fn load_sharegpt_multi_turn(
     seed: u64,
     request_id_prefix: &str,
 ) -> Result<Vec<MultiTurnConversation>> {
-    let content = std::fs::read_to_string(dataset_path).map_err(|e| {
+    let content = fs::read_to_string(dataset_path)
+        .map_err(|e| BenchError::Config(format!("Failed to read ShareGPT file: {e}")))?;
+
+    let data: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
         BenchError::Config(format!(
-            "Failed to read ShareGPT file '{dataset_path}': {e}"
+            "Invalid JSON in ShareGPT file '{dataset_path}': {e}"
         ))
     })?;
-
-    let data: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| BenchError::Config(format!("Invalid JSON in ShareGPT file: {e}")))?;
 
     let entries = data
         .as_array()

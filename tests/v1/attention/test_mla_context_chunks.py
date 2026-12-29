@@ -8,12 +8,20 @@ chunk never covers a prefill without context (which is why the partial no
 longer needs an empty-span masking pass).
 """
 
+import warnings
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.model_executor.layers.attention.mla_attention import (
     accumulate_mla_context_chunk,
     build_mla_chunked_context_metadata,
@@ -21,11 +29,14 @@ from vllm.model_executor.layers.attention.mla_attention import (
     reorg_kvcache,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonMetadata,
     SparseMLACommonMetadataBuilder,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 BLOCK_SIZE = 16
 
@@ -60,6 +71,7 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     """Sparse MLA must pin computed context lengths before the H2D copy."""
     builder = SimpleNamespace(
         _context_lens_cpu=torch.empty(2, dtype=torch.int32, pin_memory=True),
+        _align_chunked_context_indptr=False,
         chunked_prefill_workspace=torch.empty((2048, 1)),
         chunked_prefill_workspace_size=1024,
         kv_cache_spec=SimpleNamespace(block_size=BLOCK_SIZE),
@@ -88,6 +100,143 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     assert metadata is not None
     assert metadata.context_lens.device.type == "cuda"
     assert metadata.context_lens.tolist() == [2048, 320]
+
+
+@pytest.mark.parametrize("pcp_world_size", [1, 2, 4])
+def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
+    """Zigzag PCP preallocates _context_lens_cpu to 2 * max_num_seqs in __init__."""
+    max_num_seqs = 4
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=BLOCK_SIZE),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=pcp_world_size,
+            distributed_executor_backend="mp",
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=256,
+            max_model_len=256,
+            is_encoder_decoder=False,
+        ),
+    )
+    vllm_config.model_config = SimpleNamespace(  # type: ignore[assignment]
+        dtype=torch.bfloat16,
+        max_model_len=256,
+        hf_text_config=SimpleNamespace(
+            index_topk=128,
+            kv_lora_rank=16,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=8,
+            v_head_dim=16,
+        ),
+        model_arch_config=SimpleNamespace(total_num_attention_heads=4),
+    )
+    vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
+        prefill_backend=None,
+        kv_cache_dtype="auto",
+        impl=SimpleNamespace(masked_mha_available=False),
+        get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
+        use_shardq=False,
+    )
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=24,
+        dtype=torch.bfloat16,
+    )
+
+    builder: SparseMLACommonMetadataBuilder[SparseMLACommonMetadata] = (
+        SparseMLACommonMetadataBuilder(
+            kv_cache_spec,
+            ["layer"],
+            vllm_config,
+            torch.device("cpu"),
+        )
+    )
+
+    expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
+    assert builder._context_lens_cpu.shape == (expected_capacity,)
+
+    if pcp_world_size > 1:
+        num_prefills = 2 * max_num_seqs
+        initial_ptr = builder._context_lens_cpu.data_ptr()
+        expected_context_lens = [BLOCK_SIZE * (i + 1) for i in range(num_prefills)]
+        query_len = 4
+        seq_lens = torch.tensor(
+            [c + query_len for c in expected_context_lens], dtype=torch.int32
+        )
+        query_start_loc = torch.arange(
+            0, (num_prefills + 1) * query_len, query_len, dtype=torch.int32
+        )
+        common_metadata = CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens,
+            num_reqs=num_prefills,
+            num_actual_tokens=num_prefills * query_len,
+            max_query_len=query_len,
+            max_seq_len=int(seq_lens[-1].item()),
+            block_table_tensor=torch.zeros((num_prefills, 1), dtype=torch.int32),
+            slot_mapping=torch.arange(num_prefills * query_len, dtype=torch.int64),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            metadata = builder._build_chunked_context_fields(
+                common_metadata,
+                num_decodes=0,
+                num_prefills=num_prefills,
+                prefill_query_lens_cpu=torch.full(
+                    (num_prefills,), query_len, dtype=torch.int32
+                ),
+            )
+        assert not [w for w in caught if "resized" in str(w.message)]
+        assert builder._context_lens_cpu.data_ptr() == initial_ptr
+        assert metadata is not None
+        assert metadata.context_lens.tolist() == expected_context_lens
+
+
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
+    """SparseMLACommonMetadataBuilder must forward pcp_partitioned to metadata."""
+    builder = object.__new__(SparseMLACommonMetadataBuilder)
+    builder.metadata_cls = SparseMLACommonMetadata
+    builder.reorder_batch_threshold = None
+    builder.use_pcp = True
+    builder.use_shardq = False
+    builder.dcp_shardq = None
+    builder._prefill_backend = None
+    builder.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None)
+    )
+    builder.kv_cache_spec = SimpleNamespace(block_size=BLOCK_SIZE)
+    builder.topk_tokens = 128
+    builder.cp_kv_cache_interleave_size = 1
+    builder.device = torch.device("cpu")
+    builder._build_req_id_per_token = lambda _: torch.zeros(4, dtype=torch.int32)
+    builder._build_prefill_fields = lambda *_: (
+        torch.tensor([0, 4], dtype=torch.int32),
+        4,
+        torch.tensor([4], dtype=torch.int32),
+    )
+
+    common_attn_metadata = SimpleNamespace(
+        num_reqs=1,
+        max_query_len=4,
+        max_seq_len=4,
+        num_actual_tokens=4,
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        slot_mapping=torch.arange(4, dtype=torch.int64),
+        block_table_tensor=torch.zeros((1, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        pcp_partitioned=pcp_partitioned,
+    )
+    metadata = builder.build(
+        common_prefix_len=0, common_attn_metadata=common_attn_metadata
+    )
+    assert metadata.pcp_partitioned is pcp_partitioned
 
 
 @pytest.mark.parametrize(
