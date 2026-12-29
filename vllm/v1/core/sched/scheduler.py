@@ -428,8 +428,8 @@ class Scheduler(SchedulerInterface):
         )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
-        self._pending_encoder_input_ids: dict[str, set[int]] = {}
-        self._stripped_encoder_input_ids: dict[str, set[int]] = {}
+        # Pending input ID -> whether the worker has the full payload.
+        self._pending_encoder_input_ids: dict[str, dict[int, bool]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -1867,14 +1867,19 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
+        use_local_cache = not self.is_encoder_decoder and self.ec_connector is None
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
-                cached_encoder_input_ids=self._get_encoder_cache_hits(
-                    req, scheduled_encoder_inputs
+                cached_encoder_input_ids=(
+                    self.encoder_cache_manager.get_cached_input_ids(req).difference(
+                        scheduled_encoder_inputs.get(req.request_id, ())
+                    )
+                    if req.mm_features and use_local_cache
+                    else None
                 ),
                 # Recomputing a failed KV load can roll a request back below them.
                 strip_computed_prompt_embeds=self.connector is None
@@ -2070,7 +2075,6 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
-        self._stripped_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
@@ -3309,21 +3313,6 @@ class Scheduler(SchedulerInterface):
             assert request.num_output_placeholders >= 0
         return new_token_ids, stopped
 
-    def _get_encoder_cache_hits(
-        self,
-        request: Request,
-        scheduled_encoder_inputs: dict[str, list[int]],
-    ) -> set[int] | None:
-        if not request.mm_features or self.is_encoder_decoder:
-            return None
-
-        if self.ec_connector is not None:
-            return None
-
-        cached = self.encoder_cache_manager.get_cached_input_ids(request)
-        scheduled = scheduled_encoder_inputs.get(request.request_id, ())
-        return cached.difference(scheduled)
-
     def _get_encoder_input_updates(
         self,
         scheduled: dict[str, int],
@@ -3336,36 +3325,22 @@ class Scheduler(SchedulerInterface):
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
+            original = self.requests[new_request.req_id].mm_features
             self._pending_encoder_input_ids[new_request.req_id] = {
-                i
-                for i, feature in enumerate(new_request.mm_features)
+                i: feature.data is new_request.mm_features[i].data
+                for i, feature in enumerate(original)
                 if feature.data is not None
                 and "address" not in feature.data
                 and feature.shm_encoder_input_source is None
-            }
-            mm_features = self.requests[new_request.req_id].mm_features
-            self._stripped_encoder_input_ids[new_request.req_id] = {
-                i
-                for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not mm_features[i].data
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
             request = self.requests[req_id]
-            encoding = scheduled_encoder_inputs.get(req_id, ())
-            stripped = self._stripped_encoder_input_ids.get(req_id)
-            if stripped:
-                # An encoder cache reset can schedule a stripped input again.
-                for input_id in stripped.intersection(encoding):
-                    updates.setdefault(req_id, {})[input_id] = request.mm_features[
-                        input_id
-                    ].data
-                    stripped.remove(input_id)
-                    self._pending_encoder_input_ids[req_id].add(input_id)
             pending = self._pending_encoder_input_ids.get(req_id)
             if not pending:
                 continue
+            encoding = scheduled_encoder_inputs.get(req_id, ())
 
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
@@ -3374,13 +3349,20 @@ class Scheduler(SchedulerInterface):
             )
             for input_id in list(pending):
                 if input_id in encoding:
+                    # A cache reset can require pixels stripped on install.
+                    if not pending[input_id]:
+                        data = request.mm_features[input_id].data
+                        updates.setdefault(req_id, {})[input_id] = data
+                        pending[input_id] = True
                     continue
                 position = request.mm_features[input_id].mm_position
                 if position.offset + position.length <= computed or (
                     self.is_encoder_decoder and computed > 0
                 ):
-                    updates.setdefault(req_id, {})[input_id] = None
-                    pending.remove(input_id)
+                    # Stripped M-RoPE inputs still carry CPU metadata.
+                    full_payload = pending.pop(input_id)
+                    if full_payload or self.model_uses_mrope:
+                        updates.setdefault(req_id, {})[input_id] = None
         return updates
 
     def _free_encoder_inputs(self, request: Request) -> None:
@@ -3633,7 +3615,6 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
-        self._stripped_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
