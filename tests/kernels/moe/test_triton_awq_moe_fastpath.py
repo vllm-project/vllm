@@ -171,7 +171,7 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
 
     # Symmetric int4 (has_zp=False) must NOT receive the AWQ fast-path tiles.
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: True)
-    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: False)
     cfg_sym = get_default_config(
         M=64,
         E=8,
@@ -185,9 +185,9 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
     assert "BLOCK_SIZE_K" not in cfg_sym
     assert "BLOCK_SIZE_N" not in cfg_sym
 
-    # Asymmetric int4 (has_zp=True) on gfx11.
+    # Asymmetric int4 (has_zp=True) on gfx1100.
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: False)
-    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: True)
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: True)
     cfg_m16 = get_default_config(
         M=16,
         E=8,
@@ -258,7 +258,7 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
 
     # Asymmetric int4 (has_zp=True) on gfx12x.
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: True)
-    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: False)
     cfg_g12_small = get_default_config(
         M=16,
         E=8,
@@ -324,7 +324,7 @@ def test_invoke_wna16_wires_rdna_awq_fast_path_flags(
     monkeypatch.setattr(fm_mod, "moe_use_td_hw_supported", lambda: False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: True)
-    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: False)
 
     m, n, k, e, topk, gs = 32, 192, 256, 4, 2, 128
     a = torch.zeros((m, k), dtype=torch.bfloat16)
@@ -365,12 +365,13 @@ def test_invoke_wna16_wires_rdna_awq_fast_path_flags(
     assert launch_flags(32) == (True, True)
     assert launch_flags(32, group_size=32) == (False, False)
 
-    # gfx11 takes the fast path with 16-row tiles only.
+    # gfx1100 takes the fast path with 16-row tiles only.
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: False)
-    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: True)
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: True)
     assert launch_flags(16) == (True, False)
     assert launch_flags(32) == (False, False)
 
-    # Other platforms (CDNA, CUDA) keep the generic path.
-    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+    # Other platforms (CDNA, CUDA, other gfx11 parts) keep the generic path.
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: True)
     assert launch_flags(16) == (False, False)

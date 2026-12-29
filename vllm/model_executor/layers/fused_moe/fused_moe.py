@@ -988,12 +988,12 @@ def invoke_fused_moe_wna16_triton_kernel(
         and block_shape[1] >= 64  # slower than the generic path with 32
         and current_platform.is_rocm()
     ):
-        from vllm.platforms.rocm import on_gfx11, on_gfx12x
+        from vllm.platforms.rocm import on_gfx12x, on_gfx1100
 
-        # On gfx11 the fast path is several times slower than the generic one with
-        # tiles of more than 16 rows.
+        # On gfx1100 the fast path is several times slower than the generic one
+        # with tiles of more than 16 rows.
         use_rdna_awq_fast_path = on_gfx12x() or (
-            on_gfx11() and config["BLOCK_SIZE_M"] <= 16
+            on_gfx1100() and config["BLOCK_SIZE_M"] <= 16
         )
     use_a32 = (
         use_rdna_awq_fast_path and config["BLOCK_SIZE_M"] >= 32 and A.stride(0) % 2 == 0
@@ -1813,7 +1813,7 @@ def get_default_config(
             and K % block_shape[1] == 0
             and current_platform.is_rocm()
         ):
-            from vllm.platforms.rocm import on_gfx11, on_gfx12x
+            from vllm.platforms.rocm import on_gfx12x, on_gfx1100
 
             if on_gfx12x():
                 # One quantization group per K iteration (fast path in the
@@ -1830,9 +1830,9 @@ def get_default_config(
                     config["BLOCK_SIZE_M"] = 32
                     config["BLOCK_SIZE_N"] = 128
                     config["num_stages"] = 2
-            elif on_gfx11() and M < 2048:
+            elif on_gfx1100() and M < 2048:
                 # One quantization group per K iteration (fast path in the
-                # kernel). It only pays off with 16-row tiles on gfx11, and no
+                # kernel). It only pays off with 16-row tiles on gfx1100, and no
                 # longer beats the generic tiles for larger batches.
                 config["BLOCK_SIZE_M"] = min(16, config["BLOCK_SIZE_M"])
                 config["BLOCK_SIZE_N"] = 64 if M <= 40 else 128
