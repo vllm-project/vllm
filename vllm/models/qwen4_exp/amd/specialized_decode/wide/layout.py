@@ -55,7 +55,6 @@ SHAPES = (
 
 # derived, one rank's
 HC_HIDDEN = HC * HIDDEN  # the multi-stream state's width
-INJECT = LOWRANK  # first injection row of the merged down + inject weight
 DOWN_ROWS = 336  # [down 320 | inject 4 | pad 12]: vLLM pads the merged rows to 16
 
 SLOTS = TOPK + 1  # a row's routed experts, then the shared one (expert 512)
@@ -84,7 +83,6 @@ BLOCKS = device_cus() or 256
 BLOCKS = BLOCKS if BLOCKS in GRIDS else 256
 THREADS = 256
 WAVES = THREADS // 64
-LDS_BYTES = 160 * 1024
 
 # rows a step: the CUDA graph capture sizes in `MIN_TOKENS .. Shard.MAX_TOKENS`
 # get a build

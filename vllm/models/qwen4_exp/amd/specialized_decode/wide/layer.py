@@ -88,13 +88,10 @@ class LayerBuild:
     hc_eps: float = 1e-6
     gdn_eps: float = 1e-6
     trace: bool = False  # CTA 0 stamps the clock at every phase end (``phase_names``)
-    allreduce: str = "bf16"  # the TP exchange's line codec (``exchange.CODECS``)
 
     def __post_init__(self):
         if self.kind not in KINDS:
             raise ValueError(f"layer kind {self.kind!r}")
-        if self.allreduce not in ex_.CODECS:
-            raise ValueError(f"all-reduce codec {self.allreduce!r}")
         cap = shard(self.tp).MAX_TOKENS
         if not 1 <= self.tokens <= cap:
             raise ValueError(f"{self.tokens} rows at TP{self.tp}: 1 to {cap}")
@@ -311,7 +308,6 @@ def build(key: LayerBuild):
         assert qsa_.partial_words(sh, S) * 4 <= part_bytes, "qsa_proj partials"
     keyed = key_tuple(key)
     name = f"q4w_{key.kind}_s{S}_tp{tp}" + ("_st" if key.stats else "")
-    name += "" if key.allreduce == "bf16" else f"_{key.allreduce}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
@@ -411,7 +407,7 @@ def build(key: LayerBuild):
         def exchange(kind: int):
             slot = (layer % 2) * 2 + kind
             tag = ep * 128 + layer * 2 + kind + 1
-            return ex_.Exchange(bases, own, rank, tp, slot, tag, S, key.allreduce)
+            return ex_.Exchange(bases, own, rank, tp, slot, tag, S)
 
         # Past ``tiled.RESIDENT_MAX`` and up to ``tiled.PRELOAD_ROWS``, a GEMM
         # phase's static weights are issued in an earlier phase, where the grid

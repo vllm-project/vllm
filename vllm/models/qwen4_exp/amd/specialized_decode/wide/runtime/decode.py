@@ -108,14 +108,13 @@ class SpecializedDecode:
         self.counted_event: torch.cuda.Event | None = None
         self.counted_at = 0
         logger.info(
-            "%s: %d layers, widths %s, %d builds, %d launches a step, %s TP "
-            "all-reduce lines; other steps run vLLM's decode",
+            "%s: %d layers, widths %s, %d builds, %d launches a step; other "
+            "steps run vLLM's decode",
             NAME,
             len(model.layers),
             ",".join(map(str, config.widths)),
             len(builds),
             self.launch.launches,
-            self.launch.allreduce,
         )
 
     def _keys(self, rows: int) -> list:
@@ -216,10 +215,7 @@ class SpecializedDecode:
         seq, stats = 0, True
         for i, layer in enumerate(model.layers):
             if layer.ple is not None:
-                # every row on every rank, also when --enable-hc-sp built it
-                state = layer.ple(
-                    state, input_ids, query_start_loc, ngram_context, full_rows=True
-                )
+                state = layer.ple(state, input_ids, query_start_loc, ngram_context)
                 stats = True
             keys = la.keys(layer, rows, stats)
             dyn = {"state": state, "x": x}
@@ -230,9 +226,7 @@ class SpecializedDecode:
                 seq = la.launch(keys[0], i, seq, dyn)
             else:
                 seq = la.launch(keys[0], i, seq, dyn)
-                attn, gate = qsa_core(
-                    layer.self_attn, x, la.qkv[:rows], la.ixqk[:rows], positions
-                )
+                attn, gate = qsa_core(layer.self_attn, x, la.qkv[:rows], positions)
                 seq = la.launch(keys[1], i, seq, dyn | {"attn": attn, "gate": gate})
             stats = False
         _, h, _ = model.hyper_connection_mixer.mix(state)

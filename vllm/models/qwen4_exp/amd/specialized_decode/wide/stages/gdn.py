@@ -80,7 +80,6 @@ PROJ_SPLITS = {1: 1, 2: 2}  # by TP: 256 row groups x 1, 128 x 2 = 256 units
 BA_SPLITS = HIDDEN // tiled.CHUNK  # one chunk a unit, summed by the recurrence
 OUT_SPLITS = 6  # 40 column groups x 6 = 240 units
 HEADS_PER_K = GDN_NV // GDN_NK  # value heads a key head serves
-HALF = GDN_DK // 2  # key elements a thread holds
 L2_EPS = 1e-6  # the in-kernel q / k L2 norm's
 # widths past tiled.RESIDENT_MAX up to which a projection group's conv loads
 # are issued by its last arriver alone (beat every unit issuing them at 32

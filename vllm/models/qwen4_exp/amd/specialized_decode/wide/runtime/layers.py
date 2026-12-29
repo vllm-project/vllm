@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The launches of one decoder layer: vLLM's modules and tensors in, the
-kernels' arguments out (`Launcher`), and `qsa_core`, the QSA attention
-up to o_proj's input (the wide indexer launch: vLLM's fused prepare, the
-scores and the top-k selection; then the sparse attention).
+kernels' arguments out (`Launcher`), and `qsa_core`, vLLM's QSA attention
+up to o_proj's input.
 
 `Launcher` holds the per-rank state every launch reads: the scratch every
 width shares (launches of a step run in order), the block-input buffer, the
@@ -12,14 +11,11 @@ fold counters, the step epoch (bumped once a step; a CUDA graph captures the
 bump, and the TP exchange tags carry it), the health words and the peer
 mailboxes of the TP exchange."""
 
-from typing import Any, cast
+from typing import Any
 
 import torch
 
-from vllm import envs
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention, indexer
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
@@ -39,8 +35,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
-from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
-from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
 
 # Profiling: set True in the worker before the model is built (for example on
 # import of a ``--worker-extension-cls`` module) to build every launch with
@@ -49,32 +43,6 @@ from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
 # 100 MHz; the phase names are ``layer.phase_names(key)``). Off: no stamps are
 # compiled.
 TRACE = False
-
-
-def allreduce_codec(tp: int, rows: int = L.MAX_TOKENS) -> str:
-    """The TP exchange's line codec for `rows` tokens. At TP1 the exchange is
-    a round trip through the rank's own mailbox and vLLM runs no all-reduce,
-    so INT4 lines would only lose accuracy: bf16. Above TP1, QuickReduce's
-    INT4 codec only when `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "INT4"` and
-    the bf16 payload (`rows * L.HIDDEN * 2`) satisfies QuickReduce's TP2
-    byte-size thresholds, else exact bf16 lines."""
-    if tp == 1 or envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "INT4":
-        return "bf16"
-    payload_bytes = rows * L.HIDDEN * 2
-    max_mb = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
-    if max_mb is not None and payload_bytes > max_mb * 1024 * 1024:
-        return "bf16"
-    q_min_kb = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB
-    if q_min_kb is not None and payload_bytes < q_min_kb * 1024:
-        return "bf16"
-    min_mb = envs.VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB
-    if min_mb is not None:
-        min_bytes = min_mb * 1024 * 1024
-    else:
-        min_bytes = (
-            (1 if envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16 else 8) * 1024 * 1024
-        )
-    return "int4" if payload_bytes >= min_bytes else "bf16"
 
 
 def _hc_args(hc, prefix: str) -> dict:
@@ -133,14 +101,6 @@ class Launcher:
         self.folds = base + 4 * FOLD_BASE
         self.rip = experts_rip(next(ly.mlp for ly in model.layers))
         self.traced = TRACE
-        codecs = {w: allreduce_codec(tp, w) for w in widths}
-        int4_widths = [w for w, c in codecs.items() if c == "int4"]
-        if not int4_widths:
-            self.allreduce = "bf16"
-        elif len(int4_widths) == len(codecs):
-            self.allreduce = "int4"
-        else:
-            self.allreduce = f"bf16/int4 (int4 from {min(int4_widths)} rows)"
         self.trace = torch.zeros(
             len(model.layers) * K.TRACE_WORDS, dtype=torch.int64, device=dev
         )
@@ -222,7 +182,6 @@ class Launcher:
             rip=self.rip,
             hc_eps=layer.attn_hyper_connection.config.rms_norm_eps,
             trace=self.traced,
-            allreduce=allreduce_codec(self.tp, rows),
         )
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn
@@ -251,170 +210,11 @@ class Launcher:
         return seq + 1
 
 
-def _wide_qsa(attn) -> bool:
-    """The layer's indexer scores and sparse attention run the wide kernels:
-    bf16 K/V (one kv head a rank) and bf16 compressed keys in vLLM's paged
-    layouts, the fused prepare, no top-k reuse (MTP)."""
-    ix = attn.indexer
-    return (
-        attn.use_fused_qsa_prepare
-        and attn.impl.octave_fmt is None
-        and not ix.skip_topk
-        and attn.kv_cache.dtype == torch.bfloat16
-        and attn.num_kv_heads == 1
-        and attn.head_dim == attention.HEAD_DIM
-        and attn.num_heads <= attention.COLS
-        and ix.indexer_dtype == torch.bfloat16
-        and ix.compressed_key_cache.kv_cache.dtype == torch.bfloat16
-        and ix.index_head_dim == indexer.DIM
-    )
-
-
-_SELECT: dict = {}
-
-
-def _select_buffers(rows: int, columns: int, blocks: int, device):
-    """The scores, visible counts and top-k blocks of a width's rows (one
-    set: the layers run in order)."""
-    k = (rows, columns, blocks, str(device))
-    if k not in _SELECT:
-        _SELECT[k] = (
-            torch.empty(rows, columns, dtype=torch.float32, device=device),
-            torch.empty(rows, dtype=torch.int32, device=device),
-            torch.empty(rows, blocks, dtype=torch.int32, device=device),
-        )
-    return _SELECT[k]
-
-
-def _prep(attn, rows, qkv, ixqk, query, gate, positions, main, raw, comp):
-    """The score launch's fused prepare (`indexer.Prep`) when the layer's
-    rope, caches and metadata are the ones it is written for, else None
-    (vLLM's prepare runs)."""
-    ix = attn.indexer
-    rope = ix.rotary_emb
-    section = getattr(rope, "mrope_section", None)
-    ring = ix.raw_key_cache.kv_cache
-    if ring.dim() == 4 and ring.shape[2] == 1:
-        ring = ring.flatten(2)  # [rings, ring rows, 1 kv head, row]
-    tail = ix.raw_key_cache.cache_rope_positions
-    ok = (
-        ix.use_fused_pre_indexer
-        and ix.compress_ratio == 4
-        and ix.index_n_heads == 4
-        and attn.num_heads == indexer.MAIN_HEADS
-        and positions.dtype == torch.int64
-        and rope.cos_sin_cache.dtype == torch.bfloat16
-        and rope.cos_sin_cache.shape[1] == 64
-        and (not section or bool(getattr(rope, "mrope_interleaved", False)))
-        and ring.dtype == torch.bfloat16
-        and ring.dim() == 3
-        and ring.shape[2] == (indexer.DIM + 12 if tail else indexer.DIM)
-        and (not tail or ix.raw_key_cache.rope_position_offset == indexer.DIM)
-        and all(
-            t.dtype == torch.int64
-            for t in (main.slot_mapping, raw.slot_mapping, comp.slot_mapping)
-        )
-        and raw.block_table.dtype == torch.int32
-    )
-    if not ok:
-        return None
-    return indexer.Prep(
-        ixqk[:rows],
-        qkv[:rows],
-        query[:rows],
-        gate[:rows],
-        positions,
-        rope.cos_sin_cache,
-        attn.q_norm.weight,
-        attn.k_norm.weight,
-        ix.q_layernorm.weight,
-        ix.k_layernorm.weight,
-        attn.q_norm.variance_epsilon,
-        ix.q_layernorm.variance_epsilon,
-        (int(section[1]), int(section[2])) if section else None,
-        attn.kv_cache,
-        main.slot_mapping,
-        ring,
-        raw.slot_mapping,
-        raw.block_table,
-        comp.slot_mapping,
-    )
-
-
-def qsa_core(attn, x, qkv, ixqk, positions) -> tuple[torch.Tensor, torch.Tensor]:
-    """`Qwen4ExpQSAAttention.forward` up to the output gate (the qsa_back
-    launch applies it to o_proj's input) -> (attention output [S, heads HD],
-    gate [S, heads HD]). `qkv` and `ixqk`: `attn.qkv_proj(x)` and
-    `attn.indexer.index_qk_proj(x)` (qsa_front's projections). The wide
-    indexer launch runs vLLM's fused prepare (the queries, the gate, the K/V
-    and indexer caches; `indexer.Prep`), scores the compressed blocks and
-    selects them (the decode top-k's set; a row within the budget takes all
-    of its blocks unscored), and `wide.attention` attends their tokens in
-    place (other cache formats, and TP1's two kv heads a rank, run vLLM's
-    whole QSA; other ropes or metadata vLLM's prepare)."""
+def qsa_core(attn, x, qkv, positions) -> tuple[torch.Tensor, torch.Tensor]:
+    """`Qwen4ExpQSAAttention.attend_gated` with `qkv` = `attn.qkv_proj(x)` from
+    qsa_front -> (attention output, gate), both [rows, heads * head_dim]."""
     n = x.shape[0]
     out = qkv.new_empty(n, attn.num_heads, attn.head_dim)
     gate = torch.empty_like(out)
-    if _wide_qsa(attn):
-        ix = attn.indexer
-        md = get_forward_context().attn_metadata
-        main = cast(Qwen4ExpQSAMetadata, md[attn.layer_name])
-        raw = cast(QSAIndexerMetadata, md[ix.raw_key_cache.prefix])
-        comp = cast(QSAIndexerMetadata, md[ix.compressed_key_cache.prefix])
-        rows = raw.num_actual_tokens
-        query = torch.empty_like(out)
-        prep = _prep(attn, rows, qkv, ixqk, query, gate, positions, main, raw, comp)
-        q_ix = None
-        if prep is None:
-            q_raw, raw_keys = ixqk[:rows].split(
-                (ix.index_n_heads * ix.index_head_dim, ix.index_head_dim), dim=-1
-            )
-            q_ix, (query, _) = ix._fused_prepare(
-                q_raw,
-                raw_keys,
-                positions[..., :rows],
-                raw,
-                comp,
-                attn,
-                qkv,
-                main.slot_mapping,
-                gate,
-            )
-        keys = ix.compressed_key_cache.kv_cache
-        top = ix.token_topk // ix.compress_ratio
-        logits, visible, blocks = _select_buffers(
-            n, comp.block_table.shape[1] * keys.shape[1], top, x.device
-        )
-        logits, visible, blocks = logits[:rows], visible[:rows], blocks[:rows]
-        token_to_req = comp.token_to_req[:rows]
-        indexer.score(
-            q_ix,
-            keys,
-            comp.block_table,
-            token_to_req,
-            comp.logical_positions[:rows],
-            comp.seq_lens,
-            ix.compress_ratio,
-            logits,
-            visible,
-            selected=blocks,
-            prep=prep,
-        )
-        attention.sparse_attention(
-            query[:rows],
-            attn.kv_cache,
-            blocks,
-            main.block_table,
-            token_to_req,
-            comp.seq_lens,
-            ix.compress_ratio,
-            out[:rows],
-            dense=True,
-        )
-        if rows < n:
-            # padded rows: zero output, as vLLM's attention leaves them
-            out[rows:].zero_()
-            gate[rows:].zero_()
-    else:
-        attn._run_qsa(x, positions, None, None, None, out, qkv=qkv, gate=gate)
+    attn._run_qsa(x, positions, None, None, None, out, qkv=qkv, gate=gate)
     return out.view(n, -1), gate.view(n, -1)
