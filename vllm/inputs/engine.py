@@ -42,6 +42,9 @@ class TokensInput(_InputOptions):
     prompt: NotRequired[str]
     """The prompt text corresponding to the token IDs, if available."""
 
+    prompt_added_token_mask: NotRequired[list[int]]
+    """Tokenizer-added slots in the original encoding, for echo alignment."""
+
     prompt_echo_mask: NotRequired[list[bool]]
     """Whether each prompt token is represented in the rebuilt echo text."""
 

@@ -6,10 +6,10 @@ import numpy as np
 import torch
 
 from vllm.sampling_params import _MAX_TEMP, SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig

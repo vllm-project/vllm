@@ -10,10 +10,9 @@ with the target model via cross-model KV sharing.
 import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
-from vllm.config import VllmConfig, replace
-from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -52,7 +51,14 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        draft_vllm_config = self._create_draft_vllm_config()
+        # The draft keeps the target's model_config, with only the draft EPLB
+        # settings applied: Gemma4MTPModel reads its own config from
+        # speculative_config.draft_model_config, and pairing the dense draft
+        # with the target's parallel_config fails validation under expert
+        # parallelism.
+        draft_vllm_config = self.speculative_config.apply_draft_eplb_overrides(
+            self.vllm_config
+        )
         with set_model_tag("eagle_head"):
             draft_model = get_model(
                 vllm_config=draft_vllm_config,
@@ -62,31 +68,6 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         self._share_target_kv_scales(draft_model)
         self._share_embeddings(draft_model, target_model)
         return draft_model
-
-    def _create_draft_vllm_config(self) -> VllmConfig:
-        """Preserve the target's forced TRITON_ATTN backend for draft layers.
-
-        Gemma4 forces TRITON_ATTN due to heterogeneous head dimensions
-        (head_dim=256 sliding, global_head_dim=512 full). The base class
-        resets attention_config.backend to None for draft models, causing
-        sliding layers to fall back to FLASH_ATTN which cannot handle
-        KV-shared cache. Override to carry the target's backend through.
-        """
-        draft_model_config = self.speculative_config.draft_model_config
-        draft_vllm_config = replace(
-            self.speculative_config.apply_draft_eplb_overrides(self.vllm_config),
-            model_config=draft_model_config,
-        )
-        target_backend = self.vllm_config.attention_config.backend
-        if target_backend is not None:
-            draft_vllm_config = replace(
-                draft_vllm_config,
-                attention_config=replace(
-                    draft_vllm_config.attention_config,
-                    backend=target_backend,
-                ),
-            )
-        return draft_vllm_config
 
     def _share_target_kv_scales(self, model: nn.Module) -> None:
         """KV-cache sharing aliases the cache tensor during allocation, but the
@@ -109,8 +90,6 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             if hasattr(target_model, "get_language_model")
             else target_model
         )
-        if not in_single_pp_stage():
-            target_embed = getattr(target_language_model.model, "embed_tokens", None)
-            if target_embed is not None:
-                del draft_model.model.embed_tokens
-                draft_model.model.embed_tokens = target_embed
+        maybe_share_target_embed(
+            draft_model, draft_model.model, target_language_model.model
+        )
