@@ -3047,31 +3047,44 @@ def test_rust_kv_cache_manager_env_modes(monkeypatch):
     assert isinstance(sched_forced.kv_cache_manager, RustKVCacheManager)
 
 
-class _PoolConnector(ExampleConnector):
-    @property
-    def requires_gpu_block_pool(self) -> bool:
-        return True
+class _LegacyPoolConnector(ExampleConnector):
+    def bind_gpu_block_pool(self, gpu_block_pool):
+        self.pool = gpu_block_pool
 
 
 def test_multi_connector_requires_python_pool_for_child(monkeypatch):
     from tests.v1.kv_connector.unit import utils
-
-    config = utils.create_vllm_config(
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
-                {
-                    "kv_connector": "_PoolConnector",
-                    "kv_connector_module_path": __name__,
-                    "kv_role": "kv_both",
-                },
-            ],
-        },
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
     )
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def make_config(child):
+        return utils.create_vllm_config(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+                    {
+                        "kv_connector": child.__name__,
+                        "kv_connector_module_path": __name__,
+                        "kv_role": "kv_both",
+                    },
+                ],
+            },
+        )
+
     monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    scheduler = utils.create_scheduler(make_config(ExampleConnector))
+    assert isinstance(scheduler.kv_cache_manager, RustKVCacheManager)
+
+    config = make_config(_LegacyPoolConnector)
     scheduler = utils.create_scheduler(config)
     assert type(scheduler.kv_cache_manager) is KVCacheManager
+    assert isinstance(scheduler.connector, MultiConnector)
+    legacy = scheduler.connector.sub_connectors[1]
+    assert isinstance(legacy, _LegacyPoolConnector)
+    assert legacy.pool is scheduler.kv_cache_manager.block_pool
 
     monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
     with pytest.raises(ValueError, match="requires a Python BlockPool"):

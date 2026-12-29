@@ -188,10 +188,14 @@ chunked-local, circular-buffer, cross-attention, and Mamba policies) and
 rejects unsupported configurations (such as host-resident / HiSparse groups)
 rather than guessing a default.
 
-`bind_kv_cache_manager()` gives connectors the selected manager. Connectors
-that need the Python pool, such as LMCache MP with lazy offload enabled,
-declare this through `requires_gpu_block_pool`. It defaults to `False`.
-`MultiConnector` checks each child before the scheduler selects a backend.
+Connectors should use `bind_kv_cache_manager()` to access the selected manager.
+During migration, `requires_gpu_block_pool` treats an override of the deprecated
+`bind_gpu_block_pool()` hook as a dependency on the Python pool.
+`MultiConnector` checks each child. The built-in LMCache MP connector needs
+the pool only when lazy offload is enabled.
+
+If a connector needs the pool, `VLLM_USE_RUST_KV_CACHE_MANAGER=auto` selects
+Python and `VLLM_USE_RUST_KV_CACHE_MANAGER=1` raises an error at startup.
 
 ## Scheduling Step Flow
 
