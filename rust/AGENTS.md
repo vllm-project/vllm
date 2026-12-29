@@ -18,7 +18,7 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-tokenizer` | Tokenizer backends and incremental decoding |
 | `vllm-llm` | Token-in/token-out facade over the engine client, with request timing, metrics, and stats |
 | `vllm-engine-core-client` | ZMQ transport and the MessagePack protocol to the engine core |
-| `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring |
+| `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring, and the frontend flags that other Rust applications embed |
 
 The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency.
 
@@ -91,7 +91,6 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 ## Coding Styles
 
-- Always use workspace dependencies for Cargo crates.
 - Split code into modules by what they own. Every new file, helper, wrapper, and parameter needs a responsibility you can name; inline helpers that only forward a call, and widen visibility only as far as actual callers require. A separate crate needs a heavy dependency to isolate or a real transport boundary; self-contained logic gets its own module in the crate that owns the concept, with its tests beside it.
 - When refactoring or reconstructing code, always preserve the original comments and documentation VERBATIM, if applicable.
 - If not specified, default to writing concise Rust documentation and comments that match the style of the existing codebase when generating code. Comments explain contracts, non-obvious invariants, and reasons; they do not narrate the code.
@@ -116,6 +115,18 @@ Upper stages may call the owner's check early to short-circuit before expensive 
         - If a variant has extra structured fields, prefer the generated macro form `foo!(field = value, "message")` rather than manually writing `Error::Foo { ... }`.
 - Currently the project is only targeting Unix-like platforms, so it's fine to use Unix-specific APIs without extra compatibility layers like `cfg(unix)`
 - Encode a rule that can be checked mechanically in `clippy.toml` or `deny.toml` rather than here; for example, `clippy.toml` disallows the locking Prometheus histogram.
+
+## Dependencies
+
+- Always use workspace dependencies for Cargo crates.
+- Cargo does not resolve to versions published less than 7 days ago (`.cargo/config.toml`); versions already in `Cargo.lock` stay valid. To take a newer one deliberately, such as a release from a publisher we trust or an urgent fix, raise the version in `Cargo.toml`, update only that crate, and say so in the PR description:
+
+    ```bash
+    CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow \
+      cargo update --manifest-path rust/Cargo.toml -p <crate> --precise <version>
+    ```
+
+    The variable covers everything the command resolves, so check the `Cargo.lock` diff for other new versions.
 
 ## Testing
 
