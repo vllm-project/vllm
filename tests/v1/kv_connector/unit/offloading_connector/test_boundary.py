@@ -189,6 +189,7 @@ def test_collect_finished_decode_states_equal_block_sizes():
     ],
 )
 @pytest.mark.parametrize("num_preemptions", [0, 1])
+@pytest.mark.parametrize("resumable", [False, True])
 def test_decode_state_sources_match_core_decode_resume_idx(
     attn_block_size: int,
     mamba_block_size: int,
@@ -198,6 +199,7 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     in_flight_tokens: int,
     num_speculative_tokens: int,
     num_preemptions: int,
+    resumable: bool,
 ):
     """The finish-time and preemption stores pick the block Core keeps as its
     resume state."""
@@ -219,6 +221,7 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     request.status = RequestStatus.FINISHED_STOPPED
     request.num_in_flight_tokens = in_flight_tokens
     request.num_preemptions = num_preemptions
+    request.resumable = resumable
 
     # The Mamba group of a real Core manager, on the same common grid.
     num_mamba_blocks = cdiv(computed_tokens, mamba_block_size)
