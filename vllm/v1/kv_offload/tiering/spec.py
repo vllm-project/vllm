@@ -453,8 +453,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     @override
     def supports_checkpoint(cls, extra_config: Mapping[str, Any]) -> bool:
         return cls is TieringOffloadingSpec and all(
-            tier.get("type") == "p2p"
-            for tier in extra_config.get("secondary_tiers", [])
+            tier_cls.supports_checkpoint
+            for _, tier_cls in cls._get_secondary_tiers(extra_config)
         )
 
     @override

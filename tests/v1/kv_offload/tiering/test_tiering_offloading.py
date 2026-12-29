@@ -478,12 +478,22 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
-def test_checkpoint_requires_all_secondary_tiers_to_be_p2p():
+def test_checkpoint_requires_all_secondary_tiers_to_opt_in(monkeypatch):
     tiers = [{"type": "p2p"}]
     config = {"secondary_tiers": tiers}
     assert TieringOffloadingSpec.supports_checkpoint(config)
     tiers.append({"type": "fs"})
     assert not TieringOffloadingSpec.supports_checkpoint(config)
+
+    # A custom tier can opt in without using the P2P type name.
+    class CheckpointTier(ExampleSecondaryTierManager):
+        supports_checkpoint = True
+
+    monkeypatch.setitem(
+        SecondaryTierFactory._registry, "custom", lambda: CheckpointTier
+    )
+    tiers[1] = {"type": "custom"}
+    assert TieringOffloadingSpec.supports_checkpoint(config)
 
 
 def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
