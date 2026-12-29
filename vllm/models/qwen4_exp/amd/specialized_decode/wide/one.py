@@ -188,6 +188,11 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
     )
 
 
+def scratch_bytes(sh, widths) -> int:
+    """Bytes that hold the scratch of any of `widths`."""
+    return max(o + n for w in widths for o, n in scratch_layout(sh, w).values())
+
+
 class Scratch(TraceInvariant):
     """A width's scratch buffers (`scratch_layout`) as byte addresses."""
 

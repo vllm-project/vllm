@@ -13,8 +13,9 @@ mix, router and MoE, and closes with the next QSA layer's attention mix
 (`[0] [1, 2 | 3] [3 | 4, 5, 6 | 7] ... [35 | 36, 37, 38 | 39] [39]`). vLLM's own
 modules run the embedding, the PLE block (on the input of the launch that starts
 with its layer), the QSA attention up to its output gate and the final mixer,
-eagerly (a FULL graph captures them). Every other step (prefill, mixed, wider,
-PIECEWISE) runs the stock forward.
+eagerly (a FULL graph captures them). Every other step (prefill, mixed, PIECEWISE)
+runs the stock forward, and wider decode steps `runtime.one` or, where it cannot
+serve them, the stock forward too.
 
 The full mode (whenever the loaded model fits it; else the split plan above) runs
 the QSA layers whole in the launches too (`att`: projections, QK norms, RoPE,

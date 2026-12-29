@@ -175,6 +175,10 @@ class QSAIndexer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project replicated Q/K and split, leaving both operands unrotated."""
         qk, _ = self.index_qk_proj(hidden_states)
+        return self.split_qk(qk)
+
+    def split_qk(self, qk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """`index_qk_proj`'s output as its Q and K."""
         return qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -386,14 +390,16 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
+        index_qk: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Return fixed-width request-relative token indices padded with `-1`.
 
         With `attn.use_fused_qsa_prepare`, the same launch also writes
         `attn`'s K/V into `attn.kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
-        otherwise). The gate is written into `gate_out` when given. `qkv`,
-        `slot_mapping` and `gate_out` are only read in that mode.
+        otherwise). The gate is written into `gate_out` when given. `index_qk`:
+        `index_qk_proj(hidden_states)`, projected here without it. `qkv`,
+        `slot_mapping`, `gate_out` and `index_qk` are only read in that mode.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -418,7 +424,10 @@ class QSAIndexer(nn.Module):
         if attn.use_fused_qsa_prepare:
             if qkv is None or slot_mapping is None:
                 raise ValueError("fused QSA prepare requires qkv and slot_mapping")
-            projected_q, raw_keys = self.project(hidden_states)
+            if index_qk is None:
+                projected_q, raw_keys = self.project(hidden_states)
+            else:
+                projected_q, raw_keys = self.split_qk(index_qk[:num_tokens])
             q, main_outputs = self._fused_prepare(
                 projected_q,
                 raw_keys,

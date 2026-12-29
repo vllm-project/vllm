@@ -89,3 +89,33 @@ class KernelAbi:
     def zeros(self) -> list:
         """Every argument 0: what a compile-only call passes."""
         return [0] * len(self.names)
+
+    def run(self, launch, values: dict) -> None:
+        """Launch on the current stream; `values`: every name (tensors by data
+        pointer, ints as is)."""
+        import torch
+
+        from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
+        args = [
+            v.data_ptr() if isinstance(v, torch.Tensor) else int(v)
+            for v in self.pack(values)
+        ]
+        _run_compiled(launch, *args, torch.cuda.current_stream())
+
+    def compile_only(self, launch) -> None:
+        """Compile a launch without running it (FlyDSL's compile-only mode
+        returns before the launch)."""
+        import os
+
+        import torch
+
+        old = os.environ.get("COMPILE_ONLY")
+        os.environ["COMPILE_ONLY"] = "1"
+        try:
+            launch(*self.zeros(), stream=torch.cuda.current_stream())
+        finally:
+            if old is None:
+                del os.environ["COMPILE_ONLY"]
+            else:
+                os.environ["COMPILE_ONLY"] = old

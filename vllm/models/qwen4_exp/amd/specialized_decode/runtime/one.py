@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The decode steps of Qwen4-35B-A3B wider than `runtime.mono` takes, 17 to 128
+rows, on the wide kernels: `build` gives their executor, an `OneDecode`. A step runs
+
+    the embedding, then `squares`                GDN layer   `one`
+    layer 1's PLE block, then `squares`          QSA layer   `one`, QSA attention, `one`
+    the final mixer
+
+`one` is a single kernel for all of a step's launches (`wide.one`), `squares` a small
+one behind vLLM's own writes of the multi-stream state. The embedding, the PLE block,
+the QSA attention from its indexer to its output gate, and the final mixer are vLLM's.
+
+The launches read vLLM's weights and update its GDN states in place. The checkpoint's
+shared expert is bf16: they run an MXFP4 copy of it, as one more expert, and vLLM's
+own steps keep the original."""
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import DecodeConfig
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
+    SpecializedDecode,
+    Step,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+    cache_reasons,
+    experts_rip,
+    gdn_states,
+    model_reasons,
+    router_gate,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import health_words
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
+    FOLD_BASE,
+    SLOT_WORDS,
+    sync_words,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
+
+logger = init_logger(__name__)
+
+NAME = f"{L.QWEN4_35B} wide specialized decode (--monokernel)"
+
+
+def build(model, config: DecodeConfig) -> "OneDecode | None":
+    """The executor over the loaded `Qwen4ExpModel`; None, with every reason
+    logged, if it cannot serve it."""
+    reasons = model_reasons(model, 1, config.model)
+    launches = sum(1 if _is_gdn(layer) else 2 for layer in model.layers)
+    if launches % 2:
+        reasons.append(
+            f"{launches} launches a step (the barrier slots need an even count)"
+        )
+    if reasons:
+        _declined("the loaded model", reasons)
+        return None
+    return OneDecode(model, config)
+
+
+def _declined(what: str, reasons: list[str]) -> None:
+    logger.warning(
+        "%s does not support %s, vLLM's decode runs: %s", NAME, what, "; ".join(reasons)
+    )
+
+
+def _is_gdn(layer) -> bool:
+    return layer.layer_type == "linear_attention"
+
+
+def shared_expert_mxfp4(expert) -> list[torch.Tensor]:
+    """The bf16 shared expert's gate / up codes and scales, then down's, quantized
+    and laid out as the routed experts' are."""
+    from aiter.utility.fp4_utils import e8m0_shuffle
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import mxfp4_quantize
+
+    out = []
+    for linear in (expert.gate_up_proj, expert.down_proj):
+        codes, scales = mxfp4_quantize(linear.weight.data)
+        out += rocm_aiter_ops.shuffle_weights(codes.view(torch.uint8))
+        out.append(e8m0_shuffle(scales.view(torch.uint8)))
+    return out
+
+
+class OneLauncher:
+    """The launch state and the launches of a step (as `runtime.layers.Launcher`).
+    A launch takes its pointers from a table in memory (`one.TABLE`), one a layer and
+    KV cache."""
+
+    def __init__(self, model, config: DecodeConfig, dev):
+        self.model, self.config = model, config
+        sh = self.shard = L.shard(1, config.model)
+        rows = max(config.widths)
+
+        def zeros(*shape, dtype=torch.bfloat16):
+            return torch.zeros(shape, dtype=dtype, device=dev)
+
+        # zeroed: the MoE's split-unit marks are compared against step tags
+        self.scratch = zeros(one.scratch_bytes(sh, config.widths), dtype=torch.uint8)
+        self.state, self.x = zeros(rows, sh.HC_HIDDEN), zeros(rows, sh.HIDDEN)
+        self.qkv, self.ixqk = zeros(rows, sh.QKV), zeros(rows, qsa.IX)
+        self.attn, self.gate = zeros(rows, sh.QSA_CORE), zeros(rows, sh.QSA_CORE)
+        self.sync = zeros(sync_words(), dtype=torch.int32)
+        self.health = zeros(health_words(L.BLOCKS), dtype=torch.int32)
+        self.epoch = zeros(4, dtype=torch.int32)
+        base = self.sync.data_ptr()
+        self.slots = (base, base + 4 * SLOT_WORDS)
+        self.rip = experts_rip(model.layers[0].mlp)
+        self.gdn_eps = next(
+            ly.linear_attn.norm.eps for ly in model.layers if _is_gdn(ly)
+        )
+        self.args = [self._static_args(ly) for ly in model.layers]
+        self.tables: dict[tuple[int, int], torch.Tensor] = {}
+
+    def _static_args(self, layer) -> dict:
+        a = dict.fromkeys(one.TABLE, 0)
+        ahc, mhc, ex = (
+            layer.attn_hyper_connection,
+            layer.mlp_hyper_connection,
+            layer.mlp.experts.routed_experts,
+        )
+        own = shared_expert_mxfp4(layer.mlp.shared_expert)
+        a |= dict(zip(("shared_w13", "shared_w13s", "shared_w2", "shared_w2s"), own))
+        a |= {
+            "state": self.state,
+            "x": self.x,
+            "scratch": self.scratch,
+            "folds": self.sync[FOLD_BASE:],
+            "health": self.health,
+            "epoch": self.epoch,
+            "a_norm": ahc.hc_norm.weight,
+            "a_di": ahc.input_mix_weight_down_block_inject.weight,
+            "a_up": ahc.input_mix_weight_up.weight,
+            "m_norm": mhc.hc_norm.weight,
+            "m_di": mhc.input_mix_weight_down_block_inject.weight,
+            "m_up": mhc.input_mix_weight_up.weight,
+            "w_gate": router_gate(layer.mlp),
+            "w13": ex.w13_weight,
+            "w13s": ex.w13_weight_scale,
+            "w2": ex.w2_weight,
+            "w2s": ex.w2_weight_scale,
+        }
+        if _is_gdn(layer):
+            g = layer.linear_attn
+            return a | {
+                "w_qkvz": g.in_proj_qkvz.weight,
+                "w_ba": g.in_proj_ba.weight,
+                "w_conv": g.conv1d.weight,
+                "a_log": g.A_log,
+                "dt_bias": g.dt_bias,
+                "gdn_norm": g.norm.weight,
+                "w_out": g.out_proj.weight,
+            }
+        attn = layer.self_attn
+        return a | {
+            "w_out": attn.o_proj.weight,
+            "w_qkv": attn.qkv_proj.weight,
+            "w_ix": attn.indexer.index_qk_proj.weight,
+            "qkv_out": self.qkv,
+            "ix_out": self.ixqk,
+            "attn": self.attn,
+            "gate": self.gate,
+        }
+
+    def bind_caches(self) -> None:
+        """The GDN states vLLM just bound, for the tables written from here on."""
+        self.tables.clear()
+        for layer, a in zip(self.model.layers, self.args):
+            if _is_gdn(layer):
+                conv_state, rstate = gdn_states(layer.linear_attn)
+                a |= {
+                    "conv_state": conv_state,
+                    "conv_stride": conv_state.stride(0),
+                    "ssm": rstate,
+                    "ssm_stride": rstate.stride(0),
+                }
+
+    def key(self, layer, rows: int) -> one.Build:
+        return one.Build(
+            self.config.model,
+            rows,
+            self.rip,
+            hc_eps=layer.attn_hyper_connection.config.rms_norm_eps,
+            gdn_eps=layer.linear_attn.norm.eps if _is_gdn(layer) else self.gdn_eps,
+        )
+
+    def compile(self) -> int:
+        """Compiles every build of every width; their number."""
+        for rows in self.config.widths:
+            squares.ABI.compile_only(squares.build(self._squares(rows)))
+        keys = {self.key(ly, n) for ly in self.model.layers for n in self.config.widths}
+        for key in keys:
+            one.ABI.compile_only(one.build(key))
+        return len(keys) + len(self.config.widths)
+
+    def _squares(self, rows: int) -> squares.Build:
+        return squares.Build(self.config.model, rows)
+
+    def _table(self, i: int, st_idx: torch.Tensor | None) -> torch.Tensor:
+        """Layer `i`'s pointers in memory, with its state indices at `st_idx`. FULL
+        graphs keep them at one address, so a graph's warm-up writes its tables: an
+        upload in a capture would read host memory at every replay."""
+        at = i, 0 if st_idx is None else st_idx.data_ptr()
+        if at not in self.tables:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(f"{NAME}: a graph captured without its warm-up")
+            a = self.args[i] | ({} if st_idx is None else {"st_idx": st_idx})
+            self.tables[at] = torch.tensor(
+                [
+                    v.data_ptr() if isinstance(v, torch.Tensor) else int(v)
+                    for v in (a[name] for name in one.TABLE)
+                ],
+                dtype=torch.int64,
+            ).to(self.state.device)
+        return self.tables[at]
+
+    def squares(self, rows: int, starts: bool) -> None:
+        """Behind vLLM's own write of the state; `starts`: the first of a step."""
+        rsq, _ = one.scratch_layout(self.shard, rows)["rsq"]
+        args = {
+            "state": self.state,
+            "rsq": self.scratch[rsq:],
+            "epoch": self.epoch,
+            "starts": starts,
+        }
+        squares.ABI.run(squares.build(self._squares(rows)), args)
+
+    def launch(self, i: int, which: int, rows: int, seq: int, st_idx=None) -> int:
+        """Launch `which` of layer `i` as the step's `one` launch `seq` (which picks
+        its barrier slot); returns the next `seq`."""
+        args = {
+            "table": self._table(i, st_idx),
+            "sync": self.slots[seq % 2],
+            "sync_next": self.slots[(seq + 1) % 2],
+            "layer": i,
+            "which": which,
+        }
+        one.ABI.run(one.build(self.key(self.model.layers[i], rows)), args)
+        return seq + 1
+
+    def attend(self, attn, rows: int, positions: torch.Tensor) -> None:
+        """The QSA attention of vLLM on the launch's projections, into `attn` and
+        `gate`."""
+        shape = rows, attn.num_heads, attn.head_dim
+        attn._run_qsa(
+            self.x[:rows],
+            positions,
+            None,
+            None,
+            None,
+            self.attn[:rows].view(shape),
+            qkv=self.qkv[:rows],
+            gate=self.gate[:rows].view(shape),
+            index_qk=self.ixqk[:rows],
+        )
+
+
+class OneDecode(SpecializedDecode):
+    """`SpecializedDecode` on `OneLauncher`."""
+
+    name = NAME
+
+    def __init__(self, model, config: DecodeConfig):
+        launch = OneLauncher(model, config, model.embed_tokens.weight.device)
+        self._start(model, config, launch)
+        logger.info(
+            "%s: %d layers, widths %s, %d builds",
+            NAME,
+            len(model.layers),
+            ",".join(map(str, config.widths)),
+            launch.compile(),
+        )
+
+    def bind_caches(self) -> None:
+        """As `SpecializedDecode.bind_caches`, but states the launches cannot
+        update leave every step to vLLM's decode."""
+        self._kv = None
+        if self._kv_key() is None:
+            return
+        if reasons := cache_reasons(self.model, 1, self.config.model):
+            _declined("the KV caches", reasons)
+            return
+        self.launch.bind_caches()
+        self._kv = self._kv_key()
+
+    def run(
+        self,
+        step: Step,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """`SpecializedDecode.run`; None in a graph's warm-up, where vLLM's forward
+        has to run as well (`MonoDecode.capture_warmup`)."""
+        model, la, rows = self.model, self.launch, step.width
+        if inputs_embeds is None:
+            inputs_embeds = model.embed_input_ids(input_ids)
+        state = la.state[:rows]
+        state.view(rows, L.HC, -1).copy_(inputs_embeds[:, None])
+        la.squares(rows, True)
+        seq = 0
+        for i, layer in enumerate(model.layers):
+            if layer.ple is not None:
+                state.copy_(
+                    layer.ple(
+                        state, input_ids, query_start_loc, ngram_context, full_rows=True
+                    )
+                )
+                la.squares(rows, False)
+            if _is_gdn(layer):
+                md = step.attn_metadata[layer.linear_attn.prefix]
+                st_idx = md.non_spec_state_indices_tensor
+                seq = la.launch(i, one.GDN, rows, seq, st_idx)
+                continue
+            seq = la.launch(i, one.FRONT, rows, seq)
+            la.attend(layer.self_attn, rows, positions)
+            seq = la.launch(i, one.BACK, rows, seq)
+        _, h, _ = model.hyper_connection_mixer.mix(state)
+        return None if model.mono.capture_warmup() else h

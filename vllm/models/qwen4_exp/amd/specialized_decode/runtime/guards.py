@@ -8,7 +8,6 @@ and `FailStop`, which stops the engine once an in-kernel wait gave up."""
 import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import NAME
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
     FAILED,
@@ -96,7 +95,16 @@ def _compact(idx: list[int]) -> str:
     return ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs)
 
 
-def _layer_reasons(layer, sh) -> list[str]:
+def _bf16_reasons(name: str, linear, rows: int, k: int) -> list[str]:
+    w = linear.weight
+    if tuple(w.shape) != (rows, k) or w.dtype != torch.bfloat16:
+        return [f"{name} {tuple(w.shape)} {w.dtype}, not bf16 ({rows}, {k})"]
+    return [] if w.is_contiguous() else [f"{name} not contiguous"]
+
+
+def _layer_reasons(layer, sh, one: bool) -> list[str]:
+    """`one`: for `wide.one`, which reads bf16 GDN projections and takes the
+    shared expert from its own module, both MXFP4 in the other kernels."""
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpSparseMoeBlock
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
@@ -107,9 +115,12 @@ def _layer_reasons(layer, sh) -> list[str]:
     dense: dict[str, torch.Tensor] = {}
     if not isinstance(mlp, Qwen4ExpSparseMoeBlock):
         out.append("a dense MLP")
-    elif not mlp.is_fused_shared_expert_enabled:
+    elif one and mlp.shared_expert is None:
+        out.append("the shared expert fused")
+    elif not one and not mlp.is_fused_shared_expert_enabled:
         out.append("the shared expert not fused")
     else:
+        experts = sh.EXPERTS if one else sh.E_ALL
         ex = mlp.experts.routed_experts
         backend = getattr(ex.quant_method, "mxfp4_backend", None)
         rip = ex.w13_weight.shape[1] // 2
@@ -119,9 +130,9 @@ def _layer_reasons(layer, sh) -> list[str]:
             out.append("routed experts not shuffled")
         elif rip % 128 or rip < sh.RI:
             out.append(f"expert intermediate padded to {rip}")
-        elif tuple(ex.w13_weight.shape) != (sh.E_ALL, 2 * rip, sh.HIDDEN // 2):
+        elif tuple(ex.w13_weight.shape) != (experts, 2 * rip, sh.HIDDEN // 2):
             out.append(f"w13 {tuple(ex.w13_weight.shape)}")
-        elif tuple(ex.w2_weight.shape) != (sh.E_ALL, sh.HIDDEN, rip // 2):
+        elif tuple(ex.w2_weight.shape) != (experts, sh.HIDDEN, rip // 2):
             out.append(f"w2 {tuple(ex.w2_weight.shape)}")
         elif tuple(ex.w13_weight_scale.shape[1:]) != (
             2 * rip,
@@ -137,6 +148,12 @@ def _layer_reasons(layer, sh) -> list[str]:
             "gate": mlp.gate.weight,
             "shared_expert_gate": mlp.shared_expert_gate.weight,
         }
+        if one:
+            for name, linear, rows, k in (
+                ("gate_up_proj", mlp.shared_expert.gate_up_proj, 2 * rip, sh.HIDDEN),
+                ("down_proj", mlp.shared_expert.down_proj, sh.HIDDEN, rip),
+            ):
+                out += _bf16_reasons(f"shared_expert.{name}", linear, rows, k)
     for name in ("attn_hyper_connection", "mlp_hyper_connection"):
         hc = getattr(layer, name)
         if not hc.use_combine or hc.pad_size != sh.DOWN_ROWS - sh.LOWRANK - L.HC:
@@ -152,6 +169,7 @@ def _layer_reasons(layer, sh) -> list[str]:
             and not a.disable_tp_for_ba_proj
             and a.qkvz_layout == "flat"
             and a.activation == "silu"
+            and a.beta_scale == 1.0
             and a.conv1d.bias is None
             and a.norm.activation == "sigmoid"
             and a.norm.group_size is None
@@ -159,8 +177,9 @@ def _layer_reasons(layer, sh) -> list[str]:
         ):
             out.append("GDN layer variant")
         else:
-            out += _fp4_reasons("in_proj_qkvz", a.in_proj_qkvz, sh.QKVZ, sh.HIDDEN)
-            out += _fp4_reasons("out_proj", a.out_proj, sh.HIDDEN, sh.VALUE_DIM)
+            why = _bf16_reasons if one else _fp4_reasons
+            out += why("in_proj_qkvz", a.in_proj_qkvz, sh.QKVZ, sh.HIDDEN)
+            out += why("out_proj", a.out_proj, sh.HIDDEN, sh.VALUE_DIM)
             dense |= {
                 "in_proj_ba": a.in_proj_ba.weight,
                 "conv1d": a.conv1d.weight,
@@ -195,11 +214,12 @@ def _layer_reasons(layer, sh) -> list[str]:
     return out
 
 
-def model_reasons(model, tp: int) -> list[str]:
-    """Every reason the kernels cannot serve the loaded `Qwen4ExpModel`."""
+def model_reasons(model, tp: int, name: str = L.FLASH_NEXT) -> list[str]:
+    """Every reason the kernels cannot serve the loaded `Qwen4ExpModel`, `name`
+    in `L.MODELS`."""
     if tp not in L.TPS:
         return [f"TP {tp}"]
-    sh = L.shard(tp)
+    sh = L.shard(tp, name)
     reasons = []
     if model.start_layer != 0 or model.end_layer != len(model.layers):
         reasons.append("partial layers")
@@ -214,15 +234,15 @@ def model_reasons(model, tp: int) -> list[str]:
         reasons.append(f"experts padded differently by layer: {sorted(rips)}")
     by_reason: dict[str, list[int]] = {}
     for layer in model.layers:
-        for why in _layer_reasons(layer, sh):
+        for why in _layer_reasons(layer, sh, name == L.QWEN4_35B):
             by_reason.setdefault(why, []).append(layer.layer_idx)
     reasons += [f"{why} (layers {_compact(idx)})" for why, idx in by_reason.items()]
     return reasons
 
 
-def cache_reasons(model, tp: int) -> list[str]:
+def cache_reasons(model, tp: int, name: str = L.FLASH_NEXT) -> list[str]:
     """Every reason the kernels cannot update the GDN states vLLM bound."""
-    sh = L.shard(tp)
+    sh = L.shard(tp, name)
     by_reason: dict[str, list[int]] = {}
     if is_conv_state_dim_first():
         return ["conv states stored dim-first"]
@@ -262,11 +282,13 @@ class FailStop:
     every CHECK_EVERY steps the ranks agree on those over the TP CPU group and all
     raise together. A rank that raised alone would leave the others in the next
     collective for ever. A failure is seen within about CHECK_EVERY steps; the
-    error names the waits this rank's CTAs gave up on (`wide.abi` records)."""
+    error names the waits this rank's CTAs gave up on (`wide.abi` records).
+    `name`: the decode's, for the error."""
 
     CHECK_EVERY = 16
 
-    def __init__(self, health: torch.Tensor, rank: int, world: int, group):
+    def __init__(self, name: str, health: torch.Tensor, rank: int, world: int, group):
+        self.name = name
         self.health, self.failed = health, health[FAILED : FAILED + 1]
         self.rank, self.world, self.group = rank, world, group
         self.host = torch.zeros(1, dtype=torch.int32, pin_memory=True)
@@ -297,6 +319,6 @@ class FailStop:
                 f" (rank {self.rank}: {describe_records(records)})" if records else ""
             )
             raise RuntimeError(
-                f"{NAME}: TP ranks {ranks} gave up an in-kernel wait{where}; "
+                f"{self.name}: TP ranks {ranks} gave up an in-kernel wait{where}; "
                 "stopping the engine (without --monokernel, vLLM's decode runs)"
             )

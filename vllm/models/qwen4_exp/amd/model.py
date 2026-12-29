@@ -807,9 +807,11 @@ class Qwen4ExpForCausalLM(
     ) -> torch.Tensor | IntermediateTensors:
         step = self.plan_specialized_decode(input_ids, positions, intermediate_tensors)
         if step is not None:
-            return self.run_specialized_decode(
+            hidden_states = self.run_specialized_decode(
                 step, input_ids, positions, inputs_embeds, kwargs
             )
+            if hidden_states is not None:
+                return hidden_states
         hidden_states = self.model.mono_forward(
             input_ids,
             positions,
@@ -1164,9 +1166,11 @@ class Qwen4ExpForConditionalGeneration(
         lm = cast(Qwen4ExpForCausalLM, self.language_model)
         step = lm.plan_specialized_decode(input_ids, positions, intermediate_tensors)
         if step is not None:
-            return lm.run_specialized_decode(
+            hidden_states = lm.run_specialized_decode(
                 step, input_ids, positions, inputs_embeds, kwargs
             )
+            if hidden_states is not None:
+                return hidden_states
         hidden_states = self.language_model.model.mono_forward(
             input_ids,
             positions,

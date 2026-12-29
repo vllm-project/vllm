@@ -26,7 +26,6 @@ from dataclasses import dataclass
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
 from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
@@ -710,26 +709,9 @@ def build(key: LayerBuild):
 def run(key: LayerBuild, args: dict) -> None:
     """Launch `key`'s kernel on the current stream; `args`: every ABI name
     (tensors by data pointer, ints as is)."""
-    from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
-
-    vals = [
-        v.data_ptr() if isinstance(v, torch.Tensor) else int(v) for v in ABI.pack(args)
-    ]
-    _run_compiled(build(key), *vals, torch.cuda.current_stream())
+    ABI.run(build(key), args)
 
 
 def compile_only(key: LayerBuild) -> None:
-    """Compile `key`'s kernel without launching it (FlyDSL's compile-only
-    mode returns before the launch)."""
-    import os
-
-    old = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = "1"
-    try:
-        f = build(key)
-        f(*ABI.zeros(), stream=torch.cuda.current_stream())
-    finally:
-        if old is None:
-            del os.environ["COMPILE_ONLY"]
-        else:
-            os.environ["COMPILE_ONLY"] = old
+    """Compile `key`'s kernel without launching it."""
+    ABI.compile_only(build(key))

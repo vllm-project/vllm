@@ -77,24 +77,43 @@ class SpecializedDecode:
     """The executor over one `Qwen4ExpModel`: builds the launch state, binds
     it to each KV cache and plans and runs every decode step."""
 
+    name = NAME
+    launch: Any
+
     def __init__(self, model, config: DecodeConfig):
         tp = get_tp_group()
         agree(model_reasons(model, tp.world_size), tp.cpu_group, "the loaded model")
-        self.model, self.config = model, config
+        dev = model.embed_tokens.weight.device
+        launch = Launcher(
+            model, config.widths, tp.world_size, tp.rank_in_group, tp.cpu_group, dev
+        )
+        self._start(model, config, launch)
+        builds = sorted({k for s in config.widths for k in self._keys(s)}, key=repr)
+        for key in builds:
+            K.compile_only(key)
+        logger.info(
+            "%s: %d layers, widths %s, %d builds, %d launches a step, %s TP "
+            "all-reduce lines; other steps run vLLM's decode",
+            NAME,
+            len(model.layers),
+            ",".join(map(str, config.widths)),
+            len(builds),
+            launch.launches,
+            launch.allreduce,
+        )
+
+    def _start(self, model, config: DecodeConfig, launch) -> None:
+        """What every step reads and counts, for any launch state."""
+        tp = get_tp_group()
+        self.model, self.config, self.launch = model, config, launch
         self.gdn_prefix = next(
             ly.linear_attn.prefix
             for ly in model.layers
             if ly.layer_type == "linear_attention"
         )
-        dev = model.embed_tokens.weight.device
-        self.launch = Launcher(
-            model, config.widths, tp.world_size, tp.rank_in_group, tp.cpu_group, dev
-        )
-        builds = sorted({k for s in config.widths for k in self._keys(s)}, key=repr)
-        for key in builds:
-            K.compile_only(key)
         self.failstop = FailStop(
-            self.launch.health,
+            self.name,
+            launch.health,
             tp.rank_in_group,
             tp.world_size,
             tp.cpu_group,
@@ -105,16 +124,6 @@ class SpecializedDecode:
         self.counted = torch.zeros(1, dtype=torch.int32, pin_memory=True)
         self.counted_event: torch.cuda.Event | None = None
         self.counted_at = 0
-        logger.info(
-            "%s: %d layers, widths %s, %d builds, %d launches a step, %s TP "
-            "all-reduce lines; other steps run vLLM's decode",
-            NAME,
-            len(model.layers),
-            ",".join(map(str, config.widths)),
-            len(builds),
-            self.launch.launches,
-            self.launch.allreduce,
-        )
 
     def _keys(self, rows: int) -> list:
         """Every layer's builds at `rows`, in step order."""
@@ -187,10 +196,10 @@ class SpecializedDecode:
             raise RuntimeError(f"Expected attn_metadata dict, got {type(md).__name__}")
         if self._kv_key() != self._kv:
             raise RuntimeError(
-                f"{NAME}: the KV cache was re-bound without bind_caches "
+                f"{self.name}: the KV cache was re-bound without bind_caches "
                 "(ModelState.initialize_kv_cache)"
             )
-        logger.info_once("%s: first specialized step (%d rows)", NAME, width)
+        logger.info_once("%s: first specialized step (%d rows)", self.name, width)
         return Step(width, md)
 
     def run(
@@ -201,7 +210,7 @@ class SpecializedDecode:
         inputs_embeds: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         """`Qwen4ExpModel.forward` of a planned step -> the final mixer's
         hidden states [S, H]. `inputs_embeds`: the multimodal wrapper's
         embeddings of the step's tokens (decode rows are sampled text tokens,
@@ -255,7 +264,7 @@ class SpecializedDecode:
         if self.counted_event is not None and self.counted_event.query():
             logger.info(
                 "%s: %d specialized steps of %d",
-                NAME,
+                self.name,
                 int(self.counted[0]),
                 self.counted_at,
             )

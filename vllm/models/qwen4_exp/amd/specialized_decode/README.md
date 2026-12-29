@@ -5,7 +5,9 @@ Two implementations, chosen by `runtime.serves_wide`:
 - **wide**: Qwen3.8-Flash-Next at TP1 (MI355X and MI350P); also built and
   tested for TP2, which `--monokernel` refuses at startup for now
   (`runtime.SERVED_TPS`);
-- **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`).
+- **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`), steps of up to 16 rows; its
+  steps of 17 to 128 rows run the wide kernels as one launch a layer
+  (`runtime/one.py`, "Wide steps" below).
 
 ## Qwen3.8-Flash-Next specialized decode (wide)
 
@@ -156,13 +158,14 @@ error names the earliest records of the rank's CTAs.
 - `runtime/`: config refusals and widths (`__init__`), step routing
   (`routing`), model and cache refusals and `FailStop` (`guards`), the per-rank
   launch state and the layer launches (`layers`), the executor (`decode`), peer
-  memory (`peer`, as the Kimi-K3 decode's).
+  memory (`peer`, as the Kimi-K3 decode's); Qwen4-35B-A3B's wide steps (`one`).
 - `wide/`: the build key, ABI and scratch layout (`layer`), the shapes
-  (`layout`), the health words (`abi`); `common/`: device primitives (`ops`),
+  (`layout`), the health words (`abi`), Qwen4-35B-A3B's kernels (`one`,
+  `squares`); `common/`: device primitives (`ops`),
   the grid barrier and fold counters (`grid`), build keys (`plan`);
   `stages/`: the batch-tiled GEMM (`tiled`), the gated residual (`hc`), the
   gated delta net (`gdn`), the MoE (`moe`), MXFP4 activations (`mx`), the TP
-  exchange (`exchange`).
+  exchange (`exchange`); `one`'s own phases (`direct`, `gdn_ring`, `moe_ring`).
 
 For profiling, `runtime.layers.TRACE = True` (set in the worker before the
 model is built, for example by a `--worker-extension-cls` module) builds
@@ -195,7 +198,8 @@ vLLM's own modules run eagerly inside the same FULL graph for:
   attention);
 - the final mixer.
 
-Prefill, mixed, wider and PIECEWISE steps run the stock forward.
+Prefill, mixed and PIECEWISE steps run the stock forward, and so do wider steps that
+"Wide steps" below does not take.
 
 The kernel (`mono/`) is built for this model's geometry, vLLM's caches and the BF16 checkpoint:
 
@@ -215,7 +219,8 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
 ```
 
 A step serves at most 16 rows (`MAX_ROWS` in `runtime/mono.py`): 16 requests without MTP, 4 with
-3 draft tokens. At 32 rows (8 requests under MTP3) the stock path measured faster.
+3 draft tokens. At 32 rows (8 requests under MTP3) the stock path measured faster than these
+launches.
 
 Unsupported deployments fail at startup and list every reason (`runtime.mono.unsupported`):
 
@@ -226,6 +231,32 @@ Unsupported deployments fail at startup and list every reason (`runtime.mono.uns
 - another model's shapes;
 - a GPU other than gfx950;
 - a GPU with fewer than 256 CUs (a partition such as DPX).
+
+### Wide steps
+
+Without MTP, pure decode steps of 17 to 128 rows run the wide kernels' phases as one kernel
+(`wide/one.py`), one launch a GDN layer and two a QSA layer:
+
+| layer | launches | phases |
+| --- | --- | --- |
+| GDN (30) | 1 | attn mix, GDN projection + conv, gated delta rule + gated norm, out_proj + combine, MLP mix, router, routing + MXFP4 quantization, experts, MoE combine |
+| QSA (10) | 2, vLLM's QSA attention between them | attn mix, qkv_proj + index_qk_proj; gated o_proj + combine and the MLP half |
+
+The embedding, the PLE block, the QSA attention from its indexer to its output gate and the
+final mixer are vLLM's. The kernel is built for every FULL decode graph of 17 to 128 requests
+(`--compilation-config.decode_cudagraph_capture_request_sizes`); a step runs in the smallest
+graph that holds it.
+
+`--monokernel` is the only switch. A deployment that the launches of up to 16 rows serve but these
+do not starts all the same: the log names every reason and the wider steps run the stock forward.
+The reasons are those of the wide decode above (such as speculative decoding), PIECEWISE-only
+graphs, no such graph, `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME=1`, bf16 routed experts and a bf16
+recurrent state.
+
+**Numerics:** the shared expert runs from an MXFP4 copy of its bf16 weights, with MXFP4
+activations, as a routed expert does; steps of other widths and prefills keep it in bf16. The
+other differences from the stock path are the wide kernels' (the SwiGLU intermediate and the
+transcendentals, above).
 
 ### Layout
 

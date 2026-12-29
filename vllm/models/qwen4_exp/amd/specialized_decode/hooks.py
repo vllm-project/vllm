@@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
     DecodeConfig,
     specialized_decode_config,
 )
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpModel
@@ -39,24 +40,26 @@ class SpecializedDecodeMixin:
         self.specialized_decode = None
 
     def build_specialized_decode(self) -> None:
+        """The executor; None if `runtime.one` cannot serve the loaded model."""
+        from vllm.models.qwen4_exp.amd.specialized_decode.runtime import one
         from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
             SpecializedDecode,
         )
 
-        if self.specialized_decode_config is None:
+        config = self.specialized_decode_config
+        if config is None:
             raise RuntimeError(
                 "build_specialized_decode called without specialized_decode_config"
             )
-        self.specialized_decode = SpecializedDecode(
-            self.model, self.specialized_decode_config
-        )
+        build = SpecializedDecode if config.model == L.FLASH_NEXT else one.build
+        self.specialized_decode = build(self.model, config)
 
     def check_specialized_decode_weight_reload(self) -> None:
-        if getattr(self, "specialized_decode", None) is not None:
+        decode = getattr(self, "specialized_decode", None)
+        if decode is not None:
             raise RuntimeError(
-                "Qwen3.8-Flash-Next specialized decode (--monokernel) caches "
-                "weight pointers at build time and does not support reloading "
-                "weights after initialization."
+                f"{decode.name} caches weight pointers at build time and does not "
+                "support reloading weights after initialization."
             )
 
     def plan_specialized_decode(
@@ -74,7 +77,9 @@ class SpecializedDecodeMixin:
 
     def run_specialized_decode(
         self, step: "Step", input_ids, positions, inputs_embeds, kwargs
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
+        """The planned step's hidden states; None if vLLM's forward has to run
+        too (`runtime.one`, in a graph's warm-up)."""
         decode = self.specialized_decode
         if decode is None:
             raise RuntimeError(
