@@ -212,9 +212,24 @@ class UsageMessage:
             self.gpu_count = torch.xpu.device_count()
             self.gpu_type = torch.xpu.get_device_name(0)
             self.gpu_memory_per_device = torch.xpu.get_device_properties(0).total_memory
-        if current_platform.is_tpu():  # noqa: SIM102
+        if current_platform.is_tpu():
             if not self._report_vllm_jax_usage():
                 logger.exception("Failed to collect TPU information")
+        elif (
+            current_platform.is_out_of_tree() and current_platform.device_type == "tpu"
+        ):
+            # TorchTPU exposes the local chips through the platform, not JAX.
+            if type(current_platform).__module__.startswith("vllm_torchtpu."):
+                self.cuda_runtime = "vllm_torchtpu"
+            try:
+                self.gpu_type = current_platform.get_device_name() or "TPU"
+            except Exception:
+                self.gpu_type = "TPU"
+                logger.debug("Failed to get TPU device name", exc_info=True)
+            try:
+                self.gpu_count = current_platform.device_count()
+            except Exception:
+                logger.debug("Failed to get TPU chip count", exc_info=True)
         self.provider = _detect_cloud_provider()
         self.architecture = platform.machine()
         self.platform = platform.platform()
