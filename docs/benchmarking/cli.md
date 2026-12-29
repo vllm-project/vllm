@@ -1040,7 +1040,7 @@ vllm bench throughput \
 #### Synthetic Random Multimodal (random-mm)
 
 Generate synthetic multimodal inputs for offline throughput testing without external datasets.
-Use `--backend vllm-chat` so that image tokens are counted correctly.
+Use `--backend vllm-chat` (required for multimodal inputs, and ensures image tokens are counted correctly).
 
 ```bash
 vllm bench throughput \

@@ -558,6 +558,137 @@ def test_get_requests_random_mm_with_mm_processor_args(
 
 
 @pytest.mark.benchmark
+def test_throughput_random_mm_without_dataset_path(
+    hf_tokenizer: PreTrainedTokenizerBase,
+) -> None:
+    """Throughput CLI keeps random-mm without --dataset-path and emits images."""
+    args = _parse_throughput_args(
+        "--backend",
+        "vllm-chat",
+        "--dataset-name",
+        "random-mm",
+        "--num-prompts",
+        "1",
+        "--random-input-len",
+        "32",
+        "--random-mm-bucket-config",
+        "{(32, 32, 1): 1.0}",
+    )
+    validate_args(args)
+    assert args.dataset_name == "random-mm"
+
+    (request,) = get_requests(args, hf_tokenizer)
+    assert isinstance(request.prompt, list)
+    (message,) = request.prompt
+    assert message["role"] == "user"
+    assert [part["type"] for part in message["content"]] == ["text", "image_url"]
+    assert request.multi_modal_data is None
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--backend", "vllm", "--dataset-name", "random-mm"],
+        [
+            "--backend",
+            "vllm",
+            "--dataset-name",
+            "random-mm",
+            "--dataset-path",
+            "unused",
+        ],
+        [
+            "--backend",
+            "vllm",
+            "--dataset-name",
+            "random-mm",
+            "--random-mm-base-items-per-request",
+            "0",
+            "--enable-multimodal-chat",
+        ],
+        [
+            "--backend",
+            "hf",
+            "--dataset-name",
+            "random-mm",
+            "--hf-max-batch-size",
+            "2",
+        ],
+        ["--backend", "mii", "--dataset-name", "random-mm"],
+    ],
+)
+def test_throughput_random_mm_rejects_incompatible_backends(argv: list[str]) -> None:
+    """Non-chat backends fail fast when random-mm produces multimodal or chat inputs."""
+    args = _parse_throughput_args(*argv)
+    with pytest.raises(ValueError, match="vllm-chat"):
+        validate_args(args)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    "extra_argv",
+    [
+        ["--random-mm-base-items-per-request", "0"],
+        ["--dataset-path", "unused", "--random-mm-base-items-per-request", "0"],
+        [
+            "--dataset-path",
+            "unused",
+            "--random-mm-num-mm-items-range-ratio",
+            "1",
+            "--random-mm-limit-mm-per-prompt",
+            '{"image": 0, "video": 1}',
+        ],
+    ],
+)
+def test_throughput_random_mm_zero_items_allows_vllm_backend(
+    extra_argv: list[str], hf_tokenizer: PreTrainedTokenizerBase
+) -> None:
+    """Plain --backend vllm still accepts zero-item non-chat random-mm workloads."""
+    args = _parse_throughput_args(
+        "--backend",
+        "vllm",
+        "--dataset-name",
+        "random-mm",
+        "--num-prompts",
+        "1",
+        "--random-input-len",
+        "32",
+        *extra_argv,
+    )
+    validate_args(args)
+    assert args.dataset_name == "random-mm"
+
+    (request,) = get_requests(args, hf_tokenizer)
+    assert isinstance(request.prompt, str)
+    assert request.multi_modal_data == []
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    ("argv", "expected_dataset", "expect_fallback_msg"),
+    [
+        ([], "random", True),
+        (["--dataset-name", "random"], "random", False),
+        (["--dataset-name", "prefix_repetition"], "prefix_repetition", False),
+    ],
+)
+def test_validate_args_dataset_fallback_without_dataset_path(
+    argv: list[str],
+    expected_dataset: str,
+    expect_fallback_msg: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing --dataset-path falls back only for non-synthetic dataset names."""
+    args = _parse_throughput_args(*argv)
+    validate_args(args)
+    assert args.dataset_name == expected_dataset
+    assert ("default to random dataset" in capsys.readouterr().out) is (
+        expect_fallback_msg
+    )
+
+
+@pytest.mark.benchmark
 def test_get_requests_hf_dataset_with_mm_processor_args(
     monkeypatch: pytest.MonkeyPatch,
     hf_tokenizer: PreTrainedTokenizerBase,

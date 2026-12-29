@@ -19,6 +19,7 @@ from vllm.benchmarks.datasets import (
     BenchmarkDataset,
     PrefixRepetitionRandomDataset,
     RandomDataset,
+    RandomMultiModalDataset,
     SampleRequest,
     add_random_dataset_base_args,
     add_random_multimodal_dataset_args,
@@ -664,11 +665,50 @@ def validate_args(args):
         raise ValueError("--prequeue-requests is not supported with --async-engine")
 
     # === Dataset Configuration ===
-    if not args.dataset_path and args.dataset_name != "prefix_repetition":
+    if not args.dataset_path and args.dataset_name not in {
+        "random",
+        "random-mm",
+        "prefix_repetition",
+    }:
         print("When dataset path is not set, it will default to random dataset")
         args.dataset_name = "random"
 
     # === Dataset Name Specific Checks ===
+    if args.dataset_name == "random-mm" and args.backend != "vllm-chat":
+        requires_chat = args.backend != "vllm" or getattr(
+            args, "enable_multimodal_chat", False
+        )
+        if not requires_chat:
+            _, max_num_mm_items, _, _ = (
+                RandomMultiModalDataset().get_mm_item_sampling_params(
+                    base_items_per_request=getattr(
+                        args,
+                        "random_mm_base_items_per_request",
+                        RandomMultiModalDataset.DEFAULT_BASE_ITEMS_PER_REQUEST,
+                    ),
+                    num_mm_items_range_ratio=getattr(
+                        args,
+                        "random_mm_num_mm_items_range_ratio",
+                        RandomMultiModalDataset.DEFAULT_NUM_MM_ITEMS_RANGE_RATIO,
+                    ),
+                    limit_mm_per_prompt=getattr(
+                        args,
+                        "random_mm_limit_mm_per_prompt",
+                        RandomMultiModalDataset.DEFAULT_LIMIT_MM_PER_PROMPT,
+                    ),
+                    bucket_config=getattr(
+                        args,
+                        "random_mm_bucket_config",
+                        RandomMultiModalDataset.DEFAULT_MM_ITEM_BUCKET_CONFIG,
+                    ),
+                )
+            )
+            requires_chat = max_num_mm_items > 0
+        if requires_chat:
+            raise ValueError(
+                "--dataset-name random-mm requires --backend vllm-chat "
+                "for multimodal inputs."
+            )
     # --hf-subset and --hf-split: only used
     # when dataset_name is 'hf'
     if args.dataset_name != "hf" and (
