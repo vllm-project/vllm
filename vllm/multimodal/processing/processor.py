@@ -2123,8 +2123,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             i = bisect_left(anchors, num_tokens)
             while (context := context_at(seg_idx, anchor := anchors[i - 1])) is None:
                 i -= 1
-            context, context_text = context
-            text = tokenizer.decode(context + seg_ids[anchor:num_tokens])
+            context_ids, context_text = context
+            text = tokenizer.decode(context_ids + seg_ids[anchor:num_tokens])
             piece = text[len(context_text) :]
             if not text.startswith(context_text) or not prompt_text.startswith(
                 piece, seg_start + known[anchor]

@@ -960,7 +960,7 @@ def test_default_load_selection_defers_existence_checks_to_worker():
             return (load, values[load].to(device)) if load in values else False
 
     worker = MemoryWorker()
-    cache = {}
+    cache: dict[str, torch.Tensor] = {}
     try:
         assert not coordinator.prepare(owner, [0, 1], reserve=manager.reserve_loads)
         assert not coordinator.prepare(
@@ -975,7 +975,7 @@ def test_default_load_selection_defers_existence_checks_to_worker():
         assert entered.wait(5)
         assert worker.progress(cache) == ({}, set())
         finish.set()
-        results = {}
+        results: dict[str, bool] = {}
         deadline = time.monotonic() + 5
         while len(results) < len(jobs):
             assert time.monotonic() < deadline

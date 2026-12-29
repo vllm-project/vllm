@@ -1020,6 +1020,7 @@ def test_video_scoped_frame_limits(
     # At 2 fps this three-second clip has six frames before applying limits.
     # Check a request override, then the engine default, including cache hits.
     default_frames = engine_kwargs.get("max_frames", engine_kwargs.get("min_frames"))
+    kwargs: dict[str, Any]
     for kwargs, num_frames in [(request_kwargs, expected_frames), ({}, default_frames)]:
         indices = np.linspace(0, 11, num_frames).round().astype(int)
         timestamps = indices.reshape(-1, 2).mean(axis=1) / 4.0
