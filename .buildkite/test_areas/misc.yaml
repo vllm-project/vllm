@@ -1054,6 +1054,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Batch Invariance"
   key: batch-invariance-h100
+  gpu_memory_gib: 39
   automatic_shard: true
   timeout_in_minutes: 60
   device: h100
@@ -1073,8 +1074,8 @@ steps:
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
-    - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
-    - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
+    - VLLM_GPU_MEMORY_UTILIZATION=0.9 VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
+    - VLLM_GPU_MEMORY_UTILIZATION=0.9 VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
   mirror:
     amd:
       # Run on PRs even when the H100 step is optional (nightly only).
@@ -1167,6 +1168,7 @@ steps:
 # test_fused_allreduce_rms_norm_batch_invariant.py hardcodes nprocs=2.
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)"
   key: batch-invariance-distributed-2xh100
+  gpu_memory_gib: 13
   automatic_shard: true
   timeout_in_minutes: 20
   device: h100
@@ -1258,6 +1260,7 @@ steps:
 - label: ":nvidia: (H100) [Nightly] Acceptance Length"
   device: h100
   key: acceptance-length-test-large-models
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 45
   optional: true

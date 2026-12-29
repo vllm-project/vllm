@@ -466,6 +466,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Speculators Correctness"
   key: speculators-correctness
+  gpu_memory_gib: 39
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
