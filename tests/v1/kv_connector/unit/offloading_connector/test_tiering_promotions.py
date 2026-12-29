@@ -393,31 +393,31 @@ def test_refused_hit_ignores_lookups_of_windows_that_miss_a_chunk(monkeypatch):
     _run_with_fixed_window_lookups(cpu_chunks=16, expected_hit_chunks=14)
 
 
+def test_refused_hit_ignores_lookups_that_cannot_enlarge_the_load(monkeypatch):
+    """The lookup of chunk 9 never resolves, but a larger boundary commits, so the
+    request does not wait for it."""
+    _fix_window_lookups(monkeypatch, {9: LookupResult.RETRY})
+    _run_with_fixed_window_lookups(cpu_chunks=16, expected_hit_chunks=14)
+
+
 @pytest.mark.parametrize(
-    "open_chunk,cpu_chunks,expected_hit_chunks",
-    [(9, 16, 14), (13, 12, 10)],
-    ids=["below_the_winner", "past_a_refused_boundary"],
+    "open_chunk", [9, 13], ids=["below_a_refused_boundary", "past_a_refused_boundary"]
 )
-def test_refused_hit_ignores_lookups_that_cannot_enlarge_the_load(
-    monkeypatch, open_chunk, cpu_chunks, expected_hit_chunks
+def test_refused_hit_waits_for_a_lookup_that_may_enlarge_the_load(
+    monkeypatch, open_chunk
 ):
-    """The lookup of `open_chunk` never resolves. A larger boundary commits, or a
-    smaller one is refused for room, so the request does not wait for it."""
-    _fix_window_lookups(monkeypatch, {open_chunk: LookupResult.RETRY})
-    _run_with_fixed_window_lookups(cpu_chunks, expected_hit_chunks)
-
-
-def test_refused_hit_waits_for_a_lookup_that_may_enlarge_the_load(monkeypatch):
-    """9 chunks would load while the lookup of chunk 9 is open. The request waits,
-    promotes nothing meanwhile, and then loads 10."""
+    """At most 10 chunks fit. A smaller load would commit while the lookup of chunk
+    9 is open, and one of 10 while that of chunk 13 is. The request waits for the
+    lookup, promotes nothing meanwhile, and then loads 10."""
     promoted = []
     submit_load = FixedWindowTier.submit_load
 
     def record_load(self, job):
-        promoted.append(len(job.requested_keys))
+        promoted.append((len(job.requested_keys), self.max_answers))
         submit_load(self, job)
 
     monkeypatch.setattr(FixedWindowTier, "submit_load", record_load)
-    _fix_window_lookups(monkeypatch, {9: LookupResult.RETRY}, max_answers=3)
+    _fix_window_lookups(monkeypatch, {open_chunk: LookupResult.RETRY}, max_answers=3)
     _run_with_fixed_window_lookups(cpu_chunks=12, expected_hit_chunks=10)
-    assert promoted == [12]
+    # One promotion of 12 chunks, with no open answer left.
+    assert promoted == [(12, 0)]

@@ -1841,13 +1841,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor
-        if any(
-            boundary > num_cached_tokens
-            and (hi == len(boundaries) or boundary < boundaries[hi])
-            for boundary in unresolved
-        ):
+        if any(boundary > num_cached_tokens for boundary in unresolved):
             # A larger load may still commit once its lookups converge. One past
-            # a refused boundary would be refused too.
+            # a refusal can too, if other requests release their pins meanwhile.
             if committed is not None:
                 req_status.load_sources = dict(committed.sources)
             self._release_plan(req_status)
