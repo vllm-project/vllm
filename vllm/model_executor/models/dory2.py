@@ -5,7 +5,7 @@
 
 import math
 import types
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -65,8 +65,12 @@ QKV_PROJECTION_ROLES = ("q_proj", "k_proj", "v_proj")
 class Dory2PackedMethod(LinearMethodBase):
     kernel: "MarlinMxfp8LinearKernel | MarlinNvFp4LinearKernel"
 
-    def __init__(self, shape):
+    def __init__(self, shape, fmt, kernel_cls, config):
+        supported, reason = kernel_cls.is_supported()
+        if not supported:
+            raise ValueError(f"Dory2.0 {fmt} requires Marlin: {reason}")
         self.shape = shape
+        self.kernel = kernel_cls(config)
 
     def create_weights(self, *args, **kwargs):
         raise RuntimeError(
@@ -84,24 +88,26 @@ class Dory2PackedMethod(LinearMethodBase):
 
 class Dory2MxFp8Method(Dory2PackedMethod):
     def __init__(self, shape):
-        super().__init__(shape)
         from vllm.model_executor.kernels.linear.mxfp8 import Mxfp8LinearLayerConfig
         from vllm.model_executor.kernels.linear.mxfp8.marlin import (
             MarlinMxfp8LinearKernel,
         )
 
-        self.kernel = MarlinMxfp8LinearKernel(Mxfp8LinearLayerConfig(shape))
+        super().__init__(
+            shape, "MXFP8", MarlinMxfp8LinearKernel, Mxfp8LinearLayerConfig(shape)
+        )
 
 
 class Dory2NvFp4Method(Dory2PackedMethod):
     def __init__(self, shape):
-        super().__init__(shape)
         from vllm.model_executor.kernels.linear.nvfp4 import NvFp4LinearLayerConfig
         from vllm.model_executor.kernels.linear.nvfp4.marlin import (
             MarlinNvFp4LinearKernel,
         )
 
-        self.kernel = MarlinNvFp4LinearKernel(NvFp4LinearLayerConfig())
+        super().__init__(
+            shape, "NVFP4", MarlinNvFp4LinearKernel, NvFp4LinearLayerConfig()
+        )
 
     def process_weights_after_loading(self, layer):
         layer.register_parameter(
@@ -121,7 +127,7 @@ class PackedFormat:
     elements_per_byte: int
     weight_dtype: torch.dtype
     scale_dtype: torch.dtype
-    method: type[Dory2PackedMethod]
+    method: Callable[[tuple[int, int]], Dory2PackedMethod]
     tensor_scale: bool = False
 
 
@@ -140,6 +146,7 @@ def install_packed_linear(module, fmt):
     n, k = w.shape
     if k % spec.block_size:
         raise ValueError(f"{fmt} block size does not divide input size {k}")
+    method = spec.method((n, k))
     w.requires_grad_(False)
     w.data = torch.empty(
         n, k // spec.elements_per_byte, dtype=spec.weight_dtype, device=w.device
@@ -161,7 +168,7 @@ def install_packed_linear(module, fmt):
                 requires_grad=False,
             ),
         )
-    module.quant_method = spec.method((n, k))
+    module.quant_method = method
     if isinstance(module, nn.Linear):
         module.__class__ = Dory2PackedLinear
 

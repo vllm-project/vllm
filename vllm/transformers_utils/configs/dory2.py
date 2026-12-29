@@ -25,10 +25,10 @@ class Dory2Config(PreTrainedConfig):
     n_output_layers: int = 14
     n_recurrent_loops: int = 4
     recurrent_kv_cache_mode: str = "per_loop"
-    # Serve one loop count (n_recurrent_loops) with each loop's conditioning folded
-    # into per-loop copies of the conditioned layers' first and last matrices.
-    # The copies are stored in the model dtype; with per_tensor_quantization they
-    # are built from the decoded matrices and are not packed again.
+    # Trade GPU memory for faster decoding at a fixed n_recurrent_loops.
+    # Folding keeps the original weights and adapters and adds per-loop copies
+    # of the conditioned layers' input and output matrices in the model dtype
+    # (BF16 even for packed NVFP4 and MXFP8 weights).
     fold_loop_conditioning: bool = False
     per_tensor_quantization: dict[str, Any] | None = None
     num_attention_heads: int = 24

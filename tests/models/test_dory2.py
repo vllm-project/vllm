@@ -120,6 +120,23 @@ def test_fold_loop_conditioning_matches_conditioned_sublayer(rank):
         torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("fmt", ["NVFP4", "MXFP8"])
+def test_packed_linear_rejects_unsupported_platform(monkeypatch, fmt):
+    from vllm.model_executor.layers.quantization.utils import (
+        marlin_utils_fp4,
+        marlin_utils_fp8,
+    )
+    from vllm.model_executor.models.dory2 import install_packed_linear
+    from vllm.platforms.cpu import CpuPlatform
+
+    utils = marlin_utils_fp4 if fmt == "NVFP4" else marlin_utils_fp8
+    monkeypatch.setattr(utils, "current_platform", CpuPlatform())
+    layer = torch.nn.Linear(128, 64, bias=False)
+    with pytest.raises(ValueError, match=rf"{fmt}.*Marlin"):
+        install_packed_linear(layer, fmt)
+    assert layer.weight.shape == (64, 128)
+
+
 @torch.no_grad()
 def test_fold_reads_packed_and_split_matrices():
     """Recover mixed projection rows through real kernels, including tile padding."""
