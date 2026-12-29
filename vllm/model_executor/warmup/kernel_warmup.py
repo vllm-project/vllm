@@ -605,18 +605,21 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
 
     gathered: list[tuple[object, dict] | None] = [None] * tune_group.world_size
     torch.distributed.all_gather_object(gathered, local, group=tune_group.cpu_group)
-    if any(entry is None for entry in gathered):
-        return False
-    metadata = gathered[0][0]
-    if any(entry[0] != metadata for entry in gathered):
+    entries: list[tuple[object, dict]] = []
+    for entry in gathered:
+        if entry is None:
+            return False
+        entries.append(entry)
+    metadata = entries[0][0]
+    if any(entry[0] != metadata for entry in entries):
         return False
 
-    configs = gathered[0][1]
-    if all(entry[1] == configs for entry in gathered):
+    configs = entries[0][1]
+    if all(entry[1] == configs for entry in entries):
         loaded = tuner.load_configs(str(cache_path))
     else:
         merged: dict = {}
-        for _, rank_configs in gathered:
+        for _, rank_configs in entries:
             merged.update(rank_configs)
         payload = dict(merged)
         if metadata is not None:
