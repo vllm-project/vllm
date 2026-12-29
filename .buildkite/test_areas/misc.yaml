@@ -75,6 +75,7 @@ steps:
   timeout_in_minutes: 45
   source_file_dependencies: &v1-core-kv-metrics-deps
     - vllm/config/
+    - vllm/env_override.py
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
@@ -92,6 +93,7 @@ steps:
     - vllm/transformers_utils/
     - vllm/utils/
     - vllm/v1/
+    - examples/disaggregated/kv_load_failure_recovery_offline/
     - tests/v1/core
     - tests/v1/executor
     - tests/v1/kv_offload
@@ -101,7 +103,7 @@ steps:
     - tests/v1/kv_connector/unit
     - tests/v1/ec_connector/unit
     - tests/v1/metrics
-    - tests/entrypoints/openai/correctness/test_lmeval.py
+    - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -232,6 +234,27 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -rs tests/v1/kv_connector/unit/moriio
 
+# MoRI-IO PP needs four GPUs to cover PP4 and a failure in one of two TP chains.
+- label: ":amd: (MI355) MoRI-IO Pipeline Transport"
+  key: amd-mori-io-pp-transport-mi355
+  automatic_shard: true
+  dind: false
+  device: mi355_4
+  num_devices: 4
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/distributed/pp_transport/
+  - vllm/distributed/parallel_state.py
+  - vllm/v1/worker/startup_plan.py
+  - tests/distributed/test_pp_transport.py
+  - requirements/test/rocm.txt
+  commands:
+  - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+  - pytest -v -s -rs tests/distributed/test_pp_transport.py -k mori_io
+
 # Most UMBP tests need mori and skip on CUDA. Run them all on MI355 whenever
 # the connector or its tests change.
 - label: ":amd: (MI355 DPX) UMBP Connector Unit Tests"
@@ -325,6 +348,8 @@ steps:
   working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
+  amd_run_all_exclude_patterns:
+  - csrc/
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/moriio/
   - vllm/distributed/kv_transfer/kv_connector/v1/base.py
@@ -333,6 +358,35 @@ steps:
   - examples/disaggregated/disaggregated_serving/moriio_toy_proxy_server.py
   - tests/v1/kv_connector/moriio_integration/
   - requirements/test/rocm.txt
+  - csrc/core/
+  - csrc/activation_kernels.cu
+  - csrc/async_util.cuh
+  - csrc/attention/merge_attn_states.cu
+  - csrc/cache_kernels.cu
+  - csrc/concat_mla_q.cuh
+  - csrc/cub_helpers.h
+  - csrc/cuda_vec_utils.cuh
+  - csrc/dispatch_utils.h
+  - csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu
+  - csrc/layernorm_kernels.cu
+  - csrc/moe/moe_align_sum_kernels.cu
+  - csrc/moe/topk_softmax_kernels.cu
+  - csrc/pos_encoding_kernels.cu
+  - csrc/quantization/utils.cuh
+  - csrc/quantization/vectorization.cuh
+  - csrc/quantization/vectorization_utils.cuh
+  - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+  - csrc/quantization/w8a8/fp8/common.cuh
+  - csrc/rocm/attention_dispatch.cu
+  - csrc/rocm/attention_kernels.cuh
+  - csrc/rocm/generate_paged_attn.py
+  - csrc/rocm/skinny_gemms.cuh
+  - csrc/rocm/skinny_gemms_llmm1.cu
+  - csrc/rocm/skinny_gemms_wvsplitk.cu
+  - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+  - csrc/torch_utils.h
+  - csrc/type_convert.cuh
+  - csrc/cuda_view.cu
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -382,7 +436,7 @@ steps:
     - pytest -v -s -m 'not cpu_test' tests/v1/metrics
     # Integration test for streaming correctness (requires special branch).
     - pip install -U git+https://github.com/vllm-project/lm-evaluation-harness.git@streaming-api
-    - pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+    - pytest -v -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   mirror:
     amd:
       automatic_shard: true
@@ -681,6 +735,8 @@ steps:
   commands:
   - pytest -v -s tests/detokenizer
   - pytest -v -s -m 'not cpu_test' tests/multimodal
+  # test_video.py marks every test cpu_test, including its CUDA decoder tests.
+  - pytest -v -s tests/multimodal/test_video.py -k pynvvideocodec
   - pytest -v -s tests/utils_
   mirror:
     amd:
@@ -828,6 +884,9 @@ steps:
   - vllm/config/
   - vllm/device_allocator/
   - vllm/connections.py
+  - vllm/distributed/parallel_state.py
+  - vllm/distributed/device_communicators/all2all.py
+  - vllm/forward_context.py
   - vllm/engine/arg_utils.py
   - vllm/renderers/chat_utils/
   - vllm/entrypoints/mcp/
@@ -874,6 +933,7 @@ steps:
   - tests/test_logprobs.py
   - tests/test_outputs.py
   - tests/test_pcp_dp.py
+  - tests/distributed/test_dcp_a2a.py
   - tests/test_pooling_params.py
   - tests/test_quantization_revision_pin.py
   - tests/test_ray_env.py
@@ -898,6 +958,8 @@ steps:
   - tests/tools/test_check_agent_files.py
   - tools/pre_commit/check_trust_remote_code.py
   - tests/tools/test_check_trust_remote_code.py
+  - tools/pre_commit/check_e2e_server_tests.py
+  - tests/tools/test_check_e2e_server_tests.py
   - tools/pre_commit/check_dead_code.py
   - tools/pre_commit/dead_code_allowlist.txt
   - tests/tools/test_check_dead_code.py
@@ -916,15 +978,24 @@ steps:
   - tests/parser
   - tests/transformers_utils
   - tests/config
+  - tests/config_utils.py
   - tests/device_allocator
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s -m 'cpu_test' tests/multimodal
   - pytest -v -s tests/config
+  - >-
+    pytest -v -s
+    tests/test_pcp_dp.py
+    tests/distributed/test_dcp_a2a.py::test_dcp_group_ranks_match_collective_order
+    tests/distributed/test_dcp_a2a.py::TestLSEWeightedCombine
+    --deselect=tests/test_pcp_dp.py::test_dispatch_reuses_existing_groups
+    --deselect=tests/distributed/test_dcp_a2a.py::TestLSEWeightedCombine::test_importable
   - pytest -v -s tests/tools/test_check_test_tethering.py
   - pytest -v -s tests/tools/test_check_agent_files.py
   - pytest -v -s tests/tools/test_check_trust_remote_code.py
+  - pytest -v -s tests/tools/test_check_e2e_server_tests.py
   - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
 
@@ -1000,6 +1071,7 @@ steps:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+    - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
     - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
@@ -1059,6 +1131,7 @@ steps:
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
+    - VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s tests/v1/determinism/test_batch_invariance.py -k 'bs1_vs_bsN or ragged_chunked_prefill or gdn'
   mirror:
     amd:
       label: ":amd: (MI355) Batch Invariance"
@@ -1191,7 +1264,8 @@ steps:
   num_devices: 1
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - tests/v1/spec_decode/test_acceptance_length.py
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
@@ -1210,7 +1284,8 @@ steps:
       - image-build-amd
       working_dir: "/vllm-workspace/"
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - tests/v1/spec_decode/test_acceptance_length.py
       - vllm/platforms/rocm.py
       commands:

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-mod abort_requests;
 mod anthropic;
 mod cache;
 mod checkpoint;
@@ -16,31 +15,30 @@ mod lora;
 mod metrics;
 pub(crate) mod openai;
 mod output_log;
-mod pause;
 mod profile;
 pub(super) mod render;
+mod rl;
 mod server_info;
 mod sleep;
 mod tokenize;
 mod version;
-mod weight_checker;
-mod weight_transfer;
-mod world_size;
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
+use axum::Router;
+use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{MethodRouter, get, post};
-use axum::{Json, Router};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::routes::rl::{abort_requests, pause, weight_checker, weight_transfer, world_size};
 use crate::state::AppState;
+use crate::utils::Json;
 
 const SCALE_OUT_DISABLED_MESSAGE: &str =
     "Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.";
@@ -106,7 +104,8 @@ impl RouteGates {
     fn resolve(state: &AppState) -> Self {
         Self {
             dev_mode: state.api_server_options.server_dev_mode,
-            runtime_lora_updating: state.api_server_options.allow_runtime_lora_updating,
+            runtime_lora_updating: (state.engine_core())
+                .is_some_and(|engine_core| engine_core.config.allow_runtime_lora_updating),
             scale_out: state.api_server_options.enable_scale_out,
         }
     }
@@ -122,10 +121,11 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     // Admin, LoRA lifecycle, checkpoint, and KV event routes drive the
     // engine-core client directly, so they are only served over an
     // `EngineCoreLlm`.
-    let has_engine_core = state.has_engine_core_client();
+    let has_engine_core = state.engine_core().is_some();
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
+    let orca_layer = from_fn_with_state(state.clone(), middleware::report_orca_load);
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
@@ -135,8 +135,14 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/version", get(version::version))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
-        .route("/v1/completions", post(openai::completions))
-        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route(
+            "/v1/completions",
+            post(openai::completions).layer(orca_layer.clone()),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(openai::chat_completions).layer(orca_layer),
+        )
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
         // TODO: implement elastic EP scaling.
@@ -245,6 +251,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if gates.dev_mode {
+        warn!(
+            "SECURITY WARNING: Development endpoints are enabled! This should NOT be used in \
+             production!"
+        );
         // Development-only
         router = router
             .route("/reset_prefix_cache", post(cache::reset_prefix_cache))
@@ -259,6 +269,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 "/shutdown_weight_transfer_engine",
                 post(weight_transfer::shutdown_weight_transfer_engine),
             )
+            .route("/stage_weights", post(weight_transfer::stage_weights))
             .route(
                 "/start_weight_update",
                 post(weight_transfer::start_weight_update),
@@ -297,7 +308,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
     }
 
-    if let Some(profiler) = &state.profiler {
+    if let Some(profiler) = state.profiler() {
         warn!(
             mode = profiler,
             "profiler is enabled in the API server; \
@@ -314,10 +325,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     let enable_access_log = state.access_log.enabled;
     let mut router = router
         .with_state(state.clone())
-        .layer(match state.api_server_options.request_body_limit_bytes {
-            Some(limit) => DefaultBodyLimit::max(limit),
-            None => DefaultBodyLimit::disable(),
-        })
+        .layer(middleware::request_body_layer(
+            state.api_server_options.request_body_limit_bytes,
+        ))
         .layer(middleware::request_runtime_layer(state.clone()))
         .layer(from_fn_with_state(
             state.clone(),
@@ -387,7 +397,7 @@ fn strip_root_path(mut request: Request, root_path: &str) -> Request {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod http_client_tests;

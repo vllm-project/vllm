@@ -250,7 +250,12 @@ class SparseDiskWeightTransferEngine(
 
         if self._draft_reload_pending:
             raise RuntimeError("draft update finished without receiving a version")
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
         if self.model is self._default_model:
             self._finished = self._loaded
 
@@ -651,6 +656,7 @@ class SparseDiskTrainerWeightTransferEngine(
             source=source,
             is_sender=init_info.is_sender,
         )
+        engine._apply_pause_config(init_info)
         if engine.is_sender:
             client.init_weight_transfer_engine(
                 {"patch_dir": engine.patch_dir, "base_version": engine.version}
@@ -667,6 +673,7 @@ class SparseDiskTrainerWeightTransferEngine(
         """Update the inference side to the last published version."""
         if not self.is_sender:
             return
-        self.client.start_weight_update()
-        self.client.update_weights({"version": self.version})
-        self.client.finish_weight_update()
+        with self._pause_for_update():
+            self.client.start_weight_update()
+            self.client.update_weights({"version": self.version})
+            self.client.finish_weight_update()

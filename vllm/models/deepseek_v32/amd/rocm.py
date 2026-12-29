@@ -7,6 +7,7 @@ import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -17,15 +18,41 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention, DeepseekV32Indexer
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    dsa_indexer_uses_fp4,
+)
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.attention.ops.pcp import sync_replicated_decode_rows
+from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+    MXFP4_BLOCK_SIZE,
+    rocm_paged_mxfp4_cache_layout,
+)
 
 
 class DeepseekV32ROCmIndexerCache(DeepseekV32IndexerCache):
-    def get_attn_backend(self):
+    def __init__(
+        self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
+    ):
+        vllm_config = get_current_vllm_config()
+        mxfp4 = dsa_indexer_uses_fp4(vllm_config)
+        if mxfp4:
+            # Packed e2m1 values, then one e8m0 byte per 32 of them.
+            dim = vllm_config.model_config.hf_text_config.index_head_dim
+            head_dim = dim // 2 + dim // MXFP4_BLOCK_SIZE
+        super().__init__(head_dim, dtype, prefix, cache_config)
+        self.mxfp4 = mxfp4
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.mxfp4:
+            from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
+                DeepseekV32RocmMxfp4IndexerBackend,
+            )
+
+            return DeepseekV32RocmMxfp4IndexerBackend
         return DeepseekV32IndexerBackend
 
     @property
@@ -60,8 +87,18 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         )
 
         self.indexer_op: SparseAttnIndexer | None = None
+        self._indexer_mxfp4 = (
+            self.indexer is not None and self.indexer.k_cache.mxfp4  # type: ignore[attr-defined]
+        )
         if self.indexer is not None:
-            self.indexer_op = SparseAttnIndexer(
+            indexer_op_cls = SparseAttnIndexer
+            if self._indexer_mxfp4:
+                from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
+                    RocmSparseAttnIndexer,
+                )
+
+                indexer_op_cls = RocmSparseAttnIndexer
+            self.indexer_op = indexer_op_cls(
                 self.indexer.k_cache,
                 self.indexer.quant_block_size,
                 self.indexer.scale_fmt,
@@ -72,8 +109,8 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 topk_indices_buffer,
                 skip_k_cache_insert=not self.use_pcp,
             )
-        self._fp8_kv = is_quantized_kv_cache(self.kv_cache_dtype)
-        self._fp8_kv_needs_view = self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla"
+        # AITER consumes BF16 queries for the block-scaled fp8_ds_mla cache.
+        self._fp8_query = self._fp8_kv_needs_view
 
     def forward(  # type: ignore[override]
         self,
@@ -125,54 +162,13 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
     def _run_indexer(
         self,
         q_c: torch.Tensor,
-        index_q_fp8: torch.Tensor | None,
+        index_q_fp8: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
         index_k: torch.Tensor | None,
         index_weights_out: torch.Tensor | None,
     ) -> None:
         """Run the ROCm sparse indexer (forward_hip) if this layer has an indexer."""
         if self.indexer_op is not None:
             self.indexer_op.forward_hip(q_c, index_q_fp8, index_k, index_weights_out)
-
-    def _build_q_for_attn(
-        self,
-        ql_nope: torch.Tensor,
-        mqa_q: torch.Tensor,
-        num_actual: int,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self._fp8_kv:
-            # fp8 KV: mqa_q is the full [ql_nope; q_pe] packed as fp8.
-            return mqa_q[:num_actual]
-
-        return (ql_nope[:num_actual], mqa_q[:num_actual])
-
-    def _compute_uv_out(
-        self,
-        attn_out: torch.Tensor,
-        output: torch.Tensor,
-        num_actual: int,
-    ) -> None:
-        x = attn_out.view(
-            num_actual, self.num_local_heads, self.kv_lora_rank
-        ).transpose(0, 1)  # (N, tokens, L)
-        out_view = output[:num_actual].view(
-            num_actual, self.num_local_heads, self.v_head_dim
-        )
-
-        if self.is_aiter_triton_fp4_bmm_enabled:
-            rocm_aiter_ops.batched_gemm_a16wfp4(
-                x, self.W_V, self.W_V_scale, out_view, transpose_bm=True, prequant=True
-            )
-        elif self.is_aiter_triton_fp8_bmm_enabled:
-            rocm_aiter_ops.triton_fp8_bmm(
-                x,
-                self.W_V,
-                self.W_V_scale,
-                group_size=128,
-                transpose_bm=True,
-                YQ=out_view,
-            )
-        else:
-            torch.bmm(x, self.W_UV, out=out_view.transpose(0, 1))
 
     @eager_break_during_capture
     def _fused_attention(
@@ -195,6 +191,16 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             attn_metadata = attn_metadata_raw
 
         attn_metadata = cast(MLACommonMetadata | None, attn_metadata)
+        if (
+            attn_metadata is not None
+            and self.use_pcp
+            and not self.pcp_shard_decode_requests
+            and attn_metadata.num_decode_tokens > 0
+        ):
+            sync_replicated_decode_rows(
+                (q_c, kv_c, k_pe, index_k, index_weights),
+                attn_metadata.num_decode_tokens,
+            )
 
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
@@ -218,6 +224,13 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_k_cache = self.indexer.k_cache.kv_cache
             indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
             index_k_out = torch.empty_like(index_k) if self.use_pcp else None
+            indexer_cache_mxfp4 = None
+            if self._indexer_mxfp4 and indexer_k_cache.numel():
+                indexer_cache_mxfp4 = rocm_paged_mxfp4_cache_layout(
+                    self.indexer.n_head,
+                    self.indexer.head_dim,
+                    indexer_k_cache.shape[1],
+                )
             indexer_softmax_scale = self.indexer.softmax_scale
             indexer_n_head_scale = self.indexer.n_head**-0.5
         else:
@@ -229,6 +242,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_k_cache = None
             indexer_cache_shuffled = False
             index_k_out = None
+            indexer_cache_mxfp4 = None
             indexer_softmax_scale = 0.0
             indexer_n_head_scale = 0.0
 
@@ -278,6 +292,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_slot_mapping=indexer_slot,
             indexer_k_cache=indexer_k_cache,
             indexer_cache_shuffled=indexer_cache_shuffled,
+            indexer_cache_mxfp4=indexer_cache_mxfp4,
             mla_kv_cache=mla_kv_cache,
             mla_kv_cache_dtype=self.kv_cache_dtype,
             mla_k_scale=mla_k_scale,
@@ -329,7 +344,8 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_n_head_scale,
             has_indexer=index_q is not None,
             index_rope_interleave=self._index_rope_interleave,
-            quantize_mqa=self._fp8_kv and not use_mha,
+            quantize_mqa=self._fp8_query and not use_mha,
+            index_q_mxfp4=index_q is not None and self._indexer_mxfp4,
         )
 
         if index_q is not None:
@@ -337,6 +353,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
         if attn_metadata is None:
+            self.reserve_profile_memory(output)
             output.zero_()
             return
 
@@ -373,11 +390,12 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
-        q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
-        attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q_for_attn, kv_cache, attn_metadata, self
+        q = mqa_q[:num_actual]
+        self._forward_mqa(
+            q if self._fp8_query else (ql_nope[:num_actual], q),
+            kv_cache,
+            attn_metadata,
+            output[:num_actual],
         )
-
-        self._compute_uv_out(attn_out, output, num_actual)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

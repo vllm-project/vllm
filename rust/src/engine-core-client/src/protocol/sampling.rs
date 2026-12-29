@@ -170,6 +170,20 @@ pub struct EngineCoreSamplingParams {
 }
 
 impl EngineCoreSamplingParams {
+    /// Entries per sample logprobs row this request asks for: the sampled token
+    /// plus Python's `SamplingParams.num_logprobs` candidates (`logprobs`, else
+    /// one per `logprob_token_ids` entry). `None` keeps the whole row: `-1`
+    /// asks for the full vocabulary, and a request without sample logprobs gets
+    /// no rows.
+    pub(crate) fn sample_logprobs_width(&self) -> Option<usize> {
+        let num_logprobs = match (self.logprobs, &self.logprob_token_ids) {
+            (Some(num_logprobs), _) => usize::try_from(num_logprobs).ok()?,
+            (None, Some(token_ids)) if !token_ids.is_empty() => token_ids.len(),
+            (None, _) => return None,
+        };
+        Some(num_logprobs + 1)
+    }
+
     /// Constructs a default sampling params for testing purposes only.
     pub fn for_test() -> Self {
         Self {
@@ -227,8 +241,8 @@ mod tests {
         assert_eq!(parse("{}").unwrap(), params(0, 0));
         assert_eq!(parse(r#"{"max_pattern_size": 4}"#).unwrap(), params(4, 0));
         assert_eq!(parse(r#"{"min_count": 3}"#).unwrap(), params(0, 3));
-        assert!(parse(r#"{"max_pattern_size": null}"#).is_err());
-        assert!(parse(r#"{"min_count": "3"}"#).is_err());
+        parse(r#"{"max_pattern_size": null}"#).unwrap_err();
+        parse(r#"{"min_count": "3"}"#).unwrap_err();
     }
 
     /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields

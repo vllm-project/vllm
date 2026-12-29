@@ -45,13 +45,13 @@ if os.environ.get("VLLM_TEST_REQUIRE_REPLAYSSM") == "1":
         not current_platform.is_cuda()
         or current_platform.device_count() < required_gpus
         or any(
-            current_platform.get_device_total_memory(device) < 40_000_000_000
+            current_platform.get_device_total_memory(device) < 24_000_000_000
             for device in range(required_gpus)
         )
     ):
         raise RuntimeError(
             f"Dedicated ReplaySSM CI requires {required_gpus} CUDA GPU(s) "
-            "with at least 40 GB each"
+            "with at least 24 GB each"
         )
 
 # Mamba2 (Nemotron) and GDN (Qwen3.5, Qwen4Exp) hybrids.
@@ -73,15 +73,14 @@ qwen4_exp_marks = [
 ]
 FLASHINFER_MODELS = [
     pytest.param(
-        MAMBA2_MTP_MODEL, marks=[large_gpu_mark(min_gb=40), requires_flashinfer]
+        MAMBA2_MTP_MODEL, marks=[large_gpu_mark(min_gb=24), requires_flashinfer]
     )
 ]
 MODELS = [
-    pytest.param(MAMBA2_MODEL, marks=large_gpu_mark(min_gb=40)),
+    pytest.param(MAMBA2_MODEL, marks=large_gpu_mark(min_gb=24)),
 ]
-# GDN ReplaySSM covers standard decode only.
 GDN_MODELS = [
-    pytest.param(GDN_MODEL, marks=large_gpu_mark(min_gb=40)),
+    pytest.param(GDN_MODEL, marks=large_gpu_mark(min_gb=24)),
     pytest.param(QWEN4_EXP_MODEL, marks=qwen4_exp_marks),
 ]
 
@@ -169,6 +168,57 @@ def test_replayssm_decode_matches_baseline(
 @pytest.mark.parametrize("model_name", GDN_MODELS)
 def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
     _check_replayssm_parity(vllm_runner, model_name)
+
+
+_GDN_SUBJECTS = [
+    "a lighthouse keeper",
+    "a retired pilot",
+    "a young chemist",
+    "a street musician",
+    "an old librarian",
+    "a mountain guide",
+    "a ship's cook",
+    "a night-shift nurse",
+]
+_GDN_TASKS = [
+    "Write the opening paragraph of a story about {}.",
+    "Describe a typical morning of {} in detail.",
+    "List three surprising facts about the work of {}.",
+    "Explain to a child what {} does all day.",
+    "Write a short letter from {} to a friend.",
+    "Summarize the biggest challenge faced by {}.",
+]
+# 48 rows of 4 tokens reach the launch configs of larger batches, including
+# the fp32 verify kernel with an fp32 state; PROMPTS' 2 rows use small-batch
+# configs.
+GDN_BATCH_PROMPTS = [t.format(s) for t in _GDN_TASKS for s in _GDN_SUBJECTS]
+
+
+@large_gpu_mark(min_gb=24)
+@pytest.mark.parametrize("num_speculative_tokens", [3, 7], ids=["mtp3", "mtp7"])
+def test_replayssm_gdn_spec_decode_matches_baseline(
+    vllm_runner, num_speculative_tokens
+):
+    _check_replayssm_parity(
+        vllm_runner,
+        GDN_MODEL,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": num_speculative_tokens,
+        },
+    )
+
+
+@large_gpu_mark(min_gb=24)
+@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
+def test_replayssm_gdn_spec_decode_batch48_matches_baseline(vllm_runner, state_dtype):
+    _check_replayssm_parity(
+        vllm_runner,
+        GDN_MODEL,
+        prompts=GDN_BATCH_PROMPTS,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        mamba_ssm_cache_dtype=state_dtype,
+    )
 
 
 @multi_gpu_test(num_gpus=2)
@@ -326,6 +376,7 @@ def _check_replayssm_prefix_caching(
     mamba_backend: str = "flashinfer",
     tensor_parallel_size: int = 1,
     cross_block_boundary: bool = False,
+    ssm_dtype: str | None = None,
 ):
     common = dict(
         max_model_len=8192,
@@ -357,6 +408,8 @@ def _check_replayssm_prefix_caching(
             enable_mamba_cache_stochastic_rounding=True,
             mamba_cache_philox_rounds=5,
         )
+    if ssm_dtype is not None:
+        common.update(dtype="bfloat16", mamba_cache_dtype="bfloat16")
     outputs: dict[bool, list] = {}
     # Boundary-crossing prompts depend on the ReplaySSM engine's block size.
     for use_replayssm in (True, False) if cross_block_boundary else (False, True):
@@ -364,6 +417,12 @@ def _check_replayssm_prefix_caching(
             model_name,
             use_replayssm=use_replayssm,
             replayssm_buffer_len=16,
+            # The baseline keeps floating-point state; ReplaySSM uses ssm_dtype.
+            **(
+                {"mamba_ssm_cache_dtype": ssm_dtype}
+                if use_replayssm and ssm_dtype is not None
+                else {}
+            ),
             # Shared prompts must not populate the baseline's cache.
             enable_prefix_caching=use_replayssm,
             **common,
@@ -421,21 +480,25 @@ def _check_replayssm_prefix_caching(
 @requires_flashinfer_replayssm_materialization
 @pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
 @pytest.mark.parametrize(
-    "use_ngram",
+    ("use_ngram", "ssm_dtype"),
     [
-        pytest.param(True, id="align-ngram-t4"),
-        pytest.param(False, id="align-stp"),
+        pytest.param(True, None, id="align-ngram-t4"),
+        pytest.param(False, None, id="align-stp"),
+        pytest.param(False, "fp8", id="align-fp8"),
+        pytest.param(False, "int8", id="align-int8"),
     ],
 )
 def test_flashinfer_replayssm_prefix_cache_tp1(
     vllm_runner,
     model_name,
     use_ngram: bool,
+    ssm_dtype: str | None,
 ):
     _check_replayssm_prefix_caching(
         vllm_runner,
         model_name,
         speculative_method="ngram" if use_ngram else None,
+        ssm_dtype=ssm_dtype,
     )
 
 
@@ -558,7 +621,7 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
 
 @requires_flashinfer
 @requires_flashinfer_replayssm_materialization
-@large_gpu_mark(min_gb=40)
+@large_gpu_mark(min_gb=24)
 def test_flashinfer_replayssm_prefix_cache_mtp(vllm_runner):
     _check_replayssm_prefix_caching(
         vllm_runner,
@@ -664,7 +727,7 @@ def _generate_with_preemption(llm, block_size: int):
 
 @requires_flashinfer
 @requires_flashinfer_replayssm_materialization
-@large_gpu_mark(min_gb=40)
+@large_gpu_mark(min_gb=24)
 @pytest.mark.usefixtures("enable_pickle")
 def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
     """Compare accepted history after preemption with a fresh uncached reference."""
@@ -740,4 +803,90 @@ def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
         outputs_1_lst=boundary_outputs[True],
         name_0="baseline_fresh_accepted_history",
         name_1="replayssm_cached_accepted_history",
+    )
+
+
+@large_gpu_mark(min_gb=24)
+@pytest.mark.usefixtures("enable_pickle")
+def test_triton_replayssm_gdn_mtp_prefix_cache_boundary_reuse(vllm_runner):
+    """GDN MTP3 decode crossing a Mamba block boundary publishes a canonical
+    state via `gdn_replayssm_materialize` that a follow-up request reuses."""
+    boundary_outputs = {}
+    probe_history: list[int] | None = None
+    crossed_boundary: int | None = None
+    margin = 8
+    for use_replayssm in (True, False):
+        with vllm_runner(
+            GDN_MODEL,
+            max_model_len=8192,
+            enable_chunked_prefill=True,
+            mamba_backend="triton",
+            gdn_prefill_backend="triton",
+            mamba_ssm_cache_dtype="bfloat16",
+            enable_prefix_caching=use_replayssm,
+            prefix_cache_retention_interval=None,
+            disable_log_stats=False,
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            use_replayssm=use_replayssm,
+            replayssm_buffer_len=16,
+        ) as runner:
+            llm = runner.get_llm()
+            if use_replayssm:
+                assert llm.llm_engine.vllm_config.use_replayssm_trackers
+                (block_size,) = set(runner.collective_rpc(_stress_mamba_block_size))
+                (prompt_ids,) = _prompts_ending_before_block_boundary(
+                    runner, [PREFIX_CACHING_PROMPTS[0]], block_size, margin=margin
+                )
+                crossed_boundary = len(prompt_ids) + margin
+                assert crossed_boundary % block_size == 0
+                before_pub = _metric_counts(llm)
+                (pub,) = llm.generate(
+                    [{"prompt_token_ids": prompt_ids}],
+                    SamplingParams(temperature=0.0, max_tokens=24, ignore_eos=True),
+                    use_tqdm=False,
+                )
+                after_pub = _metric_counts(llm)
+                assert pub.finished and len(pub.outputs[0].token_ids) == 24
+                assert (
+                    after_pub["vllm:spec_decode_num_accepted_tokens"]
+                    > before_pub["vllm:spec_decode_num_accepted_tokens"]
+                )
+                # Extends 4 tokens past the newly materialized block boundary.
+                probe_history = prompt_ids + list(pub.outputs[0].token_ids[:12])
+            assert probe_history is not None and crossed_boundary is not None
+            before_probe = _metric_counts(llm)
+            (probe,) = llm.generate(
+                [{"prompt_token_ids": probe_history}],
+                SamplingParams(
+                    temperature=0.0,
+                    max_tokens=16,
+                    ignore_eos=True,
+                    logprobs=5,
+                ),
+                use_tqdm=False,
+            )
+            after_probe = _metric_counts(llm)
+            assert probe.finished and len(probe.outputs[0].token_ids) == 16
+            if use_replayssm:
+                assert probe.num_cached_tokens is not None
+                assert probe.num_cached_tokens >= crossed_boundary, (
+                    probe.num_cached_tokens,
+                    crossed_boundary,
+                )
+                assert (
+                    after_probe["vllm:prefix_cache_hits"]
+                    > before_probe["vllm:prefix_cache_hits"]
+                )
+            else:
+                assert probe.num_cached_tokens == 0
+            completion = probe.outputs[0]
+            boundary_outputs[use_replayssm] = [
+                (completion.token_ids, completion.text, completion.logprobs)
+            ]
+
+    check_logprobs_close(
+        outputs_0_lst=boundary_outputs[False],
+        outputs_1_lst=boundary_outputs[True],
+        name_0="baseline_gdn_mtp_uncached",
+        name_1="replayssm_gdn_mtp_cached_boundary",
     )

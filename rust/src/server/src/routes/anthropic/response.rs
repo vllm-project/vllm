@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use axum::Json;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 use vllm_chat::{AssistantContentBlock, AssistantMessageExt as _, FinishReason};
@@ -10,9 +9,10 @@ use vllm_llm::TokenUsage;
 
 use super::types::{
     ErrorDetail, ErrorResponse, ErrorType, MessagesStopReason, MessagesUsage, OutputContentBlock,
-    StopDelta,
+    OutputTokensDetails, StopDelta,
 };
 use crate::error::{ApiError, server_error};
+use crate::utils::Json;
 
 pub(in crate::routes) struct AnthropicError(ApiError);
 
@@ -24,27 +24,24 @@ impl From<ApiError> for AnthropicError {
 
 impl IntoResponse for AnthropicError {
     fn into_response(self) -> Response {
-        let error_metadata = self.0.to_error_response();
-        let body = self.error_body(error_metadata.error.message.clone());
-        let mut response = (self.0.status_code(), Json(body)).into_response();
-        // For `--log-error-stack`.
-        response.extensions_mut().insert(error_metadata);
+        // For `--log-error-stack`, which logs the message unsanitized.
+        let unsanitized = self.0.to_unsanitized_error_response();
+        let mut response = (self.0.status_code(), Json(self.into_body())).into_response();
+        response.extensions_mut().insert(unsanitized);
         response
     }
 }
 
 impl AnthropicError {
     pub(super) fn into_body(self) -> ErrorResponse {
-        self.error_body(self.0.to_error_response().error.message)
-    }
-
-    fn error_body(&self, message: String) -> ErrorResponse {
+        let message = self.0.to_error_response().error.message;
         let kind = match &self.0 {
             ApiError::InvalidRequest { .. }
             | ApiError::JsonParseError { .. }
             | ApiError::InvalidQuery { .. }
             | ApiError::Conflict { .. }
             | ApiError::UnprocessableEntity { .. } => ErrorType::InvalidRequestError,
+            ApiError::PayloadTooLarge { .. } => ErrorType::RequestTooLarge,
             ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => ErrorType::NotFoundError,
             ApiError::ServiceUnavailable { .. } => ErrorType::OverloadedError,
             ApiError::ServerError { .. } => ErrorType::ApiError,
@@ -67,7 +64,7 @@ pub(super) fn convert_output_blocks(
     let mut content = Vec::with_capacity(blocks.len());
     while let Some(block) = blocks.next() {
         content.push(match block {
-            AssistantContentBlock::Text { text } => OutputContentBlock::Text { text },
+            AssistantContentBlock::Text { text, .. } => OutputContentBlock::Text { text },
             AssistantContentBlock::Reasoning { text } => OutputContentBlock::Thinking {
                 thinking: text,
                 signature: thinking_signature(),
@@ -129,7 +126,11 @@ pub(super) fn stop_delta(
     })
 }
 
-pub(super) fn convert_usage(usage: TokenUsage, include_cache: bool) -> MessagesUsage {
+pub(super) fn convert_usage(
+    usage: TokenUsage,
+    include_cache: bool,
+    reasoning_tokens: Option<usize>,
+) -> MessagesUsage {
     let cached = usage.prompt_cache_usage.cached_token_count;
     let created = usage.prompt_cache_usage.cache_creation_token_count;
     MessagesUsage {
@@ -141,5 +142,7 @@ pub(super) fn convert_usage(usage: TokenUsage, include_cache: bool) -> MessagesU
         output_tokens: usage.output_token_count,
         cache_read_input_tokens: include_cache.then_some(cached),
         cache_creation_input_tokens: include_cache.then_some(created),
+        output_tokens_details: reasoning_tokens
+            .map(|thinking_tokens| OutputTokensDetails { thinking_tokens }),
     }
 }

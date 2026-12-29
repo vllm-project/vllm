@@ -162,7 +162,7 @@ pub(super) fn prepare_completion_request(
         request_id: request_id.clone(),
         // Set per prompt below.
         prompt: Prompt::default(),
-        mm_features: None,
+        mm_inputs: None,
         sampling_params: SamplingParams {
             temperature: request.temperature,
             watermarking: request.watermarking,
@@ -302,9 +302,14 @@ fn completion_echo_text(
         return Ok(None);
     }
 
+    // With `return_token_ids` the prompt goes back as `prompt_token_ids` and is
+    // left out of `text`, whether the caller sent text or token IDs.
+    if return_token_ids {
+        return Ok(Some(String::new()));
+    }
+
     match &request.prompt {
         Prompt::Text(prompt) => return Ok(Some(prompt.clone())),
-        Prompt::TokenIds(_) if return_token_ids => return Ok(Some(String::new())),
         Prompt::TokenIds(_) => {}
     }
     // Truncation decides which prompt tokens the engine receives, so apply it
@@ -334,6 +339,7 @@ mod tests {
         ChatBackend, ChatRenderer, ChatRequest, ChatRequestProcessor, DynChatOutputProcessor,
         DynChatRenderer, NewChatOutputProcessorOptions, RenderedPrompt,
     };
+    use vllm_llm::MmInputFormat;
     use vllm_text::tokenizer::DynTokenizer;
     use vllm_text::{
         Prompt, PromptTruncation, PromptTruncationLimit, TextBackend, TextRequest,
@@ -419,7 +425,11 @@ mod tests {
             served_model_names: ServedModelNames::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()]),
             max_model_len: Some(64),
             text: TextRequestProcessor::new(Arc::new(TestTextBackend), 64),
-            chat: ChatRequestProcessor::new(Arc::new(TestTextBackend), None, None),
+            chat: ChatRequestProcessor::new(
+                Arc::new(TestTextBackend),
+                MmInputFormat::for_test(),
+                None,
+            ),
             lora_modules: Vec::new(),
         }
     }
@@ -838,6 +848,30 @@ mod tests {
             prepared.text_request().prompt,
             Prompt::TokenIds(vec![104, 101, 108, 108, 111])
         );
+    }
+
+    #[test]
+    fn prepare_completion_request_drops_text_echo_with_return_token_ids() {
+        let request: CompletionRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "prompt": "hello",
+            "stream": true,
+            "echo": true,
+            "return_token_ids": true
+        }))
+        .expect("parse request");
+
+        let prepared = prepare_completion_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+            &test_processors(),
+        )
+        .expect("prepare");
+
+        // The prompt goes back as `prompt_token_ids`, so it stays out of `text`.
+        assert_eq!(prepared.echo(), Some(String::new()));
+        assert!(prepared.options.return_token_ids);
     }
 
     #[test]

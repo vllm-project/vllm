@@ -154,7 +154,6 @@ impl StringOrArray {
         }
     }
 
-    #[allow(unused)]
     pub fn into_vec(self) -> Vec<String> {
         match self {
             StringOrArray::String(s) => vec![s],
@@ -623,7 +622,11 @@ impl ToolReference {
 pub enum ChatMessage {
     #[serde(rename = "system")]
     System {
-        content: MessageContent,
+        /// Required unless the message declares `tools`.
+        content: Option<MessageContent>,
+        /// Tools the message declares, as a `developer` message does. Kimi's
+        /// chat API loads tools mid-conversation with this shape.
+        tools: Option<Vec<Tool>>,
         name: Option<String>,
     },
     #[serde(rename = "user")]
@@ -648,8 +651,6 @@ pub enum ChatMessage {
         content: MessageContent,
         tool_call_id: String,
     },
-    #[serde(rename = "function")]
-    Function { content: String, name: String },
     #[serde(rename = "developer")]
     Developer {
         content: MessageContent,
@@ -666,14 +667,7 @@ pub enum ChatMessage {
 }
 
 /// Role tags of the standard [`ChatMessage`] variants.
-const STANDARD_CHAT_ROLES: &[&str] = &[
-    "system",
-    "user",
-    "assistant",
-    "tool",
-    "function",
-    "developer",
-];
+const STANDARD_CHAT_ROLES: &[&str] = &["system", "user", "assistant", "tool", "developer"];
 
 /// Wire shape of [`ChatMessage::Custom`].
 #[derive(Deserialize, Serialize)]
@@ -722,7 +716,8 @@ fn normalize_reasoning_aliases(message: &mut Value) {
 impl<'de> Deserialize<'de> for ChatMessage {
     /// Normalize the reasoning aliases, then dispatch on the role tag: standard
     /// roles keep their derived errors, and any other string role becomes
-    /// [`ChatMessage::Custom`].
+    /// [`ChatMessage::Custom`]. A `system` message needs `content` unless it
+    /// declares tools.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -739,7 +734,19 @@ impl<'de> Deserialize<'de> for ChatMessage {
                 CustomChatMessage::deserialize(value).map_err(serde::de::Error::custom)?;
             Ok(Self::Custom { role, content })
         } else {
-            Self::deserialize(value).map_err(serde::de::Error::custom)
+            let message = Self::deserialize(value).map_err(serde::de::Error::custom)?;
+            if let Self::System {
+                content: None,
+                tools,
+                ..
+            } = &message
+                && tools.as_ref().is_none_or(Vec::is_empty)
+            {
+                return Err(serde::de::Error::custom(
+                    "a system message requires `content` unless it declares `tools`",
+                ));
+            }
+            Ok(message)
         }
     }
 }
@@ -748,13 +755,11 @@ impl ChatMessage {
     /// The message's content parts; empty for string or absent content.
     pub fn content_parts(&self) -> &[ContentPart] {
         let content = match self {
-            Self::System { content, .. }
-            | Self::User { content, .. }
+            Self::User { content, .. }
             | Self::Tool { content, .. }
             | Self::Developer { content, .. }
             | Self::Custom { content, .. } => Some(content),
-            Self::Assistant { content, .. } => content.as_ref(),
-            Self::Function { .. } => None,
+            Self::System { content, .. } | Self::Assistant { content, .. } => content.as_ref(),
         };
         match content {
             Some(MessageContent::Parts(parts)) => parts,
@@ -1009,19 +1014,20 @@ mod usage_tests {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LogProbs {
     pub tokens: Vec<String>,
-    pub token_logprobs: Vec<Option<f32>>,
+    pub token_logprobs: Vec<Option<f64>>,
     /// Each position's candidates in the engine's order (the sampled token
     /// first), serialized in that order like Python's dict.
-    pub top_logprobs: Vec<Option<IndexMap<String, f32>>>,
+    pub top_logprobs: Vec<Option<IndexMap<String, f64>>>,
     pub text_offset: Vec<u32>,
 }
 
 /// vLLM prompt-logprob metadata keyed by vocabulary token ID.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PromptLogprob {
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: u32,
-    pub decoded_token: String,
+    /// `None` when the request's tokens are not decoded.
+    pub decoded_token: Option<String>,
 }
 
 /// Each scored position's candidates in the engine's order (the prompt token
@@ -1038,7 +1044,7 @@ pub struct ChatLogProbs {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatLogProbsContent {
     pub token: String,
-    pub logprob: f32,
+    pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
     pub top_logprobs: Vec<TopLogProb>,
 }
@@ -1047,7 +1053,7 @@ pub struct ChatLogProbsContent {
 #[derive(Debug, Clone, Serialize)]
 pub struct TopLogProb {
     pub token: String,
-    pub logprob: f32,
+    pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
 }
 

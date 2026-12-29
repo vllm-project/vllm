@@ -5,16 +5,17 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
 use serde_json::{Value, json};
-use serde_json_fmt::JsonFormat;
 use vllm_tokenizer::Tokenizer;
 
 use super::super::hf::to_template_tools;
-use super::super::{MediaPartSource, tool_call_arguments_or_empty};
+use super::super::tool_reference::run_schema_lines;
+use super::super::{MediaPartSource, python_json, tool_call_arguments_or_empty};
 use crate::error::{Result, invalid_chat_template_kwargs, invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, OperatorText, ResolvedToolContext,
+};
 use crate::{
     AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue, Error,
 };
@@ -199,28 +200,40 @@ pub(super) fn render_request_with_media_order(
     let last_user = messages
         .iter()
         .rposition(|item| matches!(item.message, ChatMessage::User { .. }));
-    let tools = request.initial_tools();
+    // Qwen4 has no form for tools declared at a message, so they are listed
+    // up front with the request's.
+    let tools = request.listed_tools();
+    let tool_context = &request.tool_context;
     let mut out = Qwen4TokenWriter::new(tokenizer);
 
     render_system(
         &mut out,
+        tool_context,
         &ChatContent::Text(format!("Reasoning effort is set to {}.", controls.effort)),
         0,
         tools,
     )?;
     for (normalized_index, item) in messages.iter().enumerate() {
         match item.message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                render_system(&mut out, content, item.message_index, &[])?;
+            ChatMessage::System { content }
+            | ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text: Some(OperatorText { content, .. }),
+                ..
+            } => {
+                render_system(&mut out, tool_context, content, item.message_index, &[])?;
+            }
+            ChatMessage::ToolDeclaration { text: None, .. } => {
+                unreachable!("`normalize_messages` skips it")
             }
             ChatMessage::User { content } => {
                 out.control(&format!("{IM_START}user\n"))?;
-                render_content(&mut out, content, item.message_index)?;
+                render_content(&mut out, tool_context, content, item.message_index)?;
                 out.control(&format!("{IM_END}\n"))?;
             }
             ChatMessage::ToolResponse { content, .. } => {
                 out.control(&format!("{IM_START}tool\n"))?;
-                render_content(&mut out, content, item.message_index)?;
+                render_content(&mut out, tool_context, content, item.message_index)?;
                 out.control(&format!("\n{IM_END}\n"))?;
             }
             ChatMessage::Assistant { content } => {
@@ -252,6 +265,10 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
     let mut index = 0;
     while index < request.messages.len() {
         let message = &request.messages[index];
+        if message.only_declares_tools() {
+            index += 1;
+            continue;
+        }
         if let ChatMessage::Assistant { content } = message {
             id_index = HashMap::new();
             for (position, call) in content.tool_calls().enumerate() {
@@ -277,6 +294,12 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
         let mut unresolved = false;
         while index < request.messages.len() {
             let message = &request.messages[index];
+            // Skipped inside the run too, so the tool results around it stay
+            // one run.
+            if message.only_declares_tools() {
+                index += 1;
+                continue;
+            }
             let ChatMessage::ToolResponse { tool_call_id, .. } = message else {
                 break;
             };
@@ -303,13 +326,14 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
 
 fn render_system(
     out: &mut Qwen4TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     message_index: usize,
     tools: &[crate::ChatTool],
 ) -> Result<()> {
     out.control(&format!("{IM_START}system\n"))?;
     let content_start = out.token_ids.len();
-    render_content(out, content, message_index)?;
+    render_content(out, tool_context, content, message_index)?;
     let has_content = out.token_ids.len() != content_start;
     if !tools.is_empty() {
         if has_content {
@@ -335,7 +359,7 @@ fn render_assistant(
     let mut text_parts: Vec<&str> = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -372,7 +396,7 @@ fn render_tool_call(out: &mut Qwen4TokenWriter<'_>, call: &AssistantToolCall) ->
     for (key, value) in tool_call_arguments_or_empty(&call.arguments) {
         let text = match value {
             Value::String(value) => value,
-            value => json_dumps(&value),
+            value => python_json::dumps(&value),
         };
         body.push_str(&format!("<parameter={key}>\n{text}\n</parameter>\n"));
     }
@@ -388,7 +412,7 @@ fn render_tools(out: &mut Qwen4TokenWriter<'_>, tools: &[crate::ChatTool]) -> Re
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     )?;
     for tool in to_template_tools(tools) {
-        out.ordinary(&json_dumps(&tool))?;
+        out.ordinary(&python_json::dumps(&tool))?;
         out.control("\n")?;
     }
     out.control("</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
@@ -402,6 +426,7 @@ fn render_tools(out: &mut Qwen4TokenWriter<'_>, tools: &[crate::ChatTool]) -> Re
 
 fn render_content(
     out: &mut Qwen4TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     message_index: usize,
 ) -> Result<()> {
@@ -432,27 +457,16 @@ fn render_content(
                             part_index,
                         )?;
                     }
-                    ChatContentPart::ToolReference { name } => {
-                        return Err(invalid_messages!(
-                            "unsupported Qwen4 content part type tool_reference ({name})"
-                        ));
+                    // Qwen4 has no form of a tool reference: each run of them
+                    // is written as one text of the tools' schema lines.
+                    ChatContentPart::ToolReference { .. } => {
+                        if let Some(lines) = run_schema_lines(tool_context, parts, part_index) {
+                            out.ordinary(&lines)?;
+                        }
                     }
                 }
             }
             Ok(())
         }
     }
-}
-
-/// `json.dumps(value, ensure_ascii=False)`, as the reference encoder writes
-/// tool schemas and non-string argument values.
-fn json_dumps<T: Serialize>(value: &T) -> String {
-    JsonFormat::new()
-        .comma(", ")
-        .expect("literal comma separator is valid JSON")
-        .colon(": ")
-        .expect("literal colon separator is valid JSON")
-        .ascii(false)
-        .format_to_string(value)
-        .expect("JSON serialization cannot fail")
 }

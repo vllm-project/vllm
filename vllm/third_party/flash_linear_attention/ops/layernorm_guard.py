@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from vllm import envs
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonPointerInputVariant,
@@ -178,6 +179,9 @@ def layer_norm_fwd_kernel(
 
 
 def calc_rows_per_block(M: int, device: torch.device) -> int:
+    if envs.VLLM_BATCH_INVARIANT:
+        # The tile shape must not depend on the row count.
+        return 1
     sm_count = num_compute_units(device.index)
     rows_per_block = next_power_of_2(cdiv(M, 2 * sm_count))
     rows_per_block = min(rows_per_block, 4)
@@ -503,6 +507,38 @@ def layer_norm_fwd(
         activation,
     )
     return out, mean, rstd
+
+
+def rms_norm_gated_per_head(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    norm_before_gate: bool,
+    activation: str,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Per-head gated RMSNorm over `[T, H, V]`: a row per token, a group per head."""
+    num_tokens, num_heads, head_dim = x.shape
+    assert z.shape == x.shape
+    if out is not None:
+        assert out.shape == x.shape
+    cols = num_heads * head_dim
+    with torch.accelerator.device_index(x.device.index):
+        y, _, _ = layer_norm_fwd(
+            x.view(num_tokens, cols),
+            weight.expand(num_heads, head_dim),
+            None if bias is None else bias.expand(num_heads, head_dim),
+            eps,
+            z=z.flatten(-2),
+            out=None if out is None else out.view(num_tokens, cols),
+            group_size=head_dim,
+            norm_before_gate=norm_before_gate,
+            is_rms_norm=True,
+            activation=activation,
+        )
+    return y.view_as(x)
 
 
 def _layer_norm_fn_impl(

@@ -6,8 +6,57 @@ import weakref
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
+from vllm.config import VllmConfig
+from vllm.exceptions import VLLMValidationError
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.renderers import ChatParams
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
+from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers import cached_tokenizer_from_config
+
+from ...models.utils import build_model_context
+
+
+@pytest.mark.parametrize(
+    ("rows", "extra", "valid"),
+    [
+        pytest.param((4, 4), {}, True, id="valid"),
+        pytest.param((4, 4), {"unused": torch.zeros(1)}, True, id="valid-unknown-key"),
+        pytest.param((5, 3), {}, False, id="shifted"),
+        pytest.param((4, 3), {}, False, id="short-total"),
+        pytest.param((4, 5), {}, False, id="long-total"),
+        pytest.param((3,), {}, False, id="single-short"),
+        # A key the model does not know must not disable the check.
+        pytest.param(
+            (5, 3), {"unused": torch.zeros(1)}, False, id="shifted-unknown-key"
+        ),
+    ],
+)
+def test_get_embeds_data_checks_rows_per_item(rows, extra, valid):
+    """Each item's rows must match its metadata, even if the total matches."""
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 2}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    hidden_size = ctx.model_config.get_inputs_embeds_size()
+    # A 4x4 patch grid merges 2x2 into 4 embedding rows.
+    items = [
+        {
+            "image_grid_thw": torch.tensor([1, 4, 4]),
+            "image_embeds": torch.zeros(num_rows, hidden_size),
+            **extra,
+        }
+        for num_rows in rows
+    ]
+    if valid:
+        merged = _get_embeds_data("image", items, processor)
+        assert merged["image_embeds"].shape == (sum(rows), hidden_size)
+    else:
+        with pytest.raises(VLLMValidationError, match="image_embeds"):
+            _get_embeds_data("image", items, processor)
 
 
 @pytest.mark.asyncio
@@ -147,3 +196,29 @@ async def test_resolve_items_clears_tracked_items_on_failure():
         await tracker.resolve_items()
 
     assert not tracker._items_by_modality
+
+
+@pytest.mark.asyncio
+async def test_chat_requests_reuse_renderer_mm_processor(monkeypatch):
+    """Only the renderer builds a processor; chat requests must not build more."""
+    model_config = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 1}
+    ).model_config
+    renderer = HfRenderer(
+        VllmConfig(model_config=model_config),
+        cached_tokenizer_from_config(model_config),
+    )
+    create_processor = MagicMock(side_effect=AssertionError("built a new processor"))
+    monkeypatch.setattr(MULTIMODAL_REGISTRY, "create_processor", create_processor)
+    # An empty image with a UUID needs no download
+    image = {"type": "image_url", "image_url": None, "uuid": "image-0"}
+    messages = [{"role": "user", "content": [image]}]
+    try:
+        _, prompt = renderer.render_messages(messages, ChatParams())
+        _, prompt_async = await renderer.render_messages_async(messages, ChatParams())
+    finally:
+        renderer.shutdown()
+
+    assert prompt.get("multi_modal_uuids") == {"image": ["image-0"]}
+    assert prompt_async.get("multi_modal_uuids") == {"image": ["image-0"]}
+    create_processor.assert_not_called()

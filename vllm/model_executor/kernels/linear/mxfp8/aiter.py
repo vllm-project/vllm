@@ -36,6 +36,8 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
     with the same row-major scales.
     """
 
+    backend = "aiter"
+
     supports_pre_processed_weights = True
 
     @classmethod
@@ -153,6 +155,8 @@ def _monokernel_enabled() -> bool:
 
 class AiterTritonMxfp8LinearKernel(Mxfp8LinearKernel):
     """AITER Triton MXFP8 GEMM on ROCm."""
+
+    backend = "aiter"
 
     supports_pre_processed_weights = True
 

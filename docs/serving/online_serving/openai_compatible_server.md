@@ -13,6 +13,16 @@ vLLM provides an HTTP server that implements OpenAI's [Completions API](https://
     for the full list of protected and unprotected endpoints and recommended
     hardening, such as deploying behind a reverse proxy.
 
+## Frontend selection
+
+`vllm serve` runs either the Rust frontend or the Python frontend, selected by `VLLM_USE_RUST_FRONTEND`:
+
+- `auto` (the default): the Rust frontend when it can serve the configuration, otherwise the Python frontend. The startup log line `Frontend selection: frontend=... mode=... reason=...` names the choice and, when it falls back to Python, the reason.
+- `1`: always the Rust frontend. A configuration it cannot serve fails at startup with that reason.
+- `0`: always the Python frontend.
+
+Set `VLLM_USE_RUST_FRONTEND=0` to keep an API the Rust frontend does not serve on a configuration it otherwise accepts, such as the derender routes of a scale-out deployment, or `/ping` and `/invocations` in a custom SageMaker image that runs `vllm serve`.
+
 ## Supported APIs
 
 We currently support the following OpenAI APIs:
@@ -81,6 +91,9 @@ To call the server, in your preferred text editor, create a script that uses an 
     By default, the server applies `generation_config.json` from the Hugging Face model repository if it exists. This means the default values of certain sampling parameters can be overridden by those recommended by the model creator.
 
     To disable this behavior, please pass `--generation-config vllm` when launching the server.
+
+!!! note
+    To limit the output of requests that do not set `max_tokens`, pass `--override-generation-config '{"default_max_new_tokens": N}'`. To cap every request, use `max_new_tokens` instead, or set both. The Completions API always defaults to 16.
 
 ## Extra Parameters
 
@@ -188,6 +201,13 @@ are decoded as is. Special tokens typed into the prompt are truncated like the r
 of the text, so they appear in the echo only if they survive truncation. Model input
 IDs, prompt-token usage and `return_token_ids` responses retain the full truncated
 token sequence.
+
+#### Echo with `return_token_ids`
+
+With `echo=true` and `return_token_ids=true`, the prompt is returned as
+`prompt_token_ids` and left out of `text`, so `token_ids` and `logprobs` cover
+the generated tokens only. Non-streaming responses still return the prompt
+logprobs in `prompt_logprobs`.
 
 ### Chat API
 
