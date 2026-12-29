@@ -199,14 +199,15 @@ class Launcher:
         return a
 
     def bind_caches(self) -> None:
-        """The GDN states vLLM just bound, into every GDN layer's arguments."""
+        """The GDN states vLLM just bound, into every GDN layer's arguments: by
+        address, since a tensor here would keep the profiling KV cache alive."""
         for layer, a in zip(self.model.layers, self.args):
             if layer.layer_type == "linear_attention":
                 conv_state, rstate = gdn_states(layer.linear_attn)
                 a |= {
-                    "conv_state": conv_state,
+                    "conv_state": conv_state.data_ptr(),
                     "conv_stride": conv_state.stride(0),
-                    "ssm": rstate,
+                    "ssm": rstate.data_ptr(),
                     "ssm_stride": rstate.stride(0),
                 }
 
