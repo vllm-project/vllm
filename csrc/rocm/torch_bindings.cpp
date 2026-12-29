@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Registers the ROCm ops declared in ops.h under the _rocm_C namespace
-// in _C_stable_libtorch.
+// Register ROCm ops under torch.ops._rocm_C in the shared GPU extension.
 #include <torch/csrc/stable/library.h>
 
 #include "ops.h"

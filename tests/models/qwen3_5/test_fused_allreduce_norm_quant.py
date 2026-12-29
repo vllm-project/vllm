@@ -182,9 +182,13 @@ def _worker(local_rank, world_size, port):
         if key == kMxfp8Dynamic:
             ref_q, ref_sf = mxfp8_e4m3_quantize(y, is_sf_swizzled_layout=swizzled)
             assert qa.scale.is_contiguous()
-            assert torch.equal(qa.scale, ref_sf)
+            # Swizzled padding rows, which FlashInfer's AR kernel does not write.
+            padding = ref_sf == 0
+            assert torch.equal(qa.scale.masked_fill(padding, 0), ref_sf)
             assert torch.equal(_fp8_codes(qa.data), _fp8_codes(ref_q))
-            if not allreduce and not swizzled:
+            if swizzled or not allreduce:
+                # The linear must not depend on them: 0xFF is a NaN scale.
+                qa.scale.masked_fill_(padding, 0xFF)
                 fused_out, _ = linear(qa)
                 unfused_out, _ = linear(y)
                 torch.testing.assert_close(fused_out, unfused_out, atol=0, rtol=0)

@@ -17,5 +17,9 @@ class DummyPlatform(Platform):
     dispatch_key: str = "PrivateUse1"
 
     @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        return True
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         vllm_config.compilation_config.custom_ops = ["all"]

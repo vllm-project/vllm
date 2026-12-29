@@ -192,6 +192,21 @@ class Lfm3AudioProjector(nn.Module):
         return self.linear_2(self.act(hidden_states))
 
 
+def encode_audio_features(
+    audio_encoder: Lfm3AudioEncoder,
+    audio_projector: Lfm3AudioProjector,
+    input_features: torch.Tensor | list[torch.Tensor],
+) -> list[torch.Tensor]:
+    dtype = audio_encoder.downsample.conv_in.weight.dtype
+    if isinstance(input_features, torch.Tensor):
+        audio_embeds = audio_projector(audio_encoder(input_features.to(dtype)))
+        return list(audio_embeds.unbind(0))
+    return [
+        audio_projector(audio_encoder(features[None].to(dtype)))[0]
+        for features in input_features
+    ]
+
+
 class Lfm3AudioProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self) -> Lfm3AudioConfig:
         return self.ctx.get_hf_config(Lfm3AudioConfig)
@@ -381,11 +396,11 @@ class Lfm3AudioForConditionalGeneration(
             return []
         if audio_input["type"] == "audio_embeds":
             return list(audio_input["audio_embeds"])
-        dtype = self.audio_encoder.downsample.conv_in.weight.dtype
-        return [
-            self.audio_projector(self.audio_encoder(features[None].to(dtype))[0])
-            for features in audio_input["input_features"]
-        ]
+        return encode_audio_features(
+            self.audio_encoder,
+            self.audio_projector,
+            audio_input["input_features"],
+        )
 
     def forward(
         self,
