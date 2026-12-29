@@ -764,7 +764,7 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
-        self._retention.on_request_keys(req_context, keys)
+        self._retention.on_request_keys(req_context, keys, positions)
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -778,9 +778,7 @@ class CPUOffloadingManager(OffloadingManager):
         stored_chunks = state.stored_chunks
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(
-            req_context,
-            state.seen_keys,
-            dropped_keys=None if stored_chunks is None else stored_chunks.keys(),
+            req_context, state.seen_keys, dropped_keys=(stored_chunks or {}).keys()
         )
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
         if stored_chunks:

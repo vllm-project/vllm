@@ -432,6 +432,9 @@ def test_retain_counts_each_key_per_lease(
     # A third lease is over the cap, so its key hits lease_limit.
     _reuse(mgr, [k3], _act("cpu.retain", lease_id="L3"))
     assert _hint_keys(mgr) == {("cpu.retain", "lease_limit"): 1}
+    # So does a key without a chunk.
+    _report(mgr, [_key(4)], _act("cpu.retain", lease_id="L3"))
+    assert _hint_keys(mgr) == {("cpu.retain", "lease_limit"): 1}
 
 
 def test_invalidate_counts_dropped_and_kept_keys(clock: _FakeClock) -> None:
@@ -688,7 +691,7 @@ def test_restored_key_is_retained_while_lease_is_live(
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
-def test_refresh_drops_keys_evicted_since_last_grant(
+def test_refresh_keeps_keys_evicted_since_last_grant(
     clock: _FakeClock, policy: str
 ) -> None:
     mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
@@ -696,10 +699,10 @@ def test_refresh_drops_keys_evicted_since_last_grant(
     _store(mgr, [k1], retain="L1")
     _store(mgr, [k2], retain="L2")
     assert _store(mgr, [k3]) == [k1]
-    # Refreshing L1 forgets the evicted k1, so re-storing k1 does not retain it.
     _send(mgr, _act("cpu.retain", lease_id="L1"))
     assert _store(mgr, [k1]) == [k3]
-    assert _store(mgr, [k4]) == [k1]
+    # L1 retains k1 again, so the older k2 goes first.
+    assert _store(mgr, [k4]) == [k2]
 
 
 def _report(
@@ -748,31 +751,66 @@ def test_lease_covers_a_first_turn_below_the_store_threshold(
     assert _retained(mgr) == 2
 
 
-def test_refresh_keeps_the_keys_its_request_reports(clock: _FakeClock) -> None:
-    mgr = CPUOffloadingManager(num_chunks=3)
+def test_refresh_keeps_missing_keys_of_other_requests(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
     k1, k2, k3 = _key(1), _key(2), _key(3)
-    _report(mgr, [k1, k2], _act("cpu.retain", lease_id="L1"))
-    # The next request of the lease has k1 and k3, but not k2.
-    _report(mgr, [k1, k3], _act("cpu.retain", lease_id="L1"))
-    for key in (k1, k2, k3):
-        assert _store(mgr, [key]) == []
-    # k1 is older than k2, but L1 retains it.
-    assert _store(mgr, [_key(4)]) == [k2]
+    _report(mgr, [k1], _act("cpu.retain", lease_id="L1"))
+    # Another request of the lease finishes before k1 is stored.
+    _report(mgr, [k2], _act("cpu.retain", lease_id="L1"))
+    _store(mgr, [k1])
+    _store(mgr, [k3])
+    # k1 is older than k3, but L1 retains it.
+    assert _store(mgr, [_key(4)]) == [k3]
 
 
 def test_leases_track_missing_chunks_up_to_the_size_of_the_cache(
+    clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(retention_module, "MAX_LEASES", 3)
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3, k4 = _key(1), _key(2), _key(3), _key(4)
+    # L1 has no room for k3, the end of its prompt.
+    _report(mgr, [k1, k2, k3], _act("cpu.retain", lease_id="L1"))
+    # L2 has none for k4, but k2 is tracked already.
+    _report(mgr, [k4, k2], _act("cpu.retain", lease_id="L2"))
+    # L3 has none at all, so it takes no lease slot from L4.
+    _report(mgr, [k4], _act("cpu.retain", lease_id="L3"))
+    _report(mgr, [k1], _act("cpu.retain", lease_id="L4"))
+    assert _hint_keys(mgr) == {("cpu.retain", "not_cached"): 7}
+    _send(mgr, _act("cpu.release", lease_id="L1"))
+
+    _store(mgr, [k3, k4])
+    assert _retained(mgr) == 0
+    _store(mgr, [k1, k2])
+    assert _retained(mgr) == 2
+
+
+def test_missing_chunk_limit_goes_to_the_head_of_every_group(
     clock: _FakeClock,
 ) -> None:
     mgr = CPUOffloadingManager(num_chunks=2)
-    k1, k2, k3, k4 = _key(1), _key(2), _key(3), _key(4)
-    # L1 has no room for k3, the end of its prompt, and L2 has none at all.
-    _report(mgr, [k1, k2, k3], _act("cpu.retain", lease_id="L1"))
-    _report(mgr, [k4], _act("cpu.retain", lease_id="L2"))
-    _store(mgr, [k1])
-    _store(mgr, [k3])
-    assert _store(mgr, [k4]) == [k3]
-    assert _store(mgr, [k2]) == [k4]
+    # Keys are reported one group after the other.
+    keys = [make_offload_key(b"k%d" % i, group) for group in (0, 1) for i in (1, 2)]
+    req = _ctx(_act("cpu.retain", lease_id="L1"))
+    mgr.on_new_request(req)
+    mgr.on_request_keys(keys, [16, 32, 16, 32], req)
+    mgr.on_request_finished(req)
+
+    _store(mgr, [keys[1], keys[3]])
+    assert _retained(mgr) == 0
+    _store(mgr, [keys[0], keys[2]])
     assert _retained(mgr) == 2
+
+
+def test_refreshed_lease_does_not_collect_evicted_keys(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    for i in range(10):
+        _store(mgr, [_key(i)], retain="L1")
+    # Two chunks and at most as many missing ones.
+    assert len(mgr._retention._key_to_leases) <= 4
+    assert _store(mgr, [_key(20)]) == [_key(8)]
 
 
 def test_ended_lease_does_not_retain_a_late_chunk(clock: _FakeClock) -> None:
@@ -793,7 +831,7 @@ def test_ended_lease_does_not_retain_a_late_chunk(clock: _FakeClock) -> None:
 
     _store(mgr, [k1, k2, k3])
     assert _retained(mgr) == 0
-    assert not mgr._retention._request_keys
+    assert not mgr._retention._pending_retains
     assert not mgr._retention._key_to_leases
 
 

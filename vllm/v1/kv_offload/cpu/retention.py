@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import heapq
+import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from vllm.logger import init_logger
@@ -41,9 +42,23 @@ class HintKeyOutcomes(NamedTuple):
 
 @dataclass(slots=True)
 class _Lease:
-    # Keys granted to this lease; some may have no chunk, or none anymore.
+    # Keys granted to this lease; some may have no chunk now.
     keys: set[OffloadKey]
     expires_at: float
+
+
+@dataclass(slots=True)
+class _PendingRetains:
+    """The retains of an active request, granted when it finishes."""
+
+    # Envelope that carries them.
+    message_id: str
+    # lease_id -> ttl_s
+    ttls: dict[str, float]
+    # Whether the request also drops the chunks it stores.
+    invalidate_request: bool
+    # Reported keys of the request -> their end-token position.
+    keys: dict[OffloadKey, int] = field(default_factory=dict)
 
 
 class RetentionLeases:
@@ -53,8 +68,8 @@ class RetentionLeases:
     A lease raises `lease_cnt` on its resident chunks; the policy only learns
     about 0<->1 transitions. A lease also holds keys of its requests that have
     no chunk yet or lost it, so storing one while the lease is live retains it.
-    A retain adds such keys, head first, only while all leases together hold
-    fewer than `num_chunks` of them: the cache could not retain more anyway.
+    A retain adds such missing keys, head first, only while all leases together
+    hold fewer than `num_chunks` of them: the cache could not retain more anyway.
     """
 
     def __init__(
@@ -68,18 +83,19 @@ class RetentionLeases:
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
         # (expires_at, lease_id); entries older than the lease are skipped.
         self._expiry_heap: list[tuple[float, str]] = []
-        # req_id -> (envelope message_id, lease_id -> ttl_s) for active
-        # requests, granted on finish.
-        self._pending_retains: dict[str, tuple[str, dict[str, float]]] = {}
-        # req_id -> the reported keys of active requests with a pending retain,
-        # in the order of the report.
-        self._request_keys: dict[str, dict[OffloadKey, None]] = {}
+        # req_id -> retains of active requests.
+        self._pending_retains: dict[str, _PendingRetains] = {}
         # Keys whose resident chunk carries a lease. A set rather than a count:
         # every edge is then idempotent, so a repeated insert or a chunk that
         # leaves twice cannot skew it, and a gauge read never walks the leases.
         self._retained_resident: set[OffloadKey] = set()
         # (action_type, outcome) -> count for vllm:kv_offload_hint_actions.
         self._action_outcomes: Counter[tuple[str, str]] = Counter()
+
+    @property
+    def _num_missing(self) -> int:
+        """Number of leased keys without a chunk."""
+        return len(self._key_to_leases) - len(self._retained_resident)
 
     def _unlink(self, key: OffloadKey, lease_id: str) -> None:
         lease_ids = self._key_to_leases[key]
@@ -112,12 +128,10 @@ class RetentionLeases:
         """Release a lease and return the keys it held."""
         # A release also cancels retains pending on active requests, except
         # those from its own envelope: n>1 children share one and each applies it.
-        for req_id, (pending_message_id, retains) in list(
-            self._pending_retains.items()
-        ):
-            if pending_message_id == message_id:
+        for req_id, pending in list(self._pending_retains.items()):
+            if pending.message_id == message_id:
                 continue
-            if retains.pop(lease_id, None) is not None and not retains:
+            if pending.ttls.pop(lease_id, None) is not None and not pending.ttls:
                 del self._pending_retains[req_id]
         if lease_id not in self._leases:
             return set()
@@ -129,39 +143,45 @@ class RetentionLeases:
         self,
         lease_id: str,
         resident: Sequence[tuple[OffloadKey, ChunkStatus]],
-        absent: dict[OffloadKey, None],
+        missing: Sequence[OffloadKey],
         expires_at: float,
-    ) -> int:
-        """Grant `lease_id` over `resident` and return how many keys it covers.
+    ) -> bool:
+        """Grant `lease_id` over `resident`; return False if `MAX_LEASES` rejects it.
 
-        The `absent` keys join the lease without a chunk to retain:
-        `on_key_inserted` retains the ones that are stored while it is live.
+        The `missing` keys join the lease without a chunk to retain, up to the
+        limit of `num_chunks`: `on_key_inserted` retains the ones that are stored
+        while it is live.
         """
         lease = self._leases.get(lease_id)
+        if lease is None and len(self._leases) >= MAX_LEASES:
+            logger.debug("Rejecting cpu.retain: %d leases tracked", MAX_LEASES)
+            return False
+        if lease is not None and self._num_missing > self._num_chunks:
+            # An evicted chunk leaves a missing key without passing the limit, so
+            # a lease that is refreshed for long would collect them.
+            kept = set(missing)
+            for key in list(lease.keys):
+                if key not in kept and self._policy.get(key) is None:
+                    lease.keys.remove(key)
+                    self._unlink(key, lease_id)
+        room = self._num_chunks - self._num_missing
+        admitted: list[OffloadKey] = []
+        for key in missing:
+            if key not in self._key_to_leases:
+                if room <= 0:
+                    continue
+                room -= 1
+            admitted.append(key)
         if lease is None:
-            if len(self._leases) >= MAX_LEASES:
-                logger.debug("Rejecting cpu.retain: %d leases tracked", MAX_LEASES)
-                return 0
-            if not resident and not absent:
-                return 0
+            if not resident and not admitted:
+                return True
             lease = self._leases[lease_id] = _Lease(set(), expires_at)
             heapq.heappush(self._expiry_heap, (expires_at, lease_id))
-        else:
-            # Drop keys of earlier requests that have no chunk, which bounds a
-            # refreshed lease by the cache size and its last request.
-            stale = [
-                key
-                for key in lease.keys
-                if key not in absent and self._policy.get(key) is None
-            ]
-            for key in stale:
-                lease.keys.remove(key)
-                self._unlink(key, lease_id)
+        elif expires_at > lease.expires_at:
             # Refresh extends but never shortens the lease.
-            if expires_at > lease.expires_at:
-                lease.expires_at = expires_at
-                heapq.heappush(self._expiry_heap, (expires_at, lease_id))
-                self._compact_expiry_heap()
+            lease.expires_at = expires_at
+            heapq.heappush(self._expiry_heap, (expires_at, lease_id))
+            self._compact_expiry_heap()
         # A refresh also covers keys this turn added to the session.
         for key, chunk in resident:
             assert not chunk.invalidated
@@ -172,15 +192,10 @@ class RetentionLeases:
                 if chunk.lease_cnt == 1:
                     self._retained_resident.add(key)
                     self._policy.on_retention_changed(key, True)
-        num_absent = len(self._key_to_leases) - len(self._retained_resident)
-        for key in absent:
-            if key not in self._key_to_leases:
-                if num_absent >= self._num_chunks:
-                    break
-                num_absent += 1
+        for key in admitted:
             lease.keys.add(key)
             self._key_to_leases.setdefault(key, set()).add(lease_id)
-        return len(resident)
+        return True
 
     def sweep_expired(self, now: float | None = None) -> None:
         if not self._expiry_heap:
@@ -211,62 +226,65 @@ class RetentionLeases:
         for lease_id in actions.releases:
             self._release(lease_id, hints.message_id)
         if actions.retains:
-            self._pending_retains[req_context.req_id] = (
-                hints.message_id,
-                actions.retains,
+            self._pending_retains[req_context.req_id] = _PendingRetains(
+                hints.message_id, actions.retains, actions.invalidate_request
             )
         return HintInvalidations(invalidated, actions.invalidate_request)
 
     def on_request_keys(
-        self, req_context: ReqContext, keys: Iterable[OffloadKey]
+        self,
+        req_context: ReqContext,
+        keys: Collection[OffloadKey],
+        positions: Collection[int],
     ) -> None:
         """Remember the keys of a request that has a pending retain."""
-        if req_context.req_id in self._pending_retains:
-            self._request_keys.setdefault(req_context.req_id, {}).update(
-                dict.fromkeys(keys)
-            )
+        pending = self._pending_retains.get(req_context.req_id)
+        if pending is not None:
+            pending.keys.update(zip(keys, positions, strict=True))
 
     def on_request_finished(
         self,
         req_context: ReqContext,
         keys: AbstractSet[OffloadKey],
-        dropped_keys: AbstractSet[OffloadKey] | None = None,
+        dropped_keys: AbstractSet[OffloadKey] = frozenset(),
     ) -> HintKeyOutcomes:
         """Grant the request's deferred retains over its reported keys and `keys`.
 
         A request-scoped invalidate passes the keys it drops as `dropped_keys`.
-        Its leases cover neither those nor keys without a chunk. Each retain
-        counts every key once: applied if its lease retains the key's chunk,
-        not_cached if the key is not resident or already invalidated, and
-        lease_limit if a new lease hit `MAX_LEASES`.
+        The leases then cover neither those nor keys without a chunk. Each
+        retain counts every other key once: applied if its lease retains the
+        key's chunk, not_cached if the key is not resident or already
+        invalidated, and lease_limit if a new lease hit `MAX_LEASES`.
         """
-        reported_keys = self._request_keys.pop(req_context.req_id, None)
         pending = self._pending_retains.pop(req_context.req_id, None)
         if pending is None:
             return HintKeyOutcomes()
-        covered = dict.fromkeys((*(reported_keys or ()), *keys))
-        for key in dropped_keys or ():
-            covered.pop(key, None)
-        _, retains = pending
         now = time.monotonic()
         self.sweep_expired(now)
-        resident = [
-            (key, chunk)
-            for key in covered
-            if (chunk := self._policy.get(key)) is not None and not chunk.invalidated
-        ]
-        absent: dict[OffloadKey, None] = {}
-        if dropped_keys is None:
-            absent = dict.fromkeys(
-                key for key in covered if self._policy.get(key) is None
-            )
-        applied = 0
-        for lease_id, ttl_s in retains.items():
-            applied += self._grant(lease_id, resident, absent, now + ttl_s)
+        num_keys = 0
+        resident: list[tuple[OffloadKey, ChunkStatus]] = []
+        missing: list[OffloadKey] = []
+        for key in dict.fromkeys((*pending.keys, *keys)):
+            if key in dropped_keys:
+                continue
+            num_keys += 1
+            chunk = self._policy.get(key)
+            if chunk is None:
+                if not pending.invalidate_request:
+                    missing.append(key)
+            elif not chunk.invalidated:
+                resident.append((key, chunk))
+        # A hit needs its chunks in every group, so a limit that does not cover
+        # the whole prompt goes to the head of each group.
+        missing.sort(key=lambda key: pending.keys.get(key, sys.maxsize))
+        num_granted = sum(
+            self._grant(lease_id, resident, missing, now + ttl_s)
+            for lease_id, ttl_s in pending.ttls.items()
+        )
         return HintKeyOutcomes(
-            applied=applied,
-            not_cached=len(retains) * (len(covered) - len(resident)),
-            lease_limit=len(retains) * len(resident) - applied,
+            applied=num_granted * len(resident),
+            not_cached=num_granted * (num_keys - len(resident)),
+            lease_limit=(len(pending.ttls) - num_granted) * num_keys,
         )
 
     def take_action_outcomes(self) -> Counter[tuple[str, str]]:
@@ -287,9 +305,9 @@ class RetentionLeases:
     def on_chunk_evicted(self, key: OffloadKey) -> None:
         """Drop a chunk that left the cache from the retained set.
 
-        The policy removes chunks without touching `lease_cnt`, and the lease
-        keeps the key until it is refreshed, so this is the only place that
-        sees the resident retained set shrink.
+        The policy removes chunks without touching `lease_cnt`, and the leases
+        keep the key, so this is the only place that sees the resident retained
+        set shrink.
         """
         self._retained_resident.discard(key)
 
@@ -304,4 +322,3 @@ class RetentionLeases:
         self._key_to_leases.clear()
         self._expiry_heap.clear()
         self._pending_retains.clear()
-        self._request_keys.clear()
