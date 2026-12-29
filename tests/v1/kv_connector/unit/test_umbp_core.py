@@ -2080,8 +2080,13 @@ def test_embedded_runtime_register_store_and_load(monkeypatch):
         load_worker.shutdown()
 
 
-@pytest.mark.parametrize(("tp_size", "dcp_size"), [(2, 1), (2, 2), (4, 2), (8, 8)])
-def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size):
+@pytest.mark.parametrize(
+    ("tp_size", "model_dcp", "dcp_size"),
+    [(2, 1, 1), (2, 2, 2), (4, 2, 2), (8, 8, 8), (4, 1, 4)],
+)
+def test_embedded_tp_dcp_rank_store_completeness(
+    monkeypatch, tp_size, model_dcp, dcp_size
+):
     """A prefix is reusable only after every actual TP worker publishes."""
     install_memory_runtime(monkeypatch)
     config = _kv_cache_config()
@@ -2092,7 +2097,8 @@ def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size)
     }
     parallel = {
         "tensor_parallel_size": tp_size,
-        "decode_context_parallel_size": dcp_size,
+        "decode_context_parallel_size": model_dcp,
+        "max_dcp_size": dcp_size,
         "world_size": tp_size,
     }
     token_count = 32 * dcp_size

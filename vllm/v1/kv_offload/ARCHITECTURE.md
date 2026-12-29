@@ -17,7 +17,7 @@ Connector adapter
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
-  config, factory, async lookup
+  config, factory, async lookup, stats
         ├─ cpu/ primary tier
         │     spec / manager / policy / transfer worker / shared region
         │        │  ParentManager / SecondaryTierManager

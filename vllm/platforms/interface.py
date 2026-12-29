@@ -1325,6 +1325,12 @@ class Platform:
         return True
 
     @classmethod
+    def is_uva_available(cls) -> bool:
+        """Checks whether Unified Virtual Addressing (UVA) is available."""
+        # Pinned host memory views are incoherent under confidential compute.
+        return cls.is_pin_memory_available() and not cls.is_confidential_compute()
+
+    @classmethod
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:
@@ -1367,6 +1373,16 @@ class Platform:
         KV cache), at least. The sizing keeps the larger of this and the
         profiled peak. 0: the profiled peak alone."""
         return 0
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        """Whether this platform supports non-gated MoE activations."""
+        return cls._enum in (
+            PlatformEnum.CUDA,
+            PlatformEnum.ROCM,
+            PlatformEnum.XPU,
+            PlatformEnum.CPU,
+        )
 
     @classmethod
     def supports_eplb(cls) -> bool:

@@ -1680,6 +1680,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
 
 
 @pytest.mark.parametrize("pcp_size", [2, 4])
+@pytest.mark.parametrize("use_active_segments", [False, True])
 @pytest.mark.parametrize(
     "lengths,prefilling,starts",
     [
@@ -1689,7 +1690,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
     ],
 )
 def test_v41_pcp_ring_links_match_request_positions(
-    pcp_size, lengths, prefilling, starts, monkeypatch
+    pcp_size, use_active_segments, lengths, prefilling, starts, monkeypatch
 ):
     """Cross-chunk predecessors and open ring writes must belong to the request."""
     from vllm.models.deepseek_v41 import compressor as compressor_module
@@ -1713,7 +1714,12 @@ def test_v41_pcp_ring_links_match_request_positions(
     width = max(counts)
     capacity = 8
     blocks = [1, (1 << 20) + 2]
-    num_rows = min(width, 2 * len(lengths))
+    max_num_segments = max(map(len, segments)) if use_active_segments else None
+    num_rows = (
+        max_num_segments
+        if max_num_segments is not None
+        else min(width, 2 * len(lengths))
+    )
     metadata_by_rank = []
     positions_by_rank = []
     gathered_keys = []
@@ -1723,10 +1729,11 @@ def test_v41_pcp_ring_links_match_request_positions(
         local_query_start = [0]
         keys = [-1] * num_rows
         for row, segment in enumerate(local_segments):
-            req = segment.global_batch_req_idx
-            begin = starts[req] + segment.global_batch_slice.start - query_start[req]
-            local = segment.rank_local_batch_slice
-            positions[local] = torch.arange(begin, begin + segment.num_tokens)
+            req = segment.request_index
+            begin = starts[req] + segment.offset
+            local_start = local_query_start[-1]
+            local = slice(local_start, local_start + segment.length)
+            positions[local] = torch.arange(begin, begin + segment.length)
             slots[local] = blocks[req] * capacity + positions[local] % capacity
             local_query_start.append(local.stop)
             keys[row] = (blocks[req] << 32) | int(positions[local.stop - 1])
@@ -1774,11 +1781,16 @@ def test_v41_pcp_ring_links_match_request_positions(
     for metadata, positions in zip(metadata_by_rank, positions_by_rank):
         num_reqs = metadata.query_start_loc.numel() - 1
         CompressorMetadataBuilder._link_pcp_chunks(
-            builder, metadata, num_reqs, positions
+            builder,
+            metadata,
+            num_reqs,
+            positions,
+            pcp_max_num_segments=max_num_segments,
         )
         assert metadata.prev_row_indices is not None
         assert metadata.gather_tokens is not None
         assert metadata.ring_write_slots is not None
+        assert metadata.gather_tokens.numel() == num_rows
         for row, token in enumerate(metadata.gather_tokens.tolist()):
             key = int(contributed_keys[-1][row])
             if key >= 0:
@@ -1803,7 +1815,9 @@ def test_v41_pcp_ring_links_match_request_positions(
     torch.testing.assert_close(torch.cat(contributed_keys), keys)
 
 
-def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatch):
+def _build_pcp_ring_metadata(
+    ranks, all_gather, spec, config, device, monkeypatch, max_num_segments
+):
     from vllm.models.deepseek_v41 import compressor as compressor_module
     from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 
@@ -1814,7 +1828,9 @@ def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatc
     )
     for local in ranks:
         builder = CompressorMetadataBuilder(spec, ["ring"], config, device)
-        local.metadata = builder.build(0, local.common)
+        local.metadata = builder.build(
+            0, local.common, pcp_max_num_segments=max_num_segments
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
@@ -1909,9 +1925,9 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             local_indices = manager._padded_gather_idx[
                 rank * width : (rank + 1) * width
             ]
-            local_lengths = [s.num_tokens for s in segments[rank]] or [0]
+            local_lengths = [s.length for s in segments[rank]] or [0]
             local_qsl = torch.tensor([0, *np.cumsum(local_lengths)], dtype=torch.int32)
-            local_reqs = [s.global_batch_req_idx for s in segments[rank]] or [0]
+            local_reqs = [s.request_index for s in segments[rank]] or [0]
             common = CommonAttentionMetadata(
                 query_start_loc=local_qsl.to(device),
                 query_start_loc_cpu=local_qsl,
@@ -1936,6 +1952,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 )
             )
 
+        max_num_segments = max(map(len, segments))
         # Each rank's builder contributes its last-row candidates to a gather.
         candidates: list[torch.Tensor] = []
         _build_pcp_ring_metadata(
@@ -1945,6 +1962,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             config,
             device,
             monkeypatch,
+            max_num_segments,
         )
         _build_pcp_ring_metadata(
             ranks,
@@ -1953,6 +1971,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             config,
             device,
             monkeypatch,
+            max_num_segments,
         )
         gathered_rows = torch.cat([r.raw[r.metadata.gather_tokens] for r in ranks])
         monkeypatch.setattr(

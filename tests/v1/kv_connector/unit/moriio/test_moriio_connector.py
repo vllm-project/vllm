@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOConstants,
+    MoRIIOError,
     MoRIIOMode,
     resolve_host_ip,
     set_role,
@@ -1389,8 +1390,12 @@ def test_pipeline_parallel_producer_runs_on_one_node():
         )
 
 
-def test_pipeline_stage_rejects_block_outermost_kv_cache_layout(mock_parallel_groups):
-    """A stage's packed block is smaller than the decode's: offsets would drift."""
+def test_pipeline_stage_with_block_outermost_layout_needs_peer_strides(
+    mock_parallel_groups,
+):
+    """A stage's packed block is smaller than the decode's, so it addresses the
+    decode's blocks by the stride the decode advertises, and refuses a peer
+    that does not advertise one."""
     vllm_config = _pp_producer_config(pp_size=2, kv_cache_layout="BLHNC")
     with (
         set_current_vllm_config(vllm_config),
@@ -1399,6 +1404,32 @@ def test_pipeline_stage_rejects_block_outermost_kv_cache_layout(mock_parallel_gr
             "get_pipeline_model_parallel_rank",
             return_value=1,
         ),
-        pytest.raises(NotImplementedError, match="layer-outermost"),
     ):
-        FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+    assert worker._block_stride_differs_from_peer
+    peer = SimpleNamespace(attention_block_strides={"layer": 4096})
+    assert worker._peer_block_stride("layer", peer) == 4096
+    with pytest.raises(MoRIIOError, match="needs the peer's block stride"):
+        worker._peer_block_stride("other", peer)
+
+
+def test_dcp1_producer_follows_the_peers_dcp_sharding():
+    """A DCP=1 producer cannot tell from its own specs which layers the decode
+    shards: a draft that runs without DCP under a DCP target is replicated
+    there, so it is written as plain blocks and is no non-MLA DCP layer."""
+    mla = SimpleNamespace(dcp_sharded=True)
+    draft = SimpleNamespace(dcp_sharded=True)
+    worker = SimpleNamespace(
+        layer_to_spec={"mla": mla, "draft": draft},
+        kv_caches={"mla": None, "draft": None},
+        _is_mla_cache_layer=lambda name: name == "mla",
+    )
+    worker._peer_shards_layer = lambda name, meta: (
+        MoRIIOConnectorWorker._peer_shards_layer(worker, name, meta)
+    )
+    old_peer = SimpleNamespace(dcp_replicated_layers=[])
+    new_peer = SimpleNamespace(dcp_replicated_layers=["draft"])
+    assert MoRIIOConnectorWorker._non_mla_dcp_layer(worker, old_peer) == "draft"
+    assert MoRIIOConnectorWorker._non_mla_dcp_layer(worker, new_peer) is None
+    assert worker._peer_shards_layer("mla", new_peer)
+    assert not worker._peer_shards_layer("draft", new_peer)

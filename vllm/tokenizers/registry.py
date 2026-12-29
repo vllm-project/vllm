@@ -58,6 +58,7 @@ _VLLM_TOKENIZERS = {
     "hy_v4": ("hf", "CachedHfTokenizer"),
     "kimi_audio": ("kimi_audio", "KimiAudioTokenizer"),
     "kimi_k3": ("hf", "CachedHfTokenizer"),
+    "minicpmo5_5": ("hf", "CachedHfTokenizer"),
     "mistral": ("mistral", "MistralTokenizer"),
     "qwen4": ("hf", "CachedHfTokenizer"),
     # Inkling uses the plain HF tokenizer for token operations; the "inkling"

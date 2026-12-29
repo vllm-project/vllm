@@ -274,8 +274,9 @@ class ARCCachePolicy(CachePolicy):
         self._indexes[in_t2][retained].add(key, self._ranks[key])
 
     @override
-    def mark_evictable(self, key: OffloadKey) -> None:
-        self._push_evictable(key)
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        for key in keys:
+            self._push_evictable(key)
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
