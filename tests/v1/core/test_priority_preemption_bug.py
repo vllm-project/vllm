@@ -4,7 +4,11 @@
 import pytest
 import torch
 
-from tests.v1.core.utils import create_scheduler, new_kv_cache_group
+from tests.v1.core.utils import (
+    allow_same_step_chunk_rollback,
+    create_scheduler,
+    new_kv_cache_group,
+)
 from vllm import EngineArgs, LLMEngine
 from vllm.config import (
     CacheConfig,
@@ -161,6 +165,7 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     """Same-step PRIORITY preemption of an already-scheduled Mamba prefill
     request rolls back its detached checkpoint: it is omitted from
     SchedulerOutput, evicted from prefix cache, and returned to BlockPool."""
+    allow_same_step_chunk_rollback(monkeypatch)
     hash_block_size = 16
     mamba_block_size = 64
     num_blocks = 26  # 25 usable + 1 null block
@@ -316,11 +321,13 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_priority_preemption_evicts_uncomputed_cached_blocks(
+    monkeypatch,
     async_scheduling: bool,
 ):
     """Same-step PRIORITY preemption of an already-scheduled FullAttention
     request must evict newly-hashed uncomputed blocks (including partial-block
     completions) from BlockPool so later requests cannot hit stale GPU KV."""
+    allow_same_step_chunk_rollback(monkeypatch)
     num_blocks = 12  # 11 usable + 1 null block
     scheduler = create_scheduler(
         model="facebook/opt-350m",
@@ -374,10 +381,11 @@ def test_priority_preemption_evicts_uncomputed_cached_blocks(
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
 
 
-def test_priority_preemption_evicts_partial_block_completed_in_same_step():
+def test_priority_preemption_evicts_partial_block_completed_in_same_step(monkeypatch):
     """When a running request has a partial unhashed block and its preempted
     step schedules tokens that complete and hash that previously allocated
     block, that block must also be evicted on same-step preemption."""
+    allow_same_step_chunk_rollback(monkeypatch)
     num_blocks = 10  # 9 usable + 1 null block
     scheduler = create_scheduler(
         model="facebook/opt-350m",
@@ -433,10 +441,13 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
 
 
-def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
+def test_priority_preemption_preserves_materialized_blocks_under_swa_replay(
+    monkeypatch,
+):
     """Same-step PRIORITY preemption of a replaying request under SWA bounded
     replay (`num_computed_tokens < hit_tokens`) must NOT evict already-
     materialized FullAttention prefix blocks shared from prior steps."""
+    allow_same_step_chunk_rollback(monkeypatch)
     block_size = BLOCK_SIZE
     window = 80
     num_blocks = 26
@@ -553,6 +564,7 @@ def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
 def test_priority_preemption_does_not_reuse_uncomputed_kv(monkeypatch):
     """A request scheduled and then preempted in the same step must not resume
     from, or leave behind, prefix-cache hits on KV that was never computed."""
+    allow_same_step_chunk_rollback(monkeypatch)
     # Stepping in-process makes the second request's arrival step deterministic.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     engine = LLMEngine.from_engine_args(
