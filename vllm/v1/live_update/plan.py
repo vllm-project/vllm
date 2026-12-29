@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Read-only preflight for a single change to an existing worker function."""
+"""Read-only preflight for updates to loaded worker modules."""
 
 import ast
 import asyncio
@@ -11,6 +11,7 @@ from types import CodeType
 from typing import TYPE_CHECKING, Literal
 
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.v1.live_update.structure import Edits, function_code
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -18,8 +19,16 @@ if TYPE_CHECKING:
 
 Level = Literal["L0", "L1"]
 Kind = Literal["python", "triton"]
+Mode = Literal["body", "structural"]
 WORKER_EXTENSION = "vllm.v1.live_update.worker.LiveUpdateWorkerExtension"
 _MAX_SOURCE_BYTES = 256 * 1024
+MAX_MODULES = 4
+
+
+def version(hashes: tuple[str, ...]) -> str:
+    if len(hashes) == 1:
+        return hashes[0]
+    return hashlib.sha256("".join(hashes).encode()).hexdigest()
 
 
 def _split_target(target: str) -> tuple[str, list[str]]:
@@ -35,16 +44,8 @@ def _split_target(target: str) -> tuple[str, list[str]]:
     return module, names
 
 
-def _function_code(source: str | ast.Module, names: list[str]) -> CodeType:
-    code = compile(source, "<live-update>", "exec", dont_inherit=True)
-    for name in names:
-        matches = [
-            c for c in code.co_consts if isinstance(c, CodeType) and c.co_name == name
-        ]
-        if len(matches) != 1:
-            raise ValueError("Missing or ambiguous function binding")
-        code = matches[0]
-    return code
+def _compile(source: str | ast.Module) -> CodeType:
+    return compile(source, "<live-update>", "exec", dont_inherit=True)
 
 
 def _function_node(module: ast.Module, names: list[str]) -> ast.FunctionDef:
@@ -76,6 +77,7 @@ class CodeChange:
     target: str
     base: str = field(repr=False)
     candidate: str = field(repr=False)
+    mode: Mode = "body"
 
     @property
     def base_hash(self) -> str:
@@ -85,7 +87,7 @@ class CodeChange:
     def candidate_hash(self) -> str:
         return hashlib.sha256(self.candidate.encode()).hexdigest()
 
-    def compile(self, max_level: Level = "L1") -> tuple[Level, CodeType]:
+    def compile(self, max_level: Level = "L1") -> tuple[Level, Edits]:
         """Validate the edit independently of worker state or graph capture."""
         _, names = _split_target(self.target)
         if self.kind not in ("python", "triton") or max_level not in ("L0", "L1"):
@@ -98,9 +100,18 @@ class CodeChange:
                 raise ValueError("Module exceeds size limit")
         try:
             before, after = ast.parse(self.base), ast.parse(self.candidate)
+            original = _compile(before)
+            edits = Edits(_compile(after))
+            name = ".".join(names)
+            if self.mode == "structural" and self.kind == "python":
+                edits.discover(before.body, after.body)
+                edits.validate(original, name)
+                return "L0", edits
+            if self.mode != "body":
+                raise ValueError("Only Python supports structural updates")
             old, new = _function_node(before, names), _function_node(after, names)
-            old_code = _function_code(before, names)
-            new_code = _function_code(after, names)
+            old_code = function_code(original, name)
+            new_code = function_code(edits.code, name)
         except (SyntaxError, RecursionError):
             raise ValueError("Invalid module source") from None
 
@@ -112,19 +123,20 @@ class CodeChange:
             raise ValueError("Unsupported generator or closure change")
         if ast.dump(old) == ast.dump(new):
             raise ValueError("No change to the target")
+        edits.changed[name] = new
         new.body = old.body
         if ast.dump(before) != ast.dump(after):
             raise ValueError("Only the target body may change")
         if self.kind == "python":
             if old.decorator_list:
                 raise ValueError("Expected an undecorated Python function")
-            return "L0", new_code
+            return "L0", edits
         decorators = [ast.unparse(d) for d in old.decorator_list]
         if len(names) != 1 or decorators != ["triton.jit"]:
             raise ValueError("Expected a direct @triton.jit function")
         if max_level == "L0":
             raise ValueError("Triton change requires L1")
-        return "L1", new_code
+        return "L1", edits
 
 
 @dataclass(frozen=True)
@@ -134,6 +146,9 @@ class CodePlan:
     base_hash: str
     candidate_hash: str
     ranks: tuple[int, ...]
+    mode: Mode = "body"
+    changed: tuple[str, ...] = ()
+    added: tuple[str, ...] = ()
 
 
 def _check_engine(config: "VllmConfig") -> int:
@@ -195,9 +210,11 @@ async def plan_code_change(
 ) -> CodePlan:
     """Dry run only. No pause, candidate execution, or binding changes."""
     size = _check_engine(engine.vllm_config)
-    level, _ = await asyncio.to_thread(change.compile, max_level)
+    level, edits = await asyncio.to_thread(change.compile, max_level)
+    structural = change.mode == "structural"
     replies = await engine.collective_rpc(
-        "inspect_code_binding", args=(change.target, change.kind)
+        "inspect_code_binding",
+        args=(change.target, change.kind, change.candidate if structural else None),
     )
     base_hash = change.base_hash
     ranks = _check_ranks(replies, size, base_hash)
@@ -207,4 +224,7 @@ async def plan_code_change(
         base_hash,
         change.candidate_hash,
         ranks,
+        change.mode,
+        tuple(edits.changed) if structural else (),
+        tuple(edits.added),
     )

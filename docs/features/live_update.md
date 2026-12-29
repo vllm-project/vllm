@@ -1,6 +1,6 @@
 # Live Update for Python workers (experimental)
 
-Use `--live-update-root` to try one reviewed change to a worker function on a
+Use `--live-update-root` to try a reviewed set of Python worker changes on a
 running generation server. The server exposes `GET` and `PUT /v1/admin/engine`
 only when this option is set. A restart always loads the original code.
 
@@ -98,6 +98,46 @@ neither source text nor arbitrary file paths. L0 supports an existing
 undecorated synchronous function or method under `vllm.v1.worker`. A direct
 `@triton.jit` kernel can be inspected with `kind: "triton"` and `max_level: "L1"`
 in a dry run only. Restore the current change before applying another.
+
+## Update a function and its callers together
+
+The default `mode` is `"body"`. It permits one function body change and keeps
+its signature fixed. For a structural update, set `"mode": "structural"` on
+each Python entry in `spec.code`. Each entry supplies one complete module
+and names an existing function or method that the candidate changes. The
+planner discovers the other edits in that module.
+
+For example, add `*, scale: float = 1.0` after the last positional parameter
+of `Sampler.apply_sampling_params`, call a new helper from its body and pass
+`scale=1.0` from `Sampler.sample`. Stage the edited file as above and set
+`code[0]["mode"] = "structural"` before the first PUT. Inspect the dry run's
+`modules` list. It reports both methods in `changed` and the helper in `added`.
+To update a caller in another worker module, stage that file separately and
+append its entry to the same list. Submit all entries in one PUT.
+
+- A change set can include up to four distinct modules, with up to 32 changed
+  or added bindings per module. Each artifact keeps its own SHA-256. For
+  multiple modules, the transaction hashes cover the concatenated hex digests
+  in request order. GET returns the active entries in that order.
+- Existing functions keep their identity, including through bound methods and
+  imported aliases. You can change defaults and annotations and add optional
+  parameters. Keep existing parameter names, positions and calling conventions.
+  New required parameters, changed closures and decorated targets are rejected.
+- You can add synchronous functions, methods and plain helper classes. Use
+  literal or named defaults. New module-level imports must use one absolute
+  import per statement and resolve to already-loaded modules and attributes
+  on every worker. Additions cannot shadow existing bindings. Do not remove
+  definitions or change existing class headers or fields.
+- The dry run does not execute candidate declarations. After the baseline
+  probe, workers stage the declarations, then publish the edits together.
+  Every edited existing function must run in both probes on every rank.
+  Choose a prompt that exercises the full call chain. Check additional
+  helper paths separately. A signature check cannot prove caller semantics.
+
+The whole set shares one revision. PUT with `spec.code=[]` restores the
+previous function bodies, defaults, annotations and docstrings, and removes
+the new bindings. Keep helper objects local to the request. Restoring a
+binding cannot revoke a reference saved elsewhere.
 
 ## Interpret the result
 

@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.exceptions import EngineGenerateError
 from vllm.v1.live_update.plan import (
+    MAX_MODULES,
     CodeChange,
     CodePlan,
     Level,
@@ -20,6 +21,7 @@ from vllm.v1.live_update.plan import (
     _check_engine,
     _check_ranks,
     plan_code_change,
+    version,
 )
 
 logger = init_logger(__name__)
@@ -41,7 +43,7 @@ class Probe:
 
 @dataclass(frozen=True)
 class _Active:
-    plan: CodePlan
+    plans: tuple[CodePlan, ...]
     restore_probe: Probe
 
 
@@ -82,15 +84,16 @@ class LiveUpdateCoordinator:
     def status(self) -> dict:
         code = []
         if self.active:
-            p = self.active.plan
-            code.append(
-                {
+            for p in self.active.plans:
+                entry = {
                     "target": p.target,
                     "kind": "python",
                     "base_hash": p.base_hash,
                     "artifact_sha256": p.candidate_hash,
                 }
-            )
+                if p.mode == "structural":
+                    entry["mode"] = p.mode
+                code.append(entry)
         return {
             "instance_id": self.instance_id,
             "revision": self.revision,
@@ -104,7 +107,7 @@ class LiveUpdateCoordinator:
 
     async def update(
         self,
-        change: CodeChange | None,
+        change: CodeChange | tuple[CodeChange, ...] | None,
         *,
         expected_instance_id: str,
         expected_revision: int,
@@ -124,9 +127,18 @@ class LiveUpdateCoordinator:
             raise ConflictError("Another update is in progress")
         if self.last_result and self.last_result["operation_id"] == operation_id:
             raise ConflictError("Operation ID already used")
+        changes = (change,) if isinstance(change, CodeChange) else change or ()
+        if len(changes) > MAX_MODULES or (
+            len(changes) > 1
+            and (
+                any(c.mode != "structural" for c in changes)
+                or len({c.target.partition(":")[0] for c in changes}) != len(changes)
+            )
+        ):
+            raise ValueError("Expected one structural artifact per module")
         # A client disconnect cannot strand a partially committed transaction.
         self.operation = asyncio.create_task(
-            self._run(change, operation_id, dry_run, max_level, verify or Probe())
+            self._run(changes, operation_id, dry_run, max_level, verify or Probe())
         )
         self.operation.add_done_callback(self._completed)
         return await asyncio.shield(self.operation)
@@ -138,35 +150,50 @@ class LiveUpdateCoordinator:
 
     async def _run(
         self,
-        change: CodeChange | None,
+        changes: tuple[CodeChange, ...],
         op: str,
         dry_run: bool,
         max_level: Level,
         probe: Probe,
     ) -> dict:
-        if change is not None:
+        if changes:
             if self.active:
                 raise ConflictError("Restore the active change first")
-            plan = await plan_code_change(self.engine, change, max_level=max_level)
+            plans = tuple(
+                [
+                    await plan_code_change(self.engine, change, max_level=max_level)
+                    for change in changes
+                ]
+            )
         else:
             if self.active is None:
                 raise ConflictError("No active change to restore")
-            p = self.active.plan
-            replies = await self.engine.collective_rpc(
-                "inspect_code_binding", args=(p.target, "python")
-            )
-            _check_ranks(replies, self.size, p.candidate_hash)
-            plan = CodePlan(p.target, "L0", p.candidate_hash, p.base_hash, p.ranks)
+            plans = self.active.plans
+            for p in plans:
+                replies = await self.engine.collective_rpc(
+                    "inspect_code_binding", args=(p.target, "python")
+                )
+                _check_ranks(replies, self.size, p.candidate_hash)
             probe = self.active.restore_probe
+        base = version(tuple(p.base_hash for p in plans))
+        candidate = version(tuple(p.candidate_hash for p in plans))
+        if not changes:
+            base, candidate = candidate, base
+        plan = plans[0]
         result = {
             "operation_id": op,
             "level": plan.level,
             "ranks": list(plan.ranks),
-            "base_hash": plan.base_hash,
-            "candidate_hash": plan.candidate_hash,
+            "base_hash": base,
+            "candidate_hash": candidate,
             "revision": self.revision,
             "outcome": "planned",
         }
+        if plan.mode == "structural":
+            result["modules"] = [
+                {"target": p.target, "changed": list(p.changed), "added": list(p.added)}
+                for p in plans
+            ]
         model = self.engine.vllm_config.model_config
         tokens = probe.prompt_token_ids
         if not 1 <= len(tokens) < model.max_model_len or any(
@@ -192,7 +219,9 @@ class LiveUpdateCoordinator:
             try:
                 async with asyncio.timeout(120):
                     tx = f"{self.revision}:{op}"
-                    outcome = await self._transaction(tx, plan, change, probe)
+                    outcome = await self._transaction(
+                        tx, plans, changes, base, candidate, probe
+                    )
             except asyncio.CancelledError:
                 self.failed = True
                 raise
@@ -220,7 +249,13 @@ class LiveUpdateCoordinator:
         return None
 
     async def _transaction(
-        self, op: str, plan: CodePlan, change: CodeChange | None, probe: Probe
+        self,
+        op: str,
+        plans: tuple[CodePlan, ...],
+        changes: tuple[CodeChange, ...],
+        base: str,
+        candidate: str,
+        probe: Probe,
     ) -> str:
         async def step(phase: str, digest: str | None) -> None:
             replies = await self.engine.collective_rpc(
@@ -250,15 +285,14 @@ class LiveUpdateCoordinator:
             "prepare_code_change",
             args=(
                 op,
-                plan.target,
-                plan.base_hash,
-                plan.candidate_hash,
-                change.candidate if change else None,
+                base,
+                candidate,
+                [(c.target, c.mode, c.candidate) for c in changes],
             ),
         )
         try:
-            _check_ranks(replies, self.size, plan.base_hash, ack=f"{op}:prepare")
-            before = await probe_version(plan.base_hash)
+            _check_ranks(replies, self.size, base, ack=f"{op}:prepare")
+            before = await probe_version(base)
         except RankError:
             await step("abort", None)
             await self.engine.resume_generation()
@@ -268,21 +302,21 @@ class LiveUpdateCoordinator:
         if expected is None:
             expected = before
         try:
-            await step("commit", plan.candidate_hash)
-            accepted = await probe_version(plan.candidate_hash) == expected
+            await step("commit", candidate)
+            accepted = await probe_version(candidate) == expected
         except RankError:
             accepted = False
 
         if not accepted:
-            await step("rollback", plan.base_hash)
-            if await probe_version(plan.base_hash) != before:
+            await step("rollback", base)
+            if await probe_version(base) != before:
                 raise RuntimeError("Rollback verification failed")
-        await step("finalize", plan.candidate_hash if accepted else plan.base_hash)
+        await step("finalize", candidate if accepted else base)
         await self.engine.resume_generation()
         if not accepted:
             return "rolled_back"
         self.active = (
-            _Active(plan, Probe(probe.prompt_token_ids, before)) if change else None
+            _Active(plans, Probe(probe.prompt_token_ids, before)) if changes else None
         )
         self.revision += 1
-        return "applied" if change else "restored"
+        return "applied" if changes else "restored"

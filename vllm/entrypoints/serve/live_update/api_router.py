@@ -27,10 +27,12 @@ from vllm.v1.live_update.coordinator import (
 )
 from vllm.v1.live_update.plan import (
     _MAX_SOURCE_BYTES,
+    MAX_MODULES,
     WORKER_EXTENSION,
     CodeChange,
     Kind,
     Level,
+    Mode,
     _split_target,
 )
 
@@ -44,6 +46,7 @@ class _StrictModel(BaseModel):
 
 class _Code(_StrictModel):
     kind: Kind
+    mode: Mode = "body"
     target: str = Field(max_length=256)
     base_hash: _SHA256
     artifact_sha256: _SHA256
@@ -68,6 +71,7 @@ class _Code(_StrictModel):
             raise ValueError("Artifact digest mismatch")
         return CodeChange(
             kind=self.kind,
+            mode=self.mode,
             target=self.target,
             base=base.decode(),
             candidate=candidate.decode(),
@@ -75,7 +79,10 @@ class _Code(_StrictModel):
 
 
 class _Spec(_StrictModel):
-    code: list[_Code] = Field(max_length=1)
+    code: list[_Code] = Field(max_length=MAX_MODULES)
+
+    def resolve(self, root: Path) -> tuple[CodeChange, ...]:
+        return tuple(item.resolve(root) for item in self.code)
 
 
 class _Verify(_StrictModel):
@@ -208,11 +215,9 @@ def attach_router(
             body.extend(chunk)
         try:
             req = _Update.model_validate_json(body)
-            change = None
-            if req.spec.code:
-                change = await asyncio.to_thread(req.spec.code[0].resolve, root)
+            changes = await asyncio.to_thread(req.spec.resolve, root)
             return await control.update(
-                change,
+                changes,
                 expected_instance_id=req.expected_instance_id,
                 expected_revision=req.expected_revision,
                 operation_id=req.operation_id,

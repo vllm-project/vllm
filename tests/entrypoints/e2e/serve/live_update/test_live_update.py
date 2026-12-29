@@ -17,7 +17,7 @@ MODEL = "Qwen/Qwen3-0.6B"
 ADMIN = "/v1/admin/engine"
 
 
-def _candidate(root: Path) -> dict:
+def _candidate(root: Path, *, structural: bool = False) -> dict:
     if current_platform.is_cpu():
         module, cls = "cpu.sampler", "CPUSampler"
     else:
@@ -31,7 +31,22 @@ def _candidate(root: Path) -> dict:
         b"        return forced\n"
     )
     assert source.count(first) == 1
-    candidate = source.replace(first, body + first)
+    if structural:
+        candidate = source.replace(
+            b"        skip_top_k_top_p: bool = False,",
+            b"        skip_top_k_top_p: bool = True, *, forced_id: int = 1,",
+        ).replace(
+            b"            skip_top_k_top_p=True,",
+            b"            skip_top_k_top_p=True, forced_id=0,",
+        )
+        candidate = candidate.replace(
+            first, b"        return _force_token(logits, forced_id)\n" + first
+        )
+        candidate += b"\n\ndef _force_token(logits, token):\n" + body.replace(
+            b"[:, 0]", b"[:, token]"
+        )
+    else:
+        candidate = source.replace(first, body + first)
     digest = hashlib.sha256(candidate).hexdigest()
     path = root / f"{digest}.py"
     path.write_bytes(candidate)
@@ -41,6 +56,7 @@ def _candidate(root: Path) -> dict:
             {
                 "target": f"vllm.v1.worker.{module}:{cls}.apply_sampling_params",
                 "kind": "python",
+                **({"mode": "structural"} if structural else {}),
                 "base_hash": hashlib.sha256(source).hexdigest(),
                 "artifact_sha256": digest,
             }
@@ -133,3 +149,19 @@ def test_live_sampler_restore_and_failed_verification():
             assert final["instance_id"] == state["instance_id"]
             assert final["revision"] == 2
             assert final["spec"] == {"code": []}
+
+            group = _candidate(root, structural=True)
+            planned = (
+                update("discover", 2, group, dry_run=True).raise_for_status().json()
+            )
+            changes = planned["modules"][0]
+            assert len(changes["changed"]) == 2
+            assert changes["added"] == ["_force_token"]
+            assert generate() == before
+            assert update("reject", 2, group).json()["outcome"] == "rolled_back"
+            assert generate() == before
+            assert update("group", 2, group, 0).json()["outcome"] == "applied"
+            assert client.get(ADMIN).json()["spec"] == group
+            assert generate() == [0, 0]
+            assert update("undo", 3, {"code": []}).json()["outcome"] == "restored"
+            assert generate() == before

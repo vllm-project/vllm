@@ -4,42 +4,48 @@
 import ast
 import hashlib
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from types import CodeType, FunctionType
+from types import CodeType, FunctionType, ModuleType
 from typing import TYPE_CHECKING
 
+from vllm.v1.live_update.bindings import Patch, binding, check_additions, publish
 from vllm.v1.live_update.plan import (
     _MAX_SOURCE_BYTES,
+    MAX_MODULES,
     CodeChange,
     Kind,
+    Mode,
     _check_engine,
-    _function_code,
+    _compile,
     _function_node,
     _split_target,
+    version,
 )
+from vllm.v1.live_update.structure import function_code
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
 def _check_loaded_source(
-    source: str, binding: FunctionType, jit_source: str | None = None
+    source: str | CodeType, fn: FunctionType, jit_source: str | None = None
 ) -> None:
-    names = binding.__qualname__.split(".")
-    if binding.__code__ != _function_code(source, names):
+    code = _compile(source) if isinstance(source, str) else source
+    if fn.__code__ != function_code(code, fn.__qualname__):
         raise ValueError("Loaded code differs from the module on disk")
     if jit_source is not None:
+        assert isinstance(source, str)
         # Triton can update its JIT source independently of the Python function.
-        fn = _function_node(ast.parse(source), names)
-        fn.decorator_list.clear()
-        expected = ast.Module(body=[fn], type_ignores=[])
+        node = _function_node(ast.parse(source), fn.__qualname__.split("."))
+        node.decorator_list.clear()
+        expected = ast.Module(body=[node], type_ignores=[])
         if ast.dump(ast.parse(jit_source)) != ast.dump(expected):
             raise ValueError("Loaded Triton source differs from the module on disk")
 
 
-def _binding(target: str, kind: Kind) -> tuple[FunctionType, str]:
-    module_name, names = _split_target(target)
+def _source(target: str) -> tuple[ModuleType, str]:
+    module_name, _ = _split_target(target)
     module = sys.modules.get(module_name)
     if module is None or not (filename := vars(module).get("__file__")):
         raise ValueError("Target module is not loaded")
@@ -48,71 +54,81 @@ def _binding(target: str, kind: Kind) -> tuple[FunctionType, str]:
         Path(__file__).resolve().parents[2]
     ):
         raise ValueError("Expected a vLLM source module")
-    binding = vars(module).get(names[0])
-    if len(names) == 2:
-        if not isinstance(binding, type):
-            raise ValueError("Expected a class")
-        binding = vars(binding).get(names[1])
-    jit_source = None
-    if kind == "triton":
-        from vllm.triton_utils import HAS_TRITON, triton
-
-        if not HAS_TRITON or not isinstance(binding, triton.runtime.jit.JITFunction):
-            raise ValueError("Expected a loaded Triton JIT function")
-        jit_source = binding.src
-        binding = binding.fn
-    elif kind != "python":
-        raise ValueError("Unsupported kind")
-    if (
-        not isinstance(binding, FunctionType)
-        or binding.__module__ != module_name
-        or binding.__qualname__ != ".".join(names)
-    ):
-        raise ValueError("Expected the original function binding")
     with path.open("rb") as f:
         source = f.read(_MAX_SOURCE_BYTES + 1)
     if len(source) > _MAX_SOURCE_BYTES:
         raise ValueError("Module exceeds size limit")
-    text = source.decode()
-    _check_loaded_source(text, binding, jit_source)
-    return binding, text
+    return module, source.decode()
 
 
-@dataclass(frozen=True)
-class _Version:
-    code: CodeType
-    digest: str
+def _function(
+    module: ModuleType, name: str, source: str | CodeType, kind: Kind
+) -> FunctionType:
+    fn = binding(module, name)
+    jit_source = None
+    if kind == "triton":
+        from vllm.triton_utils import HAS_TRITON, triton
+
+        if not HAS_TRITON or not isinstance(fn, triton.runtime.jit.JITFunction):
+            raise ValueError("Expected a loaded Triton JIT function")
+        jit_source = fn.src
+        fn = fn.fn
+    elif kind != "python":
+        raise ValueError("Unsupported kind")
+    if (
+        not isinstance(fn, FunctionType)
+        or fn.__module__ != module.__name__
+        or fn.__globals__ is not vars(module)
+        or fn.__qualname__ != name
+    ):
+        raise ValueError("Expected the original function binding")
+    _check_loaded_source(source, fn, jit_source)
+    return fn
+
+
+def _prepare(target: str, mode: Mode, candidate: str) -> Patch:
+    module, base = _source(target)
+    change = CodeChange(
+        target=target, kind="python", mode=mode, base=base, candidate=candidate
+    )
+    _, edits = change.compile("L0")
+    check_additions(module, edits)
+    code = _compile(base)
+    functions = {
+        name: _function(module, name, code, "python") for name in edits.changed
+    }
+    return Patch(
+        module, target, change.base_hash, change.candidate_hash, edits, functions
+    )
 
 
 @dataclass
 class _Update:
     operation_id: str
-    target: str
-    fn: FunctionType
-    before: _Version
-    after: _Version
+    patches: tuple[Patch, ...]
+    restoring: bool
     phase: str = "prepare"
-    hit: bool = False
+    remaining: set[int] = field(default_factory=set)
     verified: bool = False
 
     @property
-    def current(self) -> _Version:
-        return self.after if self.phase == "commit" else self.before
+    def applied(self) -> bool:
+        return self.restoring != (self.phase == "commit")
+
+    def digest(self, applied: bool) -> str:
+        return version(
+            tuple(p.candidate_hash if applied else p.base_hash for p in self.patches)
+        )
 
     def check(self) -> None:
-        module, names = _split_target(self.target)
-        obj = sys.modules.get(module)
-        for name in names:
-            if obj is None:
-                raise ValueError("Missing target")
-            obj = vars(obj).get(name)
-        if obj is not self.fn or self.fn.__code__ is not self.current.code:
-            raise ValueError("Function binding changed during the transaction")
+        for patch in self.patches:
+            patch.check(self.applied)
 
     def observe(self, frame, event, arg):
-        if event == "call" and frame.f_code is self.current.code:
-            self.hit = True
-            sys.setprofile(None)
+        if event == "call":
+            self.remaining.discard(id(frame.f_code))
+            if not self.remaining:
+                sys.setprofile(None)
 
     def stop_observing(self) -> None:
         if sys.getprofile() == self.observe:
@@ -126,19 +142,25 @@ class _Update:
         if phase == "commit":
             if self.phase != "prepare" or not self.verified:
                 raise ValueError("Baseline not verified")
-            self.fn.__code__ = self.after.code
-        elif phase == "rollback":
-            self.fn.__code__ = self.before.code
+            if not self.restoring:
+                for patch in self.patches:
+                    patch.stage()
+            publish(self.patches, not self.restoring)
+        elif phase == "rollback" and self.phase == "commit":
+            publish(self.patches, self.restoring)
         self.phase = phase
-        self.hit = self.verified = False
+        self.verified = False
+        self.remaining = {
+            id(fn.__code__) for p in self.patches for fn in p.functions.values()
+        }
         # The worker thread runs only the coordinator's probe during this window.
         sys.setprofile(self.observe)
 
     def verify(self) -> None:
         self.stop_observing()
         self.check()
-        if not self.hit:
-            raise ValueError("Verification did not hit the target")
+        if self.remaining:
+            raise ValueError("Verification did not hit every edited function")
         self.verified = True
 
 
@@ -150,16 +172,24 @@ class LiveUpdateWorkerExtension:
     _active_patch: _Update | None = None
     _pending_update: _Update | None = None
 
-    def inspect_code_binding(self, target: str, kind: Kind) -> dict:
+    def inspect_code_binding(
+        self, target: str, kind: Kind, candidate: str | None = None
+    ) -> dict:
         try:
             _check_engine(self.vllm_config)
-            if patch := self._active_patch:
-                if target != patch.target or kind != "python":
+            if active := self._active_patch:
+                active.check()
+                matches = [p for p in active.patches if p.target == target]
+                if not matches or kind != "python" or candidate is not None:
                     raise ValueError("Restore the active change first")
-                patch.check()
-                digest = patch.after.digest
+                digest = matches[0].candidate_hash
+            elif candidate is not None:
+                if kind != "python":
+                    raise ValueError("Only Python supports structural updates")
+                digest = _prepare(target, "structural", candidate).base_hash
             else:
-                _, source = _binding(target, kind)
+                module, source = _source(target)
+                _function(module, target.split(":")[1], source, kind)
                 digest = hashlib.sha256(source.encode()).hexdigest()
         except (ValueError, OSError, SyntaxError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else "Cannot read module"
@@ -169,10 +199,9 @@ class LiveUpdateWorkerExtension:
     def prepare_code_change(
         self,
         operation_id: str,
-        target: str,
         base_hash: str,
         candidate_hash: str,
-        candidate: str | None,
+        changes: list[tuple[str, Mode, str]],
     ) -> dict:
         reply = {"rank": self.rank, "ack": f"{operation_id}:prepare"}
         try:
@@ -180,35 +209,25 @@ class LiveUpdateWorkerExtension:
             if self._pending_update is not None:
                 raise ValueError("Another transaction is pending")
             active = self._active_patch
-            if candidate is None:
-                if active is None or active.target != target:
+            if not changes:
+                if active is None:
                     raise ValueError("No matching change to restore")
-                pending = _Update(
-                    operation_id, target, active.fn, active.after, active.before
-                )
+                patches = active.patches
             else:
-                if active is not None:
-                    raise ValueError("Restore the active change first")
-                fn, base = _binding(target, "python")
-                change = CodeChange(
-                    target=target, kind="python", base=base, candidate=candidate
-                )
-                _, code = change.compile("L0")
-                pending = _Update(
-                    operation_id,
-                    target,
-                    fn,
-                    _Version(fn.__code__, change.base_hash),
-                    _Version(code, change.candidate_hash),
-                )
+                if active is not None or len(changes) > MAX_MODULES:
+                    raise ValueError("Invalid change set")
+                patches = tuple(_prepare(*change) for change in changes)
+                if len({p.module for p in patches}) != len(patches):
+                    raise ValueError("Duplicate module")
+            pending = _Update(operation_id, patches, restoring=not changes)
             if (
-                pending.before.digest != base_hash
-                or pending.after.digest != candidate_hash
+                pending.digest(pending.applied) != base_hash
+                or pending.digest(not pending.applied) != candidate_hash
             ):
                 raise ValueError("Version mismatch")
             pending.start("prepare")
             self._pending_update = pending
-            return {**reply, "base_hash": pending.before.digest}
+            return {**reply, "base_hash": base_hash}
         except (ValueError, OSError, SyntaxError, RecursionError):
             return {**reply, "error": "Prepare failed"}
 
@@ -234,10 +253,10 @@ class LiveUpdateWorkerExtension:
             ):
                 pending.check()
                 if pending.phase == "commit":
-                    self._active_patch = None if self._active_patch else pending
+                    self._active_patch = pending if pending.applied else None
                 self._pending_update = None
             else:
                 raise ValueError("Invalid transaction phase")
-            return {**reply, "base_hash": pending.current.digest}
-        except ValueError as exc:
-            return {**reply, "error": str(exc)}
+            return {**reply, "base_hash": pending.digest(pending.applied)}
+        except Exception:
+            return {**reply, "error": "Worker transaction failed"}

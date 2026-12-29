@@ -23,9 +23,10 @@ from vllm.v1.live_update.plan import (
     _check_engine,
     _check_ranks,
     plan_code_change,
+    version,
 )
 from vllm.v1.live_update.worker import LiveUpdateWorkerExtension, _check_loaded_source
-from vllm.v1.worker import worker_base
+from vllm.v1.worker import utils, worker_base
 from vllm.v1.worker.gpu.sample import min_p, sampler
 
 
@@ -74,6 +75,10 @@ def test_triton_requires_l1_and_cannot_be_declared_as_python(worker):
         change.compile(max_level="L0")
     with pytest.raises(ValueError, match="undecorated"):
         replace(change, kind="python").compile()
+    with pytest.raises(ValueError, match="Only Python"):
+        replace(change, mode="structural").compile()
+    with pytest.raises(ValueError, match="Incompatible"):
+        replace(change, mode="structural", kind="python").compile()
     reply = worker.inspect_code_binding(change.target, change.kind)
     if HAS_TRITON:
         assert reply["base_hash"] == hashlib.sha256(base.encode()).hexdigest()
@@ -117,6 +122,78 @@ def test_only_function_body_changes_are_allowed(candidate):
     )
     with pytest.raises(ValueError):
         change.compile()
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "x, scale=1.0",
+        "x, *, bias=0",
+        "x, *args, bias=1, **kwargs",
+        "x=2",
+    ],
+)
+def test_structural_signature_accepts_old_calls(signature):
+    change = CodeChange(
+        kind="python",
+        target="vllm.v1.worker.example:f",
+        mode="structural",
+        base="def f(x): return x",
+        candidate=f"def f({signature}): return x",
+    )
+    assert change.compile("L0")[0] == "L0"
+    with pytest.raises(ValueError):
+        replace(change, mode="body").compile()
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "x, scale",
+        "x, scale=1, *, bias",
+        "renamed, scale=1",
+        "scale=1, x=1",
+        "x, /, scale=1",
+        "x, scale=compute()",
+    ],
+)
+def test_structural_signature_refuses_incompatible_or_dynamic_defaults(signature):
+    change = CodeChange(
+        kind="python",
+        target="vllm.v1.worker.example:f",
+        mode="structural",
+        base="def f(x, scale=1): return x",
+        candidate=f"def f({signature}): return x + 1",
+    )
+    with pytest.raises(ValueError):
+        change.compile()
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "import math as torch",
+        "from math import *",
+        "from . import utils",
+        "import _unloaded_dependency",
+        "class Helper:\n    value = initialize()",
+        "class Helper(WorkerBase): pass",
+        "def helper(): pass\ndef helper(): pass",
+        "raise RuntimeError",
+    ],
+)
+def test_structural_preflight_refuses_unsafe_additions(worker, addition):
+    fn = worker.supports_draft_weight_updates
+    source = inspect.getsource(fn)
+    base = Path(worker_base.__file__).read_text()
+    candidate = base.replace(source, source.replace("return False", "return True"))
+    result = worker.inspect_code_binding(
+        f"{worker_base.__name__}:{fn.__qualname__}",
+        "python",
+        candidate + "\n" + addition + "\n",
+    )
+    assert "error" in result
+    assert not fn() and not hasattr(worker_base, "Helper")
 
 
 def test_requires_opt_in():
@@ -170,10 +247,11 @@ def test_prepare_commit_and_rollback_preserve_bound_methods(worker):
     )
     prepare = worker.prepare_code_change
     step = worker.update_code_binding
-    args = ("trial", change.target, change.base_hash)
-    assert "error" in prepare(*args, change.base_hash, change.candidate)
+    args = ("trial", change.base_hash)
+    changes = [(change.target, change.mode, change.candidate)]
+    assert "error" in prepare(*args, change.base_hash, changes)
     assert fn.__code__ is original
-    assert "error" not in prepare(*args, change.candidate_hash, change.candidate)
+    assert "error" not in prepare(*args, change.candidate_hash, changes)
     assert fn.__code__ is original and not method()
     assert "error" in step("late", "commit")
     assert "error" not in step("trial", "verify")
@@ -183,6 +261,103 @@ def test_prepare_commit_and_rollback_preserve_bound_methods(worker):
     assert not method() and fn.__code__ is original
     assert "error" not in step("trial", "verify")
     assert "error" not in step("trial", "finalize")
+
+
+def test_structural_update_restores_the_entire_call_chain(worker):
+    saved = worker.supports_draft_weight_updates
+    fn = saved.__func__
+    state = fn.__code__, fn.__defaults__, fn.__kwdefaults__, fn.__doc__
+    annotations = fn.__annotations__.copy()
+    annotate = getattr(fn, "__annotate__", None)
+    base = Path(worker_base.__file__).read_text()
+    source = inspect.getsource(fn)
+    caller = CodeChange(
+        kind="python",
+        mode="structural",
+        target=f"{worker_base.__name__}:{fn.__qualname__}",
+        base=base,
+        candidate=base.replace(
+            source,
+            """\
+    def supports_draft_weight_updates(self, scale: float = 2.0, *, bias=1) -> bool:
+        return self._enabled(scale + bias)
+
+    def _enabled(self, x):
+        return __class__ is WorkerBase and _check({}, marker=_Helper().value(x))
+""",
+        )
+        + """
+from vllm.v1.worker.utils import raise_if_nan_logits as _check
+from math import sqrt as _sqrt
+
+class _Helper:
+    def value(self, x):
+        return _sqrt(x * x)
+""",
+    )
+    base = Path(utils.__file__).read_text()
+    callee = CodeChange(
+        kind="python",
+        mode="structural",
+        target=f"{utils.__name__}:raise_if_nan_logits",
+        base=base,
+        candidate=base.replace(
+            "num_nans_in_logits: Mapping[str, int]) -> None:",
+            "num_nans_in_logits: Mapping[str, int], *, marker=None) -> None:\n"
+            "    if marker is not None:\n        return marker == 3",
+        ),
+    )
+    for c in (caller, callee):
+        assert worker.inspect_code_binding(c.target, c.kind, c.candidate) == {
+            "rank": 0,
+            "base_hash": c.base_hash,
+        }
+    assert "_check" not in vars(worker_base) and not saved()
+    before = version((caller.base_hash, callee.base_hash))
+    after = version((caller.candidate_hash, callee.candidate_hash))
+    candidates = [(c.target, c.mode, c.candidate) for c in (caller, callee)]
+    prepare, step = worker.prepare_code_change, worker.update_code_binding
+    assert "error" not in prepare("miss", before, after, candidates)
+    assert not saved()
+    assert "error" in step("miss", "verify")
+    assert "error" not in step("miss", "abort")
+    assert "error" not in prepare("apply", before, after, candidates)
+    assert not saved()
+    utils.raise_if_nan_logits({})
+    assert "error" not in step("apply", "verify")
+    assert step("apply", "commit")["base_hash"] == after
+    assert saved() and not saved(3.0, bias=2)
+    assert fn is worker.supports_draft_weight_updates.__func__
+    assert fn.__defaults__ == (2.0,) and fn.__kwdefaults__ == {"bias": 1}
+    assert fn.__annotations__["scale"] is float
+    assert "error" not in step("apply", "verify")
+    assert "error" not in step("apply", "finalize")
+
+    # A missed callee during restoration must put the full candidate back.
+    assert "error" not in prepare("miss-undo", after, before, [])
+    assert saved()
+    assert "error" not in step("miss-undo", "verify")
+    assert step("miss-undo", "commit")["base_hash"] == before
+    assert not saved()
+    assert "error" in step("miss-undo", "verify")
+    assert step("miss-undo", "rollback")["base_hash"] == after
+    assert saved()
+    assert "error" not in step("miss-undo", "verify")
+    assert "error" not in step("miss-undo", "finalize")
+
+    assert "error" not in prepare("undo", after, before, [])
+    assert saved()
+    assert "error" not in step("undo", "verify")
+    assert step("undo", "commit")["base_hash"] == before
+    assert not saved()
+    utils.raise_if_nan_logits({})
+    assert "error" not in step("undo", "verify")
+    assert "error" not in step("undo", "finalize")
+    assert fn.__annotations__ == annotations
+    assert getattr(fn, "__annotate__", None) is annotate
+    assert (fn.__code__, fn.__defaults__, fn.__kwdefaults__, fn.__doc__) == state
+    assert not hasattr(worker, "_enabled")
+    assert {"_check", "_sqrt", "_Helper"}.isdisjoint(vars(worker_base))
 
 
 @pytest.mark.asyncio
