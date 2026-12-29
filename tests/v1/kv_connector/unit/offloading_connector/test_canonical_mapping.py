@@ -541,6 +541,60 @@ def test_fail_closed_cases():
     assert _try_mapping(spec, swapped, _ctx(0, tp=4)) is None
     # Non-attention specs
     assert _try_mapping(KVCacheSpec(block_size=4), None, _ctx(0, tp=4, total=8)) is None
+    # Split K/V head-slot layouts (e.g. B12x with num_head_slots=2) match
+    # packed HND's 4D shape (B, 2, N, 2*D) whenever num_kv_heads == 2, even
+    # though dim 1 indexes K vs V planes rather than KV heads.
+    split_slot_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+        state_content_bytes=2 * 64,
+    )
+    split_slot_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 64, dtype=torch.int8)
+    assert (
+        _try_mapping(split_slot_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    # Custom num_head_slots alone (with default state_content_bytes=None) must
+    # also fail closed.
+    slot_only_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+    )
+    assert (
+        _try_mapping(slot_only_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    # Custom packed state_content_bytes must also fail closed.
+    custom_content_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        state_content_bytes=2 * 64,
+    )
+    assert (
+        _try_mapping(custom_content_spec, _packed_hnd_cache(spec), _ctx(0, tp=4))
+        is None
+    )
+    # Asymmetric K/V head sizes (e.g. MiMo-V2-Flash with K=192, V=128) must
+    # also fail closed.
+    asym_kv_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=128,
+        dtype=torch.int8,
+    )
+    asym_kv_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
+    assert _try_mapping(asym_kv_spec, asym_kv_cache, _ctx(0, tp=4, total=8)) is None
+    asym_kv_packed_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 192, dtype=torch.int8)
+    assert (
+        _try_mapping(asym_kv_spec, asym_kv_packed_cache, _ctx(0, tp=4, total=8)) is None
+    )
 
 
 def test_opaque_fallback_places_page_whole():
@@ -617,3 +671,39 @@ def test_derive_refuses_foreign_worker_groups():
         )
         == {}
     )
+
+
+def test_mla_validates_tensor_view_shape_and_strides():
+    """Packed and kernel-block-split unpadded MLA views certify, while
+    non-contiguous or list views fail closed."""
+    spec = _mla_spec()
+    page = spec.real_page_size_bytes
+    packed_buf = torch.zeros(NUM_BLOCKS * 2 * page, dtype=torch.int8)
+    packed_view = packed_buf.as_strided(
+        (NUM_BLOCKS, 1, spec.block_size, spec.head_size),
+        (2 * page, page, spec.head_size, 1),
+    )
+    mapping = _try_mapping(spec, packed_view, _ctx(0, tp=2))
+    assert mapping is not None
+    assert mapping.parallelism_agnostic
+    assert mapping.canonical_page_size_bytes == page
+
+    # Contiguous kernel-block-split unpadded pages stay one contiguous span.
+    split_view = torch.zeros(
+        NUM_BLOCKS * 2, 1, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )
+    split_mapping = _try_mapping(spec, split_view, _ctx(0, tp=2))
+    assert split_mapping == mapping
+
+    # Non-contiguous split kernel blocks (stride gap between kernel blocks) fail closed.
+    split_gapped = torch.zeros(
+        NUM_BLOCKS * 2, 2, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )[:, :1]
+    assert _try_mapping(spec, split_gapped, _ctx(0, tp=2)) is None
+
+    # Non-contiguous inner token stride or list views fail closed.
+    gapped = torch.zeros(
+        NUM_BLOCKS, 1, spec.block_size, spec.head_size * 2, dtype=torch.int8
+    )[:, :, :, : spec.head_size]
+    assert _try_mapping(spec, gapped, _ctx(0, tp=2)) is None
+    assert _try_mapping(spec, [packed_view], _ctx(0, tp=2)) is None
