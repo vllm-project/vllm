@@ -177,6 +177,9 @@ class RDNA3Mxfp4Experts(mk.FusedMoEExpertsModular):
     def _supports_expert_bias() -> bool:
         return True
 
+    def router_weight_application(self) -> mk.RouterWeightApplication:
+        return mk.RouterWeightApplication.GEMM1
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         # The kernel/epilogue applies the topk weights and reduces, so the
         # prepare/finalize step must not reduce again.

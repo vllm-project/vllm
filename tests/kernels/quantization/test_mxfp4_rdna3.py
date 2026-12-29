@@ -20,12 +20,18 @@ from tests.kernels.moe.utils import make_dummy_moe_config  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.all2all_utils import (  # noqa: E402
+    maybe_make_prepare_finalize,
+)
 from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
     mxfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.rdna3_mxfp4_moe import (  # noqa: E402
     RDNA3Mxfp4Experts,
     repack_experts_rdna3,
+)
+from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
+    FusedMoEKernel,
 )
 from vllm.platforms.rocm import on_gfx1100  # noqa: E402
 
@@ -151,6 +157,60 @@ def test_mxfp4_gemm_split_k_partials_cancel_fp16(M, K):
     torch.testing.assert_close(out, torch.zeros_like(out), atol=1e-3, rtol=0)
 
 
+def _make_mxfp4_moe(E, K, N, top_k, activation, with_bias, dtype, dev):
+    """Random MXFP4 experts, packed for `RDNA3Mxfp4Experts`, plus a
+    dequantize-then-matmul reference."""
+
+    def rand_mxfp4(rows, cols):
+        packed = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8)
+        scale = torch.randint(122, 126, (E, rows, cols // 32), dtype=torch.uint8)
+        return packed.to(dev), scale.to(dev)
+
+    w13, w13_s = rand_mxfp4(2 * N, K)
+    w2, w2_s = rand_mxfp4(K, N)
+    w13_ref = torch.stack([_dequant_ref(w13[e], w13_s[e]) for e in range(E)])
+    w2_ref = torch.stack([_dequant_ref(w2[e], w2_s[e]) for e in range(E)])
+    bias_init = torch.randn if with_bias else torch.zeros
+    b13 = bias_init(E, 2 * N, device=dev)
+    b2 = bias_init(E, K, device=dev)
+
+    def reference(x, topk_weights, topk_ids, weight_on_input=False):
+        ref = torch.zeros(x.shape[0], K, device=dev)
+        for m in range(x.shape[0]):
+            for j in range(top_k):
+                e, w = topk_ids[m, j], topk_weights[m, j]
+                xm = (w * x[m].float()).to(dtype) if weight_on_input else x[m]
+                h = xm.float() @ w13_ref[e].t() + b13[e]
+                if activation == MoEActivation.SWIGLUOAI:
+                    a = _swigluoai_interleaved(h)
+                else:
+                    a = F.silu(h[:N]) * h[N:]
+                y = a.to(dtype).float() @ w2_ref[e].t() + b2[e]
+                ref[m] += y if weight_on_input else w * y
+        return ref
+
+    deinterleave = activation == MoEActivation.SWIGLUOAI
+    b_q13, b_s13 = repack_experts_rdna3(w13, w13_s, deinterleave=deinterleave)
+    b_q2, b_s2 = repack_experts_rdna3(w2, w2_s, deinterleave=False)
+    b13_packed = torch.cat([b13[:, ::2], b13[:, 1::2]], 1) if deinterleave else b13
+    quant_config = mxfp4_w4a16_moe_quant_config(
+        w1_scale=b_s13,
+        w2_scale=b_s2,
+        w1_bias=b13_packed.to(dtype) if with_bias else None,
+        w2_bias=b2.to(dtype) if with_bias else None,
+    )
+    moe_config = make_dummy_moe_config(
+        num_experts=E,
+        experts_per_token=top_k,
+        hidden_dim=K,
+        intermediate_size=N,
+        in_dtype=dtype,
+        activation=activation,
+    )
+    experts = RDNA3Mxfp4Experts(moe_config, quant_config)
+    return experts, b_q13, b_q2, reference
+
+
 @pytest.mark.parametrize("M", [1, 3, 16, 64, 256])
 @pytest.mark.parametrize(
     "activation, with_bias",
@@ -168,56 +228,15 @@ def test_rdna3_mxfp4_experts_match_dequant_reference(M, activation, with_bias):
     dtype = torch.bfloat16
     dev = "cuda"
     torch.manual_seed(0)
-
-    def rand_mxfp4(rows, cols):
-        packed = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8)
-        scale = torch.randint(122, 126, (E, rows, cols // 32), dtype=torch.uint8)
-        return packed.to(dev), scale.to(dev)
-
-    w13, w13_s = rand_mxfp4(2 * N, K)
-    w2, w2_s = rand_mxfp4(K, N)
-    w13_ref = torch.stack([_dequant_ref(w13[e], w13_s[e]) for e in range(E)])
-    w2_ref = torch.stack([_dequant_ref(w2[e], w2_s[e]) for e in range(E)])
-    bias_init = torch.randn if with_bias else torch.zeros
-    b13 = bias_init(E, 2 * N, device=dev)
-    b2 = bias_init(E, K, device=dev)
+    experts, b_q13, b_q2, reference = _make_mxfp4_moe(
+        E, K, N, top_k, activation, with_bias, dtype, dev
+    )
 
     x = torch.randn(M, K, device=dev, dtype=dtype)
     topk_weights, topk_ids = torch.randn(M, E, device=dev).softmax(-1).topk(top_k)
     topk_ids = topk_ids.to(torch.int32)
+    ref = reference(x, topk_weights, topk_ids)
 
-    ref = torch.zeros(M, K, device=dev)
-    for m in range(M):
-        for j in range(top_k):
-            e = topk_ids[m, j]
-            h = x[m].float() @ w13_ref[e].t() + b13[e]
-            if activation == MoEActivation.SWIGLUOAI:
-                a = _swigluoai_interleaved(h)
-            else:
-                a = F.silu(h[:N]) * h[N:]
-            y = a.to(dtype).float() @ w2_ref[e].t() + b2[e]
-            ref[m] += topk_weights[m, j] * y
-
-    deinterleave = activation == MoEActivation.SWIGLUOAI
-    b_q13, b_s13 = repack_experts_rdna3(w13, w13_s, deinterleave=deinterleave)
-    b_q2, b_s2 = repack_experts_rdna3(w2, w2_s, deinterleave=False)
-    if deinterleave:
-        b13 = torch.cat([b13[:, ::2], b13[:, 1::2]], dim=1)
-    quant_config = mxfp4_w4a16_moe_quant_config(
-        w1_scale=b_s13,
-        w2_scale=b_s2,
-        w1_bias=b13.to(dtype) if with_bias else None,
-        w2_bias=b2.to(dtype) if with_bias else None,
-    )
-    moe_config = make_dummy_moe_config(
-        num_experts=E,
-        experts_per_token=top_k,
-        hidden_dim=K,
-        intermediate_size=N,
-        in_dtype=dtype,
-        activation=activation,
-    )
-    experts = RDNA3Mxfp4Experts(moe_config, quant_config)
     ws13, ws2, out_shape = experts.workspace_shapes(
         M, N, K, top_k, E, E, None, activation
     )
@@ -240,5 +259,46 @@ def test_rdna3_mxfp4_experts_match_dequant_reference(M, activation, with_bias):
         False,
     )
 
+    rel = (out.float() - ref).norm() / ref.norm()
+    assert rel < 2e-2, f"relative L2 error {rel:.4f}"
+
+
+@pytest.mark.parametrize("M", [1, 64])
+def test_rdna3_mxfp4_router_weight_on_input_applied_once(M, workspace_init):
+    """Llama 4 style top-1 routing with `apply_router_weight_on_input`: through
+    the modular kernel, the router weight must scale the input exactly once."""
+    E, K, N = 8, 256, 128
+    dtype = torch.bfloat16
+    dev = "cuda"
+    torch.manual_seed(0)
+    experts, b_q13, b_q2, reference = _make_mxfp4_moe(
+        E, K, N, 1, MoEActivation.SILU, False, dtype, dev
+    )
+    kernel = FusedMoEKernel(
+        maybe_make_prepare_finalize(
+            moe=experts.moe_config,
+            quant_config=experts.quant_config,
+            allow_new_interface=True,
+            use_monolithic=False,
+        ),
+        experts,
+    )
+
+    x = torch.randn(M, K, device=dev, dtype=dtype)
+    topk_ids = torch.randint(0, E, (M, 1), device=dev, dtype=torch.int32)
+    topk_weights = torch.full((M, 1), 0.5, device=dev)
+    out = kernel.apply(
+        x,
+        b_q13,
+        b_q2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=E,
+        expert_map=None,
+        apply_router_weight_on_input=True,
+    )
+
+    ref = reference(x, topk_weights, topk_ids, weight_on_input=True)
     rel = (out.float() - ref).norm() / ref.norm()
     assert rel < 2e-2, f"relative L2 error {rel:.4f}"
