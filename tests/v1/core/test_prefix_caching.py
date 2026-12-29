@@ -4516,6 +4516,59 @@ def test_maybe_evict_cached_block():
     assert cache._cache == {}
 
 
+def test_prefix_cache_change_count_tracks_mutations():
+    block_size = 4
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=block_size)
+    assert pool.prefix_cache_change_count == 0
+
+    block_hash = BlockHash(b"count")
+    block_hash_with_group_id = make_block_hash_with_group_id(block_hash, 0)
+    blocks = pool.get_new_blocks(2)
+    block, uncached_block = blocks
+    pool._insert_block_hash(block_hash_with_group_id, block, num_tokens=block_size)
+    assert pool.prefix_cache_change_count == 1
+    assert pool.get_cached_block(block_hash, [0]) == [block]
+
+    # Re-inserting the same hash on the same block is a no-op.
+    pool._insert_block_hash(block_hash_with_group_id, block, num_tokens=block_size)
+    assert pool.prefix_cache_change_count == 1
+
+    assert pool._maybe_evict_cached_block(block)
+    assert pool.prefix_cache_change_count == 2
+    assert pool.get_cached_block(block_hash, [0]) is None
+    # Evicting a block without cached hashes is a no-op.
+    assert not pool._maybe_evict_cached_block(uncached_block)
+    assert pool.prefix_cache_change_count == 2
+
+    pool.free_blocks(blocks)
+    assert pool.reset_prefix_cache()
+    assert pool.prefix_cache_change_count == 3
+
+    # A failed reset leaves the prefix cache and the counter unchanged.
+    held_block = pool.get_new_blocks(1)
+    assert not pool.reset_prefix_cache()
+    assert pool.prefix_cache_change_count == 3
+    pool.free_blocks(held_block)
+
+
+def test_prefix_cache_change_count_tracks_move_block_hashes():
+    block_size = 4
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=block_size)
+    src_block, dst_block = pool.get_new_blocks(2)
+    block_hash = BlockHash(b"move")
+    pool._insert_block_hash(
+        make_block_hash_with_group_id(block_hash, 0),
+        src_block,
+        num_tokens=block_size,
+    )
+    change_count = pool.prefix_cache_change_count
+
+    pool.move_block_hashes(src_block, dst_block)
+
+    assert pool.prefix_cache_change_count > change_count
+    assert pool.get_cached_block(block_hash, [0]) == [dst_block]
+
+
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
 def test_kv_cache_events(blocks_to_cache: int):
     block_size = 16

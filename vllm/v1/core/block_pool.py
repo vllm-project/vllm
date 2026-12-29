@@ -159,6 +159,9 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Monotonic count of prefix-cache hash mutations. A scheduler can reuse
+        # cached lookup results while this value is unchanged.
+        self._prefix_cache_change_count = 0
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
@@ -177,6 +180,16 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    @property
+    def prefix_cache_change_count(self) -> int:
+        """Number of mutations to the prefix-cache hash map.
+
+        Increases whenever a block hash is inserted or removed, or the prefix
+        cache is reset. A scheduler can reuse a lookup result while this value
+        is unchanged.
+        """
+        return self._prefix_cache_change_count
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -641,6 +654,8 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        if removed_hashes:
+            self._prefix_cache_change_count += 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -679,6 +694,7 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        self._prefix_cache_change_count += 1
 
     def move_block_hashes(
         self,
@@ -927,6 +943,7 @@ class BlockPool:
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
+        self._prefix_cache_change_count += 1
 
         if self.metrics_collector:
             self.metrics_collector.reset()
