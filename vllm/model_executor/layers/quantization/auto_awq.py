@@ -467,12 +467,20 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
             zero_points=self.quant_config.zero_point,
         )
 
-        kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
+        kernel_type: type[MPLinearKernel] | None
+        try:
+            kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
+        except ValueError:
+            if not envs.VLLM_BATCH_INVARIANT:
+                raise
+            kernel_type = None
         # Marlin picks its tiling from the number of tokens. In batch-invariant
         # mode run the selection only if it is batch invariant (Humming), else
         # AutoAWQLinearMethod on the checkpoint layout.
         self.kernel: MPLinearKernel | None = None
-        if envs.VLLM_BATCH_INVARIANT and not kernel_type.supports_batch_invariance():
+        if kernel_type is None or (
+            envs.VLLM_BATCH_INVARIANT and not kernel_type.supports_batch_invariance()
+        ):
             self.fallback = AutoAWQLinearMethod(self.quant_config)
         else:
             self.kernel = kernel_type(
