@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GPU regression test for the DeepSeek-V4.1 mono merged-head poll timeout.
 
-Runs the real Triton final kernel and checks that a timed-out row cannot emit an
-out-of-range token or write outside the vocabulary in bin_counts, and that the
-words it read are cleared."""
+Runs the real Triton final kernel and checks that a timed-out poll ends the process
+instead of passing a token on, and that the words a launch read are cleared. The
+launch runs in a child process, as a timeout takes its process down."""
+
+import multiprocessing as mp
+import signal
 
 import pytest
 import torch
@@ -12,26 +15,12 @@ import torch
 from vllm.models.deepseek_v41.amd.mono.lm_head import merged as M
 
 
-@pytest.mark.parametrize(
-    "word",
-    [
-        0,
-        (((1 << 32) - 1) << 17) | (0x1FFFF - 42),
-    ],
-    ids=["zero_mailbox", "stale_token_42"],
-)
-def test_final_kernel_timeout_index_range(word: int) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("needs a GPU")
+def _launch(word: int) -> None:
     vocab = 129280
-    guard_len = 131072
-    sentinel = 12345
     device = torch.device("cuda")
 
-    bin_counts = torch.zeros(guard_len, dtype=torch.int32, device=device)
-    bin_counts[vocab:] = sentinel
+    bin_counts = torch.zeros(vocab, dtype=torch.int32, device=device)
     mail = torch.full((1,), word, dtype=torch.int64, device=device)
-    ok = torch.ones(1, dtype=torch.int32, device=device)
     sampled = torch.full((1, 1), -7, dtype=torch.int64, device=device)
     num_sampled = torch.zeros(1, dtype=torch.int32, device=device)
     num_rejected = torch.zeros(1, dtype=torch.int32, device=device)
@@ -55,7 +44,6 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
     verified = torch.zeros(1, dtype=torch.int64, device=device)
     M._final_kernel[(1,)](
         mail,
-        ok,
         1,
         sampled,
         sampled.stride(0),
@@ -100,13 +88,27 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
     )
     torch.accelerator.synchronize()
 
-    changed = [
-        vocab + i for i in (bin_counts[vocab:] != sentinel).nonzero().flatten().tolist()
-    ]
-    assert int(ok.item()) == 0, "a poll timeout must clear the ok word"
-    assert int(sampled[0, 0].item()) == 0, (
-        f"timed-out row emitted token {int(sampled[0, 0].item())}"
-    )
+    assert int(sampled[0, 0].item()) == 42
     assert int(mail[0].item()) == 0, "the word the row read must be cleared"
-    assert int(bin_counts[0].item()) == 1, "timed-out row must count token 0 once"
-    assert not changed, f"wrote outside vocab 0..{vocab - 1}: {changed[:3]}"
+
+
+@pytest.mark.parametrize(
+    "word, exitcode",
+    [
+        (0, -signal.SIGABRT),
+        # token 42 without this launch's tag
+        ((((1 << 32) - 1) << 17) | (0x1FFFF - 42), -signal.SIGABRT),
+        ((1 << 49) | (0x1FFFF - 42), 0),
+    ],
+    ids=["zero_mailbox", "stale_token", "words_arrived"],
+)
+def test_final_kernel_timeout_ends_the_process(
+    word: int, exitcode: int, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    monkeypatch.chdir(tmp_path)  # an abort leaves a GPU core dump
+    child = mp.get_context("spawn").Process(target=_launch, args=(word,))
+    child.start()
+    child.join()
+    assert child.exitcode == exitcode

@@ -3,9 +3,12 @@
 """GPU regression test for the DSpark sharded Markov draft-head poll timeout.
 
 Runs the real Triton `_markov_head_kernel` with a mailbox that never receives the
-peer words. A timed-out row must clear the ok word and write token 0,
-never an out-of-range payload token.
+peer words. A timed-out poll must end the process, not pass a token on. The launch
+runs in a child process, as it takes its process down.
 """
+
+import multiprocessing as mp
+import signal
 
 import pytest
 import torch
@@ -13,17 +16,7 @@ import torch
 from vllm.models.deepseek_v41.amd.mono import draft_head as D
 
 
-@pytest.mark.parametrize(
-    "word",
-    [
-        0,
-        0x1FFFF - 42,  # payload gives token 0x1FFFF - (0x1FFFF - 42) = 42
-    ],
-    ids=["zero_mailbox", "stale_token_42"],
-)
-def test_draft_head_timeout_index_range(word: int) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("needs a GPU")
+def _launch(word: int) -> None:
     vocab = 16
     rows = 1
     steps = 1
@@ -49,7 +42,6 @@ def test_draft_head_timeout_index_range(word: int) -> None:
     p = [dummy.data_ptr()] * D.MAX_PEERS
     epoch = torch.zeros(1, dtype=torch.int32, device=device)
     done = torch.zeros(1, dtype=torch.int32, device=device)
-    ok = torch.ones(1, dtype=torch.int32, device=device)
     best = torch.zeros((2, steps, lanes), dtype=torch.int64, device=device)
     count = torch.zeros((2, steps), dtype=torch.int32, device=device)
     D._markov_head_kernel[(1,)](
@@ -65,7 +57,6 @@ def test_draft_head_timeout_index_range(word: int) -> None:
         *p,
         epoch,
         done,
-        ok,
         rank,
         0,
         vocab,
@@ -89,8 +80,25 @@ def test_draft_head_timeout_index_range(word: int) -> None:
     )
     torch.accelerator.synchronize()
 
-    assert int(ok.item()) == 0
-    assert int(tokens[0, 0].item()) == 0, (
-        f"timed-out row emitted token {int(tokens[0, 0].item())}, "
-        f"outside vocab 0..{vocab - 1}"
-    )
+    assert int(tokens[0, 0].item()) == 5
+
+
+@pytest.mark.parametrize(
+    "word, exitcode",
+    [
+        (0, -signal.SIGABRT),
+        (0x1FFFF - 5, -signal.SIGABRT),  # token 5 without this launch's tag
+        ((1 << 33) | (0x1FFFF - 5), 0),
+    ],
+    ids=["zero_mailbox", "stale_token", "words_arrived"],
+)
+def test_draft_head_timeout_ends_the_process(
+    word: int, exitcode: int, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    monkeypatch.chdir(tmp_path)  # an abort leaves a GPU core dump
+    child = mp.get_context("spawn").Process(target=_launch, args=(word,))
+    child.start()
+    child.join()
+    assert child.exitcode == exitcode

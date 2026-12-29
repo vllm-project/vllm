@@ -71,6 +71,21 @@ def push_to_peers(p0, p1, p2, p3, p4, p5, p6, p7, TP: tl.constexpr, at, value, m
 
 
 @triton.jit
+def fail_process():
+    """End the process from inside a kernel: the trap halts this CTA here and aborts
+    the queue, so nothing after it reads what a timed-out poll left. A check on the
+    host's side would be one more launch a step."""
+    tl.inline_asm_elementwise(
+        "s_trap 2\n\tv_mov_b32 $0, $1",
+        "=v,v",
+        [tl.zeros([1], dtype=tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _order_key(value):
     """The 16-bit order key of a bf16 value held in fp32: larger value, larger
     key; -0 counted as +0; NaN as -inf."""
@@ -111,7 +126,6 @@ def _markov_head_kernel(
     p7,
     epoch_ptr,  # [1] int32, moved on by the last CTA
     done_ptr,  # [1] int32, CTAs finished
-    ok_ptr,  # [1] int32, 1 until a poll times out
     rank,
     vstart,  # the shard's first token id
     nvalid,  # the shard's token ids that are in the vocabulary
@@ -259,16 +273,13 @@ def _markov_head_kernel(
             pending = tl.sum((low < 0).to(tl.int32))
             polls += 1
         if pending > 0:
-            tl.store(ok_ptr, 0)
+            fail_process()
         # the polled lanes are fewer than the MFMA's columns: spread them
         low = tl.sum(
             tl.where(lane_p[:, None] == lane[None, :], low[:, None], 0), axis=0
         )
-        bad = low < 0
         win = PAYLOAD - low
-        # token 0 is a real token: the caller's assert on `ok` fails
-        # the step before a timed-out draft is used
-        prev = tl.where(live & ~bad, 0x1FFFF - (win & 0x1FFFF), 0)
+        prev = tl.where(live, 0x1FFFF - (win & 0x1FFFF), 0)
         if t == 0:
             tl.store(tokens_ptr + lane * tokens_stride + j, prev, mask=live)
     old = tl.atomic_add(done_ptr, 1, sem="acq_rel", scope="gpu")
@@ -323,8 +334,6 @@ class ShardedMarkovHead:
         self.done = torch.zeros(1, dtype=torch.int32, device=device)
         self.best = torch.zeros(2, steps, self.lanes, dtype=torch.int64, device=device)
         self.count = torch.zeros(2, steps, dtype=torch.int32, device=device)
-        # never set back: a timeout fails the process
-        self.ok = torch.ones(1, dtype=torch.int32, device=device)
         # nobody may launch before every rank zeroed its mailbox
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -355,7 +364,6 @@ class ShardedMarkovHead:
             *self.addresses,
             self.epoch,
             self.done,
-            self.ok,
             self.rank,
             self.vocab_start,
             self.nvalid,
@@ -377,8 +385,6 @@ class ShardedMarkovHead:
             num_warps=NUM_WARPS,
             num_stages=1,
         )
-        # the word itself: a comparison would be one more launch a step
-        torch._assert_async(self.ok, "DSpark sharded Markov head: poll timed out")
 
     def close(self) -> None:
         self.peer.close()
