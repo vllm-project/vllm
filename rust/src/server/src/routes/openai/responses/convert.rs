@@ -552,6 +552,7 @@ fn convert_input(
                     content: ChatContent::Parts(references),
                     tool_call_id: tool_search_call_ids.output(output.call_id, output.id),
                     tools: Some(tools),
+                    name: None,
                 });
                 loaded_tools.extend(output.tools);
             }
@@ -1680,6 +1681,7 @@ mod tests {
                             },
                         ],
                     ),
+                    name: None,
                 },
             ]
         "#]]
