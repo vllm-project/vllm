@@ -96,6 +96,7 @@ async fn main() -> Result<()> {
         shutdown_timeout: Duration::ZERO,
         keep_alive_on_engine_death: false,
         keep_alive_timeout: Duration::from_secs(5),
+        observability: Default::default(),
     };
     let engine_core = EngineCoreConfig {
         transport_mode: TransportMode::HandshakeOwner {

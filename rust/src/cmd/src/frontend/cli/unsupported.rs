@@ -316,14 +316,6 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub mm_ipc_gpu_memory_gb: Option<Unsupported>,
 
-    /// Target URL to which OpenTelemetry traces will be sent.
-    #[arg(long)]
-    pub otlp_traces_endpoint: Option<Unsupported>,
-
-    /// It makes sense to set this only if `--otlp-traces-endpoint` is set.
-    #[arg(long)]
-    pub collect_detailed_traces: Option<Unsupported>,
-
     /// Log aggregate rather than per-engine statistics when using data
     /// parallelism.
     ///
