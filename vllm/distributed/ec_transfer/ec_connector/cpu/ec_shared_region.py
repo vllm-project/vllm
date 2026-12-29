@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.host_memory import (
     host_error_text,
     register_host_range,
@@ -103,7 +104,7 @@ class ECSharedRegion:
         self._mmap_path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
         # True for the process that created the file (responsible for unlink).
         self._is_creator = False
-        # True after successful cudaHostRegister (cleanup must unregister).
+        # True after successful host registration (cleanup must unregister).
         self._is_pinned = False
 
         # File descriptor for the shared memory backing file.
@@ -149,23 +150,39 @@ class ECSharedRegion:
         self._blocks_nbytes: int = self.blocks.nbytes
 
     def pin_memory(self) -> None:
-        """Register the entire mmap as CUDA pinned memory for fast DMA.
+        """Register the entire mmap as pinned host memory for fast DMA.
 
         Each TP worker process owns its own virtual address for the same
         shared physical pages, so every process must register independently.
-        No-op when CUDA is not available or already pinned.
+        No-op when no supported accelerator is available or already pinned.
         """
-        if self._is_pinned or not torch.cuda.is_available():
+        if self._is_pinned:
             return
-        if (err := register_host_range(self._blocks_ptr, self._blocks_nbytes)) != 0:
-            logger.warning(
-                "cudaHostRegister failed: %s — "
-                "transfers will still work but may be slower (unpinned DMA)",
-                host_error_text(err),
-            )
-        else:
-            logger.debug("cudaHostRegister %.2f MB", self._blocks_nbytes / 1e6)
-            self._is_pinned = True
+        if current_platform.is_cuda_alike() or current_platform.is_xpu():
+            if (err := register_host_range(self._blocks_ptr, self._blocks_nbytes)) != 0:
+                logger.warning(
+                    "Host memory registration failed: %s — "
+                    "transfers will still work but may be slower (unpinned DMA)",
+                    host_error_text(err),
+                )
+            else:
+                logger.debug(
+                    "Registered host memory %.2f MB", self._blocks_nbytes / 1e6
+                )
+                self._is_pinned = True
+
+    def unlink(self) -> None:
+        """Remove the file name. Existing mappings stay valid, but nobody can
+        join the region afterwards."""
+        assert self._fd is not None
+        # Once our file has no name, the path may belong to a newer region.
+        if os.fstat(self._fd).st_nlink == 0:
+            return
+        try:
+            os.unlink(self._mmap_path)
+            logger.info("Removed EC mmap file %s", self._mmap_path)
+        except Exception:
+            logger.warning("Failed to unlink path %s", self._mmap_path, exc_info=True)
 
     def cleanup(self, keep_mapping: bool = False) -> None:
         """Tear down the region. Lifecycle method; no concurrent access.
@@ -176,13 +193,7 @@ class ECSharedRegion:
         """
         logger.info("Starting ECSharedRegion cleanup...")
         if self._is_creator:
-            try:
-                os.unlink(self._mmap_path)
-                logger.info("Removed EC mmap file %s", self._mmap_path)
-            except Exception:
-                logger.warning(
-                    "Failed to unlink path %s", self._mmap_path, exc_info=True
-                )
+            self.unlink()
             self._is_creator = False
         if keep_mapping:
             if self not in _KEPT_MAPPINGS:
@@ -195,7 +206,9 @@ class ECSharedRegion:
             return
         if self._is_pinned:
             if (err := unregister_host_range(self._blocks_ptr)) != 0:
-                logger.warning("cudaHostUnregister failed: %s", host_error_text(err))
+                logger.warning(
+                    "Host memory unregistration failed: %s", host_error_text(err)
+                )
             self._is_pinned = False
         if hasattr(self, "blocks"):
             del self.blocks

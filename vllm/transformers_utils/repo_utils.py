@@ -69,8 +69,9 @@ def resolve_revision(
     resolved again, against `repo_id` this time.
 
     Returns:
-        The resolved revision, or `revision` unchanged if it cannot be resolved
-        (local path, ModelScope, or any Hub error).
+        The resolved revision, or `revision` unchanged for a local path or
+        ModelScope. On any Hub error, `revision`, or the default branch if it
+        is `None`, the same value a successful call returns.
 
     """
     if Path(repo_id).exists() or envs.VLLM_USE_MODELSCOPE:
@@ -84,13 +85,16 @@ def resolve_revision(
             token=token,
         )
     except Exception:
+        # The revision is part of config hashes such as the compile cache key,
+        # so it must not depend on whether the Hub was reachable.
+        fallback = revision or huggingface_hub.constants.DEFAULT_REVISION
         logger.debug(
             "Failed to resolve revision for %s; falling back to %s.",
             repo_id,
-            revision,
+            fallback,
             exc_info=True,
         )
-        return revision
+        return fallback
 
 
 _R = TypeVar("_R")

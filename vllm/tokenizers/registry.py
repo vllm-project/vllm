@@ -58,8 +58,9 @@ _VLLM_TOKENIZERS = {
     "hy_v4": ("hf", "CachedHfTokenizer"),
     "kimi_audio": ("kimi_audio", "KimiAudioTokenizer"),
     "kimi_k3": ("hf", "CachedHfTokenizer"),
+    "minicpmo5_5": ("hf", "CachedHfTokenizer"),
     "mistral": ("mistral", "MistralTokenizer"),
-    "qwen4": ("hf", "CachedHfTokenizer"),
+    "qwen4": ("qwen4", "Qwen4Tokenizer"),
     # Inkling uses the plain HF tokenizer for token operations; the "inkling"
     # mode exists to select the InklingRenderer, which renders chat to
     # token ids natively (Inkling has no Jinja chat template).

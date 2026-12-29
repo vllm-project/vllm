@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from unittest.mock import patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -28,12 +29,10 @@ from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
-    MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
     PullReqMeta,
     SendBlockMeta,
-    TransferRegion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_pull_connector import (  # noqa: E501
     MooncakePullConnector,
@@ -172,6 +171,7 @@ def patch_pull_worker_dependencies(
         else patch(f"{BASE_WORKER}.get_tensor_model_parallel_rank", return_value=0)
     )
     with (
+        pytest.MonkeyPatch.context() as env,
         patch(f"{BASE_WORKER}._load_transfer_engine", return_value=FakeCopyEngine),
         patch(f"{BASE_WORKER}.get_ip", return_value="127.0.0.1"),
         patch(f"{BASE_WORKER}.get_current_attn_backends", return_value=[]),
@@ -187,6 +187,8 @@ def patch_pull_worker_dependencies(
         patch(f"{BASE_WORKER}.get_pp_group") as mock_pp,
         patch(f"{BASE_WORKER}.should_launch_bootstrap_server", return_value=False),
     ):
+        env.delenv("MC_USE_TENT", raising=False)
+        env.delenv("MC_USE_TEV1", raising=False)
         mock_pp.return_value.rank_in_group = 0
         yield
 
@@ -301,6 +303,7 @@ def register_ready_transfer(
     p_req_id: str,
     block_ids: list[list[int]],
     ready: bool = True,
+    kv_checksums: bytes | None = None,
 ) -> SendBlockMeta:
     """Stand in for the prefiller's scheduler having finished a request."""
     send_meta = SendBlockMeta(
@@ -308,6 +311,7 @@ def register_ready_transfer(
         transfer_id=transfer_id,
         local_block_ids=block_ids,
         ready=asyncio.Event(),
+        kv_checksums=kv_checksums,
     )
     if ready:
         send_meta.ready.set()
@@ -316,11 +320,17 @@ def register_ready_transfer(
 
 
 def send_metadata(
-    p_req_id: str, transfer_id: str, block_ids: list[list[int]] | None = None
+    p_req_id: str,
+    transfer_id: str,
+    block_ids: list[list[int]] | None = None,
+    *,
+    kv_checksums: bytes | None = None,
 ) -> MooncakeConnectorMetadata:
     """Scheduler metadata for a prefiller request that just finished."""
     metadata = MooncakeConnectorMetadata()
     metadata.reqs_to_send[p_req_id] = (transfer_id, block_ids or [])
+    if kv_checksums is not None:
+        metadata.kv_checksums[p_req_id] = kv_checksums
     return metadata
 
 
@@ -350,58 +360,17 @@ def pull_meta(
     )
 
 
-def producer_layout(block_len: int = 4096, base_addr: int = 0x1000):
-    return MooncakeXferMetadata(
-        remote_hostname="producer-host",
-        remote_port=12345,
-        remote_tp_size=1,
-        remote_tp_rank=0,
-        remote_pp_size=1,
-        physical_blocks_per_group=[1],
-        producer_cache_replicated=False,
-        layout_id=1,
-        req_blocks={},
-        kv_caches_base_addr=[base_addr],
-        block_lens=[block_len],
-        kv_block_lens=[block_len],
-        registered_layer_names=[LAYER],
-        registered_layer_indices=[0],
-        registered_group_indices=[0],
-    )
-
-
-def region(
-    layer_name: str,
-    group_index: int,
-    base_addr: int,
-    block_len: int,
-    layer_index: int = 0,
-) -> TransferRegion:
-    return TransferRegion(
-        layer_name=layer_name,
-        layer_index=layer_index,
-        base_addr=base_addr,
-        block_len=block_len,
-        kv_block_len=block_len,
-        group_index=group_index,
-    )
-
-
 @contextlib.contextmanager
-def decoder_worker(
-    kv_cache_config: KVCacheConfig | None = None,
-) -> Generator[MooncakePullConnectorWorker, None, None]:
+def decoder_worker() -> Generator[MooncakePullConnectorWorker, None, None]:
     vllm_config = create_vllm_config(
         kv_connector="MooncakePullConnector", kv_role="kv_consumer"
     )
     with patch_pull_worker_dependencies():
-        worker = make_worker(vllm_config, kv_cache_config or make_kv_cache_config())
-        worker.kv_caches_base_addr = [0x2000]
-        worker.block_len_per_layer = [4096]
-        worker.kv_block_len_per_layer = [4096]
-        worker.registered_layer_names = [LAYER]
-        worker.registered_layer_indices = [0]
-        worker.registered_group_indices = [0]
+        config, caches = allocate_layer(
+            vllm_config, make_kv_cache_config(num_kv_heads=1), 12
+        )
+        worker = make_worker(vllm_config, config)
+        worker.register_kv_caches(caches)
         try:
             yield worker
         finally:
@@ -435,6 +404,7 @@ class Pair:
         block_ids: list[list[int]],
         *,
         ready: bool = True,
+        kv_checksums: bytes | None = None,
     ) -> SendBlockMeta:
         return register_ready_transfer(
             self.producer,
@@ -442,6 +412,7 @@ class Pair:
             p_req_id,
             block_ids,
             ready=ready,
+            kv_checksums=kv_checksums,
         )
 
     def read(self, requests: dict[str, tuple[str, list[list[int]]]]) -> None:
@@ -466,6 +437,7 @@ class Pair:
 def pair_factory(
     *,
     bootstrap_port: int,
+    producer_lease: float | None = None,
     producer_block_size: int = BLOCK_SIZE,
     decoder_block_size: int = BLOCK_SIZE,
     producer_kv_heads: int = KV_HEADS,
@@ -484,6 +456,11 @@ def pair_factory(
         kv_connector="MooncakePullConnector",
         kv_role="kv_producer",
         block_size=producer_block_size,
+        kv_connector_extra_config=(
+            {"kv_lease_duration": producer_lease}
+            if producer_lease is not None
+            else None
+        ),
     )
     decoder_config = create_vllm_config(
         kv_connector="MooncakePullConnector",
@@ -541,13 +518,20 @@ def pair_factory(
 
 
 @pytest.fixture
-def pair(monkeypatch, bootstrap_server, request):
+def producer_lease(request):
+    return getattr(request, "param", None)
+
+
+@pytest.fixture
+def pair(monkeypatch, bootstrap_server, request, producer_lease):
     """A registered producer/decoder pair, torn down with the test."""
     monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", str(bootstrap_server.port))
     monkeypatch.setenv(
         "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", str(getattr(request, "param", 5))
     )
-    with pair_factory(bootstrap_port=bootstrap_server.port) as workers:
+    with pair_factory(
+        bootstrap_port=bootstrap_server.port, producer_lease=producer_lease
+    ) as workers:
         yield workers
 
 
@@ -564,21 +548,21 @@ def test_plan_reads_addresses_producer_and_local_blocks(
 ):
     block_len = 4096
     pull_metas = {"d-req": pull_meta("d-req", "xfer", [[10, 11]], "p-engine", 1)}
-    consumer = [region(LAYER, 0, 0x2000, block_len)]
-    producer = [region(LAYER, 0, 0x1000, block_len)]
-
     with decoder_worker() as worker:
+        meta = worker._build_xfer_metadata({}, include_regions=True)
+        (region,) = meta.regions
+        meta.regions = [msgspec.structs.replace(region, base_addr=0x1000)]
+        layout, error = worker._resolve_peer_layout("producer", meta, None)
+        assert error is None and layout is not None
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
-            producer_layout(block_len),
             pull_metas,
             {"d-req": ("xfer", resolved_ids)},
-            consumer,
-            producer,
+            layout.plan,
         )
 
     assert (err_reqs, err_msg) == ([], None)
     np.testing.assert_array_equal(remote_ptrs, expected_remote)
-    np.testing.assert_array_equal(local_ptrs, [0x2000 + 10 * block_len])
+    np.testing.assert_array_equal(local_ptrs, [region.base_addr + 10 * block_len])
     np.testing.assert_array_equal(lengths, expected_lengths)
 
 
@@ -762,11 +746,11 @@ async def test_expired_aborted_and_orphan_transfers_forget_leases(pair):
 
 
 @pytest.mark.parametrize("pair", [10], indirect=True)
+@pytest.mark.parametrize("producer_lease", [1.0], indirect=True)
 @pytest.mark.asyncio
 async def test_a_slow_second_wave_is_kept_alive_by_lease_renewal(pair):
     """A later wave stays alive even when the producer lease is shorter than D's."""
     producer = pair.producer
-    producer._kv_lease_duration = 1.0
     pair.producer_kv[2].fill_(7)
     pair.producer_kv[3].fill_(9)
     gates = [threading.Event(), threading.Event()]
@@ -1137,12 +1121,15 @@ def test_read_leases_rejects_expired_renew_and_report():
     assert leases.report("xfer-live", reader, timeout=1.0, now=10.5)
 
 
+@pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
-async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair):
+@pytest.mark.parametrize("kv_checksums", [None, b"cs-stale"])
+async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(
+    pair, kv_checksums
+):
     """Overwritten KV read after lease expiry is invalidated by DoneAck."""
     producer = pair.producer
     decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
     pair.producer_kv[2].fill_(7)
 
     gate = threading.Event()
@@ -1152,17 +1139,23 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
         return None
 
     decoder._hold_read_lease = no_renew  # type: ignore[method-assign]
-    send_meta = pair.ready("xfer-stale", "p-req-stale", [[2]])
+    send_meta = pair.ready(
+        "xfer-stale", "p-req-stale", [[2]], kv_checksums=kv_checksums
+    )
     send_meta.expire_time = time.perf_counter() + 0.2
     pair.read({"d-req-stale": ("xfer-stale", [[10]])})
     await wait_read_start(pair.engine, 0)
 
-    await asyncio.sleep(0.25)
+    early = decoder.get_transfer_results()
+    assert not early.finished_recving
+    expected = {} if kv_checksums is None else {"d-req-stale": kv_checksums}
+    assert early.kv_checksums == expected
 
-    async def expire_sends() -> None:
+    async def expired() -> bool:
         producer._expire_sends()
+        return "xfer-stale" not in producer.reqs_need_send
 
-    await run_on(producer.sender_loop, expire_sends())
+    await wait_for(lambda: run_on(producer.sender_loop, expired()))
     assert finished_sent(producer) == {"p-req-stale"}
     assert "xfer-stale" not in producer.reqs_need_send
 
@@ -1172,14 +1165,15 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
 
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-stale"}
     assert decoder.get_block_ids_with_load_errors() == {10}
+    assert not decoder.get_transfer_results().kv_checksums
 
 
+@pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
     """Without DoneAck from the prefiller, the decoder fails within the bound."""
     producer = pair.producer
     decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
     pair.producer_kv[2].fill_(7)
 
     async def drop_ack(identity, sock, message) -> None:
@@ -1193,3 +1187,64 @@ async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
         "d-req-no-ack"
     }
     assert decoder.get_block_ids_with_load_errors() == {10}
+
+
+@pytest.mark.asyncio
+async def test_pull_delivers_kv_checksums_across_waves(pair):
+    """Each wave reports its checksums once, without waiting for DoneAck."""
+    producer = pair.producer
+    decoder = pair.decoder
+    pair.fill()
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+
+    pair.ready("xfer-1", "p-req-1", [[2]], kv_checksums=b"checksum-1")
+    pair.read(
+        {
+            "d-req-1": ("xfer-1", [[10]]),
+            "d-req-2": ("xfer-2", [[11]]),
+        }
+    )
+    await wait_read_start(pair.engine, 0)
+    early = decoder.get_transfer_results()
+    assert not early.finished_recving
+    assert early.kv_checksums == {"d-req-1": b"checksum-1"}
+    gate.set()
+
+    meta_wave2 = send_metadata("p-req-2", "xfer-2", [[3]], kv_checksums=b"checksum-2")
+    await run_on(producer.sender_loop, producer.record_send_reqs(meta_wave2))
+
+    await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-1", "d-req-2"})
+    results = decoder.get_transfer_results()
+    assert results.finished_recving == {"d-req-1", "d-req-2"}
+    assert results.kv_checksums == {"d-req-2": b"checksum-2"}
+    assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
+    assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
+    await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-1", "p-req-2"})
+    assert finished_sent(producer) == {"p-req-1", "p-req-2"}
+
+
+@pytest.mark.asyncio
+async def test_pull_reports_kv_checksums_even_if_read_fails(pair):
+    """Receiving checksums does not mask a read failure or affect its sibling."""
+    producer = pair.producer
+    decoder = pair.decoder
+    pair.fill()
+
+    # Wave 1 fails while Wave 2 succeeds within the same batch.
+    pair.engine.fail_reads = 1
+    pair.ready("xfer-fail", "p-req-fail", [[2]], kv_checksums=b"cs-fail")
+    ok_meta = pair.ready(
+        "xfer-ok", "p-req-ok", [[3]], ready=False, kv_checksums=b"cs-ok"
+    )
+    pair.read({"d-req-fail": ("xfer-fail", [[10]]), "d-req-ok": ("xfer-ok", [[11]])})
+    await wait_read_start(pair.engine, 0)
+    await run_on(producer.sender_loop, mark_producer_ready(ok_meta))
+
+    await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-fail", "d-req-ok"})
+    results = decoder.get_transfer_results()
+    assert results.finished_recving == {"d-req-fail", "d-req-ok"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert results.kv_checksums == {"d-req-fail": b"cs-fail", "d-req-ok": b"cs-ok"}
+    await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-fail", "p-req-ok"})
+    assert finished_sent(producer) == {"p-req-fail", "p-req-ok"}
