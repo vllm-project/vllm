@@ -176,6 +176,8 @@ def test_make_dummy_spec_decode_logits():
     assert batch.cu_num_logits.tolist() == [0, 4, 8, 12]
     assert batch.expanded_idx_mapping.tolist() == [0] * 4 + [1] * 4 + [2] * 4
     assert batch.expanded_local_pos.tolist() == [0, 1, 2, 3] * 3
+    assert batch.num_draft_tokens == 9
+    assert batch.num_draft_tokens_per_req.tolist() == [3, 3, 3]
 
 
 @pytest.mark.parametrize("is_padding", [True, False])

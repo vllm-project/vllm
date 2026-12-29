@@ -1173,14 +1173,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
             return
         num_reqs = hidden_states.shape[0]
-        sample = self.sampler
         num_logits_per_req = 1
         if self.rejection_sampler is not None and self.decode_query_len > 1:
             # Verify steps compute logits for the target token and every draft
             # of each request, as many requests as the token budget fits: far
             # more rows than one per request. warmup_kernels runs such a step
             # after the KV cache is sized, so the profiled peak must cover it.
-            assert self.speculative_config is not None and self.speculator is not None
+            assert self.speculative_config is not None
             num_logits_per_req = self.decode_query_len
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
             num_reqs = max(
@@ -1193,12 +1192,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states = hidden_states.new_zeros(
                 (num_reqs * num_logits_per_req, hidden_states.shape[-1])
             )
-            sample = functools.partial(
-                self.rejection_sampler, draft_logits=self.speculator.draft_logits
-            )
-        logits = self.model.compute_logits(hidden_states)
         maybe_reserve_topk_topp_workspace(
-            self.vllm_config, logits.device, logits.shape[-1]
+            self.vllm_config, hidden_states.device, self.vocab_size
         )
         dummy_input_batch = InputBatch.make_dummy(
             num_reqs,
@@ -1207,11 +1202,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_logits_per_req=num_logits_per_req,
         )
 
-        # Warmup verifies fixed draft counts, so profile the same shape.
+        # Sample like the warmup step does: with fixed draft counts and through
+        # the same (possibly batch-sharded) path.
         with self.fixed_draft_counts():
             # Default pass: compiles the kernels the first real step uses
             # (logits in the model dtype, no per-request processing).
-            sample(logits, dummy_input_batch)
+            self.sample(hidden_states, dummy_input_batch, None)
             if current_platform.is_cpu():
                 # The CPU worker sizes the KV cache from process RSS, which would
                 # keep the extra pass's buffers, and has no warmup OOM to prevent.
@@ -1223,7 +1219,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for req_idx in range(num_reqs):
                 self.sampler.add_request(req_idx, warmup_params)
             self.sampler.apply_staged_writes()
-            sample(logits, dummy_input_batch)
+            self.sample(hidden_states, dummy_input_batch, None)
 
     @torch.inference_mode()
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:

@@ -365,15 +365,14 @@ def test_dummy_sampler_run_profiles_verify_logits(
     expected,
     adaptive,
 ):
-    """With spec decoding, the profiled logits and sampler must cover a verify
-    step's num_reqs * decode_query_len rows, which warmup_kernels runs after
-    the KV cache is sized with fixed draft counts; one row per request
-    under-reserves and OOMs."""
+    """With spec decoding, the profile must sample a verify step's
+    num_reqs * decode_query_len rows with fixed draft counts, as warmup_kernels
+    does after the KV cache is sized; one row per request under-reserves and
+    OOMs."""
     monkeypatch.setattr(
         model_runner_module, "maybe_reserve_topk_topp_workspace", Mock()
     )
     hidden_size = 16
-    logits_rows = []
     sampled = []
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.max_num_tokens = max_num_tokens
@@ -386,39 +385,35 @@ def test_dummy_sampler_run_profiles_verify_logits(
     )
     runner.model_state = SimpleNamespace(dummy_sampler_run=lambda *args: False)
     runner.vllm_config = None
+    runner.vocab_size = 32
     adaptive_verification = object() if adaptive else None
     runner.adaptive_verification = adaptive_verification
-
-    def compute_logits(hidden_states):
-        logits_rows.append(hidden_states.shape[0])
-        return hidden_states.new_zeros((hidden_states.shape[0], 32))
-
-    runner.model = SimpleNamespace(compute_logits=compute_logits)
-
-    def record(logits, input_batch, *args):
-        assert logits.shape[0] == input_batch.cu_num_logits_np[-1]
-        assert runner.adaptive_verification is None
-        if runner.rejection_sampler is not None:
-            assert not runner.rejection_sampler.enable_adaptive_verification
-        sampled.append((input_batch.num_reqs, logits.shape[0] // input_batch.num_reqs))
-
-    runner.sampler = Mock(side_effect=record)
+    runner.sampler = Mock()
     runner.rejection_sampler = None
-    runner.speculator = None
     if decode_query_len > 1:
-        runner.rejection_sampler = Mock(
-            side_effect=record, enable_adaptive_verification=adaptive
+        runner.rejection_sampler = SimpleNamespace(
+            enable_adaptive_verification=adaptive
         )
-        runner.speculator = SimpleNamespace(draft_logits=None)
         runner.speculative_config = SimpleNamespace(
             max_num_new_slots_for_drafting=draft_slots
         )
 
+    def sample(hidden_states, input_batch, grammar_output):
+        assert hidden_states.shape[0] == input_batch.cu_num_logits_np[-1]
+        assert input_batch.num_draft_tokens == input_batch.num_reqs * (
+            decode_query_len - 1
+        )
+        assert runner.adaptive_verification is None
+        if runner.rejection_sampler is not None:
+            assert not runner.rejection_sampler.enable_adaptive_verification
+        num_reqs = input_batch.num_reqs
+        sampled.append((num_reqs, hidden_states.shape[0] // num_reqs))
+
+    runner.sample = sample
+
     num_reqs = min(max_num_reqs, max_num_tokens)
     runner._dummy_sampler_run(torch.zeros(num_reqs, hidden_size))
 
-    num_rows = expected[0] * expected[1]
-    assert logits_rows == [num_rows]
     assert sampled and set(sampled) == {expected}
     assert runner.adaptive_verification is adaptive_verification
     if runner.rejection_sampler is not None:

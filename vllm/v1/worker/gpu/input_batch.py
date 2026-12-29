@@ -207,6 +207,7 @@ class InputBatch:
             logits_indices = query_start_loc[1 : num_reqs + 1] - 1
             expanded_idx_mapping = idx_mapping
             expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+            num_draft_tokens_per_req = None
         else:
             # Spec-decode verify shape: the last num_logits_per_req tokens of
             # each request (its target token and drafts) each produce logits.
@@ -220,6 +221,9 @@ class InputBatch:
             expanded_local_pos = torch.arange(
                 num_logits_per_req, dtype=torch.int32, device=device
             ).repeat(num_reqs)
+            num_draft_tokens_per_req = np.full(
+                num_reqs, num_logits_per_req - 1, dtype=np.int32
+            )
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32) * num_logits_per_req
         cu_num_logits = torch.from_numpy(cu_num_logits_np).to(device)
         # Copy so set_dummy_context can add context in place without touching
@@ -255,8 +259,8 @@ class InputBatch:
             num_scheduled_tokens=num_scheduled_tokens,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens_after_padding,
-            num_draft_tokens=0,
-            num_draft_tokens_per_req=None,
+            num_draft_tokens=num_reqs * (num_logits_per_req - 1),
+            num_draft_tokens_per_req=num_draft_tokens_per_req,
             query_start_loc=query_start_loc,
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,
