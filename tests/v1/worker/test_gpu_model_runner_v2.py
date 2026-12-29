@@ -897,6 +897,9 @@ def test_aux_output_window_through_llm(
             name: read_aux_tensors(store, full.aux_objects, name)[0]
             for name in ("topk_token_ids", "topk_logprobs")
         }
+        # A window changes the rows per step, and with them the last bits of the
+        # logsumexp behind the logprobs.
+        topk_atol = {"topk_token_ids": 0.0, "topk_logprobs": 1e-5}
         full_tokens = [*prompt_tokens, *full.token_ids]
         # Same batch size verifies bit-exact windowed export without global BI.
         solo_win = runner.llm.generate(
@@ -916,7 +919,9 @@ def test_aux_output_window_through_llm(
         verify_aux_rows(full_tokens[5:45], list(range(5, 45)), row_tokens, positions)
         for name, expected in topk_reference.items():
             actual, _, _ = read_aux_tensors(store, solo_win.aux_objects, name)
-            assert torch.equal(actual, expected[5:45])
+            torch.testing.assert_close(
+                actual, expected[5:45], rtol=0.0, atol=topk_atol[name]
+            )
         # Multi-block finite window supports CP-style partial range reads.
         cp_got, _, cp_pos = read_aux_tensors(
             store, solo_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
@@ -1010,7 +1015,9 @@ def test_aux_output_window_through_llm(
             actual, _, _ = read_aux_tensors(
                 store, shared, name, token_ranges=[(19, 47)]
             )
-            assert torch.equal(actual, expected[19:47])
+            torch.testing.assert_close(
+                actual, expected[19:47], rtol=0.0, atol=topk_atol[name]
+            )
 
         # A start without an end still stores the rows before it.
         _, trimmed = collect("start-first", 35)
@@ -1022,7 +1029,7 @@ def test_aux_output_window_through_llm(
         assert torch.equal(got, reference)
         for name, expected in topk_reference.items():
             actual, _, _ = read_aux_tensors(store, complete, name)
-            assert torch.equal(actual, expected)
+            torch.testing.assert_close(actual, expected, rtol=0.0, atol=topk_atol[name])
 
         if speculative:
             counters = {metric.name: metric for metric in runner.llm.get_metrics()}

@@ -1419,7 +1419,7 @@ def test_m1a_pad_through_aiter_cprr(monkeypatch: pytest.MonkeyPatch, qlen: int) 
     dcp, rank, nr, ctx = 8, 3, 3, 700
     n = dcp * NH
     H = am._asm_dcp_verify_heads(n)
-    if n == H:
+    if n == H or am._aiter_native_fp8_cprr(n, "fp8", qlen, dcp):
         pytest.skip(f"cprr runs {n} heads natively: M1a writes no pad")
     # _install_fake_groups patches these; monkeypatch restores them
     for mod, name in (
