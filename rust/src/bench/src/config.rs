@@ -360,7 +360,7 @@ impl BenchConfig {
         };
 
         // Parse goodput SLOs
-        let goodput = parse_goodput(&args.goodput)?;
+        let goodput = parse_goodput(args)?;
 
         // Parse ramp-up config
         let ramp_up = parse_ramp_up(args)?;
@@ -962,13 +962,17 @@ fn merge_percentiles(metric_percentiles: &[f64], summary_percentiles: &[f64]) ->
     merged
 }
 
-fn parse_goodput(goodput_args: &Option<Vec<String>>) -> Result<GoodputConfig> {
-    let items = match goodput_args {
+fn parse_goodput(args: &BenchServeArgs) -> Result<GoodputConfig> {
+    let items = match &args.goodput {
         None => return Ok(GoodputConfig::default()),
         Some(items) => items,
     };
 
-    let valid_names = ["ttft", "tpot", "e2el"];
+    let valid_names: &[&str] = if args.backend.is_pooling() {
+        &["e2el"]
+    } else {
+        &["ttft", "tpot", "e2el"]
+    };
     let mut config = GoodputConfig::default();
 
     for item in items {
@@ -1086,6 +1090,15 @@ mod tests {
         T: Into<std::ffi::OsString> + Clone,
     {
         TestCli::parse_from(args).args
+    }
+
+    #[test]
+    fn test_pooling_rejects_streaming_goodput() {
+        for slo in ["ttft:100", "tpot:50"] {
+            let args = parse_args(["vllm-bench", "--backend", "vllm-pooling", "--goodput", slo]);
+            let err = BenchConfig::from_args(&args).unwrap_err().to_string();
+            assert!(err.contains("e2el"), "{err}");
+        }
     }
 
     fn base_timed_trace_args() -> Vec<&'static str> {

@@ -57,7 +57,7 @@ pub fn print_results(
             "Input throughput (inputs/s):", metrics.input_sequence_throughput
         );
     }
-    if metrics.request_goodput > 0.0 {
+    if !config.goodput.is_empty() {
         println!(
             "{:<40} {:<10.2}",
             "Request goodput (req/s):", metrics.request_goodput

@@ -596,7 +596,7 @@ Merged into the request body. Only effective with generation backends (`vllm`, `
 | `--percentile-metrics` | `ttft,tpot,itl,e2el` | Metrics for percentile reporting (pooling defaults to `e2el` only) |
 | `--metric-percentiles` | `99` | Percentile values to compute |
 | `--sweep-summary-percentiles` | — | Extra percentiles for sweep summary tables (auto-added to computed set) |
-| `--goodput` | — | SLO pairs for goodput (`ttft:100 tpot:50 e2el:500`, values in ms) |
+| `--goodput` | — | SLO pairs in ms (`ttft:100 tpot:50 e2el:500`). Embeddings, pooling, and reranking support only `e2el` and count successful requests at or below the threshold. |
 | `--disable-tqdm` | `false` | Disable progress bar |
 | `--label` | — | Label prefix for result files |
 | `--metadata` | — | Key-value metadata (`KEY=VALUE`, repeatable) |

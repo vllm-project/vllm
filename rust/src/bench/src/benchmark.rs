@@ -1119,8 +1119,12 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
     // Calculate metrics — pooling uses a dedicated path matching Python's
     // calculate_metrics_for_embeddings (uses server-reported prompt_len, e2el only).
     let (mut metrics, actual_output_lens) = if config.backend.is_pooling() {
-        let m =
-            calculate_embedding_metrics(&outputs, benchmark_duration, &config.selected_percentiles);
+        let m = calculate_embedding_metrics(
+            &outputs,
+            benchmark_duration,
+            &config.selected_percentiles,
+            config.goodput.e2el_ms,
+        );
         (m, Vec::new())
     } else {
         calculate_metrics(

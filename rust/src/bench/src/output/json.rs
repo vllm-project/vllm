@@ -928,9 +928,15 @@ mod tests {
 
     #[test]
     fn test_pooling_result_json_has_python_keys() {
-        let config = config(&["--backend", "openai-embeddings"]);
-        let outputs = outputs();
-        let metrics = calculate_embedding_metrics(&outputs, 2.0, &config.selected_percentiles);
+        let config = config(&["--backend", "openai-embeddings", "--goodput", "e2el:1000"]);
+        let mut outputs = outputs();
+        outputs.push(RequestFuncOutput::default()); // Fast failure must not count.
+        let metrics = calculate_embedding_metrics(
+            &outputs,
+            2.0,
+            &config.selected_percentiles,
+            config.goodput.e2el_ms,
+        );
         let json = build_result_json(
             &config,
             "org/model",
@@ -942,6 +948,8 @@ mod tests {
             None,
         );
 
+        assert_eq!(json["request_throughput"], 1.0);
+        assert_eq!(json["request_goodput"], 0.5); // Only the 1 s request meets the SLO.
         let rust_keys = keys(&json);
         for key in [
             "duration",
