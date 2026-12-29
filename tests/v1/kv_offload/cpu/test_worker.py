@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
 import logging
 import random
 import time
@@ -152,6 +153,122 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
         device_to_cpu=False,
         host_memory_is_pinned=False,
         page_sizes=(512,),
+    )
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.copy_fn is ops.swap_blocks_batch
+
+
+def _triton_copy_kwargs(engine: TorchCopyEngine) -> dict:
+    copy_fn = engine.config.copy_fn
+    assert isinstance(copy_fn, functools.partial)
+    assert copy_fn.func is cuda_module.swap_blocks_batch
+    return copy_fn.keywords
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
+@pytest.mark.parametrize("page_size", [32768, 65536])
+def test_whole_block_pages_route_by_batch_size(
+    monkeypatch: pytest.MonkeyPatch, page_size: int
+) -> None:
+    """Whole-block load pages up to 64 KB take Triton only once the batch is
+    large enough for the blocking DMA submit saving to outweigh the slower
+    Triton copy; tiny batches stay on DMA, and pages above the cutoff always
+    use DMA."""
+    runtime = CudaRuntime()
+    too_large = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(cuda_module.MAX_TRITON_PAGE_BYTES + 1,),
+    )
+    assert isinstance(too_large, TorchCopyEngine)
+    assert too_large.config.copy_fn is ops.swap_blocks_batch
+
+    calls: list[tuple[str, int | None]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: calls.append(
+                ("triton", kwargs.get("BYTES_PER_CHUNK"))
+            )
+
+    monkeypatch.setattr(cuda_module, "_swap_blocks_kernel", _FakeKernel())
+    monkeypatch.setattr(
+        cuda_module.ops,
+        "swap_blocks_batch",
+        lambda *args, **kwargs: calls.append(("dma", None)),
+    )
+    engine = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(page_size,),
+    )
+    assert isinstance(engine, TorchCopyEngine)
+    kwargs = _triton_copy_kwargs(engine)
+    assert kwargs["min_ops"] == cuda_module.MIN_N_LARGE_PAGE
+    assert kwargs["bytes_per_chunk"] == 8192
+
+    small = torch.zeros(kwargs["min_ops"] - 1, dtype=torch.int64)
+    engine.config.copy_fn(small, small.clone(), torch.full_like(small, page_size))
+    enough = torch.zeros(kwargs["min_ops"], dtype=torch.int64)
+    engine.config.copy_fn(enough, enough.clone(), torch.full_like(enough, page_size))
+    assert calls == [("dma", None), ("triton", 8192)]
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
+def test_small_load_pages_keep_min_n() -> None:
+    runtime = CudaRuntime()
+    engine = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(16 * 1024,),
+    )
+    assert isinstance(engine, TorchCopyEngine)
+    assert _triton_copy_kwargs(engine)["min_ops"] == cuda_module.MIN_N
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
+def test_route_picks_by_largest_page_when_sizes_mixed() -> None:
+    """A batch with mixed page sizes must use the conservative thresholds of
+    its largest page: a small page next to a whole-block page does not make
+    the batch a small-page batch, and a page above the Triton cutoff sends the
+    whole batch to DMA."""
+    runtime = CudaRuntime()
+    engine = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(16 * 1024, 64 * 1024),
+    )
+    assert isinstance(engine, TorchCopyEngine)
+    assert _triton_copy_kwargs(engine)["min_ops"] == cuda_module.MIN_N_LARGE_PAGE
+
+    mixed_cutoff = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(16 * 1024, cuda_module.MAX_TRITON_PAGE_BYTES + 1),
+    )
+    assert isinstance(mixed_cutoff, TorchCopyEngine)
+    assert mixed_cutoff.config.copy_fn is ops.swap_blocks_batch
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
+def test_unaligned_page_stays_on_dma() -> None:
+    runtime = CudaRuntime()
+    engine = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(32 * 1024 + 4,),
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch

@@ -30,13 +30,26 @@ logger = init_logger(__name__)
 # Triton fast path constants, tuned empirically on H100 (PCIe Gen5):
 #   NUM_SMS         - smallest SM slice within 5% of peak bandwidth at the
 #                     8-32 KB block sizes that matter in practice
-#   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA; above
-#                     this the C++ cuMemcpyBatchAsync path takes the lead
+#   THRESHOLD_BYTES - page payload up to which Triton beats DMA on copy time
+#                     as well as submit time
+#   MAX_TRITON_PAGE_BYTES - largest page payload routed to Triton. The Triton
+#                     kernel reads host memory through the GPU load/store path
+#                     (~30 GB/s) while the DMA copy engine streams it at about
+#                     twice that rate, and the DMA submit costs ~0.55 us per
+#                     copy descriptor. At 64 KB x 18K descriptors that trade is
+#                     ~20 ms more copy for ~10 ms less blocking submit, which
+#                     is only worth it when the submit blocks the engine; from
+#                     128 KB up the copy penalty is too large.
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
+#   MIN_N_LARGE_PAGE - minimum batch size for pages above THRESHOLD_BYTES: the
+#                     DMA submit must be long enough (~0.5 ms, ~512 copy
+#                     descriptors) to be worth trading for the slower copy
 NUM_SMS = 12
 THRESHOLD_BYTES = 28 * 1024
+MAX_TRITON_PAGE_BYTES = 64 * 1024
 MIN_N = 16
+MIN_N_LARGE_PAGE = 512
 
 
 @triton.jit
@@ -71,14 +84,20 @@ def swap_blocks_batch(
     is_src_access_order_any: bool = False,
     *,
     bytes_per_chunk: int,
+    min_ops: int = MIN_N,
 ) -> None:
-    """Triton implementation of `swap_blocks_batch` for small CPU->device batches.
+    """Triton implementation of `swap_blocks_batch` for CPU->device batches.
 
+    Batches with fewer than `min_ops` copy descriptors stay on the DMA op:
+    the C++ DMA op's submit cost grows with the descriptor count (one per
+    block page per layer), while the Triton path pays a single kernel launch
+    but copies host memory through the GPU load/store path, slower than the
+    DMA copy engine for whole-block pages. The selector picks `min_ops` per
+    page size so Triton is only used when the submit saving pays for it.
     Selected only by the CUDA runtime, so the device is CUDA.
     """
     n = src_addrs.numel()
-    # Too few descriptors to amortize Triton's launch cost.
-    if n < MIN_N:
+    if n < min_ops:
         ops.swap_blocks_batch(
             src_addrs,
             dst_addrs,
@@ -186,15 +205,23 @@ class CudaRuntime(DeviceRuntime):
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
             return ops.swap_blocks_batch
-        # Triton wins only on small, 8-byte-aligned payloads.
+        # Triton needs 8-byte-aligned payloads. Small pages take Triton for
+        # any batch that amortizes the launch. Whole-block pages (32-64 KB)
+        # take Triton only when the batch has enough descriptors that the
+        # blocking DMA submit is worth trading for the slower Triton copy.
+        # Larger pages stay on DMA, whose copy is faster.
         if (
             not page_sizes
-            or max(page_sizes) >= THRESHOLD_BYTES
+            or max(page_sizes) > MAX_TRITON_PAGE_BYTES
             or any(s % 8 for s in page_sizes)
         ):
             return ops.swap_blocks_batch
-        chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
-        return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
+        max_page = max(page_sizes)
+        min_ops = MIN_N if max_page < THRESHOLD_BYTES else MIN_N_LARGE_PAGE
+        chunk = min(triton.next_power_of_2(max_page), 8192)
+        return functools.partial(
+            swap_blocks_batch, bytes_per_chunk=chunk, min_ops=min_ops
+        )
 
     def create_copy_engine(
         self,
