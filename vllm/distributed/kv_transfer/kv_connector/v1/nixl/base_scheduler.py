@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -186,6 +187,20 @@ class NixlBaseConnectorScheduler:
                 "bidirectional_kv_xfer", False
             )
         )
+        if (
+            self.is_bidirectional_kv_xfer_enabled
+            and vllm_config.cache_config.kv_cache_host_pinned
+        ):
+            # D->P pulls land in the producer's blocks: not validated with a
+            # host-pinned KV cache yet.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with bidirectional_kv_xfer yet."
+            )
+        if self.is_bidirectional_kv_xfer_enabled and self.use_host_buffer:
+            raise ValueError(
+                "Bidirectional KV transfer is not supported with "
+                "kv_buffer_device='cpu' (use_host_buffer=True)."
+            )
         self.decoder_kv_blocks_ttl = (
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "decoder_kv_blocks_ttl", 480
@@ -340,7 +355,7 @@ class NixlBaseConnectorScheduler:
         clipped = []
         for i, blocks in enumerate(block_ids):
             if n_sw := self.blocks_per_sw[i]:
-                blocks = blocks[-n_sw:]
+                blocks = [b for b in blocks[-n_sw:] if b != NULL_BLOCK_ID]
             elif (
                 clip_ssm
                 and blocks

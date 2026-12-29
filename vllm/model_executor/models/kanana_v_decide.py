@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kanana-2-v-decide: Qwen3-VL whose vision attention has a per-head sigmoid
-output gate, served as an embedding model (last token, normalized).
+"""Kanana-2-v-decide, a multimodal decision model built on Kanana-2-v-3b,
+served as an embedding model (last token, normalized). Its vision attention
+has a per-head sigmoid output gate.
 Structured decisions read it with KananaVDecideStrategy."""
 
 from functools import cached_property
@@ -108,7 +109,7 @@ class KananaVDecideVisionAttention(Qwen2_5_VisionAttention):
 
 
 class KananaVDecideVisionTransformer(Qwen3_VisionTransformer):
-    """The Qwen3-VL vision tower with the gated attention in every block."""
+    """The vision tower, with the gated attention in every block."""
 
     def __init__(
         self,
@@ -137,8 +138,8 @@ class KananaVDecideVisionTransformer(Qwen3_VisionTransformer):
 
 
 class KananaVDecideProcessingInfo(Qwen3VLProcessingInfo):
-    """The checkpoint names no processor class, so the Qwen3-VL processor is
-    built from its preprocessor config."""
+    """The checkpoint names no processor class, so the processor is built
+    from its preprocessor config."""
 
     @cached_property
     def _image_options(self) -> dict[str, object]:
@@ -174,19 +175,20 @@ class KananaVDecideProcessingInfo(Qwen3VLProcessingInfo):
         )
 
     def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        # Qwen3VLProcessor.__init__ ignores **kwargs; call kwargs apply per call.
+        # The processor ignores constructor kwargs; call kwargs apply per call.
         return self._processor
 
     def get_supported_mm_limits(self):
         return {"image": None}
 
     def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
-        # Qwen3-VL's override adds video kwargs, and this model takes no video.
+        # Skip the parent's override: it adds video kwargs, and this model takes
+        # no video.
         return super(Qwen3VLProcessingInfo, self).get_supported_mm_processor_kwargs()
 
 
 class _KananaVDecideBackbone(Qwen3VLForConditionalGeneration):
-    """Qwen3-VL with the gated vision tower."""
+    """The backbone, with the gated vision tower."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         super(Qwen3VLForConditionalGeneration, self).__init__()

@@ -301,7 +301,6 @@ def _prefill_metadata(
             chunks=chunks,
             shardq_split=split and split[0],
             shardq_gather_indices=split and split[1],
-            shardq_rows=None,
         ),
         prefill_plans=plans,
         gather_launches=plan_gather_launches(chunks, plans, gather_rows),
@@ -322,20 +321,32 @@ def test_k_store_stays_inside_its_pages(block):
 
 
 @pytest.mark.parametrize(
-    "rows, width, k",
-    # vLLM's kernel below 128 rows, aiter's from 128 rows and on every k=2048
-    [(8, 4096, 512), (128, 4096, 512), (8, 16384, 2048)],
+    "rows, width, k, step_rows",
+    # vLLM's kernel below 128 step rows, aiter's from 128 and on every k=2048:
+    # FlyDSL decode on <= 32 rows of >= 131072 columns, radix one-block otherwise
+    [
+        (8, 4096, 512, None),
+        (128, 4096, 512, None),
+        (128, 16384, 512, None),
+        (128, 4096, 1024, None),
+        (8, 131072, 512, 128),
+        (8, 16384, 2048, None),
+        (8, 131072, 2048, None),
+    ],
 )
-def test_topk_matches_torch_on_both_kernels(rows, width, k):
+def test_topk_matches_torch_on_both_kernels(rows, width, k, step_rows):
     set_random_seed(0)
     logits = torch.randn(rows, width, device=DEVICE)
     lengths = torch.randint(1, width + 1, (rows,), dtype=torch.int32, device=DEVICE)
     lengths[0] = k // 2  # shorter than k, so the rest of the row pads with -1
+    lengths[1] = 0
+    lengths[2] = -7
     out = torch.full((rows, k), 7, dtype=torch.int32, device=DEVICE)
-    ops._topk(logits, lengths, out, k)
+    ops._topk(logits, lengths, out, k, step_rows)
     for r in range(rows):
-        n = min(k, int(lengths[r]))
-        want = torch.topk(logits[r, : int(lengths[r])], n).indices.sort().values
+        length = max(int(lengths[r]), 0)
+        n = min(k, length)
+        want = torch.topk(logits[r, :length], n).indices.sort().values
         got = out[r]
         assert torch.equal(got[got >= 0].sort().values, want.int())
         assert int((got == -1).sum()) == k - n
@@ -451,6 +462,8 @@ def _run_layers(
         return build(*args, **kwargs)
 
     monkeypatch.setattr(pa, "build_candidate_gather", counting_build)
+    if k == 512:
+        monkeypatch.setattr(ops, "_remap_compact_topk", None)
     for gather in (True, False):
         consumer = metadata(1, gather)
         consumer.decode_use_gather = gather
@@ -811,7 +824,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     select what the replicated run selects for them, and the exchange puts
     every row back in token order. Rows compare as sets: the top-k order
     within a row depends on the batch shape."""
-    from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
+    from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 
     set_random_seed(0)
     # The first request is too short to reach every rank.
@@ -827,8 +840,17 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     query_start_loc = [0, *itertools.accumulate(new_tokens)]
     q, q_scale, weights, _ = _queries(num_rows)
     hidden = torch.empty(num_rows, 1, device=DEVICE)
-    token_ids, counts = zigzag_split(np.array(new_tokens), world)
-    split = ShardQSplit(0, token_ids, counts)
+    rank_token_ids = [
+        segment_token_ids(segments, np.asarray(query_start_loc))
+        for segments in zigzag_partition(np.array(new_tokens), world)
+    ]
+    token_ids = np.concatenate(rank_token_ids)
+    # What the layers read of the attention PCP batch.
+    split = types.SimpleNamespace(
+        num_decode_tokens=0,
+        num_tokens_per_rank=list(map(len, rank_token_ids)),
+        token_ids=torch.from_numpy(token_ids).to(DEVICE),
+    )
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""
@@ -879,9 +901,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
 
     ref_pool = torch.empty(num_rows, POOL_BLOCKS, dtype=torch.int32, device=DEVICE)
     ref = layers(None, ref_pool)
-    for rank in range(world):
-        start = counts[:rank].sum()
-        tokens = token_ids[start : start + counts[rank]]
+    for rank, tokens in enumerate(rank_token_ids):
         mine = torch.from_numpy(tokens).to(DEVICE)
         gathered: list[torch.Tensor] = []
 
@@ -891,7 +911,9 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).to(DEVICE)]
 
         group = types.SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(
+            rocm_aiter_mla_sparse, "get_pcp_group", lambda _, g=group: g
+        )
         pool = torch.randint(0, 200, ref_pool.shape, dtype=torch.int32, device=DEVICE)
         outs = layers(tokens, pool)
         assert len(gathered) == 3
