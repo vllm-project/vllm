@@ -52,8 +52,30 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         }
     }
 
+    validate_pd_prompt_count(request)?;
+
     reject_unsupported_fields(request)?;
 
+    Ok(())
+}
+
+/// Reject a P/D leg with several prompts, like Python's
+/// `check_pd_kv_transfer_prompt_count`: its `kv_transfer_params` describe the KV
+/// of one prompt, and every other prompt would be decoded from that KV.
+fn validate_pd_prompt_count(request: &CompletionRequest) -> Result<(), ApiError> {
+    let is_pd_leg = request.kv_transfer_params.as_ref().is_some_and(|params| {
+        ["do_remote_prefill", "do_remote_decode"]
+            .iter()
+            .any(|key| params.get(*key).and_then(Value::as_bool) == Some(true))
+    });
+    let prompt_count = request.prompt.as_ref().map_or(0, CompletionPrompt::count);
+    if is_pd_leg && prompt_count > 1 {
+        bail_invalid_request!(
+            param = "kv_transfer_params",
+            "Completions with P/D `kv_transfer_params` take a single prompt: one KV transfer \
+             cannot serve {prompt_count} prompts."
+        );
+    }
     Ok(())
 }
 
@@ -130,7 +152,8 @@ pub(super) fn validate_prompt_count(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use expect_test::expect;
+    use serde_json::{Value, json};
 
     use super::validate_request;
     use crate::routes::openai::completions::types::CompletionRequest;
@@ -169,6 +192,49 @@ mod tests {
         for stream_options in cases {
             let request = non_streaming_request(stream_options.clone());
             assert!(validate_request(&request).is_err(), "{stream_options}");
+        }
+    }
+
+    #[test]
+    fn validate_request_rejects_several_prompts_on_a_pd_leg() {
+        let validate = |prompt: &Value, kv_transfer_params: Value| {
+            let request: CompletionRequest = serde_json::from_value(json!({
+                "prompt": prompt,
+                "kv_transfer_params": kv_transfer_params,
+            }))
+            .expect("parse request");
+            validate_request(&request)
+        };
+
+        let batches = [json!(["first", "second"]), json!([[1, 2], [3, 4]])];
+        for flag in ["do_remote_prefill", "do_remote_decode"] {
+            for prompt in &batches {
+                let error = validate(prompt, json!({ flag: true })).unwrap_err();
+                expect![[r#"
+                    InvalidRequest {
+                        message: "Completions with P/D `kv_transfer_params` take a single prompt: one KV transfer cannot serve 2 prompts.",
+                        param: Some(
+                            "kv_transfer_params",
+                        ),
+                    }
+                "#]]
+                .assert_debug_eq(&error);
+            }
+            for prompt in [
+                json!("one"),
+                json!(["one"]),
+                json!([1, 2, 3]),
+                json!([[1, 2]]),
+            ] {
+                validate(&prompt, json!({ flag: true })).unwrap();
+            }
+        }
+        // Hints that apply to every prompt are not a P/D leg.
+        for params in [
+            json!({"max_offload_tokens": 8}),
+            json!({"do_remote_decode": false}),
+        ] {
+            validate(&batches[0], params).unwrap();
         }
     }
 

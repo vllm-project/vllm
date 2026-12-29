@@ -33,6 +33,15 @@ pub enum CompletionPrompt {
 }
 
 impl CompletionPrompt {
+    /// The number of prompts to generate completions for.
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Texts(texts) => texts.len(),
+            Self::TokenIds(token_ids) => token_ids.len(),
+        }
+    }
+
     /// The prompts to generate completions for, in choice order.
     pub fn into_prompts(self) -> Vec<Prompt> {
         match self {
