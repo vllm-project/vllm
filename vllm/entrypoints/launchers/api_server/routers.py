@@ -19,6 +19,11 @@ def register_api_routers(
 
     register_vllm_serve_api_routers(app)
 
+    if getattr(args, "reconfigure_root", None) is not None:
+        from vllm.entrypoints.serve.reconfigure.api_router import attach_router
+
+        attach_router(app, args, supported_tasks)
+
     from vllm.entrypoints.openai.models.api_router import (
         attach_router as register_models_api_router,
     )

@@ -118,6 +118,13 @@ def stub(monkeypatch):
         # Rule 2: what Rust never reads.
         (
             "auto",
+            ["--reconfigure-root", "/run/private"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "reconfigure-root"),
+        ),
+        (
+            "auto",
             ["--grpc"],
             TEXT,
             "unreached",
@@ -196,6 +203,7 @@ def test_resolve_frontend(stub, env, argv, facts, dry_run, expected):
         ("1", [], POOLING),
         ("1", [], TRANSCRIPTION),
         ("1", ["--grpc"], TEXT),
+        ("1", ["--reconfigure-root", "/run/private"], TEXT),
         ("auto", ["--grpc-port", "50051"], POOLING),
         ("auto", ["--grpc"], RUST_ONLY),
         ("auto", [], dataclasses.replace(RUST_ONLY, supports_transcription=True)),
