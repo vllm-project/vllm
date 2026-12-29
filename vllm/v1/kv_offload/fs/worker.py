@@ -7,7 +7,7 @@ import os
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -23,12 +23,11 @@ from vllm.v1.kv_offload.base import (
     KVCacheAccess,
     LoadStoreSpec,
     OffloadingWorker,
-    OffloadKey,
     TransferResult,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
-from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
+from vllm.v1.kv_offload.pointer_utils import chunk_layout
 
 logger = init_logger(__name__)
 
@@ -114,12 +113,9 @@ class FSOffloadingWorker(OffloadingWorker):
         """Release backend resources (e.g. cuFileDriverClose)."""
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self, job_id: int, groups: Sequence[tuple[DevicePointers, LoadStoreSpec]]
     ) -> bool:
-        assert isinstance(dst_spec, FSLoadStoreSpec)
-        completions, num_bytes = self._submit_io(
-            device_ptrs, dst_spec.keys, is_store=True
-        )
+        completions, num_bytes = self._submit_io(groups, is_store=True)
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
             completions=completions,
@@ -131,14 +127,10 @@ class FSOffloadingWorker(OffloadingWorker):
     def submit_load(
         self,
         job_id: int,
-        src_spec: LoadStoreSpec,
-        device_ptrs: DevicePointers,
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
         expedited: bool = False,
     ) -> bool:
-        assert isinstance(src_spec, FSLoadStoreSpec)
-        completions, num_bytes = self._submit_io(
-            device_ptrs, src_spec.keys, is_store=False
-        )
+        completions, num_bytes = self._submit_io(groups, is_store=False)
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
             completions=completions,
@@ -205,29 +197,27 @@ class FSOffloadingWorker(OffloadingWorker):
 
     def _submit_io(
         self,
-        device_ptrs: DevicePointers,
-        keys: list[OffloadKey],
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
         is_store: bool,
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
         total_bytes = 0
-        key_idx = 0
 
-        for g in iter_pointer_groups(device_ptrs, self._blocks_per_file):
+        for device_ptrs, spec in groups:
+            assert isinstance(spec, FSLoadStoreSpec)
+            skip, num_files = chunk_layout(device_ptrs, self._blocks_per_file)
+            assert len(spec.keys) == num_files
             dev_blk = 0
-            for i in range(g.n_chunks):
-                key = keys[key_idx]
-                key_idx += 1
-
-                file_blk_start = g.skip if i == 0 else 0
+            for i, key in enumerate(spec.keys):
+                file_blk_start = skip if i == 0 else 0
                 capacity = self._blocks_per_file - file_blk_start
-                n_blks = min(capacity, g.group_size - dev_blk)
+                n_blks = min(capacity, device_ptrs.num_blocks - dev_blk)
 
                 ops: list[FileOp] = []
                 ref_offset = 0
-                for d in range(g.n_data_refs):
-                    base = g.dev_ptr_offset + d * g.group_size + dev_blk
+                for d in range(device_ptrs.num_data_refs):
+                    base = d * device_ptrs.num_blocks + dev_blk
                     blk_size = int(device_ptrs.sizes[base])
                     for b in range(n_blks):
                         idx = base + b
@@ -246,7 +236,6 @@ class FSOffloadingWorker(OffloadingWorker):
                 file_ops.append((file_path, ops))
                 dev_blk += n_blks
 
-        assert key_idx == len(keys)
         ready_event = torch.Event()
         ready_event.record()
         completions = self.submit_io(file_ops, is_store, ready_event)

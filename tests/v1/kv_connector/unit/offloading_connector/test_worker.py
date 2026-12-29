@@ -33,6 +33,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
+    GroupTransfer,
     LoadStoreSpec,
     OffloadingManager,
     OffloadingSpec,
@@ -149,7 +150,7 @@ def _store_metadata(
     job_id: int,
     *,
     src_block_id: int = 0,
-    dst_spec: LoadStoreSpec | None = None,
+    offloaded_spec: LoadStoreSpec | None = None,
     jobs_to_flush: set[int] | None = None,
 ) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
@@ -157,10 +158,13 @@ def _store_metadata(
         store_jobs={
             job_id: TransferJob(
                 req_id="req",
-                src_spec=GPULoadStoreSpec(
-                    [src_block_id], group_sizes=(1,), block_indices=(0,)
-                ),
-                dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+                groups=[
+                    GroupTransfer(
+                        0,
+                        GPULoadStoreSpec([src_block_id], block_index=0),
+                        offloaded_spec or LoadStoreSpec(),
+                    )
+                ],
             )
         },
         jobs_to_flush=jobs_to_flush,
@@ -172,8 +176,11 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
         load_jobs={
             job_id: TransferJob(
                 req_id="req",
-                src_spec=LoadStoreSpec(),
-                dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+                groups=[
+                    GroupTransfer(
+                        0, GPULoadStoreSpec([0], block_index=0), LoadStoreSpec()
+                    )
+                ],
                 sync=sync,
             )
         },
@@ -315,6 +322,42 @@ def test_start_kv_transfers_non_writer_still_submits_load():
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
     assert worker.build_connector_worker_meta() is None
+
+
+def test_each_group_of_a_transfer_resolves_its_own_tensors():
+    worker, _ = _make_worker(_kv_cache_config(2))
+    page_size = 128
+    tensors = [
+        torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
+        for _ in range(3)
+    ]
+    refs = [CanonicalKVCacheRef(i, page_size) for i in range(3)]
+    worker._kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(t, page_size) for t in tensors],
+        group_data_refs=[refs[:1], refs[1:]],
+    )
+
+    specs = [LoadStoreSpec(), LoadStoreSpec()]
+    groups = [
+        GroupTransfer(0, GPULoadStoreSpec([3], block_index=0), specs[0]),
+        GroupTransfer(1, GPULoadStoreSpec([1, 2], block_index=4), specs[1]),
+    ]
+    worker.start_kv_transfers(
+        OffloadingConnectorMetadata(
+            load_jobs={7: TransferJob("req", groups)}, store_jobs={}
+        )
+    )
+
+    job_id, submitted = worker.worker.submit_load.call_args.args
+    assert job_id == 7
+    assert [spec for _, spec in submitted] == specs
+    first, second = (device_ptrs for device_ptrs, _ in submitted)
+    bases = [tensor.data_ptr() for tensor in tensors]
+    assert first.ptrs.tolist() == [bases[0] + 3 * page_size]
+    assert second.ptrs.tolist() == [
+        base + block_id * page_size for base in bases[1:] for block_id in (1, 2)
+    ]
+    assert (second.group_idx, second.block_index) == (1, 4)
 
 
 @pytest.mark.parametrize("sync", [False, True])
@@ -1220,11 +1263,11 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         kv_tensor[4].zero_()
 
         metadata = _store_metadata(
-            1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]), jobs_to_flush={1}
+            1, src_block_id=1, offloaded_spec=CPULoadStoreSpec([0]), jobs_to_flush={1}
         )
         metadata.store_jobs.update(
             _store_metadata(
-                2, src_block_id=2, dst_spec=CPULoadStoreSpec([1])
+                2, src_block_id=2, offloaded_spec=CPULoadStoreSpec([1])
             ).store_jobs
         )
         connector_worker.handle_preemptions(metadata)
@@ -1244,10 +1287,11 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
 
         load_ptrs = resolve_device_pointers(
-            GPULoadStoreSpec([3, 4], group_sizes=(2,), block_indices=(0,)),
+            0,
+            GPULoadStoreSpec([3, 4], block_index=0),
             connector_worker._kv_caches,
         )
-        assert worker.submit_load(3, CPULoadStoreSpec([0, 1]), load_ptrs)
+        assert worker.submit_load(3, [(load_ptrs, CPULoadStoreSpec([0, 1]))])
         worker.wait({3})
         assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 33))
         assert torch.equal(kv_tensor[4], torch.full_like(kv_tensor[4], 44))
@@ -1272,13 +1316,13 @@ def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
         kv_tensor[3].zero_()
 
         connector_worker.prepare_store_kv(
-            _store_metadata(1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]))
+            _store_metadata(1, src_block_id=1, offloaded_spec=CPULoadStoreSpec([0]))
         )
         connector_worker.handle_preemptions(
             _store_metadata(
                 2,
                 src_block_id=2,
-                dst_spec=CPULoadStoreSpec([0]),
+                offloaded_spec=CPULoadStoreSpec([0]),
                 jobs_to_flush={1, 2},
             )
         )
@@ -1288,10 +1332,11 @@ def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
         assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
 
         load_ptrs = resolve_device_pointers(
-            GPULoadStoreSpec([3], group_sizes=(1,), block_indices=(0,)),
+            0,
+            GPULoadStoreSpec([3], block_index=0),
             connector_worker._kv_caches,
         )
-        assert worker.submit_load(3, CPULoadStoreSpec([0]), load_ptrs)
+        assert worker.submit_load(3, [(load_ptrs, CPULoadStoreSpec([0]))])
         worker.wait({3})
         assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 22))
     finally:
@@ -1307,10 +1352,11 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
     connector_worker, _ = _make_worker(_kv_cache_config(1))
     worker = _cpu_worker(connector_worker)
     device_ptrs = resolve_device_pointers(
-        GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+        0,
+        GPULoadStoreSpec([0], block_index=0),
         connector_worker._kv_caches,
     )
-    assert worker.submit_store(1, device_ptrs, CPULoadStoreSpec([0]))
+    assert worker.submit_store(1, [(device_ptrs, CPULoadStoreSpec([0]))])
 
     worker.make_compute_wait({1})
     torch.accelerator.current_stream().synchronize()

@@ -8,7 +8,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
+from vllm.v1.kv_offload.base import GroupTransfer, OffloadKey, StoreTrigger
 
 ReqId = str
 CachedBlockIds = Callable[[BlockHash, list[int]], list[int] | None]
@@ -55,7 +55,7 @@ class TransferStats:
 
 @dataclass(slots=True)
 class TransferJob:
-    """A transfer job bundling request context with transfer spec.
+    """A transfer job bundling request context with transfer specs.
 
     Used for both loads and stores, keyed by scheduler-assigned job ID.
     The worker reports the job ID back when the transfer finishes,
@@ -63,8 +63,7 @@ class TransferJob:
     """
 
     req_id: ReqId
-    src_spec: LoadStoreSpec
-    dst_spec: LoadStoreSpec
+    groups: list[GroupTransfer]
     # Load only: completed before this step's forward pass.
     sync: bool = False
 

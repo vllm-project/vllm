@@ -20,22 +20,23 @@ PAGE = 0x100
 
 def _device_ptrs(*ptrs: int, size: int = PAGE) -> DevicePointers:
     return DevicePointers(
+        group_idx=0,
         ptrs=np.asarray(ptrs, dtype=np.uint64),
         sizes=np.full(len(ptrs), size, dtype=np.uint64),
-        group_block_counts=(len(ptrs),),
-        group_data_ref_counts=(1,),
-        block_indices=(0,),
+        num_blocks=len(ptrs),
+        num_data_refs=1,
+        block_index=0,
     )
 
 
 def _plan(
     planner: CopyPlanner, device_ptrs: DevicePointers, cpu_spec: CPULoadStoreSpec
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    num_copy_ops = planner._estimate_max_copy_ops(device_ptrs.group_block_counts)
+    num_copy_ops = planner._estimate_max_copy_ops([device_ptrs])
     src = np.empty(num_copy_ops, dtype=np.uint64)
     dst = np.empty(num_copy_ops, dtype=np.uint64)
     sizes = np.empty(num_copy_ops, dtype=np.int64)
-    op_idx, _ = planner._fill_ops(device_ptrs, cpu_spec, src, dst, sizes)
+    op_idx, _ = planner._fill_ops([(device_ptrs, cpu_spec)], src, dst, sizes)
     return src[:op_idx], dst[:op_idx], sizes[:op_idx]
 
 

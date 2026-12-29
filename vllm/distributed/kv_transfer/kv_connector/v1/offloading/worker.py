@@ -30,7 +30,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
-    GPULoadStoreSpec,
+    DevicePointers,
+    GroupTransfer,
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
@@ -41,14 +42,13 @@ from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 class _StoreJob(NamedTuple):
     job_id: int
-    src_spec: GPULoadStoreSpec
-    dst_spec: LoadStoreSpec
+    groups: list[GroupTransfer]
 
 
 class _LoadJob(NamedTuple):
     # None for a sync load, whose request runs in the same step.
     req_id: ReqId | None
-    dst_spec: GPULoadStoreSpec
+    groups: list[GroupTransfer]
 
 
 def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
@@ -233,8 +233,7 @@ class OffloadingConnectorWorker:
             if not self._is_store_writer:
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
-            assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+            flushed.append(_StoreJob(job_id, entry.groups))
 
         if (
             kv_connector_metadata.store_jobs
@@ -269,10 +268,22 @@ class OffloadingConnectorWorker:
             for job in deferred:
                 self._submit_store(job)
 
+    def _resolve_groups(
+        self, groups: list[GroupTransfer]
+    ) -> list[tuple[DevicePointers, LoadStoreSpec]]:
+        return [
+            (
+                resolve_device_pointers(
+                    group.group_idx, group.gpu_spec, self._kv_caches
+                ),
+                group.offloaded_spec,
+            )
+            for group in groups
+        ]
+
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
-        device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
+        if not self.worker.submit_store(job.job_id, self._resolve_groups(job.groups)):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
@@ -285,18 +296,13 @@ class OffloadingConnectorWorker:
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
-            assert isinstance(entry.dst_spec, GPULoadStoreSpec)
-            load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
+            load = _LoadJob(None if entry.sync else entry.req_id, entry.groups)
             self._load_jobs[job_id] = load
-            device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             if entry.sync:
                 sync_job_ids.add(job_id)
-                success = self.worker.submit_load(
-                    job_id, entry.src_spec, device_ptrs, expedited=True
-                )
-            else:
-                success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
-            if success:
+            if self.worker.submit_load(
+                job_id, self._resolve_groups(entry.groups), expedited=entry.sync
+            ):
                 continue
             self._load_jobs.pop(job_id, None)
             self._connector_worker_meta.mark_completed(job_id, success=False)
@@ -314,10 +320,7 @@ class OffloadingConnectorWorker:
             # the next engine step so offloading starts AFTER transfers related
             # to token sampling; ON_PREEMPTION stores queued from
             # handle_preemptions() drain in the same step after compute waits.
-            assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
-            )
+            self._unsubmitted_store_jobs.append(_StoreJob(job_id, entry.groups))
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Returns:
@@ -372,7 +375,9 @@ class OffloadingConnectorWorker:
             # Its request already ran this step on the unloaded KV.
             raise RuntimeError(f"KV offload sync load job {job_id} failed")
         if self._block_error_recovery:
-            self._load_error_block_ids.update(int(b) for b in load.dst_spec.block_ids)
+            self._load_error_block_ids.update(
+                int(b) for group in load.groups for b in group.gpu_spec.block_ids
+            )
         else:
             self._failed_recving.add(load.req_id)
         return load.req_id

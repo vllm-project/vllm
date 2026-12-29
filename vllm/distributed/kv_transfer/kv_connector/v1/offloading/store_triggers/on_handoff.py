@@ -23,7 +23,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
-from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    GroupTransfer,
+    StoreTrigger,
+    split_spec,
+)
 
 
 class OnHandoffStoreHandler(StoreTriggerHandler):
@@ -178,23 +183,28 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 key: config_group_idx for config_group_idx, key in enumerate(keys)
             }
             accepted_groups = [group_by_key[key] for key in store_output.keys_to_store]
-            group_sizes = [0] * len(self._config.kv_group_configs)
-            block_indices = [0] * len(self._config.kv_group_configs)
-            for config_group_idx in accepted_groups:
-                group_sizes[config_group_idx] = 1
-                block_indices[config_group_idx] = group_block_idx[config_group_idx]
-            source_blocks = [
-                block_ids[config_group_idx] for config_group_idx in accepted_groups
-            ]
+            # Each group stores one chunk.
+            store_specs = split_spec(
+                store_output.store_spec, [[i] for i in range(len(accepted_groups))]
+            )
 
             sink.add_job(
                 req_id,
                 dict.fromkeys(store_output.keys_to_store, boundary),
-                GPULoadStoreSpec(
-                    source_blocks,
-                    group_sizes=group_sizes,
-                    block_indices=block_indices,
-                ),
-                store_output.store_spec,
-                fenced_block_ids=source_blocks,
+                [
+                    GroupTransfer(
+                        config_group_idx,
+                        GPULoadStoreSpec(
+                            [block_ids[config_group_idx]],
+                            group_block_idx[config_group_idx],
+                        ),
+                        store_spec,
+                    )
+                    for config_group_idx, store_spec in zip(
+                        accepted_groups, store_specs, strict=True
+                    )
+                ],
+                fenced_block_ids=[
+                    block_ids[config_group_idx] for config_group_idx in accepted_groups
+                ],
             )

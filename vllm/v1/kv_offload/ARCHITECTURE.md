@@ -83,8 +83,9 @@ Native offload core
    tiers key their own per-request state by `req_id`.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
-   tiering manager. Splitting one admitted store into independent jobs requires
-   a selectable destination spec (`SupportsChunkSelection`).
+   tiering manager. A manager's spec covers all KV groups; the adapter cuts it
+   into one spec per group. That, and splitting one admitted store into
+   independent jobs, requires a selectable spec (`SupportsChunkSelection`).
 5. **Failure.** A tier that is not ready returns MISS or skips the store.
    Expected tier and I/O failures become events at the connector; invariant
    violations still assert. See CODE_PRINCIPLES **Failure** for the boundary.
@@ -111,7 +112,7 @@ search for `from vllm` under the package and fix the one you touch.
 2. `get_num_new_matched_tokens` → connector lookup → `manager.lookup` /
    `commit_hits`. The scheduler gets a hit length, not storage detail.
 3. `allocate_slots` → `update_state_after_alloc` → `manager.prepare_load`; the
-   adapter builds a load spec of destination block ids.
+   adapter pairs each KV group's destination block ids with that group's chunks.
 4. `build_connector_meta` packs load/store jobs and calls
    `manager.on_schedule_end`.
 5. `handle_preemptions` submits stores that must complete before block reuse

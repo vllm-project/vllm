@@ -30,8 +30,12 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     create_worker_offload_region,
     generate_store_output,
+    gpu_block_counts,
+    gpu_block_ids,
+    gpu_block_indices,
     make_kv_cache_group,
     mamba_layer,
+    offloaded_chunks,
     record_transfers,
     release_worker_region_on_shutdown,
     sliding_window_layer,
@@ -144,7 +148,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CommittedHits,
-    GPULoadStoreSpec,
     Locality,
     LookupResult,
     Medium,
@@ -890,8 +893,7 @@ def _final_swa_tail_store_block_ids(
             block_id
             for job_id, job in meta.store_jobs.items()
             if scheduler._job_statuses[job_id].req_id == request.request_id
-            and isinstance(job.src_spec, GPULoadStoreSpec)
-            for block_id in job.src_spec.block_ids.tolist()
+            for block_id in gpu_block_ids(job)
             if block_id >= FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
         ]
 
@@ -1047,11 +1049,9 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     ]
     assert positions == [28] * len(offered_keys)
     [job_id] = jobs
-    src_spec = jobs[job_id].src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [12, 99]
-    assert src_spec.group_sizes == [1, 1]
-    assert src_spec.block_indices == [1, 1]
+    assert gpu_block_ids(jobs[job_id]) == [12, 99]
+    assert gpu_block_counts(jobs[job_id]) == {0: 1, 1: 1}
+    assert gpu_block_indices(jobs[job_id]) == {0: 1, 1: 1}
     assert scheduler._block_id_to_pending_jobs == {
         12: {job_id},
         99: {job_id},
@@ -1113,16 +1113,10 @@ def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
     assert len(jobs) == 2
     offers = _as_mock(scheduler.manager.prepare_store).call_args_list
     assert [call.args[1] for call in offers if len(call.args[0]) == 1] == [[16]]
-    src_specs = [
-        job.src_spec
-        for job in jobs.values()
-        if isinstance(job.src_spec, GPULoadStoreSpec)
-        and len(job.src_spec.block_ids) == 1
-    ]
-    [src_spec] = src_specs
-    assert src_spec.block_ids.tolist() == [98]
-    assert src_spec.group_sizes == [0, 1]
-    assert src_spec.block_indices == [0, 0]
+    [aligned] = [job for job in jobs.values() if len(gpu_block_ids(job)) == 1]
+    assert gpu_block_ids(aligned) == [98]
+    assert gpu_block_counts(aligned) == {1: 1}
+    assert gpu_block_indices(aligned) == {1: 0}
 
 
 def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
@@ -1143,9 +1137,8 @@ def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
     )
     [job_id] = sink.jobs
     job = sink.jobs[job_id]
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.group_sizes == [1]
-    assert job.src_spec.block_indices == [0]
+    assert gpu_block_counts(job) == {0: 1}
+    assert gpu_block_indices(job) == {0: 0}
     assert scheduler._job_statuses[job_id].trigger is StoreTrigger.ON_HANDOFF
 
 
@@ -1408,11 +1401,9 @@ def test_partial_tail_store_addresses_each_group_block_size_under_dcp():
 
     assert len(jobs) == 1
     [job_id] = jobs
-    src_spec = jobs[job_id].src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [12, 99]
-    assert src_spec.group_sizes == [1, 1]
-    assert src_spec.block_indices == [1, 2]
+    assert gpu_block_ids(jobs[job_id]) == [12, 99]
+    assert gpu_block_counts(jobs[job_id]) == {0: 1, 1: 1}
+    assert gpu_block_indices(jobs[job_id]) == {0: 1, 1: 2}
     assert scheduler._block_id_to_pending_jobs == {12: {job_id}, 99: {job_id}}
     keys = scheduler._job_statuses[job_id].keys
     assert {get_offload_group_idx(k) for k in keys} == {0, 1}
@@ -1451,10 +1442,8 @@ def test_partial_tail_store_skips_aligned_boundary_under_dcp():
     jobs = _partial_tail_store_jobs(scheduler, output)
     assert len(jobs) == 1
     [job] = jobs.values()
-    src_spec = job.src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [99]
-    assert src_spec.group_sizes == [0, 1]
+    assert gpu_block_ids(job) == [99]
+    assert gpu_block_counts(job) == {1: 1}
 
 
 def _dcp_partial_tail_store(
@@ -1495,10 +1484,10 @@ def test_partial_tail_store_uses_prompt_checkpoint_under_dcp():
     # 48 is also a recurrent chunk boundary, so the aligned path stores that
     # row on its own; the partial path contributes exactly one pair, at 56.
     [aligned, pair] = jobs.values()
-    assert aligned.src_spec.block_ids.tolist() == [24]
-    assert aligned.src_spec.group_sizes == [0, 1]
-    assert pair.src_spec.block_ids.tolist() == [12, 25]
-    assert pair.src_spec.block_indices == [1, 3]
+    assert gpu_block_ids(aligned) == [24]
+    assert gpu_block_counts(aligned) == {1: 1}
+    assert gpu_block_ids(pair) == [12, 25]
+    assert gpu_block_indices(pair) == {0: 1, 1: 3}
     assert {
         get_offload_block_hash(k) for k in scheduler._job_statuses[max(jobs)].keys
     } == {b"h13"}
@@ -1528,9 +1517,9 @@ def test_partial_tail_store_indexes_the_block_ending_at_the_boundary(
         num_tokens=boundary + 2,
     )
 
-    [pair] = [job for job in jobs.values() if len(job.src_spec.block_ids) == 2]
-    assert pair.src_spec.block_ids.tolist() == expected_blocks
-    assert pair.src_spec.block_indices == expected_indices
+    [pair] = [job for job in jobs.values() if len(gpu_block_ids(job)) == 2]
+    assert gpu_block_ids(pair) == expected_blocks
+    assert gpu_block_indices(pair) == dict(enumerate(expected_indices))
 
 
 @pytest.mark.cpu_test
@@ -1560,17 +1549,13 @@ def test_partial_lookup_and_load_address_each_group_block_size_under_dcp():
         num_external_tokens=44,
     )
     [load_job] = scheduler._current_batch_load_jobs.values()
-    src_spec = load_job.src_spec
-    assert isinstance(src_spec, MockLoadStoreSpec)
     assert [
         (get_offload_group_idx(key), get_offload_block_hash(key))
-        for key in src_spec.offload_keys
+        for key in offloaded_chunks(load_job)
     ] == [(0, b"h7"), (0, b"h10"), (1, b"h10")]
-    dst_spec = load_job.dst_spec
-    assert isinstance(dst_spec, GPULoadStoreSpec)
-    assert dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert dst_spec.group_sizes == [2, 1]
-    assert dst_spec.block_indices == [0, 2]
+    assert gpu_block_ids(load_job) == [31, 32, 41]
+    assert gpu_block_counts(load_job) == {0: 2, 1: 1}
+    assert gpu_block_indices(load_job) == {0: 0, 1: 2}
     assert req_status.partial_tail_boundary is None
 
 
@@ -1594,10 +1579,8 @@ def test_normal_store_excludes_prefix_caching_mamba_sources():
 
     assert len(jobs) == 1
     [job] = jobs.values()
-    src_spec = job.src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [11]
-    assert src_spec.group_sizes == [1, 0]
+    assert gpu_block_ids(job) == [11]
+    assert gpu_block_counts(job) == {0: 1}
 
 
 def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
@@ -1622,11 +1605,9 @@ def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
         num_external_tokens=28,
     )
     [load_job] = scheduler._current_batch_load_jobs.values()
-    dst_spec = load_job.dst_spec
-    assert isinstance(dst_spec, GPULoadStoreSpec)
-    assert dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert dst_spec.group_sizes == [2, 1]
-    assert dst_spec.block_indices == [0, 1]
+    assert gpu_block_ids(load_job) == [31, 32, 41]
+    assert gpu_block_counts(load_job) == {0: 2, 1: 1}
+    assert gpu_block_indices(load_job) == {0: 0, 1: 1}
     assert req_status.partial_tail_boundary is None
 
 
@@ -1672,8 +1653,7 @@ def test_partial_tail_hit_still_stores_the_containing_chunk():
     assert isinstance(meta, OffloadingConnectorMetadata)
     [(store_job_id, store_job)] = meta.store_jobs.items()
     assert scheduler._job_statuses[store_job_id].keys == (make_offload_key(b"h7", 0),)
-    assert isinstance(store_job.src_spec, GPULoadStoreSpec)
-    assert store_job.src_spec.block_ids.tolist() == [32]
+    assert gpu_block_ids(store_job) == [32]
 
 
 def test_partial_tail_lookup_delays_duplicate_inflight_load():
@@ -1808,11 +1788,9 @@ def test_sync_partial_tail_load_targets_hashed_blocks():
     )
     [load_job] = scheduler._current_batch_load_jobs.values()
     assert load_job.sync
-    dst_spec = load_job.dst_spec
-    assert isinstance(dst_spec, GPULoadStoreSpec)
-    assert dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert dst_spec.group_sizes == [2, 1]
-    assert dst_spec.block_indices == [0, 1]
+    assert gpu_block_ids(load_job) == [31, 32, 41]
+    assert gpu_block_counts(load_job) == {0: 2, 1: 1}
+    assert gpu_block_indices(load_job) == {0: 0, 1: 1}
     # Sync-load keys are not held back for other requests.
     assert not scheduler._chunks_being_loaded
 
@@ -2252,8 +2230,7 @@ def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
     )
 
     [load_job] = scheduler._current_batch_load_jobs.values()
-    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
-    loaded = list(load_job.dst_spec.block_ids)
+    loaded = gpu_block_ids(load_job)
     # The fresh region starts at index 1, so the sparse group's block 0 (id 41) is
     # not a load destination. Before the fix the boundary collapsed to 0.
     assert 41 not in loaded
@@ -3114,16 +3091,13 @@ def test_partial_lookup_anchor_loads_only_verified_chunks():
         num_external_tokens=28,
     )
     [load_job] = scheduler._current_batch_load_jobs.values()
-    src_spec = load_job.src_spec
-    assert isinstance(src_spec, MockLoadStoreSpec)
     assert [
         (get_offload_group_idx(key), get_offload_block_hash(key))
-        for key in src_spec.offload_keys
+        for key in offloaded_chunks(load_job)
     ] == [(0, b"h3"), (0, b"h6"), (1, b"h6")]
-    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
-    assert load_job.dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert load_job.dst_spec.group_sizes == [2, 1]
-    assert load_job.dst_spec.block_indices == [0, 1]
+    assert gpu_block_ids(load_job) == [31, 32, 41]
+    assert gpu_block_counts(load_job) == {0: 2, 1: 1}
+    assert gpu_block_indices(load_job) == {0: 0, 1: 1}
 
 
 @pytest.mark.cpu_test
@@ -3838,9 +3812,8 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         assert isinstance(meta, OffloadingConnectorMetadata)
         ((job_id, job),) = meta.load_jobs.items()
         assert job.req_id == reader.request_id
-        assert isinstance(job.src_spec, CPULoadStoreSpec)
         assert isinstance(stored.store_spec, CPULoadStoreSpec)
-        assert job.src_spec.chunk_ids.tolist() == stored.store_spec.chunk_ids.tolist()
+        assert offloaded_chunks(job) == stored.store_spec.chunk_ids.tolist()
         assert counts == (4, 0)
 
         _report_jobs(scheduler, output, {job_id})
@@ -4419,8 +4392,7 @@ def _drain_step(scheduler, output: SchedulerOutput):
     triggers = [scheduler._job_statuses[jid].trigger for jid in meta.store_jobs]
     blocks = []
     for job in meta.store_jobs.values():
-        assert isinstance(job.src_spec, GPULoadStoreSpec)
-        blocks.append(job.src_spec.block_ids.tolist())
+        blocks.append(gpu_block_ids(job))
     scheduler.update_connector_output(
         KVConnectorOutput(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
@@ -4715,11 +4687,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
     )
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
-    stored = [
-        job.src_spec.block_ids.tolist()
-        for job in meta.store_jobs.values()
-        if isinstance(job.src_spec, GPULoadStoreSpec)
-    ]
+    stored = [gpu_block_ids(job) for job in meta.store_jobs.values()]
     assert stored == [[11]]
 
 
@@ -4963,8 +4931,7 @@ def test_partially_stored_handoff_is_reported():
     jobs = _partial_tail_store_jobs(scheduler, output)
 
     [job] = jobs.values()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [12]
+    assert gpu_block_ids(job) == [12]
     reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
 
@@ -5080,8 +5047,7 @@ def test_finish_mid_prefill_stores_only_computed_blocks(
     stored_blocks: list[int] = []
     for job in metadata.store_jobs.values():
         if job.req_id == req_id:
-            assert isinstance(job.src_spec, GPULoadStoreSpec)
-            stored_blocks.extend(int(block_id) for block_id in job.src_spec.block_ids)
+            stored_blocks.extend(gpu_block_ids(job))
     stored_blocks.sort()
     assert not stored_blocks, (
         f"{finish_status.name}: stored {len(stored_blocks)} blocks {stored_blocks} "
@@ -6384,7 +6350,7 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
     )
 
     # request triggered a load
-    transfer_jobs = list(runner.offloading_spec.handler.transfer_specs)
+    transfer_jobs = list(runner.offloading_spec.handler.transfers)
     assert transfer_jobs
 
     # start a new request to load the same first block
@@ -6397,7 +6363,7 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
     )
 
     # request did not trigger a load
-    assert transfer_jobs == list(runner.offloading_spec.handler.transfer_specs)
+    assert transfer_jobs == list(runner.offloading_spec.handler.transfers)
 
     # complete transfers
     runner.manager.prepare_store.side_effect = (
@@ -6409,7 +6375,7 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
     )
 
     # second request will use the GPU prefix cache
-    assert transfer_jobs == list(runner.offloading_spec.handler.transfer_specs)
+    assert transfer_jobs == list(runner.offloading_spec.handler.transfers)
 
     # Fence index drained: stores completed before request_finished ran.
     assert runner.connector_scheduler._block_id_to_pending_jobs == {}
@@ -6450,7 +6416,7 @@ def test_abort_loading_requests(request_runner, async_scheduling: bool):
     )
 
     # request triggered a load
-    transfer_jobs = list(runner.offloading_spec.handler.transfer_specs)
+    transfer_jobs = list(runner.offloading_spec.handler.transfers)
     assert transfer_jobs
 
     # abort request
@@ -6642,8 +6608,7 @@ def test_swa_store_with_different_chunk_sizes(chunk: list[int], stored_blocks: i
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
     [job] = meta.store_jobs.values()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.group_sizes[0] == stored_blocks
+    assert gpu_block_counts(job).get(0, 0) == stored_blocks
 
 
 def test_single_block_window_retries_last_store(request_runner):
@@ -6709,10 +6674,9 @@ def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):
     )
     output = runner.scheduler.schedule()
     [job] = output.kv_connector_metadata.store_jobs.values()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == state.block_ids[:9]
-    assert job.src_spec.group_sizes == [9]
-    assert job.src_spec.block_indices == [0]
+    assert gpu_block_ids(job) == state.block_ids[:9]
+    assert gpu_block_counts(job) == {0: 9}
+    assert gpu_block_indices(job) == {0: 0}
 
 
 @pytest.mark.parametrize("copy_completes_in_step", [True, False])
@@ -7379,8 +7343,7 @@ def test_swa_load_does_not_wait_for_unusable_pending_suffix(
     metadata = output.kv_connector_metadata
     assert isinstance(metadata, OffloadingConnectorMetadata)
     [(job_id, load)] = metadata.load_jobs.items()
-    assert isinstance(load.dst_spec, GPULoadStoreSpec)
-    assert load.dst_spec.group_sizes == [2, 2]
+    assert gpu_block_counts(load) == {0: 2, 1: 2}
     assert (
         manager.lookup([swa[3]], state.make_req_context())[0]
         is LookupResult.HIT_PENDING
@@ -8004,8 +7967,7 @@ def test_async_load_fences_block_writes(
     store_jobs = prefill_and_finish(producer, complete_store=False)
     sources_by_job = {}
     for store_id, store in store_jobs.items():
-        assert isinstance(store.src_spec, GPULoadStoreSpec)
-        sources_by_job[store_id] = set(store.src_spec.block_ids.tolist())
+        sources_by_job[store_id] = set(gpu_block_ids(store))
 
     consumer = create_request(
         request_id=3,
@@ -8018,11 +7980,10 @@ def test_async_load_fences_block_writes(
     metadata = output.kv_connector_metadata
     assert isinstance(metadata, OffloadingConnectorMetadata)
     ((load_id, load),) = metadata.load_jobs.items()
-    assert isinstance(load.dst_spec, GPULoadStoreSpec)
     _, reserved_group_blocks = scheduler.kv_cache_manager.get_block_ids(
         consumer.request_id
     )
-    load_destinations = set(load.dst_spec.block_ids.tolist())
+    load_destinations = set(gpu_block_ids(load))
     reserved_blocks = set(reserved_group_blocks) - load_destinations - {0}
 
     def stores_overwritten_by(blocks: set[int]) -> set[int]:
@@ -8389,10 +8350,7 @@ def test_failed_load_ends_or_reruns_its_request(
     handler = runner.offloading_spec.handler
 
     def num_loads() -> int:
-        return sum(
-            isinstance(dst_spec, GPULoadStoreSpec)
-            for _, dst_spec in handler.transfer_specs.values()
-        )
+        return sum(not transfer.is_store for transfer in handler.transfers.values())
 
     def at_most_one_load() -> None:
         assert num_loads() <= 1, "the failed load was retried"
@@ -9977,8 +9935,7 @@ def test_shared_sliding_window_block_survives_delayed_store(
     assert metadata.store_jobs
     a_stores = [job for job in metadata.store_jobs.values() if job.req_id == "0"]
     assert a_stores
-    assert isinstance(a_stores[0].src_spec, GPULoadStoreSpec)
-    assert {bid for _, bid in shared}.issubset(a_stores[0].src_spec.block_ids.tolist())
+    assert {bid for _, bid in shared}.issubset(gpu_block_ids(a_stores[0]))
     runner.scheduler.update_from_output(
         output,
         create_model_runner_output(
@@ -10815,10 +10772,9 @@ class TestEagle:
 
         assert len(abort_meta.store_jobs) == 1
         [store_job] = abort_meta.store_jobs.values()
-        assert isinstance(store_job.src_spec, GPULoadStoreSpec)
-        assert store_job.src_spec.block_ids.tolist() == [swa_block_ids[123]]
-        assert store_job.src_spec.group_sizes == [0, 1]
-        assert store_job.src_spec.block_indices == [0, 123]
+        assert gpu_block_ids(store_job) == [swa_block_ids[123]]
+        assert gpu_block_counts(store_job) == {1: 1}
+        assert gpu_block_indices(store_job) == {1: 123}
 
 
 # ---------------------------------------------------------------------------
@@ -11735,12 +11691,10 @@ def test_dcp_partial_tail_store_is_independent_of_handoff_batching(split_handoff
         )
         metadata = scheduler.build_connector_meta(output)
         for job in metadata.store_jobs.values():
-            source = job.src_spec
-            assert isinstance(source, GPULoadStoreSpec)
-            if list(source.group_sizes) == [1, 1]:
-                pairs.append((source.block_ids.tolist(), source.block_indices))
+            if gpu_block_counts(job) == {0: 1, 1: 1}:
+                pairs.append((gpu_block_ids(job), gpu_block_indices(job)))
 
-    assert pairs == [([12, 25], [1, 3])]
+    assert pairs == [([12, 25], {0: 1, 1: 3})]
     context = scheduler._req_status[request.request_id].make_req_context()
     earlier_attention_key = make_offload_key(request.block_hashes[11], 0)
     assert (
@@ -11827,7 +11781,7 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
     for _ in range(5):
         step = engine.schedule()
         for job in step.kv_connector_metadata.store_jobs.values():
-            offered.update(job.dst_spec.offload_keys)
+            offered.update(offloaded_chunks(job))
         if request.is_finished():
             break
         final = request.num_computed_tokens == request.num_tokens
@@ -12124,8 +12078,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
             [checkpoint_job] = [
                 job_id
                 for job_id, job in store_meta.store_jobs.items()
-                if isinstance(job.src_spec, GPULoadStoreSpec)
-                and job.src_spec.block_ids.tolist() == [source.block_id]
+                if gpu_block_ids(job) == [source.block_id]
             ]
             assert checkpoint_job not in (store_meta.jobs_to_flush or ())
             _report_jobs(engine, store_step, set())
@@ -12144,8 +12097,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
             [checkpoint_job] = [
                 job_id
                 for job_id, job in meta.store_jobs.items()
-                if isinstance(job.src_spec, GPULoadStoreSpec)
-                and job.src_spec.block_ids.tolist() == [source.block_id]
+                if gpu_block_ids(job) == [source.block_id]
                 and job.req_id == producer.request_id
             ]
         assert checkpoint_job in (meta.jobs_to_flush or ())
@@ -12182,7 +12134,7 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
         [job_id] = [
             job_id
             for job_id, job in jobs.items()
-            if job.src_spec.block_ids.tolist() == [source.block_id]
+            if gpu_block_ids(job) == [source.block_id]
         ]
         assert manager.lookup([key], context)[0] is LookupResult.HIT_PENDING
         _report_jobs(engine, output, set(jobs) - {job_id})
@@ -12415,8 +12367,7 @@ def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
 
     assert len(jobs) == 1
     [(job_id, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [5, 6]
+    assert gpu_block_ids(job) == [5, 6]
     assert runner.connector_scheduler._job_statuses[job_id].keys == (
         group_state.offload_keys[2],
     )
@@ -12457,8 +12408,7 @@ def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner
 
     assert len(jobs) == 1
     [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert gpu_block_ids(job) == [1, 2, 3, 4, 5, 6]
 
 
 def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
@@ -12544,8 +12494,7 @@ def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
 
     assert len(jobs) == 1
     [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert gpu_block_ids(job) == [1, 2, 3, 4, 5, 6]
 
 
 @pytest.mark.parametrize("external_hit", [False, True])
@@ -12593,8 +12542,7 @@ def test_local_gpu_prefix_hit_still_stores_prefix(request_runner, external_hit):
 
     assert len(jobs) == 1
     [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert gpu_block_ids(job) == [1, 2, 3, 4, 5, 6]
 
 
 def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
@@ -12639,5 +12587,4 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
 
     assert len(jobs) == 1
     [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert gpu_block_ids(job) == [1, 2, 3, 4, 5, 6]

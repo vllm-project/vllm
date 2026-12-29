@@ -218,9 +218,31 @@ _LoadStoreSpecT = TypeVar("_LoadStoreSpecT", bound=LoadStoreSpec, default=LoadSt
 
 @runtime_checkable
 class SupportsChunkSelection(Protocol):
-    """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
+    """Select chunks by index in the keys that the spec was prepared for.
+
+    A manager does not know about KV groups, so the scheduler uses this to give
+    each group of a transfer its own spec.
+    """
 
     def select_chunks(self, indices: Sequence[int]) -> LoadStoreSpec: ...
+
+
+def split_spec(
+    spec: LoadStoreSpec, parts: Sequence[Sequence[int]]
+) -> list[LoadStoreSpec]:
+    """Return one spec for each part, a list of chunk indices.
+
+    A single part gets the spec as it is, so only a transfer with several KV
+    groups needs `SupportsChunkSelection`.
+    """
+    if len(parts) <= 1:
+        return [spec for _ in parts]
+    if not isinstance(spec, SupportsChunkSelection):
+        raise TypeError(
+            f"{type(spec).__name__} must implement select_chunks() to transfer "
+            "several KV groups at once"
+        )
+    return [spec.select_chunks(part) for part in parts]
 
 
 @dataclass(slots=True)
@@ -710,38 +732,32 @@ class BlockIDsLoadStoreSpec(LoadStoreSpec, ABC):
 
 
 class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
-    """Spec for loading/storing a KV block to GPU memory.
+    """GPU blocks of one KV group that a transfer reads or writes.
 
-    If there are multiple KV groups, the blocks are expected to be
-    ordered by the group index.
-    In that case, group_sizes[i] determines the number of blocks
-    per the i-th KV group, and thus sum(group_sizes) == len(block_ids).
-    group_sizes=None indicates a single KV group.
-
-    If block_indices is given, each group (determined by group_sizes) of block IDs
-    corresponds to logically contiguous blocks, e.g. blocks 5-10 of a request,
+    The blocks are logically contiguous, e.g. blocks 5-10 of a request,
     except that a spec may omit whole chunks while preserving each
     retained chunk's within-chunk block layout.
-    block_indices[i] is the block index of the first block in group #i.
-    Thus, len(block_indices) == len(group_sizes) = number of KV cache groups.
-    This information is required in order to support off/loading from offloaded blocks
-    which are larger than GPU blocks.
-    In such cases, the first GPU block per each group may be unaligned to the offloaded
-    block size, and so knowing block_indices[i] allows the worker to correctly
-    skip part of the first matching offloaded block.
+
+    block_index is the block index of the first block within the request.
+    Offloaded chunks can be larger than GPU blocks, so the first GPU block
+    may be unaligned to the chunk size, and block_index allows the worker to
+    correctly skip part of the first chunk.
     """
 
-    def __init__(
-        self,
-        block_ids: list[int],
-        group_sizes: Sequence[int],
-        block_indices: Sequence[int],
-    ):
+    def __init__(self, block_ids: list[int], block_index: int):
         super().__init__(block_ids)
-        assert sum(group_sizes) == len(block_ids)
-        assert len(block_indices) == len(group_sizes)
-        self.group_sizes: Sequence[int] = group_sizes
-        self.block_indices: Sequence[int] = block_indices
+        self.block_index = block_index
+
+
+class GroupTransfer(NamedTuple):
+    """One KV group's part of a transfer: its GPU blocks, and the chunks that
+    hold them in the offloaded medium. A transfer has one for each group that
+    takes part in it."""
+
+    # Index in OffloadingConfig.kv_group_configs.
+    group_idx: int
+    gpu_spec: GPULoadStoreSpec
+    offloaded_spec: LoadStoreSpec
 
 
 @dataclass(slots=True)
@@ -840,29 +856,20 @@ class CanonicalKVCaches:
 
 @dataclass(slots=True)
 class DevicePointers:
-    """Pre-resolved device pointers for a transfer.
+    """Pre-resolved device pointers for one KV group's part of a transfer.
 
     Flat arrays in canonical order:
-        for each group:
-            for each data_ref in group:
-                for each block in group:
-                    ptrs[i], sizes[i]
+        for each data_ref in group:
+            for each block in group:
+                ptrs[i], sizes[i]
     """
 
+    group_idx: int
     ptrs: np.ndarray  # uint64, device memory addresses
     sizes: np.ndarray  # uint64, byte sizes per copy op
-    group_block_counts: tuple[int, ...]  # device blocks per group
-    group_data_ref_counts: tuple[int, ...]  # data_refs per group
-    block_indices: tuple[int, ...]  # logical block offset per group
-
-
-class DevicePointerGroupInfo(NamedTuple):
-    group_idx: int
-    group_size: int
-    n_data_refs: int
-    skip: int
-    n_chunks: int
-    dev_ptr_offset: int
+    num_blocks: int  # device blocks
+    num_data_refs: int
+    block_index: int  # logical index of the first block
 
 
 @runtime_checkable
@@ -894,19 +901,20 @@ class OffloadingWorker(ABC):
 
     @abstractmethod
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self, job_id: int, groups: Sequence[tuple[DevicePointers, LoadStoreSpec]]
     ) -> bool:
-        """Async device -> offloaded medium."""
+        """Async device -> offloaded medium, with one source and destination
+        for each KV group that takes part."""
 
     @abstractmethod
     def submit_load(
         self,
         job_id: int,
-        src_spec: LoadStoreSpec,
-        device_ptrs: DevicePointers,
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
         expedited: bool = False,
     ) -> bool:
-        """Async offloaded medium -> device.
+        """Async offloaded medium -> device, with one destination and source
+        for each KV group that takes part.
 
         An expedited load is waited on within the step, so it should not queue
         behind regular loads. Submission itself must still not block.

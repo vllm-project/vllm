@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -22,10 +22,12 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    GroupTransfer,
     LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
     SupportsChunkSelection,
+    split_spec,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -185,16 +187,17 @@ def select_store_candidates(
 
 @dataclass(slots=True)
 class _StoreBucket:
+    # Per KV group, with the same order in both lists.
     chunks: list[list[tuple[int, OffloadKey]]]
+    spec_indices: list[list[int]]
     positions: dict[OffloadKey, int]
-    spec_indices: list[int]
 
     @classmethod
     def empty(cls, num_groups: int) -> "_StoreBucket":
         return cls(
             chunks=[[] for _ in range(num_groups)],
+            spec_indices=[[] for _ in range(num_groups)],
             positions={},
-            spec_indices=[],
         )
 
 
@@ -202,33 +205,30 @@ def _emit_store_job(
     config: SchedulerOffloadConfig,
     events_tracker: OffloadingEventsTracker,
     req_status: RequestOffloadState,
-    store_chunks: Sequence[Sequence[tuple[int, OffloadKey]]],
-    positions: Mapping[OffloadKey, int],
-    dst_spec: LoadStoreSpec,
+    bucket: _StoreBucket,
+    store_specs: Iterator[LoadStoreSpec],
     sink: StoreJobSink,
 ) -> None:
-    """Build the GPU spec and fencing lists for one job and add it to the sink."""
+    """Build the specs and fencing lists for one job and add it to the sink.
+
+    `store_specs` yields the destination of each group with chunks.
+    """
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
-    group_sizes: list[int] = []
-    block_indices: list[int] = []
-    src_block_ids: list[int] = []
+    groups: list[GroupTransfer] = []
     fenced_block_ids: list[int] = []
     deferred_fence_block_ids: list[int] = []
 
-    for group_config, group_state, chunks in zip(
-        config.kv_group_configs,
-        req_status.group_states,
-        store_chunks,
+    for config_group_idx, (group_config, group_state, chunks) in enumerate(
+        zip(config.kv_group_configs, req_status.group_states, bucket.chunks)
     ):
+        if not chunks:
+            continue
         fence_now = group_config.frees_running_blocks
         block_ids = group_state.block_ids
-        num_group_blocks = 0
-        start_gpu_block_idx: int | None = None
+        src_block_ids: list[int] = []
         for chunk_idx, offload_key in chunks:
             gpu_block_idx = chunk_idx * blocks_per_chunk
-            if start_gpu_block_idx is None:
-                start_gpu_block_idx = gpu_block_idx
             live_suffix_start = 0
             for i in range(blocks_per_chunk):
                 block_id = block_ids[gpu_block_idx + i]
@@ -237,7 +237,6 @@ def _emit_store_job(
                 # chunk. The null GPU block is zeroed and can be copied
                 # safely; it must not be fenced as a live allocation.
                 src_block_ids.append(block_id)
-                num_group_blocks += 1
                 if block_id == 0:
                     live_suffix_start = i + 1
                     continue
@@ -249,18 +248,13 @@ def _emit_store_job(
                 req, group_config, chunk_idx, offload_key, live_suffix_start
             )
 
-        group_sizes.append(num_group_blocks)
-        block_indices.append(start_gpu_block_idx or 0)
+        gpu_spec = GPULoadStoreSpec(src_block_ids, chunks[0][0] * blocks_per_chunk)
+        groups.append(GroupTransfer(config_group_idx, gpu_spec, next(store_specs)))
 
     sink.add_job(
         req.request_id,
-        positions,
-        GPULoadStoreSpec(
-            src_block_ids,
-            group_sizes=group_sizes,
-            block_indices=block_indices,
-        ),
-        dst_spec,
+        bucket.positions,
+        groups,
         fenced_block_ids=fenced_block_ids or None,
         deferred_fence_block_ids=deferred_fence_block_ids or None,
     )
@@ -278,7 +272,7 @@ def add_store_job(
     *,
     write_candidate_block_ids: AbstractSet[int] = frozenset(),
 ) -> None:
-    """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
+    """Build the specs and fencing lists for accepted keys and add job(s).
 
     When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
     implements `SupportsChunkSelection`, accepted chunks whose source GPU
@@ -315,34 +309,18 @@ def add_store_job(
             ):
                 bucket = urgent
         bucket.chunks[group_idx].append((chunk_idx, key))
+        bucket.spec_indices[group_idx].append(spec_idx)
         bucket.positions[key] = pos
-        bucket.spec_indices.append(spec_idx)
 
-    if urgent is not None and urgent.positions and bg.positions:
-        store_spec = store_output.store_spec
-        assert isinstance(store_spec, SupportsChunkSelection)
-        for bucket in (urgent, bg):
-            _emit_store_job(
-                config,
-                events_tracker,
-                req_status,
-                bucket.chunks,
-                bucket.positions,
-                store_spec.select_chunks(bucket.spec_indices),
-                sink,
-            )
-        return
-
-    only = urgent if urgent is not None and urgent.positions else bg
-    _emit_store_job(
-        config,
-        events_tracker,
-        req_status,
-        only.chunks,
-        only.positions,
-        store_output.store_spec,
-        sink,
+    buckets = [bucket for bucket in (urgent, bg) if bucket and bucket.positions]
+    store_specs = iter(
+        split_spec(
+            store_output.store_spec,
+            [part for bucket in buckets for part in bucket.spec_indices if part],
+        )
     )
+    for bucket in buckets:
+        _emit_store_job(config, events_tracker, req_status, bucket, store_specs, sink)
 
 
 def store_boundaries(

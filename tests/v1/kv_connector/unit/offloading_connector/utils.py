@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
@@ -77,6 +78,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -172,10 +174,16 @@ class MockLoadStoreSpec(LoadStoreSpec):
         return repr(self.offload_keys)
 
 
+class MockTransfer(NamedTuple):
+    is_store: bool
+    # The GPU spec and the offloaded spec of each KV group.
+    groups: list[tuple[GPULoadStoreSpec, LoadStoreSpec]]
+
+
 class MockOffloadingWorker(OffloadingWorker):
     def __init__(self, gpu_spec_map: dict[int, "GPULoadStoreSpec"]):
         self._gpu_spec_map = gpu_spec_map
-        self.transfer_specs: dict[int, tuple[LoadStoreSpec, LoadStoreSpec]] = {}
+        self.transfers: dict[int, MockTransfer] = {}
         self.completed_transfers: list[TransferResult] = []
         self.waiting_jobs: set[int] = set()
         # When set, loads submitted from now on complete as failed.
@@ -189,24 +197,34 @@ class MockOffloadingWorker(OffloadingWorker):
         self.completed_transfers = []
         return finished
 
-    def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
-    ) -> bool:
-        gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
-        self.transfer_specs[job_id] = (gpu_spec, dst_spec)
+    def _add_transfer(
+        self,
+        job_id: int,
+        is_store: bool,
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
+    ) -> None:
+        self.transfers[job_id] = MockTransfer(
+            is_store,
+            [
+                (self._gpu_spec_map.pop(id(device_ptrs)), spec)
+                for device_ptrs, spec in groups
+            ],
+        )
         self.waiting_jobs.add(job_id)
+
+    def submit_store(
+        self, job_id: int, groups: Sequence[tuple[DevicePointers, LoadStoreSpec]]
+    ) -> bool:
+        self._add_transfer(job_id, True, groups)
         return True
 
     def submit_load(
         self,
         job_id: int,
-        src_spec: LoadStoreSpec,
-        device_ptrs: DevicePointers,
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
         expedited: bool = False,
     ) -> bool:
-        gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
-        self.transfer_specs[job_id] = (src_spec, gpu_spec)
-        self.waiting_jobs.add(job_id)
+        self._add_transfer(job_id, False, groups)
         if self.fail_loads:
             self._failing_jobs.add(job_id)
         return True
@@ -284,9 +302,9 @@ class MockOffloadingSpec(OffloadingSpec):
         from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers as _orig
 
         def _tracking_resolve(
-            device_spec: GPULoadStoreSpec, kv_caches: CanonicalKVCaches
+            group_idx: int, device_spec: GPULoadStoreSpec, kv_caches: CanonicalKVCaches
         ) -> DevicePointers:
-            result = _orig(device_spec, kv_caches)
+            result = _orig(group_idx, device_spec, kv_caches)
             self._gpu_spec_map[id(result)] = device_spec
             return result
 
@@ -301,20 +319,47 @@ class MockOffloadingSpec(OffloadingSpec):
     def complete_transfers(self):
         self.handler.complete_jobs(self.handler.waiting_jobs.copy())
 
-    def get_completed_transfers(self) -> list[tuple[LoadStoreSpec, LoadStoreSpec]]:
-        specs = [
-            self.handler.transfer_specs[job_id]
-            for job_id in self.handler.completed_jobs
+    def get_completed_transfers(self) -> list[MockTransfer]:
+        transfers = [
+            self.handler.transfers[job_id] for job_id in self.handler.completed_jobs
         ]
         self.handler.completed_jobs.clear()
-        return specs
+        return transfers
 
-    def get_flushed_transfers(self) -> list[tuple[LoadStoreSpec, LoadStoreSpec]]:
-        specs = [
-            self.handler.transfer_specs[job_id] for job_id in self.handler.flushed_jobs
+    def get_flushed_transfers(self) -> list[MockTransfer]:
+        transfers = [
+            self.handler.transfers[job_id] for job_id in self.handler.flushed_jobs
         ]
         self.handler.flushed_jobs.clear()
-        return specs
+        return transfers
+
+
+def gpu_block_ids(job: TransferJob) -> list[int]:
+    """The GPU blocks of a job, over all its KV groups."""
+    return [int(b) for group in job.groups for b in group.gpu_spec.block_ids]
+
+
+def gpu_block_counts(job: TransferJob) -> dict[int, int]:
+    """The number of GPU blocks of each KV group in a job."""
+    return {group.group_idx: len(group.gpu_spec.block_ids) for group in job.groups}
+
+
+def gpu_block_indices(job: TransferJob) -> dict[int, int]:
+    """The index of the first GPU block of each KV group in a job."""
+    return {group.group_idx: group.gpu_spec.block_index for group in job.groups}
+
+
+def offloaded_chunks(job: TransferJob) -> list[Any]:
+    """The chunks or keys of a job in the offloaded medium, over all KV groups."""
+    chunks: list[Any] = []
+    for group in job.groups:
+        spec = group.offloaded_spec
+        if isinstance(spec, MockLoadStoreSpec):
+            chunks.extend(spec.offload_keys)
+        else:
+            assert isinstance(spec, CPULoadStoreSpec)
+            chunks.extend(spec.chunk_ids.tolist())
+    return chunks
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,73 +602,29 @@ class RequestRunner:
         self.scheduler.add_request(req)
 
     def _parse_transfers(self):
-        for src_spec, dst_spec in self.offloading_spec.get_flushed_transfers():
-            if isinstance(src_spec, GPULoadStoreSpec):
-                # store flush
-                for block_id in src_spec.block_ids:
-                    self.flushed_gpu_blocks.add(self.gpu_blocks[block_id.item()])
-            else:
-                # load flush
-                assert isinstance(dst_spec, GPULoadStoreSpec)
-                for block_id in dst_spec.block_ids:
+        for transfer in self.offloading_spec.get_flushed_transfers():
+            for gpu_spec, _ in transfer.groups:
+                for block_id in gpu_spec.block_ids:
                     self.flushed_gpu_blocks.add(self.gpu_blocks[block_id.item()])
 
         blocks_per_chunk = self.blocks_per_chunk
 
-        for src_spec, dst_spec in self.offloading_spec.get_completed_transfers():
-            if isinstance(src_spec, GPULoadStoreSpec):
-                store = True
-                gpu_spec = src_spec
-                offload_spec = dst_spec
-            else:
-                store = False
-                assert isinstance(dst_spec, GPULoadStoreSpec)
-                gpu_spec = dst_spec
-                offload_spec = src_spec
-
-            assert isinstance(offload_spec, MockLoadStoreSpec)
-            assert isinstance(gpu_spec, GPULoadStoreSpec)
-            assert len(gpu_spec.group_sizes) == self.num_kv_groups
-
+        for store, groups in self.offloading_spec.get_completed_transfers():
             gpu_blocks: list[GPUBlock] = []
-            for block_id in gpu_spec.block_ids:
-                gpu_blocks.append(self.gpu_blocks[block_id.item()])
-
             # list of (offload_key, sub_block_offset)
             offload_addresses: list[Any] = []
-            for offload_key in offload_spec.offload_keys:
-                for sub_block_idx in range(blocks_per_chunk):
-                    offload_addresses.append((offload_key, sub_block_idx))
-
-            assert gpu_spec.block_indices is not None
-            assert len(gpu_spec.block_indices) == self.num_kv_groups
-
-            gpu_block_offset = 0
-            offload_address_offset = 0
-            for group_size, logical_offset in zip(
-                gpu_spec.group_sizes, gpu_spec.block_indices
-            ):
-                gpu_block_end_offset = gpu_block_offset + group_size
-                assert gpu_block_end_offset <= len(gpu_blocks)
-
-                offload_addresses_to_skip = logical_offset % blocks_per_chunk
-                offload_addresses_end_offset = (
-                    offload_address_offset + offload_addresses_to_skip + group_size
+            for gpu_spec, offload_spec in groups:
+                assert isinstance(offload_spec, MockLoadStoreSpec)
+                gpu_blocks.extend(
+                    self.gpu_blocks[block_id.item()] for block_id in gpu_spec.block_ids
                 )
-                assert offload_addresses_end_offset <= len(offload_addresses)
-
-                offload_addresses = (
-                    offload_addresses[:offload_address_offset]
-                    + offload_addresses[
-                        offload_address_offset + offload_addresses_to_skip :
-                    ]
-                )
-
-                gpu_block_offset += group_size
-                offload_address_offset += group_size
-
-            assert gpu_block_offset == len(gpu_blocks)
-            assert offload_address_offset == len(offload_addresses)
+                group_addresses = [
+                    (offload_key, sub_block_idx)
+                    for offload_key in offload_spec.offload_keys
+                    for sub_block_idx in range(blocks_per_chunk)
+                ][gpu_spec.block_index % blocks_per_chunk :]
+                assert len(group_addresses) == len(gpu_spec.block_ids)
+                offload_addresses.extend(group_addresses)
 
             transfer_summary = TransferSummary(gpu_blocks, offload_addresses)
             if store:

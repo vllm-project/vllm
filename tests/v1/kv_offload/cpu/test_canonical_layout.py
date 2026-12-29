@@ -76,12 +76,10 @@ def _whole_page_mapping() -> CanonicalPageMapping:
 
 def _transfer(handler, kv_caches, num_blocks: int) -> None:
     block_ids = list(range(num_blocks))
-    gpu_spec = GPULoadStoreSpec(
-        block_ids, group_sizes=(num_blocks,), block_indices=(0,)
-    )
+    gpu_spec = GPULoadStoreSpec(block_ids, block_index=0)
     cpu_spec = CPULoadStoreSpec(block_ids)
-    device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
-    assert handler.transfer_async(0, device_ptrs, cpu_spec)
+    device_ptrs = resolve_device_pointers(0, gpu_spec, kv_caches)
+    assert handler.transfer_async(0, [(device_ptrs, cpu_spec)])
     deadline = time.time() + 30
     while time.time() < deadline:
         if handler.get_finished():

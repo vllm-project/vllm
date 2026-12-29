@@ -9,7 +9,7 @@ the endpoint's runtime, the endpoint owns pinned host allocation, and
 """
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -33,7 +33,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyStream,
 )
 from vllm.v1.kv_offload.cpu.rows import TensorRows
-from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
+from vllm.v1.kv_offload.pointer_utils import chunk_layout
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
@@ -199,30 +199,26 @@ class CopyPlanner:
         num_scratch_blocks = cpu_rows[0].num_rows if canonical_layout else 0
         self._scratch_bases_cpu = np.empty(num_scratch_blocks, dtype=np.uint64)
 
-    def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
+    def _estimate_max_copy_ops(self, groups: Iterable[DevicePointers]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
 
         Exact for the direct layout. The canonical path may fill fewer:
         writer rotation later drops the blocks this rank does not write."""
         num_copy_ops = 0
-        for g_idx, (group_size, layer_refs) in enumerate(
-            zip(group_sizes, self.layer_refs_per_group)
-        ):
+        for group in groups:
             if self._canonical_copy_plans is None:
-                num_copy_ops += group_size * len(layer_refs)
+                num_copy_ops += group.num_blocks * group.num_data_refs
             else:
-                num_copy_ops += group_size * sum(
-                    plan.num_frags for plan in self._canonical_copy_plans[g_idx]
+                num_copy_ops += group.num_blocks * sum(
+                    plan.num_frags
+                    for plan in self._canonical_copy_plans[group.group_idx]
                 )
         return num_copy_ops
 
     def _fill_direct_ops(
         self,
-        g_idx: int,
         device_ptrs: DevicePointers,
-        dev_ptr_offset: int,
         cpu_block_ids: np.ndarray,
-        group_size: int,
         cpu_skip_count: int,
         all_src: np.ndarray,
         all_dst: np.ndarray,
@@ -234,11 +230,12 @@ class CopyPlanner:
 
         Returns (op_idx past the filled descriptors, bytes added)."""
         num_bytes = 0
-        for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
+        group_size = device_ptrs.num_blocks
+        for d, data_ref in enumerate(self.layer_refs_per_group[device_ptrs.group_idx]):
             t_idx = data_ref.tensor_idx
             end_idx = op_idx + group_size
 
-            ptr_start = dev_ptr_offset + d * group_size
+            ptr_start = d * group_size
             dev_ptrs = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
             dev_out, cpu_out = (
                 (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
@@ -258,11 +255,8 @@ class CopyPlanner:
 
     def _fill_canonical_ops(
         self,
-        g_idx: int,
         device_ptrs: DevicePointers,
-        dev_ptr_offset: int,
         cpu_block_ids: np.ndarray,
-        group_size: int,
         cpu_skip_count: int,
         all_src: np.ndarray,
         all_dst: np.ndarray,
@@ -275,6 +269,8 @@ class CopyPlanner:
 
         Returns (op_idx past the filled descriptors, bytes added)."""
         assert self._canonical_copy_plans is not None
+        g_idx = device_ptrs.group_idx
+        group_size = device_ptrs.num_blocks
         if group_size > len(self._scratch_bases_cpu):
             self._scratch_bases_cpu = np.empty(group_size, dtype=np.uint64)
 
@@ -290,7 +286,7 @@ class CopyPlanner:
             t_idx = data_ref.tensor_idx
 
             # 1. Base byte pointer of every block on each side
-            ptr_start = dev_ptr_offset + d * group_size
+            ptr_start = d * group_size
             dev_bases = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
             cpu_bases = self._scratch_bases_cpu[:group_size]
             compute_sub_block_ptrs(
@@ -367,8 +363,7 @@ class CopyPlanner:
 
     def _fill_ops(
         self,
-        device_ptrs: DevicePointers,
-        cpu_spec: BlockIDsLoadStoreSpec,
+        groups: Iterable[tuple[DevicePointers, LoadStoreSpec]],
         all_src: np.ndarray,
         all_dst: np.ndarray,
         all_sizes: np.ndarray,
@@ -376,33 +371,24 @@ class CopyPlanner:
         """Fill the copy descriptors of one transfer.
 
         Returns (number of descriptors filled, bytes they copy)."""
-        cpu_blocks = cpu_spec.block_ids
-        assert cpu_blocks.ndim == 1
-        num_cpu_blocks = len(cpu_blocks)
-
-        cpu_offset = 0
         op_idx = 0
         num_transfer_bytes = 0
-        for g in iter_pointer_groups(device_ptrs, self.blocks_per_chunk):
-            cpu_end_offset = cpu_offset + g.n_chunks
-            assert cpu_end_offset <= num_cpu_blocks
+        for device_ptrs, cpu_spec in groups:
+            assert isinstance(cpu_spec, BlockIDsLoadStoreSpec)
+            skip, num_chunks = chunk_layout(device_ptrs, self.blocks_per_chunk)
+            assert cpu_spec.block_ids.shape == (num_chunks,)
 
             op_idx, group_bytes = self._fill_group_ops(
-                g.group_idx,
-                device_ptrs=device_ptrs,
-                dev_ptr_offset=g.dev_ptr_offset,
-                cpu_block_ids=cpu_blocks[cpu_offset:cpu_end_offset],
-                group_size=g.group_size,
-                cpu_skip_count=g.skip,
+                device_ptrs,
+                cpu_block_ids=cpu_spec.block_ids,
+                cpu_skip_count=skip,
                 all_src=all_src,
                 all_dst=all_dst,
                 all_sizes=all_sizes,
                 op_idx=op_idx,
             )
             num_transfer_bytes += group_bytes
-            cpu_offset = cpu_end_offset
 
-        assert cpu_offset == num_cpu_blocks
         assert op_idx <= len(all_sizes)
         return op_idx, num_transfer_bytes
 
@@ -474,13 +460,14 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def transfer_async(
         self,
         job_id: int,
-        device_ptrs: DevicePointers,
-        cpu_spec: BlockIDsLoadStoreSpec,
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
     ) -> bool:
         if self._fatal is not None:
             return False
 
-        num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
+        num_copy_ops = self._estimate_max_copy_ops(
+            device_ptrs for device_ptrs, _ in groups
+        )
 
         # reuse a pooled batch, growing it if this transfer needs more room
         batch = self._buffer_pool.pop() if self._buffer_pool else None
@@ -488,7 +475,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             batch = self._engine.new_batch(num_copy_ops)
 
         op_idx, num_transfer_bytes = self._fill_ops(
-            device_ptrs, cpu_spec, batch.src_ptrs, batch.dst_ptrs, batch.sizes
+            groups, batch.src_ptrs, batch.dst_ptrs, batch.sizes
         )
         # Writer rotation may skip non-writer blocks, leaving op_idx below
         # the sized upper bound
@@ -752,23 +739,20 @@ class CPUOffloadingWorker(OffloadingWorker):
         return self._endpoint.is_ready()
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self, job_id: int, groups: Sequence[tuple[DevicePointers, LoadStoreSpec]]
     ) -> bool:
         """Async device -> CPU."""
-        assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
-        return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+        return self._store_handler.transfer_async(job_id, groups)
 
     def submit_load(
         self,
         job_id: int,
-        src_spec: LoadStoreSpec,
-        device_ptrs: DevicePointers,
+        groups: Sequence[tuple[DevicePointers, LoadStoreSpec]],
         expedited: bool = False,
     ) -> bool:
         """Async CPU -> device."""
-        assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        return handler.transfer_async(job_id, groups)
 
     def get_finished(self) -> list[TransferResult]:
         return (

@@ -7,8 +7,12 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockLoadStoreSpec,
     RequestRunner,
     generate_store_output,
+    gpu_block_counts,
+    gpu_block_ids,
+    gpu_block_indices,
     make_kv_cache_group,
     mamba_layer,
+    offloaded_chunks,
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import (
@@ -20,6 +24,7 @@ from vllm.config import SpeculativeConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
@@ -27,7 +32,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
     OffloadKey,
@@ -345,8 +349,7 @@ def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv():
     meta = output.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
     (job,) = meta.store_jobs.values()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert len(job.src_spec.block_ids) == 1
+    assert len(gpu_block_ids(job)) == 1
 
 
 def _hybrid_swa_full_groups(block_size: int = 4):
@@ -443,27 +446,20 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     (bg_id,) = set(meta.store_jobs) - {flushed_id}
     flushed_job = meta.store_jobs[flushed_id]
     bg_job = meta.store_jobs[bg_id]
-    assert isinstance(flushed_job.src_spec, GPULoadStoreSpec)
-    assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
     # Together both jobs spill both active SWA window blocks and all 5 Full
     # blocks, while only the same-step reused SWA block is flushed immediately.
-    flushed_swa = flushed_job.src_spec.block_ids[
-        : flushed_job.src_spec.group_sizes[0]
-    ].tolist()
-    bg_swa = bg_job.src_spec.block_ids[: bg_job.src_spec.group_sizes[0]].tolist()
     window = set(req2_swa_window_blocks)
-    assert set(flushed_swa) == window & reallocated_same_step
-    assert set(bg_swa) == window - reallocated_same_step
-    assert flushed_job.src_spec.group_sizes[1] == 0
-    assert bg_job.src_spec.group_sizes[1] == 5
+    assert gpu_block_counts(flushed_job).keys() == {0}
+    assert set(gpu_block_ids(flushed_job)) == window & reallocated_same_step
+    assert gpu_block_counts(bg_job)[1] == 5
+    assert set(gpu_block_ids(bg_job)[:-5]) == window - reallocated_same_step
 
     # Complete both transfers and verify resumed req2 reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.
-    assert isinstance(flushed_job.dst_spec, MockLoadStoreSpec)
-    assert isinstance(bg_job.dst_spec, MockLoadStoreSpec)
-    keys_stored: list[OffloadKey] = (
-        flushed_job.dst_spec.offload_keys + bg_job.dst_spec.offload_keys
-    )
+    keys_stored: list[OffloadKey] = [
+        *offloaded_chunks(flushed_job),
+        *offloaded_chunks(bg_job),
+    ]
     req2_ctx = runner.connector_scheduler._req_status[req2_id].make_req_context()
     runner.scheduler.update_from_output(
         output,
@@ -484,8 +480,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     resume_meta = resume_out.kv_connector_metadata
     assert isinstance(resume_meta, OffloadingConnectorMetadata)
     (load_job,) = resume_meta.load_jobs.values()
-    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
-    assert load_job.dst_spec.group_sizes == [2, 5]
+    assert gpu_block_counts(load_job) == {0: 2, 1: 5}
 
 
 def _mamba_groups(block_size):
@@ -648,10 +643,9 @@ def test_preemption_swa_null_block_filtering(
     assert isinstance(meta, OffloadingConnectorMetadata)
     ((job_id, job),) = meta.store_jobs.items()
     assert job_id not in (meta.jobs_to_flush or ())
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.group_sizes == [3, 3 if expect_hit else 0]
+    assert gpu_block_counts(job) == ({0: 3, 1: 3} if expect_hit else {0: 3})
     expected_swa = [0, *swa[1:]] if expect_hit else []
-    assert job.src_spec.block_ids.tolist() == full + expected_swa
+    assert gpu_block_ids(job) == full + expected_swa
     fenced = runner.connector_scheduler._job_statuses[job_id].fenced_block_ids
     assert fenced is not None
     assert 0 not in fenced
@@ -672,9 +666,8 @@ def test_preemption_swa_null_block_filtering(
     loads = peer.kv_connector_metadata.load_jobs
     if expect_hit:
         (load,) = loads.values()
-        assert isinstance(load.dst_spec, GPULoadStoreSpec)
-        assert load.dst_spec.group_sizes == [3, 2]
-        assert load.dst_spec.block_indices == [0, 1]
+        assert gpu_block_counts(load) == {0: 3, 1: 2}
+        assert gpu_block_indices(load) == {0: 0, 1: 1}
     else:
         assert not loads
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
@@ -771,12 +764,8 @@ def test_preemption_fences_background_store_on_reuse(
     (bg_id,) = set(meta2.store_jobs) - {urgent_id}
     urgent_job = meta2.store_jobs[urgent_id]
     bg_job = meta2.store_jobs[bg_id]
-    assert isinstance(urgent_job.src_spec, GPULoadStoreSpec)
-    assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
-    assert isinstance(urgent_job.dst_spec, CPULoadStoreSpec)
-    assert isinstance(bg_job.dst_spec, CPULoadStoreSpec)
-    assert urgent_job.src_spec.block_ids.tolist() == [req1_blocks[3]]
-    assert bg_job.src_spec.block_ids.tolist() == req1_blocks[:3]
+    assert gpu_block_ids(urgent_job) == [req1_blocks[3]]
+    assert gpu_block_ids(bg_job) == req1_blocks[:3]
     bg_blocks = set(req1_blocks[:3])
 
     # Complete only urgent_id; keep bg_id in flight until a step reuses bg_blocks.
@@ -822,9 +811,8 @@ def test_preemption_fences_background_store_on_reuse(
     resume_meta = resume_out.kv_connector_metadata
     assert isinstance(resume_meta, OffloadingConnectorMetadata)
     (load_job,) = resume_meta.load_jobs.values()
-    assert isinstance(load_job.src_spec, CPULoadStoreSpec)
-    assert load_job.src_spec.chunk_ids.tolist() == (
-        bg_job.dst_spec.chunk_ids.tolist() + urgent_job.dst_spec.chunk_ids.tolist()
+    assert offloaded_chunks(load_job) == (
+        offloaded_chunks(bg_job) + offloaded_chunks(urgent_job)
     )
 
 
@@ -840,8 +828,7 @@ def test_preemption_partial_capacity_keeps_earliest_prefix(request_runner):
     assert isinstance(meta2, OffloadingConnectorMetadata)
     ((job_id, job),) = meta2.store_jobs.items()
     assert job_id not in (meta2.jobs_to_flush or ())
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == req1_blocks[:2]
+    assert gpu_block_ids(job) == req1_blocks[:2]
 
     _complete_step(sched, out2, token_id=11, completed_jobs={job_id: 1})
     sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
@@ -850,8 +837,7 @@ def test_preemption_partial_capacity_keeps_earliest_prefix(request_runner):
     resume_meta = resume_out.kv_connector_metadata
     assert isinstance(resume_meta, OffloadingConnectorMetadata)
     (load_job,) = resume_meta.load_jobs.values()
-    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
-    assert len(load_job.dst_spec.block_ids) == 2
+    assert len(gpu_block_ids(load_job)) == 2
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
 
@@ -945,8 +931,7 @@ def test_preemption_hybrid_swa_evicts_obsolete_window_chunks(request_runner):
     resume_meta = resume_out.kv_connector_metadata
     assert isinstance(resume_meta, OffloadingConnectorMetadata)
     (load_job,) = resume_meta.load_jobs.values()
-    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
-    assert load_job.dst_spec.group_sizes == [2, 6]
+    assert gpu_block_counts(load_job) == {0: 2, 1: 6}
 
 
 def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):
@@ -960,12 +945,8 @@ def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):
     assert isinstance(meta2, OffloadingConnectorMetadata)
     (urgent_id,) = meta2.jobs_to_flush or ()
     (bg_id,) = set(meta2.store_jobs) - {urgent_id}
-    urgent_src = meta2.store_jobs[urgent_id].src_spec
-    bg_src = meta2.store_jobs[bg_id].src_spec
-    assert isinstance(urgent_src, GPULoadStoreSpec)
-    assert isinstance(bg_src, GPULoadStoreSpec)
-    assert urgent_src.block_ids.tolist() == req1_blocks[2:4]
-    assert bg_src.block_ids.tolist() == req1_blocks[0:2]
+    assert gpu_block_ids(meta2.store_jobs[urgent_id]) == req1_blocks[2:4]
+    assert gpu_block_ids(meta2.store_jobs[bg_id]) == req1_blocks[0:2]
 
 
 def test_preemption_split_interleaved_chunks(request_runner):
@@ -992,15 +973,10 @@ def test_preemption_split_interleaved_chunks(request_runner):
     emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[int]]] = []
 
     class _RecordingSink:
-        def add_job(self, req_id, positions, src_spec, dst_spec, **_):
-            assert isinstance(src_spec, GPULoadStoreSpec)
-            assert isinstance(dst_spec, CPULoadStoreSpec)
+        def add_job(self, req_id, positions, groups, **_):
+            job = TransferJob(req_id, groups)
             emitted.append(
-                (
-                    list(positions.items()),
-                    src_spec.block_ids.tolist(),
-                    dst_spec.chunk_ids.tolist(),
-                )
+                (list(positions.items()), gpu_block_ids(job), offloaded_chunks(job))
             )
 
     # Offered [k0..k4] with k0 already resident -> accepted [k1..k4] at CPU
@@ -1057,7 +1033,7 @@ def test_preemption_split_partial_failure_cleans_up_fences(request_runner):
 def test_preemption_unsupported_split_falls_back_to_whole_job(
     request_runner,
 ):
-    """When dst_spec does not implement SupportsChunkSelection, one whole job
+    """When store_spec does not implement SupportsChunkSelection, one whole job
     is emitted and fenced on conflict."""
 
     class _OpaqueSpecCPUManager(CPUOffloadingManager):
@@ -1072,8 +1048,7 @@ def test_preemption_unsupported_split_falls_back_to_whole_job(
     assert isinstance(meta_fb, OffloadingConnectorMetadata)
     ((fb_id, fb_job),) = meta_fb.store_jobs.items()
     assert meta_fb.jobs_to_flush == {fb_id}
-    assert isinstance(fb_job.src_spec, GPULoadStoreSpec)
-    assert fb_job.src_spec.block_ids.tolist() == req1_blocks
+    assert gpu_block_ids(fb_job) == req1_blocks
 
 
 def test_preemption_abort_in_flight_cleans_up_fences(request_runner):

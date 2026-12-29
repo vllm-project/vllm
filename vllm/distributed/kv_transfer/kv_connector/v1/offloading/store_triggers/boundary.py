@@ -17,7 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
 )
 from vllm.utils.math_utils import round_down
-from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.base import GPULoadStoreSpec, GroupTransfer
 from vllm.v1.request import RequestStatus
 
 
@@ -110,7 +110,6 @@ def build_aligned_boundary_store_jobs(
     finished_source: bool = False,
 ) -> None:
     """Build store jobs for recurrent states at aligned token boundaries."""
-    num_groups = len(config.kv_group_configs)
     config_group_idx_by_group = {
         group.group_idx: config_group_idx
         for config_group_idx, group in enumerate(config.kv_group_configs)
@@ -146,21 +145,13 @@ def build_aligned_boundary_store_jobs(
             if not store_output.keys_to_store:
                 continue
 
-            group_sizes = [0] * num_groups
-            group_sizes[config_group_idx] = 1
-            block_indices = [0] * num_groups
-            block_indices[config_group_idx] = (
-                boundary // group_config.tokens_per_block - 1
+            gpu_spec = GPULoadStoreSpec(
+                [block_id], boundary // group_config.tokens_per_block - 1
             )
             sink.add_job(
                 req_id,
                 {key: boundary},
-                GPULoadStoreSpec(
-                    [block_id],
-                    group_sizes=group_sizes,
-                    block_indices=block_indices,
-                ),
-                store_output.store_spec,
+                [GroupTransfer(config_group_idx, gpu_spec, store_output.store_spec)],
                 # A finished source already has its bytes and may be reused
                 # this step. A handoff can be produced by this step's CoW.
                 fenced_block_ids=None if finished_source else [block_id],

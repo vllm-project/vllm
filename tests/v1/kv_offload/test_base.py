@@ -12,6 +12,7 @@ import pytest
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     CompletedTransfer,
+    LoadStoreSpec,
     Locality,
     LookupResult,
     Medium,
@@ -26,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
     TierMatcher,
     make_offload_key,
+    split_spec,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
@@ -149,3 +151,18 @@ def test_prepare_store_output_round_trips_through_vllm_msgpack(
         output.evicted_keys,
         output.keys_to_retry,
     )
+
+
+def test_split_spec_selects_the_chunks_of_each_part():
+    spec = CPULoadStoreSpec([5, 6, 7])
+    first, second = split_spec(spec, [[0, 2], [1]])
+    assert isinstance(first, CPULoadStoreSpec) and first.chunk_ids.tolist() == [5, 7]
+    assert isinstance(second, CPULoadStoreSpec) and second.chunk_ids.tolist() == [6]
+
+
+def test_split_spec_needs_chunk_selection_only_for_several_parts():
+    spec = LoadStoreSpec()
+    assert split_spec(spec, []) == []
+    assert split_spec(spec, [[0, 1]]) == [spec]
+    with pytest.raises(TypeError, match="select_chunks"):
+        split_spec(spec, [[0], [1]])

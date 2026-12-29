@@ -66,9 +66,9 @@ def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
 
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
     worker = RecordingFSWorker(blocks_per_file=2)
-    ptrs = _make_device_ptrs(2, 2, 8192, (0,))
+    ptrs = _make_device_ptrs(2, 2, 8192, 0)
     ptrs.sizes[2:] = 4096
-    worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
+    worker.submit_store(1, [(ptrs, FSLoadStoreSpec(_keys(1)))])
 
     [(_, ops)] = worker.recorded
     assert [op.file_offset for op in ops] == [0, 8192, 16384, 20480]
@@ -78,23 +78,24 @@ def _make_device_ptrs(
     n_blocks: int,
     n_data_refs: int,
     block_size: int,
-    block_indices: tuple[int, ...],
+    block_index: int,
 ) -> DevicePointers:
     """Build a single-group DevicePointers with sequential fake pointers."""
     n_ops = n_blocks * n_data_refs
     ptrs = np.arange(1000, 1000 + n_ops, dtype=np.uint64) * block_size
     sizes = np.full(n_ops, block_size, dtype=np.uint64)
     return DevicePointers(
+        group_idx=0,
         ptrs=ptrs,
         sizes=sizes,
-        group_block_counts=(n_blocks,),
-        group_data_ref_counts=(n_data_refs,),
-        block_indices=block_indices,
+        num_blocks=n_blocks,
+        num_data_refs=n_data_refs,
+        block_index=block_index,
     )
 
 
 def test_offset_within_single_file(monkeypatch):
-    """blocks_per_file=3, block_indices=(1,), 2 blocks → 1 file at positions 1,2."""
+    """blocks_per_file=3, block_index=1, 2 blocks → 1 file at positions 1,2."""
     import torch
 
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
@@ -102,11 +103,12 @@ def test_offset_within_single_file(monkeypatch):
     worker = RecordingFSWorker(blocks_per_file=3)
     block_size = 64
     device_ptrs = _make_device_ptrs(
-        n_blocks=2, n_data_refs=1, block_size=block_size, block_indices=(1,)
+        n_blocks=2, n_data_refs=1, block_size=block_size, block_index=1
     )
     keys = _keys(1)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    groups = [(device_ptrs, FSLoadStoreSpec(keys))]
+    completions, total_bytes = worker._submit_io(groups, is_store=True)
     for c in completions:
         c.result()
 
@@ -119,7 +121,7 @@ def test_offset_within_single_file(monkeypatch):
 
 
 def test_offset_spanning_two_files(monkeypatch):
-    """blocks_per_file=3, block_indices=(2,), 3 blocks → 2 files.
+    """blocks_per_file=3, block_index=2, 3 blocks → 2 files.
 
     First file: 1 block at position 2.
     Second file: 2 blocks at positions 0,1.
@@ -131,11 +133,12 @@ def test_offset_spanning_two_files(monkeypatch):
     worker = RecordingFSWorker(blocks_per_file=3)
     block_size = 64
     device_ptrs = _make_device_ptrs(
-        n_blocks=3, n_data_refs=1, block_size=block_size, block_indices=(2,)
+        n_blocks=3, n_data_refs=1, block_size=block_size, block_index=2
     )
     keys = _keys(2)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    groups = [(device_ptrs, FSLoadStoreSpec(keys))]
+    completions, total_bytes = worker._submit_io(groups, is_store=True)
     for c in completions:
         c.result()
 
@@ -151,6 +154,30 @@ def test_offset_spanning_two_files(monkeypatch):
     assert len(ops1) == 2
     assert ops1[0].file_offset == 0 * block_size
     assert ops1[1].file_offset == 1 * block_size
+
+
+def test_groups_write_to_their_own_files(monkeypatch):
+    """Each KV group has its own keys, block size and position in its first file."""
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+
+    worker = RecordingFSWorker(blocks_per_file=2)
+    keys = _keys(3)
+    groups = [
+        (_make_device_ptrs(4, 1, 64, 0), FSLoadStoreSpec(keys[:2])),
+        (_make_device_ptrs(1, 1, 32, 1), FSLoadStoreSpec(keys[2:])),
+    ]
+    _, total_bytes = worker._submit_io(groups, is_store=True)
+
+    assert total_bytes == 4 * 64 + 32
+    paths, ops = zip(*worker.recorded)
+    assert list(paths) == [worker._file_mapper.get_file_name(key) for key in keys]
+    assert [[op.file_offset for op in file_ops] for file_ops in ops] == [
+        [0, 64],
+        [0, 64],
+        [32],
+    ]
 
 
 _OP = FileOp(device_ptr=0, size_bytes=4, file_offset=4)
@@ -320,16 +347,16 @@ def test_wait_drains_remaining_completions_before_raising(
     if separate_job:
         worker = _ScriptedFSWorker([[failed], [pending]])
         worker.submit_load(
-            1, FSLoadStoreSpec(_keys(1)), _make_device_ptrs(1, 1, 64, (0,))
+            1, [(_make_device_ptrs(1, 1, 64, 0), FSLoadStoreSpec(_keys(1)))]
         )
         worker.submit_load(
-            2, FSLoadStoreSpec(_keys(1)), _make_device_ptrs(1, 1, 64, (0,))
+            2, [(_make_device_ptrs(1, 1, 64, 0), FSLoadStoreSpec(_keys(1)))]
         )
         job_ids = {1, 2}
     else:
         worker = _ScriptedFSWorker([[failed, pending]])
         worker.submit_load(
-            1, FSLoadStoreSpec(_keys(2)), _make_device_ptrs(2, 1, 64, (0,))
+            1, [(_make_device_ptrs(2, 1, 64, 0), FSLoadStoreSpec(_keys(2)))]
         )
         job_ids = {1}
 
@@ -361,8 +388,12 @@ def test_shutdown_drains_remaining_io_after_failed_transfer(monkeypatch):
     same_job_pending._on_wait = lambda: worker.events.append("same_job_finished")
     other_job_pending._on_wait = lambda: worker.events.append("other_job_finished")
 
-    worker.submit_store(1, _make_device_ptrs(2, 1, 64, (0,)), FSLoadStoreSpec(_keys(2)))
-    worker.submit_store(2, _make_device_ptrs(1, 1, 64, (0,)), FSLoadStoreSpec(_keys(1)))
+    worker.submit_store(
+        1, [(_make_device_ptrs(2, 1, 64, 0), FSLoadStoreSpec(_keys(2)))]
+    )
+    worker.submit_store(
+        2, [(_make_device_ptrs(1, 1, 64, 0), FSLoadStoreSpec(_keys(1)))]
+    )
 
     worker.shutdown()
 
