@@ -524,15 +524,18 @@ def test_sampling_replay_config(config, message):
             VllmConfig._verify_sampling_replay_config(config)
 
 
-def _multi_connector(*names: str) -> KVTransferConfig:
+def _multi_connector(*children: str | dict[str, str], **kwargs) -> KVTransferConfig:
     return KVTransferConfig(
         kv_connector="MultiConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
             "connectors": [
-                {"kv_connector": name, "kv_role": "kv_both"} for name in names
+                {"kv_role": "kv_both"}
+                | ({"kv_connector": child} if isinstance(child, str) else child)
+                for child in children
             ]
         },
+        **kwargs,
     )
 
 
@@ -576,6 +579,37 @@ def _multi_connector(*names: str) -> KVTransferConfig:
             _multi_connector("NixlConnector", "SimpleCPUOffloadConnector"),
             "got NixlConnector$",
             id="multi-nixl-and-simple-cpu-offload",
+        ),
+        pytest.param(
+            KVTransferConfig(
+                kv_connector="SimpleCPUOffloadConnector",
+                kv_role="kv_both",
+                kv_connector_module_path="ext.mod",
+            ),
+            "got ext.mod:SimpleCPUOffloadConnector$",
+            id="external-module",
+        ),
+        pytest.param(
+            _multi_connector(
+                "SimpleCPUOffloadConnector", kv_connector_module_path="ext.mod"
+            ),
+            "got ext.mod:MultiConnector$",
+            id="multi-external-module",
+        ),
+        pytest.param(
+            _multi_connector(
+                {
+                    "kv_connector": "SimpleCPUOffloadConnector",
+                    "kv_connector_module_path": "ext.mod",
+                }
+            ),
+            "got ext.mod:SimpleCPUOffloadConnector$",
+            id="multi-child-external-module",
+        ),
+        pytest.param(
+            _multi_connector("SimpleCPUOffloadConnector", {}),
+            "got none$",
+            id="multi-child-without-name",
         ),
     ],
 )

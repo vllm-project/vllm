@@ -457,6 +457,16 @@ def _input_batch(
     )
 
 
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_postprocess_writes_kv_with_replayssm_trackers(use_replayssm):
+    config = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=16)
+    config.cache_config.use_replayssm = use_replayssm
+    config.mamba_config.backend = MambaBackendEnum.FLASHINFER
+    assert config.use_replayssm_trackers == use_replayssm
+    state = MambaHybridModelState(config, torch.nn.Module(), None, DEVICE)
+    assert state.postprocess_writes_kv == use_replayssm
+
+
 @pytest.mark.parametrize(
     "query_lens,seq_lens,prefilling,prompt_tail,for_capture,expected",
     [

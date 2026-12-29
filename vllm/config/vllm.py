@@ -4379,16 +4379,24 @@ class VllmConfig:
             # loaded block is the page a local prefix-cache hit would reuse.
             # Other connectors split pages into named state components or send
             # a request's running state, which ReplaySSM pages do not support.
-            names = self.kv_transfer_config.connector_names()
-            unsupported = [
-                name for name in names if name not in _REPLAYSSM_KV_CONNECTORS
-            ]
-            if not names or unsupported:
-                got = (
-                    ", ".join(unsupported)
-                    if unsupported
-                    else (self.kv_transfer_config.kv_connector or "none")
-                )
+            connector = self.kv_transfer_config.kv_connector
+            children = self.kv_transfer_config._connector_children()
+            module_path = self.kv_transfer_config.kv_connector_module_path
+            if module_path is not None:
+                children = [
+                    {"kv_connector": connector, "kv_connector_module_path": module_path}
+                ]
+            unsupported = []
+            for child in children:
+                name = child.get("kv_connector")
+                module_path = child.get("kv_connector_module_path")
+                if module_path is not None:
+                    # Loads an external class, whatever its name.
+                    unsupported.append(f"{module_path}:{name}")
+                elif name not in _REPLAYSSM_KV_CONNECTORS:
+                    unsupported.append(name or "none")
+            if not children or unsupported:
+                got = ", ".join(dict.fromkeys(unsupported)) or connector
                 hint = (
                     ". For --kv-offloading-size with the native backend, set "
                     "VLLM_USE_SIMPLE_KV_OFFLOAD=1"

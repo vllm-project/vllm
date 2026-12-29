@@ -740,13 +740,13 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     assert handle_preemptions.call_count == int(not disabled)
 
 
-@pytest.mark.parametrize("use_replayssm_trackers", [False, True])
-def test_sample_tokens_saves_kv_after_replayssm_postprocess(
+@pytest.mark.parametrize("postprocess_writes_kv", [False, True])
+def test_sample_tokens_saves_kv_after_postprocess_kv_writes(
     monkeypatch: pytest.MonkeyPatch,
-    use_replayssm_trackers: bool,
+    postprocess_writes_kv: bool,
 ):
-    """Without a speculator, postprocess still writes ReplaySSM pages, so the
-    save and the output's completion must come after it. Otherwise the save
+    """Without a speculator, postprocess can still write KV pages (ReplaySSM), so
+    the save and the output's completion must come after it. Otherwise the save
     keeps its place before postprocess and no extra wait is added."""
     events: list[str] = []
     connector = _make_connector(monkeypatch, events)
@@ -762,7 +762,7 @@ def test_sample_tokens_saves_kv_after_replayssm_postprocess(
     runner = Mock(
         is_last_pp_rank=True,
         kv_connector=connector,
-        vllm_config=SimpleNamespace(use_replayssm_trackers=use_replayssm_trackers),
+        model_state=SimpleNamespace(postprocess_writes_kv=postprocess_writes_kv),
         pcp_manager=None,
         pp_handler=None,
         speculator=None,
@@ -775,7 +775,7 @@ def test_sample_tokens_saves_kv_after_replayssm_postprocess(
 
     GPUModelRunner.sample_tokens(runner, None)
 
-    if use_replayssm_trackers:
+    if postprocess_writes_kv:
         expected = "start results postprocess wait clear complete"
         async_output.wait_for_stream.assert_called_once_with(runner.main_stream)
     else:

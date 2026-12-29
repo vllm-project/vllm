@@ -2532,9 +2532,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         # Collect KV transfer results now; finalize saves after postprocess
-        # (ReplaySSM materialization) and the drafter run.
+        # and the drafter run.
         defer_kv_finalize = (
-            self.speculator is not None or self.vllm_config.use_replayssm_trackers
+            self.speculator is not None or self.model_state.postprocess_writes_kv
         )
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize

@@ -108,6 +108,7 @@ class MambaHybridModelState(DefaultModelState):
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        self.postprocess_writes_kv = self._use_replayssm_trackers
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
