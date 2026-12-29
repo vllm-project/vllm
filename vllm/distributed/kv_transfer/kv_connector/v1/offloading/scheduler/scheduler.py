@@ -19,7 +19,10 @@ from typing import Any, NamedTuple
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     CachedBlockIds,
     OffloadingConnectorMetadata,
@@ -65,6 +68,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
@@ -377,6 +381,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # used by _lookup
         self._full_attention_groups: tuple[int, ...] = tuple(full_attention_groups)
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
+        self._window_group_ids: tuple[int, ...] = tuple(
+            g.group_idx
+            for g in self.config.kv_group_configs
+            if g.sliding_window_size_in_chunks is not None
+        )
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._cached_block_ids: CachedBlockIds | None = None
@@ -1968,23 +1977,27 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Return one group's keys for a load from `start_chunk_idx` up to
         `num_cached_tokens`, ending with the partial tail's key if there is one."""
         partial_tail_boundary = req_status.partial_tail_boundary
-        num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
-        end_chunk_idx = num_chunks - (partial_tail_boundary is not None)
+        stride = group_config.tokens_per_chunk
+        num_chunks = cdiv(num_cached_tokens, stride)
+        tail = (
+            partial_tail_boundary
+            if partial_tail_boundary is not None
+            and num_cached_tokens > partial_tail_boundary // stride * stride
+            else None
+        )
+        end_chunk_idx = num_chunks - (tail is not None)
         offload_keys = group_state.offload_keys
         assert len(offload_keys) >= end_chunk_idx, (
             f"request {req_status.req.request_id} has "
             f"{len(offload_keys)} offload keys, needs {end_chunk_idx}"
         )
         keys = list(offload_keys[start_chunk_idx:end_chunk_idx])
-        stride = group_config.tokens_per_chunk
         positions = list(
             range((start_chunk_idx + 1) * stride, (end_chunk_idx + 1) * stride, stride)
         )
-        if partial_tail_boundary is not None:
-            positions.append(partial_tail_boundary)
-            keys.append(
-                req_status.register_boundary_key(group_config, partial_tail_boundary)
-            )
+        if tail is not None:
+            positions.append(tail)
+            keys.append(req_status.register_boundary_key(group_config, tail))
         return KeyBatch(keys, positions)
 
     def _reserve_sync_load(
@@ -2086,20 +2099,72 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
+    def get_loadable_window_group_ids(
+        self, request: Request, end_token: int
+    ) -> tuple[int, ...]:
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or req_status.num_offload_hit_tokens == 0:
+            return ()
+        local = req_status.num_locally_computed_tokens
+        hit_end = local + req_status.num_offload_hit_tokens
+        if end_token <= local or end_token > hit_end:
+            return ()
+        if end_token == hit_end and (
+            self._mamba_align_size is None
+            or end_token % self._mamba_align_size == 0
+            or req_status.partial_tail_boundary == end_token
+        ):
+            return self._window_group_ids
+        committed = req_status.load_sources
+        blocks_per_chunk = self.config.blocks_per_chunk
+        loadable: list[int] = []
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            if not issubclass(group_config.manager_cls, SlidingWindowManager):
+                continue
+            tpb = group_config.tokens_per_block
+            reach = SlidingWindowManager.sliding_window_reach(
+                group_config.manager_config
+            )
+            first_block = max(local, end_token - reach) // tpb
+            end_block = cdiv(end_token, tpb)
+            required_from = max(
+                0, blocks_per_chunk - group_config.required_suffix_blocks
+            )
+            if (
+                required_from
+                and first_block < end_block
+                and (
+                    first_block // blocks_per_chunk
+                    != (end_block - 1) // blocks_per_chunk
+                    or first_block % blocks_per_chunk < required_from
+                )
+            ):
+                continue
+            start_chunk = first_block // blocks_per_chunk
+            num_chunks = cdiv(end_token, group_config.tokens_per_chunk)
+            offload_keys = group_state.offload_keys
+            if all(
+                offload_keys[i] in committed for i in range(start_chunk, num_chunks)
+            ):
+                loadable.append(group_config.group_idx)
+        return tuple(loadable)
+
     def update_state_after_alloc(
         self,
         request: Request,
         blocks: KVCacheBlocks,
         num_external_tokens: int,
         *,
-        load_start_token: int | None = None,
+        load_range: KVLoadRange | None = None,
     ):
         # A deferred async load arrives from update_from_output(), outside
         # schedule(): hold the manager for this call only.
         in_step = self._step_region is not None
         with nullcontext() if in_step else self.manager.lock:
             self._update_state_after_alloc(
-                request, blocks, num_external_tokens, load_start_token
+                request, blocks, num_external_tokens, load_range
             )
 
     def _update_state_after_alloc(
@@ -2107,11 +2172,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         request: Request,
         blocks: KVCacheBlocks,
         num_external_tokens: int,
-        load_start_token: int | None,
+        load_range: KVLoadRange | None,
     ):
         req_status = self._req_status[request.request_id]
         local = req_status.num_locally_computed_tokens
-        if num_external_tokens == 0:
+        window_group_ids = load_range.window_group_ids if load_range is not None else ()
+        if num_external_tokens == 0 and not window_group_ids:
             # Includes sibling-managed loads, whose destinations are unknown here.
             group_ids = self._groups_sharing_offload_pool
             for group_idx, group_blocks in zip(
@@ -2131,18 +2197,30 @@ class OffloadingConnectorScheduler(OffloadingParent):
         block_ids = blocks.get_block_ids()
         unhashed = None if sync_load else blocks.get_unhashed_block_mask()
 
-        start = local if load_start_token is None else load_start_token
-        num_cached_tokens = start + num_external_tokens
-        if load_start_token is not None:
+        if load_range is None:
+            start = local
+            end = local + num_external_tokens
+            window_end = end
+            if req_status.partial_tail_boundary is not None:
+                assert req_status.partial_tail_boundary == end
+        else:
+            start = load_range.start_token
+            end = load_range.end_token
             hit_end = local + req_status.num_offload_hit_tokens
-            assert local <= start < num_cached_tokens <= hit_end
-        partial_tail_boundary = req_status.partial_tail_boundary
-        if partial_tail_boundary is not None:
-            assert partial_tail_boundary == num_cached_tokens
+            if num_external_tokens:
+                assert local <= start < end <= hit_end
+            if window_group_ids:
+                assert load_range.window_end_token is not None
+                window_end = load_range.window_end_token
+                assert local < window_end <= hit_end
+            else:
+                window_end = end
 
         keys_to_load: list[OffloadKey] = []
         positions: list[int] = []
-        req_status.load_start_token = load_start_token
+        req_status.load_start_token = (
+            load_range.start_token if load_range is not None else None
+        )
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
         # per group
@@ -2152,9 +2230,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.config.kv_group_configs, req_status.group_states
         ):
             group_blocks = block_ids[group_config.group_idx]
+            if load_range is not None:
+                # A sibling may write before or after our range.
+                prefix = self._num_prefix_blocks(group_config.group_idx, local)
+                self._current_batch_write_candidate_block_ids.update(
+                    bid for bid in group_blocks[prefix:] if bid != 0
+                )
+                if group_config.sliding_window_size_in_chunks is not None:
+                    if group_config.group_idx not in window_group_ids:
+                        group_sizes.append(0)
+                        block_indices.append(0)
+                        continue
+                    group_start = local
+                    group_end = window_end
+                else:
+                    if not num_external_tokens:
+                        group_sizes.append(0)
+                        block_indices.append(0)
+                        continue
+                    group_start = start
+                    group_end = end
+            else:
+                group_start = start
+                group_end = end
+
             tokens_per_block = group_config.tokens_per_block
             tokens_per_chunk = group_config.tokens_per_chunk
-            num_gpu_blocks = cdiv(num_cached_tokens, tokens_per_block)
+            num_gpu_blocks = cdiv(group_end, tokens_per_block)
 
             assert len(group_blocks) >= num_gpu_blocks
             # ``load_start_gpu_block_idx``: the index in ``group_blocks`` where the
@@ -2162,7 +2264,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Unhashed blocks below the load start can belong to another
             # connector or to sparse groups (Mamba, SWA).
             # Skip nulls (sentinel / out-of-retention padding).
-            first_fresh_gpu_block_idx = cdiv(start, tokens_per_block)
+            first_fresh_gpu_block_idx = cdiv(group_start, tokens_per_block)
             load_start_gpu_block_idx = num_gpu_blocks
             for i in range(first_fresh_gpu_block_idx, num_gpu_blocks):
                 # Sync-load blocks are hashed at allocation: match by position.
@@ -2180,7 +2282,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     max(load_start_gpu_block_idx, anchor_block), num_gpu_blocks
                 )
 
-            assert start % tokens_per_block == 0
+            assert group_start % tokens_per_block == 0
             num_pending_gpu_blocks = num_gpu_blocks - load_start_gpu_block_idx
 
             if group_config.sliding_window_size_in_chunks is not None:
@@ -2199,14 +2301,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     req_status,
                     group_config,
                     group_state,
-                    num_cached_tokens,
+                    group_end,
                     start_chunk_idx,
                 )
                 keys_to_load.extend(group_keys_to_load)
                 positions.extend(group_positions)
                 if issubclass(group_config.manager_cls, MambaManager):
                     req_status.load_key_ranges.extend(
-                        (start, num_cached_tokens, key) for key in group_keys_to_load
+                        (group_start, group_end, key) for key in group_keys_to_load
                     )
                 else:
                     for chunk_idx, key in enumerate(
@@ -2216,18 +2318,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             load_start_gpu_block_idx * tokens_per_block,
                             chunk_idx * tokens_per_chunk,
                         )
-                        range_end = min(
-                            num_cached_tokens, (chunk_idx + 1) * tokens_per_chunk
-                        )
+                        range_end = min(group_end, (chunk_idx + 1) * tokens_per_chunk)
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
             dst_block_ids.extend(group_blocks[load_start_gpu_block_idx:num_gpu_blocks])
-            if load_start_token is not None:
-                # A sibling may write before or after our range.
-                prefix = self._num_prefix_blocks(group_config.group_idx, local)
-                self._current_batch_write_candidate_block_ids.update(
-                    bid for bid in group_blocks[prefix:] if bid != 0
-                )
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
@@ -2241,7 +2335,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         # Null slots preserve transfer offsets and are excluded from fences.
-        if load_start_token is None:
+        if load_range is None:
             self._current_batch_write_candidate_block_ids.update(
                 bid for bid in dst_block_ids if bid != 0
             )
