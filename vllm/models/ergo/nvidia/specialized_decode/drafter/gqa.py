@@ -6,9 +6,12 @@
 import torch
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+from vllm.model_executor.utils import refill_derived
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.ergo.nvidia.ops import qkv_tcgen05 as qkv
 from vllm.models.ergo.nvidia.ops.fc1_mma_sync import FC1_MMA_SYNC_JIT, MMA_SYNC_ROWS
 from vllm.models.ergo.nvidia.ops.small_m_tcgen05 import SMALL_M_TCGEN05_JIT
 from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import linears
@@ -73,6 +76,68 @@ class SwigluGemm:
         return out
 
 
+class FusedQkv:
+    """A drafter layer's QKV projection, Q/K norm, RoPE and KV insert in one kernel."""
+
+    def __init__(self, attention, rows: range):
+        """Compiles the kernels for every row count in `rows`."""
+        self.attention = attention
+        # The kernel takes FP32 norm weights. A reload refills them in place, as
+        # captured graphs hold their addresses.
+        q_norm = attention.q_norm.weight.float()
+        k_norm = attention.k_norm.weight.float()
+        self.q_norm = refill_derived(attention, "_q_norm_fp32", q_norm)
+        self.k_norm = refill_derived(attention, "_k_norm_fp32", k_norm)
+        n, k = attention.qkv_proj.weight.shape
+        heads = n // qkv.HEAD_DIM
+        self.max_rows = qkv.max_rows(heads)
+        fused_rows = [m for m in rows if m <= self.max_rows]
+        qkv.QKV_JIT.warmup(fused_rows, heads, k, kv_fp8=False, rope=True, neox=True)
+
+    @staticmethod
+    def supports(attention, block_size: int) -> bool:
+        attn, proj = attention.attn, attention.qkv_proj
+        cos_sin = attention.rotary_emb.cos_sin_cache
+        return (
+            # Plain Q/K RMSNorm, NeoX RoPE, unscaled V, and K/V written by the layer.
+            attention.fuse_qknorm_rope_kv_insert
+            and attn.kv_cache_torch_dtype == torch.bfloat16
+            and _is_unquantized(proj)
+            and proj.weight.shape == (1280, 8192)  # TP8; not measured elsewhere
+            and cos_sin.dtype == torch.bfloat16
+            and cos_sin.shape[-1] == qkv.HEAD_DIM
+            and qkv.unsupported(attn, proj, attention.head_dim, block_size) is None
+        )
+
+    def __call__(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor | None:
+        """The attention's output, or None if this batch needs the stock path."""
+        if not 1 <= x.shape[0] <= self.max_rows:
+            return None
+        attention = self.attention
+        attn = attention.attn
+        _, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
+        if slot_mapping is None or kv_cache.numel() == 0:  # no cache to write yet
+            return None
+        # Hybrid page scaling can break the kernel's power-of-two page size.
+        if kv_cache.shape[2].bit_count() != 1:
+            return None
+        q = qkv.fused_ergo_qkv(
+            x,
+            attention.qkv_proj.weight,
+            self.q_norm,
+            self.k_norm,
+            positions,
+            attention.rotary_emb.cos_sin_cache,
+            slot_mapping,
+            kv_cache,
+            x.new_empty(x.shape[0], attention.q_size),
+            attention.q_norm.variance_epsilon,
+            neox=True,
+        )
+        out, _ = attention.o_proj(attn(q, None, None))
+        return out
+
+
 class ErgoQwen3DSparkModel(SpecializedQwen3DSparkModel):
     """K3's drafter backbone with this package's fused kernels."""
 
@@ -118,7 +183,11 @@ class ErgoQwen3DSparkModel(SpecializedQwen3DSparkModel):
                 hidden, residual = fused_allreduce_rms_norm(
                     hidden, residual, layer.input_layernorm
                 )
-            hidden = layer.self_attn(positions=positions, hidden_states=hidden)
+            fused_qkv = layer.self_attn.fused_qkv
+            out = None if fused_qkv is None else fused_qkv(positions, hidden)
+            if out is None:
+                out = layer.self_attn(positions=positions, hidden_states=hidden)
+            hidden = out
             hidden, residual = fused_allreduce_rms_norm(
                 hidden, residual, layer.post_attention_layernorm
             )
@@ -177,8 +246,16 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
                 if not prefill_only and SwigluGemm.supports(gate_up)
                 else None
             )
+            attention, block_size = layer.self_attn, cfg.cache_config.block_size
+            attention.fused_qkv = (
+                FusedQkv(attention, rows)
+                if not prefill_only and FusedQkv.supports(attention, block_size)
+                else None
+            )
         init_logger(__name__).info_once(
-            "Ergo GQA DSpark drafter: %d linears on DraftGemm, collectives %s",
+            "Ergo GQA DSpark drafter: %d linears on DraftGemm, %d fused QKV, "
+            "collectives %s",
             n,
+            sum(layer.self_attn.fused_qkv is not None for layer in backbone.layers),
             "mailbox" if drafter_comm is not None else "stock",
         )

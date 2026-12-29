@@ -290,6 +290,8 @@ def test_router(b, layout, scores):
         ],
         *[(m, 8, 1, "random", True, 148, False) for m in (9, 64, 200, 324)],
         (128, 8, 1, "saturation", True, None, False),
+        # The drafter's RoPE, over every tile width it uses.
+        *[(m, 8, 1, "random", "neox", 148, False) for m in (1, 16, 64, 65, 224, 896)],
         # Several KV heads, where the two cache layouts differ.
         *[
             (*case, nhd)
@@ -306,6 +308,7 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
     """Check FP32 projection, normalization, rotation and paged cache writes."""
     from vllm.models.ergo.nvidia.ops import qkv_tcgen05 as qkv
 
+    neox = rope == "neox"
     d, eps, page = 128, 1e-6, 16 if m % 2 else 64
     with torch.device("cuda"):
         g = torch.Generator("cuda").manual_seed(0)
@@ -315,6 +318,7 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
                 torch.arange(4096), 10000.0 ** (-torch.arange(0, d, 2) / d)
             )
             table = torch.cat([freqs.cos(), freqs.sin()], dim=-1)
+            table = table.bfloat16() if neox else table
         qw, kw = torch.rand(d, generator=g) + 0.5, torch.rand(d, generator=g) + 0.5
         shape = ((hq + 2 * hkv) * d, H)
         if kind in ("random", "saturation"):
@@ -345,6 +349,7 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
         1 / scale[0] if fp8 else 1.0,
         1 / scale[1] if fp8 else 1.0,
         cfg=cfg if sms else None,
+        neox=neox,
     )
 
     # Use the same K partitions to isolate epilogue error near cancellation.
@@ -363,6 +368,9 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
         if table is None:
             return t
         c, sn = table[pos, None].float().chunk(2, dim=-1)
+        if neox:
+            a, b = t.chunk(2, dim=-1)
+            return torch.cat((a * c - b * sn, b * c + a * sn), -1)
         even, odd = t[..., ::2], t[..., 1::2]
         return torch.stack((even * c - odd * sn, odd * c + even * sn), -1).flatten(-2)
 
