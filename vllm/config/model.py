@@ -131,6 +131,7 @@ TokenizerMode = Literal[
     "inkling",
     "intellect4",
     "kimi_k3",
+    "qwen4",
     "cohere",
 ]
 ModelDType = Literal["auto", "half", "float16", "bfloat16", "float", "float32"]
@@ -238,7 +239,9 @@ class ModelConfig:
       encoder; selected automatically for `ErgoForCausalLM`.
     - "kimi_k3" requires a tokenizer with native Kimi K3 XTML chat encoding.
       It rejects the generic Hugging Face Jinja fallback.
-    - "qwen4" uses the checkpoint's native Qwen4 segment-based chat encoder.
+    - "qwen4" uses vLLM's built-in Qwen4 tiktoken tokenizer and native
+      segment-based chat encoder (no `--trust-remote-code` required); selected
+      automatically for `Qwen4MoeForConditionalGeneration`.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
       the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
       and selects this under "auto" for the `glm5_next` model type
@@ -303,7 +306,7 @@ class ModelConfig:
     be enabled in trusted environments."""
     allowed_media_domains: list[str] | None = None
     """If set, only media URLs that belong to this domain can be used for
-    multi-modal inputs. """
+    multi-modal inputs. Domains are matched case-insensitively."""
     revision: str | None = None
     """The specific model version to use. It can be a branch name, a tag name,
     or a commit id. If unspecified, will use the default version."""

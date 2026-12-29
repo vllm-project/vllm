@@ -37,6 +37,9 @@ Custom logits processors must subclass `vllm.v1.worker.gpu.sample.logits_process
     * Apply logits processor transformation at batch granularity
     * Return a transformed logits tensor. You can modify the input logits in-place or out-of-place; in-place is more memory-efficient
 
+!!! note
+    On the CPU model runner used without Triton (non-x86 CPUs), the `.gpu`, `.cpu` and `.np` views of each `req_states` field alias one host tensor. Processors written with PyTorch ops work there; processors that create their own `StagedWriteTensor` fail at startup.
+
 ### Passing Custom Argument to a Custom Logits Processor
 
 Unlike built-in logits processors, custom logits processors may require configuration arguments that are not hard-coded into `SamplingParams` or the vLLM server REST API. To solve this problem, custom logits processors may leverage vLLM [custom arguments](./custom_arguments.md) support to receive configuration settings from the user (although you are also free to design a custom logits processor which utilizes the pre-existing fields in `SamplingParams`.)

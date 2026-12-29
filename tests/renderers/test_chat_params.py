@@ -226,6 +226,7 @@ class TestResolveChatParamsTemplateKwargs:
         raw = RawChatParams(chat_template_kwargs={"tools": requested}, tools=tools)
         resolved = raw.resolve(config)
         assert resolved.chat_template_kwargs == {"tools": expected}
+        assert resolved.has_tools is bool(expected)
 
     def test_explicit_offline_tools_override_template_kwargs(self, make_renderer):
         llm = OfflineInferenceMixin()
