@@ -13,10 +13,7 @@ def test_score_uses_constructor_template_config(vllm_runner):
     query = "What is the capital of France?"
     document = "The capital of France is Paris."
     config = ChatTemplateConfig(
-        chat_template=(
-            "{{ prefix | join(' ') }} {{ messages | tojson }}"
-            "{% if add_generation_prompt %}assistant:{% endif %}"
-        ),
+        chat_template="{{ prefix | join(' ') }} {{ messages | tojson }}",
         chat_template_content_format="openai",
         default_chat_template_kwargs={"prefix": ["Rerank"]},
     )

@@ -89,53 +89,40 @@ def serving() -> OpenAIServingChatBatch:
     )
 
 
-@pytest.mark.parametrize(
-    "flags, expected",
-    [
-        ({}, (False, True)),
-        (
-            {"add_generation_prompt": None, "continue_final_message": None},
-            (False, True),
-        ),
-        (
-            {"add_generation_prompt": True, "continue_final_message": False},
-            (True, False),
-        ),
-    ],
-)
-def test_batch_inherits_and_overrides_template_flags(serving, flags, expected):
-    batch = BatchChatCompletionRequest(
-        messages=[[{"role": "assistant", "content": "Prefix"}]],
-        chat_template_kwargs={
-            "add_generation_prompt": False,
-            "continue_final_message": True,
-        },
-        **flags,
-    )
-    request = batch.to_chat_completion_request(batch.messages[0])
-    params = serving.online_renderer.effective_chat_params(request)
-    assert (params.add_generation_prompt, params.continue_final_message) == expected
+_NO_PROMPT = {"add_generation_prompt": False}
+_CONTINUE = {"add_generation_prompt": False, "continue_final_message": True}
+_INHERIT = {"add_generation_prompt": None, "continue_final_message": None}
+_NEW_TURN = {"add_generation_prompt": True, "continue_final_message": False}
 
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    "template, override, role",
-    [(None, None, "assistant"), (False, None, "user"), (False, True, "assistant")],
+    "template, flags, expected, role",
+    [
+        (None, {}, (True, False), "assistant"),
+        (_NO_PROMPT, {}, (False, False), "user"),
+        (_NO_PROMPT, {"add_generation_prompt": True}, (True, False), "assistant"),
+        (_CONTINUE, {}, (False, True), "user"),
+        (_CONTINUE, _INHERIT, (False, True), "user"),
+        (_CONTINUE, _NEW_TURN, (True, False), "assistant"),
+    ],
 )
-async def test_batched_echo_uses_effective_role(serving, template, override, role):
-    """Only echo the last message when its role matches the response role.
-
-    By default a new assistant turn must never echo the user's prompt.
-    """
+async def test_batched_echo_uses_effective_role(
+    serving, template, flags, expected, role
+):
+    """A new assistant turn must never echo the user's prompt."""
     conversations = [[{"role": "user", "content": "USER PROMPT"}]]
-    request = ChatCompletionRequest(
+    batch = BatchChatCompletionRequest(
         model="test-model",
-        messages=conversations[0],
+        messages=conversations,
         echo=True,
-        chat_template_kwargs={"add_generation_prompt": template},
-        add_generation_prompt=override,
+        chat_template_kwargs=template,
+        **flags,
     )
+    request = batch.to_chat_completion_request(batch.messages[0])
+    params = serving.online_renderer.effective_chat_params(request)
+    assert (params.add_generation_prompt, params.continue_final_message) == expected
 
     response = await serving.chat_completion_full_generator_batch(
         single_requests=[request],

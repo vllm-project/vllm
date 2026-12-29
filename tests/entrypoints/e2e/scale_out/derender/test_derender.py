@@ -1716,10 +1716,17 @@ def _harmony_extract_assistant_ids(
 
 
 @pytest.mark.asyncio
-async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer):
-    """GPT-OSS content-only roundtrip."""
-    messages = [{"role": "user", "content": "What is 2+2?"}]
-    gen_req = await _e2e_render_chat(harmony_client, HARMONY_MODEL, messages)
+@pytest.mark.parametrize(
+    "extra", [{}, {"chat_template_kwargs": {"chat_template": 123}}]
+)
+async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer, extra):
+    """Harmony ignores unused chat templates during both render and derender."""
+    chat_request = {
+        "model": HARMONY_MODEL,
+        "messages": [{"role": "user", "content": "What is 2+2?"}],
+        **extra,
+    }
+    gen_req = await _e2e_render_chat(harmony_client, **chat_request)
 
     assistant_msg = {"role": "assistant", "content": "Four."}
     output_ids = _harmony_extract_assistant_ids(harmony_tokenizer, assistant_msg)
@@ -1730,10 +1737,7 @@ async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer):
             "model": HARMONY_MODEL,
             "generate_response": _e2e_generate_response(output_ids),
             "prompt_tokens": len(gen_req["token_ids"]),
-            "chat_request": {
-                "model": HARMONY_MODEL,
-                "messages": messages,
-            },
+            "chat_request": chat_request,
         },
     )
     assert resp.status_code == 200, resp.text

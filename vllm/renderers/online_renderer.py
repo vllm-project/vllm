@@ -650,8 +650,8 @@ class OnlineRenderer:
     def adjust_harmony_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:
-        """Validate merged chat parameters before applying Harmony adjustments."""
-        self.effective_chat_params(request)
+        """Validate generation flags before applying Harmony adjustments."""
+        request.build_chat_params().resolve_generation_flags(self.chat_template_config)
         if self.parser is not None:
             self.make_parser(request, {}).adjust_request(request=request)
 

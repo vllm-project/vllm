@@ -19,8 +19,6 @@ from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 
-_DEFAULT_FLAGS = {"add_generation_prompt": True, "continue_final_message": False}
-
 
 def _make_renderer(model_dir: Path) -> HfRenderer:
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(model_dir)
@@ -44,7 +42,10 @@ def _call_resolve(
     kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     params = RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs)
-    return renderer.resolve_chat_params(params).chat_template_kwargs
+    resolved = renderer.resolve_chat_params(params).chat_template_kwargs.copy()
+    resolved.pop("add_generation_prompt", None)
+    resolved.pop("continue_final_message", None)
+    return resolved
 
 
 # === Request protocols =======================================================
@@ -129,8 +130,8 @@ class TestChatRequestValidation:
 class TestDefaults:
     """An omitted request effort inherits defaults without deriving thinking."""
 
-    def test_no_effort_or_defaults_leaves_only_generation_flags(self, renderer):
-        assert _call_resolve(renderer) == _DEFAULT_FLAGS
+    def test_no_effort_or_defaults_leaves_reasoning_unset(self, renderer):
+        assert _call_resolve(renderer) == {}
 
     def test_no_effort_inherits_unmapped_server_defaults(self, renderer):
         defaults = {"reasoning_effort": "low", "enable_thinking": False}
@@ -140,12 +141,11 @@ class TestDefaults:
                 reasoning_effort_map={"low": "high"},
             )
         )
-        assert _call_resolve(renderer) == {**defaults, **_DEFAULT_FLAGS}
+        assert _call_resolve(renderer) == defaults
 
     @pytest.mark.parametrize(("effort", "thinking"), [("none", False), ("low", True)])
     def test_unmapped_request_effort_derives_thinking(self, renderer, effort, thinking):
         assert _call_resolve(renderer, effort=effort) == {
-            **_DEFAULT_FLAGS,
             "reasoning_effort": effort,
             "enable_thinking": thinking,
         }
@@ -169,19 +169,14 @@ class TestMappingPrecedence:
         )
         assert _call_resolve(
             renderer, effort="low", kwargs={"reasoning_effort": "medium"}
-        ) == {
-            **_DEFAULT_FLAGS,
-            "reasoning_effort": "none",
-            "enable_thinking": False,
-        }
+        ) == {"reasoning_effort": "none", "enable_thinking": False}
 
     def test_template_only_effort_bypasses_mapping(self, renderer):
         renderer.set_chat_template_config(
             ChatTemplateConfig(reasoning_effort_map={"low": "none"})
         )
         assert _call_resolve(renderer, kwargs={"reasoning_effort": "low"}) == {
-            **_DEFAULT_FLAGS,
-            "reasoning_effort": "low",
+            "reasoning_effort": "low"
         }
 
     def test_effort_mapped_to_auto_preserves_template_effort(self, renderer):
@@ -190,11 +185,7 @@ class TestMappingPrecedence:
         )
         assert _call_resolve(
             renderer, effort="high", kwargs={"reasoning_effort": "medium"}
-        ) == {
-            **_DEFAULT_FLAGS,
-            "reasoning_effort": "medium",
-            "enable_thinking": True,
-        }
+        ) == {"reasoning_effort": "medium", "enable_thinking": True}
 
 
 class TestThinkingOverrides:

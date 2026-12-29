@@ -184,6 +184,12 @@ class TestResolveChatParamsContentFormat:
 
 
 class TestResolveChatParamsGenerationFlags:
+    def test_only_explicit_flags_are_resolved(self):
+        raw = RawChatParams(continue_final_message=False)
+        assert raw.resolve_generation_flags(ChatTemplateConfig()) == {
+            "continue_final_message": False
+        }
+
     @pytest.mark.parametrize(
         "runner, default", [("generate", True), ("pooling", False)]
     )
@@ -201,67 +207,43 @@ class TestResolveChatParamsGenerationFlags:
         params = renderer.resolve_chat_params(override)
         assert params.add_generation_prompt is (not default)
 
-    def test_implicit_generation_prompt(self) -> None:
-        resolved = RawChatParams().resolve(ChatTemplateConfig())
-
-        assert isinstance(resolved, ChatParams)
-        assert resolved.chat_template_kwargs == _DEFAULT_FLAGS
-        assert resolved.add_generation_prompt is True
-        assert resolved.continue_final_message is False
-        kwargs = resolved.get_apply_chat_template_kwargs()
-        assert "chat_template" not in kwargs
-        assert kwargs["add_generation_prompt"] is True
-        assert kwargs["continue_final_message"] is False
-
-    def test_flags_use_merged_kwargs(self) -> None:
-        defaults = {"add_generation_prompt": True, "continue_final_message": True}
-        config = ChatTemplateConfig(default_chat_template_kwargs=defaults)
-        overrides = {"add_generation_prompt": False, "continue_final_message": None}
-        request = RawChatParams(chat_template_kwargs=overrides)
-        resolved = request.resolve(config)
-
-        assert resolved.add_generation_prompt is False
-        assert resolved.continue_final_message is True
-        kwargs = resolved.get_apply_chat_template_kwargs()
-        assert kwargs["add_generation_prompt"] is False
-        assert kwargs["continue_final_message"] is True
-        assert overrides["continue_final_message"] is None
-
     @pytest.mark.parametrize(
-        ("request_flags", "expected"),
+        "top_level, nested, defaults, expected",
         [
-            ({"continue_final_message": True}, (False, True)),
-            ({"chat_template_kwargs": {"continue_final_message": True}}, (False, True)),
+            ({}, None, None, (True, False)),
+            ({"continue_final_message": True}, None, None, (False, True)),
+            ({}, {"continue_final_message": True}, None, (False, True)),
+            (_DEFAULT_FLAGS, {"continue_final_message": True}, None, (True, False)),
+            ({"add_generation_prompt": False}, _DEFAULT_FLAGS, None, (False, False)),
             (
-                {
-                    "chat_template_kwargs": {"continue_final_message": True},
-                    "continue_final_message": False,
-                    "add_generation_prompt": True,
-                },
-                (True, False),
+                {},
+                {"add_generation_prompt": False, "continue_final_message": None},
+                {"add_generation_prompt": True, "continue_final_message": True},
+                (False, True),
             ),
             (
-                {
-                    "chat_template_kwargs": {"add_generation_prompt": True},
-                    "add_generation_prompt": False,
-                },
-                (False, False),
+                {},
+                None,
+                {"add_generation_prompt": None, "continue_final_message": None},
+                (True, False),
             ),
         ],
     )
-    def test_generation_flags(self, request_flags, expected) -> None:
-        resolved = RawChatParams(**request_flags).resolve(ChatTemplateConfig())
+    def test_generation_flag_precedence(self, top_level, nested, defaults, expected):
+        config = ChatTemplateConfig(default_chat_template_kwargs=defaults)
+        overrides = nested.copy() if nested is not None else None
+        raw = RawChatParams(chat_template_kwargs=overrides, **top_level)
+        resolved = raw.resolve(config)
+
         add_prompt, continue_final = expected
+        assert isinstance(resolved, ChatParams)
         assert resolved.add_generation_prompt is add_prompt
         assert resolved.continue_final_message is continue_final
         kwargs = resolved.get_apply_chat_template_kwargs()
+        assert "chat_template" not in kwargs
         assert kwargs["add_generation_prompt"] is add_prompt
         assert kwargs["continue_final_message"] is continue_final
-
-    def test_unset_generation_defaults(self) -> None:
-        defaults = {"add_generation_prompt": None, "continue_final_message": None}
-        config = ChatTemplateConfig(default_chat_template_kwargs=defaults)
-        assert RawChatParams().resolve(config).chat_template_kwargs == _DEFAULT_FLAGS
+        assert overrides == nested
 
     @pytest.mark.parametrize(
         "name", ["add_generation_prompt", "continue_final_message"]

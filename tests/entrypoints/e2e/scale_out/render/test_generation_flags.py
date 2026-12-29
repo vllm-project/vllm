@@ -17,6 +17,7 @@ TEMPLATE = (
     "{{ messages[-1].content }}<end>"
     "{% if add_generation_prompt %}<assistant>{% endif %}"
 )
+_CONFLICTING_FLAGS = {"add_generation_prompt": True, "continue_final_message": True}
 
 
 @pytest.fixture(scope="module")
@@ -86,13 +87,7 @@ def test_responses_status_overrides_flags(client, tokenizer, status, expected):
     }
     response = client.post(
         "/v1/responses/render",
-        json={
-            "input": [message],
-            "chat_template_kwargs": {
-                "add_generation_prompt": True,
-                "continue_final_message": True,
-            },
-        },
+        json={"input": [message], "chat_template_kwargs": _CONFLICTING_FLAGS},
     )
     assert response.status_code == 200, response.text
     assert response.json()["token_ids"] == tokenizer.encode(
@@ -110,23 +105,25 @@ def harmony_client():
 
 
 @pytest.mark.parametrize(
-    "add_prompt,continue_final,error",
+    "template_kwargs, overrides, error",
     [
-        (None, True, "Cannot set both"),
-        (None, "false", "continue_final_message must be a boolean or null"),
-        (False, True, None),
+        ({"chat_template": 123}, {}, None),
+        (_CONFLICTING_FLAGS, {"add_generation_prompt": None}, "Cannot set both"),
+        (_CONFLICTING_FLAGS, {"add_generation_prompt": False}, None),
+        (
+            {"add_generation_prompt": True, "continue_final_message": "false"},
+            {"add_generation_prompt": None},
+            "continue_final_message must be a boolean or null",
+        ),
     ],
 )
 def test_harmony_generation_flag_validation(
-    harmony_client, add_prompt, continue_final, error
+    harmony_client, template_kwargs, overrides, error
 ):
     body = {
         "messages": [{"role": "user", "content": "Hello"}],
-        "add_generation_prompt": add_prompt,
-        "chat_template_kwargs": {
-            "add_generation_prompt": True,
-            "continue_final_message": continue_final,
-        },
+        "chat_template_kwargs": template_kwargs,
+        **overrides,
     }
     render = harmony_client.post(CHAT, json=body)
     tokenize = harmony_client.post("/tokenize", json=body)

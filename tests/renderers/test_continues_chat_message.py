@@ -14,9 +14,8 @@ from tests.config_utils import create_test_vllm_config
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.inkling_encoding import SPECIAL_TOKEN_SPELLINGS
 from vllm.renderers.intellect4_encoding import BOS, TAGS
-from vllm.renderers.params import ChatParams, RawChatParams
+from vllm.renderers.params import ChatParams
 from vllm.renderers.registry import RENDERER_REGISTRY
-from vllm.tokenizers.deepseek_v4 import get_deepseek_v4_tokenizer
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -43,8 +42,6 @@ def make_chat_renderer(request):
             tokenizer = _make_tokenizer(*SPECIAL_TOKEN_SPELLINGS)
         elif mode == "intellect4":
             tokenizer = _make_tokenizer(BOS, *TAGS)
-        elif mode == "deepseek_v4":
-            tokenizer = get_deepseek_v4_tokenizer(_make_tokenizer())
         renderer = RENDERER_REGISTRY.load_renderer(mode, config, tokenizer)
         request.addfinalizer(renderer.shutdown)
         return renderer
@@ -82,21 +79,6 @@ class TestClosedTurns:
         renderer = make_chat_renderer(mode)
         assert _call_continues(renderer, "user", _NO_PROMPT) is False
         assert _call_continues(renderer, "assistant", _NO_PROMPT | _CONTINUE) is False
-
-    def test_deepseek_v4_keeps_eos_when_continuing(self, make_chat_renderer):
-        renderer = make_chat_renderer("deepseek_v4")
-        messages = [
-            {"role": "user", "content": "Say hello."},
-            {"role": "assistant", "content": "Hello"},
-        ]
-        params = renderer.resolve_chat_params(
-            RawChatParams(
-                continue_final_message=True,
-                chat_template_kwargs={"enable_thinking": False, "tokenize": False},
-            )
-        )
-        _, prompt = renderer.render_messages(messages, params)
-        assert prompt["prompt"].endswith("Hello<｜end▁of▁sentence｜>")
 
     @pytest.mark.parametrize(
         "mode, error", [("inkling", ValueError), ("intellect4", VLLMValidationError)]

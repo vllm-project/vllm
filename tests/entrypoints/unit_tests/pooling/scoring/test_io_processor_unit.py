@@ -503,9 +503,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
     config_cls(architectures=[architecture], use_sep_token=False).save_pretrained(
         tmp_path
     )
-    scoring_tokenizer.chat_template = (
-        _BLOCK_TEMPLATE + "{% if add_generation_prompt %}assistant:{% endif %}"
-    )
+    scoring_tokenizer.chat_template = _BLOCK_TEMPLATE
     scoring_tokenizer.save_pretrained(tmp_path)
     for filename, data in {
         "config_sentence_transformers.json": {"model_type": "CrossEncoder"},
@@ -714,55 +712,11 @@ def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
     assert prompt == "openai"
 
 
-def test_scoring_generation_prompt_precedence(multimodal_reranker_processor):
-    processor = multimodal_reranker_processor
-    # The saved template requests a generation prompt unless overridden.
-    processor.chat_template_config.default_chat_template_kwargs = {
-        "add_generation_prompt": None
-    }
+def test_scoring_inherits_saved_generation_prompt(multimodal_reranker_processor):
     with pytest.raises(VLLMValidationError, match="Cannot set both"):
-        processor.get_score_prompt(
+        multimodal_reranker_processor.get_score_prompt(
             "a", "bc", {}, chat_template_kwargs={"continue_final_message": True}
         )
-    processor.chat_template_config.default_chat_template_kwargs = {
-        "add_generation_prompt": False
-    }
-    prompt, _ = processor.get_score_prompt(
-        "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": None}
-    )
-    assert prompt == "query:adocument:bc"
-    prompt, _ = processor.get_score_prompt(
-        "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": True}
-    )
-    assert prompt == "query:adocument:bcassistant:"
-
-
-@pytest.mark.parametrize("flag", ["add_generation_prompt", "continue_final_message"])
-def test_scoring_rejects_auto_generation_flags(multimodal_reranker_processor, flag):
-    processor = multimodal_reranker_processor
-    processor.chat_template_config.default_chat_template_kwargs = {flag: "auto"}
-    with pytest.raises(VLLMValidationError, match=flag):
-        processor.get_score_prompt("a", "bc", {})
-
-
-@pytest.mark.parametrize("template", [None, "", "auto"])
-def test_scoring_unset_nested_template_uses_saved_defaults(
-    multimodal_reranker_processor, template
-):
-    prompt, _ = multimodal_reranker_processor.get_score_prompt(
-        "a", "bc", {}, chat_template_kwargs={"chat_template": template}
-    )
-    assert prompt == "query:adocument:bcassistant:"
-
-
-def test_scoring_nested_template_ignores_saved_defaults(multimodal_reranker_processor):
-    template = (
-        "{{ messages[0].role }}{% if add_generation_prompt %}assistant:{% endif %}"
-    )
-    prompt, _ = multimodal_reranker_processor.get_score_prompt(
-        "a", "bc", {}, chat_template_kwargs={"chat_template": template}
-    )
-    assert prompt == "query"
 
 
 def test_scoring_detects_structured_content_with_saved_template(
@@ -773,7 +727,7 @@ def test_scoring_detects_structured_content_with_saved_template(
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_content_format="auto"
     )
-    assert prompt == "query:adocument:bcassistant:"
+    assert prompt == "query:adocument:bc"
 
     document = "bc"
     max_chars = 2 * processor.model_config.max_model_len

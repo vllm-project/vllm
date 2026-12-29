@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import replace
 from functools import cached_property
 from typing import Any, TypeAlias, cast
 
@@ -12,7 +11,7 @@ from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import ChatParams, RawChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -817,41 +816,6 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             priorities=render_params["priorities"],
         )
 
-    def _resolve_score_chat_params(
-        self,
-        chat_template: str | None,
-        chat_template_kwargs: dict[str, Any] | None,
-        chat_template_content_format: ChatTemplateContentFormatOption | None,
-    ) -> ChatParams:
-        template_config = self.chat_template_config
-        if (
-            self.saved_chat_template is not None
-            and template_config.chat_template is None
-            and not chat_template
-            and (chat_template_kwargs or {}).get("chat_template") in (None, "", "auto")
-        ):
-            # Apply saved defaults before the renderer resolves the pooling flags.
-            defaults = template_config.default_chat_template_kwargs or {}
-            merged = merge_kwargs(self.saved_chat_template_kwargs, defaults)
-            # Preserve "auto" so generation flag validation rejects it.
-            for name in ("add_generation_prompt", "continue_final_message"):
-                if defaults.get(name) is not None:
-                    merged[name] = defaults[name]
-            template_config = replace(
-                template_config,
-                chat_template=self.saved_chat_template,
-                default_chat_template_kwargs=merged,
-            )
-
-        return self.renderer.resolve_chat_params(
-            RawChatParams(
-                chat_template=chat_template,
-                chat_template_content_format=chat_template_content_format or "auto",
-                chat_template_kwargs=chat_template_kwargs,
-            ),
-            template_config=template_config,
-        )
-
     def get_score_prompt(
         self,
         data_1: ScoreData,
@@ -867,11 +831,36 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_params = self._resolve_score_chat_params(
-            chat_template, chat_template_kwargs, chat_template_content_format
+        # Apply saved flags before the renderer fills in pooling defaults.
+        if (
+            self.saved_chat_template_kwargs
+            and self.chat_template_config.chat_template is None
+            and not chat_template
+            and (chat_template_kwargs or {}).get("chat_template") in (None, "", "auto")
+        ):
+            defaults = self.chat_template_config.default_chat_template_kwargs or {}
+            kwargs = dict(chat_template_kwargs or {})
+            for name in ("add_generation_prompt", "continue_final_message"):
+                if kwargs.get(name) is None and defaults.get(name) is None:
+                    kwargs[name] = self.saved_chat_template_kwargs.get(name)
+            chat_template_kwargs = kwargs
+
+        chat_params = self.renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template=chat_template,
+                chat_template_content_format=chat_template_content_format or "auto",
+                chat_template_kwargs=chat_template_kwargs,
+            ),
+            template_config=self.chat_template_config,
         )
         chat_template = chat_params.chat_template
         chat_template_kwargs = chat_params.chat_template_kwargs
+        if chat_template is None and self.saved_chat_template is not None:
+            chat_template = self.saved_chat_template
+            chat_template_kwargs = merge_kwargs(
+                self.saved_chat_template_kwargs, chat_template_kwargs
+            )
+
         given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:

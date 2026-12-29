@@ -19,17 +19,11 @@ from vllm.entrypoints.generate.generative_scoring.serving import (
 from vllm.entrypoints.generate.structured_decisions.protocol import (
     StructuredDecisionRequest,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    BatchChatCompletionRequest,
-    ChatCompletionRequest,
-)
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.pooling.classify.protocol import ClassificationChatRequest
-from vllm.entrypoints.pooling.embed.protocol import (
-    CohereEmbedRequest,
-    EmbeddingChatRequest,
-)
+from vllm.entrypoints.pooling.embed.protocol import EmbeddingChatRequest
 from vllm.entrypoints.pooling.pooling.protocol import PoolingChatRequest
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
@@ -74,49 +68,16 @@ def test_completion_request_still_validates_dict_bodies():
         CompletionRequest.model_validate({"model": "qwen", "prompt": ""})
 
 
-_MESSAGES = [{"role": "user", "content": "hello"}]
-GENERATION_FLAG_MODELS = [
-    (ChatCompletionRequest, {"messages": _MESSAGES}),
-    (BatchChatCompletionRequest, {"messages": [_MESSAGES]}),
-    (TokenizeChatRequest, {"messages": _MESSAGES}),
-    (EmbeddingChatRequest, {"messages": _MESSAGES}),
-    (CohereEmbedRequest, {"texts": ["hello"]}),
-]
-
-
-@pytest.mark.parametrize("request_model,payload", GENERATION_FLAG_MODELS)
-def test_request_models_reject_conflicting_generation_flags(request_model, payload):
-    with pytest.raises(VLLMValidationError, match="Cannot set both"):
-        request_model.model_validate(
-            {**payload, "continue_final_message": True, "add_generation_prompt": True}
+def test_tokenize_chat_request_still_validates_dict_bodies():
+    with pytest.raises(VLLMValidationError, match="add_generation_prompt"):
+        TokenizeChatRequest.model_validate(
+            {
+                "model": "qwen",
+                "messages": [{"role": "user", "content": "hello"}],
+                "continue_final_message": True,
+                "add_generation_prompt": True,
+            }
         )
-
-
-@pytest.mark.parametrize("request_model,payload", GENERATION_FLAG_MODELS)
-@pytest.mark.parametrize("flag", ["add_generation_prompt", "continue_final_message"])
-@pytest.mark.parametrize("value", [0, 1, "false", "true"])
-def test_request_models_reject_coerced_generation_flags(
-    request_model, payload, flag, value
-):
-    flags = {"add_generation_prompt": True, "continue_final_message": True}
-    flags[flag] = value
-    with pytest.raises(ValidationError, match=flag):
-        request_model.model_validate({**payload, **flags})
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [
-        {},
-        {"add_generation_prompt": None, "continue_final_message": None},
-        {"add_generation_prompt": False, "continue_final_message": True},
-        {"add_generation_prompt": True, "continue_final_message": False},
-    ],
-)
-def test_chat_request_preserves_generation_flags(flags):
-    request = ChatCompletionRequest.model_validate({"messages": _MESSAGES, **flags})
-    assert request.add_generation_prompt is flags.get("add_generation_prompt")
-    assert request.continue_final_message is flags.get("continue_final_message")
 
 
 CACHE_SALT_MODELS = [
