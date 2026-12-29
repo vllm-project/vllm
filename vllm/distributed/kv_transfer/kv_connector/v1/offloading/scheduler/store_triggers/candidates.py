@@ -5,16 +5,16 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     GroupOffloadConfig,
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
@@ -41,7 +41,6 @@ class KeyChunk(NamedTuple):
 class StoreCandidates(NamedTuple):
     """The computed chunks of a request that a trigger can store."""
 
-    num_offloadable_tokens: int
     keys: list[OffloadKey]
     positions: list[int]
     # the chunk of each key
@@ -55,7 +54,7 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
-) -> StoreCandidates:
+) -> StoreCandidates | None:
     """Select the computed chunks of a request, from the given chunk of each group.
 
     Args:
@@ -66,22 +65,33 @@ def select_store_candidates(
             not store yet.
 
     Returns:
-        The keys and positions of the reachable chunks, and the chunk range of
-        each group.
+        Return None only for a running request when no group can advance.
+        Otherwise return the reachable chunks and each group's range. A drain
+        needs the ranges to report dropped chunks even when no keys remain.
 
     """
     blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
+    finished = req.is_finished()
 
     if req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
-    elif req.is_finished():
+    elif finished:
         num_tokens_after_batch = _committed_num_tokens(req)
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
 
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
+    # At finish, a sliding-window group can revisit an earlier tail.
+    if not finished and all(
+        start >= req_status.storable_chunks(group, state, num_offloadable_tokens)
+        for group, state, start in zip(
+            config.kv_group_configs, req_status.group_states, start_chunk_idxs
+        )
+    ):
+        return None
+
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
 
     # Filter out chunks skipped due to sliding window attention / SSM
@@ -106,14 +116,14 @@ def select_store_candidates(
         )
         final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
         reconsider_final_swa_tail = (
-            req.is_finished()
+            finished
             and num_chunks != prompt_horizon_chunks
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
         )
         if config.retention_interval is not None:
             store_horizon_chunks = None
-        elif req.is_finished():
+        elif finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -166,7 +176,6 @@ def select_store_candidates(
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
-        num_offloadable_tokens,
         new_offload_keys,
         positions,
         new_offload_key_chunks,

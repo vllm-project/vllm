@@ -119,7 +119,10 @@ fn replayed_tool_arguments_render_best_effort() {
         messages: vec![
             ChatMessage::user("lookup"),
             ChatMessage::assistant_blocks(vec![
-                call("valid", r#"{"city": "東京", "days": 3, "units": ["c"]}"#),
+                call(
+                    "valid",
+                    r#"{"city": "東京", "days": 3, "units": ["c", 1e-05]}"#,
+                ),
                 call("malformed", "{not json"),
                 call("list", r#"[{"x": 1}]"#),
             ]),
@@ -131,7 +134,7 @@ fn replayed_tool_arguments_render_best_effort() {
     let prompt = tokenizer.decode(&token_ids, false).unwrap();
     assert!(prompt.contains(
         "<tool_call>\n<function=valid>\n<parameter=city>\n東京\n</parameter>\n\
-         <parameter=days>\n3\n</parameter>\n<parameter=units>\n[\"c\"]\n</parameter>\n\
+         <parameter=days>\n3\n</parameter>\n<parameter=units>\n[\"c\", 1e-05]\n</parameter>\n\
          </function>\n</tool_call>\
          <tool_call>\n<function=malformed>\n</function>\n</tool_call>\
          <tool_call>\n<function=list>\n</function>\n</tool_call>"
