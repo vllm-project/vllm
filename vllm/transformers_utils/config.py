@@ -41,6 +41,7 @@ from .repo_utils import (
     get_hf_file_to_dict,
     hf_api,
     list_repo_files,
+    maybe_download_from_modelscope,
     try_get_local_file,
     with_retry,
 )
@@ -1383,11 +1384,44 @@ def get_hf_image_processor_config(
     revision: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
-    # ModelScope does not provide an interface for image_processor
-    if envs.VLLM_USE_MODELSCOPE:
-        return dict()
+    if not envs.VLLM_USE_MODELSCOPE:
+        return get_image_processor_config(
+            model, token=hf_token, revision=revision, **kwargs
+        )
+
+    model_path = Path(model)
+    if model_path.exists():
+        if not model_path.is_dir():
+            return dict()
+        local_dir: str | Path = model
+    else:
+        # huggingface_hub's cached_file cannot resolve ModelScope repos;
+        # download only config JSONs via ModelScope before loading locally.
+        try:
+            downloaded = maybe_download_from_modelscope(
+                model,
+                revision=revision,
+                download_dir=kwargs.get("cache_dir"),
+                allow_patterns=["*config*.json"],
+                local_files_only=bool(kwargs.get("local_files_only", False)),
+            )
+            if not downloaded:
+                return dict()
+            local_dir = downloaded
+        except Exception:
+            logger.warning(
+                "Failed to load image processor config for ModelScope model %s; "
+                "returning an empty config.",
+                model,
+                exc_info=True,
+            )
+            return dict()
+
     return get_image_processor_config(
-        model, token=hf_token, revision=revision, **kwargs
+        local_dir,
+        token=hf_token,
+        revision=revision,
+        **{**kwargs, "local_files_only": True},
     )
 
 
