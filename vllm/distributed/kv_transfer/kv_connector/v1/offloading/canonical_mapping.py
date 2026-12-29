@@ -288,6 +288,22 @@ def _layer_mapping(
         ):
             return None
         row = page // bs
+        if kv_cache is not None:
+            if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim != 4:
+                return None
+            elem = kv_cache.element_size()
+            kbs = kv_cache.shape[2]
+            if (
+                row % elem
+                or kbs <= 0
+                or bs % kbs
+                or tuple(kv_cache.shape)
+                != (num_blocks * (bs // kbs), 1, kbs, row // elem)
+                or kv_cache.stride(3) != 1
+                or (kbs > 1 and kv_cache.stride(2) * elem != row)
+                or (kbs < bs and kv_cache.stride(0) * elem != kbs * row)
+            ):
+                return None
         return CanonicalPageMapping(
             canonical_page_size_bytes=ctx.cp_size * page,
             local_page_size_bytes=page,

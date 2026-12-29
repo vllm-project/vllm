@@ -671,3 +671,39 @@ def test_derive_refuses_foreign_worker_groups():
         )
         == {}
     )
+
+
+def test_mla_validates_tensor_view_shape_and_strides():
+    """Packed and kernel-block-split unpadded MLA views certify, while
+    non-contiguous or list views fail closed."""
+    spec = _mla_spec()
+    page = spec.real_page_size_bytes
+    packed_buf = torch.zeros(NUM_BLOCKS * 2 * page, dtype=torch.int8)
+    packed_view = packed_buf.as_strided(
+        (NUM_BLOCKS, 1, spec.block_size, spec.head_size),
+        (2 * page, page, spec.head_size, 1),
+    )
+    mapping = _try_mapping(spec, packed_view, _ctx(0, tp=2))
+    assert mapping is not None
+    assert mapping.parallelism_agnostic
+    assert mapping.canonical_page_size_bytes == page
+
+    # Contiguous kernel-block-split unpadded pages stay one contiguous span.
+    split_view = torch.zeros(
+        NUM_BLOCKS * 2, 1, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )
+    split_mapping = _try_mapping(spec, split_view, _ctx(0, tp=2))
+    assert split_mapping == mapping
+
+    # Non-contiguous split kernel blocks (stride gap between kernel blocks) fail closed.
+    split_gapped = torch.zeros(
+        NUM_BLOCKS * 2, 2, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )[:, :1]
+    assert _try_mapping(spec, split_gapped, _ctx(0, tp=2)) is None
+
+    # Non-contiguous inner token stride or list views fail closed.
+    gapped = torch.zeros(
+        NUM_BLOCKS, 1, spec.block_size, spec.head_size * 2, dtype=torch.int8
+    )[:, :, :, : spec.head_size]
+    assert _try_mapping(spec, gapped, _ctx(0, tp=2)) is None
+    assert _try_mapping(spec, [packed_view], _ctx(0, tp=2)) is None
