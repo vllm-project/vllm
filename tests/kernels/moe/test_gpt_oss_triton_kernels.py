@@ -699,6 +699,9 @@ def test_gfx12x_tiles(num_rows: int, num_experts: int, block_m: int | None) -> N
     assert _gfx12x_tiles(num_rows, num_experts) == _gfx12x_expected_tiles(block_m)
 
 
+@pytest.mark.skipif(
+    get_triton_kernels_version() != "3.8", reason="tile constraints are 3.8-only"
+)
 @pytest.mark.parametrize("entry", ["fused", "unfused"])
 def test_gfx12x_tiles_are_set_per_call(monkeypatch, entry) -> None:
     """Both matmul paths pin the tiles on every call, and restore the default."""
