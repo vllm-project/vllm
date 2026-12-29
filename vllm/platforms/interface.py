@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.inputs import EngineInput
     from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
     from vllm.pooling_params import PoolingParams
@@ -253,6 +254,14 @@ class Platform:
             return False
 
         return cumem_available
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> "MemAllocator":
+        """Return the platform's sleep-mode memory allocator instance."""
+        raise RuntimeError(
+            "Sleep mode allocator is not available on platform "
+            f"{cls.__name__} (device_type={getattr(cls, 'device_type', '')})."
+        )
 
     def defer_lora_linear_bias(self) -> bool:
         """Whether row-parallel LoRA adds bias after the TP all-reduce.
@@ -1373,6 +1382,16 @@ class Platform:
         KV cache), at least. The sizing keeps the larger of this and the
         profiled peak. 0: the profiled peak alone."""
         return 0
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        """Whether this platform supports non-gated MoE activations."""
+        return cls._enum in (
+            PlatformEnum.CUDA,
+            PlatformEnum.ROCM,
+            PlatformEnum.XPU,
+            PlatformEnum.CPU,
+        )
 
     @classmethod
     def supports_eplb(cls) -> bool:
