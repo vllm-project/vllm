@@ -76,9 +76,9 @@ impl ChatEventStream {
     }
 
     /// Return the prompt text rendered from the chat template, when requested
-    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text)
-    /// and the renderer produced text rather than token IDs. With multimodal
-    /// content, placeholders are not expanded yet.
+    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text).
+    /// It is decoded from the token IDs when the renderer produced those. With
+    /// multimodal content, placeholders are not expanded yet.
     pub fn prompt_text(&self) -> Option<&str> {
         self.prompt_text.as_deref()
     }
@@ -190,6 +190,8 @@ trait_set! {
 #[cfg(test)]
 mod tests {
 
+    use std::assert_matches;
+
     use futures::stream;
     use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
     use vllm_llm::FinishReason;
@@ -224,11 +226,11 @@ mod tests {
         );
 
         let error = stream.collect_message().await.expect_err("missing done");
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::StreamClosedBeforeTerminalOutput { request_id }
             if request_id == "chat-missing-done"
-        ));
+        );
     }
 
     #[tokio::test]
@@ -243,6 +245,7 @@ mod tests {
                     prompt_logprobs: Some(DecodedPromptLogprobs {
                         first_token_id: 0,
                         first_token: "o".to_string(),
+                        detokenized: true,
                         scored_positions: vec![DecodedPositionLogprobs {
                             entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                         }],
@@ -291,6 +294,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],

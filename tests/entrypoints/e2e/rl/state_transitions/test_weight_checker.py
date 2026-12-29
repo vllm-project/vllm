@@ -91,9 +91,11 @@ class TestSingleGPU:
             ("/weight_checker", {"action": "frobnicate"}),
             ("/weight_checker", {"action": "compare"}),
             ("/weight_checker", {"action": "checksum", "model": "invalid"}),
+            ("/weight_checker", {"action": "checksum", "model": None}),
             ("/weight_checker", []),
             ("/weight_checker", None),
             ("/finish_weight_update", {"model": "invalid"}),
+            ("/finish_weight_update", {"model": None}),
         ],
     )
     def test_invalid_request_returns_400(self, server_url, path, payload):

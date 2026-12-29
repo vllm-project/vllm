@@ -13,14 +13,17 @@ gdp_recur.py instead.
 import functools
 import importlib
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
 from itertools import accumulate
+from typing import cast
 
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
+from typing_extensions import override
 
-from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import MambaDType, MambaSSMDType
 from vllm.config.model import ModelDType
 from vllm.distributed import (
@@ -73,6 +76,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     metadata_cached,
 )
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+from vllm.utils.math_utils import round_down
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
     direct_register_custom_op,
@@ -81,6 +85,13 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheLayerConfig,
+    get_reusable_prefix_length,
+    is_mamba_prefill_checkpoint_valid,
+)
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -494,6 +505,113 @@ def _gdp_checkpoint_split(
     return split
 
 
+DEFAULT_GDP_PROMPT_REFRESH_INTERVAL = 16
+
+
+class GDPStateManager(MambaManager):
+    """Keep evictable GDP prompt states recent while attention retains its KV."""
+
+    @dataclass(frozen=True, slots=True)
+    class Params(MambaManager.Params):
+        prompt_refresh_interval: int = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
+
+        def __post_init__(self) -> None:
+            interval = self.prompt_refresh_interval
+            if type(interval) is not int or interval not in (8, 16, 32):
+                raise ValueError("gdp_prompt_refresh_interval must be 8, 16 or 32")
+
+    _steps_since_refresh = 0
+
+    @override
+    def _select_prefill_checkpoint(
+        self,
+        query_start: int,
+        query_end: int,
+        prefill_end: int,
+        num_prompt_tokens: int | None,
+        retention_interval: int | None,
+    ) -> int:
+        exact = super()._select_prefill_checkpoint(
+            query_start, query_end, prefill_end, num_prompt_tokens, retention_interval
+        )
+        # If the last chunk crosses a page, saving that boundary handles
+        # tail edits at the cost of replaying the tail on unchanged returns.
+        if query_start <= 0 or self.block_size != self.scheduler_block_size:
+            return exact
+        page = round_down(exact, self.block_size)
+        if page == query_start + self.block_size and is_mamba_prefill_checkpoint_valid(
+            query_start,
+            query_end,
+            page,
+            self.block_pool.hash_block_size,
+            self.prefill_checkpoint_alignment,
+        ):
+            return page
+        return exact
+
+    @override
+    def new_step_starts(self) -> None:
+        super().new_step_starts()
+        params = cast(GDPStateManager.Params, self.manager_config.params)
+        interval = params.prompt_refresh_interval
+        self._steps_since_refresh = (self._steps_since_refresh + 1) % interval
+
+    @override
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        super().cache_blocks(
+            request, num_tokens, retention_interval, replay_boundaries=replay_boundaries
+        )
+        if self._steps_since_refresh == 0:
+            self._refresh_prompt(request)
+
+    @override
+    def cache_blocks_on_free(self, request: Request) -> None:
+        if request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            self._refresh_prompt(request)
+        super().cache_blocks_on_free(request)
+
+    def _refresh_prompt(self, request: Request) -> None:
+        computed = request.num_computed_tokens - request.num_in_flight_tokens
+        if (
+            computed < request.num_prompt_tokens
+            or not self.has_prefill_checkpoint_blocks
+            or self.cache_hit_alignment_tokens >= self.block_size
+            or self.block_size != self.scheduler_block_size
+        ):
+            return
+        pool = self.block_pool
+        unit = pool.hash_block_size
+        replay = get_reusable_prefix_length(
+            request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit
+        )
+        # A suffix edit may still match the last full block. Favor exact replay.
+        full = round_down(replay, self.block_size)
+        boundaries = (full, replay) if full != replay else (replay,)
+        group_ids = [self.kv_cache_group_id]
+        for boundary in boundaries:
+            idx = boundary // unit - 1
+            if not 0 <= idx < len(request.block_hashes):
+                continue
+            blocks = pool.get_cached_block(request.block_hashes[idx], group_ids)
+            if blocks is None:
+                continue
+            (block,) = blocks
+            if block.ref_cnt == 0:
+                pool.free_block_queue.remove(block)
+                pool.free_block_queue.append(block)
+
+
 class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     """Gated DeltaProduct linear attention.
 
@@ -682,6 +800,30 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
         )
+
+    @override
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        config = super().get_kv_cache_config(vllm_config)
+        cache = vllm_config.cache_config
+        if (
+            config is None
+            or not cache.enable_prefix_caching
+            or cache.prefix_cache_retention_interval != 0
+            or cache.enable_mamba_shared_prefix_checkpoint
+            or vllm_config.kv_transfer_config is not None
+        ):
+            return config
+        if config.manager_cls is not MambaManager:
+            raise RuntimeError(
+                f"Expected MambaManager, got {config.manager_cls.__name__}. "
+                "Revisit the Nemotron Shortcut checkpoint workaround for #61281."
+            )
+        params = asdict(config.manager_config.params)
+        extra = vllm_config.additional_config
+        key = "gdp_prompt_refresh_interval"
+        if isinstance(extra, dict) and key in extra:
+            params["prompt_refresh_interval"] = extra[key]
+        return replace(config, manager_config=GDPStateManager.config(**params))
 
     def get_kv_cache_spec(self, vllm_config):
         return create_conv_temporal_state_spec(
