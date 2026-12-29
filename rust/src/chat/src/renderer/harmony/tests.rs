@@ -16,11 +16,14 @@ use super::HarmonyChatRenderer;
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
-use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::event::{AssistantContentBlock, AssistantToolCall, Phase};
 use crate::renderer::test_utils::{
-    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_declaration_request,
+    tool_search_request,
 };
-use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode, OperatorRole,
+};
 
 const PINNED_DATE: &str = "2025-06-28";
 const FIXTURE_OPTIONS: FixtureRequestOptions = FixtureRequestOptions {
@@ -159,6 +162,60 @@ fn renders_mid_conversation_developer_tools_fixture() {
     );
 }
 
+/// A tool declaration is a developer message with a tools section, and its
+/// text is that message's instructions. System text in system-instructions
+/// mode is a system message before it instead, as without the tools.
+#[test]
+fn tool_declaration_text_follows_its_role() {
+    let system = tool_declaration_request(Some(OperatorRole::System));
+    let developer = tool_declaration_request(Some(OperatorRole::Developer));
+    assert_eq!(render_prompt_text(&system), render_prompt_text(&developer));
+
+    let renderer = test_renderer(true);
+    let after_user = |request| {
+        let prompt = render_prompt_text_with(&renderer, request);
+        let (_, declaration) = prompt.split_once("question<|end|>").unwrap();
+        declaration.to_string()
+    };
+    expect![[r#"
+        <|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
+        policy
+        Knowledge cutoff: 2024-06
+        Current date: 2025-06-28
+
+        Reasoning: medium
+
+        # Valid channels: analysis, commentary, final. Channel must be included for every message.
+        Calls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools
+
+        ## functions
+
+        namespace functions {
+
+        // Look up
+        type lookup = (_: {
+        }) => any;
+
+        } // namespace functions<|end|><|start|>assistant"#]].assert_eq(&after_user(&system));
+    expect![[r#"
+        <|start|>developer<|message|># Instructions
+
+        policy
+
+        # Tools
+
+        ## functions
+
+        namespace functions {
+
+        // Look up
+        type lookup = (_: {
+        }) => any;
+
+        } // namespace functions<|end|><|start|>assistant"#]]
+    .assert_eq(&after_user(&developer));
+}
+
 #[test]
 fn drops_stale_analysis_fixture() {
     assert_fixture(
@@ -284,6 +341,79 @@ fn rejects_continue_final_assistant() {
 }
 
 #[test]
+fn writes_text_to_the_channel_its_phase_names() {
+    // One message that holds both phases: each text goes to its own channel,
+    // and the `final` answer drops the message's analysis.
+    let text = |text: &str, phase| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: Some(phase),
+    };
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Weather?"),
+            ChatMessage::assistant_blocks(vec![
+                text("Checking.", Phase::Commentary),
+                AssistantContentBlock::Reasoning {
+                    text: "Dropped.".to_string(),
+                },
+                text("Sunny.", Phase::FinalAnswer),
+            ]),
+            ChatMessage::user("Thanks."),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+    let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
+    expect!["<|message|>Weather?<|end|><|start|>assistant<|channel|>commentary<|message|>Checking.<|end|><|start|>assistant<|channel|>final<|message|>Sunny.<|end|><|start|>user<|message|>Thanks.<|end|><|start|>assistant"].assert_eq(conversation);
+}
+
+/// Python writes the commentary of a tool-call turn before its reasoning.
+#[test]
+fn writes_assistant_blocks_in_their_order() {
+    let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+        text: text.to_string(),
+    };
+    let text = |text: &str| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: None,
+    };
+    let call = |id: &str| {
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: id.to_string(),
+            name: "f".to_string(),
+            arguments: "{}".to_string(),
+        })
+    };
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Weather?"),
+            ChatMessage::assistant_blocks(vec![
+                reasoning("Look it up."),
+                text("Checking"),
+                text(" now."),
+                call("call_1"),
+                reasoning("Once more."),
+                call("call_2"),
+            ]),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+    let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
+    expect![[r#"
+        <|message|>Weather?<|end|>
+        <|start|>assistant<|channel|>analysis<|message|>Look it up.<|end|>
+        <|start|>assistant<|channel|>commentary<|message|>Checking now.<|end|>
+        <|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>
+        <|start|>assistant<|channel|>analysis<|message|>Once more.<|end|>
+        <|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>
+        <|start|>assistant"#]]
+    .assert_eq(&conversation.replace("<|start|>", "\n<|start|>"));
+}
+
+#[test]
 fn no_generation_prompt_omits_trailing_assistant_start() {
     let mut request = fixture_request("simple_user.json");
     request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
@@ -312,7 +442,6 @@ struct PythonParityCase {
 /// Token IDs match Python vLLM's Harmony path, with both tokenizer backends
 /// of the GPT-OSS checkpoint.
 #[tokio::test]
-#[serial_test::file_serial(hf_gpt_oss)]
 async fn matches_python_token_ids() {
     let fixtures: PythonParityFixtures =
         serde_json::from_str(include_str!("fixtures/python_parity.json")).unwrap();

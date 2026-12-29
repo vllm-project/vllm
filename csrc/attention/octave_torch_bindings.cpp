@@ -1,6 +1,6 @@
-// Op registration for the Octave KV cache kernels (_C_stable_libtorch,
-// LibTorch stable ABI). Built only for gfx1100, gfx1151 and gfx942; see
-// CMakeLists.txt.
+// Op registration for the Octave KV cache kernels (_C,
+// LibTorch stable ABI). Built only for gfx1100, gfx1150, gfx1151 and gfx942;
+// see CMakeLists.txt.
 #include <optional>
 
 #include <torch/csrc/stable/library.h>

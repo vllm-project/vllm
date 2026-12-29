@@ -119,7 +119,13 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
                     cache.cache_dtype not in ("fp8", "fp8_e4m3"),
                     "KV cache dtypes other than FP8 E4M3",
                 ),
-                (bool(cache.kv_cache_dtype_skip_layers), "mixed KV cache dtypes"),
+                (
+                    bool(
+                        cache.kv_cache_dtype_skip_layers
+                        or cache.kv_cache_dtype_per_layer
+                    ),
+                    "mixed KV cache dtypes",
+                ),
                 (
                     backend not in (None, AttentionBackendEnum.FLASHINFER_MLA_SPARSE),
                     "attention backends other than FLASHINFER_MLA_SPARSE",
@@ -160,6 +166,8 @@ def platform_policy(
     from vllm.platforms import current_platform
 
     if not current_platform.is_device_capability_family(90):
+        if vllm_config.parallel_config.tensor_parallel_size == 8:
+            return {"moe": "1-10:per_route,11-64:grouped"} | overrides
         return overrides
     policy = _SM90_OVERRIDES | overrides
     if not _supports_sm90_dsa(vllm_config):
