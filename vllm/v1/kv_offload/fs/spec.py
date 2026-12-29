@@ -17,7 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
+from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option, get_int_option
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
@@ -66,6 +66,12 @@ class FSOffloadingSpec(OffloadingSpec):
         if not root_dir:
             raise ValueError("root_dir must be specified in kv_connector_extra_config")
         self.root_dir: str = root_dir
+        if get_int_option(self.extra_config, "sync_load_budget_bytes", 0):
+            raise ValueError(
+                "sync_load_budget_bytes is not supported by FSOffloadingSpec. "
+                "Remove sync_load_budget_bytes from kv_connector_extra_config or use "
+                "a spec that supports it."
+            )
         self.index_size = int(
             self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         )
