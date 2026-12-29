@@ -1762,6 +1762,37 @@ class TestARCPolicy:
         # target should have increased
         assert arc_policy.target_t1_size > initial_target
 
+    @pytest.mark.parametrize("ghost_list", ["b1", "b2"])
+    def test_ghost_hit_moves_to_t2(self, ghost_list: str):
+        """A chunk stored again after its eviction was accessed before."""
+        cpu_manager, arc_policy = self._make_manager(num_chunks=1, enable_events=False)
+        key, other = to_keys([1, 2])
+        store_independent_keys(cpu_manager, [key])
+        if ghost_list == "b2":
+            reuse_keys(cpu_manager, [key])
+        store_independent_keys(cpu_manager, [other])
+        assert key in getattr(arc_policy, ghost_list)
+
+        ctx = make_req_context("ghost-hit")
+        trigger = StoreTrigger.ON_COMPUTE
+        assert cpu_manager.prepare_store([key], [16], ctx, trigger=trigger) is not None
+        cpu_manager.complete_store([key], [16], ctx, trigger=trigger)
+        # like any reuse, it counts when the request finishes
+        assert key in arc_policy.t1
+
+        cpu_manager.on_request_finished(ctx)
+        assert key in arc_policy.t2
+        assert key not in arc_policy.t1
+
+    def test_returning_chunk_outlives_one_off_chunks(self):
+        cpu_manager, arc_policy = self._make_manager(num_chunks=2, enable_events=False)
+        returning, *one_off = to_keys(range(1, 8))
+        store_independent_keys(cpu_manager, [returning, *one_off[:2]])
+        assert returning in arc_policy.b1
+
+        store_independent_keys(cpu_manager, [returning, *one_off[2:]])
+        assert arc_policy.get(returning) is not None
+
     def test_t1_t2_eviction_policy(self):
         """Tests that ARC evicts from T1 or T2 based on target_t1_size.
         If |T1| >= target_t1_size, evict from T1, otherwise from T2.
@@ -2967,8 +2998,8 @@ def test_arc_ghost_hit_adapts_once_per_request_before_insertion():
         [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.on_request_finished(ghost_ctx)
-    assert ghost_key in policy.t1
-    assert ghost_key not in policy.t2
+    assert ghost_key in policy.t2
+    assert ghost_key not in policy.t1
 
 
 def test_arc_pending_chunk_is_not_a_frequency_hit():

@@ -1682,6 +1682,18 @@ def test_triton_replayssm_plans_in_first_layer_of_each_group():
     assign_replayssm_decode_planners(config, ctx)
 
     assert [m._plans_replayssm_decode for m in mixers] == [True, True, False]
+    assert mixers[2]._replayssm_cursor is None
+    for mixer in mixers[:2]:
+        cursor = mixer._replayssm_cursor
+        assert cursor is not None
+        assert cursor.data_ptr() == mixer.kv_cache[-1].data_ptr()
+
+    bind_kv_cache_to_layers(
+        {names[0]: torch.zeros((4, 1, 1, 128), dtype=torch.int8)}, ctx
+    )
+    mixers[0].kv_cache[-1][1, 0] = 7
+    cursor = mixers[0]._replayssm_cursor
+    assert cursor is not None and cursor[1].item() == 7
 
 
 def test_bind_kv_cache(default_vllm_config):

@@ -16,11 +16,14 @@ from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 
 @dataclass(slots=True)
-class _RunningT1Keys:
-    """T1 chunks used by a request that has not finished, by position."""
+class _RunningRequestKeys:
+    """Keys of an unfinished request: its T1 chunks by position, its ghost hits."""
 
     # Ascending (token position, key) of the request's chunks still in T1.
     entries: list[tuple[int, OffloadKey]] = field(default_factory=list)
+    # Keys the request offered to store that were in B1 or B2. They may never
+    # reach T1.
+    ghost_hits: set[OffloadKey] = field(default_factory=set)
 
 
 class ARCCachePolicy(CachePolicy):
@@ -41,7 +44,8 @@ class ARCCachePolicy(CachePolicy):
            - Ready chunks reused by a request move from T1 to T2 once, or
              move to the MRU end of T2.
            - B1/B2 misses adjust target_t1_size once per request before
-             insertion removes their ghost entries.
+             insertion removes their ghost entries. They are not the first
+             access either, so these chunks also move to T2.
 
         3. Chunk eviction (evict) - Adaptive Replacement:
            Determines eviction source based on adaptive target:
@@ -51,7 +55,8 @@ class ARCCachePolicy(CachePolicy):
 
         4. Chunk insertion (insert):
            New chunks are always inserted into T1 and removed from B1/B2 if
-           present. A later request reuse may promote them to T2. While the
+           present. A ghost hit moves to T2 when the request that offered it
+           finishes, other chunks when a later request reuses them. While the
            inserting request runs, eviction takes its chunks tail first, so
            store batches never leave a resident tail behind an evicted head.
 
@@ -85,8 +90,8 @@ class ARCCachePolicy(CachePolicy):
         )  # ((t1_unret, t1_ret), (t2_unret, t2_ret))
         # T1 chunk of unfinished requests -> {req_id: token position}.
         self._running: dict[OffloadKey, dict[str, int]] = {}
-        # Unfinished requests' T1 chunks, by req_id.
-        self._running_by_request: dict[str, _RunningT1Keys] = {}
+        # Unfinished requests' keys, by req_id.
+        self._running_by_request: dict[str, _RunningRequestKeys] = {}
 
     def _unindex(self, key: OffloadKey) -> None:
         location = self._evictable.pop(key, None)
@@ -123,10 +128,10 @@ class ARCCachePolicy(CachePolicy):
             state = self._running_by_request[req_id]
             del state.entries[bisect.bisect_left(state.entries, (position, key))]
 
-    def _get_running_keys(self, req_context: ReqContext) -> _RunningT1Keys:
+    def _get_running_keys(self, req_context: ReqContext) -> _RunningRequestKeys:
         state = self._running_by_request.get(req_context.req_id)
         if state is None:
-            state = _RunningT1Keys()
+            state = _RunningRequestKeys()
             self._running_by_request[req_context.req_id] = state
         return state
 
@@ -214,8 +219,9 @@ class ARCCachePolicy(CachePolicy):
     def on_store_miss(
         self, keys: Iterable[OffloadKey], req_context: ReqContext
     ) -> None:
-        for key in reversed(list(keys)):
-            self._adapt_to_ghost_hit(key)
+        self._get_running_keys(req_context).ghost_hits.update(
+            key for key in reversed(list(keys)) if self._adapt_to_ghost_hit(key)
+        )
 
     @override
     def on_request_finished(
@@ -226,6 +232,8 @@ class ARCCachePolicy(CachePolicy):
     ) -> None:
         state = self._running_by_request.pop(req_context.req_id, None)
         if state is not None:
+            if state.ghost_hits:
+                reused_keys = reused_keys | state.ghost_hits
             for _, key in state.entries:
                 owners = self._running[key]
                 del owners[req_context.req_id]
@@ -244,7 +252,8 @@ class ARCCachePolicy(CachePolicy):
                     self._bump_rank(key, in_t2=True)
                 continue
 
-            # Ready chunks reused by this request count as one access.
+            # Ready chunks reused by this request count as one access, and so
+            # do chunks it stored again after their eviction.
             if key in self.t1:
                 self._release_running(key)
                 chunk = self.t1.pop(key)
@@ -318,7 +327,7 @@ class ARCCachePolicy(CachePolicy):
         # per-state cursor index below which entries are unvisited, per-entry
         # resume iterators over a suspended shared key's owners, and shared
         # keys whose owners have already been fully scanned on this pass.
-        draining: list[tuple[_RunningT1Keys, int | None]] = []
+        draining: list[tuple[_RunningRequestKeys, int | None]] = []
         active_states: set[int] = set()
         cursors: dict[int, int] = {}
         owner_iters: dict[tuple[int, int], Iterator[tuple[str, int]]] = {}
@@ -337,7 +346,7 @@ class ARCCachePolicy(CachePolicy):
                     return key, chunk
             return None
 
-        def push_draining(state: _RunningT1Keys, stop_pos: int | None) -> bool:
+        def push_draining(state: _RunningRequestKeys, stop_pos: int | None) -> bool:
             state_id = id(state)
             if state_id in active_states:
                 return False
