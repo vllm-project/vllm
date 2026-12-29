@@ -237,6 +237,30 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    def get_hybrid_backfill_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        num_reconciled_tokens: int,
+    ) -> tuple[int, int] | None:
+        """Back a divergent local hybrid hit with one external boundary.
+
+        Called for connectors with `supports_divergent_local_hybrid_hits` when
+        the local per-group hits diverged and `get_num_new_matched_tokens()`
+        found nothing beyond them. `num_computed_tokens` is the (block-aligned)
+        deeper local hit; `num_reconciled_tokens` is the hit every group
+        agrees on, which the scheduler resumes from otherwise.
+
+        Returns:
+            `(num_local, num_external)`: keep the local prefix up to
+            `num_local` and asynchronously load `num_external` tokens past it,
+            so that their sum, above `num_reconciled_tokens`, has valid state
+            in every group. `(0, 0)` to reconcile, or `None` to retry on a
+            later step.
+
+        """
+        return (0, 0)
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
