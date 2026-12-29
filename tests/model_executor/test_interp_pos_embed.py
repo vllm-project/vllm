@@ -82,7 +82,8 @@ def test_default_path_preserves_layout_and_no_grad_on_uncached_fallback(
     # When max_bytes > 0, populate the cache first so (6, 6) overflows.
     if max_bytes > 0:
         with torch.no_grad():
-            _ = layer(weight, (4, 4) if weight_ndim == 4 else (5, 5))
+            _ = layer(weight, (2, 2))
+        assert layer._entries
 
     # Call OUTSIDE no_grad/inference_mode with requires_grad=True input.
     out = layer(weight, (6, 6))

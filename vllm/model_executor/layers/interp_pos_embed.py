@@ -122,7 +122,11 @@ class InterpolatedPosEmbed(PluggableLayer):
         out.data.copy_(self._interpolate_native(weight, *tgt, *src))
 
     def forward(
-        self, weight: torch.Tensor, tgt_size: int | tuple[int, int]
+        self,
+        weight: torch.Tensor,
+        tgt_size: int | tuple[int, int],
+        *,
+        use_cache: bool = True,
     ) -> torch.Tensor:
         tgt = (tgt_size, tgt_size) if isinstance(tgt_size, int) else tgt_size
         src = (
@@ -138,7 +142,7 @@ class InterpolatedPosEmbed(PluggableLayer):
             if weight.ndim == 4
             else (1, tgt[0] * tgt[1] + self.num_prefix_tokens, weight.size(-1))
         )
-        if self._buffer.device == weight.device:
+        if use_cache and self._buffer.device == weight.device:
             weight_id = (weight.data_ptr(), weight._version, weight.dtype)
             if (
                 self._weight_id == weight_id

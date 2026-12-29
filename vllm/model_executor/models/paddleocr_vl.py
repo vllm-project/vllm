@@ -33,7 +33,6 @@ from transformers import (
 )
 from transformers.activations import GELUActivation
 from transformers.image_utils import ChannelDimension
-from transformers.utils import torch_int
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
@@ -474,24 +473,9 @@ class SiglipVisionEmbeddings(nn.Module):
             new_height = height // self.patch_size
             new_width = width // self.patch_size
 
-        if use_cache:
-            return self._abs_pos_embed(
-                self.position_embedding.weight, (new_height, new_width)
-            )
-
-        weight = self.position_embedding.weight
-        num_positions, dim = weight.shape
-        sqrt_num_positions = torch_int(num_positions**0.5)
-        patch_pos_embed = weight.reshape(
-            1, sqrt_num_positions, sqrt_num_positions, dim
-        ).permute(0, 3, 1, 2)
-        patch_pos_embed = nn.functional.interpolate(
-            patch_pos_embed,
-            size=(new_height, new_width),
-            mode="bilinear",
-            align_corners=False,
+        return self._abs_pos_embed(
+            self.position_embedding.weight, (new_height, new_width), use_cache=use_cache
         )
-        return patch_pos_embed.permute(0, 2, 3, 1).reshape(1, -1, dim)
 
     def forward(
         self,

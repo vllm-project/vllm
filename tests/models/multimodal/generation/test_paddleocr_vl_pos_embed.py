@@ -162,6 +162,11 @@ def test_capacity_exhaustion_preserves_pinned_slots_and_accuracy():
 
 def test_cold_capture_and_uncached_flag_do_not_populate_cache(monkeypatch):
     emb = _make_embeddings()
+    assert emb.position_embedding.weight.requires_grad
+    out = emb.interpolate_pos_encoding(2, 16, True, use_cache=False)
+    assert not out.requires_grad
+    assert not emb._abs_pos_embed._entries
+
     with (
         torch.inference_mode(),
         patch.object(F, "interpolate", wraps=F.interpolate) as spy,
