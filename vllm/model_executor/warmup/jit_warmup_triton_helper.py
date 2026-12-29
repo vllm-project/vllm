@@ -3,9 +3,9 @@
 import ast
 import inspect
 from abc import abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import cache, cached_property, update_wrapper
@@ -252,6 +252,36 @@ def compile_triton_warmup(compile_all: Callable[[], None], num_keys: int) -> Non
 
     # Older Triton versions leave async mode active on compilation failure.
     copy_context().run(compile_in_context)
+
+
+_compile_only: ContextVar[bool] = ContextVar("triton_compile_only", default=False)
+
+
+@contextmanager
+def triton_compile_only() -> Generator[None]:
+    """Compile the Triton kernels launched in this context instead of running them.
+
+    For warming up a library whose launches vLLM does not own, such as aiter's
+    MoE: its own wrappers choose the launch arguments, so each variant is
+    compiled under the cache key of its runtime launch, and no kernel runs.
+    Their outputs stay unwritten, so the wrapped code must not branch on them
+    or index with them, and it must not launch autotuned kernels, which time
+    their launches. Launches from other threads still run.
+    """
+    jit_function = triton.runtime.jit.JITFunction
+    run = jit_function.run
+
+    def compile_or_run(self: Any, *args: Any, warmup: bool, **kwargs: Any) -> Any:
+        # `kernel[grid](...)` is `run(grid=grid, warmup=False, ...)`.
+        return run(self, *args, warmup=warmup or _compile_only.get(), **kwargs)
+
+    jit_function.run = compile_or_run
+    token = _compile_only.set(True)
+    try:
+        yield
+    finally:
+        _compile_only.reset(token)
+        jit_function.run = run
 
 
 class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
