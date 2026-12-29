@@ -395,6 +395,11 @@ def bind_hisparse_kv_caches(
             device_view = cache_handle.view
             hot = cache_handle.runtime.hot
             assert device_view is not None
+            assert (
+                host_specs[layer_name].block_size
+                == device_view.block_size
+                == hot.block_size
+            )
             if (
                 device_view.cache.untyped_storage().data_ptr()
                 != hot.cache.untyped_storage().data_ptr()

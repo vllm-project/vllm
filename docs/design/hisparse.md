@@ -111,7 +111,7 @@ footprint. Host-pool metrics are listed in
 | Host-synced | A page whose write-back (or import) has completed, so its device block can be released. |
 | Publish | Registering host-synced pages in the prefix cache so later requests can hit them. |
 | Resolve residency | Mapping attention's top-k positions to physical rows: device pages directly, hot rows on a hit, and host rows copied into the hot buffer on a miss (`resolve_residency`). |
-| Prefill staging | Gathering a prefill's selected rows from device pages and host pages into a contiguous buffer before attention (`HiSparsePrefillStagingPlan`). |
+| Prefill staging | Gathering a prefill's selected rows from device pages and host pages into a contiguous buffer before attention (`HiSparsePrefill`). |
 | Group prefetch | The indexer layer resolving top-k once for every layer sharing it and queuing their host misses ahead of their attention. |
 | Restore | Copying a host page back into a device page. |
 | Import | KV arriving from a P/D prefill node into host pages. |

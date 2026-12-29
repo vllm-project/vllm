@@ -297,6 +297,7 @@ def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
             is_group_leader=True,
             eager_host_mirror=False,
             begin_forward=MagicMock(),
+            forwards={},
             max_swap_rows=4,
         )
     )
@@ -1452,12 +1453,24 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
     enqueue_row_dma.assert_not_called()
 
 
-def test_hisparse_cache_handles_join_index_groups_during_construction(monkeypatch):
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "row_width", "kv_dtype"),
+    [
+        ("fp8_ds_mla", 528, torch.uint8),
+        ("fp8_ds_mla", 656, torch.uint8),
+        ("bfloat16", 512, torch.bfloat16),
+    ],
+)
+def test_hisparse_cache_handles_join_index_groups_during_construction(
+    monkeypatch, kv_cache_dtype, row_width, kv_dtype
+):
     """Followers must not allocate duplicate runtime state before profiling."""
     monkeypatch.setattr(
         hisparse_runtime_module, "get_hisparse_backend", CUDAHiSparseBackend
     )
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=object()),
+        model_config=None,
         scheduler_config=SimpleNamespace(
             max_num_seqs=2,
             max_num_batched_tokens=2,
@@ -1507,18 +1520,14 @@ def test_hisparse_cache_handles_join_index_groups_during_construction(monkeypatc
     )
 
     def make_cache_handle(is_leader: bool):
-        index_group, _ = index_group_builder.register_layer(is_leader)
-        cache_handle = hisparse_runtime_module.create_hisparse_cache_handle(
-            config,
-            model_top_k=4,
-            is_index_group_leader=is_leader,
-            row_width=8,
-            kv_dtype=torch.float32,
-            index_group=index_group,
-            device="cpu",
+        group, layer_index = index_group_builder.register_layer(
+            is_leader, config, row_width=row_width, kv_cache_dtype=kv_cache_dtype
         )
-        assert cache_handle is not None
-        return cache_handle
+        assert isinstance(group, index_group_module.HiSparseMLAIndexGroup)
+        cache = group.cache(layer_index)
+        assert cache.runtime.row_width == row_width
+        assert cache.runtime.kv_dtype == kv_dtype
+        return cache
 
     first_leader = make_cache_handle(True)
     first_index_group = index_group_builder.current_group
@@ -1529,6 +1538,9 @@ def test_hisparse_cache_handles_join_index_groups_during_construction(monkeypatc
 
     assert first_index_group is not None
     assert second_index_group is not None
+    first_leader.prepare_group_for_batch(None)
+    assert first_follower.forward.dummy_batch
+    assert not second_follower.forward.dummy_batch
     assert first_follower.runtime.index_group is first_leader.runtime.index_group
     assert second_follower.runtime.index_group is second_leader.runtime.index_group
     assert first_leader.runtime.index_group is not second_leader.runtime.index_group
