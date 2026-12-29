@@ -58,11 +58,13 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
+    _repad_in_own_storage,
 )
 from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
     record_checkpoint_layout,
 )
+from vllm.model_executor.utils import storage_view
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -753,3 +755,25 @@ def test_triton_moe_padding_survives_direct_reload(
         f"graph replay after a direct reload diverged from the reference "
         f"(cosine similarity {cos_sim:.4f})"
     )
+
+
+def test_repad_in_own_storage_keeps_allocator_cache() -> None:
+    """A direct reload re-pads every expert weight, and waking the KV cache right
+    after it waits for all memory the reload freed to the driver. So the re-pad's
+    temporary must stay in torch's cache."""
+    num_pad = PAD_BYTES // DTYPE.itemsize
+    rows = 8192  # large enough that the temporary has an allocator segment of its own
+    dense = torch.randn(NUM_EXPERTS, rows, HIDDEN_SIZE, device=DEVICE, dtype=DTYPE)
+    padded_numel = NUM_EXPERTS * rows * (HIDDEN_SIZE + num_pad)
+    storage = torch.empty(padded_numel, device=DEVICE, dtype=DTYPE).untyped_storage()
+    weight = storage_view(storage, 0, tuple(dense.shape), dense.stride(), DTYPE)
+    weight.copy_(dense)
+    torch.accelerator.empty_cache()
+    torch.empty(padded_numel, device=DEVICE, dtype=DTYPE)  # cached for the re-pad
+    reserved = torch.accelerator.memory_reserved()
+
+    padded = _repad_in_own_storage(weight, num_pad)
+
+    assert torch.accelerator.memory_reserved() == reserved
+    assert padded.data_ptr() == weight.data_ptr()
+    assert torch.equal(padded, dense)
