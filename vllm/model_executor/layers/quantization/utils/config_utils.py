@@ -214,8 +214,8 @@ def is_shared_expert_quant_fse_compatible(
         )
         if is_online_quantized:
             # Only check that the routed and shared experts run with the same
-            # keys, and that the shared expert is stored in one format.
-            # Unsupported loading paths (e.g. that format) raise
+            # keys and no input transform, and that the shared expert is stored
+            # in one format. Unsupported loading paths (e.g. that format) raise
             # NotImplementedError at weight loading.
             try:
                 if (
@@ -252,6 +252,16 @@ def is_shared_expert_quant_fse_compatible(
                         f"{shared_expert_prefix} do not match the routed expert keys "
                         f"{routed_keys}"
                     ),
+                )
+            shared_targets = [
+                online_quant_config.resolve_quant_method_cls(LinearBase, prefix)
+                for prefix in shared_prefixes
+            ]
+            if any(t is not None and t[3].hadamard_size for t in shared_targets):
+                return False, (
+                    f"shared expert targets at {shared_expert_prefix} rotate their "
+                    "inputs with a Hadamard transform, which fused shared experts "
+                    "do not apply"
                 )
             if moe_backend != "aiter_mega_moe":
                 # OnlineSharedExpertLoader loads all shared projections in one

@@ -2068,14 +2068,16 @@ _FSE_EXPERTS = "model.layers.0.mlp.experts"
 _FSE_SHARED_EXPERT = "model.layers.0.mlp.shared_experts"
 
 
-def _mxfp8_shared_expert_fse_config(mxfp8_projections: list[str]):
-    """MXFP8 routed experts, and shared expert projections stored as MXFP8 in
-    `mxfp8_projections` (BF16 otherwise), all of them run as MXFP8."""
+def _mixed_fse_config(
+    routed: str, mxfp8_projections: list[str], targets: dict[str, str]
+):
+    """Routed experts stored as `routed`, shared expert projections stored as
+    MXFP8 in `mxfp8_projections` (BF16 otherwise), and the online `targets`."""
     quant_config = ModelOptMixedPrecisionConfig.from_config(
         {
             "quant_algo": "MIXED_PRECISION",
             "quantized_layers": {
-                f"{_FSE_EXPERTS}.0.gate_proj": {"quant_algo": "MXFP8"},
+                f"{_FSE_EXPERTS}.0.gate_proj": {"quant_algo": routed},
                 **{
                     f"{_FSE_SHARED_EXPERT}.{p}": {"quant_algo": "MXFP8"}
                     for p in mxfp8_projections
@@ -2084,7 +2086,7 @@ def _mxfp8_shared_expert_fse_config(mxfp8_projections: list[str]):
         }
     )
     quant_config.online_quantization_config = OnlineQuantizationConfig(
-        QuantizationConfigArgs(targets={"*.shared_experts.*": "mxfp8"})
+        QuantizationConfigArgs(targets=targets)
     )
     return quant_config
 
@@ -2099,7 +2101,9 @@ def test_online_shared_expert_fse_requires_one_stored_format(
     projections = ["down_proj"]
     if gate_up_stored_as_mxfp8:
         projections += ["gate_proj", "up_proj"]
-    quant_config = _mxfp8_shared_expert_fse_config(projections)
+    quant_config = _mixed_fse_config(
+        "MXFP8", projections, {"*.shared_experts.*": "mxfp8"}
+    )
 
     compatible, reason = is_shared_expert_quant_fse_compatible(
         quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
@@ -2120,12 +2124,34 @@ def test_online_shared_expert_fse_rejects_partly_quantized_gate_up_proj(
 ) -> None:
     """A gate_up_proj with one MXFP8 and one BF16 shard loads neither fused nor
     as one linear."""
-    quant_config = _mxfp8_shared_expert_fse_config(["down_proj", mxfp8_shard])
+    quant_config = _mixed_fse_config(
+        "MXFP8", ["down_proj", mxfp8_shard], {"*.shared_experts.*": "mxfp8"}
+    )
 
     with pytest.raises(ValueError, match="Mixed quant_algo within fused layer"):
         is_shared_expert_quant_fse_compatible(
             quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
         )
+
+
+@pytest.mark.parametrize(
+    ("shared_target", "compatible"), [("mxfp4", True), ("mxfp4_hadamard32", False)]
+)
+def test_online_shared_expert_fse_rejects_hadamard_targets(
+    shared_target: str, compatible: bool
+) -> None:
+    """Fused shared experts do not apply the input Hadamard transform of their
+    online target, so FSE is refused for such targets."""
+    quant_config = _mixed_fse_config(
+        "NVFP4", [], {"*.mlp.experts": "mxfp4", "*.shared_experts.*": shared_target}
+    )
+
+    result, reason = is_shared_expert_quant_fse_compatible(
+        quant_config, _FSE_EXPERTS, _FSE_SHARED_EXPERT
+    )
+
+    assert result is compatible
+    assert compatible or "Hadamard" in str(reason)
 
 
 def test_quark_shared_expert_fse_exclude_is_scoped_to_the_layer() -> None:
