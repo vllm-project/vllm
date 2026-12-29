@@ -26,7 +26,11 @@ from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed import (
     divide,
 )
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    in_piecewise_cudagraph,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -286,6 +290,43 @@ _FI_GDN_PREFILL_CP_MIN_TOKENS = 4096
 # With several prefills in a step the regular route's time follows the longest
 # one, so CP needs a larger step total to pay off.
 _FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI = 8192
+
+
+@functools.cache
+def _fi_gdn_cp_work_fits(device_index: int) -> Callable[[int], bool]:
+    """Test on `num_prefills * heads` for whether FlashInfer's `use_cp="auto"`
+    can take the CP route on this device."""
+    props = torch.cuda.get_device_properties(device_index)
+    num_sms = props.multi_processor_count
+    capability = (props.major, props.minor)
+    # FlashInfer decides by this helper on these architectures. Elsewhere, and
+    # with a FlashInfer that lacks the helper, keep the upper bound on every GPU.
+    if props.major in (9, 10, 12):
+        try:
+            from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+                should_use_cp_host,
+            )
+
+            should_use_cp_host(1, num_sms, props.name, device_capability=capability)
+        except (ImportError, TypeError):
+            pass
+        else:
+            return lambda work: should_use_cp_host(
+                work, num_sms, props.name, device_capability=capability
+            )
+    return lambda work: work < num_sms
+
+
+@functools.cache
+def _fi_gdn_cp_single_min_tokens(device_index: int) -> int:
+    """Smallest single prefill that passes `use_cp="auto"` on this device."""
+    # Other architectures have their own FlashInfer rule for CP; they keep the
+    # one cutoff.
+    if torch.cuda.get_device_properties(device_index).major in (9, 10, 12):
+        return _FI_GDN_PREFILL_CP_MIN_TOKENS
+    return _FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI
+
+
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -3060,19 +3101,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         state_indices = attn_metadata.prefill_state_indices.contiguous()
         plan = attn_metadata.flashinfer_checkpoint_plan
         # The CP route takes no separate write rows, and it pays off only for
-        # a few long sequences: FlashInfer takes it with fewer (sequence, head)
-        # tiles than SMs on every GPU, and never with checkpoint slots. Whether
-        # it runs depends on what shares the step, so batch invariance skips it.
+        # a few long sequences: FlashInfer takes it only with few enough
+        # (sequence, head) tiles for the GPU, and never with checkpoint slots.
+        # Whether it runs depends on what shares the step, so batch invariance
+        # skips it. Below the multi-prefill cutoff CP gains only when the step
+        # runs in a CUDA graph.
         use_cp = (
             not envs.VLLM_BATCH_INVARIANT
             and attn_metadata.num_prefill_tokens
             >= (
-                _FI_GDN_PREFILL_CP_MIN_TOKENS
+                _fi_gdn_cp_single_min_tokens(v.device.index)
                 if attn_metadata.num_prefills == 1
                 else _FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI
             )
-            and attn_metadata.num_prefills * v.shape[-2]
-            < current_platform.num_compute_units(v.device.index)
+            and (
+                attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI
+                or in_piecewise_cudagraph()
+            )
+            and _fi_gdn_cp_work_fits(v.device.index)(
+                attn_metadata.num_prefills * v.shape[-2]
+            )
             and (plan is None or plan.slots is None)
         )
         if use_cp:
