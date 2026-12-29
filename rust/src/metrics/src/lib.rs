@@ -46,7 +46,7 @@ pub(crate) type HistogramFamily = Family<EngineLabels, Histogram, fn() -> Histog
 pub(crate) type BucketHistogramFamily = Family<EngineLabels, Histogram, FamilyHistogram>;
 
 /// Text exposition format of a metrics scrape.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpositionFormat {
     /// Prometheus text format 0.0.4: a counter's `# TYPE` line has the `_total` suffix.
     PrometheusText,

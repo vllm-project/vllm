@@ -58,3 +58,53 @@ fn negotiate_format(headers: &HeaderMap) -> ExpositionFormat {
         ExpositionFormat::PrometheusText
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiate_format_follows_accept_ranking() {
+        use ExpositionFormat::{OpenMetricsText, PrometheusText};
+
+        let cases = [
+            // Go's `net/http` client sends no `Accept` header.
+            (None, PrometheusText),
+            (Some("*/*"), PrometheusText),
+            (
+                Some("application/openmetrics-text; version=1.0.0"),
+                OpenMetricsText,
+            ),
+            // The Prometheus server by default, then with text first in `scrape_protocols`.
+            (
+                Some(
+                    "application/openmetrics-text;version=1.0.0;q=0.5,\
+                     application/openmetrics-text;version=0.0.1;q=0.4,\
+                     text/plain;version=0.0.4;q=0.3,*/*;q=0.2",
+                ),
+                OpenMetricsText,
+            ),
+            (
+                Some(
+                    "text/plain;version=0.0.4;q=0.4,\
+                     application/openmetrics-text;version=1.0.0;q=0.3,*/*;q=0.2",
+                ),
+                PrometheusText,
+            ),
+            // The weights decide, not the order.
+            (
+                Some(
+                    "text/plain;version=0.0.4;q=0.3,application/openmetrics-text;version=1.0.0;q=0.5",
+                ),
+                OpenMetricsText,
+            ),
+        ];
+        for (accept, expected) in cases {
+            let headers = accept
+                .map(|accept| (ACCEPT, HeaderValue::from_static(accept)))
+                .into_iter()
+                .collect();
+            assert_eq!(negotiate_format(&headers), expected, "{accept:?}");
+        }
+    }
+}
