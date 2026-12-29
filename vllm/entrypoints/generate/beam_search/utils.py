@@ -60,6 +60,7 @@ class BeamSearchSequence:
                 prompt=dec_prompt.get("prompt"),
                 cache_salt=dec_prompt.get("cache_salt"),
             )
+            # The engine checks the decoder's cache flag on every beam step.
             if dec_prompt.get("skip_mm_cache"):
                 new_dec_prompt["skip_mm_cache"] = True
         else:

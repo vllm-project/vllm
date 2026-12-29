@@ -396,6 +396,9 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
 
+On Qwen3-VL, chunked prefill can split a pruned video within a frame.
+The retained tokens use the same M-RoPE positions as in a single prefill step.
+
 ### Audio Inputs
 
 You can pass a tuple `(array, sampling_rate)` to the `'audio'` field of the multi-modal dictionary.
@@ -631,8 +634,6 @@ When using multi-modal inputs, vLLM normally hashes each media item by content t
     ```
 
 Using UUIDs, you can also skip sending media data entirely if you expect cache hits for respective items. Note that the request will fail if the skipped media doesn't have a corresponding UUID, or if the UUID fails to hit the cache. If several skipped items miss the cache, the error names all of them by modality and index.
-
-Python beam search uses a separate processor-only cache so each beam step can reuse the full media. When switching between ordinary generation and beam search, send the media with its UUID again. A UUID-only request succeeds only if the cache used by that request still holds the media.
 
 ??? code
 

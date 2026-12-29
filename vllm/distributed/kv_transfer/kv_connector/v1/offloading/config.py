@@ -38,7 +38,13 @@ if TYPE_CHECKING:
 
 
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
-    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+    {
+        "block_size",
+        "blocks_per_chunk",
+        "canonical_layout",
+        "range_aware_load",
+        "sync_load_budget_bytes",
+    }
 )
 
 
@@ -101,7 +107,7 @@ def use_replicated_offload_layout(
         # The offloaded KV must be replicated across the entire TP group.
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.max_dcp_size == 1
         and parallel_config.world_size == parallel_config.tensor_parallel_size
         and parallel_config.distributed_executor_backend == "mp"
         and parallel_config.local_world_size > 1
@@ -136,7 +142,7 @@ def build_offloading_config(
         raise ValueError("KV offloading found no eligible cache groups.")
 
     group_tokens_per_block = tuple(
-        resolve_dcp_kv_block_size(group, parallel_config.decode_context_parallel_size)
+        resolve_dcp_kv_block_size(group, parallel_config.max_dcp_size)
         for _, group in selected_groups
     )
     _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
@@ -192,13 +198,27 @@ def build_offloading_config(
                 f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
+    stages = kv_cache_config.pipeline_stages
+    stage_groups = (
+        [kv_cache_config.stage_groups(stage.layers) for stage in stages]
+        if len(stages) > 1
+        else []
+    )
+    # The whole model's layers, so every pipeline stage names files alike; a
+    # config not split into stages already holds them.
+    global_groups = (
+        kv_cache_config.global_kv_cache_groups or kv_cache_config.kv_cache_groups
+    )
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
             tokens_per_block=tokens_per_block,
-            layer_names=tuple(group.layer_names),
+            layer_names=tuple(global_groups[group_id].layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
                 group, tokens_per_block * blocks_per_chunk
+            ),
+            stage_layer_names=tuple(
+                tuple(stage[group_id].layer_names) for stage in stage_groups
             ),
         )
         for (group_id, group), tokens_per_block in zip(
@@ -223,7 +243,7 @@ def build_offloading_config(
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,
-            parallel_config.decode_context_parallel_size,
+            parallel_config.max_dcp_size,
         )
     replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
         vllm_config, kv_tp_replicas
@@ -260,6 +280,12 @@ def build_offloading_config(
                 or issubclass(group.manager_cls, SlidingWindowManager)
             ):
                 return False
+            if (
+                spec.num_head_slots is not None
+                or spec.state_content_bytes is not None
+                or spec.head_size_v != spec.head_size
+            ):
+                return False
             return (
                 total_kv_heads % tp_size == 0 or tp_size % total_kv_heads == 0
             ) and spec.num_kv_heads == max(1, total_kv_heads // tp_size)
@@ -273,7 +299,7 @@ def build_offloading_config(
         is_parallelism_agnostic = (
             len(layer_specs) > 0
             and all(spec_certifiable(group, spec) for group, spec in layer_specs)
-            and parallel_config.decode_context_parallel_size == 1
+            and parallel_config.max_dcp_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size == tp_size
         )
@@ -369,7 +395,7 @@ def build_offloading_config(
             tp_size=parallel_config.tensor_parallel_size,
             pp_size=parallel_config.pipeline_parallel_size,
             pcp_size=parallel_config.prefill_context_parallel_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size,
             data_parallel_index=parallel_config.data_parallel_index,
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
