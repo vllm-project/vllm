@@ -42,6 +42,24 @@ def test_same_epoch_evicts_oldest_live_request():
     assert table.advance(1, ref.id)[1] == ["b", "c"]
 
 
+def test_advance_past_a_completed_request():
+    table = RequestGroupTable()
+    submitted, _ = table.advance(0, max_inflight=2)
+    state, _ = table.admit(submitted, "done", lambda: None)
+    table.admit(submitted, "running", lambda: None)
+    state.finish("done")
+
+    current, victims = table.advance(1, submitted.id)
+    assert victims == ["running"]
+    assert submitted == RequestGroup(current.id, 0)
+    assert current.epoch == 1
+
+    # Cleanup of the retired request can follow admission in the new epoch.
+    table.admit(current, "fresh", lambda: None)
+    state.finish("running")
+    assert table.advance(2, current.id)[1] == ["fresh"]
+
+
 def test_advance_leaves_other_groups_live():
     table = RequestGroupTable()
     first, _ = table.advance(0)

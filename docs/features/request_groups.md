@@ -55,6 +55,31 @@ Keep group IDs private and use the same engine throughout. An engine holds
 up to 4096 groups. Idle groups expire after 60 seconds. Closed, unknown
 and expired IDs and stale generations raise `VLLMValidationError`.
 
+## Check results at the point of use
+
+Keep the immutable group handle used for each submission alongside its output.
+A request can finish before an interrupt and still be waiting in an application
+queue afterwards. Its normal finish reason alone cannot establish freshness.
+
+For example, a consumer that requires a complete, naturally stopped response
+can check a final output from `RequestOutputKind.FINAL_ONLY` as follows.
+
+```python
+def is_current_completion(submitted, current, result):
+    return (
+        current is not None
+        and submitted == current
+        and result.finished
+        and result.outputs[0].finish_reason == "stop"
+    )
+```
+
+Set the application's current handle to `None` before awaiting an explicit
+interrupt or close. On a successful advance, use the returned handle for the
+new epoch. Recheck at dispatch if the result crosses another queue or await.
+Keep observations in the same epoch while earlier answers are still useful.
+Within that epoch the application must also check that the target is still valid.
+
 ## Scope
 
 Use a single DP rank, randomized request IDs and one prompt per request
