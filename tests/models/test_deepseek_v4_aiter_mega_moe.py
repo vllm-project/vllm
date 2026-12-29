@@ -339,15 +339,15 @@ def test_map_global_expert_id_follows_live_eplb_rebalance(monkeypatch):
     experts = _make_experts(monkeypatch)
     # Attach a rebalanced EPLB map that swaps logical expert 0 and 1 on rank 0.
     num_logical = experts.num_logical_experts
-    l2p = torch.full((num_logical, 2), -1, dtype=torch.int32)
-    counts = torch.ones(num_logical, dtype=torch.int32)
+    l2p = torch.full((1, num_logical, 2), -1, dtype=torch.int32)
+    counts = torch.ones((1, num_logical), dtype=torch.int32)
     for e in range(num_logical):
-        l2p[e, 0] = e
-    l2p[0, 0] = 1
-    l2p[1, 0] = 0
+        l2p[0, e, 0] = e
+    l2p[0, 0, 0] = 1
+    l2p[0, 1, 0] = 0
     experts.set_eplb_state(
         moe_layer_idx=0,
-        expert_load_view=torch.zeros(num_logical, dtype=torch.int64),
+        expert_load_view=torch.zeros((1, num_logical), dtype=torch.int64),
         logical_to_physical_map=l2p,
         logical_replica_count=counts,
     )
@@ -356,8 +356,8 @@ def test_map_global_expert_id_follows_live_eplb_rebalance(monkeypatch):
 
     # finalize_weights() clears the cached map so a subsequent rebalance is seen.
     _finalize_on_cpu(monkeypatch, experts)
-    l2p[0, 0] = 0
-    l2p[1, 0] = 1
+    l2p[0, 0, 0] = 0
+    l2p[0, 1, 0] = 1
     assert experts._map_global_expert_id(0) == [0]
     assert experts._map_global_expert_id(1) == [1]
 
