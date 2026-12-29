@@ -34,6 +34,7 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
 from vllm.exceptions import (
     GracefulHTTPError,
     MaxQueuedTokensError,
+    PreemptionOverloadError,
     QueueOverflowError,
     VLLMError,
 )
@@ -42,10 +43,11 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.argparse_utils import human_readable_int
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.engine.admission_control import SharedAdmissionStats
+from vllm.v1.engine.admission_control import PreemptionRateLimiter, SharedAdmissionStats
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.metrics.loggers import StatLoggerManager
+from vllm.v1.metrics.stats import SchedulerStats
 
 _ADMISSION_METRIC_MODEL = "admission-metric-test"
 _ADMISSION_LOGGER = "vllm.v1.engine.async_llm"
@@ -589,3 +591,77 @@ def test_human_readable_int_parses_notation(input_str: str, expected: int):
 def test_human_readable_int_rejects_invalid(invalid: str):
     with pytest.raises((argparse.ArgumentTypeError, ValueError)):
         human_readable_int(invalid)
+
+
+def test_preemption_config() -> None:
+    config = _make_scheduler_config()
+    assert config.max_preemption_rate is None
+    assert config.preemption_window_seconds == 60.0
+    for field in ("max_preemption_rate", "preemption_window_seconds"):
+        with pytest.raises(ValidationError):
+            _make_scheduler_config(**{field: 0.0})
+
+
+def test_preemption_window_exact_boundary() -> None:
+    limiter = PreemptionRateLimiter(max_rate=10, window_seconds=30)
+    limiter.update(
+        SchedulerStats(num_running_reqs=1, kv_cache_usage=0.49, num_preemptions=6),
+        now=100,
+    )
+    assert not limiter.is_overloaded(now=100)
+    limiter.update(SchedulerStats(num_running_reqs=1, kv_cache_usage=0.5), now=105)
+    assert limiter.is_overloaded(now=129.999)
+    assert limiter.get_rate_per_min(now=129.999) == 12
+    assert not limiter.is_overloaded(now=130)
+    assert limiter.get_rate_per_min(now=130) == 0.0
+
+
+def test_preemption_deadline_tracks_threshold_crossing() -> None:
+    limiter = PreemptionRateLimiter(max_rate=4, window_seconds=60)
+    busy = SchedulerStats(num_running_reqs=1, num_waiting_reqs=1, num_preemptions=2)
+    limiter.update(busy, now=100)
+    assert not limiter.is_overloaded(now=100)
+    limiter.update(busy, now=110)
+    limiter.update(busy, now=120)
+    assert limiter.is_overloaded(now=160)
+    assert not limiter.is_overloaded(now=170)
+    assert limiter.get_rate_per_min(now=170) == 2
+
+
+def test_preemption_shared_deadline_isolates_engine_pressure() -> None:
+    writer, reader = _make_shared_stats()
+    first = PreemptionRateLimiter(1, 60, writer)
+    second = PreemptionRateLimiter(1, 60, reader)
+    busy = SchedulerStats(
+        num_running_reqs=1, num_skipped_waiting_reqs=1, num_preemptions=1
+    )
+    first.update(busy, engine_index=0, now=100)
+    first.update(busy, engine_index=1, now=110)
+    assert second.is_overloaded(now=160)
+    first.update(SchedulerStats(), engine_index=0, now=161)
+    assert second.is_overloaded(now=161)
+    first.update(SchedulerStats(), engine_index=1, now=162)
+    assert not second.is_overloaded(now=162)
+
+
+def test_preemption_rejects_at_limit_and_recovers_on_drain() -> None:
+    llm = _make_async_llm()
+    llm.vllm_config.scheduler_config = _make_scheduler_config(max_preemption_rate=1)
+    op = OutputProcessor(None, collect_stats=False, max_preemption_rate=1)
+    llm.output_processor = op
+    _attach_prometheus_logger(llm)
+    request = _make_engine_request("active", n=1)
+    request.external_req_id = request.request_id
+    op.add_request(request, prompt=None)
+    op.update_scheduler_stats(
+        SchedulerStats(num_running_reqs=1, num_waiting_reqs=1, num_preemptions=1)
+    )
+    with pytest.raises(PreemptionOverloadError) as exc:
+        llm.check_admission()
+    assert create_error_response(exc.value).error.code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert _admission_rejection_count("max_preemption_rate") == 1
+
+    op.abort_requests([request.request_id], internal=True)
+    llm.check_admission()
+    assert op.preemption_limiter is not None
+    assert not op.preemption_limiter.is_overloaded()
