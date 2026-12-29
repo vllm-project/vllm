@@ -447,7 +447,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 def _maybe_run_flashinfer_autotune(worker: "Worker") -> None:
     if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
         logger.info_once("Skipping FlashInfer autotune because it is disabled.")
-    elif joins_flashinfer_autotune(worker.model_runner):
+    elif current_platform.is_cuda() and joins_flashinfer_autotune(worker.model_runner):
         with _outside_kv_cache_transient_window(worker):
             flashinfer_autotune(worker.model_runner)
 

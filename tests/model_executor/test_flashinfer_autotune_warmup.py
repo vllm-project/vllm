@@ -1398,24 +1398,28 @@ def test_sync_flashinfer_autotune_cache_gate_below_sm90(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled,local_has_fi,has_draft_gemm,peer_has_fi,peer_runs,expected_autotune",
+    "enabled,is_cuda,local_has_fi,has_draft_gemm,peer_has_fi,peer_runs,"
+    "expected_autotune,expected_gather",
     [
-        (False, True, True, True, True, False),
-        (True, True, False, True, False, False),
-        (True, True, True, True, False, True),
-        (True, True, False, True, True, True),
-        (True, False, False, True, True, False),
-        (True, True, True, False, False, False),
+        (False, True, True, True, True, True, False, False),
+        (True, False, True, True, True, True, False, False),
+        (True, True, True, False, True, False, False, True),
+        (True, True, True, True, True, False, True, True),
+        (True, True, True, False, True, True, True, True),
+        (True, True, False, False, True, True, False, True),
+        (True, True, True, True, False, False, False, True),
     ],
 )
 def test_kernel_warmup_below_sm90_autotune_gate(
     monkeypatch,
     enabled,
+    is_cuda,
     local_has_fi,
     has_draft_gemm,
     peer_has_fi,
     peer_runs,
     expected_autotune,
+    expected_gather,
 ):
     from vllm.distributed import parallel_state
     from vllm.model_executor.kernels.linear import FlashInferCutlassNvFp4LinearKernel
@@ -1423,6 +1427,7 @@ def test_kernel_warmup_below_sm90_autotune_gate(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: local_has_fi)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap <= 80
     )
@@ -1464,7 +1469,7 @@ def test_kernel_warmup_below_sm90_autotune_gate(
     )
     kw._maybe_run_flashinfer_autotune(worker)
     assert kw.flashinfer_autotune.called is expected_autotune
-    assert bool(gathered_calls) is enabled
+    assert bool(gathered_calls) is expected_gather
 
 
 def test_warmup_cache_below_sm90_checks_model(monkeypatch):
