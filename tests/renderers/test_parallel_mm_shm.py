@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -375,109 +376,77 @@ def test_processor_only_cache_pin_survives_concurrent_eviction():
     assert cache.get_cached_item("k1") is None
 
 
-def test_set_default_torch_num_threads_concurrent_and_nested():
+@pytest.mark.parametrize("targets", [(1, 1), (4, 1), (1, 4)])
+@pytest.mark.parametrize("first_to_exit", [0, 1])
+def test_set_default_torch_num_threads_restores_reused_workers(
+    targets: tuple[int, int], first_to_exit: int
+):
+    """Each overlapping OpenMP worker keeps its own target and restores its state."""
     original = torch.get_num_threads()
-    baseline = 2 if original <= 1 else original
-    torch.set_num_threads(baseline)
+    ready = threading.Barrier(2, timeout=5)
+    entered = [threading.Event(), threading.Event()]
+    first_exited = threading.Event()
+
+    def worker(index: int) -> tuple[int, int, int]:
+        # Initialize both workers before either changes PyTorch's default for
+        # newly initialized threads. Give them distinct OpenMP baselines.
+        torch.get_num_threads()
+        torch.set_num_threads(2 + index)
+        ready.wait()
+        try:
+            if index == 1:
+                assert entered[0].wait(timeout=5)
+            with set_default_torch_num_threads(targets[index]):
+                entered[index].set()
+                assert entered[1 - index].wait(timeout=5)
+                if index != first_to_exit:
+                    assert first_exited.wait(timeout=5)
+                inside = torch.get_num_threads()
+            return threading.get_ident(), inside, torch.get_num_threads()
+        finally:
+            entered[index].set()
+            if index == first_to_exit:
+                first_exited.set()
+
     try:
-        target_outer = 3 if baseline == 2 else 2
-        with set_default_torch_num_threads(target_outer):
-            assert torch.get_num_threads() == target_outer
-            with set_default_torch_num_threads(1):
-                assert torch.get_num_threads() == 1
-            assert torch.get_num_threads() == target_outer
-        assert torch.get_num_threads() == baseline
-
-        t1_entered = threading.Event()
-        t2_entered = threading.Event()
-        t1_exited = threading.Event()
-        errors: list[BaseException] = []
-
-        def worker_1() -> None:
-            try:
-                with set_default_torch_num_threads(1):
-                    t1_entered.set()
-                    assert t2_entered.wait(timeout=5)
-                t1_exited.set()
-            except BaseException as exc:
-                errors.append(exc)
-
-        def worker_2() -> None:
-            try:
-                assert t1_entered.wait(timeout=5)
-                with set_default_torch_num_threads(1):
-                    t2_entered.set()
-                    assert t1_exited.wait(timeout=5)
-                    # Still inside worker_2's context: must not restore early.
-                    assert torch.get_num_threads() == 1
-            except BaseException as exc:
-                errors.append(exc)
-
-        t1 = threading.Thread(target=worker_1)
-        t2 = threading.Thread(target=worker_2)
-        t1.start()
-        t2.start()
-        t1.join(timeout=5)
-        t2.join(timeout=5)
-
-        assert not t1.is_alive()
-        assert not t2.is_alive()
-        assert errors == []
-        assert torch.get_num_threads() == baseline
-
-        # A concurrent wider cap (e.g. OMP_NUM_THREADS > 1) must not raise
-        # num_threads above an active narrower cap (e.g. audio resampler = 1).
-        narrow_entered = threading.Event()
-        wide_entered = threading.Event()
-        narrow_checked = threading.Event()
-        cap_errors: list[BaseException] = []
-
-        def worker_narrow() -> None:
-            try:
-                with set_default_torch_num_threads(1):
-                    narrow_entered.set()
-                    assert wide_entered.wait(timeout=5)
-                    assert torch.get_num_threads() == 1
-                    narrow_checked.set()
-            except BaseException as exc:
-                cap_errors.append(exc)
-            finally:
-                narrow_entered.set()
-                narrow_checked.set()
-
-        def worker_wide() -> None:
-            try:
-                assert narrow_entered.wait(timeout=5)
-                with set_default_torch_num_threads(target_outer):
-                    assert torch.get_num_threads() == 1
-                    wide_entered.set()
-                    assert narrow_checked.wait(timeout=5)
-            except BaseException as exc:
-                cap_errors.append(exc)
-            finally:
-                wide_entered.set()
-
-        t_narrow = threading.Thread(target=worker_narrow)
-        t_wide = threading.Thread(target=worker_wide)
-        t_narrow.start()
-        t_wide.start()
-        t_narrow.join(timeout=5)
-        t_wide.join(timeout=5)
-
-        assert not t_narrow.is_alive()
-        assert not t_wide.is_alive()
-        assert cap_errors == []
-        assert torch.get_num_threads() == baseline
-
-        # Verify the process-wide default (observed by newly spawned threads),
-        # not just the main thread's OpenMP ICV, was restored to baseline.
-        observed: list[int] = []
-        t3 = threading.Thread(target=lambda: observed.append(torch.get_num_threads()))
-        t3.start()
-        t3.join(timeout=5)
-        assert observed == [baseline]
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool_a,
+            ThreadPoolExecutor(max_workers=1) as pool_b,
+        ):
+            futures = [pool_a.submit(worker, 0), pool_b.submit(worker, 1)]
+            results = [future.result(timeout=10) for future in futures]
+            reused = [
+                pool.submit(
+                    lambda: (threading.get_ident(), torch.get_num_threads())
+                ).result(timeout=5)
+                for pool in (pool_a, pool_b)
+            ]
+        for index, (thread_id, inside, restored) in enumerate(results):
+            assert inside == targets[index]
+            assert restored == 2 + index
+            assert reused[index] == (thread_id, 2 + index)
     finally:
         torch.set_num_threads(original)
+
+
+def test_set_default_torch_num_threads_nested_exception_restores_worker():
+    original = torch.get_num_threads()
+    with set_default_torch_num_threads(1):
+        assert torch.get_num_threads() == 1
+        with (
+            pytest.raises(RuntimeError, match="body failed"),
+            set_default_torch_num_threads(4),
+        ):
+            assert torch.get_num_threads() == 4
+            raise RuntimeError("body failed")
+        assert torch.get_num_threads() == 1
+        with (
+            pytest.raises(RuntimeError, match="positive"),
+            set_default_torch_num_threads(0),
+        ):
+            pytest.fail("Invalid thread count should fail on entry")
+        assert torch.get_num_threads() == 1
+    assert torch.get_num_threads() == original
 
 
 def test_numba_workqueue_threading_layer_serializes_concurrent_threads():
