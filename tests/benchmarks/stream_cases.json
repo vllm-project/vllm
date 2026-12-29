@@ -81,6 +81,33 @@
   }
  },
  {
+  "name": "openai/abort_second_choice",
+  "backend": "openai",
+  "chunks": [
+   "data: {\"choices\":[{\"text\":\"a\",\"finish_reason\":\"stop\"},{\"text\":\"\",\"finish_reason\":\"abort\"}]}\n\n",
+   "data: [DONE]\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "Server aborted the request."
+  }
+ },
+ {
+  "name": "openai/server_interrupted",
+  "backend": "openai",
+  "chunks": [
+   "data: {\"choices\":[{\"text\":\"a\",\"finish_reason\":\"server_interrupted\"}]}\n\n",
+   "data: [DONE]\n\n"
+  ],
+  "expect": {
+   "success": true,
+   "itl": 0,
+   "text": "a",
+   "output_tokens": 0,
+   "prompt_len": 100
+  }
+ },
+ {
   "name": "openai/abort",
   "backend": "openai",
   "chunks": [
@@ -136,8 +163,7 @@
    "python": {
     "pr": "#64143",
     "got": {
-     "success": false,
-     "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+     "success": false
     }
    }
   }
@@ -162,8 +188,7 @@
    "python": {
     "pr": "#64143",
     "got": {
-     "success": false,
-     "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+     "success": false
     }
    }
   }
@@ -202,8 +227,7 @@
    "python": {
     "pr": "#61534",
     "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
+     "success": false
     }
    }
   }
@@ -242,8 +266,7 @@
    "python": {
     "pr": "#61534",
     "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
+     "success": false
     }
    }
   }
@@ -335,8 +358,7 @@
    "python": {
     "pr": "#64143",
     "got": {
-     "success": false,
-     "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+     "success": false
     }
    }
   }
@@ -381,14 +403,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 100
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67537",
-    "got": {
-     "prompt_len": 0
-    }
-   }
   }
  },
  {
@@ -581,8 +595,7 @@
    "python": {
     "pr": "#64143",
     "got": {
-     "success": false,
-     "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+     "success": false
     }
    }
   }
@@ -607,8 +620,7 @@
    "python": {
     "pr": "#64143",
     "got": {
-     "success": false,
-     "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+     "success": false
     }
    }
   }
@@ -647,8 +659,7 @@
    "python": {
     "pr": "#61534",
     "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
+     "success": false
     }
    }
   }
@@ -687,8 +698,7 @@
    "python": {
     "pr": "#61534",
     "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
+     "success": false
     }
    }
   }
@@ -780,8 +790,7 @@
    "python": {
     "pr": "#64143",
     "got": {
-     "success": false,
-     "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+     "success": false
     }
    }
   }
@@ -826,14 +835,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 100
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67537",
-    "got": {
-     "prompt_len": 0
-    }
-   }
   }
  },
  {
@@ -1371,6 +1372,31 @@
   }
  },
  {
+  "name": "openai-responses/cancelled",
+  "backend": "openai-responses",
+  "chunks": [
+   "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+   "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
+   "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"cancelled\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "cancelled"
+  },
+  "known_gap": {
+   "python": {
+    "pr": "#77130",
+    "got": {
+     "success": true,
+     "itl": 0,
+     "text": "a",
+     "output_tokens": 1,
+     "prompt_len": 7
+    }
+   }
+  }
+ },
+ {
   "name": "openai-responses/incomplete",
   "backend": "openai-responses",
   "chunks": [
@@ -1441,8 +1467,7 @@
    "python": {
     "pr": "#61534",
     "got": {
-     "success": false,
-     "error_contains": "Never received a token delta to calculate TTFT.This response will be marked as failed!"
+     "success": false
     }
    }
   }
@@ -1480,14 +1505,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 100
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67537",
-    "got": {
-     "prompt_len": 0
-    }
-   }
   }
  },
  {

@@ -31,6 +31,29 @@ To choose the kernel backend of quantized linear layers, for all of them with
 `--linear-backend` or per quantization type with `linear_backend_per_quant`,
 see [Kernel Backends](kernels.md#selecting-a-backend).
 
+### RDNA4 MXFP4 with FlyDSL
+
+The `flydsl` linear backend supports dense MXFP4 weights on ROCm
+gfx1200/gfx1201. It accepts packed E2M1 weights with E8M0 scales per 32 weights
+and static per-tensor or dynamic per-token FP8 E4M3 activations. Compatible
+Quark and compressed-tensors checkpoints use the shared MXFP4 kernel interface.
+
+vLLM ships the RDNA4 MXFP4 kernels. Install the released `flydsl>=0.4.0`
+compiler/runtime to enable them. On RDNA4, automatic selection prefers FlyDSL
+for checkpoints with a supported FP8 activation scheme and can use per-token FP8
+for checkpoints declaring MXFP4 activations. Weight-only MXFP4 (W4A16) requires
+a different backend. Automatic selection can fall back to a compatible backend
+such as emulation, while explicitly requesting FlyDSL for W4A16 raises an error.
+
+```bash
+vllm serve <model>
+```
+
+Explicit activation overrides and backend choices take precedence. For example,
+`--kernel-config '{"linear_backend_per_quant":{"mxfp4":"emulation"}}'` selects
+emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
+requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
+
 ## Hadamard Input Transforms (QuIP)
 
 Compressed-tensors NVFP4 checkpoints with a QuIP-style Hadamard input transform (`transform_config` with `type: hadamard` and `head_dim` of 16, 32, 64, or 128) run on the Humming backend by default on compute capability 10.0 and newer. The Hadamard is fused with input quantization, and the activation dtype declared by the checkpoint is used, with no fallback to 16-bit activations.

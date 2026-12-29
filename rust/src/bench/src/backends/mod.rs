@@ -16,32 +16,41 @@ use serde::{Deserialize, Serialize};
 // Using typed deserialization avoids building a full serde_json::Value tree.
 // Only the fields we need are extracted; everything else is skipped by serde.
 
-/// Completions API streaming chunk (minimal fields).
+/// Completions or chat API streaming chunk (minimal fields).
 #[derive(Deserialize)]
-pub struct CompletionChunk {
-    #[serde(default)]
-    pub choices: Vec<CompletionChoice>,
+pub struct StreamChunk<C> {
+    #[serde(default = "Vec::new")]
+    pub choices: Vec<C>,
     pub usage: Option<ChunkUsage>,
     pub metrics: Option<serde_json::Value>,
     #[serde(flatten)]
     pub stream_error: StreamError,
+}
+
+/// A choice of a streaming chunk.
+pub trait StreamChoice {
+    /// The text this choice adds if it carries a generated token, which can be
+    /// empty, or `None` if it carries no token.
+    fn streamed_text(&self) -> Option<&str>;
+
+    /// Whether the server aborted this choice under the API's finish-reason rules.
+    fn is_aborted(&self) -> bool;
 }
 
 #[derive(Deserialize)]
 pub struct CompletionChoice {
-    pub text: Option<String>,
     pub finish_reason: Option<String>,
+    pub text: Option<String>,
 }
 
-/// Chat API streaming chunk (minimal fields).
-#[derive(Deserialize)]
-pub struct ChatChunk {
-    #[serde(default)]
-    pub choices: Vec<ChatChoice>,
-    pub usage: Option<ChunkUsage>,
-    pub metrics: Option<serde_json::Value>,
-    #[serde(flatten)]
-    pub stream_error: StreamError,
+impl StreamChoice for CompletionChoice {
+    fn streamed_text(&self) -> Option<&str> {
+        Some(self.text.as_deref().unwrap_or(""))
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.finish_reason.as_deref() == Some("abort")
+    }
 }
 
 /// The error fields of a streaming chunk. An error chunk is either nested
@@ -69,14 +78,11 @@ impl StreamError {
 pub fn finish_stream(
     output: &mut RequestFuncOutput,
     stream_error: Option<String>,
-    server_aborted: bool,
     first_token_received: bool,
     saw_done: bool,
 ) {
     if let Some(error) = stream_error {
         output.error = error;
-    } else if server_aborted {
-        output.error = "Server aborted the request.".to_string();
     } else if !first_token_received {
         output.error = NO_VALID_CHUNK_ERROR.to_string();
     } else if !saw_done {
@@ -90,8 +96,23 @@ pub fn finish_stream(
 
 #[derive(Deserialize)]
 pub struct ChatChoice {
-    pub delta: Option<ChatDelta>,
     pub finish_reason: Option<String>,
+    pub delta: Option<ChatDelta>,
+}
+
+impl StreamChoice for ChatChoice {
+    /// The opening role chunk and empty deltas carry no token.
+    fn streamed_text(&self) -> Option<&str> {
+        let delta = self.delta.as_ref().filter(|d| d.has_streamed_output())?;
+        Some(delta.content.as_deref().unwrap_or(""))
+    }
+
+    fn is_aborted(&self) -> bool {
+        matches!(
+            self.finish_reason.as_deref(),
+            Some("abort" | "server_interrupted")
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -368,7 +389,7 @@ mod tests {
 
     #[test]
     fn test_update_server_metrics_converts_ms_to_seconds() {
-        let chunk: CompletionChunk = serde_json::from_value(serde_json::json!({
+        let chunk: StreamChunk<CompletionChoice> = serde_json::from_value(serde_json::json!({
             "metrics": {
                 "queue_time_ms": 0.0,
                 "time_to_first_token_ms": 1250.0,
@@ -391,7 +412,7 @@ mod tests {
             serde_json::json!({"metrics": "invalid"}),
             serde_json::json!({"metrics": {"queue_time_ms": null}}),
         ] {
-            let chunk: ChatChunk = serde_json::from_value(value).unwrap();
+            let chunk: StreamChunk<ChatChoice> = serde_json::from_value(value).unwrap();
             let mut output = RequestFuncOutput::default();
 
             update_server_metrics(&mut output, chunk.metrics.as_ref());
@@ -416,11 +437,12 @@ mod tests {
     /// `tests/benchmarks/test_stream_conformance.py`.
     const STREAM_CASES: &str = include_str!("../../../../../tests/benchmarks/stream_cases.json");
 
-    /// Serve the chunks as one HTTP chunk each, all in a single write, then
-    /// close. Hyper never reads past the end of an HTTP chunk but can split
-    /// one into several reads, so the reads need not match the fixture's.
-    fn spawn_case_server(chunks: Vec<Vec<u8>>) -> std::net::SocketAddr {
-        use std::io::{BufRead, BufReader, Read, Write};
+    /// Accept one request on a local socket, read it to its end and let
+    /// `respond` write the raw HTTP response. Shared by the backend tests.
+    pub(super) fn spawn_server(
+        respond: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> std::net::SocketAddr {
+        use std::io::{BufRead, BufReader, Read};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -441,6 +463,18 @@ mod tests {
                 }
             }
             reader.read_exact(&mut vec![0; content_length]).unwrap();
+            respond(&mut stream);
+        });
+        addr
+    }
+
+    /// Serve the chunks as one HTTP chunk each, all in a single write, then
+    /// close. Hyper never reads past the end of an HTTP chunk but can split
+    /// one into several reads, so the reads need not match the fixture's.
+    fn spawn_case_server(chunks: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        use std::io::Write;
+
+        spawn_server(move |stream| {
             let mut response = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
                                  transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
                 .to_vec();
@@ -451,8 +485,7 @@ mod tests {
             }
             response.extend_from_slice(b"0\r\n\r\n");
             stream.write_all(&response).unwrap();
-        });
-        addr
+        })
     }
 
     fn case_chunks(case: &serde_json::Value) -> Vec<Vec<u8>> {
@@ -508,10 +541,7 @@ mod tests {
                 record.insert(key.into(), got[key].clone());
             }
         } else if got["success"] == false {
-            let error = got["error"].as_str().unwrap();
-            let last = error.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
             record.insert("success".into(), false.into());
-            record.insert("error_contains".into(), last.into());
         } else {
             for key in fields {
                 if expect.get(key).is_some_and(|want| &got[key] != want) {
@@ -528,9 +558,7 @@ mod tests {
     ) -> serde_json::Value {
         let mut merged = expect.as_object().unwrap().clone();
         merged.extend(gap_got.as_object().unwrap().clone());
-        if gap_got["success"] == true {
-            merged.remove("error_contains");
-        }
+        merged.remove("error_contains");
         merged.into()
     }
 
@@ -558,8 +586,12 @@ mod tests {
             ..Default::default()
         };
         match backend {
-            "openai" => openai_completions::read_stream(body, &mut output, st).await,
-            "openai-chat" => openai_chat::read_stream(body, &mut output, st).await,
+            "openai" => {
+                streaming::read_stream::<CompletionChoice, _, _, _>(body, &mut output, st).await
+            }
+            "openai-chat" => {
+                streaming::read_stream::<ChatChoice, _, _, _>(body, &mut output, st).await
+            }
             "openai-responses" => output = openai_responses::read_stream(body, &input, st).await,
             other => panic!("unknown backend {other}"),
         }
