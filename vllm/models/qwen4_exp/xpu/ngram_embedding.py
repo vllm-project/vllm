@@ -714,6 +714,45 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         shard_size = (
             embedding.org_vocab_size + self.split_ngram_parts - 1
         ) // self.split_ngram_parts
+        pending_mxfp8_weights: dict[int, torch.Tensor] = {}
+        pending_mxfp8_scales: dict[int, torch.Tensor] = {}
+
+        def _load_mxfp8_shard(shard_index: int) -> None:
+            w = pending_mxfp8_weights.pop(shard_index)
+            s = pending_mxfp8_scales.pop(shard_index)
+            checkpoint_start = shard_index * shard_size
+            expected_rows = max(
+                0,
+                min(shard_size, embedding.org_vocab_size - checkpoint_start),
+            )
+            parameter = embedding.weight
+            if tuple(w.shape) != (expected_rows, parameter.shape[1]):
+                raise ValueError(
+                    f"Shape mismatch for MXFP8 PLE shard {shard_index} weight: "
+                    f"expected {(expected_rows, parameter.shape[1])}, "
+                    f"got {tuple(w.shape)}"
+                )
+            start_idx = embedding.shard_indices.org_vocab_start_index
+            end_idx = embedding.shard_indices.org_vocab_end_index
+            overlap_start = max(checkpoint_start, start_idx)
+            overlap_end = min(checkpoint_start + expected_rows, end_idx)
+            if overlap_end > overlap_start:
+                local_s = overlap_start - checkpoint_start
+                local_e = overlap_end - checkpoint_start
+                w_sub = w[local_s:local_e]
+                s_sub = s[local_s:local_e]
+                rows, dim = w_sub.shape
+                n_groups = s_sub.shape[1]
+                group_size = dim // n_groups
+                scale_f32 = torch.pow(2.0, s_sub.to(torch.float32) - 127.0)
+                dequant = (
+                    w_sub.to(torch.float32).view(rows, n_groups, group_size)
+                    * scale_f32.unsqueeze(-1)
+                ).view(rows, dim).to(parameter.dtype)
+                dst_s = overlap_start - start_idx
+                dst_e = overlap_end - start_idx
+                parameter.data[dst_s:dst_e].copy_(dequant)
+            loaded.add("ngram_embedding.weight")
 
         for name, loaded_weight in weights:
             leaf_name = name.rsplit(".", 1)[-1]
@@ -731,7 +770,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 continue
             if name.startswith(shard_prefix):
                 shard_text, _, suffix = name[len(shard_prefix) :].partition(".")
-                if not shard_text.isdigit() or suffix not in shard_parameters:
+                if not shard_text.isdigit():
                     regular_weights.append((name, loaded_weight))
                     continue
                 shard_index = int(shard_text)
@@ -740,6 +779,35 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"PLE embedding shard index {shard_index} exceeds "
                         f"split_ngram_parts={self.split_ngram_parts}"
                     )
+                if (
+                    nvfp4_method is None
+                    and not isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+                    and not isinstance(embedding, Qwen4ExpPLEPoolEmbedding)
+                    and (
+                        (
+                            suffix == "weight"
+                            and loaded_weight.dtype == torch.float8_e4m3fn
+                            and embedding.weight.dtype != torch.float8_e4m3fn
+                        )
+                        or (
+                            suffix == "weight_scale"
+                            and loaded_weight.dtype == torch.uint8
+                        )
+                    )
+                ):
+                    if suffix == "weight":
+                        pending_mxfp8_weights[shard_index] = loaded_weight
+                    else:
+                        pending_mxfp8_scales[shard_index] = loaded_weight
+                    if (
+                        shard_index in pending_mxfp8_weights
+                        and shard_index in pending_mxfp8_scales
+                    ):
+                        _load_mxfp8_shard(shard_index)
+                    continue
+                if suffix not in shard_parameters:
+                    regular_weights.append((name, loaded_weight))
+                    continue
                 checkpoint_start = shard_index * shard_size
                 expected_rows = max(
                     0,
