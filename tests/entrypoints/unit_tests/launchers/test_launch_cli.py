@@ -495,7 +495,7 @@ def test_snapshot_e2e_cleanup_requires_successful_empty_probes(probe, status, ou
     functions = source[source.index("link_remaps() {") : source.index("wait_clean() {")]
     shell = (
         """set -Eeuo pipefail
-GPU_UUID=fixture PORT_ONE=18001 PORT_TWO=18002 LINK_REMAP_BASELINE=''
+GPU_UUID=fixture PORT_ONE=18001 PORT_TWO=18002 PORT_THREE=18003 LINK_REMAP_BASELINE=''
 SNAPSHOT_PIDS=(999999999)
 nvidia-smi() { :; }
 find() { :; }
