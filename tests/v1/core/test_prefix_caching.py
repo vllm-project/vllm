@@ -5,6 +5,7 @@
 import copy
 import gc
 import weakref
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
@@ -8179,6 +8180,64 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     assert free_blocks - manager.block_pool.get_num_free_blocks() == (
         num_full_attention_blocks + len(backed)
     )
+
+
+@pytest.mark.parametrize("enable_caching", [False, True])
+def test_would_free_any_block_with_shared_refs(enable_caching):
+    manager = make_kv_cache_manager(
+        kv_cache_config=make_kv_cache_config(block_size=16, num_blocks=4),
+        max_model_len=64,
+        hash_block_size=16,
+        enable_caching=enable_caching,
+    )
+    initial = manager.get_num_free_blocks()
+    req = make_request("r0", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(req, 16) is not None
+    bid = manager.get_block_ids(req.request_id)[0][0]
+    cached_id = bid if enable_caching else None
+    assert manager.get_cached_block_id(req.block_hashes[0], 0) == cached_id
+
+    # Two independent saves pin the same block while the request is running.
+    manager.touch_block_ids([bid])
+    manager.touch_block_ids([bid])
+    pins = Counter([bid, bid])
+    assert not manager.would_free_any_block(pins)
+    assert manager.get_num_free_blocks() == initial - 1
+
+    manager.free(req)
+    assert manager.get_num_free_blocks() == initial - 1
+    assert not manager.would_free_any_block({bid: 1})
+    assert manager.would_free_any_block(pins)
+    # A second query must still see both pins.
+    assert manager.would_free_any_block(pins)
+    assert pins == {bid: 2}
+    assert manager.get_num_free_blocks() == initial - 1
+    assert manager.get_cached_block_id(req.block_hashes[0], 0) == cached_id
+
+    manager.free_block_ids([bid])
+    assert manager.get_num_free_blocks() == initial - 1
+    assert manager.would_free_any_block({bid: 1})
+    manager.free_block_ids([bid])
+    assert manager.get_num_free_blocks() == initial
+    assert not manager.would_free_any_block({bid: 1})
+    assert manager.get_cached_block_id(req.block_hashes[0], 0) == cached_id
+
+
+def test_would_free_any_block_with_mixed_counts():
+    manager = make_kv_cache_manager(
+        kv_cache_config=make_kv_cache_config(block_size=16, num_blocks=4),
+        max_model_len=64,
+        hash_block_size=16,
+    )
+    # Block 0 is null, 1 is free, and -1 would incorrectly index block 3.
+    manager.touch_block_ids([2, 2, 3])
+    assert not manager.would_free_any_block({})
+    assert not manager.would_free_any_block({0: 1, 1: 0, 2: 1, 3: 2})
+    assert not manager.would_free_any_block({-1: 1, 4: 1, 3: -1})
+    assert manager.would_free_any_block({2: 1, 3: 1})
+    assert manager.would_free_any_block({3: 1, 2: 1})
+    assert manager.would_free_any_block({4: 1, 3: 1})
+    assert manager.get_num_free_blocks() == 1
 
 
 def test_kv_cache_manager_encapsulation_helpers():
