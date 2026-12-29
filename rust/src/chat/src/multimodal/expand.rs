@@ -22,6 +22,7 @@ struct ExpansionLane<'a> {
     embed_token_id: u32,
     placeholder_token: &'a str,
     replacements: VecDeque<&'a PromptReplacement>,
+    chunks_per_source: VecDeque<usize>,
 }
 
 impl<'a> ExpansionLane<'a> {
@@ -37,6 +38,7 @@ impl<'a> ExpansionLane<'a> {
             embed_token_id: media.placeholder.embed_token_id,
             placeholder_token: &media.placeholder.token,
             replacements: media.replacements.iter().map(AsRef::as_ref).collect(),
+            chunks_per_source: media.chunks_per_source.iter().copied().collect(),
         })
     }
 
@@ -99,32 +101,38 @@ pub(super) fn expand_prompt_token_ids(
         };
 
         prompt_index += marker.len();
-        let replacement = lane.replacements.pop_front().expect("lane queue is non-empty");
-        debug_assert_eq!(replacement.modality, lane.modality);
+        for _ in 0..lane.chunks_per_source.pop_front().unwrap_or(1) {
+            let replacement = lane.replacements.pop_front().expect("lane queue is non-empty");
+            debug_assert_eq!(replacement.modality, lane.modality);
 
-        let structural_prefix = replacement.structural_prefix;
-        if structural_prefix > expanded.len() {
-            bail_multimodal!(
-                "placeholder token `{}` declares a structural prefix of {} token(s), but only {} token(s) precede it",
-                lane.placeholder_token,
-                structural_prefix,
-                expanded.len()
-            );
+            let structural_prefix = replacement.structural_prefix;
+            if structural_prefix > expanded.len() {
+                bail_multimodal!(
+                    "placeholder token `{}` declares a structural prefix of {} token(s), but only {} token(s) precede it",
+                    lane.placeholder_token,
+                    structural_prefix,
+                    expanded.len()
+                );
+            }
+            let range = replacement_range(
+                expanded.len() - structural_prefix,
+                replacement,
+                lane.embed_token_id,
+            )?;
+            expanded.extend(replacement.tokens.iter().map(|&token| token as u32));
+            ranges.entry(lane.modality).or_default().push(range);
         }
-        let range = replacement_range(
-            expanded.len() - structural_prefix,
-            replacement,
-            lane.embed_token_id,
-        )?;
-        expanded.extend(replacement.tokens.iter().map(|&token| token as u32));
-        ranges.entry(lane.modality).or_default().push(range);
     }
 
     for lane in &lanes {
         if !lane.replacements.is_empty() {
             return Err(Error::MissingMultimodalPlaceholder {
                 placeholder: lane.placeholder_token.to_string(),
-                remaining: lane.replacements.len(),
+                remaining: if lane.chunks_per_source.is_empty() {
+                    lane.replacements.len()
+                } else {
+                    lane.chunks_per_source.len()
+                },
                 modality: lane.modality,
             });
         }

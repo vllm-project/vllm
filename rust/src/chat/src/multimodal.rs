@@ -60,7 +60,7 @@ mod timing;
 mod tracker;
 mod video;
 
-use self::chunk::{ChunkSpec, expand_chunked_markers};
+use self::chunk::ChunkSpec;
 use self::expand::{expand_prompt_token_ids, replacement_range};
 pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
 pub(crate) use self::models::register_builtin;
@@ -1567,7 +1567,6 @@ impl MultimodalModelInfo {
         let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
         let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
 
-        expand_chunked_markers(prompt_token_ids, &prepared);
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
         let expected_features: usize = prepared.iter().map(|media| media.items.len()).sum();

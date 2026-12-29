@@ -5,7 +5,6 @@
 
 use llm_multimodal::{ModelSpecificValue, PreprocessedEncoderInputs, PromptReplacement};
 
-use super::PreparedMedia;
 use crate::error::{Result, multimodal};
 
 /// How a model's preprocessed multimodal item splits along its independent unit axis.
@@ -33,7 +32,9 @@ pub(super) fn chunk_preprocessed_item(
     let Some([num_units, height, width]) = read_grid_thw(&preprocessed, spec.grid_key) else {
         return Ok(vec![(replacement, preprocessed, mm_hash)]);
     };
-    let unit_size = height * width;
+    let Some(unit_size) = height.checked_mul(width) else {
+        return Ok(vec![(replacement, preprocessed, mm_hash)]);
+    };
     if num_units <= 1 || unit_size == 0 || max_input_size == 0 {
         return Ok(vec![(replacement, preprocessed, mm_hash)]);
     }
@@ -123,34 +124,6 @@ pub(super) fn chunk_preprocessed_item(
         chunks.push((chunk_replacement, chunk_preprocessed, chunk_hash));
     }
     Ok(chunks)
-}
-
-/// Duplicate prompt markers for any media item that expanded into multiple chunks
-/// so `expand_prompt_token_ids` emits one `PlaceholderRange` per chunk directly.
-pub(super) fn expand_chunked_markers(prompt_token_ids: &mut Vec<u32>, prepared: &[PreparedMedia]) {
-    for media in prepared {
-        if media.chunks_per_source.iter().all(|&count| count <= 1) {
-            continue;
-        }
-        let marker = media.placeholder.marker_token_ids.as_slice();
-        let mut counts = media.chunks_per_source.iter().copied();
-        let mut out = Vec::with_capacity(prompt_token_ids.len());
-        let mut index = 0;
-        while index < prompt_token_ids.len() {
-            if prompt_token_ids[index..].starts_with(marker)
-                && let Some(repeat) = counts.next()
-            {
-                for _ in 0..repeat {
-                    out.extend_from_slice(marker);
-                }
-                index += marker.len();
-            } else {
-                out.push(prompt_token_ids[index]);
-                index += 1;
-            }
-        }
-        *prompt_token_ids = out;
-    }
 }
 
 fn read_grid_thw(preprocessed: &PreprocessedEncoderInputs, grid_key: &str) -> Option<[usize; 3]> {
@@ -287,7 +260,6 @@ mod tests {
         assert_eq!(rebuilt_bytes, orig_bytes);
 
         let mut prompt = vec![1, marker_id, 2];
-        expand_chunked_markers(&mut prompt, std::slice::from_ref(&inline));
         let ranges = expand_prompt_token_ids(&mut prompt, std::slice::from_ref(&inline))
             .unwrap()
             .remove(&Modality::Video)
@@ -340,6 +312,13 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(hit2.items.len(), 3);
         assert_eq!(hit2.replacements.len(), 3);
+        let mut prompt2 = vec![1, marker_id, 2];
+        let ranges2 = expand_prompt_token_ids(&mut prompt2, std::slice::from_ref(&hit2))
+            .unwrap()
+            .remove(&Modality::Video)
+            .unwrap();
+        assert_eq!(prompt2, prompt);
+        assert_eq!(ranges2, ranges);
         drop(pins2);
 
         cache.clear();
