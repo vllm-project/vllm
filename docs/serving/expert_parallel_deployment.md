@@ -562,7 +562,15 @@ set `--fault-tolerance-config '{"request_failure_policy": "recompute"}'`.
 The engine recomputes their KV cache from the prompt and already generated
 tokens, then continues generation. Streams on surviving engines stall during
 recovery and continue afterward; requests on a dead engine cannot be resumed
-this way.
+this way. With `recompute`, a dead engine ends its requests at once with a
+retryable error; with either policy, new requests are rejected the same way.
+The error is HTTP 503, or, in a stream that has already started, an error event
+with code 503, so clients can retry on another engine. A dead engine exits when
+the `engine_recovery_timeout_sec` window that began at the fault ends (default
+120 s, set with `--fault-tolerance-config`), so the orchestrator can read its
+`dead` status until then. Until it exits, it also fails utility calls at once,
+so its `/health_generate` probe fails with reason `probe_failed` instead of
+timing out.
 To discard queued requests for a particular retry, include `"abort": true` in
 the retry request's `params`. This parameter must be a JSON boolean and defaults
 to `false`; resumption still requires `request_failure_policy="recompute"`.
