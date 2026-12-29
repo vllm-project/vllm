@@ -106,16 +106,18 @@ def _suffix_local_scan_kernel(
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
     t = 0
+    # Check active lanes every 4 tokens to avoid per-step reduction overhead.
     while (t < MAX_DEPTH) and (tl.max(active.to(tl.int32), axis=0) != 0):
-        # Request token t back from its end (newest first).
-        tail_pos = seq_len - 1 - t
-        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
-        src_pos = pos - 1 - t
-        ok = active & (src_pos >= 0) & (tail_pos >= 0)
-        tok = tl.load(row + src_pos, mask=ok, other=-1)
-        active = ok & (tok == tail_tok)
-        match_len += active.to(tl.int64)
-        t += 1
+        for u in tl.static_range(4):
+            # Request token t + u back from its end (newest first).
+            tail_pos = seq_len - 1 - t - u
+            tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+            src_pos = pos - 1 - t - u
+            ok = active & (src_pos >= 0) & (tail_pos >= 0) & (t + u < MAX_DEPTH)
+            tok = tl.load(row + src_pos, mask=ok, other=-1)
+            active = ok & (tok == tail_tok)
+            match_len += active.to(tl.int64)
+        t += 4
 
     score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
     tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
