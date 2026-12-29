@@ -363,6 +363,7 @@ def test_lora_update_leaves_base_incomplete():
     assert receiver.path == "memory://b" and not receiver.adapter["_lora_tensors"]
     Worker.finish_weight_update(worker)
     assert Worker.has_incomplete_weight_update(worker)
+    assert isinstance(worker.model_runner, _RecordingModelRunner)
     assert worker.model_runner.target_hook_calls == 0
 
     # A finish with the last version must not take an open LoRA update for finished.
