@@ -36,7 +36,7 @@ fn read_http_headers(stream: &mut TcpStream) -> std::io::Result<String> {
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
+            return Ok(String::from_utf8_lossy_owned(buf));
         }
     }
 }
