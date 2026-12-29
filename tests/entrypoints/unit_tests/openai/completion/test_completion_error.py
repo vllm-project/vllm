@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette.requests import Request
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.completion.protocol import (
@@ -29,8 +31,10 @@ from vllm.outputs import CompletionOutput, RequestOutput, WeightVersionSpan
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics, RequestStateStats
 
 MODEL_NAME = "openai-community/gpt2"
@@ -1023,6 +1027,69 @@ async def test_completion_stream_matches_model_serialization(
             assert [chunk["usage"]["completion_tokens"] for chunk in chunks[:12]] == [
                 count for count in (1, 2, 3) for _ in range(4)
             ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize(
+    "sources,expected",
+    [
+        ({"device": 4, "disk": 8}, {"device": 5, "host": 2, "disk": 8}),
+        # A hit without a source keeps the total and drops the split.
+        (None, None),
+    ],
+)
+async def test_usage_adds_up_cached_tokens_of_all_prompts(
+    stream, first, sources, expected
+):
+    """Each prompt counts once, for n=2 too, whichever prompt finishes first."""
+    hits = [(3, {"device": 1, "host": 2}), (12, sources)]
+    first_done = asyncio.Event()
+
+    async def generate(engine_input, sampling_params, request_id, **kwargs):
+        prompt_idx = int(request_id[-1])
+        if prompt_idx != first:
+            await first_done.wait()
+        for choices in ([0], [1]) if stream else ([0, 1],):
+            output = _make_metrics_request_output(None)
+            output.outputs = [replace(output.outputs[0], index=i) for i in choices]
+            output.num_cached_tokens, output.cached_tokens_by_source = hits[prompt_idx]
+            yield output
+        first_done.set()
+
+    config = create_test_vllm_config()
+    renderer = HfRenderer(config, get_tokenizer(MODEL_NAME))
+    engine = MagicMock(
+        spec=AsyncLLM,
+        errored=False,
+        model_config=config.model_config,
+        renderer=renderer,
+        input_processor=InputProcessor(config, renderer),
+    )
+    engine.generate = generate
+    serving = _build_serving_completion(engine, enable_prompt_tokens_details=True)
+
+    response = await serving.create_completion(
+        CompletionRequest(
+            model=MODEL_NAME,
+            prompt=["Test prompt", "Test prompt"],
+            n=2,
+            stream=stream,
+            stream_options={"include_usage": True} if stream else None,
+        )
+    )
+    if stream:
+        assert isinstance(response, AsyncGenerator)
+        frames = [frame async for frame in response]
+        usage = json.loads(frames[-2].removeprefix("data: "))["usage"]
+    else:
+        assert isinstance(response, CompletionResponse)
+        usage = response.model_dump()["usage"]
+
+    details = usage["prompt_tokens_details"]
+    assert details["cached_tokens"] == 15
+    assert details.get("cached_tokens_details") == expected
 
 
 @pytest.mark.asyncio

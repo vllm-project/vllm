@@ -973,64 +973,6 @@ def test_non_stream_response_omits_null_prompt_tokens_details():
     assert "prompt_tokens_details" not in response.model_dump()["usage"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
-@pytest.mark.parametrize(
-    "sources,expected",
-    [
-        ({"device": 4, "disk": 8}, {"device": 5, "host": 2, "disk": 8}),
-        # A hit without a source keeps the total and drops the split.
-        (None, None),
-    ],
-)
-async def test_usage_adds_up_cached_tokens_of_all_prompts(
-    stream, order, sources, expected
-):
-    """Each prompt counts once, for n=2 too, in any order of prompts or results."""
-
-    def result(prompt_idx, choices):
-        res = _output("abc", [0], finished=True)
-        res.outputs = [replace(res.outputs[0], index=i) for i in choices]
-        res.num_cached_tokens = (3, 12)[prompt_idx]
-        res.cached_tokens_by_source = ({"device": 1, "host": 2}, sources)[prompt_idx]
-        return res
-
-    async def results():
-        for choice in range(2):
-            for prompt_idx in order:
-                yield prompt_idx, result(prompt_idx, [choice])
-
-    serving = _serving()
-    serving.enable_prompt_tokens_details = True
-    request = CompletionRequest(
-        model="m",
-        prompt=["Hi", "Hi"],
-        n=2,
-        stream=stream,
-        stream_options=StreamOptions(include_usage=True) if stream else None,
-    )
-    metadata = RequestResponseMetadata(request_id="r")
-    if stream:
-        inputs = [tokens_input([9])] * 2
-        lines = [
-            line
-            async for line in serving.completion_stream_generator(
-                request, inputs, results(), "r", 0, "m", 2, None, metadata
-            )
-        ]
-        usage = json.loads(lines[-2].removeprefix("data: "))["usage"]
-    else:
-        response = serving.request_output_to_completion_response(
-            [result(i, [0, 1]) for i in order], request, "r", 0, "m", None, metadata
-        )
-        usage = response.model_dump()["usage"]
-
-    details = usage["prompt_tokens_details"]
-    assert details["cached_tokens"] == 15
-    assert details.get("cached_tokens_details") == expected
-
-
 PROMPT_IDS = [9, 1, 2, 3]
 
 
