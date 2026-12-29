@@ -20,6 +20,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
+    occupy_free_blocks,
     set_mtp_config,
 )
 from vllm import LLM, SamplingParams
@@ -859,10 +860,10 @@ def range_scheduler(request):
         prefill(prefix, prefix, complete_store=True)
         assert scheduler.reset_prefix_cache(reset_connector=False)
         # Hold the CPU destinations so the peer gets the store's blocks first.
-        pool = scheduler.kv_cache_manager.block_pool
-        reserved = pool.get_new_blocks(2) if peer_first else []
+        cache = scheduler.kv_cache_manager
+        reserved = occupy_free_blocks(cache, 2) if peer_first else []
         store_id, store = prefill(32, 0, complete_store=False)
-        pool.free_blocks(reserved)
+        cache.free_block_ids(reserved)
 
         length = 64 if peer_first else 63
         req = create_request(num_tokens=length, common_prefix_len=length)
