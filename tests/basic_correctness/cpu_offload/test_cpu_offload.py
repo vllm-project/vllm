@@ -121,7 +121,7 @@ class _HostCopySources(TorchDispatchMode):
         super().__init__()
         self.devices: list[str] = []
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
         if func is torch.ops.aten.copy_.default and args[0].device.type == "cpu":
             self.devices.append(args[1].device.type)
         return func(*args, **(kwargs or {}))
