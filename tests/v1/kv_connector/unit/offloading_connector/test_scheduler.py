@@ -9554,14 +9554,14 @@ def _anchored_groups() -> list[KVCacheGroup]:
     ]
 
 
-def _captured_request_state(runner):
-    """Run one cold request step and return its captured offload state."""
+def _captured_request_state(runner, num_tokens: int = 32):
+    """Run one request step and return its captured offload state."""
     captured: list = []
 
     def capture() -> None:
         captured.extend(runner.connector_scheduler._req_status.values())
 
-    runner.new_request(token_ids=list(range(32)))
+    runner.new_request(token_ids=list(range(num_tokens)))
     runner._run(
         decoded_tokens=[0],
         complete_transfers=True,
@@ -9627,6 +9627,64 @@ def test_prefetch_covers_every_key_the_walk_reads(request_runner, groups):
     planned, total = _plan_and_walk(runner, req_status, LookupResult.HIT)
 
     _assert_prefetch_covers_walk(planned, total)
+
+
+@pytest.mark.parametrize(
+    ("groups", "block_size", "prompt_len", "local_prefix"),
+    [
+        pytest.param(
+            _full_and_swa_groups(16, 4, sliding_window=40)[1:],
+            4,
+            32,
+            0,
+            id="swa_only",
+        ),
+        pytest.param(
+            _full_and_swa_groups(16, 4, sliding_window=40), 4, 32, 0, id="fa_swa"
+        ),
+        pytest.param(_chunked_local_groups(), 16, 48, 16, id="fa_chunked_local"),
+    ],
+)
+def test_prefetch_covers_walk_when_window_exceeds_scan(
+    request_runner, groups, block_size, prompt_len, local_prefix
+):
+    """Prefetch must clamp the tail slice start to 0 when `N < window < 2 * N`."""
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=groups,
+    )
+    if local_prefix:
+        runner.manager.prepare_store.return_value = None
+        runner.new_request(token_ids=list(range(local_prefix)))
+        runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    req_status = _captured_request_state(runner, prompt_len)
+    assert req_status.num_locally_computed_tokens == local_prefix
+
+    planned, total = _plan_and_walk(runner, req_status, LookupResult.HIT)
+    _assert_prefetch_covers_walk(planned, total)
+
+
+def test_prefetch_skips_zero_window_chunked_local_group(request_runner):
+    """A chunked-local group with `window == 0` contributes no prefetch keys."""
+    runner = request_runner(
+        block_size=16,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=_chunked_local_groups(),
+    )
+    req_status = _captured_request_state(runner, 64)
+
+    runner.manager.lookup.reset_mock()
+    planned, total = _plan_and_walk(runner, req_status, LookupResult.HIT)
+    _assert_prefetch_covers_walk(planned, total)
+    queried_groups = {
+        get_offload_group_idx(key)
+        for lookup_call in runner.manager.lookup.call_args_list
+        for key in lookup_call.args[0]
+    }
+    assert queried_groups == {0}
 
 
 def _four_swa_groups() -> list[KVCacheGroup]:
