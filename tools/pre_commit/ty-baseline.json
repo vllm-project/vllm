@@ -1893,14 +1893,6 @@
         "lineCount": 1
       }
     ],
-    "tests/tokenizers_/test_registry.py": [
-      {
-        "rule": "abstract-class-instantiation",
-        "startColumn": 15,
-        "endColumn": 45,
-        "lineCount": 1
-      }
-    ],
     "tests/tool_parsers/utils.py": [
       {
         "rule": "missing-attribute",
