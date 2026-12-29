@@ -128,9 +128,14 @@ def _encode_impl(
     FOLD: fx.Constexpr,
     SLAB: fx.Constexpr,
 ):
-    NT, SHUFFLE, READ_HINT, WRITE_HINT = STYLE
+    NT, SHUFFLE, READ_HINT, WRITE_HINT, ROWS = STYLE
     # Map a whole row to one or several waves. Each lane owns K8 groups.
-    row, tid = fx.block_idx.x, fx.thread_idx.x
+    if fx.const_expr(ROWS > 1):
+        # A wave owns each row. The top-k fanout guarantees a full block.
+        row = fx.block_idx.x * ROWS + fx.thread_idx.x // WAVE
+        tid = fx.thread_idx.x % WAVE
+    else:
+        row, tid = fx.block_idx.x, fx.thread_idx.x
     wave, lane = tid // WAVE, tid % WAVE
     REPS = (K // 8 + NT - 1) // NT
     WAVES = NT // WAVE
@@ -236,9 +241,11 @@ def launch_encode(
     SLAB: fx.Constexpr,
     stream: fx.Stream,
 ):
-    NT = STYLE[0]
+    NT, ROWS = STYLE[0], STYLE[4]
     _encode_impl(x, codes, scales, x, x, x, x, x, K, STYLE, 0, SLAB).launch(
-        grid=(fx.get_scalar(x.shape[0]), 1, 1), block=(NT, 1, 1), stream=stream
+        grid=(fx.get_scalar(x.shape[0]) // ROWS, 1, 1),
+        block=(NT * ROWS, 1, 1),
+        stream=stream,
     )
 
 
@@ -261,68 +268,3 @@ def launch_metadata(
     _encode_impl(
         x, codes, scales, order, weights, total, ids, factors, K, STYLE, FOLD, 0
     ).launch(grid=(fx.get_scalar(x.shape[0]), 1, 1), block=(NT, 1, 1), stream=stream)
-
-
-@flyc.kernel
-def _batch_impl(
-    x: fx.Tensor,
-    codes: fx.Tensor,
-    scales: fx.Tensor,
-    K: fx.Constexpr,
-    ROWS: fx.Constexpr,
-):
-    # Each wave owns one row of eight-element groups.
-    WIDTH = 8
-    GROUPS = K // WIDTH
-    REPS = (GROUPS + WAVE - 1) // WAVE
-    row = fx.block_idx.x * ROWS + fx.thread_idx.x // WAVE
-    lane = fx.thread_idx.x % WAVE
-    src = fx.flat_divide(x, (1, 8))
-    dst = fx.flat_divide(codes, (1, WIDTH))
-    regs = fx.make_rmem_tensor(REPS * WIDTH, fx.BFloat16)
-    chunks = fx.flat_divide(regs, (8,))
-    read = fx.make_copy_atom(fx.UniversalCopy128b(), fx.BFloat16)
-    write = fx.make_copy_atom(fx.UniversalCopy(WIDTH * 8), fx.Float8E4M3FN)
-    if row < fx.get_scalar(x.shape[0]):
-        regs.fill(0)
-        for rep in fx.range_constexpr(REPS):
-            group = lane + rep * WAVE
-            if group < GROUPS:
-                fx.copy(
-                    read,
-                    fx.slice(src, (0, None, row, group)),
-                    fx.slice(chunks, (None, rep)),
-                )
-        peak = fx.Float32(0)
-        for j in fx.range_constexpr(REPS * WIDTH):
-            peak = fx.maximumf(peak, fx.absf(regs[j].to(fx.Float32)))
-        peak = _wave_max(peak)
-        scale = (peak == 0.0).select(fx.Float32(1.0), peak * (1.0 / 448.0))
-        if lane == 0:
-            scales[row] = scale
-        inv = 1.0 / scale
-        for rep in fx.range_constexpr(REPS):
-            group = lane + rep * WAVE
-            if group < GROUPS:
-                result = fx.make_rmem_tensor(2, fx.Uint32)
-                for j in fx.range_constexpr(2):
-                    base = rep * WIDTH + j
-                    result[j] = _pack_fp8(
-                        regs[base].to(fx.Float32) * inv,
-                        regs[base + 2].to(fx.Float32) * inv,
-                        regs[base + 4].to(fx.Float32) * inv,
-                        regs[base + 6].to(fx.Float32) * inv,
-                    )
-                out = fx.make_rmem_tensor(WIDTH, fx.Float8E4M3FN)
-                out.store(result.load().bitcast(fx.Float8E4M3FN))
-                fx.copy(write, out, fx.slice(dst, (0, None, row, group)))
-
-
-@flyc.jit
-def launch_batch(x, codes, scales, K: fx.Constexpr, stream: fx.Stream):
-    ROWS = 4
-    _batch_impl(x, codes, scales, K, ROWS).launch(
-        grid=(fx.ceildiv(fx.get_scalar(x.shape[0]), ROWS), 1, 1),
-        block=(32 * ROWS, 1, 1),
-        stream=stream,
-    )

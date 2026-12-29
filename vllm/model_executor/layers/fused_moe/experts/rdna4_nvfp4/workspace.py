@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import torch
 
-from .selector import BUCKET_ENDS, MAX_TOKENS, Grouped, Panel, select
+from .selector import BUCKET_ENDS, MAX_TOKENS, Grouped, Panel, max_tiles, select
 
 Geometry = tuple[int, int, int, int]
 
@@ -19,12 +19,6 @@ class Buffer(NamedTuple):
     offset: int
     shape: tuple[int, ...]
     dtype: torch.dtype
-
-
-def _tiles(routes: int, experts: int, height: int) -> int:
-    # One short tile per active expert, then only whole tiles.
-    active = min(experts, routes)
-    return active + (routes - active) // height
 
 
 @lru_cache(maxsize=256)
@@ -52,10 +46,10 @@ def _layout(tokens: int, geometry: Geometry) -> tuple[int, tuple[Buffer, ...]]:
             reserve("ordinals", torch.int32, routes)
         reserve("order", torch.int32, routes)
         reserve("total", torch.int32, 3)
-        gate_tiles = _tiles(routes, experts, gate.bm)
+        gate_tiles = max_tiles(routes, experts, gate.bm)
         reserve("gate", torch.int32, gate_tiles, 3)
         if gate.bm != down.bm:
-            reserve("down", torch.int32, _tiles(routes, experts, down.bm), 3)
+            reserve("down", torch.int32, max_tiles(routes, experts, down.bm), 3)
         if isinstance(gate, Panel) and gate.complete:
             reserve("gate_done", torch.int32, gate_tiles)
         if down.complete:

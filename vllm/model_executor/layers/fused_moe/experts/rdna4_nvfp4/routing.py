@@ -37,14 +37,13 @@ def _front_impl(
     CLEAR: fx.Constexpr,
     BLOCKS: fx.Constexpr,
     TOP: fx.Constexpr,
-    CAPACITY: fx.Constexpr,
+    SCAN: fx.Constexpr,
     E: fx.Constexpr,
     GM: fx.Constexpr,
     DM: fx.Constexpr,
     K: fx.Constexpr,
     FORMAT: fx.Constexpr,
     NT: fx.Constexpr,
-    RETAIN: fx.Constexpr,
     INVERSE: fx.Constexpr,
 ):
     alloc = fx.SharedAllocator()
@@ -120,25 +119,17 @@ def _front_impl(
                 )
                 fx.copy(write, out, fx.slice(dst, (0, None, row, dest)))
 
-    # CAPACITY is rounded up to share compiled kernels across nearby M.
     # Mask memory accesses with the live count on each graph replay.
-    def _front_schedule(
-        ids, order, gate, down, total, reverse, CAPACITY, E, GM, DM, NT, RETAIN, INVERSE
-    ):
+    def _front_schedule(ids, order, gate, down, total, reverse, E, GM, DM, NT, INVERSE):
         tid = fx.thread_idx.x
         wave, lane = tid // WAVE, tid % WAVE
         WAVES = (E + 31) // 32
         PADDED = WAVES * WAVE
         route_count = fx.get_scalar(ids.shape[0])
-        GROUPS = (CAPACITY + NT - 1) // NT if RETAIN else fx.ceildiv(route_count, NT)
+        RETAINED, RB, GB = SCAN
+        GROUPS = RETAINED if RETAINED else fx.ceildiv(route_count, NT)
+        COMPACT = RB != 0
         STRATEGY = FORMAT // 32
-        # Bound the sum of descriptor counts even if every slot
-        # goes to a different expert. Allow a signed 31-bit prefix.
-        ACTIVE = min(E, CAPACITY)
-        RB = CAPACITY.bit_length()
-        GB = (ACTIVE + (CAPACITY - ACTIVE) // GM).bit_length()
-        DB = 0 if GM == DM else (ACTIVE + (CAPACITY - ACTIVE) // DM).bit_length()
-        COMPACT = STRATEGY & 1 and (RB + GB + DB <= 31)
         FLAT = STRATEGY & 2
         FIRST = STRATEGY & 4
         TOKEN = STRATEGY & 8
@@ -169,7 +160,7 @@ def _front_impl(
         if tid < PADDED:
             hist[tid] = fx.Int32(0)
         sync()
-        if fx.const_expr(RETAIN):
+        if fx.const_expr(RETAINED):
             selected = fx.make_rmem_tensor(GROUPS, fx.Int32)
             ranks = fx.make_rmem_tensor(GROUPS, fx.Int32)
             for group in fx.range_constexpr(GROUPS):
@@ -253,7 +244,7 @@ def _front_impl(
                 total[1] = downs
                 total[2] = rows
         sync()
-        if fx.const_expr(RETAIN):
+        if fx.const_expr(RETAINED):
             for group in fx.range_constexpr(GROUPS):
                 index = selected[group]
                 route = location(group)
@@ -318,12 +309,10 @@ def _front_impl(
             down,
             total,
             reverse,
-            CAPACITY,
             E,
             GM,
             DM,
             NT,
-            RETAIN,
             INVERSE,
         )
     else:
@@ -366,14 +355,13 @@ def launch_routing(
     CLEAR: fx.Constexpr,
     BLOCKS: fx.Constexpr,
     TOP: fx.Constexpr,
-    CAPACITY: fx.Constexpr,
+    SCAN: fx.Constexpr,
     E: fx.Constexpr,
     GM: fx.Constexpr,
     DM: fx.Constexpr,
     K: fx.Constexpr,
     FORMAT: fx.Constexpr,
     NT: fx.Constexpr,
-    RETAIN: fx.Constexpr,
     INVERSE: fx.Constexpr,
     stream: fx.Stream,
 ):
@@ -395,13 +383,12 @@ def launch_routing(
         CLEAR,
         BLOCKS,
         TOP,
-        CAPACITY,
+        SCAN,
         E,
         GM,
         DM,
         K,
         FORMAT,
         NT,
-        RETAIN,
         INVERSE,
     ).launch(grid=(blocks, 1, 1), block=(NT, 1, 1), stream=stream)

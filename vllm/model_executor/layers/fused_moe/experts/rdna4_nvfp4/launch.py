@@ -16,8 +16,8 @@ from flydsl.compiler.kernel_function import CompilationContext
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 
 from .decode import launch_dot
-from .encode import launch_batch, launch_encode, launch_metadata, launch_reduce
-from .ops import DOWN
+from .encode import launch_encode, launch_metadata, launch_reduce
+from .ops import DOWN, WAVE
 from .panel import launch_panel
 from .routing import launch_routing
 from .selector import MAX_TOKENS, Direct, Panel, SplitK, select
@@ -107,7 +107,6 @@ def _chunk(
     parts = ws["parts"]
     if down.stripe:
         parts = parts.view(-1, down.stripe)
-    nt = plan.route.threads
     capacity = (1 << (tokens - 1).bit_length()) * top
     complete_gate = isinstance(gate, Panel) and bool(gate.complete)
     _run(
@@ -128,14 +127,13 @@ def _chunk(
         complete_gate,
         h // down.bn if down.complete else 0,
         top,
-        capacity,
+        plan.route.scan_config(capacity, experts, gate.bm, down.bm),
         experts,
         gate.bm,
         down.bm,
         h,
         plan.route.style,
-        nt,
-        plan.route.retain and capacity <= nt * 32,
+        plan.route.threads,
         down.sorted_rows,
         stream,
     )
@@ -185,9 +183,8 @@ def _chunk(
     if not complete_gate:
         encode = plan.encode
         assert encode is not None
-        if encode == "batch":
-            _run(launch_batch, mid, b, sb, i, stream)
-        elif down.fold:
+        if down.fold:
+            assert encode.rows == 1
             _run(
                 launch_metadata,
                 mid,
@@ -204,6 +201,8 @@ def _chunk(
                 stream,
             )
         else:
+            assert top % encode.rows == 0
+            assert encode.rows == 1 or encode.threads == WAVE
             _run(launch_encode, mid, b, sb, i, tuple(encode), down.slab, stream)
 
     # A window limits the scratch used for the partial top-k outputs.

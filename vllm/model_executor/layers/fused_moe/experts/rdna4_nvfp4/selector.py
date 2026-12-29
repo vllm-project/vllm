@@ -10,8 +10,9 @@ wave. Both projections always read the original K16 checkpoint layout.
 
 from bisect import bisect_left
 from functools import partial
+from itertools import repeat
 from math import isqrt
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 MAX_TOKENS = 8192
 # The log-space midpoint between 2**p and 2**(p+1) is sqrt(2 * 4**p).
@@ -108,11 +109,35 @@ class Direct(NamedTuple):
     down: Dot
 
 
+def max_tiles(routes: int, experts: int, height: int) -> int:
+    # One short tile per active expert, then only whole tiles.
+    active = min(experts, routes)
+    return active + (routes - active) // height
+
+
 class Routing(NamedTuple):
     threads: int
     retain: bool
     # Bits 3 and 4 select the FP8 copy order, higher bits select the worklist.
     style: int
+
+    def scan_config(
+        self, capacity: int, experts: int, gate_m: int, down_m: int
+    ) -> tuple[int, int, int]:
+        """Return the retained group count and packed row and gate bit widths."""
+        groups = (capacity + self.threads - 1) // self.threads
+        if not self.retain or groups > 32:
+            groups = 0
+        if self.style & 32:
+            rows = capacity.bit_length()
+            gate = max_tiles(capacity, experts, gate_m).bit_length()
+            down = 0
+            if gate_m != down_m:
+                down = max_tiles(capacity, experts, down_m).bit_length()
+            # Keep the packed prefix sum within a signed int32.
+            if rows + gate + down <= 31:
+                return groups, rows, gate
+        return groups, 0, 0
 
 
 class Encode(NamedTuple):
@@ -122,6 +147,7 @@ class Encode(NamedTuple):
     shuffle: bool = False
     read_hint: int = 0
     write_hint: int = 0
+    rows: int = 1
 
 
 class Reduce(NamedTuple):
@@ -140,7 +166,7 @@ class Grouped(NamedTuple):
     gate: SplitK | Panel
     down: Panel
     route: Routing
-    encode: Encode | Literal["batch"] | None = None
+    encode: Encode | None = None
     reduce: Reduce | None = None
 
 
@@ -152,24 +178,26 @@ _fused_panel = partial(
 _fused_gate = partial(_fused_panel, grid_2d=True, shift=True, complete=5)
 
 
+# fmt: off
+_qwen4_gate = Panel(
+    48, 64, 128, 16, 16, tie=8, input_policy=2, fixed_stride=True,
+    stagger=15, store_policy=7, encoding=2, visit=9, scalar_offset=7,
+)
+
+
 # Keys are (hidden width, intermediate width per rank, global experts, top-k).
 # Each tuple holds the measured plans for M=1,2,4,...,8192 in that order.
-# fmt: off
 SCHEDULES: dict[tuple[int, int, int, int], tuple[Direct | Grouped, ...]] = {
     (2048, 512, 256, 8): (  # Qwen4
-        Direct(  # M = 1
-            Dot(1, 32, channels=2, grid_2d=True),
-            Dot(
-                1, 16, channels=2, grid_2d=True, local_fence=True, encoding=1,
-                rescale=3,
+        *repeat(  # M = 1, 2
+            Direct(
+                Dot(1, 32, channels=2, grid_2d=True),
+                Dot(
+                    1, 16, channels=2, grid_2d=True, local_fence=True, encoding=1,
+                    rescale=3,
+                ),
             ),
-        ),
-        Direct(  # M = 2
-            Dot(1, 32, channels=2, grid_2d=True),
-            Dot(
-                1, 16, channels=2, grid_2d=True, local_fence=True, encoding=1,
-                rescale=3,
-            ),
+            2,
         ),
         Direct(  # M = 4
             Dot(1, 32, channels=2, grid_2d=True),
@@ -217,22 +245,17 @@ SCHEDULES: dict[tuple[int, int, int, int], tuple[Direct | Grouped, ...]] = {
             reduce=Reduce(4, 32, policy=2),
         ),
         Grouped(  # M = 128
-            Panel(
-                48, 64, 128, 16, 16, tie=8, input_policy=2, fixed_stride=True,
-                stagger=12, store_policy=7, encoding=2, visit=9, scalar_offset=7,
-            ),
+            _qwen4_gate,
             Panel(
                 32, 64, 256, 16, 16, tie=8, gather=True, store_policy=3, rescale=2,
                 scalar_offset=12,
             ),
-            Routing(512, True, 320), encode="batch",
+            Routing(512, True, 320),
+            encode=Encode(32, read_hint=7, write_hint=1, rows=4),
             reduce=Reduce(2, 128, policy=2, uniform_row=True, check_full=True),
         ),
         Grouped(  # M = 256
-            Panel(
-                48, 64, 128, 16, 16, tie=8, input_policy=2, fixed_stride=True,
-                stagger=15, store_policy=7, encoding=2, visit=9, scalar_offset=7,
-            ),
+            _qwen4_gate,
             Panel(
                 48, 128, 128, 16, 32, input_policy=6, fixed_stride=True, grid_2d=True,
                 gather=True, skip=1, trim=3, store_policy=7, encoding=1, rescale=2,
@@ -414,21 +437,19 @@ SCHEDULES: dict[tuple[int, int, int, int], tuple[Direct | Grouped, ...]] = {
         ),
     ),
     (2560, 640, 512, 10): (  # Qwen3.8
-        Direct(  # M = 1
-            Dot(1, 32, channels=2, adjacent=True, encoding=1, rescale=1),
-            Dot(1, 16, compact=True, channels=2, adjacent=True),
+        *repeat(  # M = 1, 2
+            Direct(
+                Dot(1, 32, channels=2, adjacent=True, encoding=1, rescale=1),
+                Dot(1, 16, compact=True, channels=2, adjacent=True),
+            ),
+            2,
         ),
-        Direct(  # M = 2
-            Dot(1, 32, channels=2, adjacent=True, encoding=1, rescale=1),
-            Dot(1, 16, compact=True, channels=2, adjacent=True),
-        ),
-        Direct(  # M = 4
-            Dot(1, 32, channels=2, adjacent=True, encoding=1, rescale=1),
-            Dot(1, 16, compact=True, channels=2, adjacent=True, rescale=4),
-        ),
-        Direct(  # M = 8
-            Dot(1, 32, channels=2, adjacent=True, encoding=1, rescale=1),
-            Dot(1, 16, compact=True, channels=2, adjacent=True, rescale=4),
+        *repeat(  # M = 4, 8
+            Direct(
+                Dot(1, 32, channels=2, adjacent=True, encoding=1, rescale=1),
+                Dot(1, 16, compact=True, channels=2, adjacent=True, rescale=4),
+            ),
+            2,
         ),
         Grouped(  # M = 16
             SplitK(16, 2, 8, buffer=True, encoding=1),
@@ -688,31 +709,21 @@ SCHEDULES: dict[tuple[int, int, int, int], tuple[Direct | Grouped, ...]] = {
             Dot(2, 32, strip=8, packed_peak=True, rescale=3),
             Dot(1, 16, channels=2, adjacent=True, encoding=3, rescale=1),
         ),
-        Grouped(  # M = 8
-            Panel(
-                64, 64, 128, 16, 16, tie=4, lane_scale=False, input_policy=2,
-                fixed_stride=True, grid_2d=True, gather=True, short_store=False,
-                store_policy=7, encoding=1, rescale=3,
+        *repeat(  # M = 8, 16
+            Grouped(
+                Panel(
+                    64, 64, 128, 16, 16, tie=4, lane_scale=False, input_policy=2,
+                    fixed_stride=True, grid_2d=True, gather=True, short_store=False,
+                    store_policy=7, encoding=1, rescale=3,
+                ),
+                Panel(
+                    16, 128, 256, 16, 32, tie=8, sorted_rows=True, gather=True,
+                    store_policy=7, rescale=3,
+                ),
+                Routing(512, True, 264), encode=Encode(96, shuffle=True),
+                reduce=Reduce(8, 64, policy=2, uniform_row=True),
             ),
-            Panel(
-                16, 128, 256, 16, 32, tie=8, sorted_rows=True, gather=True,
-                store_policy=7, rescale=3,
-            ),
-            Routing(512, True, 264), encode=Encode(96, shuffle=True),
-            reduce=Reduce(8, 64, policy=2, uniform_row=True),
-        ),
-        Grouped(  # M = 16
-            Panel(
-                64, 64, 128, 16, 16, tie=4, lane_scale=False, input_policy=2,
-                fixed_stride=True, grid_2d=True, gather=True, short_store=False,
-                store_policy=7, encoding=1, rescale=3,
-            ),
-            Panel(
-                16, 128, 256, 16, 32, tie=8, sorted_rows=True, gather=True,
-                store_policy=7, rescale=3,
-            ),
-            Routing(512, True, 264), encode=Encode(96, shuffle=True),
-            reduce=Reduce(8, 64, policy=2, uniform_row=True),
+            2,
         ),
         Grouped(  # M = 32
             Panel(

@@ -617,6 +617,8 @@ def _panel_impl(
             if True if (j + 1) * NT <= count else point < count:
                 put(point)
 
+    # Atomic routing can move a row between tiles of one expert on replay.
+    # Keep the K accumulation order fixed for an expert and output column.
     def rotate(expert, stage):
         if fx.const_expr(STAGGER):
             steps = K // BK
@@ -626,9 +628,9 @@ def _panel_impl(
             if fx.const_expr(policy == 0):
                 start = (q << shift) % steps
             elif fx.const_expr(policy == 1):
-                start = (tile << shift) % steps
+                start = (expert << shift) % steps
             elif fx.const_expr(policy == 2):
-                start = (q + tile << shift) % steps
+                start = (q + expert << shift) % steps
             else:
                 start = ((q ^ expert << 1) << shift) % steps
             raw = stage + start

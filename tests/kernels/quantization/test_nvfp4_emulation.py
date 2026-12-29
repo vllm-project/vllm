@@ -945,6 +945,24 @@ def _rdna4_config(
     )
 
 
+def test_rdna4_nvfp4_routing_specializations() -> None:
+    """Share scans only when the loop bounds and packed counter widths agree."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.selector import (
+        Routing,
+    )
+
+    retained = Routing(512, True, 264)
+    assert retained.scan_config(64, 128, 64, 16) == retained.scan_config(
+        256, 128, 64, 16
+    )
+    assert retained.scan_config(1024, 128, 64, 16) == (2, 0, 0)
+    packed = Routing(512, True, 488)
+    assert packed.scan_config(64, 128, 48, 48) == (1, 7, 7)
+    assert packed.scan_config(128, 128, 48, 48) == (1, 8, 8)
+    # The packed sum would exceed 31 bits. A large scan also rereads IDs.
+    assert packed.scan_config(32768, 128, 48, 32) == (0, 0, 0)
+
+
 def test_rdna4_nvfp4_schedule_boundaries() -> None:
     """Sharding preserves the nearest measured plan on both sides of each midpoint."""
     from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.selector import (
@@ -1091,6 +1109,7 @@ def _rdna4_reference(x, weights, ids, w1, w2, s1, s2, g1, g2, activation):
     ("geometry", "m", "activation"),
     [
         ((2048, 512, 256, 8), 1, MoEActivation.SILU),  # direct
+        ((2048, 512, 256, 8), 129, MoEActivation.SILU),  # multi-row encoding
         ((2048, 768, 128, 8), 13, MoEActivation.SILU),  # grouped
         ((2560, 640, 512, 10), 101, MoEActivation.SILU),  # split K, windowed down
         ((2816, 704, 128, 8), 193, MoEActivation.GELU_TANH),
