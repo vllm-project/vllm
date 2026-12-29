@@ -816,7 +816,8 @@ pub fn enrich_ambiguous_long_arg_error(cmd: &clap::Command, err: clap::Error) ->
     let Some(rest) = invalid_arg.strip_prefix("--") else {
         return err;
     };
-    let prefix = rest.split_once('=').map_or(rest, |(name, _)| name);
+    // Underscore names are hidden aliases, so look for the dashed names.
+    let prefix = rest.split_once('=').map_or(rest, |(name, _)| name).replace('_', "-");
     if prefix.is_empty() {
         return err;
     }
@@ -830,7 +831,7 @@ pub fn enrich_ambiguous_long_arg_error(cmd: &clap::Command, err: clap::Error) ->
         let mut arg_matched = false;
         if let Some(names) = arg.get_long_and_visible_aliases() {
             for name in names {
-                if name.starts_with(prefix) {
+                if name.starts_with(&prefix) {
                     matches.push(format!("--{name}"));
                     arg_matched = true;
                 }
@@ -893,22 +894,24 @@ mod tests {
 
     #[test]
     fn ambiguous_prefix_reports_matching_flags() {
-        let err = TestCli::try_parse_from(["vllm-bench", "--random-"]).unwrap_err();
-        let err = enrich_ambiguous_long_arg_error(&TestCli::command(), err);
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
-        let msg = err.to_string();
-        assert!(
-            msg.contains("ambiguous option: --random- could match"),
-            "unexpected error message: {msg}"
-        );
-        assert!(
-            msg.contains("--random-input-len"),
-            "missing candidate: {msg}"
-        );
-        assert!(
-            msg.contains("--random-output-len"),
-            "missing candidate: {msg}"
-        );
+        for flag in ["--random-", "--random_"] {
+            let err = TestCli::try_parse_from(["vllm-bench", flag]).unwrap_err();
+            let err = enrich_ambiguous_long_arg_error(&TestCli::command(), err);
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ambiguous option: --random- could match"),
+                "unexpected error message for {flag}: {msg}"
+            );
+            assert!(
+                msg.contains("--random-input-len"),
+                "missing candidate for {flag}: {msg}"
+            );
+            assert!(
+                msg.contains("--random-output-len"),
+                "missing candidate for {flag}: {msg}"
+            );
+        }
     }
 
     #[test]
