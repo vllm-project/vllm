@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
 )
@@ -62,6 +63,11 @@ class SnapshotBlockPool(BlockPool):
             assert self.snapshot_cache is not None
             self.snapshot_cache.evict(self, num_blocks)
         return super().get_new_blocks(num_blocks)
+
+    def refresh_cached_block(self, block_hash: BlockHash, block: KVCacheBlock) -> None:
+        super().refresh_cached_block(block_hash, block)
+        if self.snapshot_cache is not None:
+            self.snapshot_cache.touch(block_hash)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         invalidate_snapshots = False

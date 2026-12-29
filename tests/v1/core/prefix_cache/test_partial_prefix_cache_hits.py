@@ -1428,7 +1428,7 @@ def test_boundary_state_offloads_block_aligned_prompt():
     req0 = make_request("0", [0, 0, 1, 1], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 4, num_computed, computed_blocks) is not None
-    mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
+    mamba_blocks = manager.get_blocks("0").blocks[1]
     ((group_id, block_id, boundary),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary == block_size
@@ -1488,14 +1488,14 @@ def test_truncate_computed_blocks_preserves_sparse_prefix_positions():
     )
     blocks, num_computed, _ = manager.get_computed_blocks(consumer)
     assert num_computed == 6
-    assert [len(group) for group in blocks.blocks] == [3, 2]
-    assert blocks.blocks[1][0].is_null
+    assert [len(group) for group in blocks.get_block_ids()] == [3, 2]
+    assert blocks.get_block_ids()[1][0] == 0
 
     truncated = manager.truncate_computed_blocks(blocks, 4)
 
-    assert [len(group) for group in truncated.blocks] == [2, 1]
-    assert truncated.blocks[1][0].is_null
-    assert [len(group) for group in blocks.blocks] == [3, 2]
+    assert [len(group) for group in truncated.get_block_ids()] == [2, 1]
+    assert truncated.get_block_ids()[1][0] == 0
+    assert [len(group) for group in blocks.get_block_ids()] == [3, 2]
 
 
 def test_truncate_computed_blocks_allows_short_mamba_group_only():
@@ -2370,7 +2370,7 @@ def test_resolved_cache_hit_alignment_matches_coordinator(with_sliding_window):
     ).coordinator
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=True),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(max_dcp_size=1),
     )
 
     assert isinstance(coordinator, HybridKVCacheCoordinator)
@@ -2684,7 +2684,6 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
-    mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
     # Intermediate chunk boundary is skipped under retention_interval=0.
     assert drain_boundary_state_offloads(manager) == {}
 
@@ -2696,6 +2695,7 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     ((group_id, block_id2, boundary2),) = offloads["0"]
     assert group_id == 1
     assert boundary2 == 4 * block_size
+    mamba_blocks = manager.get_blocks("0").blocks[1]
     assert block_id2 == mamba_blocks[3].block_id
     # Interior align-mode positions stay null and are never handed off.
     assert mamba_blocks[0].is_null and mamba_blocks[2].is_null
@@ -2722,11 +2722,10 @@ def test_snapshot_handoff_dense_default_retention():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
-    mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
     ((group_id, block_id, boundary),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary == 2 * block_size
-    assert block_id == mamba_blocks[1].block_id
+    assert block_id == manager.get_block_ids("0")[1][1]
 
     req0.num_computed_tokens = 8
     manager.new_step_starts()
@@ -2734,7 +2733,7 @@ def test_snapshot_handoff_dense_default_retention():
     ((group_id, block_id2, boundary2),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary2 == 4 * block_size
-    assert block_id2 == mamba_blocks[3].block_id
+    assert block_id2 == manager.get_block_ids("0")[1][3]
 
 
 def _run_chunked_prefill(manager, req, chunk_size, num_chunks):
@@ -2951,9 +2950,7 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
                 hash_block_size=hash_block_size,
                 checkpoint_alignment=16,
             )
-            assert block_id not in [
-                b.block_id for b in mamba_manager.req_to_blocks[request.request_id]
-            ]
+            assert block_id not in manager.get_block_ids(request.request_id)[1]
             ckpt_hash = request.block_hashes[position // hash_block_size - 1]
             cached = manager.block_pool.get_cached_block(ckpt_hash, [1])
             assert cached is not None and cached[0].block_id == block_id

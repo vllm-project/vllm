@@ -429,8 +429,8 @@ def test_mtp_swa_hit_loads_every_allocated_block(
     meta = engine.schedule().kv_connector_metadata
     assert isinstance(meta, SimpleCPUOffloadMetadata)
     assert reload.num_computed_tokens == 8 * BLOCK_SIZE
-    swa_blocks = engine.kv_cache_manager.get_blocks("reload").blocks[1][:8]
-    allocated = [b.block_id for b in swa_blocks if not b.is_null]
+    swa_blocks = engine.kv_cache_manager.get_block_ids("reload")[1][:8]
+    allocated = [bid for bid in swa_blocks if bid != 0]
     assert set(allocated) <= set(meta.load_gpu_blocks)
 
 

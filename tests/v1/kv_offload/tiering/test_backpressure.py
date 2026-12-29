@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -106,8 +106,11 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         self.fail_stores = False
         self.num_store_submissions = 0
 
-    def lookup(self, key, req_context):
-        return LookupResult.HIT if key in self.blocks else LookupResult.MISS
+    def lookup(self, keys, req_context):
+        return [
+            LookupResult.HIT if key in self.blocks else LookupResult.MISS
+            for key in keys
+        ]
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         self.num_store_submissions += 1
@@ -357,7 +360,7 @@ class TestBackpressure:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
         blocks_key = TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED
         assert reduced[f"{stores_key}:('1:delayed',)"] == 6
@@ -553,7 +556,7 @@ class TestBackpressure:
 
         # Blocks should be in primary but NOT in secondary.
         for k in keys:
-            assert self.primary.lookup(k, _CTX) is LookupResult.HIT
+            assert self.primary.lookup([k], _CTX)[0] is LookupResult.HIT
         assert self.tier.get_num_blocks() == initial_blocks
 
     def test_stores_resume_after_pressure_clears(self, setup):
@@ -600,7 +603,7 @@ class TestBackpressure:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
 
         ema_key = TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
@@ -668,7 +671,7 @@ class TestBackpressure:
         # Lookups still find the blocks and the commit still promotes them.
         self.manager.on_new_request(_CTX)
         for b in blocks:
-            result = self.manager.lookup(b, _CTX)
+            result = self.manager.lookup([b], _CTX)[0]
             assert result is LookupResult.HIT_PENDING
         assert self.manager.commit_hits(blocks, positions_for(blocks), _CTX) is not None
         assert self.manager._inflight_promotion_keys == set(blocks)

@@ -206,7 +206,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         self._snapshot_cursor.pop(request.request_id, None)
         for manager in self.single_type_managers:
-            manager.finalize_partial_tail_offload(request)
+            manager.cache_blocks_on_free(request)
         if self.snapshot_cache is not None:
             processed = min(
                 request.num_computed_tokens - request.num_in_flight_tokens,
