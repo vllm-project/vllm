@@ -433,7 +433,7 @@ fn ignores_thinking_toggles_and_rejects_invalid_effort() {
         let mut request = ChatRequest::for_test();
         let kwargs = &mut request.chat_options.template_kwargs;
         kwargs.insert("reasoning_effort".to_string(), effort);
-        assert!(renderer.render(&request).is_err());
+        renderer.render(&request).unwrap_err();
     }
 }
 
