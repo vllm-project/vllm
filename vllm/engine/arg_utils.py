@@ -584,7 +584,9 @@ class EngineArgs:
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
-    prompt_embeds_hash_threads: int | None = CacheConfig.prompt_embeds_hash_threads
+    prompt_embeds_hash_threads: int | None = get_field(
+        CacheConfig, "prompt_embeds_hash_threads"
+    )
     prefix_cache_retention_interval: int | None = get_field(
         CacheConfig, "prefix_cache_retention_interval"
     )

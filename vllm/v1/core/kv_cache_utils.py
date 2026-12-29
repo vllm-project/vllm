@@ -720,9 +720,10 @@ def num_prompt_embeds_hash_threads(vllm_config: VllmConfig) -> int:
 
 @cache
 def _prompt_embeds_hash_pool(num_threads: int) -> ThreadPoolExecutor:
-    """One pool per process (an engine core builds one block hasher), created on
-    first use so deployments without large prompt embeds never start threads.
-    Its idle threads are joined when the process exits."""
+    """A pool of `num_threads` threads, created on first use so deployments
+    without large prompt embeds never start threads. `@cache` keeps one pool
+    per distinct `num_threads` until the process exits, where its idle threads
+    are joined; an engine core resolves a single count, so it has one pool."""
     return ThreadPoolExecutor(num_threads, thread_name_prefix="prompt_embeds_hash")
 
 
