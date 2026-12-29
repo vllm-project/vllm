@@ -120,7 +120,7 @@ class CachePolicy(ABC):
         `keys` contains the keys the request observed, in head-to-tail order
         across all KV cache groups. `reused_keys` holds the ready chunks it
         actually reused, which matters for policies such as ARC where reuse
-        changes frequency but insertion and pending observations do not.
+        changes frequency but a first store and pending observations do not.
         """
 
     @abstractmethod

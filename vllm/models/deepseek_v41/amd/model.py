@@ -33,6 +33,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mhc import (
+    HAS_AITER_MHC,
     HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM,
     MHCPostOp,
     MHCPreDelayedOp,
@@ -60,6 +61,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.model_executor.warmup.rocm_mhc_pre_mix_warmup import MHC_PRE_MIX_KERNEL
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -361,6 +363,13 @@ class DeepseekV4DecoderLayer(nn.Module):
         # attn_norm / ffn_norm into its collapse, so the separate norms are
         # skipped for the seams it takes.
         self.fuse_seam_norm = HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM
+        if HAS_AITER_MHC and not self.fuse_seam_norm:
+            # The unfused delayed seam recovers the pre gate in a Triton kernel.
+            MHC_PRE_MIX_KERNEL.register_warmup(
+                hc_mult=self.hc_mult,
+                hidden_size=self.hidden_size,
+                max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+            )
         # Mega-MHC runs those seams in one launch from packed copies of the fn
         # weights. Its scratch is per stream and must exist before capture,
         # which DBO's ubatch streams do not guarantee.
@@ -888,6 +897,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 metadata_prefixes,
                 self.layers[cut].attn.swa_cache_layer.prefix,
                 lambda: any(i < cut for i in self.aux_hidden_state_layers),
+                finalize=self._finalize_replay_rows,
             )
             logger.info_once(
                 "Decoder SWA bounded replay: in eager prefill steps, layer %d "
@@ -1175,6 +1185,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             num_tokens = hidden_states.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
+        if pre_mix is None:
+            # The replay batch collapsed and normed its rows already
+            # (`_finalize_replay_rows`); the trimmed rows are not computed.
+            if len(aux_hidden_states) > 0:
+                return hidden_states, aux_hidden_states
+            return hidden_states
+
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
@@ -1351,6 +1368,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             hidden_states = self.mhc_post(hidden_states, residual, post_mix, res_mix)
         return (hidden_states, pre_mix, *cut_aux, *aux)
 
+    def _finalize_replay_rows(
+        self, hidden_states: torch.Tensor, pre_mix: torch.Tensor
+    ) -> torch.Tensor | None:
+        """`DecoderReplayLayers.finalize`: `forward`'s final hc collapse and norm
+        on the replay rows only, unless the pre-collapse hidden states of every
+        row are needed (the MTP hidden buffer)."""
+        if self._mtp_hidden_buffer is not None or not get_pp_group().is_last_rank:
+            return None
+        hidden_states = torch.ops.vllm.hc_collapse_triton(hidden_states, pre_mix)
+        return self.norm(hidden_states)
+
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer `cut` on; warns when not."""
         parallel_config = vllm_config.parallel_config
@@ -1485,9 +1513,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             return_success=True,
                         )
                         if success:
-                            name = name_mapped
+                            loaded_params.add(name_mapped)
                             break
-                    loaded_params.add(name_mapped)
                     continue
                 else:
                     if is_pp_missing_parameter(name, self):

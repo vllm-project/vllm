@@ -220,12 +220,15 @@ def _attach_fake_transports(mgr: P2PSecondaryTierManager) -> None:
     mgr._data = _Data()
 
 
-def _init_offloading_spec() -> SimpleNamespace:
+def _init_offloading_spec(
+    *, store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+) -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
         config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
         async_init=False,
         blocks_per_chunk=1,
+        store_triggers=store_triggers,
     )
 
 
@@ -310,6 +313,25 @@ class TestBackpressureRejected:
             parent_ctx=_parent_ctx(memoryview(bytearray(16))),
         )
         assert mgr.bp_detector is None
+
+
+@pytest.mark.parametrize("access_mode", ["readwrite", "write", "read"])
+def test_p2p_on_preemption_requires_read_only(monkeypatch, access_mode):
+    monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
+    monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
+    monkeypatch.setattr(
+        manager_module.FileMapper,
+        "from_offloading_spec",
+        lambda **k: SimpleNamespace(get_run_config=lambda: {}),
+    )
+    spec = _init_offloading_spec(store_triggers=(StoreTrigger.ON_PREEMPTION,))
+    parent = _parent_ctx(memoryview(bytearray(16)))
+    if access_mode == "read":
+        mgr = P2PSecondaryTierManager(spec, parent, access_mode=access_mode)
+        assert not mgr.access_mode.can_write
+    else:
+        with pytest.raises(ValueError, match="writable P2P secondary tier"):
+            P2PSecondaryTierManager(spec, parent, access_mode=access_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -1267,7 +1289,12 @@ class _FakeSession:
         return SessionCloseResult(
             failed_jobs=self._close_jobs,
             failed_req_ids=self._close_req_ids,
-            failed_stores=self._close_stores,
+            stores=[
+                s
+                if isinstance(s, StoreResult)
+                else StoreResult(job_id=s, success=False)
+                for s in self._close_stores
+            ],
             failed_serves=self._close_failed_serves,
             retained=self._close_retained,
         )
@@ -1504,7 +1531,7 @@ class TestHasPendingWork:
         """
         from unittest.mock import MagicMock
 
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
             _ManagerResults,
         )
@@ -1570,7 +1597,7 @@ class TestHasPendingWork:
         driver, so the tiering manager must keep the engine stepping."""
         from unittest.mock import MagicMock
 
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
             _ManagerResults,
         )
@@ -2914,6 +2941,51 @@ class TestConnectionDeathMidTransfer:
         assert (900, True) not in finishes
         assert "req-store" in mgr_a._unbound_stores
 
+    def test_unbound_replay_on_faulting_tick_surfaces_failed_store(self):
+        """Unbound store bound on a peer-fault tick must still report failure."""
+        from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        mgr_a, mgr_b = _build_paired_managers()
+        params_b = _remote_prefiller_kv_params("A", 1, kv_request_id="req-fault")
+        mgr_b.on_new_request(_req_context(params_b, req_id="req-fault"))
+        list(mgr_b.get_finished_jobs())
+        list(mgr_a.get_finished_jobs())
+        list(mgr_b.get_finished_jobs())
+
+        # Park an unbound store on producer mgr_a before FetchMsg arrives.
+        mgr_a.submit_store(
+            _job_metadata(
+                job_id=77,
+                keys=[OffloadKey(b"k1")],
+                chunk_ids=[0],
+                kv_params=_remote_decoder_kv_params("req-fault"),
+            )
+        )
+        # Deliver a FetchMsg directly into A's inbound connection alongside a
+        # data-plane peer fault on the same poll tick so A disconnects, binds
+        # and finalizes job 77 into _pending_store_results, and reaps B:2.
+        conn_to_b = mgr_a._sessions["B:2"]._conn
+        assert isinstance(conn_to_b, _LoopbackConnection)
+        conn_to_b._inbox.append(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KV_REQUEST_ID: "req-fault",
+                FetchMsg.KEYS: [b"k1"],
+                FetchMsg.BLOCK_INDEXES: [0],
+            }
+        )
+        orig_poll = mgr_a._data.poll
+        mgr_a._data.poll = lambda peer_id=None: PollResult(
+            done=orig_poll(peer_id).done,
+            failed=[],
+            peer_fault="NIXL_ERR_REMOTE_DISCONNECT" if peer_id == "B:2" else None,
+        )
+
+        results = list(mgr_a.get_finished_jobs())
+        assert results.count(JobResult(job_id=77, success=False)) == 1
+
 
 # ---------------------------------------------------------------------------
 # Tests for host/port resolution in __init__ (env-var defaults)
@@ -2964,6 +3036,7 @@ class TestBindHostPortDefaults:
         spec = SimpleNamespace(
             async_init=False,
             blocks_per_chunk=1,
+            store_triggers=(StoreTrigger.ON_COMPUTE,),
             config=SimpleNamespace(
                 parallel=SimpleNamespace(data_parallel_index=dp_index)
             ),
