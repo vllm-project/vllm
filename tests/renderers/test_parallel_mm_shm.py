@@ -6,15 +6,23 @@ import os
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import (
+    CLIPImageProcessor,
+    LlavaConfig,
+    LlavaProcessor,
+    TokenizersBackend,
+)
 
-from vllm.config.multimodal import MultiModalConfig
-from vllm.config.observability import ObservabilityConfig
+from tests.config_utils import create_test_vllm_config
+from vllm.config import VllmConfig
 from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
     MultiModalProcessorOnlyCache,
@@ -26,82 +34,9 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalSharedField,
 )
-from vllm.renderers import base as renderer_base
 from vllm.renderers.hf import HfRenderer
 from vllm.utils.jit_monitor import numba_workqueue_threading_layer
 from vllm.utils.torch_utils import set_default_torch_num_threads
-
-
-@dataclass(slots=True)
-class _MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class _MockModelConfig:
-    multimodal_config: MultiModalConfig
-    renderer_num_workers: int = 2
-    runner_type: str = "generate"
-    model: str = "openai-community/gpt2"
-    tokenizer: str = "openai-community/gpt2"
-    trust_remote_code: bool = False
-    tokenizer_revision: Any = None
-    tokenizer_mode: str = "auto"
-    hf_config: _MockHFConfig = field(default_factory=_MockHFConfig)
-    encoder_config: dict[str, Any] | None = None
-    enable_prompt_embeds: bool = False
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = True
-    supports_multimodal_inputs: bool = True
-    hidden_size: int = 768
-    dtype: torch.dtype = torch.float32
-
-    def get_multimodal_config(self) -> MultiModalConfig:
-        return self.multimodal_config
-
-    def get_hidden_size(self) -> int:
-        return self.hidden_size
-
-
-@dataclass(slots=True)
-class _MockParallelConfig:
-    _api_process_rank: int = 0
-    _api_process_count: int = 1
-    data_parallel_size: int = 1
-    data_parallel_external_lb: bool = False
-    world_size: int = 1
-
-
-@dataclass(slots=True)
-class _MockVllmConfig:
-    model_config: _MockModelConfig
-    parallel_config: _MockParallelConfig = field(default_factory=_MockParallelConfig)
-    observability_config: ObservabilityConfig = field(
-        default_factory=ObservabilityConfig
-    )
-    ec_transfer_config: Any = None
-
-
-@dataclass(slots=True)
-class _DummyTokenizer:
-    truncation_side: str = "left"
-    max_chars_per_token: int = 1
-    is_fast: bool = False
-
-
-class _DummyProcessorInfo:
-    def parse_mm_data(self, mm_data: Any) -> dict[str, Any]:
-        return {}
-
-
-class _DummyProcessor:
-    def __init__(self, on_apply) -> None:
-        self.info = _DummyProcessorInfo()
-        self._on_apply = on_apply
-
-    def apply(self, inputs: Any, timing_ctx: Any = None) -> dict[str, Any]:
-        return self._on_apply(inputs)
 
 
 def _make_vllm_config(
@@ -111,7 +46,7 @@ def _make_vllm_config(
     cache_gb: float = 2 / 1024,
     max_object_size_mb: int = 1,
     shm_name: str | None = None,
-) -> _MockVllmConfig:
+) -> VllmConfig:
     mm_kwargs: dict[str, Any] = {
         "mm_processor_cache_type": cache_type,
         "mm_processor_cache_gb": cache_gb,
@@ -121,13 +56,69 @@ def _make_vllm_config(
         mm_kwargs["mm_shm_cache_buffer_name"] = (
             shm_name or f"vllm_test_mm_{uuid.uuid4().hex[:8]}"
         )
-    mm_config = MultiModalConfig(**mm_kwargs)
-    return _MockVllmConfig(
-        model_config=_MockModelConfig(
-            multimodal_config=mm_config,
-            renderer_num_workers=renderer_num_workers,
-        )
+    return create_test_vllm_config(
+        LlavaConfig(
+            architectures=["LlavaForConditionalGeneration"],
+            vision_config={"image_size": 32, "patch_size": 16},
+            image_token_index=3,
+        ),
+        model_config_kwargs={
+            "renderer_num_workers": renderer_num_workers,
+            "max_model_len": 128,
+            "dtype": "float32",
+            "enforce_eager": True,
+            **mm_kwargs,
+        },
     )
+
+
+@pytest.fixture
+def renderer(request):
+    config = _make_vllm_config(cache_type=getattr(request, "param", "shm"))
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            WordLevel({"<unk>": 0, "<s>": 1, "</s>": 2, "<image>": 3}, "<unk>")
+        ),
+        unk_token="<unk>",
+        bos_token="<s>",
+        eos_token="</s>",
+        additional_special_tokens=["<image>"],
+    )
+    LlavaProcessor(
+        image_processor=CLIPImageProcessor(
+            size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}
+        ),
+        tokenizer=tokenizer,
+        patch_size=16,
+        num_additional_image_tokens=1,
+        vision_feature_select_strategy="default",
+    ).save_pretrained(config.model_config.model)
+    renderer = HfRenderer(config, tokenizer=tokenizer)
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
+@pytest.fixture
+def worker_profile():
+    # Coordinate real calls without replacing processor or cache methods.
+    previous = threading.getprofile()
+    try:
+        yield threading.setprofile
+    finally:
+        threading.setprofile(previous)
+
+
+@pytest.fixture
+def image_prompts():
+    return [
+        {
+            "prompt_token_ids": [index, 3],
+            "multi_modal_data": {"image": Image.new("RGB", (32, 32), color)},
+        }
+        for index, color in enumerate(("red", "blue"), start=1)
+    ]
 
 
 def _dummy_mm_item(num_bytes: int, fill: int = 1) -> MultiModalKwargsItem:
@@ -141,113 +132,113 @@ def _dummy_mm_item(num_bytes: int, fill: int = 1) -> MultiModalKwargsItem:
     )
 
 
-def test_shm_sender_cache_enables_parallel_mm_processing(monkeypatch):
+def test_shm_sender_cache_enables_parallel_mm_processing(
+    renderer, worker_profile, image_prompts
+):
     barrier = threading.Barrier(2, timeout=5)
-    processor = _DummyProcessor(
-        lambda inputs: (barrier.wait(), {"prompt_token_ids": [1]})[1]
-    )
-    monkeypatch.setattr(
-        renderer_base.mm_registry,
-        "create_processor",
-        lambda *args, **kwargs: processor,
-    )
+    workers: set[int] = set()
+    expected = renderer.render_cmpl(image_prompts, skip_mm_cache=True)
+    apply_code = renderer.mm_processor._apply_hf_processor_main.__code__
 
-    renderer = HfRenderer(
-        _make_vllm_config(cache_type="shm", renderer_num_workers=2),
-        tokenizer=_DummyTokenizer(),
-    )
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code == apply_code:
+            workers.add(threading.get_ident())
+            barrier.wait()
+
+    worker_profile(profile)
+    assert isinstance(renderer.mm_processor_cache, ShmObjectStoreSenderCache)
+    receiver = ShmObjectStoreReceiverCache(renderer.config, multiprocessing.Lock())
     try:
-        assert isinstance(renderer.mm_processor_cache, ShmObjectStoreSenderCache)
-        assert renderer._mm_executor._max_workers == 2
-
-        async def _run():
-            return await asyncio.gather(
-                renderer._process_multimodal_async("p1", {}, None, None, None),
-                renderer._process_multimodal_async("p2", {}, None, None, None),
+        results = asyncio.run(renderer.render_cmpl_async(image_prompts))
+        assert len(workers) == 2
+        for result, reference in zip(results, expected):
+            assert result["prompt_token_ids"] == reference["prompt_token_ids"]
+            assert result["mm_placeholders"] == reference["mm_placeholders"]
+            key = result["mm_hashes"]["image"][0]
+            assert "address" in result["mm_kwargs"]["image"][0]
+            pixels = receiver.get_and_update_item(result["mm_kwargs"]["image"][0], key)
+            assert torch.equal(
+                pixels["pixel_values"].data,
+                reference["mm_kwargs"]["image"][0]["pixel_values"].data,
             )
-
-        results = asyncio.run(_run())
-        assert results == [{"prompt_token_ids": [1]}, {"prompt_token_ids": [1]}]
     finally:
-        renderer.shutdown()
+        receiver._shm_cache.close()
 
 
-def test_lru_sender_cache_keeps_single_mm_worker(monkeypatch):
-    processor = _DummyProcessor(lambda inputs: {"prompt_token_ids": [1]})
-    monkeypatch.setattr(
-        renderer_base.mm_registry,
-        "create_processor",
-        lambda *args, **kwargs: processor,
-    )
+@pytest.mark.parametrize("renderer", ["lru"], indirect=True)
+def test_lru_sender_cache_keeps_single_mm_worker(
+    renderer, worker_profile, image_prompts
+):
+    workers: list[int] = []
+    second_entered = threading.Event()
+    apply_code = renderer.mm_processor.apply.__code__
 
-    renderer = HfRenderer(
-        _make_vllm_config(cache_type="lru", renderer_num_workers=2),
-        tokenizer=_DummyTokenizer(),
-    )
-    try:
-        assert isinstance(renderer.mm_processor_cache, LruKeyReplicatedSenderCache)
-        assert renderer._mm_executor._max_workers == 1
-    finally:
-        renderer.shutdown()
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code == apply_code:
+            workers.append(threading.get_ident())
+            if len(workers) == 1:
+                assert not second_entered.wait(timeout=0.05)
+            else:
+                second_entered.set()
+
+    worker_profile(profile)
+    assert isinstance(renderer.mm_processor_cache, LruKeyReplicatedSenderCache)
+    results = asyncio.run(renderer.render_cmpl_async(image_prompts))
+    assert len(workers) == 2
+    assert workers[0] == workers[1]
+    assert [result["prompt_token_ids"] for result in results] == [
+        [1, 3, 3, 3, 3],
+        [2, 3, 3, 3, 3],
+    ]
 
 
-def test_clear_mm_cache_waits_for_inflight_and_blocks_new_mm_processing(monkeypatch):
+def test_clear_mm_cache_waits_for_inflight_and_blocks_new_mm_processing(
+    renderer, worker_profile, image_prompts
+):
     events: list[str] = []
     req1_entered = threading.Event()
     release_req1 = threading.Event()
     clear_entered = threading.Event()
     release_clear = threading.Event()
     req2_entered = threading.Event()
+    apply_code = renderer.mm_processor.apply.__code__
+    clear_code = renderer.mm_processor_cache.clear_cache.__code__
 
-    def on_apply(inputs: Any) -> dict[str, Any]:
-        if inputs.prompt == "p1":
-            events.append("req1_start")
-            req1_entered.set()
-            assert release_req1.wait(timeout=5)
-            events.append("req1_end")
-        else:
-            events.append("req2_start")
-            req2_entered.set()
-            events.append("req2_end")
-        return {"prompt_token_ids": [1]}
+    def profile(frame, event, arg):
+        if frame.f_code == apply_code:
+            index = frame.f_locals["inputs"].prompt[0]
+            if event == "call":
+                events.append(f"req{index}_start")
+                if index == 1:
+                    req1_entered.set()
+                    assert release_req1.wait(timeout=5)
+                else:
+                    req2_entered.set()
+            elif event == "return":
+                events.append(f"req{index}_end")
+        elif frame.f_code == clear_code:
+            if event == "call":
+                events.append("clear_start")
+                clear_entered.set()
+                assert release_clear.wait(timeout=5)
+            elif event == "return":
+                events.append("clear_end")
 
-    processor = _DummyProcessor(on_apply)
-    monkeypatch.setattr(
-        renderer_base.mm_registry,
-        "create_processor",
-        lambda *args, **kwargs: processor,
-    )
-
-    renderer = HfRenderer(
-        _make_vllm_config(cache_type="shm", renderer_num_workers=3),
-        tokenizer=_DummyTokenizer(),
-    )
+    worker_profile(profile)
     try:
-        cache = renderer.mm_processor_cache
-        assert cache is not None
-        orig_clear = cache.clear_cache
-
-        def tracked_clear() -> None:
-            events.append("clear_start")
-            clear_entered.set()
-            assert release_clear.wait(timeout=5)
-            orig_clear()
-            events.append("clear_end")
-
-        monkeypatch.setattr(cache, "clear_cache", tracked_clear)
 
         async def _run():
-            req1 = renderer._process_multimodal_async("p1", {}, None, None, None)
+            req1 = asyncio.create_task(renderer.render_cmpl_async(image_prompts[:1]))
             assert await asyncio.to_thread(req1_entered.wait, 5)
 
-            clear_task = renderer._clear_mm_cache_async()
+            clear_task = asyncio.create_task(renderer.clear_mm_cache_async())
             assert not await asyncio.to_thread(clear_entered.wait, 0.05)
 
             release_req1.set()
             await req1
             assert await asyncio.to_thread(clear_entered.wait, 5)
 
-            req2 = renderer._process_multimodal_async("p2", {}, None, None, None)
+            req2 = asyncio.create_task(renderer.render_cmpl_async(image_prompts[1:]))
             assert not await asyncio.to_thread(req2_entered.wait, 0.05)
 
             release_clear.set()
@@ -265,7 +256,6 @@ def test_clear_mm_cache_waits_for_inflight_and_blocks_new_mm_processing(monkeypa
     finally:
         release_req1.set()
         release_clear.set()
-        renderer.shutdown()
 
 
 def test_shm_sender_cache_pin_prevents_concurrent_toctou_eviction():
