@@ -546,8 +546,8 @@ class LanguageModelMLP(nn.Module):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x, _ = self.gate_up_proj(x)
+        x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
 
@@ -589,8 +589,8 @@ class ImageProjectorMLP(nn.Module):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
-        gate_up, _ = self.merged_linear(x)
-        x = self.act_fn(gate_up)
+        x, _ = self.merged_linear(x)
+        x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
 

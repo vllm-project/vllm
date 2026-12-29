@@ -55,8 +55,8 @@ class BeamMLP(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        out = beam_silu_mul(gate_up)
+        out, _ = self.gate_up_proj(x)
+        out = beam_silu_mul(out)
         out, _ = self.down_proj(out)
         return out
 

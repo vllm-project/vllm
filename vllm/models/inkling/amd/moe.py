@@ -403,6 +403,7 @@ class InklingSinkExpertsLinear(nn.Module):
         gate_up, _ = self.w13(x)
         gate, up = gate_up.chunk(2, dim=-1)
         hidden_states = torch.nn.functional.silu(gate) * up
+        del gate_up, gate, up
         hidden_states = (hidden_states * self._gamma_expand(gammas)).to(x.dtype)
         output, _ = self.w2(hidden_states)
         return output

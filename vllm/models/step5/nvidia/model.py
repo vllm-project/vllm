@@ -828,9 +828,9 @@ class Step5MLP(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.shard_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        intermediate_act = self.act_fn(gate_up)
-        output, _ = self.down_proj(intermediate_act)
+        hidden_states, _ = self.gate_up_proj(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
+        output, _ = self.down_proj(hidden_states)
         if self.shard_sequence_parallel:
             if self.reduce_in_fp32:
                 output = output.float()
