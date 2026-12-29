@@ -263,6 +263,47 @@ def test_route_picks_by_largest_page_when_sizes_mixed() -> None:
     not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
     reason="Requires NVIDIA CUDA with Triton",
 )
+def test_canonical_fragments_select_by_copy_size() -> None:
+    """Canonical loads copy fragments, so the selector must check and size the
+    path from the descriptor payload sizes rather than the whole-page size."""
+    runtime = CudaRuntime()
+    engine = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(64 * 1024,),
+        copy_sizes=(2048,),
+    )
+    assert _triton_copy_kwargs(engine)["min_ops"] == cuda_module.MIN_N
+
+    unaligned_fragment = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(64 * 1024,),
+        copy_sizes=(2048 + 4,),
+    )
+    assert unaligned_fragment.config.copy_fn is ops.swap_blocks_batch
+
+    oversized_fragment = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(64 * 1024,),
+        copy_sizes=(cuda_module.MAX_TRITON_PAGE_BYTES + 1,),
+    )
+    assert oversized_fragment.config.copy_fn is ops.swap_blocks_batch
+
+    whole_page = runtime.create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(64 * 1024,),
+        copy_sizes=(32 * 1024,),
+    )
+    assert _triton_copy_kwargs(whole_page)["min_ops"] == cuda_module.MIN_N_LARGE_PAGE
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
 def test_unaligned_page_stays_on_dma() -> None:
     runtime = CudaRuntime()
     engine = runtime.create_copy_engine(

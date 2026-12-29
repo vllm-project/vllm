@@ -32,19 +32,21 @@ logger = init_logger(__name__)
 #                     8-32 KB block sizes that matter in practice
 #   THRESHOLD_BYTES - page payload up to which Triton beats DMA on copy time
 #                     as well as submit time
-#   MAX_TRITON_PAGE_BYTES - largest page payload routed to Triton. The Triton
-#                     kernel reads host memory through the GPU load/store path
-#                     (~30 GB/s) while the DMA copy engine streams it at about
-#                     twice that rate, and the DMA submit costs ~0.55 us per
-#                     copy descriptor. At 64 KB x 18K descriptors that trade is
-#                     ~20 ms more copy for ~10 ms less blocking submit, which
-#                     is only worth it when the submit blocks the engine; from
-#                     128 KB up the copy penalty is too large.
+#   MAX_TRITON_PAGE_BYTES - largest descriptor payload routed to Triton. The
+#                     Triton kernel reads host memory through the GPU
+#                     load/store path (~30 GB/s) while the DMA copy engine
+#                     streams it at about twice that rate, and the DMA submit
+#                     costs ~0.55 us per copy descriptor. At 64 KB x 18K
+#                     descriptors that trade is ~20 ms more copy for ~10 ms
+#                     less blocking submit, which is only worth it when the
+#                     submit blocks the engine; from 128 KB up the copy
+#                     penalty is too large.
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
-#   MIN_N_LARGE_PAGE - minimum batch size for pages above THRESHOLD_BYTES: the
-#                     DMA submit must be long enough (~0.5 ms, ~512 copy
-#                     descriptors) to be worth trading for the slower copy
+#   MIN_N_LARGE_PAGE - minimum batch size for descriptors above
+#                     THRESHOLD_BYTES: the DMA submit must be long enough
+#                     (~0.5 ms, ~512 copy descriptors) to be worth trading
+#                     for the slower copy
 NUM_SMS = 12
 THRESHOLD_BYTES = 28 * 1024
 MAX_TRITON_PAGE_BYTES = 64 * 1024
@@ -196,6 +198,7 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        copy_sizes: Sequence[int] | None = None,
     ) -> Callable[..., None]:
         # device->CPU is bandwidth-bound; the dedicated copy engine beats
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
@@ -205,20 +208,25 @@ class CudaRuntime(DeviceRuntime):
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
             return ops.swap_blocks_batch
-        # Triton needs 8-byte-aligned payloads. Small pages take Triton for
-        # any batch that amortizes the launch. Whole-block pages (32-64 KB)
-        # take Triton only when the batch has enough descriptors that the
-        # blocking DMA submit is worth trading for the slower Triton copy.
-        # Larger pages stay on DMA, whose copy is faster.
+        if copy_sizes is None:
+            copy_sizes = page_sizes
+        # Triton needs 8-byte-aligned payloads and addresses. Canonical loads
+        # copy fragments rather than whole pages, so check the descriptor
+        # sizes, not the page sizes. Small copies take Triton for any batch
+        # that amortizes the launch. Whole-block copies (32-64 KB) take Triton
+        # only when the batch has enough descriptors that the blocking DMA
+        # submit is worth trading for the slower Triton copy. Larger copies
+        # stay on DMA, whose copy is faster.
         if (
             not page_sizes
-            or max(page_sizes) > MAX_TRITON_PAGE_BYTES
-            or any(s % 8 for s in page_sizes)
+            or not copy_sizes
+            or max(copy_sizes) > MAX_TRITON_PAGE_BYTES
+            or any(s % 8 for s in copy_sizes)
         ):
             return ops.swap_blocks_batch
-        max_page = max(page_sizes)
-        min_ops = MIN_N if max_page < THRESHOLD_BYTES else MIN_N_LARGE_PAGE
-        chunk = min(triton.next_power_of_2(max_page), 8192)
+        max_copy = max(copy_sizes)
+        min_ops = MIN_N if max_copy < THRESHOLD_BYTES else MIN_N_LARGE_PAGE
+        chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
         return functools.partial(
             swap_blocks_batch, bytes_per_chunk=chunk, min_ops=min_ops
         )
@@ -229,13 +237,17 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        copy_sizes: Sequence[int] | None = None,
     ) -> CopyEngine:
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
                 device_module=torch.cuda,
                 copy_fn=self._select_copy_fn(
-                    device_to_cpu, host_memory_is_pinned, page_sizes
+                    device_to_cpu,
+                    host_memory_is_pinned,
+                    page_sizes,
+                    copy_sizes,
                 ),
                 clear_error=_clear_pending_device_error,
                 # Event timing fails under NVIDIA Confidential Computing
