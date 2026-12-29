@@ -232,7 +232,10 @@ def matmul_kernel_descriptor_persistent(
 
 
 def matmul_descriptor_persistent(
-    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Persistent matmul using tensor descriptors (Intel XPU fast path).
 
@@ -240,9 +243,10 @@ def matmul_descriptor_persistent(
         a: Input matrix [M, K], must be contiguous.
         b: Weight matrix [K, N] (standard layout — transposed internally).
         bias: Optional 1D bias vector [N].
+        out_dtype: Output dtype, defaults to the input dtype.
 
     Returns:
-        Output matrix [M, N] with dtype matching the inputs.
+        Output matrix [M, N].
 
     """
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
@@ -258,7 +262,7 @@ def matmul_descriptor_persistent(
     # Descriptor kernel expects B in [N, K] layout (K-contiguous).
     b_t = b.t().contiguous()
 
-    c = torch.empty((M, N), device=a.device, dtype=dtype)
+    c = torch.empty((M, N), device=a.device, dtype=out_dtype or dtype)
     # This path is XPU-only. _NUM_SMS is set by enable_batch_invariant_mode()
     # before torch.compile traces this function, so Dynamo can lift it
     # as a compile-time constant.
@@ -875,13 +879,13 @@ def mean_dim(
     return output
 
 
-def mm_batch_invariant(a, b, bias=None):
+def mm_batch_invariant(a, b, bias=None, out_dtype=None):
     if a.device.type == "xpu":
         # The descriptor kernel reads the bias at unit stride.
         if bias is not None:
             bias = bias.contiguous()
-        return matmul_descriptor_persistent(a, b, bias=bias)
-    return matmul_persistent(a, b, bias=bias)
+        return matmul_descriptor_persistent(a, b, bias=bias, out_dtype=out_dtype)
+    return matmul_persistent(a, b, bias=bias, out_dtype=out_dtype)
 
 
 def mm_dtype_batch_invariant(a, b, out_dtype, *, out=None):
@@ -1083,12 +1087,8 @@ def _addmm_impl(bias, a, b, beta, alpha, out):
     if fused_bias is not None or (alpha == 1 and beta == 0):
         result = mm_batch_invariant(a, b, bias=fused_bias)
     else:
-        upcast = a.dtype in (torch.float16, torch.bfloat16) and a.device.type != "xpu"
-        result = (
-            matmul_persistent(a, b, out_dtype=torch.float32)
-            if upcast
-            else mm_batch_invariant(a, b)
-        )
+        upcast = a.dtype in (torch.float16, torch.bfloat16)
+        result = mm_batch_invariant(a, b, out_dtype=torch.float32 if upcast else None)
         if alpha != 1:
             result = result * alpha
         if beta != 0:
