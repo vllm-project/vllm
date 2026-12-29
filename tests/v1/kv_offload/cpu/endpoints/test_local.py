@@ -225,6 +225,50 @@ def test_canonical_tensor_layout_resets_offsets_only_for_packed():
     ]
 
 
+def test_local_endpoint_rejects_canonical_layout_exceeding_block_budget(iid):
+    """Exceeding canonical_kv_bytes_per_block fails closed and cleans up the region."""
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.zeros(1024, dtype=torch.int8), page_size_bytes=1024
+            )
+        ],
+        group_data_refs=[[_ref(_nhd_mapping(), 0)]],
+    )
+    with _region(iid, num_chunks=2) as region:
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Canonical KV offload layout \(4096 bytes\) "
+                r"exceeds the canonical block budget \(2048 bytes\)\."
+            ),
+        ):
+            LocalCPUEndpoint(
+                kv_caches=kv_caches,
+                blocks_per_chunk=1,
+                num_cpu_chunks=2,
+                mmap_region=region,
+                canonical_layout=True,
+                canonical_kv_bytes_per_block=2048,
+                runtime=MagicMock(spec=DeviceRuntime),
+            )
+        assert region.mmap_obj is None
+
+    with _region(iid, num_chunks=2) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=1,
+            num_cpu_chunks=2,
+            mmap_region=region,
+            canonical_layout=True,
+            canonical_kv_bytes_per_block=4096,
+            runtime=MagicMock(spec=DeviceRuntime),
+        )
+        assert len(endpoint.cpu_rows) == 1
+        assert endpoint.cpu_rows[0].size == 4096
+        endpoint.cleanup()
+
+
 @pytest.mark.parametrize("worker_slot_only", [False, True])
 def test_pin_mmap_region_registers_row_aligned_chunks(
     iid, host_register, worker_slot_only

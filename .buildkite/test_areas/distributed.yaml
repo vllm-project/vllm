@@ -847,6 +847,9 @@ steps:
   - tests/v1/attention/test_shardq.py
   - tests/v1/distributed/test_dbo.py
   - tests/distributed/test_weight_transfer_m2n.py
+  - vllm/v1/kv_offload/
+  - vllm/model_executor/layers/mamba/
+  - tests/v1/kv_connector/unit/test_offloading_connector.py
   commands:
     - >-
       pytest -v -s tests/distributed/test_context_parallel.py
@@ -855,6 +858,7 @@ steps:
       or test_pcp_routed_experts_match_tp[2-
       or test_pcp_dcp_routed_expert_objects_with_cpu_offloading
       or test_pcp_routed_expert_replay_with_mtp)"
+    - pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py::test_mamba2_canonical_fs_cross_tp
     - >-
       pytest -v -s
       tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-packed-ws2]

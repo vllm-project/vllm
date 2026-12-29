@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
-from unittest.mock import MagicMock
+from dataclasses import dataclass, replace
+from typing import cast
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -9,7 +11,17 @@ import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
+    mamba_layer,
     sliding_window_layer,
+)
+from tests.v1.kv_connector.unit.utils import as_single_stage
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    KVTransferConfig,
+    LoRAConfig,
+    ParallelConfig,
+    VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
@@ -19,13 +31,29 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     certify_canonical_layer,
     derive_canonical_mappings,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    build_offloading_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    create_conv_temporal_state_spec,
+)
+from vllm.platforms import current_platform
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayout,
     KVCacheSpec,
     KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -38,11 +66,518 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import CopyPlanner
+from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+from vllm.v1.worker.utils import allocate_kv_cache
 
 NUM_BLOCKS = 3
+
+
+@dataclass(frozen=True, kw_only=True)
+class _CustomAttentionSpec(AttentionSpec):
+    pass
+
+
+def _make_mamba_vllm_cfg(
+    tp: int,
+    *,
+    dp: int = 1,
+    dcp: int = 1,
+    total_kv_heads: int = 2,
+    tiers: list[dict[str, str]] | None = None,
+    lora_config: LoRAConfig | None = None,
+) -> VllmConfig:
+    if tiers is None:
+        tiers = [{"type": "fs", "root_dir": "/tmp/kv"}]
+    cfg = MagicMock()
+    cfg.num_hash_lookahead_tokens = 0
+    cfg.lora_config = lora_config
+    cfg.model_config.model = "hybrid-mamba"
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.model_config.max_model_len = 256
+    cfg.model_config.use_mla = False
+    cfg.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    cfg.cache_config = CacheConfig(
+        block_size=16,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+    )
+    cfg.cache_config.kv_cache_layout = "LBNHC"
+    cfg.attention_config = AttentionConfig()
+    cfg.kv_events_config = None
+    cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        engine_id="eng",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "canonical_layout": True,
+            "cpu_bytes_to_use": 1 << 20,
+            "secondary_tiers": tiers,
+        },
+    )
+    with patch.object(current_platform, "device_count", return_value=tp * dp):
+        cfg.parallel_config = ParallelConfig(
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=dcp,
+            data_parallel_size=dp,
+            distributed_executor_backend="mp",
+        )
+    return cast(VllmConfig, cfg)
+
+
+def _make_mamba_kv_cfg(
+    vllm_cfg: VllmConfig,
+    *,
+    heads: int = 4,
+    dim: int = 2,
+    state: int = 4,
+    rows: int = 3,
+    n_groups: int = 1,
+    total_kv_heads: int = 2,
+    ssm_dtype: torch.dtype = torch.float32,
+    dim_first: bool = True,
+    attn_alignment: MultipleOf | None = None,
+    attn_max_tp_shards: int | None = None,
+    attn_cls: type[AttentionSpec] = AttentionSpec,
+    include_attn: bool = True,
+    num_mamba_layers: int = 1,
+    scheduler: bool = False,
+) -> KVCacheConfig:
+    tp = vllm_cfg.parallel_config.tensor_parallel_size
+    local_groups = max(1, n_groups // tp)
+    conv_dim = (heads // tp) * dim + 2 * local_groups * state
+    conv_shape = (conv_dim, rows) if dim_first else (rows, conv_dim)
+    layout = vllm_cfg.cache_config.get_resolved_kv_cache_layout()
+    groups = []
+    padded = None
+    if include_attn:
+        attn = attn_cls(
+            block_size=16,
+            num_kv_heads=max(1, total_kv_heads // tp),
+            max_tp_shards=attn_max_tp_shards,
+            head_size=4,
+            dtype=torch.bfloat16,
+            block_stride_alignment=attn_alignment,
+        )
+        groups.append(make_kv_cache_group(["a"], attn))
+        if not layout.is_block_outermost:
+            padded = attn.page_size_bytes
+    layer = mamba_layer(
+        block_size=16,
+        shapes=(conv_shape, (heads // tp, dim, state)),
+        dtypes=(torch.bfloat16, ssm_dtype),
+        page_size_padded=padded,
+        enable_prefix_caching=True,
+    )
+    assert isinstance(layer.spec, MambaSpec)
+    spec = create_conv_temporal_state_spec(
+        layer.spec,
+        {
+            "x": (heads // tp) * dim,
+            "B": local_groups * state,
+            "C": local_groups * state,
+        },
+        dim_first=dim_first,
+        conv_part_max_tp_shards={"B": n_groups, "C": n_groups},
+    )
+    mamba_names = (
+        ["m"] if num_mamba_layers == 1 else [f"m{i}" for i in range(num_mamba_layers)]
+    )
+    groups.append(make_kv_cache_group(mamba_names, replace(layer, spec=spec)))
+    kv_cfg = as_single_stage(
+        get_kv_cache_config_from_groups(vllm_cfg, groups, NUM_BLOCKS)
+    )
+    return replace(kv_cfg, kv_cache_tensors=[]) if scheduler else kv_cfg
+
+
+def _register_mamba_worker(
+    vcfg: VllmConfig, kcfg: KVCacheConfig, views, tmp_path
+) -> tuple[TieringOffloadingSpec, CanonicalKVCaches]:
+    spec = TieringOffloadingSpec(build_offloading_config(vcfg, kcfg))
+    captured: list[CanonicalKVCaches] = []
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.register_host.return_value = True
+
+    def get_worker(kc: CanonicalKVCaches):
+        spec._validate_canonical_refs(kc)
+        region = SharedOffloadRegion(
+            engine_id="reg",
+            num_chunks=1,
+            rank=0,
+            kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+            cpu_page_size=spec.cpu_page_size_per_worker,
+            mmap_path=str(tmp_path / "reg.mmap"),
+            populate=False,
+            unlink_owner=True,
+            registrar=runtime,
+        )
+        LocalCPUEndpoint(
+            kc,
+            spec.blocks_per_chunk,
+            1,
+            region,
+            canonical_layout=spec.config.canonical_layout,
+            canonical_kv_bytes_per_block=spec.config.canonical_kv_bytes_per_block,
+            runtime=runtime,
+        ).cleanup()
+        captured.append(kc)
+        return MagicMock()
+
+    spec.get_worker = get_worker  # type: ignore[method-assign]
+    OffloadingConnectorWorker(spec, vcfg, kcfg).register_kv_caches(views)
+    return spec, captured[0]
+
+
+@pytest.mark.parametrize(
+    "writer_tp,reader_tp,layout",
+    [
+        (1, 2, KVCacheLayout.LBNHC),
+        (2, 1, KVCacheLayout.LBNHC),
+        (4, 1, KVCacheLayout.LBNHC),
+        (1, 4, KVCacheLayout.LBNHC),
+        (4, 1, KVCacheLayout.BLNHC),
+    ],
+)
+def test_mamba2_hybrid_copy_planner_round_trip(
+    writer_tp: int, reader_tp: int, layout: KVCacheLayout, tmp_path
+):
+    """Hybrid GQA + Mamba2 blocks round-trip across TP1/TP2/TP4 through
+    CopyPlanner over shared canonical CPU rows, including mixed writer counts
+    at TP4 (2 attention writers vs 1 Mamba writer with rank-0-owned B/C)."""
+    heads, dim, state, rows, total_kv_heads = 4, 2, 4, 3, 2
+    ref_attn = torch.arange(2 * total_kv_heads * 16 * 8, dtype=torch.bfloat16).reshape(
+        2, total_kv_heads, 16, 8
+    )
+    x = torch.arange(heads * dim * rows, dtype=torch.bfloat16).reshape(heads, -1)
+    b = (torch.arange(state * rows, dtype=torch.bfloat16) + 50).view(torch.uint8)
+    c = (torch.arange(state * rows, dtype=torch.bfloat16) + 80).view(torch.uint8)
+    ssm = torch.arange(heads * dim * state, dtype=torch.float32).reshape(heads, -1)
+
+    def mamba_slice(tp: int, rank: int, poison_non_owner_bc: bool = False):
+        rb = torch.full_like(b, 0x5A) if poison_non_owner_bc and rank else b
+        rc = torch.full_like(c, 0x5A) if poison_non_owner_bc and rank else c
+        xs = x.chunk(tp)[rank].view(torch.uint8).flatten()
+        ss = ssm.chunk(tp)[rank].view(torch.uint8).flatten()
+        return torch.cat([xs, rb, rc, ss])
+
+    def attn_slice(tp: int, rank: int) -> torch.Tensor:
+        local_h = max(1, total_kv_heads // tp)
+        shard = rank // max(1, tp // total_kv_heads)
+        return ref_attn[:, shard * local_h : (shard + 1) * local_h]
+
+    def build_rank(tp: int, rank: int):
+        vcfg = _make_mamba_vllm_cfg(tp)
+        vcfg.cache_config.kv_cache_layout = layout.name
+        vcfg.parallel_config.rank = rank
+        kcfg = _make_mamba_kv_cfg(vcfg)
+        views = allocate_kv_cache(
+            kcfg,
+            torch.device("cpu"),
+            layout,
+            allocate=lambda n: torch.full((n,), 0x5A, dtype=torch.uint8),
+        )
+        spec, kc = _register_mamba_worker(vcfg, kcfg, views, tmp_path)
+        return spec, views, kc
+
+    gpu_spec = GPULoadStoreSpec([0, 1, 2], group_sizes=(2, 1), block_indices=(0, 0))
+    cpu_ids = [2, 1, 3]  # even + odd attention rows rotate writers; row 3 holds Mamba
+    w0_spec, _, _ = build_rank(writer_tp, 0)
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.register_host.return_value = True
+    rt_path = str(tmp_path / "rt.mmap")
+    seed_region = SharedOffloadRegion(
+        engine_id="rt",
+        num_chunks=4,
+        rank=0,
+        kv_bytes_per_chunk=w0_spec.kv_bytes_per_chunk,
+        cpu_page_size=w0_spec.cpu_page_size_per_worker,
+        mmap_path=rt_path,
+        populate=False,
+        unlink_owner=False,
+    )
+    seed_region.base_tensor.fill_(-7)
+    seed_region.cleanup()
+
+    def run_transfer(spec: TieringOffloadingSpec, kc: CanonicalKVCaches, store: bool):
+        assert spec.kv_bytes_per_chunk == w0_spec.kv_bytes_per_chunk
+        assert spec.config.canonical_spec_format == w0_spec.config.canonical_spec_format
+        region = SharedOffloadRegion(
+            engine_id="rt",
+            num_chunks=4,
+            rank=0,
+            kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+            cpu_page_size=spec.cpu_page_size_per_worker,
+            mmap_path=rt_path,
+            populate=False,
+            unlink_owner=False,
+            registrar=runtime,
+        )
+        endpoint = LocalCPUEndpoint(
+            kc,
+            1,
+            4,
+            region,
+            canonical_layout=True,
+            canonical_kv_bytes_per_block=spec.config.canonical_kv_bytes_per_block,
+            runtime=runtime,
+        )
+        try:
+            planner = CopyPlanner(
+                endpoint.cpu_rows,
+                endpoint.blocks_per_chunk,
+                endpoint.store_layer_refs_per_group
+                if store
+                else endpoint.layer_refs_per_group,
+                device_to_cpu=store,
+                canonical_layout=endpoint.canonical_layout,
+            )
+            dev_ptrs = resolve_device_pointers(gpu_spec, kc)
+            cap = planner._estimate_max_copy_ops(dev_ptrs.group_block_counts)
+            src = np.empty(cap, dtype=np.uint64)
+            dst = np.empty(cap, dtype=np.uint64)
+            sizes = np.empty(cap, dtype=np.int64)
+            n_ops, n_bytes = planner._fill_ops(
+                dev_ptrs, CPULoadStoreSpec(cpu_ids), src, dst, sizes
+            )
+            assert n_bytes == sizes[:n_ops].sum()
+            for s, d, n in zip(src[:n_ops], dst[:n_ops], sizes[:n_ops], strict=True):
+                ctypes.memmove(int(d), int(s), int(n))
+        finally:
+            endpoint.cleanup()
+
+    for rank in range(writer_tp):
+        spec, views, kc = build_rank(writer_tp, rank)
+        attn_map = kc.group_data_refs[0][0].mapping
+        mamba_map = kc.group_data_refs[1][0].mapping
+        assert attn_map is not None and mamba_map is not None
+        assert attn_map.num_writers == max(1, writer_tp // total_kv_heads)
+        assert mamba_map.num_writers == 1
+        rank_attn = attn_slice(writer_tp, rank)
+        for blk_idx, cpu_id in enumerate(cpu_ids[:2]):
+            if attn_map.is_writer(cpu_id):
+                views["a"][blk_idx] = rank_attn[blk_idx]
+        views["m"][2, 0, 0] = mamba_slice(writer_tp, rank, poison_non_owner_bc=True)
+        run_transfer(spec, kc, store=True)
+
+    w0_path = FileMapper.from_offloading_spec(
+        "/tmp/kv", w0_spec, parallel_agnostic=True
+    ).base_path
+    for rank in range(reader_tp):
+        spec, views, kc = build_rank(reader_tp, rank)
+        assert (
+            FileMapper.from_offloading_spec(
+                "/tmp/kv", spec, parallel_agnostic=True
+            ).base_path
+            == w0_path
+        )
+        run_transfer(spec, kc, store=False)
+        assert torch.equal(views["a"][:2], attn_slice(reader_tp, rank))
+        assert torch.equal(views["m"][2, 0, 0], mamba_slice(reader_tp, rank))
+        mamba_ref = kc.group_data_refs[1][0]
+        tail = kc.tensors[mamba_ref.tensor_idx].tensor[2, mamba_ref.page_size_bytes :]
+        assert layout.is_block_outermost or (tail.numel() > 0 and (tail == 0x5A).all())
+
+
+def test_mamba2_canonical_fs_config_gates(tmp_path):
+    """Mamba cross-TP sharing requires DP=1, DS conv, and fs-only secondary tiers."""
+
+    def sched_cfg(vcfg: VllmConfig, **kw):
+        return build_offloading_config(
+            vcfg, _make_mamba_kv_cfg(vcfg, **kw, scheduler=True)
+        )
+
+    tp1_vllm = _make_mamba_vllm_cfg(1)
+    tp2_vllm = _make_mamba_vllm_cfg(2)
+    tp1_sched = sched_cfg(tp1_vllm)
+    tp2_sched = sched_cfg(tp2_vllm)
+    tp2_worker = build_offloading_config(tp2_vllm, _make_mamba_kv_cfg(tp2_vllm))
+    assert tp1_sched.parallel.is_parallelism_agnostic
+    assert tp2_sched.parallel.is_parallelism_agnostic
+    assert tp2_worker.parallel.is_parallelism_agnostic
+    assert (
+        tp1_sched.canonical_spec_format
+        == tp2_sched.canonical_spec_format
+        == tp2_worker.canonical_spec_format
+    )
+
+    def fs_fmt(cfg) -> str:
+        return FileMapper.from_offloading_spec(
+            "/tmp/kv", TieringOffloadingSpec(cfg), parallel_agnostic=True
+        ).fields["canonical_format"]
+
+    # Attention-free pure-Mamba models report total_kv_heads == 0 and keep one
+    # canonical row size when 2 * TP2 local bytes cross BLOCK_SIZE_ALIGNMENT.
+    align = TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT
+    pure_kw = dict(heads=4, dim=8, state=16, rows=15, include_attn=False)
+    pure1_vllm = _make_mamba_vllm_cfg(1, total_kv_heads=0)
+    pure2_vllm = _make_mamba_vllm_cfg(2, total_kv_heads=0)
+    pure1, pure2 = sched_cfg(pure1_vllm, **pure_kw), sched_cfg(pure2_vllm, **pure_kw)
+    assert pure1.parallel.is_parallelism_agnostic
+    assert pure2.parallel.is_parallelism_agnostic
+    assert (
+        pure1.worker_kv_bytes_per_block <= align < 2 * pure2.worker_kv_bytes_per_block
+    )
+    assert pure1.canonical_spec_format == pure2.canonical_spec_format
+    assert fs_fmt(pure1) == fs_fmt(pure2) and fs_fmt(pure1).endswith(f";row={align}")
+    assert (
+        TieringOffloadingSpec(pure1).kv_bytes_per_chunk
+        == TieringOffloadingSpec(pure2).kv_bytes_per_chunk
+        == align
+    )
+    # max_tp_shards and state dtypes isolate identical-local-shape namespaces.
+    two_group = sched_cfg(pure2_vllm, **pure_kw, n_groups=2)
+    assert two_group.canonical_spec_format != pure2.canonical_spec_format
+    assert fs_fmt(two_group) != fs_fmt(pure2)
+    assert TieringOffloadingSpec(two_group).kv_bytes_per_chunk == 2 * align
+    assert (
+        sched_cfg(tp2_vllm, ssm_dtype=torch.bfloat16).canonical_spec_format
+        != tp2_sched.canonical_spec_format
+    )
+
+    # LoRA, DP>1, DCP>1, non-fs secondary tiers, and MLA+Mamba disable sharing.
+    lora_vllm = _make_mamba_vllm_cfg(2, lora_config=LoRAConfig(max_lora_rank=8))
+    lora_sched = sched_cfg(lora_vllm)
+    assert not lora_sched.parallel.is_parallelism_agnostic
+    assert lora_sched.canonical_spec_format != tp2_sched.canonical_spec_format
+    assert not sched_cfg(_make_mamba_vllm_cfg(2, dp=2)).parallel.is_parallelism_agnostic
+    assert not sched_cfg(
+        _make_mamba_vllm_cfg(2, dcp=2, total_kv_heads=0), include_attn=False
+    ).parallel.is_parallelism_agnostic
+    mixed_tiers = [{"type": "fs", "root_dir": "/tmp/kv"}, {"type": "p2p"}]
+    assert not sched_cfg(
+        _make_mamba_vllm_cfg(2, tiers=mixed_tiers)
+    ).parallel.is_parallelism_agnostic
+    for tp in (1, 2):
+        assert not sched_cfg(
+            _make_mamba_vllm_cfg(tp, total_kv_heads=1),
+            dim=1,
+            state=2,
+            total_kv_heads=1,
+            attn_cls=MLAAttentionSpec,
+        ).parallel.is_parallelism_agnostic
+
+    # SD conv, kernel-block-split or max_tp_shards!=total_kv_heads attention,
+    # and AttentionSpec subclasses fail closed.
+    assert not sched_cfg(tp2_vllm, dim_first=False).parallel.is_parallelism_agnostic
+    assert not sched_cfg(
+        tp2_vllm, attn_alignment=MultipleOf(8)
+    ).parallel.is_parallelism_agnostic
+    replicated_attn = sched_cfg(tp2_vllm, attn_max_tp_shards=1)
+    assert not replicated_attn.parallel.is_parallelism_agnostic
+    assert (
+        replicated_attn.canonical_spec_format is not None
+        and "attn_opaque(" in replicated_attn.canonical_spec_format
+    )
+    assert not sched_cfg(
+        tp2_vllm, attn_cls=_CustomAttentionSpec
+    ).parallel.is_parallelism_agnostic
+    assert not sched_cfg(tp2_vllm, n_groups=3).parallel.is_parallelism_agnostic
+
+    # Replicated GQA heads must not shrink canonical_kv_replicas below sharded Mamba,
+    # nor inflate canonical row size across TP sizes or block-outermost layouts.
+    tp1_multi = sched_cfg(tp1_vllm, num_mamba_layers=18)
+    tp4_hybrid = sched_cfg(
+        _make_mamba_vllm_cfg(4, total_kv_heads=2),
+        heads=4,
+        total_kv_heads=2,
+        num_mamba_layers=18,
+    )
+    assert tp4_hybrid.parallel.is_parallelism_agnostic
+    assert tp4_hybrid.canonical_kv_replicas == 1
+    assert tp1_multi.canonical_spec_format == tp4_hybrid.canonical_spec_format
+
+    bl_fmts = []
+    for tp in (1, 2):
+        bl_cfg = _make_mamba_vllm_cfg(tp)
+        bl_cfg.cache_config.kv_cache_layout = "BLNHC"
+        bl_off = sched_cfg(bl_cfg, heads=4, dim=8, state=16, rows=15)
+        assert TieringOffloadingSpec(bl_off).kv_bytes_per_chunk == align
+        bl_fmts.append(fs_fmt(bl_off))
+    assert bl_fmts[0] == bl_fmts[1] and bl_fmts[0].endswith(f";row={align}")
+
+    # Worker registration validates views, segment overlap, and row budget fail-closed.
+    cpu = torch.device("cpu")
+    tp2_kv = _make_mamba_kv_cfg(tp2_vllm)
+    _register_mamba_worker(
+        tp2_vllm, tp2_kv, allocate_kv_cache(tp2_kv, cpu, KVCacheLayout.LBNHC), tmp_path
+    )
+    lora_spec, lora_kc = _register_mamba_worker(
+        lora_vllm,
+        tp2_kv,
+        allocate_kv_cache(tp2_kv, cpu, KVCacheLayout.LBNHC),
+        tmp_path,
+    )
+    assert not lora_spec.all_layers_portable
+    assert lora_kc.group_data_refs[1][0].mapping is not None
+    assert not lora_kc.group_data_refs[1][0].mapping.parallelism_agnostic
+
+    bad_views = allocate_kv_cache(
+        tp2_kv,
+        cpu,
+        KVCacheLayout.LBNHC,
+        allocate=lambda n: torch.zeros(n + 4, dtype=torch.uint8),
+    )
+    bad_views["m"] = bad_views["m"].as_strided(
+        bad_views["m"].shape,
+        bad_views["m"].stride(),
+        bad_views["m"].storage_offset() + 1,
+    )
+    with pytest.raises(RuntimeError, match="parallelism-agnostic"):
+        _register_mamba_worker(tp2_vllm, tp2_kv, bad_views, tmp_path)
+
+    a0, a1 = tp2_kv.kv_cache_tensors
+    shifted_kv = replace(
+        tp2_kv,
+        kv_cache_tensors=[
+            replace(a0, size=a0.size + 4),
+            replace(a1, size=a1.size + 4, offset=4),
+        ],
+    )
+    with pytest.raises(
+        ValueError, match=r"segments must not overlap \(pool 0: offset 4 < "
+    ):
+        _register_mamba_worker(
+            tp2_vllm,
+            shifted_kv,
+            allocate_kv_cache(shifted_kv, cpu, KVCacheLayout.LBNHC),
+            tmp_path,
+        )
+    pure_shifted_kv = replace(
+        shifted_kv,
+        kv_cache_groups=[
+            tp2_kv.kv_cache_groups[0],
+            make_kv_cache_group(["m"], tp2_kv.kv_cache_groups[0].kv_cache_specs["a"]),
+        ],
+    )
+    _register_mamba_worker(
+        tp2_vllm,
+        pure_shifted_kv,
+        allocate_kv_cache(pure_shifted_kv, cpu, KVCacheLayout.LBNHC),
+        tmp_path,
+    )
+
+    disjoint_kv = replace(
+        tp2_kv,
+        kv_cache_tensors=[
+            replace(a0, size=2 * a0.size),
+            replace(a1, size=2 * a1.size, offset=a0.size),
+        ],
+    )
+    with pytest.raises(ValueError, match="exceeds the canonical block budget"):
+        _register_mamba_worker(
+            tp2_vllm,
+            disjoint_kv,
+            allocate_kv_cache(disjoint_kv, cpu, KVCacheLayout.LBNHC),
+            tmp_path,
+        )
 
 
 def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
@@ -714,6 +1249,24 @@ def test_fail_closed_cases():
         _try_mapping(one_head, _split_nhd_cache(one_head), _ctx(0, tp=3, total=2))
         is None
     )
+    # Exact-type and max_tp_shards gates only restrict Mamba configs; pure
+    # attention keeps upstream certification behavior.
+    one_head_cache = _split_nhd_cache(one_head)
+    custom_attn = _CustomAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
+    )
+    for gated_spec in (replace(one_head, max_tp_shards=1), custom_attn):
+        assert (
+            _try_mapping(gated_spec, one_head_cache, _ctx(0, tp=4, total=2)) is not None
+        )
+        assert (
+            _try_mapping(
+                gated_spec,
+                one_head_cache,
+                replace(_ctx(0, tp=4, total=2), has_mamba=True),
+            )
+            is None
+        )
     # DCP wider than the KV replication factor (tokens would shard across
     # ranks holding different heads)
     assert _try_mapping(spec, nhd, _ctx(0, tp=4, dcp=2)) is None
@@ -855,6 +1408,7 @@ def test_opaque_fallback_places_page_whole():
 
 def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config = MagicMock()
+    config.lora_config = None
     config.parallel_config.tensor_parallel_size = tp
     config.parallel_config.max_dcp_size = dcp
     config.parallel_config.prefill_context_parallel_size = pcp

@@ -790,8 +790,8 @@ class CopyRun:
 @dataclass(frozen=True, slots=True)
 class CanonicalPageMapping:
     """How this worker's page maps into a canonical (parallelism-free) page.
-    In-process only, never serialized. Runs cover the full local page in both
-    directions; ranks holding identical bytes take turns writing them.
+    In-process only, never serialized. Load runs cover the full local page;
+    the elected writers' store runs cover each canonical byte exactly once.
     """
 
     # Size of the canonical page in bytes
@@ -806,6 +806,12 @@ class CanonicalPageMapping:
     writer_index: int
     # Canonical bytes identical under any parallel config with this block span
     parallelism_agnostic: bool
+    # Subset of runs written by an elected writer when parts replicate unevenly
+    _store_runs: tuple[CopyRun, ...] | None = None
+
+    @property
+    def store_runs(self) -> tuple[CopyRun, ...]:
+        return self.runs if self._store_runs is None else self._store_runs
 
     def is_writer(self, block_id: int) -> bool:
         """Whether this worker stores the canonical page of the given block.
@@ -995,6 +1001,16 @@ class OffloadingSpec(ABC):
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         """How this spec's worker accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
+
+    @classmethod
+    def supports_canonical_spec_sharing(cls, extra_config: Mapping[str, Any]) -> bool:
+        """Whether this spec shares spec-qualified canonical pages across TP."""
+        return False
+
+    @property
+    def canonical_row_bytes(self) -> int:
+        """Byte width of one canonical chunk row, or 0 when unaligned."""
+        return 0
 
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:

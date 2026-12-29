@@ -192,3 +192,7 @@ class OffloadingConfig:
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+    # Model-neutral spec descriptor appended to canonical_format_id when set.
+    canonical_spec_format: str | None = None
+    # TP-invariant canonical CPU bytes per block for mixed-replication layers.
+    canonical_kv_bytes_per_block: int | None = None

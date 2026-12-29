@@ -226,6 +226,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
+        canonical_kv_bytes_per_block: int | None = None,
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
@@ -255,6 +256,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._registration_boundaries: tuple[int, ...] = ()
         try:
             assert not canonical_layout or mmap_region is not None
+            assert canonical_layout or canonical_kv_bytes_per_block is None
             self._runtime = runtime if runtime is not None else get_device_runtime()
             if self._defer_host_setup:
                 self._device = torch.accelerator.current_device_index()
@@ -269,6 +271,21 @@ class LocalCPUEndpoint(CPUEndpoint):
                 if canonical_layout
                 else None
             )
+            if (
+                canonical_layout_views
+                and canonical_kv_bytes_per_block is not None
+                and (
+                    canonical_row_bytes := max(
+                        off + size for off, size in canonical_layout_views
+                    )
+                )
+                > canonical_kv_bytes_per_block
+            ):
+                raise ValueError(
+                    f"Canonical KV offload layout ({canonical_row_bytes} bytes) "
+                    f"exceeds the canonical block budget "
+                    f"({canonical_kv_bytes_per_block} bytes)."
+                )
             logger.info(
                 "Allocating %d CPU tensors...",
                 sum(map(len, kv_caches.group_data_refs))
