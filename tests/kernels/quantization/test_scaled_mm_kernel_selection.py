@@ -323,17 +323,18 @@ def test_aiter_int8_per_tensor_weight_selection_and_loading(
     ids=["fbgemm", "modelopt", "online_reload"],
 )
 @pytest.mark.parametrize(
-    "target_kernel_name",
+    ("target_kernel_name", "k_in"),
     [
-        "AiterHipbMMPerTokenFp8LinearKernel",
-        "AiterPreshuffledPerTokenFp8LinearKernel",
-        "AiterPerTokenFp8LinearKernel",
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 128, id="hipb_mm"),
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 144, id="hipb_mm-k144"),
+        pytest.param("AiterPreshuffledPerTokenFp8LinearKernel", 128, id="preshuffled"),
+        pytest.param("AiterPerTokenFp8LinearKernel", 128, id="per_token"),
     ],
-    ids=["hipb_mm", "preshuffled", "per_token"],
 )
 def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scales(
     scheme_kind: str,
     target_kernel_name: str,
+    k_in: int,
     default_vllm_config,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -369,7 +370,7 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
     target_kernel = getattr(aiter_mod, target_kernel_name)
     is_hipb_mm = target_kernel is aiter_mod.AiterHipbMMPerTokenFp8LinearKernel
     device = torch.device("cuda")
-    n_out, k_in = 128, 128
+    n_out = 128
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
@@ -479,13 +480,14 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
             atol=0,
         )
         if is_hipb_mm:
-            assert layer.weight.shape == (k_in, n_out)
+            assert layer.weight.shape == (k_in + (-k_in % 64), n_out)
             assert not layer.weight.is_contiguous()
 
         seen_bs_shapes: list[tuple[int, ...]] = []
 
         def _make_fake_gemm(n_dim: int):
             def _gemm(a, b, _as, bs, _bias, dt):
+                assert b.shape[1 - n_dim] == a.shape[1] == k_in
                 seen_bs_shapes.append(tuple(bs.shape))
                 return torch.zeros(
                     (a.shape[0], b.shape[n_dim]), dtype=dt, device=a.device
@@ -637,47 +639,52 @@ def test_register_oot_linear_kernel(platform_mock):
 
 
 @pytest.mark.parametrize(
-    ("prepend", "backend", "expected_auto", "expected_emulation"),
+    ("prepend", "kind", "expected_auto", "expected_emulation"),
     [
-        (False, None, "base", "base"),
-        (True, None, "sub", "base"),
-        (False, "emulation", "base", "base"),
-        (True, "emulation", "sub", "sub"),
+        (False, "subclass", "base", "base"),
+        (True, "subclass", "sub", "sub"),
+        (True, "standalone_no_backend", "sub", "base"),
+        (False, "standalone_emulation", "base", "base"),
+        (True, "standalone_emulation", "sub", "sub"),
     ],
 )
 @patch("vllm.model_executor.kernels.linear.current_platform")
-def test_register_linear_kernel_prepend_and_backend(
+def test_register_linear_kernel_prepend(
     platform_mock,
     monkeypatch,
     prepend,
-    backend,
+    kind,
     expected_auto,
     expected_emulation,
 ):
-    """Subclass registration requires both `prepend=True` and `backend=...`
-    to beat its base class under both `auto` and explicit `--linear-backend`."""
+    """`prepend=True` places a registered kernel ahead of existing candidates
+    under both `auto` and explicit `--linear-backend` when its `backend`
+    (inherited or declared) matches."""
     from vllm.model_executor.kernels import linear as linear_mod
 
     class BaseKernel(OOTInt8LinearKernel):
-        pass
+        backend = "emulation"
 
-    class SubKernel(BaseKernel):
-        pass
+    if kind == "subclass":
 
-    expected_cls = {"base": BaseKernel, "sub": SubKernel}
+        class CandidateKernel(BaseKernel):
+            pass
+    elif kind == "standalone_no_backend":
+
+        class CandidateKernel(OOTInt8LinearKernel):
+            pass
+    else:
+
+        class CandidateKernel(OOTInt8LinearKernel):
+            backend = "emulation"
+
+    expected_cls = {"base": BaseKernel, "sub": CandidateKernel}
     platform_mock._enum = PlatformEnum.OOT
     monkeypatch.setitem(
         linear_mod._POSSIBLE_INT8_KERNELS, PlatformEnum.OOT, [BaseKernel]
     )
-    monkeypatch.setitem(
-        linear_mod._LINEAR_BACKEND_KERNEL_MAP,
-        "emulation",
-        {*linear_mod._LINEAR_BACKEND_KERNEL_MAP["emulation"], BaseKernel},
-    )
 
-    register_linear_kernel(
-        SubKernel, PlatformEnum.OOT, "int8", prepend=prepend, backend=backend
-    )
+    register_linear_kernel(CandidateKernel, PlatformEnum.OOT, "int8", prepend=prepend)
 
     for linear_backend, expected_key in (
         ("auto", expected_auto),
@@ -690,7 +697,8 @@ def test_register_linear_kernel_prepend_and_backend(
 
 
 def test_register_linear_kernel_validation_and_idempotency(monkeypatch):
-    """Invalid inputs fail atomically; valid prepends are LIFO and idempotent."""
+    """Invalid kernel_type raises without mutating registries; valid prepends
+    are LIFO and repeated registrations are idempotent."""
     from vllm.model_executor.kernels import linear as linear_mod
 
     class BaseKernel(OOTInt8LinearKernel):
@@ -702,40 +710,25 @@ def test_register_linear_kernel_validation_and_idempotency(monkeypatch):
     class SecondKernel(OOTInt8LinearKernel):
         pass
 
+    class ThirdKernel(OOTInt8LinearKernel):
+        pass
+
     candidates = [BaseKernel]
-    emulation_set = {BaseKernel}
-    cutlass_set: set[type] = set()
     monkeypatch.setitem(linear_mod._POSSIBLE_INT8_KERNELS, PlatformEnum.OOT, candidates)
-    monkeypatch.setitem(
-        linear_mod._LINEAR_BACKEND_KERNEL_MAP, "emulation", emulation_set
-    )
-    monkeypatch.setitem(linear_mod._LINEAR_BACKEND_KERNEL_MAP, "cutlass", cutlass_set)
 
-    for bad_backend in ("auto", "nonexistent_backend", []):
-        with pytest.raises(ValueError):
-            register_linear_kernel(
-                FirstKernel,
-                PlatformEnum.OOT,
-                "int8",
-                prepend=True,
-                backend=bad_backend,
-            )
-        assert candidates == [BaseKernel]
-        assert emulation_set == {BaseKernel}
-        assert cutlass_set == set()
+    with pytest.raises(ValueError, match="Unrecognized kernel type"):
+        register_linear_kernel(
+            FirstKernel, PlatformEnum.OOT, "invalid_type", prepend=True
+        )
+    assert candidates == [BaseKernel]
 
-    register_linear_kernel(
-        FirstKernel,
-        PlatformEnum.OOT,
-        "int8",
-        prepend=True,
-        backend=("emulation", "cutlass"),
-    )
+    register_linear_kernel(FirstKernel, PlatformEnum.OOT, "int8", prepend=True)
     register_linear_kernel(SecondKernel, PlatformEnum.OOT, "int8", prepend=True)
     register_linear_kernel(FirstKernel, PlatformEnum.OOT, "int8", prepend=True)
+    register_linear_kernel(ThirdKernel, PlatformEnum.OOT, "int8")
+    register_linear_kernel(ThirdKernel, PlatformEnum.OOT, "int8", prepend=True)
 
-    assert candidates == [SecondKernel, FirstKernel, BaseKernel]
-    assert FirstKernel in emulation_set and FirstKernel in cutlass_set
+    assert candidates == [SecondKernel, FirstKernel, BaseKernel, ThirdKernel]
 
 
 class OOTFp8BlockLinearKernel(Fp8BlockLinearKernel):
