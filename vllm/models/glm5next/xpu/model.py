@@ -75,6 +75,7 @@ from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsHCSP,
     SupportsPP,
 )
 from vllm.model_executor.models.utils import (
@@ -87,10 +88,13 @@ from vllm.model_executor.models.utils import (
     sequence_parallel_chunk,
 )
 from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
     sp_all_gather,
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -111,6 +115,7 @@ from ..common.multimodal import (
 )
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention
+from .ops.sequence_parallel import residual_sp_enabled, residual_sp_min_tokens
 
 
 class Glm5NextMLP(nn.Module):
@@ -122,6 +127,7 @@ class Glm5NextMLP(nn.Module):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         is_sequence_parallel=False,
+        residual_sp: bool = False,
         prefix: str = "",
         swiglu_limit: float | None = None,
     ) -> None:
@@ -159,7 +165,14 @@ class Glm5NextMLP(nn.Module):
         else:
             self.act_fn = SiluAndMul()
 
-    def forward(self, x):
+        if residual_sp:
+            self.ag_gemm = get_ag_gemm(self.gate_up_proj)
+            self.gemm_rs = get_gemm_rs(self.down_proj)
+
+    def forward(self, x, full_num_tokens: int | None = None):
+        if full_num_tokens is not None:
+            # Residual SP: x is a token shard; the collectives fuse into the GEMMs.
+            return self.gemm_rs(self.act_fn(self.ag_gemm(x, full_num_tokens)))
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -185,6 +198,7 @@ class Glm5NextMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
+        reduce_results: bool = True,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -262,6 +276,7 @@ class Glm5NextMoE(nn.Module):
             scoring_func=config.scoring_func,
             routed_scaling_factor=self.routed_scaling_factor,
             routed_scale_mode=routed_scale_mode,
+            reduce_results=reduce_results,
             e_score_correction_bias=self.gate.e_score_correction_bias,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -334,6 +349,9 @@ class Glm5NextDecoderLayer(nn.Module):
         is_kda_layer = not is_mtp_layer and _is_kda_layer(config, layer_idx)
         self.layer_kind = "kda" if is_kda_layer else "mla"
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        # TP-only residual SP; SP-MoE already shards the stream.
+        self.residual_sp = not is_mtp_layer and residual_sp_enabled(vllm_config)
+        self.shard_residual = self.is_sequence_parallel or self.residual_sp
         attention_config = vllm_config.attention_config
         self.use_sp_shardq = (
             self.is_sequence_parallel
@@ -388,6 +406,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                reduce_results=not self.residual_sp,
             )
         else:
             # Under SP this layer sees a token shard, so the weights must be
@@ -400,6 +419,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 reduce_results=not self.is_sequence_parallel,
                 is_sequence_parallel=self.is_sequence_parallel,
+                residual_sp=self.residual_sp,
                 prefix=f"{prefix}.mlp",
                 swiglu_limit=config.swiglu_limit,
             )
@@ -410,7 +430,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
         # MTP layers use the non-mHC path which has no sp_reduce_scatter, so
         # their o_proj must still reduce normally.
-        if self.is_sequence_parallel and not is_mtp_layer:
+        if self.shard_residual and not is_mtp_layer:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -477,7 +497,7 @@ class Glm5NextDecoderLayer(nn.Module):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        is_sp = self.is_sequence_parallel and sp_active
+        is_sp = self.shard_residual and sp_active
         # 70B or MTP layers: KDA + MoE without HC.
         if not self.mhc or self.is_mtp_layer:
             residual = hidden_states
@@ -552,7 +572,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
             if is_sp:
                 x = sp_reduce_scatter(x)
-            elif self.is_sequence_parallel:
+            elif self.shard_residual:
                 # o_proj.reduce_results was switched off at construction time
                 # because the scatter above normally completes the partial sum.
                 # This pass is unsharded, so finish it here instead.
@@ -573,7 +593,9 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
         # Fully Connected
-        if self._mlp_is_moe:
+        if self.residual_sp:
+            x = self._residual_sp_mlp(x, positions.shape[0], is_sp)
+        elif self._mlp_is_moe:
             x = self.mlp(x, already_sequence_parallel=is_sp)
         else:
             x = self.mlp(x)
@@ -587,6 +609,18 @@ class Glm5NextDecoderLayer(nn.Module):
             return x, None, None, None
 
         return x, residual, post, comb
+
+    def _residual_sp_mlp(
+        self, x: torch.Tensor, full_num_tokens: int, is_sp: bool
+    ) -> torch.Tensor:
+        if not self._mlp_is_moe:
+            return self.mlp(x, full_num_tokens if is_sp else None)
+        if is_sp:
+            x = sp_all_gather(x)[:full_num_tokens]
+        x = self.mlp(x)
+        if not self.mlp.experts.moe_config.skip_final_all_reduce:
+            return sp_shard(x) if is_sp else x
+        return sp_reduce_scatter(x) if is_sp else tensor_model_parallel_all_reduce(x)
 
     def hc_pre(
         self,
@@ -736,6 +770,8 @@ class Glm5NextModel(nn.Module):
         self.is_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
+        self.residual_sp = residual_sp_enabled(vllm_config)
+        self.residual_sp_min_tokens = residual_sp_min_tokens(vllm_config)
 
         world_size = get_tensor_model_parallel_world_size()
 
@@ -771,7 +807,9 @@ class Glm5NextModel(nn.Module):
             post = None
             comb = None
 
-        sp_active = self.is_sequence_parallel
+        sp_active = self.is_sequence_parallel or is_sequence_parallel_active(
+            self.residual_sp, hidden_states.shape[0], self.residual_sp_min_tokens
+        )
         full_num_tokens = hidden_states.shape[0]
         if sp_active:
             hidden_states = sp_shard(hidden_states)
@@ -981,7 +1019,7 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForCausalLM(
-    nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid
+    nn.Module, HasInnerState, SupportsHCSP, SupportsPP, MixtureOfExperts, IsHybrid
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1086,7 +1124,11 @@ class Glm5NextForCausalLM(
     dummy_inputs=Glm5NextProfilingInputsBuilder,
 )
 class Glm5NextForConditionalGeneration(
-    Glm4vForConditionalGeneration, HasInnerState, IsHybrid, MixtureOfExperts
+    Glm4vForConditionalGeneration,
+    HasInnerState,
+    SupportsHCSP,
+    IsHybrid,
+    MixtureOfExperts,
 ):
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
