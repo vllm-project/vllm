@@ -4,6 +4,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -925,7 +926,7 @@ def test_pcp_draft_steps_do_not_read_an_older_batch(monkeypatch, dummy_run):
         batch, {}, {}, torch.zeros(8, 3), *([None] * 7), dummy_run=dummy_run
     )
 
-    tables = speculator.block_tables
+    tables = cast(Mock, speculator.block_tables)
     assert tables.get_dummy_block_tables.called is dummy_run
     assert tables.gather_block_tables.called is not dummy_run
 
@@ -951,7 +952,8 @@ def test_pcp_draft_prefill_reuses_the_dp_sync(monkeypatch):
         batch, {}, {}, torch.zeros(4, 3), *([None] * 7), dp_sync_state=sync
     )
 
-    assert speculator._run_multi_step_decode.call_args.args[4] is sync
+    run_steps = cast(Mock, speculator._run_multi_step_decode)
+    assert run_steps.call_args.args[4] is sync
 
 
 def test_pcp_draft_prefill_graph_replays_the_partition(monkeypatch):

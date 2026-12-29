@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1408,7 +1409,7 @@ def test_pcp_draft_prefill_keeps_the_target_size(
         dp_sync_state=sync,
     )
 
-    prefill = speculator._prefill.call_args
+    prefill = cast(MagicMock, speculator._prefill).call_args
     assert prefill.args[1] == target_tokens
     assert prefill.kwargs["cudagraph_runtime_mode"] == draft_mode
     assert prefill.kwargs["num_tokens_across_dp"].tolist() == [target_tokens] * 2
