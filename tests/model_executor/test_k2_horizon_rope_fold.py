@@ -128,6 +128,7 @@ def fold_qk_channels(
 
 
 @pytest.mark.parametrize("head_dim,rope_head_dim", SHAPES)
+@set_default_torch_dtype(DTYPE)
 def test_rope_fold_matches_permute_then_rope(
     head_dim, rope_head_dim, default_vllm_config
 ):
@@ -139,8 +140,6 @@ def test_rope_fold_matches_permute_then_rope(
     hidden_size = 512
     max_position = 4096
     base = 10000.0
-
-    torch.set_default_dtype(dtype)
 
     positions = torch.randint(0, max_position, (num_tokens,), device=DEVICE)
 
@@ -214,6 +213,7 @@ def test_rope_fold_matches_permute_then_rope(
 
 @pytest.mark.parametrize("head_dim,rope_head_dim", SHAPES)
 @pytest.mark.parametrize("num_heads", [8, 2])
+@set_default_torch_dtype(DTYPE)
 def test_qk_bias_fold_matches_permute(
     head_dim, rope_head_dim, num_heads, default_vllm_config
 ):
@@ -221,7 +221,6 @@ def test_qk_bias_fold_matches_permute(
     set_random_seed(0)
     num_tokens = 17
     hidden_size = 512
-    torch.set_default_dtype(dtype)
 
     scale = hidden_size**-0.5
     x = torch.randn(num_tokens, hidden_size, dtype=dtype, device=DEVICE)
@@ -251,13 +250,13 @@ def test_qk_bias_fold_matches_permute(
 )
 @pytest.mark.parametrize("head_dim,rope_head_dim", SHAPES)
 @pytest.mark.parametrize("num_heads", [8, 2])
+@set_default_torch_dtype(DTYPE)
 def test_qk_norm_scale_fold_matches_permute(
     head_dim, rope_head_dim, num_heads, default_vllm_config
 ):
     dtype = DTYPE
     set_random_seed(0)
     num_tokens = 13
-    torch.set_default_dtype(dtype)
 
     hidden = num_heads * head_dim
     idx = _rope_weight_perm(head_dim, rope_head_dim).to(DEVICE)

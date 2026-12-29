@@ -80,6 +80,9 @@ pub enum DefaultMaxTokens {
     Fallback(u32),
     /// Also bounds a client-provided `max_tokens` (`--override-generation-config`).
     Cap(u32),
+    /// `fallback` applies when a request omits `max_tokens`, `cap` bounds it
+    /// otherwise.
+    FallbackAndCap { fallback: u32, cap: u32 },
 }
 
 /// Effective bounds used to validate and lower sampling requests.
