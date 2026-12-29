@@ -3,6 +3,9 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from vllm.v1.worker.adaptive_verification_profile_cache import (
     PROFILE_CACHE_SCHEMA_VERSION,
@@ -53,14 +56,34 @@ def test_profile_cache_rejects_corruption(tmp_path) -> None:
     assert load_profile_cache(factors, str(tmp_path)) is None
 
 
-def test_profile_cache_rejects_other_schema_version(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schema", PROFILE_CACHE_SCHEMA_VERSION - 1),
+        ("factors", {}),
+        ("fingerprint", "wrong"),
+        ("draft_curve", []),
+        ("draft_curve", [[True, 1.0]]),
+        ("draft_curve", [[1, 1.0], [1, 2.0]]),
+        ("verify_curve", [[8, 1.0], [4, 2.0]]),
+        ("verify_curve", [[1, 0.0]]),
+        ("verify_curve", [[1, float("inf")]]),
+        ("kv_cost_ms_per_token", None),
+        ("kv_cost_ms_per_token", False),
+        ("kv_cost_ms_per_token", -0.001),
+        ("kv_cost_ms_per_token", float("nan")),
+    ],
+)
+def test_profile_cache_rejects_invalid_payload_with_valid_checksum(
+    tmp_path, field, value
+) -> None:
     factors = _factors()
     save_profile_cache(factors, _curves(), str(tmp_path))
     path = _cache_path(profile_cache_fingerprint(factors), str(tmp_path))
     with open(path) as file:
         payload = json.load(file)
     payload.pop("checksum")
-    payload["schema"] = PROFILE_CACHE_SCHEMA_VERSION - 1
+    payload[field] = value
     payload["checksum"] = _digest(payload)
     with open(path, "w") as file:
         json.dump(payload, file)
@@ -68,43 +91,52 @@ def test_profile_cache_rejects_other_schema_version(tmp_path) -> None:
     assert load_profile_cache(factors, str(tmp_path)) is None
 
 
-def test_profile_sentinel_requires_matching_graph_points() -> None:
-    samples = [
-        SimpleNamespace(
-            num_kv_tokens=10000,
-            forward_ms=12.0,
-            drafter_ms=0.75,
-            num_target_tokens=8,
-            num_reqs=4,
-            full_cudagraph=True,
-        ),
-        SimpleNamespace(
-            num_kv_tokens=10000,
-            forward_ms=12.2,
-            drafter_ms=0.70,
-            num_target_tokens=8,
-            num_reqs=4,
-            full_cudagraph=True,
-        ),
-    ]
-    assert validate_profile_sentinel(samples, _curves())
-    assert not validate_profile_sentinel(
-        [*samples[:1], SimpleNamespace(**{**vars(samples[1]), "forward_ms": 2.0})],
-        _curves(),
+def test_failed_atomic_replace_preserves_previous_profile(tmp_path, monkeypatch):
+    factors = _factors()
+    draft, verify, _ = _curves()
+    previous = (draft, verify, 0.0)
+    save_profile_cache(factors, previous, str(tmp_path))
+
+    replace = Mock(side_effect=OSError("disk full"))
+    monkeypatch.setattr("os.replace", replace)
+    save_profile_cache(factors, _curves(), str(tmp_path))
+
+    replace.assert_called_once()
+    assert load_profile_cache(factors, str(tmp_path)) == previous
+    assert not list(tmp_path.rglob("*.tmp.*"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("num_reqs", 3),
+        ("num_target_tokens", 7),
+        ("full_cudagraph", False),
+        ("forward_ms", 2.0),
+        ("forward_ms", float("nan")),
+        ("drafter_ms", float("inf")),
+        ("drafter_ms", 0.0),
+        ("drafter_ms", 2.01),
+    ],
+)
+def test_profile_sentinel_rejects_one_bad_replay(field, value):
+    sample = SimpleNamespace(
+        num_kv_tokens=10000,
+        forward_ms=12.5,
+        drafter_ms=0.8,
+        num_target_tokens=8,
+        num_reqs=4,
+        full_cudagraph=True,
     )
-    assert not validate_profile_sentinel(
-        [
-            *samples[:1],
-            SimpleNamespace(**{**vars(samples[1]), "full_cudagraph": False}),
-        ],
-        _curves(),
-    )
+    bad = SimpleNamespace(**{**vars(sample), field: value})
+    assert validate_profile_sentinel([sample, sample], _curves())
+    assert not validate_profile_sentinel([sample, bad], _curves())
+    assert not validate_profile_sentinel([bad, sample], _curves())
 
 
-def test_profile_cache_cold_and_warm_start(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-
-    import pytest
+@pytest.fixture
+def profile_runner(tmp_path, monkeypatch):
+    from contextlib import contextmanager
 
     from vllm.distributed import parallel_state
     from vllm.v1.worker import adaptive_verification_profile_cache as cache
@@ -140,6 +172,13 @@ def test_profile_cache_cold_and_warm_start(tmp_path, monkeypatch):
     manager.req_states = SimpleNamespace(max_num_batched_tokens=32, max_num_reqs=8)
     samples = []
 
+    @contextmanager
+    def collect():
+        start = len(samples)
+        timings = []
+        yield timings
+        timings.extend(samples[start:])
+
     def dummy_run(*, num_tokens, num_reqs, context_len, skip_eplb):
         assert skip_eplb
         kv = num_reqs * context_len + num_tokens
@@ -162,7 +201,7 @@ def test_profile_cache_cold_and_warm_start(tmp_path, monkeypatch):
         adaptive_verification=manager,
         device="cpu",
         _dummy_run=dummy_run,
-        step_timing=SimpleNamespace(collect=lambda: nullcontext(samples)),
+        step_timing=SimpleNamespace(collect=collect),
         attn_groups=[[group]],
         kv_cache_config=SimpleNamespace(num_blocks=128),
         kv_cache_dtype="auto",
@@ -200,6 +239,12 @@ def test_profile_cache_cold_and_warm_start(tmp_path, monkeypatch):
         assert manager.kv_cost_ms_per_token == pytest.approx(0.001)
         return len(samples)
 
+    return SimpleNamespace(profile=profile, runner=runner, samples=samples, tp=tp)
+
+
+def test_profile_cache_cold_and_warm_start(tmp_path, profile_runner):
+    profile = profile_runner.profile
+    samples = profile_runner.samples
     assert profile(provisional=True) == 50
     assert not list(tmp_path.rglob("*.json"))
     assert profile() == 50
@@ -211,3 +256,70 @@ def test_profile_cache_cold_and_warm_start(tmp_path, monkeypatch):
         path.write_text(invalid)
         assert profile() == 50
         assert profile() == 2
+
+
+def test_profile_cache_invalidates_on_kv_resize(profile_runner):
+    profile = profile_runner.profile
+    config = profile_runner.runner.kv_cache_config
+    assert profile() == 50
+    config.num_blocks *= 2
+    assert profile() == 50
+    assert profile() == 2
+    config.num_blocks //= 2
+    assert profile() == 2
+
+
+def test_profile_cache_requires_resolved_revision(tmp_path, profile_runner):
+    profile_runner.runner.model_config.hf_config._commit_hash = None
+    assert profile_runner.profile() == 50
+    assert not list(tmp_path.rglob("*.json"))
+
+
+def test_profile_cache_requires_tp_consensus(tmp_path, profile_runner):
+    profile = profile_runner.profile
+    tp = profile_runner.tp
+    tp.world_size = profile_runner.runner.parallel_config.tensor_parallel_size = 2
+
+    # Only the local rank agrees with the fingerprint.
+    assert profile() == 50
+    assert not list(tmp_path.rglob("*.json"))
+
+    # Both ranks agree on the fingerprint and populate the cache.
+    tp.all_reduce = lambda local: local * 2
+    assert profile() == 50
+    assert profile() == 2
+
+    # The peer accepts the fingerprint but rejects the sentinel.
+    peer_votes = iter([1, 0])
+    tp.all_reduce = lambda local: local + next(peer_votes)
+    assert profile() == 52
+    tp.all_reduce = lambda local: local * 2
+    assert profile() == 2
+
+
+def test_disabled_cache_skips_existing_entry(tmp_path, profile_runner, monkeypatch):
+    profile = profile_runner.profile
+    assert profile() == 50
+    (path,) = tmp_path.rglob("*.json")
+    monkeypatch.setattr(
+        "vllm.envs.VLLM_ENABLE_ADAPTIVE_VERIFICATION_PROFILE_CACHE", False
+    )
+    assert profile() == 50
+    path.unlink()
+    assert profile() == 50
+    assert not path.exists()
+
+
+def test_stale_timing_triggers_recalibration_and_replacement(tmp_path, profile_runner):
+    profile = profile_runner.profile
+    assert profile() == 50
+    (path,) = tmp_path.rglob("*.json")
+    factors = json.loads(path.read_text())["factors"]
+    original = load_profile_cache(factors, str(tmp_path))
+    assert original is not None
+    draft, verify, _ = original
+    save_profile_cache(factors, (draft, verify, 0.0), str(tmp_path))
+
+    assert profile() == 52
+    assert load_profile_cache(factors, str(tmp_path)) == original
+    assert profile() == 2
