@@ -295,10 +295,6 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             else memoryview(b"")
         )
 
-    def lookup_for_commit(self, keys: Sequence[OffloadKey]) -> list[LookupResult]:
-        """Probe the CPU prefix through the first miss, inclusive."""
-        return self._lookup_chunks(keys, stop_on_miss=True)
-
     def prepare_write(
         self,
         keys: Collection[OffloadKey],
@@ -1215,7 +1211,9 @@ class TieringOffloadingManager(OffloadingManager):
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
         to_pin: list[OffloadKey] = []
-        for key, result, source_tier in self._locate_plan(list(wanted), req_context):
+        for key, result, source_tier in self._locate(
+            list(wanted), req_context, stop_on_miss=True
+        ):
             if result is LookupResult.HIT:
                 if key not in state.commit_pins:
                     to_pin.append(key)
@@ -1575,18 +1573,11 @@ class TieringOffloadingManager(OffloadingManager):
         return has_pending([next(unpinned)]) or has_pending(list(unpinned))
 
     def _lookup_primary(
-        self,
-        keys: Sequence[OffloadKey],
-        req_context: ReqContext,
-        *,
-        stop_on_miss: bool = False,
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
     ) -> list[LookupResult]:
         """Count queued promotions as pending before they take a primary slot."""
-        if stop_on_miss:
-            results = self.primary_tier.lookup_for_commit(keys)
-        else:
-            results = list(self.primary_tier.lookup(keys, req_context))
-            assert len(keys) == len(results)
+        results = list(self.primary_tier.lookup(keys, req_context))
+        assert len(keys) == len(results)
         if self._inflight_promotion_keys:
             for idx, result in enumerate(results):
                 if (
@@ -1601,22 +1592,6 @@ class TieringOffloadingManager(OffloadingManager):
         for state, plan_keys in self._plans_containing(keys):
             self._pin_readable(state, plan_keys)
 
-    def _locate_plan(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        results = self._lookup_primary(keys, req_context, stop_on_miss=True)
-        end = len(results)
-        prefix = keys if end == len(keys) else keys[:end]
-        yield from self._locate(prefix, req_context, primary_results=results)
-
-        # commit_hits stops consuming on failure. Grow the next batch only
-        # after every key in the previous one can be served.
-        size = 2
-        while end < len(keys):
-            yield from self._locate(keys[end : end + size], req_context)
-            end += size
-            size *= 2
-
     def _locate(
         self,
         keys: Sequence[OffloadKey],
@@ -1624,31 +1599,36 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
         *,
         promote: bool = True,
-        primary_results: list[LookupResult] | None = None,
+        stop_on_miss: bool = False,
     ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        """Recheck keys in order, updating supplied primary results in place."""
+        """Batch the primary lookup. Only commits can stop secondary probes early."""
         if not keys:
-            return ()
-        results = primary_results
-        if results is None:
-            results = self._lookup_primary(keys, req_context)
+            return zip((), (), ())
+        results = self._lookup_primary(keys, req_context)
         sources: list[int | None] = [None] * len(keys)
         if promote and not self._promotions_held and LookupResult.MISS in results:
-            unresolved = [
+            misses = (
                 idx for idx, result in enumerate(results) if result is LookupResult.MISS
-            ]
-            self._lookup_secondary(
-                keys,
-                req_context,
-                exclude_tier_idx,
-                unresolved,
-                results,
-                probe=lambda i, batch: self.secondary_tiers[i].lookup(
-                    batch, req_context
-                ),
-                hit_result=LookupResult.HIT_PENDING,
-                sources=sources,
             )
+
+            def probe(i: int, batch: Sequence[OffloadKey]) -> Sequence[LookupResult]:
+                return self.secondary_tiers[i].lookup(batch, req_context)
+
+            # A claim needs every result, but a failed commit releases the whole plan.
+            batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
+            for batch in batches:
+                self._lookup_secondary(
+                    keys,
+                    req_context,
+                    exclude_tier_idx,
+                    batch,
+                    results,
+                    probe=probe,
+                    hit_result=LookupResult.HIT_PENDING,
+                    sources=sources,
+                )
+                if stop_on_miss and sources[batch[0]] is None:
+                    break
         return zip(keys, results, sources, strict=True)
 
     def _flush_pending_promotions(

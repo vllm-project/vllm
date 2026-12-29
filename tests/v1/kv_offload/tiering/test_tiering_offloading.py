@@ -491,14 +491,9 @@ def recording_tiers(manager_lock, request):
             self.eviction_checks.append(key)
             return super().is_evictable(key)
 
-        def _lookup_chunks(self, keys, *, stop_on_miss):
-            # Record only the keys the CPU actually visits before it stops.
-            self.batches.append([])
-            return super()._lookup_chunks(keys, stop_on_miss=stop_on_miss)
-
-        def _get_hit_chunk(self, key):
-            self.batches[-1].append(key)
-            return super()._get_hit_chunk(key)
+        def lookup(self, keys, req_context, **kwargs):
+            self.batches.append(list(keys))
+            return super().lookup(keys, req_context, **kwargs)
 
     class RecordingTier(MetricsSecondaryTierManager):
         def __init__(self, name):
@@ -537,7 +532,8 @@ def test_commit_stops_at_unavailable_first_key(recording_tiers, answer):
     manager.on_new_request(_CTX)
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
-    assert primary.batches == first.batches == second.batches == peer.batches == [[a]]
+    assert primary.batches == [keys]
+    assert first.batches == second.batches == peer.batches == [[a]]
 
 
 def test_commit_continues_past_inflight_first_key(recording_tiers):
@@ -550,7 +546,7 @@ def test_commit_continues_past_inflight_first_key(recording_tiers):
     first.batches.clear()
 
     assert manager.commit_hits([a, b], [16, 32], _CTX) is None
-    assert primary.batches == [[a], [b]]
+    assert primary.batches == [[a, b]]
     assert first.batches == [[b]]
 
 
@@ -577,18 +573,16 @@ def test_recommit_batches_unpinned_resident_first_key(recording_tiers, second):
 
     plan = manager.commit_hits(keys, positions_for(keys), _CTX)
 
+    assert primary.batches == [keys]
     if second == "resident":
         assert plan is not None and plan.readable
-        assert primary.batches == [keys]
         assert not disk.batches
     elif second == "missing":
         assert plan is None
-        assert primary.batches == [[a, b]]
         assert disk.batches == [[b]]
     else:
         assert plan is not None and not plan.readable
         assert plan.sources[b] == CacheHitSource.DISK
-        assert primary.batches == [[a, b], [c]]
         assert disk.batches == [[b]]
 
 
@@ -607,30 +601,37 @@ def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
         b: first.cache_hit_source,
         c: CacheHitSource.DISK,
     }
-    assert primary.batches == first.batches == [[a], [b, c]]
+    assert primary.batches == [[a, b, c]]
+    assert first.batches == [[a], [b], [c]]
     assert second.batches == [[a], [c]]
     assert not peer.batches
 
 
-@pytest.mark.parametrize("recording_tiers", [10], indirect=True)
+@pytest.mark.parametrize("recording_tiers", [6], indirect=True)
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
-def test_commit_stops_after_unavailable_batch(recording_tiers, answer):
+def test_commit_stops_secondary_probes_at_first_unavailable_key(
+    recording_tiers, answer
+):
     manager, primary, first, second, peer = recording_tiers
-    keys = to_keys(range(10))
+    keys = to_keys(range(6))
     manager.on_new_request(_CTX)
-    assert primary.prepare_write(keys[:2], {}, _CTX)
-    primary.complete_write(keys[:2], {}, _CTX)
-    first.answers = dict.fromkeys(keys[2:], LookupResult.HIT)
-    first.answers[keys[5]] = answer
+    resident = keys[::2]
+    assert primary.prepare_write(resident, {}, _CTX)
+    primary.complete_write(resident, {}, _CTX)
+    first.answers = {
+        keys[1]: LookupResult.HIT,
+        keys[3]: answer,
+        keys[5]: LookupResult.HIT,
+    }
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
-    assert primary.batches == [keys[:3], keys[3:5], keys[5:9]]
-    assert first.batches == [keys[2:3], keys[3:5], keys[5:9]]
-    assert second.batches == peer.batches == [[keys[5]]]
+    assert primary.batches == [keys]
+    assert first.batches == [[keys[1]], [keys[3]]]
+    assert second.batches == peer.batches == [[keys[3]]]
 
 
 @pytest.mark.parametrize("recording_tiers", [130], indirect=True)
-def test_commit_grows_batches_after_secondary_hit(recording_tiers):
+def test_commit_probes_primary_once_for_secondary_hits(recording_tiers):
     manager, primary, first, _, _ = recording_tiers
     keys = to_keys(range(130))
     manager.on_new_request(_CTX)
@@ -640,8 +641,8 @@ def test_commit_grows_batches_after_secondary_hit(recording_tiers):
 
     assert plan is not None and not plan.readable
     assert list(plan.sources) == keys
-    assert primary.batches == first.batches
-    assert [len(batch) for batch in primary.batches] == [1, 2, 4, 8, 16, 32, 64, 3]
+    assert primary.batches == [keys]
+    assert first.batches == [[key] for key in keys]
 
 
 def test_commit_batches_residents_once(recording_tiers):
@@ -758,6 +759,7 @@ def test_recommit_stops_only_if_first_key_is_missing(recording_tiers, on_disk):
         disk.answers[keys[0]] = LookupResult.HIT
     plan = manager.commit_hits(keys, positions_for(keys), _CTX)
 
+    assert primary.batches == [keys]
     assert first.batches == disk.batches == [keys[:1]]
     if on_disk:
         assert plan is not None and not plan.readable
@@ -766,10 +768,8 @@ def test_recommit_stops_only_if_first_key_is_missing(recording_tiers, on_disk):
             keys[1]: CacheHitSource.HOST,
             keys[2]: CacheHitSource.HOST,
         }
-        assert primary.batches == [keys[:1], keys[1:]]
     else:
         assert plan is None
-        assert primary.batches == [keys[:1]]
 
 
 def test_commit_checks_eviction_only_for_unpinned_hits(recording_tiers):
