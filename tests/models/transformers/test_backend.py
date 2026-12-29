@@ -31,6 +31,7 @@ from transformers.utils.generic import is_flash_attention_requested
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
+    ParallelGroup,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
@@ -50,7 +51,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import base, causal, dsa
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -58,8 +59,10 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
+from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers import (
     AttentionFuser,
+    MLAFuser,
     MMEncoderAttentionFuser,
 )
 from vllm.model_executor.models.transformers.fusers.attention import (
@@ -82,6 +85,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
@@ -433,6 +437,90 @@ def test_mla(vllm_runner: type[VllmRunner], example_prompts: list[str]) -> None:
         outputs_test = model_test.generate_greedy_logprobs(*args)
 
     with vllm_runner(model, model_impl="auto") as model_ref:
+        outputs_ref = model_ref.generate_greedy_logprobs(*args)
+
+    check_logprobs_close(
+        outputs_0_lst=outputs_ref,
+        outputs_1_lst=outputs_test,
+        name_0="native",
+        name_1="transformers",
+    )
+
+
+@pytest.fixture(scope="module")
+def tiny_dsa_path(tmp_path_factory) -> str:
+    """A random GLM-MoE-DSA with GLM-5's attention geometry and `index_topk`, which the
+    SM120 sparse MLA kernel needs."""
+    from transformers import AutoTokenizer, GlmMoeDsaConfig
+    from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa
+
+    if not hasattr(modeling_glm_moe_dsa, "GlmMoeDsaIndexerSelector"):
+        pytest.skip("Transformers has no DSA indexer `selector`")
+
+    tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer")
+    config = GlmMoeDsaConfig(
+        vocab_size=tokenizer.vocab_size,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_hidden_layers=4,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        first_k_dense_replace=1,
+        q_lora_rank=256,
+        index_topk=2048,
+        # HF always interleaves the indexer RoPE, native only if GLM-5 says so
+        indexer_rope_interleave=True,
+        # Native only creates `e_score_correction_bias` for `noaux_tc`, like GLM-5
+        topk_method="noaux_tc",
+        scoring_func="sigmoid",
+        # The second layer reuses the first's top-k
+        indexer_types=["full", "shared", "full", "shared"],
+        pad_token_id=tokenizer.pad_token_id,
+        bos_token_id=tokenizer.bos_token_id,
+        eos_token_id=tokenizer.eos_token_id,
+    )
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    path = tmp_path_factory.mktemp("tiny_dsa")
+    model.save_pretrained(path)
+    tokenizer.save_pretrained(path)
+    return str(path)
+
+
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(90),
+    reason="Sparse MLA needs Hopper or newer",
+)
+def test_dsa(
+    vllm_runner: type[VllmRunner], example_prompts: list[str], tiny_dsa_path: str
+) -> None:
+    """The Transformers backend's DSA indexer selects the same keys as native."""
+    from vllm.model_executor.layers.attention import MLAAttention
+    from vllm.model_executor.models.transformers.dsa import TopkSelector
+
+    # About 8000 tokens, so the indexer keeps only one key in four
+    rotations = [example_prompts[i:] + example_prompts[:i] for i in range(4)]
+    prompts = [" ".join(rotation * 48) for rotation in rotations]
+    args = (prompts, 32, 5)
+    # Sparse MLA backends only support 64-token blocks
+    kwargs: dict[str, Any] = {
+        "max_model_len": 16384,
+        "enforce_eager": True,
+        "block_size": 64,
+    }
+
+    with vllm_runner(tiny_dsa_path, model_impl="transformers", **kwargs) as model_test:
+        assert model_test.llm.llm_engine.model_config.using_transformers_backend()
+
+        def count_sparse(model) -> tuple[int, int]:
+            mla = [m for m in model.modules() if isinstance(m, MLAAttention)]
+            return sum(m.use_sparse for m in mla), count_modules(model, TopkSelector)
+
+        assert model_test.apply_model(count_sparse) == [(4, 2)]
+        outputs_test = model_test.generate_greedy_logprobs(*args)
+
+    with vllm_runner(tiny_dsa_path, model_impl="auto", **kwargs) as model_ref:
         outputs_ref = model_ref.generate_greedy_logprobs(*args)
 
     check_logprobs_close(
@@ -1016,6 +1104,72 @@ def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_
     with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
         Base._create_attention_instances(model)
     assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
+
+    model.text_config = SimpleNamespace(index_topk=0)  # Implies `indexed_attention`
+    with pytest.raises(ValueError, match="Layer 0 uses `indexed_attention`"):
+        Base._create_attention_instances(model)
+
+
+def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm):
+    """Above `index_topk` tokens, `indexed_attention` layers and layers with an indexer
+    or a shared top-k are sparse. No top-k is returned, or Transformers would build a
+    quadratic mask."""
+    # Records the arguments
+    monkeypatch.setattr(base, "MLAAttention", SimpleNamespace)
+    # Layers without an indexer share a top-k (GLM-5.2) or are dense (Dots3 Note)
+    model = build_model("glm_moe_dsa", index_topk=64, index_topk_pattern="FSSS")
+    model.config.layer_types = ["full_attention"] * 3 + ["indexed_attention"]
+    model.config.indexer_types = ["full", "shared", "full", "full"]
+    prefixes = [f"layers.{i}.self_attn" for i in range(4)]
+    attn = model.layers[0].self_attn
+    attn_fuser = get_fuser(attn, AttentionFuser)
+    default_vllm_config.model_config = model_config = SimpleNamespace(
+        hf_text_config=model.config,
+        model_arch_config=[SimpleNamespace(head_size=16)] * 4,
+        get_num_attention_heads=lambda *_: 4,
+    )
+    default_vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
+    backend = SimpleNamespace(
+        text_config=model.config,
+        model_config=model_config,
+        vllm_config=default_vllm_config,
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
+        attention_fusers={i: (p, attn_fuser) for i, p in enumerate(prefixes)},
+        fusers={p: [get_fuser(model.get_submodule(p), MLAFuser)] for p in prefixes},
+        get_submodule=model.get_submodule,
+        _get_attn_cls=lambda: SimpleNamespace,
+        _pp_indices=lambda: (0, 4),
+    )
+
+    def is_sparse(max_model_len: int) -> list[bool]:
+        model_config.max_model_len = max_model_len
+        Base._create_attention_instances(backend)
+        return [hasattr(model.get_submodule(p).attn, "use_sparse") for p in prefixes]
+
+    assert is_sparse(64) == [False] * 4
+    assert "full attention" not in caplog_vllm.text
+
+    attn.indexer = nn.Module()
+    with pytest.raises(ValueError, match="no `selector`.*--max-model-len 64"):
+        is_sparse(65)
+
+    attn.indexer.selector = SimpleNamespace(
+        weights_proj=nn.Linear(4, 2), softmax_scale=1.0, n_heads=2
+    )
+    default_vllm_config.attention_config.indexer_kv_dtype = "mxfp4"
+    with pytest.raises(NotImplementedError, match="index keys in FP8"):
+        is_sparse(65)
+    default_vllm_config.attention_config.indexer_kv_dtype = "auto"
+    assert is_sparse(65) == [True, True, False, True]
+
+    monkeypatch.setattr(dsa, "per_token_group_quant_fp8", lambda x, *_, **k: (x, x))
+    selector = attn.get_submodule("indexer.selector")
+    assert selector.sparse_attn_indexer.k_cache.parallel_group is ParallelGroup.INDEXER
+    selector.sparse_attn_indexer.forward = lambda *_: torch.zeros(3, 64)
+    args = (torch.ones(1, 3, 2, 1), torch.ones(1, 3, 1), torch.ones(1, 3, 4), None)
+    assert selector(*args).shape == (1, 0, 64)
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)

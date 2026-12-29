@@ -63,6 +63,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
     adjust_block_scale_shard,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
@@ -93,6 +94,7 @@ from vllm.model_executor.models.transformers.utils import (
     init_on_device_without_buffers,
     log_replacement,
     maybe_disable_dynamic_rope_update,
+    module_fragments_pattern,
     named_state,
     replace_conv_class,
     replace_embedding_class,
@@ -269,6 +271,9 @@ class Base(
         self._create_hf_to_vllm_mapper()
         # Apply mapping to quantization config if needed
         self._maybe_apply_model_mapping()
+        # Transformers matches `modules_to_not_convert` by suffix, e.g. `mlp.fc1`
+        if isinstance(self.quant_config, Fp8Config):
+            self.quant_config.ignored_layers_match_mode = "suffix"
         # Remove layers not on this pipeline parallel rank
         self.start_layer, self.end_layer = self._pp_indices()
         self.pipeline_parallel()
@@ -777,10 +782,15 @@ class Base(
             qual_name = maybe_prefix(prefix, child_name)
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
+                quant_config = (
+                    None
+                    if keep_unquantized and keep_unquantized.search(qual_name)
+                    else self.quant_config
+                )
                 new_module = replace_linear_class(
                     child_module,
                     get_tp_style(tp_plan, qual_name),
-                    self.quant_config,
+                    quant_config,
                     prefix=qual_name,
                 )
             elif isinstance(child_module, (nn.Conv2d, nn.Conv3d)):
@@ -808,6 +818,8 @@ class Base(
                 setattr(module, child_name, new_module)
                 log_replacement(qual_name, child_module, new_module)
 
+        # Transformers quantizers leave the modules kept in fp32 unquantized
+        keep_unquantized = module_fragments_pattern(self.model, "_keep_in_fp32_modules")
         _recursive_replace(root, prefix=prefix)
 
         self.hf_to_vllm_mapper |= WeightsMapper(orig_to_new_stacked=orig_to_new_stacked)
@@ -836,11 +848,41 @@ class Base(
                 if qk_head_dim := qk_nope_head_dim + qk_rope_head_dim:
                     self.model_config.model_arch_config.head_size = qk_head_dim
 
+        # MLA with `index_topk` is DeepSeek Sparse Attention (DSA)
+        index_topk = getattr(text_config, "index_topk", None)
+        has_dsa = attn_cls is MLAAttention and index_topk is not None
+        # Up to `index_topk` tokens it is the same as dense MLA
+        use_sparse = has_dsa and self.model_config.max_model_len > index_topk
+        if use_sparse:
+            from vllm.model_executor.models.transformers.dsa import TopkSelector
+            from vllm.platforms import current_platform
+            from vllm.v1.attention.backends.mla.index_group import (
+                SparseMLAIndexGroupBuilder,
+                get_sparse_mla_index_group_max_rows,
+            )
+
+            # Written by each indexer and read by every sparse MLA layer after it
+            topk_indices_buffer = torch.empty(
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+                index_topk,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            index_group_builder = SparseMLAIndexGroupBuilder(
+                topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(self.vllm_config),
+            )
+
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
         layer_types = getattr(text_config, "layer_types", None)
+        indexer_types = getattr(text_config, "indexer_types", None)
+
+        # A config with `index_topk` but no `layer_types` has it in every layer
+        default_type = None if index_topk is None else "indexed_attention"
 
         start, end = self._pp_indices()
 
+        seen_indexer = False
         for i in range(start, end):
             if i not in self.attention_fusers:
                 layer = (
@@ -855,9 +897,14 @@ class Base(
             attn_prefix, attn_fuser = self.attention_fusers[i]
             attn_module = self.get_submodule(attn_prefix)
 
-            layer_type = layer_types[i] if layer_types else None
+            layer_type = layer_types[i] if layer_types else default_type
+            # Transformers reuses a shared top-k whatever the layer type is
+            if indexer_types and indexer_types[i] == "shared":
+                layer_type = "indexed_attention"
+            is_dsa = has_dsa and layer_type == "indexed_attention"
             # Any other type would silently run as full attention
-            if layer_type not in (None, "full_attention", "sliding_attention"):
+            supported = (None, "full_attention", "sliding_attention")
+            if layer_type not in supported and not is_dsa:
                 field = FULL_ATTENTION_UP_TO.get(layer_type)
                 max_len = getattr(text_config, field, 0) if field else 0
                 if self.model_config.max_model_len > max_len:
@@ -867,14 +914,15 @@ class Base(
                         if max_len
                         else ""
                     )
+                    no_mla = " without MLA" if layer_type == "indexed_attention" else ""
                     raise ValueError(
                         f"Layer {i} uses `{layer_type}`, which the Transformers "
-                        f"modeling backend does not support.{hint}"
+                        f"modeling backend does not support{no_mla}.{hint}"
                     )
                 logger.warning_once(
                     "The Transformers modeling backend runs `%s` layers as full "
                     "attention, which is the same up to %d tokens. `--max-model-len` "
-                    "can't be higher than that for this model.",
+                    "can't be higher than that.",
                     layer_type,
                     max_len,
                 )
@@ -917,6 +965,46 @@ class Base(
                     kv_lora_rank=dims.kv_lora_rank,
                     kv_b_proj=attn_module.get_submodule(mla_fuser.kv_b_proj_name),
                 )
+                # Transformers runs a layer's own indexer whatever its layer type is
+                if use_sparse and (is_dsa or mla_fuser.indexer_name is not None):
+                    hint = f"`--max-model-len {index_topk}` avoids this error."
+                    # Layers without an indexer reuse the previous indexer's top-k
+                    indexer = None
+                    if (indexer_name := mla_fuser.indexer_name) is not None:
+                        hf_indexer = attn_module.get_submodule(indexer_name)
+                        if not hasattr(hf_indexer, "selector"):
+                            raise ValueError(
+                                f"{type(hf_indexer).__name__} has no `selector` for "
+                                "vLLM to replace. It may need a newer version of "
+                                f"Transformers. {hint}"
+                            )
+                        hf_indexer.selector = TopkSelector(
+                            hf_indexer.selector,
+                            self.vllm_config,
+                            text_config,
+                            topk_indices_buffer,
+                            prefix=maybe_prefix(
+                                prefix, f"{attn_prefix}.{indexer_name}.selector"
+                            ),
+                        )
+                        logger.info_once(
+                            "Fused: %s.selector -> TopkSelector (DSA)", indexer_name
+                        )
+                        indexer = hf_indexer.selector.sparse_attn_indexer
+                        seen_indexer = True
+                    if not seen_indexer:
+                        raise ValueError(
+                            f"Layer {i} ({attn_prefix}) uses DeepSeek Sparse "
+                            "Attention, but `MLAFuser` found no indexer in it or "
+                            "before it on this pipeline rank to provide its top-k. "
+                            f"{hint}"
+                        )
+                    kwargs.update(
+                        use_sparse=True,
+                        indexer=indexer,
+                        topk_indices_buffer=topk_indices_buffer,
+                        index_group_builder=index_group_builder,
+                    )
             else:
                 kwargs.update(
                     head_size=head_size,
@@ -1020,10 +1108,9 @@ class Base(
         `self.model` is `prefix`."""
         if self.model_config.dtype not in (torch.float16, torch.bfloat16):
             return
-        fragments = getattr(self.model, "_keep_in_fp32_modules_strict", None)
-        if not fragments:
+        pattern = module_fragments_pattern(self.model, "_keep_in_fp32_modules_strict")
+        if pattern is None:
             return
-        pattern = re.compile("|".join(re.escape(f) for f in fragments))
         for name, tensor in named_state(module):
             name = maybe_prefix(prefix, name)
             if not hasattr(tensor, "weight_loader") and pattern.search(name):
