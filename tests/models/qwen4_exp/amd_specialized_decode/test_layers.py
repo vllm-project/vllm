@@ -632,7 +632,8 @@ def _ref_model_f64(
         if layer.ple is not None:
             layer.ple.kv_cache[0].copy_(snap[i][-1])
             qsl = md[layer.ple.prefix].query_start_loc
-            state = layer.ple(ref.bf(state).to(dev), input_ids, qsl, ngram_context)
+            hidden = ref.bf(state).to(dev, torch.bfloat16)  # exact: rounded already
+            state = layer.ple(hidden, input_ids, qsl, ngram_context)
             state = state.double().cpu()
         eps = layer.attn_hyper_connection.config.rms_norm_eps
         ahc = layer.attn_hyper_connection
