@@ -808,6 +808,92 @@ def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
     )
 
 
+@large_gpu_mark(min_gb=24)
+@pytest.mark.usefixtures("enable_pickle")
+def test_triton_replayssm_gdn_mtp_prefix_cache_boundary_reuse(vllm_runner):
+    """GDN MTP3 decode crossing a Mamba block boundary publishes a canonical
+    state via `gdn_replayssm_materialize` that a follow-up request reuses."""
+    boundary_outputs = {}
+    probe_history: list[int] | None = None
+    crossed_boundary: int | None = None
+    margin = 8
+    for use_replayssm in (True, False):
+        with vllm_runner(
+            GDN_MODEL,
+            max_model_len=8192,
+            enable_chunked_prefill=True,
+            mamba_backend="triton",
+            gdn_prefill_backend="triton",
+            mamba_ssm_cache_dtype="bfloat16",
+            enable_prefix_caching=use_replayssm,
+            prefix_cache_retention_interval=None,
+            disable_log_stats=False,
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            use_replayssm=use_replayssm,
+            replayssm_buffer_len=16,
+        ) as runner:
+            llm = runner.get_llm()
+            if use_replayssm:
+                assert llm.llm_engine.vllm_config.use_replayssm_trackers
+                (block_size,) = set(runner.collective_rpc(_stress_mamba_block_size))
+                (prompt_ids,) = _prompts_ending_before_block_boundary(
+                    runner, [PREFIX_CACHING_PROMPTS[0]], block_size, margin=margin
+                )
+                crossed_boundary = len(prompt_ids) + margin
+                assert crossed_boundary % block_size == 0
+                before_pub = _metric_counts(llm)
+                (pub,) = llm.generate(
+                    [{"prompt_token_ids": prompt_ids}],
+                    SamplingParams(temperature=0.0, max_tokens=24, ignore_eos=True),
+                    use_tqdm=False,
+                )
+                after_pub = _metric_counts(llm)
+                assert pub.finished and len(pub.outputs[0].token_ids) == 24
+                assert (
+                    after_pub["vllm:spec_decode_num_accepted_tokens"]
+                    > before_pub["vllm:spec_decode_num_accepted_tokens"]
+                )
+                # Extends 4 tokens past the newly materialized block boundary.
+                probe_history = prompt_ids + list(pub.outputs[0].token_ids[:12])
+            assert probe_history is not None and crossed_boundary is not None
+            before_probe = _metric_counts(llm)
+            (probe,) = llm.generate(
+                [{"prompt_token_ids": probe_history}],
+                SamplingParams(
+                    temperature=0.0,
+                    max_tokens=16,
+                    ignore_eos=True,
+                    logprobs=5,
+                ),
+                use_tqdm=False,
+            )
+            after_probe = _metric_counts(llm)
+            assert probe.finished and len(probe.outputs[0].token_ids) == 16
+            if use_replayssm:
+                assert probe.num_cached_tokens is not None
+                assert probe.num_cached_tokens >= crossed_boundary, (
+                    probe.num_cached_tokens,
+                    crossed_boundary,
+                )
+                assert (
+                    after_probe["vllm:prefix_cache_hits"]
+                    > before_probe["vllm:prefix_cache_hits"]
+                )
+            else:
+                assert probe.num_cached_tokens == 0
+            completion = probe.outputs[0]
+            boundary_outputs[use_replayssm] = [
+                (completion.token_ids, completion.text, completion.logprobs)
+            ]
+
+    check_logprobs_close(
+        outputs_0_lst=boundary_outputs[False],
+        outputs_1_lst=boundary_outputs[True],
+        name_0="baseline_gdn_mtp_uncached",
+        name_1="replayssm_gdn_mtp_cached_boundary",
+    )
+
+
 def _simple_cpu_offload_config(lazy_offload: bool) -> KVTransferConfig:
     return KVTransferConfig(
         kv_connector="SimpleCPUOffloadConnector",
