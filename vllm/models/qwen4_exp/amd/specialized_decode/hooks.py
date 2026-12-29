@@ -12,14 +12,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
     DecodeConfig,
     specialized_decode_config,
 )
 
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpModel
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
         SpecializedDecode,
         Step,
     )
@@ -39,7 +39,7 @@ class SpecializedDecodeMixin:
         self.specialized_decode = None
 
     def build_specialized_decode(self) -> None:
-        from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
             SpecializedDecode,
         )
 

@@ -8,13 +8,13 @@ and `FailStop`, which stops the engine once an in-kernel wait gave up."""
 import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import NAME
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
     FAILED,
     decode_records,
     describe_records,
 )
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import NAME
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
 FP4 = (torch.uint8, torch.float4_e2m1fn_x2)

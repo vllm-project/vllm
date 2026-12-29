@@ -1,11 +1,11 @@
 # Qwen4Exp specialized decode (`--monokernel`)
 
-Two implementations, chosen by `runtime.serves_wide`:
+Two implementations, chosen by `wide.runtime.serves_wide`:
 
 - **wide**: Qwen3.8-Flash-Next at TP1 (MI355X and MI350P); also built and
   tested for TP2, which `--monokernel` refuses at startup for now
-  (`runtime.SERVED_TPS`);
-- **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`).
+  (`wide.runtime.SERVED_TPS`);
+- **mono**: Qwen4-35B-A3B at TP1 (`runtime.py`).
 
 ## Qwen3.8-Flash-Next specialized decode (wide)
 
@@ -13,7 +13,7 @@ Two implementations, chosen by `runtime.serves_wide`:
 MI355X, and of 1 to 128 rows at TP1 on MI350P (the TP2 kernels, refused at
 startup for now, take 1 to 192 rows), of Qwen3.8-Flash-Next
 (`amd/Qwen3.8-Flash-Next-Quark-MXFP4`) as one persistent FlyDSL launch per
-decoder layer (`runtime/decode.py`, `wide/layer.py`):
+decoder layer (`wide/runtime/decode.py`, `wide/layer.py`):
 
 | layer | launches | phases |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ Steps above 192 rows (TP1: 64; MI350P: 128) run vLLM's forward; include graph ca
 up to `--max-num-seqs` to avoid uncaptured decode steps on that path.
 
 At TP1 a QSA layer's indexer and attention run vLLM's own, between `qsa_front`
-and `qsa_back` (`runtime/layers.py`, `_wide_qsa`): the wide kernels need one KV
+and `qsa_back` (`wide/runtime/layers.py`, `_wide_qsa`): the wide kernels need one KV
 head a rank and TP1 has two. `qsa_front`'s `index_qk_proj` units still run
 and their output goes unused, because vLLM's indexer projects its own. The TP
 exchange stays a round trip through the rank's own mailbox, to keep one kernel
@@ -93,7 +93,7 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
 ### Refusals
 
 Default-deny, in three stages, each reporting every reason in one error
-(`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 1, PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
+(`wide/runtime/__init__.py`, `wide/runtime/guards.py`): the config (TP other than 1, PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
 connectors, routed-expert capture, speculative decoding, sleep mode, CPU
 weight offload, weight updates, other GDN cache dtypes,
 an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
@@ -147,13 +147,13 @@ Every in-kernel wait (grid barrier, TP exchange line, split-K fold) gives up
 after 10 s: the CTA records it in the rank's health words (site, value seen
 and waited for, layer, launch kind and width, a grid barrier's stripes still
 behind, clock; `wide/abi.py`), raises the rank's flag on the output rank and
-sets FAILED, so the launch runs to its end. `runtime/guards.FailStop` reads
+sets FAILED, so the launch runs to its end. `wide/runtime/guards.FailStop` reads
 FAILED after every step and the ranks raise together every 16 steps; the
 error names the earliest records of the rank's CTAs.
 
 ### Code
 
-- `runtime/`: config refusals and widths (`__init__`), step routing
+- `wide/runtime/`: config refusals and widths (`__init__`), step routing
   (`routing`), model and cache refusals and `FailStop` (`guards`), the per-rank
   launch state and the layer launches (`layers`), the executor (`decode`), peer
   memory (`peer`, as the Kimi-K3 decode's).
@@ -164,7 +164,7 @@ error names the earliest records of the rank's CTAs.
   gated delta net (`gdn`), the MoE (`moe`), MXFP4 activations (`mx`), the TP
   exchange (`exchange`).
 
-For profiling, `runtime.layers.TRACE = True` (set in the worker before the
+For profiling, `wide.runtime.layers.TRACE = True` (set in the worker before the
 model is built, for example by a `--worker-extension-cls` module) builds
 every launch with per-phase clock stamps (`Launcher.trace`,
 `wide.layer.phase_names`).
@@ -214,10 +214,10 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
   [--quantization mxfp4 --quantization-config '{"linear":{"weight":null,"activation":null}}']
 ```
 
-A step serves at most 16 rows (`MAX_ROWS` in `runtime/mono.py`): 16 requests without MTP, 4 with
+A step serves at most 16 rows (`MAX_ROWS` in `runtime.py`): 16 requests without MTP, 4 with
 3 draft tokens. At 32 rows (8 requests under MTP3) the stock path measured faster.
 
-Unsupported deployments fail at startup and list every reason (`runtime.mono.unsupported`):
+Unsupported deployments fail at startup and list every reason (`runtime.unsupported`):
 
 - TP/PP/DP > 1, EP, sequence-parallel HC;
 - ReplaySSM;
@@ -230,7 +230,7 @@ Unsupported deployments fail at startup and list every reason (`runtime.mono.uns
 ### Layout
 
 ```text
-runtime/mono.py  refusals, weight views, launch plan, the planned step's forward
+runtime.py  refusals, weight views, launch plan, the planned step's forward
 mono/
   config.py  Qwen4-35B geometry, MonoBuild (the build key of a launch)
   layout.py  compile-time geometry, pointer-table slots, scratch mailbox layout

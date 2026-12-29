@@ -14,20 +14,12 @@ states at every KV cache bind (`decode.SpecializedDecode.bind_caches`)."""
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
-    MonoDecode,
-    MonoDraft,
-    build_specialized_decode,
-)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
 __all__ = [
     "NAME",
     "SERVED_TPS",
     "DecodeConfig",
-    "MonoDecode",
-    "MonoDraft",
-    "build_specialized_decode",
     "decode_widths",
     "piecewise_graphs_only",
     "serves_wide",
@@ -65,9 +57,8 @@ def decode_widths(vllm_config) -> tuple[int, ...]:
 
 
 def serves_wide(vllm_config) -> bool:
-    """`--monokernel` runs the wide kernels: TP2, or TP1 of Qwen3.8-Flash-Next."""
-    if vllm_config.parallel_config.tensor_parallel_size != 1:
-        return True
+    """`--monokernel` runs the wide kernels (Qwen3.8-Flash-Next), not the
+    Qwen4-35B ones (`specialized_decode.runtime`)."""
     text = vllm_config.model_config.hf_text_config
     return getattr(text, "hidden_size", None) == L.HIDDEN
 
@@ -78,9 +69,6 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     every reason."""
     if not vllm_config.kernel_config.monokernel:
         return None
-    # TP1 of other model shapes is served by the Qwen4-35B monokernel
-    # (`runtime.mono`), validated in `Qwen4ExpModel.__init__` via
-    # `build_specialized_decode`.
     if not serves_wide(vllm_config):
         return None
     reasons = unsupported(vllm_config)

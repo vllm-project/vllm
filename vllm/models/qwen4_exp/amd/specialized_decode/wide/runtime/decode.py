@@ -36,19 +36,21 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import NAME, DecodeConfig
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import NAME, DecodeConfig
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
     FailStop,
     cache_reasons,
     model_reasons,
 )
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.layers import (
     Launcher,
     qsa_core,
 )
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.routing import step_reason
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.routing import (
+    step_reason,
+)
 
 logger = init_logger(__name__)
 
@@ -63,7 +65,7 @@ class Step(NamedTuple):
 def agree(reasons: list[str], group, what: str) -> None:
     """Raises on every TP rank if any rank has `reasons`: a rank that refused
     alone would leave the others spinning in-kernel."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import tp_agree
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import tp_agree
 
     if not tp_agree(not reasons, group):
         why = "; ".join(reasons) if reasons else "another TP rank refused"

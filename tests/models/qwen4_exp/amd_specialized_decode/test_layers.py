@@ -482,7 +482,7 @@ def _dequant_linear(linear) -> torch.Tensor:
     """Dequantize an online-MXFP4 linear layer's weight to float64."""
     w = linear.weight.data
     ws = linear.weight_scale.data
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
         mxfp4_shuffled,
     )
 
@@ -572,7 +572,7 @@ def _ref_model_f64(
     emulates MXFP4 MoE activation quantization and bf16 rounding points)."""
     import torch.distributed as dist
 
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
         experts_rip,
         router_gate,
     )
@@ -857,10 +857,10 @@ def _worker(rank: int, port: int, tp: int, late: bool = False) -> None:
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
         SpecializedDecode,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         reset_workspace_manager,
@@ -871,7 +871,7 @@ def _worker(rank: int, port: int, tp: int, late: bool = False) -> None:
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
     # `--monokernel` refuses TP2 at startup; the TP2 test runs the TP2 kernels.
-    from vllm.models.qwen4_exp.amd.specialized_decode import runtime
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import runtime
 
     runtime.SERVED_TPS = L.TPS
     torch.accelerator.set_device_index(rank)

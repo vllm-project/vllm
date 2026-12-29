@@ -69,7 +69,7 @@ CODECS = ["bf16", "int4"]
 
 
 def _tp2_skip():
-    """TP2 needs the full 256-CU grid (`runtime.platform_reasons`)."""
+    """TP2 needs the full 256-CU grid (`wide.runtime.platform_reasons`)."""
     if not _on_gfx950():
         return []
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
@@ -115,10 +115,10 @@ class Harness:
     def __init__(self):
         from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
 
-        from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import (
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import (
             _DeviceBytes,
         )
-        from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid
         from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 
         self.dev = torch.device("cuda")
@@ -609,7 +609,7 @@ def mailboxes():
     """Two ranks' mailboxes (uncached, as the peer-mapped ones) on one GPU."""
     from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
 
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import (
         _DeviceBytes,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
@@ -1929,9 +1929,9 @@ def test_decode_widths_take_every_capture_size():
     and a build of any width in that range is valid; a TP the kernels are not
     built for has none."""
     from vllm.config import CompilationConfig, VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode_widths
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import decode_widths
 
     widths = (1, 2, 3, 4, 8, 12, 16, 24, 32, 64, 128, 129, 136, 160, 184, 192)
     config = VllmConfig()
@@ -1959,10 +1959,10 @@ def test_unsupported_tp_is_refused_with_every_reason():
     from types import SimpleNamespace
 
     from vllm.config import VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
         specialized_decode_config,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
     config = VllmConfig()
     config.kernel_config.monokernel = True
@@ -1988,11 +1988,11 @@ def test_tp2_is_refused():
     from types import SimpleNamespace
 
     from vllm.config import CompilationConfig, VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
         SERVED_TPS,
         specialized_decode_config,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
     assert 2 in L.TPS and SERVED_TPS == (1,)
     config = VllmConfig()
@@ -2153,7 +2153,7 @@ def test_allreduce_codec_follows_quickreduce(
     """The TP exchange quantizes to INT4 only when QuickReduce is set to INT4
     and the bf16 payload exceeds QuickReduce's TP2 byte thresholds; at TP1
     nothing is reduced, so it is exact whatever the setting."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.layers import (
         allreduce_codec,
     )
 
@@ -2168,8 +2168,8 @@ def test_unsupported_rejects_batch_invariant(monkeypatch):
     from types import SimpleNamespace
 
     from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
     from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import unsupported
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
@@ -2220,8 +2220,8 @@ def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
     from types import SimpleNamespace
 
     from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
     from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import unsupported
 
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
@@ -2264,27 +2264,22 @@ def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
     assert not any("prefix caching" in r for r in reasons), reasons
 
 
-@pytest.mark.parametrize(
-    "tp, hidden, wide",
-    [(1, 2560, True), (1, 2048, False), (1, None, False), (2, 2560, True)],
-)
-def test_serves_wide_dispatch(tp, hidden, wide):
-    """`--monokernel` takes the wide kernels at TP != 1 and for TP1 of
-    Qwen3.8-Flash-Next (hidden 2560); TP1 of other shapes (Qwen4-35B, hidden
-    2048) goes to the Qwen4-35B monokernel, so the wide config is None there,
-    not a refusal."""
+@pytest.mark.parametrize("hidden, wide", [(2560, True), (2048, False)])
+def test_serves_wide_dispatch(hidden, wide):
+    """Fails if `--monokernel` sends Qwen4-35B (hidden 2048) to the wide kernels,
+    or Qwen3.8-Flash-Next (hidden 2560) to the Qwen4-35B ones."""
     from types import SimpleNamespace
 
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
         serves_wide,
         specialized_decode_config,
     )
 
-    text = SimpleNamespace() if hidden is None else SimpleNamespace(hidden_size=hidden)
     cfg = SimpleNamespace(
         kernel_config=SimpleNamespace(monokernel=True),
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        model_config=SimpleNamespace(hf_text_config=text),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(hidden_size=hidden)
+        ),
     )
     assert serves_wide(cfg) is wide
     if not wide:
@@ -2306,8 +2301,8 @@ def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
     from types import SimpleNamespace
 
     from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
     from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import unsupported
 
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")

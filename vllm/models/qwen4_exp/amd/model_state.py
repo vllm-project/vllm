@@ -16,7 +16,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
 if TYPE_CHECKING:
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
         SpecializedDecode,
     )
 

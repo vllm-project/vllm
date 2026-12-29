@@ -19,12 +19,6 @@ import torch
 from vllm import envs
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
-    experts_rip,
-    gdn_states,
-    mxfp4_shuffled,
-    router_gate,
-)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention, indexer
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
@@ -36,6 +30,12 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
     FOLD_BASE,
     SLOT_WORDS,
     sync_words,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
+    experts_rip,
+    gdn_states,
+    mxfp4_shuffled,
+    router_gate,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
@@ -94,7 +94,9 @@ class Launcher:
     """Per-rank launch state and the launches of every layer of a step."""
 
     def __init__(self, model, widths, tp: int, rank: int, group, dev):
-        from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import PeerBuffer
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import (
+            PeerBuffer,
+        )
 
         self.model, self.widths, self.tp, self.rank = model, widths, tp, rank
         self.shard = L.shard(tp)

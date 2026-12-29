@@ -9,7 +9,7 @@ end), then a record a CTA of the first wait it gave up on (`RECORD_FIELDS`;
 
 The output rank's flags: one int32 word a TP rank in the first PEER_HEAD bytes
 of rank 0's peer buffer. A rank whose wait gives up raises its word there and
-drains the store before it sets FAILED. `runtime.guards.FailStop` reads
+drains the store before it sets FAILED. `wide.runtime.guards.FailStop` reads
 them after every step.
 """
 
