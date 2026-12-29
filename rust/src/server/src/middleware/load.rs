@@ -45,10 +45,7 @@ pub async fn track_server_load(
     req: Request,
     next: Next,
 ) -> Response {
-    let handler = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or_else(|| "none", |path| path.as_str());
+    let handler = req.extensions().get::<MatchedPath>().map_or("none", |path| path.as_str());
 
     if !TRACKED_HANDLERS.contains(&handler) {
         return next.run(req).await;

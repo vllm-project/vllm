@@ -4,17 +4,17 @@
 //! CPython spelling of the floats a chat template prints, directly or through
 //! `tojson`.
 //!
-//! A deliberate exception to not emulating Python's floats in prompts: models
-//! mostly write a tool-call argument as `1e-05`, and printing it as `0.00001`
-//! in the next turn's history loses the prefix cache from there on. The hooks
-//! see only values, so other floats a template prints, such as those in a tool
-//! schema, are spelled the same way.
+//! See [`crate::renderer::python_json`] for why. The hooks see only values, so
+//! other floats a template prints, such as those in a tool schema, are spelled
+//! the same way.
 
 use std::fmt;
 
 use minijinja::value::ValueKind;
 use minijinja::{Error, Output, State, Value, escape_formatter};
 use serde_json::Number;
+
+use crate::renderer::python_json::float_text;
 
 /// Formatter for `{{ value }}`.
 pub(super) fn format_value(
@@ -33,31 +33,6 @@ pub(super) fn string(state: &State, value: &Value) -> Result<Value, Error> {
     // Also charges the template's fuel for the text of a container.
     let text = minijinja::filters::string(state, value)?;
     Ok(python_text(value).map_or(text, Value::from))
-}
-
-/// Python's `str` of a float, which `json.dumps` also writes.
-///
-/// `serde_json` picks the same digits as Python. Rust's own formatting, and
-/// with it MiniJinja's `'%s' | format`, does not when two shortest spellings
-/// are equally close: `1.0000076293945312` becomes `1.0000076293945313`.
-pub(super) fn float_text(number: &Number) -> String {
-    let text = number.to_string();
-    // Python pads the exponent to two digits and always signs it.
-    if let Some((mantissa, exponent)) = text.split_once('e') {
-        let (sign, digits) = match exponent.strip_prefix('-') {
-            Some(digits) => ('-', digits),
-            None => ('+', exponent.trim_start_matches('+')),
-        };
-        return format!("{mantissa}e{sign}{digits:0>2}");
-    }
-    // Python switches to an exponent below 1e-4, `serde_json` below 1e-5.
-    let (sign, digits) = text.strip_prefix('-').map_or(("", &*text), |digits| ("-", digits));
-    if let Some(digits) = digits.strip_prefix("0.0000") {
-        let (first, rest) = digits.split_at(1);
-        let point = if rest.is_empty() { "" } else { "." };
-        return format!("{sign}{first}{point}{rest}e-05");
-    }
-    text
 }
 
 /// The text of a value that is or contains a float.
