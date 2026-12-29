@@ -395,8 +395,7 @@ fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResul
 
 /// Trim a single leading and trailing newline from a parameter value.
 fn trim_one_wrapping_newline(value: &str) -> &str {
-    let value = value.strip_prefix('\n').unwrap_or(value);
-    value.strip_suffix('\n').unwrap_or(value)
+    value.trim_prefix('\n').trim_suffix('\n')
 }
 
 #[cfg(test)]

@@ -239,7 +239,7 @@ mod tests {
                 .flatten()
                 .copied()
                 .collect();
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            Ok(String::from_utf8_lossy_owned(bytes))
         }
 
         fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
