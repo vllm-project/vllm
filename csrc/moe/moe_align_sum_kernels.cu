@@ -1,5 +1,5 @@
 #include <array>
-#include <cub/cub.cuh>
+#include <cstring>
 
 #include <cuda_runtime.h>
 #include <torch/csrc/stable/macros.h>
@@ -10,6 +10,7 @@
 
 #include "core/cuda_compat.h"
 #include "core/utils.hpp"
+#include "cub_helpers.h"
 #include "dispatch_utils.h"
 #include "quantization/vectorization.cuh"
 #include "torch_utils.h"
@@ -365,20 +366,100 @@ __device__ void _count_and_sort_expert_tokens(
   }
 }
 
+__device__ __forceinline__ void fill_sorted_token_ids(int32_t* ids, size_t size,
+                                                      int32_t sentinel) {
+  const size_t tid = threadIdx.x;
+  const size_t head =
+      (4 - reinterpret_cast<uintptr_t>(ids) / sizeof(int32_t) % 4) % 4;
+  if (tid < head && tid < size) ids[tid] = sentinel;
+  if (size <= head) return;
+
+  const size_t end = size - (size - head) % 4;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  static_assert(sizeof(int4) == 4 * sizeof(int32_t) && alignof(int4) == 16);
+  const int4 value = make_int4(sentinel, sentinel, sentinel, sentinel);
+  int4* vec_ids = reinterpret_cast<int4*>(ids + head);
+  const size_t vec_count = (end - head) / 4;
+  for (size_t i = tid; i < vec_count; i += blockDim.x) {
+    vec_ids[i] = value;
+  }
+#else
+  const int32_t value[4] = {sentinel, sentinel, sentinel, sentinel};
+  for (size_t i = head + 4 * tid; i < end; i += 4 * blockDim.x) {
+    memcpy(ids + i, &value, sizeof(value));
+  }
+#endif
+  if (end + tid < size) ids[end + tid] = sentinel;
+}
+
 template <typename scalar_t>
-__global__ void moe_align_block_size_kernel(
-    const scalar_t* __restrict__ topk_ids,
-    int32_t* __restrict__ sorted_token_ids, int32_t* __restrict__ expert_ids,
-    int32_t* __restrict__ total_tokens_post_pad,
-    int32_t* __restrict__ expert_map, int32_t num_experts,
-    int32_t padded_num_experts, int32_t experts_per_warp, int32_t block_size,
-    size_t numel, int32_t* __restrict__ cumsum, int32_t max_num_tokens_padded,
-    int32_t topk_num, bool has_expert_map) {
-  _moe_align_block_size(
-      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, expert_map,
-      num_experts, padded_num_experts, experts_per_warp, block_size, numel,
-      cumsum, max_num_tokens_padded, CEILDIV(max_num_tokens_padded, block_size),
-      0, -1, topk_num, nullptr, has_expert_map);
+__global__ void __launch_bounds__(1024)
+    moe_align_block_size_kernel(const scalar_t* __restrict__ topk_ids,
+                                int32_t* __restrict__ sorted_token_ids,
+                                int32_t* __restrict__ expert_ids,
+                                int32_t* __restrict__ total_tokens_post_pad,
+                                int32_t* __restrict__ expert_map,
+                                int32_t num_experts, int32_t block_size,
+                                size_t numel, int32_t* __restrict__ cumsum,
+                                int32_t max_num_tokens_padded, int32_t topk_num,
+                                bool has_expert_map, int32_t* scatter_idx) {
+  const bool single_cta = cumsum == nullptr;
+  if (single_cta || blockIdx.x == 1) {
+    fill_sorted_token_ids(sorted_token_ids, max_num_tokens_padded, numel);
+    if (!single_cta) return;
+  }
+
+  // Counts, scan scratch and scatter cursors have disjoint lifetimes.
+  using BlockScan = cub::BlockScan<int32_t, 1024>;
+  __shared__ union {
+    int32_t write_pos[1024];
+    typename BlockScan::TempStorage scan;
+  } storage;
+  static_assert(sizeof(storage) <= 8192);
+  const int tid = threadIdx.x;
+  // Larger fallback histograms can use the output offsets in place.
+  int32_t* counts = num_experts <= 1024 ? storage.write_pos : cumsum;
+  for (int e = tid; e < num_experts; e += blockDim.x) counts[e] = 0;
+  __syncthreads();
+
+  for (size_t i = tid; i < numel; i += blockDim.x) {
+    int e = get_local_expert_id(i, topk_ids, expert_map, num_experts,
+                                has_expert_map);
+    if (e != -1) atomicAdd(&counts[e], 1);
+  }
+  __syncthreads();
+
+  int total = 0;
+  for (int base = 0; base < num_experts; base += blockDim.x) {
+    const int e = base + tid;
+    const int padded =
+        e < num_experts ? CEILDIV(counts[e], block_size) * block_size : 0;
+    __syncthreads();
+    int offset, tile_total;
+    BlockScan(storage.scan).ExclusiveSum(padded, offset, tile_total);
+    __syncthreads();
+    offset += total;
+    total += tile_total;
+    if (e < num_experts) {
+      (single_cta ? storage.write_pos : cumsum)[e] = offset;
+      for (int i = offset; i < offset + padded; i += block_size) {
+        expert_ids[i / block_size] = e;
+      }
+    }
+  }
+
+  if (tid == 0) *total_tokens_post_pad = total;
+  const int max_blocks = CEILDIV(max_num_tokens_padded, block_size);
+  for (int b = total / block_size + tid; b < max_blocks; b += blockDim.x) {
+    expert_ids[b] = -1;
+  }
+  if (single_cta) {
+    __syncthreads();
+    _count_and_sort_expert_tokens(topk_ids, sorted_token_ids, storage.write_pos,
+                                  expert_map, numel, num_experts,
+                                  max_num_tokens_padded, nullptr, 0, topk_num,
+                                  has_expert_map, scatter_idx);
+  }
 }
 
 template <typename scalar_t>
@@ -654,29 +735,19 @@ void moe_align_block_size(torch::stable::Tensor topk_ids, int64_t num_experts,
     scatter_ptr = reinterpret_cast<int32_t*>(scatter_idx->mutable_data_ptr());
   }
 
-  int64_t padded_num_experts =
-      ((num_experts + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-  int experts_per_warp = WARP_SIZE;
-  int threads = 1024;
-  threads = ((threads + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-
-  // BlockScan uses 1024 threads and assigns one thread per expert.
-  STD_TORCH_CHECK(padded_num_experts < 1024,
-                  "padded_num_experts must be less than 1024");
-  bool has_expert_map = maybe_expert_map.has_value();
-  torch::stable::Tensor expert_map;
-  if (has_expert_map) {
-    expert_map = maybe_expert_map.value();
-  } else {
-    expert_map = torch::stable::new_empty(topk_ids, {0},
-                                          torch::headeronly::ScalarType::Int);
-  }
-
+  const bool has_expert_map = maybe_expert_map.has_value();
   VLLM_STABLE_DISPATCH_INTEGRAL_AND_UNSIGNED_TYPES(
       topk_ids.scalar_type(), "moe_align_block_size_kernel", [&] {
-        // calc needed amount of shared mem for `cumsum` tensors
         bool small_batch_expert_mode =
             (topk_ids.numel() < 1024) && (num_experts <= 64);
+
+        torch::stable::Tensor expert_map;
+        if (has_expert_map) {
+          expert_map = maybe_expert_map.value();
+        } else if (small_batch_expert_mode) {
+          expert_map = torch::stable::new_empty(
+              topk_ids, {0}, torch::headeronly::ScalarType::Int);
+        }
 
         if (small_batch_expert_mode) {
           const int32_t threads = max((int32_t)num_experts, WARP_SIZE);
@@ -702,45 +773,48 @@ void moe_align_block_size(torch::stable::Tensor topk_ids, int64_t num_experts,
               sorted_token_ids.size(0), topk_ids.size(1), has_expert_map,
               scatter_ptr);
         } else {
-          torch::stable::Tensor cumsum_buffer = torch::stable::new_empty(
-              topk_ids, {num_experts + 1}, torch::headeronly::ScalarType::Int);
+          auto* expert_map_ptr =
+              has_expert_map
+                  ? reinterpret_cast<int32_t*>(expert_map.mutable_data_ptr())
+                  : nullptr;
+          const bool single_cta =
+              num_experts > 0 && num_experts < 1024 && topk_ids.numel() <= 512;
+          torch::stable::Tensor cumsum_buffer;
+          int32_t* cumsum = nullptr;
+          if (!single_cta) {
+            cumsum_buffer =
+                torch::stable::new_empty(topk_ids, {num_experts + 1},
+                                         torch::headeronly::ScalarType::Int);
+            cumsum =
+                reinterpret_cast<int32_t*>(cumsum_buffer.mutable_data_ptr());
+          }
+
+          auto* ids =
+              reinterpret_cast<const scalar_t*>(topk_ids.const_data_ptr());
+          auto* sorted_ids =
+              reinterpret_cast<int32_t*>(sorted_token_ids.mutable_data_ptr());
           auto align_kernel = vllm::moe::moe_align_block_size_kernel<scalar_t>;
-
-          size_t num_warps = CEILDIV(padded_num_experts, experts_per_warp);
-          size_t shared_mem_size =
-              num_warps * experts_per_warp * sizeof(int32_t);
-
-          // launch two threadblocks
-          // blockIdx.x == 0: counting experts and aligning
-          // blockIdx.x == 1: filling sorted_token_ids
-          align_kernel<<<2, threads, shared_mem_size, stream>>>(
-              reinterpret_cast<const scalar_t*>(topk_ids.const_data_ptr()),
-              reinterpret_cast<int32_t*>(sorted_token_ids.mutable_data_ptr()),
+          align_kernel<<<single_cta ? 1 : 2, 1024, 0, stream>>>(
+              ids, sorted_ids,
               reinterpret_cast<int32_t*>(experts_ids.mutable_data_ptr()),
               reinterpret_cast<int32_t*>(
                   num_tokens_post_pad.mutable_data_ptr()),
-              reinterpret_cast<int32_t*>(expert_map.mutable_data_ptr()),
-              num_experts, padded_num_experts, experts_per_warp, block_size,
-              topk_ids.numel(),
-              reinterpret_cast<int32_t*>(cumsum_buffer.mutable_data_ptr()),
-              sorted_token_ids.size(0), topk_ids.size(1), has_expert_map);
+              expert_map_ptr, num_experts, block_size, topk_ids.numel(), cumsum,
+              sorted_token_ids.size(0), topk_ids.size(1), has_expert_map,
+              scatter_ptr);
 
-          const int block_threads = std::min(256, (int)threads);
-          const int num_blocks =
-              (topk_ids.numel() + block_threads - 1) / block_threads;
-          const int max_blocks = 65535;
-          const int actual_blocks = std::min(num_blocks, max_blocks);
-          dim3 gridDims(1, actual_blocks);
-
-          auto sort_kernel =
-              vllm::moe::count_and_sort_expert_tokens_kernel<scalar_t>;
-          sort_kernel<<<gridDims, block_threads, 0, stream>>>(
-              reinterpret_cast<const scalar_t*>(topk_ids.const_data_ptr()),
-              reinterpret_cast<int32_t*>(sorted_token_ids.mutable_data_ptr()),
-              reinterpret_cast<int32_t*>(cumsum_buffer.mutable_data_ptr()),
-              reinterpret_cast<int32_t*>(expert_map.mutable_data_ptr()),
-              topk_ids.numel(), num_experts, sorted_token_ids.size(0),
-              topk_ids.size(1), has_expert_map, scatter_ptr);
+          if (single_cta) return;
+          constexpr int block_threads = 256;
+          const int actual_blocks = std::min<int64_t>(
+              CEILDIV(topk_ids.numel(), block_threads), 65535);
+          if (actual_blocks > 0) {
+            auto sort_kernel =
+                vllm::moe::count_and_sort_expert_tokens_kernel<scalar_t>;
+            sort_kernel<<<dim3(1, actual_blocks), block_threads, 0, stream>>>(
+                ids, sorted_ids, cumsum, expert_map_ptr, topk_ids.numel(),
+                num_experts, sorted_token_ids.size(0), topk_ids.size(1),
+                has_expert_map, scatter_ptr);
+          }
         }
       });
 }
