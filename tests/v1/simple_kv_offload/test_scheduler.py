@@ -1493,47 +1493,6 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks(fillers)
 
 
-def test_lazy_load_stores_blocks_it_evicts() -> None:
-    """Lazy: a load can evict more blocks than the end-of-step scan covers."""
-    fix = make_scheduler(num_cpu_blocks=64, num_gpu_blocks=32, lazy=True)
-    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
-    cpu_pool = sched.cpu_block_pool
-    num_load = 2 * sched._target_free
-    loaded, gpu_only = (make_request(num_blocks=num_load) for _ in range(2))
-    for pool, request in ((cpu_pool, loaded), (gpu_pool, gpu_only)):
-        pool.free_blocks(_allocate_gpu_blocks(pool, request, num_load))
-    fillers = _flush_old_blocks_to_lru_head(
-        gpu_pool, gpu_pool.get_num_free_blocks() - num_load
-    )
-
-    num_tokens, _ = sched.get_num_new_matched_tokens(loaded, 0)
-    assert num_tokens == num_load * BLOCK_SIZE
-    meta = sched.build_connector_meta(make_scheduler_output({}))
-    simulate_store_completion(sched, meta.store_event)
-    load_blocks = gpu_pool.get_new_blocks(num_load)
-    assert all(cpu_pool.get_cached_block(h, [0]) for h in gpu_only.block_hashes)
-    assert not sched._store_event_to_reqs
-    gpu_pool.free_blocks(fillers + load_blocks)
-
-
-def test_lazy_stores_do_not_block_a_load_forever() -> None:
-    """Lazy: stores for a waiting load must not evict each other's CPU copies."""
-    fix = make_scheduler(num_cpu_blocks=48, num_gpu_blocks=33, lazy=True)
-    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
-    loaded, gpu_only = make_request(num_blocks=24), make_request(num_blocks=32)
-    for pool, request in ((sched.cpu_block_pool, loaded), (gpu_pool, gpu_only)):
-        num_blocks = len(request.block_hashes)
-        pool.free_blocks(_allocate_gpu_blocks(pool, request, num_blocks))
-
-    for _ in range(4):
-        assert sched.get_num_new_matched_tokens(loaded, 0) == (24 * BLOCK_SIZE, True)
-        if gpu_pool.get_num_free_blocks() >= 24:
-            return
-        meta = sched.build_connector_meta(make_scheduler_output({}))
-        simulate_store_completion(sched, meta.store_event)
-    pytest.fail("the load never got its GPU blocks")
-
-
 def test_lazy_store_after_snapshot_cache_drains() -> None:
     """An old long prompt must not cause a scan to pin every short prompt."""
     config = _make_kv_cache_config(96, num_groups=2)

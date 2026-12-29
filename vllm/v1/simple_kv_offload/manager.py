@@ -250,7 +250,6 @@ class SimpleCPUOffloadScheduler:
 
         # Store metadata
         self._lazy_mode = lazy_offload
-        self._num_free_at_last_scan: int | None = None
         if self._lazy_mode:
             self._target_free = self._estimate_lazy_target_blocks(
                 kv_cache_config,
@@ -409,16 +408,6 @@ class SimpleCPUOffloadScheduler:
                 hit_length,
                 num_computed_tokens,
             )
-            if self._lazy_mode and self.vllm_config.cache_config.enable_snapshot_cache:
-                # The load takes its GPU blocks before the end-of-step scan.
-                gpu_ids, cpu_ids, *_ = self._prepare_lazy_store_specs(
-                    None, num_load_blocks=len(pin_blocks)
-                )
-                stores = self._pending_finished_stores.setdefault(
-                    request.request_id, TransferMeta([], [])
-                )
-                stores.gpu_block_ids += gpu_ids
-                stores.cpu_block_ids += cpu_ids
             return hit_length, True
         return 0, False
 
@@ -564,7 +553,7 @@ class SimpleCPUOffloadScheduler:
             self._store_event_to_blocks[store_event] = TransferMeta(
                 store_gpu, store_cpu, store_meta
             )
-            if store_req_ids and not self._lazy_mode:  # Track req->blocks mapping
+            if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
                 for req_id in store_req_ids:
                     store_state = self._reqs_to_store.get(req_id)
@@ -615,12 +604,12 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Prepare store specs for the store event."""
         if self._lazy_mode:
-            return self._prepare_lazy_store_specs(scheduler_output)
+            return self._prepare_lazy_store_specs()
         else:
             return self._prepare_eager_store_specs(scheduler_output)
 
     def _prepare_lazy_store_specs(
-        self, scheduler_output: SchedulerOutput | None, num_load_blocks: int = 0
+        self,
     ) -> tuple[
         list[int],
         list[int],
@@ -639,35 +628,15 @@ class SimpleCPUOffloadScheduler:
 
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
-        if not num_cpu_free:
-            self._num_free_at_last_scan = None
-            return [], [], [], None
-
         target = self._target_free
         snapshots = self.vllm_config.cache_config.enable_snapshot_cache
         if snapshots:
             # Steps draining transfers during reset must not pin more blocks.
             if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
                 return [], [], [], None
-
-            num_gpu_free = kv_cache_manager.get_num_free_blocks()
-            if scheduler_output is None:
-                # Look further, since blocks being copied can't be reused yet.
-                target += 4 * num_load_blocks
-            elif (
-                scheduler_output.scheduled_new_reqs
-                or scheduler_output.finished_req_ids
-                or self._reqs_to_load
-            ):
-                # A single eviction can release a full attention prefix.
-                max_tokens = kv_cache_manager.max_snapshot_tokens
-                target = max(target, cdiv(max_tokens, self.fa_block_size))
-            elif self._num_free_at_last_scan == num_gpu_free and not any(
-                scheduler_output.scheduled_cached_reqs.new_block_ids
-            ):
-                return [], [], [], None
-            # The CPU must fit every copy, or a load could wait on stores forever.
-            target = min(target, num_cpu_free)
+            # A single eviction can release a full attention prefix.
+            max_tokens = kv_cache_manager.max_snapshot_tokens
+            target = max(target, cdiv(max_tokens, self.fa_block_size))
 
         gpu_ids: list[int] = []
 
@@ -684,11 +653,6 @@ class SimpleCPUOffloadScheduler:
                 gpu_ids.append(info.block_id)
             elif snapshots:
                 cpu_pool.free_block_queue.move_to_end(cached)
-
-        if snapshots:
-            # A transfer can change the eviction order when it completes.
-            pending = gpu_ids or self._store_event_to_blocks or self._reqs_to_load
-            self._num_free_at_last_scan = None if pending else num_gpu_free
 
         # Batch-allocate CPU blocks.
         if gpu_ids:
@@ -1523,7 +1487,6 @@ class SimpleCPUOffloadScheduler:
         the transfer finished, then release refs without caching abandoned
         store results.
         """
-        self._num_free_at_last_scan = None
         for pending in self._pending_cpu_hits.values():
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
