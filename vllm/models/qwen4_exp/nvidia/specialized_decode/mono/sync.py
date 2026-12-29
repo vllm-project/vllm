@@ -104,6 +104,49 @@ def ld_global_v4(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, ...]:
 
 
 @dsl_user_op
+def ld_global_v4_f32(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    """Coherent 16-byte (4xFP32) load for coalesced FP32 SSM state."""
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
+@dsl_user_op
+def st_global_v4_f32(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Coherent 16-byte (4xFP32) store for coalesced FP32 SSM state."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [Float32(v).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3)],
+        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def st_global_v4(
     addr: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None
 ) -> None:

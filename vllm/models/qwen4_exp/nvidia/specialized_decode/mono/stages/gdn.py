@@ -41,13 +41,14 @@ from ..sync import (
     ld_global_u16,
     ld_global_v2_nc,
     ld_global_v4,
+    ld_global_v4_f32,
     ld_global_v4_nc,
     mma_m16n8k16_bf16,
     sigmoid_f32,
     silu_f32,
-    st_global_f32,
     st_global_u16,
     st_global_v4,
+    st_global_v4_f32,
     warp_reduce_sum_f32,
 )
 
@@ -620,17 +621,17 @@ def stage_gdn_recurrent_norm(
         )
 
         if init_slot > Int32(0):
-            # 1. Load H[v_row, kl*32 .. kl*32+31] into registers
-            h_elem_base = (
+            # 1. Load H[v_row, :] into registers with 100% coalesced 128-bit v4:
+            #    4 adjacent lanes (kl=0..3) access 64 contiguous bytes per chunk!
+            h_row_base = (
                 Int64(init_slot) * Int64(ssm_slot_stride)
                 + Int64(hv) * Int64(GDN_DV * GDN_DK)
                 + Int64(v_row) * Int64(GDN_DK)
-                + Int64(kl * Int32(32))
             )
             if cutlass.const_expr(ssm_bf16):
-                h_ptr = ssm_state_addr + h_elem_base * Int64(2)
+                h_ptr = ssm_state_addr + h_row_base * Int64(2) + Int64(kl * Int32(16))
                 for c in cutlass.range_constexpr(4):
-                    w0, w1, w2, w3 = ld_global_v4(h_ptr + Int64(c * 16))
+                    w0, w1, w2, w3 = ld_global_v4(h_ptr + Int64(c * 64))
                     f0, f1 = bf16x2_to_f32x2(w0)
                     f2, f3 = bf16x2_to_f32x2(w1)
                     f4, f5 = bf16x2_to_f32x2(w2)
@@ -644,9 +645,13 @@ def stage_gdn_recurrent_norm(
                     h_reg[c * 8 + 6] = f6
                     h_reg[c * 8 + 7] = f7
             else:
-                h_ptr = ssm_state_addr + h_elem_base * Int64(4)
-                for i in cutlass.range_constexpr(32):
-                    h_reg[i] = ld_global_f32(h_ptr + Int64(i * 4))
+                h_ptr = ssm_state_addr + h_row_base * Int64(4) + Int64(kl * Int32(16))
+                for c in cutlass.range_constexpr(8):
+                    f0, f1, f2, f3 = ld_global_v4_f32(h_ptr + Int64(c * 64))
+                    h_reg[c * 4 + 0] = f0
+                    h_reg[c * 4 + 1] = f1
+                    h_reg[c * 4 + 2] = f2
+                    h_reg[c * 4 + 3] = f3
 
             a_log_val = ld_global_f32(a_log_addr + Int64(hv) * Int64(4))
             neg_exp_a = -cute.math.exp(a_log_val)
@@ -710,12 +715,21 @@ def stage_gdn_recurrent_norm(
                 decay = smem_f32[400]
                 beta = smem_f32[401]
 
-                k_base = Int32(128) + kl * Int32(32)
                 hk_part = Float32(0.0)
-                for i in cutlass.range_constexpr(32):
-                    hv_i = h_reg[i] * decay
-                    h_reg[i] = hv_i
-                    hk_part = hk_part + hv_i * smem_f32[k_base + Int32(i)]
+                if cutlass.const_expr(ssm_bf16):
+                    for c in cutlass.range_constexpr(4):
+                        kb = Int32(128 + c * 32) + kl * Int32(8)
+                        for j in cutlass.range_constexpr(8):
+                            hv_i = h_reg[c * 8 + j] * decay
+                            h_reg[c * 8 + j] = hv_i
+                            hk_part = hk_part + hv_i * smem_f32[kb + Int32(j)]
+                else:
+                    for c in cutlass.range_constexpr(8):
+                        kb = Int32(128 + c * 16) + kl * Int32(4)
+                        for j in cutlass.range_constexpr(4):
+                            hv_i = h_reg[c * 4 + j] * decay
+                            h_reg[c * 4 + j] = hv_i
+                            hk_part = hk_part + hv_i * smem_f32[kb + Int32(j)]
 
                 hk_sum = hk_part + cute.arch.shuffle_sync_bfly(hk_part, offset=2)
                 hk_sum = (
@@ -731,12 +745,27 @@ def stage_gdn_recurrent_norm(
                 )
                 v_err_k = (v_val - hk_sum) * beta * k_scale
 
-                q_base = kl * Int32(32)
                 o_part = Float32(0.0)
-                for i in cutlass.range_constexpr(32):
-                    hv_new = h_reg[i] + v_err_k * smem_f32[k_base + Int32(i)]
-                    h_reg[i] = hv_new
-                    o_part = o_part + hv_new * smem_f32[q_base + Int32(i)]
+                if cutlass.const_expr(ssm_bf16):
+                    for c in cutlass.range_constexpr(4):
+                        kb = Int32(128 + c * 32) + kl * Int32(8)
+                        qb = Int32(c * 32) + kl * Int32(8)
+                        for j in cutlass.range_constexpr(8):
+                            hv_new = (
+                                h_reg[c * 8 + j] + v_err_k * smem_f32[kb + Int32(j)]
+                            )
+                            h_reg[c * 8 + j] = hv_new
+                            o_part = o_part + hv_new * smem_f32[qb + Int32(j)]
+                else:
+                    for c in cutlass.range_constexpr(8):
+                        kb = Int32(128 + c * 16) + kl * Int32(4)
+                        qb = Int32(c * 16) + kl * Int32(4)
+                        for j in cutlass.range_constexpr(4):
+                            hv_new = (
+                                h_reg[c * 4 + j] + v_err_k * smem_f32[kb + Int32(j)]
+                            )
+                            h_reg[c * 4 + j] = hv_new
+                            o_part = o_part + hv_new * smem_f32[qb + Int32(j)]
 
                 o_sum = o_part + cute.arch.shuffle_sync_bfly(o_part, offset=2)
                 o_sum = (o_sum + cute.arch.shuffle_sync_bfly(o_sum, offset=1)) * q_scale
@@ -748,26 +777,39 @@ def stage_gdn_recurrent_norm(
                         + (Int64(r) * Int64(sidx_row_stride) + Int64(step)) * Int64(4)
                     )
                 if final_slot > Int32(0):
-                    ht_elem_base = (
+                    ht_row_base = (
                         Int64(final_slot) * Int64(ssm_slot_stride)
                         + Int64(hv) * Int64(GDN_DV * GDN_DK)
                         + Int64(v_row) * Int64(GDN_DK)
-                        + Int64(kl * Int32(32))
                     )
                     if cutlass.const_expr(ssm_bf16):
-                        ht_ptr = ssm_state_addr + ht_elem_base * Int64(2)
+                        ht_ptr = (
+                            ssm_state_addr
+                            + ht_row_base * Int64(2)
+                            + Int64(kl * Int32(16))
+                        )
                         for c in cutlass.range_constexpr(4):
                             st_global_v4(
-                                ht_ptr + Int64(c * 16),
+                                ht_ptr + Int64(c * 64),
                                 f32x2_to_bf16x2(h_reg[c * 8 + 0], h_reg[c * 8 + 1]),
                                 f32x2_to_bf16x2(h_reg[c * 8 + 2], h_reg[c * 8 + 3]),
                                 f32x2_to_bf16x2(h_reg[c * 8 + 4], h_reg[c * 8 + 5]),
                                 f32x2_to_bf16x2(h_reg[c * 8 + 6], h_reg[c * 8 + 7]),
                             )
                     else:
-                        ht_ptr = ssm_state_addr + ht_elem_base * Int64(4)
-                        for i in cutlass.range_constexpr(32):
-                            st_global_f32(ht_ptr + Int64(i * 4), h_reg[i])
+                        ht_ptr = (
+                            ssm_state_addr
+                            + ht_row_base * Int64(4)
+                            + Int64(kl * Int32(16))
+                        )
+                        for c in cutlass.range_constexpr(8):
+                            st_global_v4_f32(
+                                ht_ptr + Int64(c * 64),
+                                h_reg[c * 4 + 0],
+                                h_reg[c * 4 + 1],
+                                h_reg[c * 4 + 2],
+                                h_reg[c * 4 + 3],
+                            )
 
                 if kl == Int32(0):
                     smem_f32[Int32(256) + v_row] = f32_round_bf16(o_sum)
