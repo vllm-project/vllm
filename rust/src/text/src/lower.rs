@@ -19,7 +19,7 @@ use vllm_engine_core_client::protocol::sampling::{
 use vllm_engine_core_client::protocol::structured_outputs::{
     EngineCoreStructuredOutputsParams, StructuredOutputBackend,
 };
-use vllm_llm::GenerateRequest;
+use vllm_llm::{GenerateRequest, StopStrings};
 use vllm_tokenizer::Tokenizer;
 
 use crate::backend::{DefaultMaxTokens, SamplingHints, SamplingLimits};
@@ -109,6 +109,15 @@ pub fn lower_text_request(
         lora_request: request.lora_request.clone(),
         arrival_time: request.arrival_time,
         trace_headers: None,
+        stop_strings: request
+            .decode_options
+            .stop_strings
+            .clone()
+            .filter(|strings| !strings.is_empty())
+            .map(|strings| StopStrings {
+                strings,
+                skip_special_tokens: request.decode_options.skip_special_tokens,
+            }),
     };
 
     Ok(PreparedTextRequest {
@@ -399,8 +408,8 @@ fn tokenize_bad_words(
 /// `get_max_tokens()` in `vllm/entrypoints/utils.py`.
 ///
 /// Takes the minimum of the requested (or default) value and
-/// `max_model_len - prompt_len`; a [`DefaultMaxTokens::Cap`] also bounds the
-/// requested value.
+/// `max_model_len - prompt_len`; a cap in [`DefaultMaxTokens`] also bounds
+/// the requested value.
 pub fn resolve_max_tokens(
     user_max_tokens: Option<u32>,
     default_max_tokens: Option<DefaultMaxTokens>,
@@ -428,6 +437,9 @@ pub fn resolve_max_tokens(
         None => user_max_tokens,
         Some(DefaultMaxTokens::Fallback(fallback)) => Some(user_max_tokens.unwrap_or(fallback)),
         Some(DefaultMaxTokens::Cap(cap)) => Some(user_max_tokens.map_or(cap, |n| n.min(cap))),
+        Some(DefaultMaxTokens::FallbackAndCap { fallback, cap }) => {
+            Some(user_max_tokens.unwrap_or(fallback).min(cap))
+        }
     };
     let resolved = request_max_tokens.map_or(model_max_tokens, |n| n.min(model_max_tokens));
     if resolved == 0 {
@@ -451,10 +463,10 @@ fn merge_unique_token_ids(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::{BTreeSet, HashMap};
     use std::num::NonZeroU32;
 
-    use serial_test::file_serial;
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
     use vllm_engine_core_client::protocol::multimodal::{
@@ -577,10 +589,7 @@ mod tests {
             Some(u64::from(u32::MAX) + 1)
         );
         // Other negatives are rejected.
-        assert!(matches!(
-            lower(Some(-2)),
-            Err(Error::InvalidThinkingTokenBudget)
-        ));
+        assert_matches!(lower(Some(-2)), Err(Error::InvalidThinkingTokenBudget));
     }
 
     #[test]
@@ -612,13 +621,13 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::MinTokensExceedsMaxTokens {
                 min_tokens: 5,
                 max_tokens: 4,
             }
-        ));
+        );
     }
 
     #[test]
@@ -770,14 +779,12 @@ mod tests {
                 lower_sampling_params_with_limits(sampling_params, sample_sampling_limits())
                     .unwrap_err();
 
-            assert!(
-                matches!(
-                    error,
-                    Error::SamplingParams(SamplingParamsError::OutOfRange {
-                        parameter,
-                        ..
-                    }) if parameter == expected_parameter
-                ),
+            assert_matches!(
+                error,
+                Error::SamplingParams(SamplingParamsError::OutOfRange {
+                    parameter,
+                    ..
+                }) if parameter == expected_parameter,
                 "{expected_parameter} should be rejected"
             );
         }
@@ -805,14 +812,12 @@ mod tests {
                 lower_sampling_params_with_limits(sampling_params, sample_sampling_limits())
                     .unwrap_err();
 
-            assert!(
-                matches!(
-                    error,
-                    Error::SamplingParams(SamplingParamsError::NotFinite {
-                        parameter,
-                        ..
-                    }) if parameter == expected_parameter
-                ),
+            assert_matches!(
+                error,
+                Error::SamplingParams(SamplingParamsError::NotFinite {
+                    parameter,
+                    ..
+                }) if parameter == expected_parameter,
                 "{expected_parameter} should reject non-finite values"
             );
         }
@@ -1016,31 +1021,30 @@ mod tests {
         // A text-only prompt embeds every id, so tokenizer-only ids past the
         // model vocab are rejected.
         let error = lower(vec![999, 1000, 1999], 1000, 2000, false).unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "prompt",
                 token_ids,
                 vocab_size: 1000,
             }) if token_ids == vec![1000, 1999]
-        ));
+        );
 
         // Multimodal placeholders are replaced before the embedding lookup, so
         // the tokenizer vocab extends the range.
         lower(vec![1500], 1000, 2000, true).expect("tokenizer vocab extends prompt token range");
         let error = lower(vec![2000], 1000, 2000, true).unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "prompt",
                 token_ids,
                 vocab_size: 2000,
             }) if token_ids == vec![2000]
-        ));
+        );
     }
 
     #[tokio::test]
-    #[file_serial(hf_qwen3)]
     async fn lower_text_request_uses_real_qwen_generation_defaults() {
         let model_id = "Qwen/Qwen3-0.6B";
         let files =
@@ -1335,14 +1339,14 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::Logprobs(LogprobsError::TooManyCount {
                 parameter: "logprobs",
                 requested: 1000,
                 max_allowed: 20,
             })
-        ));
+        );
     }
 
     #[test]
@@ -1374,14 +1378,14 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "logprob_token_ids",
                 token_ids,
                 vocab_size: 1000,
             }) if token_ids == vec![1000]
-        ));
+        );
     }
 
     #[test]
@@ -1452,14 +1456,14 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "stop_token_ids",
                 token_ids,
                 vocab_size: 1000,
             }) if token_ids == vec![1000]
-        ));
+        );
     }
 
     #[test]
@@ -1475,14 +1479,14 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "allowed_token_ids",
                 token_ids,
                 vocab_size: 1000,
             }) if token_ids == vec![1000, 1999]
-        ));
+        );
 
         // Model larger than the tokenizer (padded embedding rows, e.g. Qwen3):
         // IDs within the model vocabulary are accepted.
@@ -1512,10 +1516,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
-            error,
-            Error::TokenIds(TokenIdsError::EmptyAllowedTokenIds)
-        ));
+        assert_matches!(error, Error::TokenIds(TokenIdsError::EmptyAllowedTokenIds));
     }
 
     #[test]
@@ -1547,14 +1548,14 @@ mod tests {
             )
             .unwrap_err();
 
-            assert!(matches!(
+            assert_matches!(
                 &error,
                 Error::TokenIds(TokenIdsError::OutOfVocab {
                     parameter,
                     token_ids,
                     vocab_size: 2000,
                 }) if *parameter == expected_param && token_ids == &[2000]
-            ));
+            );
             assert_eq!(
                 error.kind(),
                 crate::ErrorKind::invalid_param(expected_param)
@@ -1596,10 +1597,7 @@ mod tests {
             sample_sampling_limits(),
         )
         .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::TokenIds(TokenIdsError::EmptyBadWordSequence)
-        ));
+        assert_matches!(error, Error::TokenIds(TokenIdsError::EmptyBadWordSequence));
         assert_eq!(
             error.kind(),
             crate::ErrorKind::invalid_param("bad_words_token_ids")
@@ -1646,13 +1644,13 @@ mod tests {
             &tokenizer,
         )
         .unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             combined_too_many,
             Error::TokenIds(TokenIdsError::TooManyBadWords {
                 parameter: None,
                 ..
             })
-        ));
+        );
         assert_eq!(
             combined_too_many.kind(),
             crate::ErrorKind::invalid_request()
@@ -1770,14 +1768,14 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "logit_bias",
                 token_ids,
                 vocab_size: 1000,
             }) if token_ids == vec![1000]
-        ));
+        );
     }
 
     #[test]
@@ -1906,6 +1904,18 @@ mod tests {
             resolve_max_tokens(Some(10), Some(Cap(30)), 200, 100).unwrap(),
             10
         );
+    }
+
+    #[test]
+    fn resolve_max_tokens_applies_a_default_below_the_cap() {
+        let hint = DefaultMaxTokens::FallbackAndCap {
+            fallback: 8,
+            cap: 64,
+        };
+        for (user, expected) in [(None, 8), (Some(32), 32), (Some(80), 64)] {
+            let result = resolve_max_tokens(user, Some(hint), 200, 100);
+            assert_eq!(result.unwrap(), expected);
+        }
     }
 
     #[test]
@@ -2060,10 +2070,10 @@ mod tests {
     #[test]
     fn resolve_max_tokens_prompt_too_long() {
         let result = resolve_max_tokens(Some(10), None, 100, 100);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(Error::PromptFillsContext { max_model_len: 100 })
-        ));
+        );
     }
 
     #[test]
@@ -2074,10 +2084,10 @@ mod tests {
             (Some(10), Some(DefaultMaxTokens::Cap(0))),
         ] {
             let error = resolve_max_tokens(user, default, 200, 100).unwrap_err();
-            assert!(matches!(
+            assert_matches!(
                 error,
                 Error::SamplingParams(SamplingParamsError::InvalidMaxTokens)
-            ));
+            );
             assert_eq!(error.kind(), crate::ErrorKind::invalid_param("max_tokens"));
         }
     }
@@ -2085,12 +2095,12 @@ mod tests {
     #[test]
     fn resolve_max_tokens_prompt_exceeds_model_len() {
         let result = resolve_max_tokens(Some(10), None, 100, 200);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(Error::PromptTooLong {
                 max_model_len: 100,
                 prompt_len: 200,
             })
-        ));
+        );
     }
 }

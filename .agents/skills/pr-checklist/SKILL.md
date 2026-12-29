@@ -78,7 +78,7 @@ A PR that adds significant complexity or a substantial amount of new code must b
 
 #### 1.4: Correctness and Compatibility
 
-Ensure that all changes to vLLM are sound and do not violate existing contracts. Specifically, verify that all affected deployments which share an execution pathway with the changed code will remain correct. Trace related implementations, alternative backends sharing the same flow, and affected call sites of modified functions.
+Ensure that all changes to vLLM are sound and do not violate existing contracts. Specifically, verify that all affected deployments which share an execution pathway with the changed code will remain correct. Trace related implementations, alternative backends sharing the same flow, and affected call sites of modified functions. Check that new validation for generic capabilities does not hard-code in-tree platform allow-lists (`is_cuda_alike()`, `is_xpu()`, `is_cpu()`) that block out-of-tree platform plugins; prefer `Platform` capability hooks (`supports_*()`) or `check_and_update_config`.
 
 Use the [vLLM security review skill](../review-vllm-security/SKILL.md) when a change affects how vLLM handles untrusted input, how callers can consume shared resources, or who can access data or privileged actions. Verify the relevant safeguards on each affected entry point and backend.
 
@@ -188,7 +188,7 @@ For the stated claims, ensure the PR provides sufficient evidence, examples, or 
 
 For newly added tests, the PR description must disclose the commit SHA tests were run on, the testing commands and pytest summary output, including test time.
 
-Present main and PR results with full commands (including server startup), commit IDs, and model/hardware configuration. Paste or attach raw reproducer, accuracy, and benchmark output;  summary tables are not a substitute. For repeated benchmarks, report run count and variability. For kernel performance changes, include before/after profile visualizations/timelines when they help explain the measured gains. Link relevant CI failures or regressing PRs when they motivate the change. Use detail tags to organize and contain long sections.
+Present main and PR results with full commands (including server startup), commit IDs, and model/hardware configuration, including the Python version. Results measured on Python 3.12 or older, 3.13 before 3.13.13, or 3.14 before 3.14.4 do not support performance claims; see the [agent workflow guide](../../../docs/contributing/agent-workflow.md#environment-setup). Paste or attach raw reproducer, accuracy, and benchmark output;  summary tables are not a substitute. For repeated benchmarks, report run count and variability. For kernel performance changes, include before/after profile visualizations/timelines when they help explain the measured gains. Link relevant CI failures or regressing PRs when they motivate the change. Use detail tags to organize and contain long sections.
 
 - For bug fixes, show the same command failing on main and passing on the PR, with raw error and success logs.
 - For new features, ensure that usage examples are included and validated to confirm that the feature works as intended.

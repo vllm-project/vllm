@@ -9,7 +9,6 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-import vllm.envs as envs
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdatePayload,
@@ -18,37 +17,14 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
 
 
-class LoRAAdapterUpdate(BaseModel):
-    """The LoRA adapter whose weights a `/start_weight_update` session sends."""
-
-    lora_name: str
-    peft_config: dict[str, Any]
-    is_3d_lora_weight: bool = False
-
-
 def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
-
-
-def _lora_summary(spec: dict[str, Any]) -> dict[str, Any]:
-    return {key: spec[key] for key in ("lora_name", "lora_int_id", "lora_path")}
-
-
-def _loaded_lora(results: list[Any] | None) -> dict[str, Any] | None:
-    """The LoRA adapter every worker loaded, or None for a base update."""
-    if not results:
-        return None
-    if any(result != results[0] for result in results):
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
-            detail="Workers finished different LoRA updates; serving none of them.",
-        )
-    return results[0]
 
 
 router = APIRouter()
@@ -206,41 +182,23 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
     return JSONResponse(content={"message": "Weight transfer shut down"})
 
 
-@router.post("/start_weight_update")
-async def start_weight_update(
+@router.post("/stage_weights")
+async def stage_weights(
     raw_request: Request,
-    lora_adapter: Annotated[LoRAAdapterUpdate | None, Body(embed=True)] = None,
+    update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
 ):
-    """Start a weight update of the base model, or of `lora_adapter` if given."""
-    client = engine_client(raw_request)
-    spec = None
-    if lora_adapter is not None:
-        if (
-            client.vllm_config.lora_config is None
-            or not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
-        ):
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST.value,
-                detail="LoRA weight updates need --enable-lora and "
-                "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
-            )
-        models = raw_request.app.state.openai_serving_models
-        try:
-            spec = await models.prepare_lora_weight_update(
-                lora_adapter.lora_name,
-                lora_adapter.peft_config,
-                lora_adapter.is_3d_lora_weight,
-            )
-        except ValueError as err:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST.value, detail=str(err)
-            ) from err
+    with weight_operation_metrics().record("stage"):
+        await engine_client(raw_request).stage_weights(
+            request=WeightTransferUpdateRequest(update_info=update_info)
+        )
+    return JSONResponse(content={"message": "Weights staged"})
+
+
+@router.post("/start_weight_update")
+async def start_weight_update(raw_request: Request):
     with weight_operation_metrics().record("start"):
-        await client.start_weight_update(lora_adapter=spec)
-    content: dict[str, Any] = {"message": "Weight update started"}
-    if spec is not None:
-        content["lora_adapter"] = _lora_summary(spec)
-    return JSONResponse(content=content)
+        await engine_client(raw_request).start_weight_update()
+    return JSONResponse(content={"message": "Weight update started"})
 
 
 @router.post("/start_draft_weight_update")
@@ -262,27 +220,35 @@ async def update_weights(
     return JSONResponse(content={"message": "Weights updated"})
 
 
+class FinishWeightUpdateRequest(BaseModel):
+    weight_version: str | None = None
+    baseline: dict[str, str] | None = None
+    model: WeightCheckerModel = "target"
+
+
+class WeightCheckerRequest(BaseModel):
+    action: Literal["checksum", "reset", "compare"]
+    baseline: dict[str, str] | None = None
+    model: WeightCheckerModel = "target"
+
+
 @router.post("/finish_weight_update")
 async def finish_weight_update(
     raw_request: Request,
-    weight_version: Annotated[str | None, Body(embed=True)] = None,
-    baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    request: FinishWeightUpdateRequest | None = None,
 ):
     """Finish the weight update; with a baseline, also compare the weights."""
+    request = request or FinishWeightUpdateRequest()
     client = engine_client(raw_request)
+    if request.baseline is not None:
+        await _check_weight_checker_conflict(client, request.model)
     with weight_operation_metrics().record("finish"):
-        results = await client.finish_weight_update()
+        await client.finish_weight_update(request.weight_version)
     content: dict[str, Any] = {"message": "Weight update finished"}
-    # Served only once every worker loaded it; until then the old path stays.
-    if (spec := _loaded_lora(results)) is not None:
-        await raw_request.app.state.openai_serving_models.commit_lora_weight_update(
-            spec
+    if request.baseline is not None:
+        content |= _compare(
+            await _weight_checksums(client, request.model), request.baseline
         )
-        content["lora_adapter"] = _lora_summary(spec)
-    if weight_version is not None:
-        await client.update_weight_version(weight_version)
-    if baseline is not None:
-        content |= _compare(await _weight_checksums(client), baseline)
     return JSONResponse(content=content)
 
 
@@ -304,30 +270,47 @@ async def weight_info(raw_request: Request):
 @router.post("/weight_checker")
 async def weight_checker(
     raw_request: Request,
-    action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
-    baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    request: WeightCheckerRequest,
 ) -> JSONResponse:
     """Checksum, reset, or compare model weights against a baseline."""
     client = engine_client(raw_request)
-    if action == "reset":
-        await client.collective_rpc("reset_weights")
-        return JSONResponse(content={"status": "reset"})
-    if action == "compare" and baseline is None:
+    if request.action == "compare" and request.baseline is None:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
+    await _check_weight_checker_conflict(
+        client, request.model, reset=request.action == "reset"
+    )
+    if request.action == "reset":
+        await client.collective_rpc("reset_weights", args=(request.model,))
+        return JSONResponse(content={"status": "reset"})
 
-    checksums = await _weight_checksums(client)
-    if action == "checksum":
+    checksums = await _weight_checksums(client, request.model)
+    if request.action == "checksum":
         return JSONResponse(content={"checksums": checksums})
-    assert baseline is not None
-    return JSONResponse(content=_compare(checksums, baseline))
+    assert request.baseline is not None
+    return JSONResponse(content=_compare(checksums, request.baseline))
 
 
-async def _weight_checksums(client: EngineClient) -> dict[str, str]:
+async def _check_weight_checker_conflict(
+    client: EngineClient, model: WeightCheckerModel, *, reset: bool = False
+) -> None:
+    if model == "target":
+        return
+    # Check every worker before any of them changes its weights.
+    conflicts = await client.collective_rpc(
+        "weight_checker_conflict", args=(model, reset)
+    )
+    if conflict := next(filter(None, conflicts), None):
+        raise HTTPException(status_code=HTTPStatus.CONFLICT.value, detail=conflict)
+
+
+async def _weight_checksums(
+    client: EngineClient, model: WeightCheckerModel = "target"
+) -> dict[str, str]:
     checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums():
+    for worker_checksums in await client.compute_weight_checksums(model):
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

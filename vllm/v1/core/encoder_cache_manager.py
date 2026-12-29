@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -20,6 +23,14 @@ if TYPE_CHECKING:
     from vllm.config import SchedulerConfig
 
 logger = init_logger(__name__)
+
+
+@dataclass(eq=False)
+class _EncoderLoadReservation:
+    request: Request
+    inputs: dict[str, int]
+    remaining: set[str]
+    active: bool = True
 
 
 class EncoderCacheManager:
@@ -100,6 +111,9 @@ class EncoderCacheManager:
         self.cached: dict[str, set[str]] = {}
         # mm_hash of mm_data => number of cached encoder embeddings
         self.num_embeds_by_hash: dict[str, int] = {}
+        self._pending: set[str] = set()
+        self._load_holds: dict[str, int] = {}
+        self._load_requests: dict[str, list[_EncoderLoadReservation]] = {}
         # request_id => set of input_ids cached for that request
         self.request_cached_ids: dict[str, set[int]] = {}
         # request_id => mm_hash => number of that request's cached input_ids
@@ -115,10 +129,17 @@ class EncoderCacheManager:
         if self.enable_events:
             self.events.append(event)
 
-    def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
+    def _has_other_references(self, request: Request, mm_hash: str) -> bool:
+        return bool(self._load_holds.get(mm_hash)) or any(
+            req_id != request.request_id for req_id in self.cached[mm_hash]
+        )
+
+    def try_rollback_allocations(
+        self, request: Request, input_ids: list[int], *, invalidate: bool = True
+    ) -> bool:
         """Undo unexecuted allocations if no other request depends on them."""
         cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
-        if any(len(self.cached[mm_hash]) > 1 for mm_hash in cancelled):
+        if any(self._has_other_references(request, mm_hash) for mm_hash in cancelled):
             return False
 
         for input_id in list(self.get_cached_input_ids(request)):
@@ -128,22 +149,45 @@ class EncoderCacheManager:
             self.num_free_slots += self.freeable.pop(mm_hash)
             del self.cached[mm_hash]
             del self.num_embeds_by_hash[mm_hash]
+            self._pending.discard(mm_hash)
             # Also invalidate any connector state created by the allocation.
-            if mm_hash not in self.freed:
+            if invalidate and mm_hash not in self.freed:
                 self.freed.append(mm_hash)
 
+        self._discard_events(ECStored, cancelled.keys())
+        return True
+
+    def rollback_pending_loads(
+        self, request: Request, cancel_pending_load: Callable[[str], bool]
+    ) -> None:
+        """Cancel this step's connector loads that have no surviving references."""
+        cancelled = []
+        for input_id in self.get_cached_input_ids(request):
+            mm_hash = request.mm_features[input_id].identifier
+            if not self._has_other_references(request, mm_hash) and cancel_pending_load(
+                mm_hash
+            ):
+                cancelled.append(input_id)
+        if cancelled:
+            rolled_back = self.try_rollback_allocations(
+                request, cancelled, invalidate=False
+            )
+            assert rolled_back
+
+    def _discard_events(
+        self, event_type: type[ECStored] | type[ECRemoved], hashes: Collection[str]
+    ) -> None:
         if self.enable_events:
-            cancelled_stores = {(mm_hash,) for mm_hash in cancelled}
             self.events = [
                 event
                 for event in self.events
                 if not (
-                    isinstance(event, ECStored)
+                    isinstance(event, event_type)
                     and event.medium == MEDIUM_GPU
-                    and tuple(event.mm_hashes) in cancelled_stores
+                    and len(event.mm_hashes) == 1
+                    and event.mm_hashes[0] in hashes
                 )
             ]
-        return True
 
     def take_events(self) -> list[ECCacheEvent]:
         """Take the encoder cache events collected since the last call.
@@ -164,6 +208,9 @@ class EncoderCacheManager:
         """
         self.cached.clear()
         self.num_embeds_by_hash.clear()
+        self._pending.clear()
+        self._load_holds.clear()
+        self._load_requests.clear()
         self.request_cached_ids.clear()
         self.request_hash_refs.clear()
         self.freeable.clear()
@@ -191,11 +238,11 @@ class EncoderCacheManager:
         """
         mm_hash = request.mm_features[input_id].identifier
         # Not cached at all
-        if mm_hash not in self.cached:
+        if mm_hash not in self.cached or mm_hash in self._pending:
             return False
 
         # Cached but currently not referenced by any request
-        if not self.cached[mm_hash]:
+        if not self.cached[mm_hash] and mm_hash not in self._load_holds:
             num_encoder_embeds = self.freeable.pop(mm_hash)
             self.num_freeable_slots -= num_encoder_embeds
 
@@ -204,10 +251,12 @@ class EncoderCacheManager:
         return True
 
     def get_cached_num_encoder_embeds(
-        self, request: Request, input_id: int
+        self, request: Request, input_id: int, *, include_pending: bool = False
     ) -> int | None:
-        """Return the encoder-embedding count stored for a cached input."""
+        """Return a cached input's count, optionally including pending reservations."""
         mm_hash = request.mm_features[input_id].identifier
+        if not include_pending and mm_hash in self._pending:
+            return None
         return self.num_embeds_by_hash.get(mm_hash)
 
     def can_allocate(
@@ -216,14 +265,16 @@ class EncoderCacheManager:
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         """Check if there's sufficient cache space for a multimodal input.
         If there is, return True and update EncoderCacheManager state.
 
         If there is not enough free space in `num_free_slots` but there is
         enough reclaimable space in `num_freeable_slots`, entries will be
-        evicted from `freeable` (their mm_hash appended to `freed`) until
-        enough space is available, and then this method returns True.
+        evicted from `freeable` until enough space is available, and then
+        this method returns True.
         Older entries are evicted first.
 
         Returns False only if the requested number of tokens exceeds both
@@ -236,6 +287,8 @@ class EncoderCacheManager:
                 computed when this method is invoked.
             num_embeds_to_schedule: Number of encoder embeddings already scheduled to be
                 allocated with cache space when this method is invoked.
+            pending_evictions: If provided by `plan_evictions`, stage evictions
+                without reporting them to the runner.
 
         Returns:
             True if there's enough capacity to hold the encoder output for this
@@ -246,6 +299,8 @@ class EncoderCacheManager:
         output but only the state of EncoderCacheManager.
 
         """
+        if request.mm_features[input_id].identifier in self._pending:
+            return False
         num_embeds = request.get_num_encoder_embeds(input_id)
 
         # Not enough compute budget
@@ -262,17 +317,69 @@ class EncoderCacheManager:
         if num_embeds > self.num_freeable_slots:
             return False
 
-        # Not enough free slots but enough reclaimable slots
-        # NOTE: Eviction takes place here, but physical memory is not freed
-        # until model runner is notified by the scheduler output.
         while num_embeds > self.num_free_slots:
-            mm_hash, num_free_embeds = self.freeable.popitem(last=False)
-            del self.cached[mm_hash]
-            del self.num_embeds_by_hash[mm_hash]
+            mm_hash = next(iter(self.freeable))
+            num_free_embeds = self._evict(mm_hash, report=pending_evictions is None)
+            if pending_evictions is not None:
+                pending_evictions.append((mm_hash, num_free_embeds))
+        return True
+
+    def _evict(self, mm_hash: str, *, report: bool) -> int:
+        num_embeds = self.freeable.pop(mm_hash)
+        del self.cached[mm_hash]
+        del self.num_embeds_by_hash[mm_hash]
+        self._pending.discard(mm_hash)
+        self.num_free_slots += num_embeds
+        if report:
             self.freed.append(mm_hash)
             self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
-            self.num_free_slots += num_free_embeds
-        return True
+        return num_embeds
+
+    def evict_unreferenced(self, mm_hashes: Iterable[str]) -> None:
+        for mm_hash in mm_hashes:
+            if mm_hash in self.freeable:
+                self._evict(mm_hash, report=True)
+
+    @contextmanager
+    def plan_evictions(self) -> Generator[list[tuple[str, int]]]:
+        """Temporarily hide eviction candidates during encoder input planning."""
+        evictions: list[tuple[str, int]] = []
+        try:
+            yield evictions
+        finally:
+            # Put the speculative victims back at the head in FIFO order.
+            for mm_hash, num_embeds in reversed(evictions):
+                self._restore_evicted_entry(mm_hash, num_embeds)
+
+    def _restore_evicted_entry(self, mm_hash: str, num_embeds: int) -> None:
+        self.freeable[mm_hash] = num_embeds
+        self.freeable.move_to_end(mm_hash, last=False)
+        self.cached[mm_hash] = set()
+        self.num_embeds_by_hash[mm_hash] = num_embeds
+        self.num_free_slots -= num_embeds
+
+    def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
+        """Evict the planned entries when the encoder allocations are committed."""
+        for mm_hash, _ in evictions:
+            self._evict(mm_hash, report=True)
+
+    def restore_unused_evictions(self, evictions: dict[str, int]) -> None:
+        """Restore victims of rolled-back allocations if the final batch has room."""
+        if not evictions:
+            return
+        restored: set[str] = set()
+        for mm_hash in reversed(self.freed):
+            num_embeds = evictions.get(mm_hash)
+            if (
+                num_embeds is not None
+                and mm_hash not in self.cached
+                and num_embeds <= self.num_free_slots
+            ):
+                self._restore_evicted_entry(mm_hash, num_embeds)
+                restored.add(mm_hash)
+        if restored:
+            self.freed = [mm_hash for mm_hash in self.freed if mm_hash not in restored]
+            self._discard_events(ECRemoved, restored)
 
     def allocate(self, request: Request, input_id: int) -> None:
         """Allocate cache space for a multimodal input's encoder output.
@@ -285,7 +392,93 @@ class EncoderCacheManager:
             This method assumes can_allocate() returned True for the same input.
 
         """
+        self.reserve(request, input_id)
+        self.cache_output(request, input_id)
+
+    def reserve_loads(
+        self, request: Request, input_ids: list[int]
+    ) -> dict[str, Callable[[bool], None]] | None:
+        """Pin selected load targets until every sibling transfer has settled.
+
+        Return one completion callback per identifier. A callback receives True
+        only after the worker's GPU output is ready; False permits local fallback.
+        Request cancellation releases user references, but not in-flight I/O holds.
+        """
+        inputs = {request.mm_features[i].identifier: i for i in input_ids}
+        if not inputs:
+            return {}
+        sizes = {key: request.get_num_encoder_embeds(i) for key, i in inputs.items()}
+        if any(
+            key in self.num_embeds_by_hash and self.num_embeds_by_hash[key] != size
+            for key, size in sizes.items()
+        ):
+            return None
+        required = sum(size for key, size in sizes.items() if key not in self.cached)
+        if required + sum(self.freeable.get(key, 0) for key in inputs) > (
+            self.num_freeable_slots
+        ):
+            return None
+        for key in inputs:
+            if key in self.freeable:
+                self.num_freeable_slots -= self.freeable.pop(key)
+            self._load_holds[key] = self._load_holds.get(key, 0) + 1
+        for key, i in inputs.items():
+            if key not in self.cached:
+                available = self.can_allocate(request, i, sizes[key], 0)
+                assert available
+                self.cached[key] = set()
+                self.num_embeds_by_hash[key] = sizes[key]
+                self.num_free_slots -= sizes[key]
+                self.num_freeable_slots -= sizes[key]
+                self._pending.add(key)
+        reservation = _EncoderLoadReservation(request, inputs, set(inputs))
+        self._load_requests.setdefault(request.request_id, []).append(reservation)
+        return {key: partial(self._complete_load, reservation, key) for key in inputs}
+
+    def _complete_load(
+        self, reservation: _EncoderLoadReservation, key: str, success: bool
+    ) -> None:
+        request = reservation.request
+        reservations = self._load_requests.get(request.request_id, [])
+        if reservation not in reservations:
+            return
+        reservation.remaining.remove(key)
+        if success:
+            if key in self._pending:
+                self._pending.remove(key)
+                self._record_event(ECStored([key], MEDIUM_GPU))
+            if reservation.active and not request.is_finished():
+                self.check_and_update_cache(request, reservation.inputs[key])
+        if reservation.remaining:
+            return
+        reservations.remove(reservation)
+        if not reservations:
+            del self._load_requests[request.request_id]
+        for key in reservation.inputs:
+            self._load_holds[key] -= 1
+            if self._load_holds[key]:
+                continue
+            del self._load_holds[key]
+            if self.cached[key]:
+                continue
+            size = self.num_embeds_by_hash[key]
+            self.num_freeable_slots += size
+            if key in self._pending:
+                self._pending.remove(key)
+                del self.cached[key]
+                del self.num_embeds_by_hash[key]
+                self.num_free_slots += size
+            else:
+                self.freeable[key] = size
+
+    def reserve(self, request: Request, input_id: int) -> None:
+        """Reserve capacity and a reference without exposing a cache hit or event.
+
+        The caller must pass `can_allocate` first and retain its reference until
+        `cache_output` or `try_rollback_allocations` completes the reservation.
+        """
         mm_hash = request.mm_features[input_id].identifier
+        assert mm_hash not in self._pending
         request_id = request.request_id
         if mm_hash not in self.cached:
             self.cached[mm_hash] = set()
@@ -307,6 +500,15 @@ class EncoderCacheManager:
         self._add_cached_input_id(request_id, input_id, mm_hash)
         self.num_free_slots -= num_encoder_embeds
         self.num_freeable_slots -= num_encoder_embeds
+        self._pending.add(mm_hash)
+
+    def cache_output(self, request: Request, input_id: int) -> None:
+        """Make a reserved output reusable and record its Stored event once."""
+        mm_hash = request.mm_features[input_id].identifier
+        if mm_hash not in self._pending:
+            return
+        assert input_id in self.get_cached_input_ids(request)
+        self._pending.remove(mm_hash)
         self._record_event(ECStored([mm_hash], MEDIUM_GPU))
 
     def _add_cached_input_id(
@@ -359,7 +561,7 @@ class EncoderCacheManager:
         if mm_hash in self.request_hash_refs.get(req_id, ()):
             return
         self.cached[mm_hash].discard(req_id)
-        if not self.cached[mm_hash]:
+        if not self.cached[mm_hash] and mm_hash not in self._load_holds:
             num_encoder_embeds = self.num_embeds_by_hash[mm_hash]
             self.freeable[mm_hash] = num_encoder_embeds
             self.num_freeable_slots += num_encoder_embeds
@@ -373,6 +575,8 @@ class EncoderCacheManager:
 
         Typically called when a request is finished, cancelled, or aborted.
         """
+        for reservation in self._load_requests.get(request.request_id, ()):
+            reservation.active = False
         for input_id in list(self.get_cached_input_ids(request)):
             self.free_encoder_input(request, input_id)
 
@@ -473,6 +677,7 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         self.num_free_slots = cache_size
         self.enable_events = enable_events
         self.events: list[ECCacheEvent] = []
+        self.freeable: OrderedDict[str, int] = OrderedDict()
         self.allocated: list[str] = []
         self.to_free: list[str] = []
 
@@ -491,6 +696,8 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)
         # Not enough compute budget

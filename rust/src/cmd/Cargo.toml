@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
+thiserror.workspace = true
 thiserror-ext.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
@@ -41,11 +42,19 @@ vllm-text.workspace = true
 vllm-tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 expect-test.workspace = true
+futures.workspace = true
+libc.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-llm.workspace = true
 zeromq.workspace = true
+
+[[example]]
+name = "provided_llm"
+test = true
 
 [lints]
 workspace = true

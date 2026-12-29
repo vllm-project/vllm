@@ -19,12 +19,17 @@ from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
-from vllm.v1.engine import CheckpointState, EngineCoreRequest
+from vllm.v1.engine import (
+    CheckpointState,
+    EngineCoreRequest,
+    KVCacheGroupMetadata,
+)
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
     from vllm.v1.engine import PauseMode
 
 
@@ -222,9 +227,13 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def checkpoint_prepare(self, mode: "PauseMode" = "wait") -> str | None:
+    async def checkpoint_prepare(
+        self, mode: "PauseMode" = "wait", release_weights: bool = False
+    ) -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
-        Returns why the engine cannot prepare, with nothing changed, or None."""
+        With `release_weights`, also release model weights (reloaded on
+        restore). Returns why the engine cannot prepare, with nothing changed,
+        or None."""
         ...
 
     @abstractmethod
@@ -241,10 +250,6 @@ class EngineClient(ABC):
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
         ...
-
-    async def remove_lora(self, lora_id: int) -> bool:
-        """Remove a loaded LoRA adapter from the engine."""
-        raise NotImplementedError
 
     @abstractmethod
     async def pause_generation(
@@ -309,7 +314,9 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
+    async def compute_weight_checksums(
+        self, model: "WeightCheckerModel" = "target"
+    ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
 
@@ -327,6 +334,10 @@ class EngineClient(ABC):
         """Get supported tasks."""
         raise NotImplementedError
 
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        """Get the engine's KV cache group layout."""
+        raise NotImplementedError
+
     async def init_weight_transfer_engine(
         self, init_request: WeightTransferInitRequest
     ) -> None:
@@ -337,10 +348,12 @@ class EngineClient(ABC):
         """Release the trainer connection without shutting down inference."""
         raise NotImplementedError
 
-    async def start_weight_update(
-        self, lora_adapter: dict[str, Any] | None = None
-    ) -> None:
-        """Start a new weight update, of `lora_adapter` if given."""
+    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
+        """Stage the next version while serving; returns when staging is done."""
+        raise NotImplementedError
+
+    async def start_weight_update(self) -> None:
+        """Start a new weight update."""
         raise NotImplementedError
 
     async def start_draft_weight_update(self) -> None:
@@ -351,11 +364,8 @@ class EngineClient(ABC):
         """Batched weight update for RL training."""
         raise NotImplementedError
 
-    async def finish_weight_update(
-        self, weight_version: str | None = None
-    ) -> list[Any]:
-        """Finish the weight update and set its version if provided; return each
-        worker's result."""
+    async def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Finish the weight update and optionally commit its version (idempotent)."""
         raise NotImplementedError
 
     async def update_weight_version(self, new_version: str) -> None:

@@ -7,16 +7,17 @@ delegates to the configured weight transfer engine and tracks whether an update
 session is active. These tests verify that delegation and the session guard.
 """
 
+import threading
 from contextlib import ExitStack
 
 import pytest
 import torch
 import torch.nn as nn
 
-from vllm.config import LoRAConfig, ParallelConfig, VllmConfig, get_current_vllm_config
-from vllm.distributed.weight_transfer.lora_sink import LoRAWeightSink
+from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
-from vllm.lora.request import LoRARequest, _TensorLoRARequest
+from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu_worker import Worker
@@ -29,13 +30,13 @@ class _RecordingEngine:
         self.raise_on_update = raise_on_update
         self.raise_on_finish = raise_on_finish
         self.started = False
+        self.start_count = 0
         self.finished = False
         self.closed = False
         self.reset_count = 0
         self.supports_draft_weight_update = False
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
-        self.target: nn.Module | None = None
 
     def _record_config(self) -> None:
         self.seen_configs.append(get_current_vllm_config())
@@ -43,6 +44,7 @@ class _RecordingEngine:
     def start_weight_update(self) -> None:
         self._record_config()
         self.started = True
+        self.start_count += 1
 
     def update_weights(self, update_info: dict) -> None:
         self._record_config()
@@ -56,9 +58,6 @@ class _RecordingEngine:
             raise ValueError("boom")
         self.finished = True
 
-    def set_weight_update_target(self, model: nn.Module, model_config) -> None:
-        self.target = model
-
     def reset_weight_update_target(self) -> None:
         self.reset_count += 1
 
@@ -70,15 +69,6 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
-        self.loras: list[LoRARequest] = []
-        self.lora_manager = self
-
-    def check_pin_capacity(self, lora_int_id: int) -> None:
-        pass
-
-    def add_lora(self, lora_request: LoRARequest) -> bool:
-        self.loras.append(lora_request)
-        return True
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
@@ -100,12 +90,85 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
-    worker._weight_update_lora_sink = None
-    worker._lora_weight_sink = LoRAWeightSink()
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
+    worker.device = torch.device("cpu")
+    worker._staging_executor = None
+    worker._staging_future = None
     return worker
+
+
+class _StagingEngine(_RecordingEngine):
+    supports_staging = True
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.staged: list[dict] = []
+
+    def parse_update_info(self, update_info: dict) -> dict:
+        return update_info
+
+    def stage_weights(self, update_info: dict) -> None:
+        assert self.release.wait(10)
+        if update_info.get("fail"):
+            raise ValueError("stage failed")
+        if update_info.get("touch_live_model"):
+            start_reload(nn.Module())
+        self.staged.append(update_info)
+
+
+def test_start_waits_for_staging_and_drops_a_failed_stage():
+    engine = _StagingEngine()
+    worker = _make_worker(engine)
+
+    worker.stage_weights({"v": 1})
+    assert worker.staging_status() == (False, None)
+    engine.release.set()
+    worker.start_weight_update()
+    assert engine.staged == [{"v": 1}]
+    worker.finish_weight_update()
+
+    worker.stage_weights({"fail": True})
+    assert (future := worker._staging_future) is not None
+    future.exception(timeout=10)
+    assert "stage failed" in str(worker.staging_status()[1])
+    # Never raised at start: ranks whose stage succeeded would be left mid-update.
+    worker.start_weight_update()
+    assert worker._weight_update_active
+
+
+def test_start_raises_a_failed_stage_before_any_worker_starts():
+    calls = []
+
+    class _Engine:
+        def collective_rpc(self, method, kwargs=None):
+            calls.append(method)
+            return [(True, None), (True, "ValueError('stage failed')")]
+
+    llm = RLOfflineMixin.__new__(RLOfflineMixin)
+    llm.llm_engine = _Engine()
+    with pytest.raises(RuntimeError, match="stage failed"):
+        llm.start_weight_update()
+    # Raising inside the collective start would leave the other ranks mid-update.
+    assert calls == ["staging_status"]
+
+
+def test_staging_rejected_inside_update_and_on_live_model():
+    engine = _StagingEngine()
+    engine.release.set()
+    worker = _make_worker(engine)
+
+    worker.start_weight_update()
+    with pytest.raises(RuntimeError, match="during a weight update"):
+        worker.stage_weights({"v": 1})
+    worker.finish_weight_update()
+
+    worker.stage_weights({"touch_live_model": True})
+    assert (future := worker._staging_future) is not None
+    future.exception(timeout=10)
+    assert "cannot run in stage_weights" in str(worker.staging_status()[1])
 
 
 def test_reload_weights_sets_current_config():
@@ -268,43 +331,6 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     assert Worker.has_incomplete_weight_update(worker)
 
 
-def test_lora_update_loads_adapter_and_leaves_base_incomplete():
-    engine = _RecordingEngine(raise_on_update=True)
-    worker = _make_worker(engine)
-    model_runner = _RecordingModelRunner()
-    worker.model_runner = model_runner
-    Worker.start_weight_update(worker)
-    with pytest.raises(ValueError, match="boom"):
-        Worker.update_weights(worker, {"names": ["w"]})
-
-    worker.lora_config = LoRAConfig()
-    worker.model_config = worker.vllm_config.model_config
-    engine.supports_draft_weight_update = True
-    spec = {"lora_name": "a", "lora_int_id": 3, "lora_path": "memory://a@x"}
-    Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
-    assert engine.target is not None
-    engine.target.load_weights([("stale.lora_A.weight", torch.ones(1))])
-    # A new start supersedes the unfinished session and drops its tensors.
-    Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
-    staging = torch.ones(2)
-    engine.target.load_weights([("q_proj.lora_A.weight", staging)])
-    staging.zero_()  # engines reuse their receive buffers
-    assert Worker.finish_weight_update(worker) == {**spec, "is_3d_lora_weight": False}
-
-    (request,) = model_runner.loras
-    assert isinstance(request, _TensorLoRARequest) and request.load_inplace
-    assert (request.lora_name, request.lora_int_id, request.lora_path) == (
-        "a",
-        3,
-        "memory://a@x",
-    )
-    assert request._lora_tensors is not None
-    assert list(request._lora_tensors) == ["q_proj.lora_A.weight"]
-    assert torch.equal(request._lora_tensors["q_proj.lora_A.weight"], torch.ones(2))
-    assert Worker.has_incomplete_weight_update(worker)
-    assert model_runner.target_hook_calls == 0
-
-
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
     engine = _RecordingEngine()
     engine.supports_draft_weight_update = True
@@ -326,11 +352,37 @@ def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
     assert Worker.has_incomplete_weight_update(worker)
 
 
-def test_double_start_raises():
-    worker = _make_worker(_RecordingEngine())
+@pytest.mark.parametrize("received_chunk", [False, True])
+def test_start_while_active_restarts_the_update(received_chunk):
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
     Worker.start_weight_update(worker)
-    with pytest.raises(RuntimeError, match="already"):
-        Worker.start_weight_update(worker)
+    if received_chunk:
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    Worker.start_weight_update(worker)
+    assert engine.start_count == 2
+    assert engine.reset_count == 1
+    assert worker._weight_update_active is True
+    assert Worker.has_incomplete_weight_update(worker)
+
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
+def test_draft_start_abandons_an_open_target_update(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+
+    Worker.start_weight_update(worker)
+    Worker.start_draft_weight_update(worker)
+    assert engine.start_count == 2
+    assert worker._weight_update_is_draft is True
+    Worker.finish_weight_update(worker)
+    assert Worker.has_incomplete_weight_update(worker)
 
 
 def test_update_without_start_raises():

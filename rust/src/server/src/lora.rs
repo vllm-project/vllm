@@ -12,8 +12,8 @@ use thiserror::Error;
 use thiserror_ext::Macro;
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
-use uuid::Uuid;
 use vllm_engine_core_client::EngineCoreClient;
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
@@ -108,6 +108,7 @@ pub(crate) struct LoadedLora {
     pub lora_path: String,
     pub base_model_name: Option<String>,
     pub is_3d_lora_weight: bool,
+    pub lora_version: Option<String>,
 }
 
 impl LoadedLora {
@@ -120,6 +121,7 @@ impl LoadedLora {
             base_model_name: self.base_model_name.clone(),
             load_inplace: false,
             is_3d_lora_weight: self.is_3d_lora_weight,
+            lora_version: self.lora_version.clone(),
         }
     }
 }
@@ -149,8 +151,8 @@ pub(crate) struct LoraManager {
     adapters: RwLock<IndexMap<String, LoadedLora>>,
     /// Monotonic adapter id allocator. LoRA ids are one-indexed.
     id_counter: AtomicU64,
-    /// Serialize dynamic LoRA registry updates around engine utility calls.
-    update_lock: Mutex<()>,
+    /// Serialize updates and remember potentially inconsistent DP adapter slots.
+    update_lock: Mutex<bool>,
     /// Modalities whose `--default-mm-loras` adapter, registered under the
     /// modality's name, serves chat requests that name no adapter.
     default_mm_modalities: Vec<MmModality>,
@@ -186,6 +188,10 @@ pub(crate) enum LoadLoraError {
 pub(crate) enum UnloadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
+    #[error(
+        "Data-parallel LoRA adapters cannot be unloaded. Restart the engine to release adapter slots."
+    )]
+    StaticDataParallel,
     #[error("LoRA adapter `{lora_name}` is not loaded")]
     NotFound { lora_name: String },
     #[error(
@@ -202,6 +208,15 @@ pub(crate) enum UnloadLoraError {
         #[source]
         source: vllm_engine_core_client::Error,
     },
+}
+
+/// Whether adapter slots must stay identical and resident across DP ranks,
+/// like Python's static `DPLoRAManager` mode. Engines report DP > 1 only
+/// for coordinated (MoE) DP; dense DP ranks are independent and report 1.
+/// The engine's own config check already refuses runtime updating and
+/// `max_cpu_loras != max_loras`, like Python's `resolve_dp_lora_mode`.
+fn uses_static_dp_lora(ready: &EngineCoreReadyResponse) -> bool {
+    ready.supports_lora && ready.effective_data_parallel_size > 1
 }
 
 /// Check an adapter's name and path, and that its name does not shadow a
@@ -233,6 +248,17 @@ pub(crate) async fn load_static_loras(
     lora_modules: &[LoraModulePath],
     default_mm_loras: &DefaultMmLoras,
 ) -> anyhow::Result<()> {
+    // Python refuses external and hybrid load balancing in its config check,
+    // but `vllm-rs serve` runs them on internal-LB engines, so check here that
+    // this frontend reaches every rank whose adapter slots it keeps equal.
+    let client = state.engine_core_client();
+    let ready = client.ready_response();
+    anyhow::ensure!(
+        !uses_static_dp_lora(ready)
+            || client.engine_count() as u64 == ready.effective_data_parallel_size,
+        "Data-parallel LoRA requires internal load balancing. External/hybrid load \
+         balancing is not supported."
+    );
     load_lora_modules(state, lora_modules, "--lora-modules").await?;
     let default_mm_loras = (default_mm_loras.iter())
         .map(|(modality, path)| LoraModulePath {
@@ -272,7 +298,7 @@ impl LoraManager {
         Self {
             adapters: RwLock::new(IndexMap::new()),
             id_counter: AtomicU64::new(0),
-            update_lock: Mutex::new(()),
+            update_lock: Mutex::new(false),
             default_mm_modalities: Vec::new(),
         }
     }
@@ -334,6 +360,7 @@ impl LoraManager {
         base_model_names: &[String],
         mut module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         let allowed_prefixes = runtime_lora_allowed_path_prefixes();
         if let Some(canonical_path) =
@@ -341,7 +368,14 @@ impl LoraManager {
         {
             module.path = canonical_path;
         }
-        self.register(engine_core_client, base_model_names, module, load_inplace).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module,
+            load_inplace,
+            lora_version,
+        )
+        .await
     }
 
     /// Load an operator-configured adapter (`--lora-modules`). Unlike the
@@ -353,7 +387,14 @@ impl LoraManager {
         base_model_names: &[String],
         module: &LoraModulePath,
     ) -> Result<LoadedLora, LoadLoraError> {
-        self.register(engine_core_client, base_model_names, module.clone(), false).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module.clone(),
+            false,
+            None,
+        )
+        .await
     }
 
     async fn register(
@@ -362,6 +403,7 @@ impl LoraManager {
         base_model_names: &[String],
         module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         check_lora_module(base_model_names, &module)?;
         let LoraModulePath {
@@ -370,13 +412,31 @@ impl LoraManager {
             base_model_name,
             is_3d_lora_weight,
         } = module;
-        let _guard = self.update_lock.lock().await;
+        let mut load_failed = self.update_lock.lock().await;
         let adapters = self.adapters.read().await;
         let existing_lora_int_id = adapters.get(&lora_name).map(|adapter| adapter.lora_int_id);
         if !load_inplace && existing_lora_int_id.is_some() {
             return Err(LoadLoraError::AlreadyLoaded { lora_name });
         }
-
+        let ready = engine_core_client.ready_response();
+        let static_dp = uses_static_dp_lora(ready);
+        if static_dp {
+            if load_inplace {
+                bail_invalid_adapter!("Data-parallel LoRA does not support load_inplace.");
+            }
+            if *load_failed {
+                bail_invalid_adapter!(
+                    "A previous LoRA load may have left DP ranks out of sync. \
+                     Restart the engine before loading another adapter."
+                );
+            }
+            if adapters.len() >= ready.max_loras as usize {
+                bail_invalid_adapter!(
+                    "Data-parallel LoRA GPU slots are full (max_loras={}).",
+                    ready.max_loras
+                );
+            }
+        }
         let lora_int_id = existing_lora_int_id
             .unwrap_or_else(|| self.id_counter.fetch_add(1, Ordering::Relaxed) + 1);
         let adapter = LoadedLora {
@@ -385,6 +445,7 @@ impl LoraManager {
             lora_path,
             base_model_name,
             is_3d_lora_weight,
+            lora_version,
         };
         drop(adapters);
 
@@ -392,16 +453,28 @@ impl LoraManager {
             load_inplace,
             ..adapter.to_request()
         };
-        let loaded = engine_core_client.add_lora(&lora_request).await.map_err(|source| {
-            LoadLoraError::Engine {
-                lora_name: lora_name.clone(),
-                source,
-            }
+        // Stays set if the reconciliation below cannot list the ranks' adapters.
+        *load_failed = static_dp;
+        let loaded = engine_core_client.add_lora(&lora_request).await;
+        if static_dp && !matches!(&loaded, Ok(true)) {
+            let ranks = engine_core_client
+                .call_utility::<Vec<u64>, _>("list_loras", ())
+                .await
+                .map_err(|source| LoadLoraError::Engine {
+                    lora_name: lora_name.clone(),
+                    source,
+                })?;
+            *load_failed = ranks.iter().any(|ids| ids.contains(&lora_int_id));
+        }
+        let loaded = loaded.map_err(|source| LoadLoraError::Engine {
+            lora_name: lora_name.clone(),
+            source,
         })?;
         if !loaded {
             return Err(LoadLoraError::NotLoaded { lora_name });
         }
         self.adapters.write().await.insert(lora_name, adapter.clone());
+        *load_failed = false;
         Ok(adapter)
     }
 
@@ -413,6 +486,9 @@ impl LoraManager {
         lora_name: &str,
         requested_lora_int_id: Option<u64>,
     ) -> Result<LoadedLora, UnloadLoraError> {
+        if uses_static_dp_lora(engine_core_client.ready_response()) {
+            return Err(UnloadLoraError::StaticDataParallel);
+        }
         let _guard = self.update_lock.lock().await;
         let adapter = self.adapters.read().await.get(lora_name).cloned().ok_or_else(|| {
             UnloadLoraError::NotFound {
@@ -442,45 +518,11 @@ impl LoraManager {
 
         Ok(self.adapters.write().await.shift_remove(lora_name).unwrap_or(adapter))
     }
-
-    /// Adapter for a LoRA weight update session. Each session gets a fresh
-    /// `memory://` path, so prefix-cache keys never mix revisions.
-    pub async fn prepare_weight_update(
-        &self,
-        base_model_names: &[String],
-        lora_name: String,
-        is_3d_lora_weight: bool,
-    ) -> Result<LoadedLora, LoadLoraError> {
-        if lora_name.is_empty() {
-            bail_invalid_adapter!("lora_name must not be empty");
-        }
-        if base_model_names.contains(&lora_name) {
-            return Err(LoadLoraError::BaseModelName { lora_name });
-        }
-        let _guard = self.update_lock.lock().await;
-        let lora_int_id = match self.adapters.read().await.get(&lora_name) {
-            Some(existing) => existing.lora_int_id,
-            None => self.id_counter.fetch_add(1, Ordering::Relaxed) + 1,
-        };
-        let lora_path = format!("memory://{lora_name}@{}", Uuid::new_v4().simple());
-        Ok(LoadedLora {
-            lora_name,
-            lora_int_id,
-            lora_path,
-            base_model_name: None,
-            is_3d_lora_weight,
-        })
-    }
-
-    /// Serve the adapter that a finished LoRA weight update loaded.
-    pub async fn commit_weight_update(&self, adapter: LoadedLora) {
-        let _guard = self.update_lock.lock().await;
-        self.adapters.write().await.insert(adapter.lora_name.clone(), adapter);
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -514,6 +556,7 @@ mod tests {
                 lora_path: "org/adapter-a".to_string(),
                 base_model_name: None,
                 is_3d_lora_weight: false,
+                lora_version: None,
             },
         );
         let base = ServedModelNames::new(vec!["base".to_string()]).with_accept_any(true);
@@ -546,6 +589,7 @@ mod tests {
                     lora_path: format!("org/{lora_name}"),
                     base_model_name: None,
                     is_3d_lora_weight: false,
+                    lora_version: None,
                 },
             );
         }
@@ -589,10 +633,10 @@ mod tests {
 
     #[test]
     fn lora_path_rejects_local_paths_without_prefixes() {
-        assert!(validate_lora_path_access("/tmp/adapter-a", None).is_err());
-        assert!(validate_lora_path_access("./adapter-a", None).is_err());
-        assert!(validate_lora_path_access("~/adapter-a", None).is_err());
-        assert!(validate_lora_path_access("subdir/../../../etc/sensitive", None).is_err());
+        validate_lora_path_access("/tmp/adapter-a", None).unwrap_err();
+        validate_lora_path_access("./adapter-a", None).unwrap_err();
+        validate_lora_path_access("~/adapter-a", None).unwrap_err();
+        validate_lora_path_access("subdir/../../../etc/sensitive", None).unwrap_err();
     }
 
     #[test]
@@ -602,9 +646,7 @@ mod tests {
         let adapter = root.join("adapter-a");
         fs::create_dir_all(&adapter).expect("create relative adapter dir");
 
-        assert!(
-            validate_lora_path_access(adapter.to_str().expect("utf-8 temp path"), None).is_err()
-        );
+        validate_lora_path_access(adapter.to_str().expect("utf-8 temp path"), None).unwrap_err();
 
         fs::remove_dir_all(root).ok();
     }
@@ -645,8 +687,9 @@ mod tests {
         let error =
             validate_lora_path_access(missing.to_str().expect("utf-8 temp path"), Some(&prefixes))
                 .expect_err("missing adapter path should be rejected");
-        assert!(
-            matches!(&error, LoraPathAccessError::NotFound { lora_path } if *lora_path == missing.to_str().unwrap()),
+        assert_matches!(
+            &error,
+            LoraPathAccessError::NotFound { lora_path } if *lora_path == missing.to_str().unwrap(),
             "{error:?}"
         );
 
@@ -663,10 +706,8 @@ mod tests {
 
         let escaped = allowed.join("../private/adapter-a");
         let prefixes = [allowed];
-        assert!(
-            validate_lora_path_access(escaped.to_str().expect("utf-8 temp path"), Some(&prefixes))
-                .is_err()
-        );
+        validate_lora_path_access(escaped.to_str().expect("utf-8 temp path"), Some(&prefixes))
+            .unwrap_err();
 
         fs::remove_dir_all(root).ok();
     }

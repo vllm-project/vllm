@@ -7,6 +7,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::response::sse::Event;
 use futures::{Stream, StreamExt as _};
 use serde::Serialize;
+use tracing::error;
 use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
 
@@ -25,11 +26,16 @@ pub(super) fn messages_stream(
     request_id: String,
     model: String,
     options: ApiServerOptions,
+    count_reasoning_tokens: bool,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    stream_events(stream, request_id, model, options).map(|event| {
+    stream_events(stream, request_id, model, options, count_reasoning_tokens).map(|event| {
         Ok(match event {
             Ok(event) => event.into_sse(),
             Err(error) => {
+                error!(
+                    error = %error.to_unsanitized_error_response().error.message,
+                    "Error in Messages stream"
+                );
                 Event::default().event("error").json(&AnthropicError::from(error).into_body())
             }
         })
@@ -42,6 +48,7 @@ async fn stream_events(
     request_id: String,
     model: String,
     options: ApiServerOptions,
+    count_reasoning_tokens: bool,
     mut y: TryYielder<MessageStreamEvent, ApiError>,
 ) -> Result<(), ApiError> {
     // Chat tool indexes and text/thinking indexes are separate. The Anthropic
@@ -65,6 +72,7 @@ async fn stream_events(
                         prompt_cache_usage,
                     },
                     options.enable_prompt_tokens_details,
+                    None,
                 );
                 y.yield_ok(MessageStreamEvent::MessageStart {
                     message: Box::new(MessagesResponse {
@@ -75,8 +83,8 @@ async fn stream_events(
                         stop_reason: None,
                         stop_sequence: None,
                         usage,
-                        // TODO: return the transfer params once Messages forwards them
-                        // for disaggregated serving, as the chat route does.
+                        // Like Python, streamed replies do not return transfer params:
+                        // P/D proxies send the prefill leg with `stream: false`.
                         kv_transfer_params: None,
                         ec_transfer_params: None,
                     }),
@@ -85,7 +93,7 @@ async fn stream_events(
             }
             ChatEvent::BlockStart { kind, .. } => {
                 let content_block = match kind {
-                    AssistantBlockKind::Text => OutputContentBlock::Text {
+                    AssistantBlockKind::Text { .. } => OutputContentBlock::Text {
                         text: String::new(),
                     },
                     AssistantBlockKind::Reasoning => OutputContentBlock::Thinking {
@@ -109,7 +117,7 @@ async fn stream_events(
                     delta_log.current.push_block_delta(kind, &delta);
                 }
                 let delta = match kind {
-                    AssistantBlockKind::Text => ContentDelta::TextDelta { text: delta },
+                    AssistantBlockKind::Text { .. } => ContentDelta::TextDelta { text: delta },
                     AssistantBlockKind::Reasoning => {
                         ContentDelta::ThinkingDelta { thinking: delta }
                     }
@@ -192,7 +200,11 @@ async fn stream_events(
                     LoggedOutput::StreamComplete,
                     None,
                 );
-                let usage = convert_usage(final_usage.engine, options.enable_prompt_tokens_details);
+                let usage = convert_usage(
+                    final_usage.engine,
+                    options.enable_prompt_tokens_details,
+                    count_reasoning_tokens.then_some(final_usage.reasoning_tokens),
+                );
                 if block_index == 0 {
                     let content_block = OutputContentBlock::Text {
                         text: String::new(),

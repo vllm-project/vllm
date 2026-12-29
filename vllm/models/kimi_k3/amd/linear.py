@@ -17,7 +17,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -93,9 +92,6 @@ from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
-
-logger = init_logger(__name__)
-
 
 # DSA indexer weight rename mapping. Specific rules must come before the
 # generic ".self_attn.indexer." rule: the loop breaks on the first match.
@@ -964,6 +960,8 @@ class KimiDecoderLayer(nn.Module):
 
 
 class KimiLinearModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1149,7 +1147,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
             if not get_pp_group().is_last_rank:
                 return IntermediateTensors(
-                    {"hidden_states": hidden_states, "residual": residual}
+                    {
+                        "hidden_states": hidden_states,
+                        "residual": residual,
+                        **self.pack_local_aux_hidden_states(aux_hidden_states),
+                    }
                 )
 
             # NOTE: the final norm is applied in compute_logits instead of here.
@@ -1185,7 +1187,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         if not get_pp_group().is_last_rank:
             hidden_states = hidden_states + prefix_delta
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
 
         hidden_states = _apply_attn_res(

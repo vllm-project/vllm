@@ -7,7 +7,6 @@ import functools
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 
@@ -16,8 +15,6 @@ __all__ = [
     "flashinfer_trtllm_mxint4_moe",
     "is_flashinfer_mxint4_moe_available",
 ]
-
-logger = init_logger(__name__)
 
 
 @functools.cache
