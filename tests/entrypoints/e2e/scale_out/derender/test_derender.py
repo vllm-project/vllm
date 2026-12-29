@@ -1748,6 +1748,29 @@ async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer, ex
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_harmony_derender_rejects_conflicting_generation_flags(
+    harmony_client, stream
+):
+    field = "generate_chunk" if stream else "generate_response"
+    resp = await harmony_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": stream,
+            field: _e2e_generate_response([42]),
+            "prompt_token_ids": [42],
+            "chat_request": {
+                "messages": [{"role": "assistant", "content": "Hello"}],
+                "add_generation_prompt": True,
+                "chat_template_kwargs": {"continue_final_message": True},
+            },
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "Cannot set both" in resp.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("tool_choice", ["auto", "none"])
 async def test_e2e_harmony_tool_choice_none_drops_tool_calls(
     harmony_client, harmony_tokenizer, tool_choice, stream

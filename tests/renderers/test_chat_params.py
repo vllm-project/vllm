@@ -260,8 +260,10 @@ class TestResolveChatParamsGenerationFlags:
             **(flags if source == "request" else {}),
         )
         error = f"{name} must be a boolean or null"
-        with pytest.raises(VLLMValidationError, match=error):
+        with pytest.raises(VLLMValidationError, match=error) as exc_info:
             request.resolve(config)
+        expected = f"chat_template_kwargs.{name}" if source == "template" else name
+        assert exc_info.value.parameter == expected
 
     def test_continuation_conflicts_with_server_prompt(self) -> None:
         config = ChatTemplateConfig(

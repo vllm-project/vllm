@@ -186,20 +186,25 @@ class RawChatParams(_BaseChatParams):
     def resolve_generation_flags(self, config: "ChatTemplateConfig") -> dict[str, bool]:
         """Merge and validate explicit generation flags without runner defaults."""
         defaults = config.default_chat_template_kwargs or {}
+        template_kwargs = self.chat_template_kwargs or {}
         flags: dict[str, bool] = {}
         for name, override in (
             ("add_generation_prompt", self.add_generation_prompt),
             ("continue_final_message", self.continue_final_message),
         ):
             # Generic filtering drops "auto", which is invalid for these flags.
-            if override is None and self.chat_template_kwargs:
-                override = self.chat_template_kwargs.get(name)
-            value = override if override is not None else defaults.get(name)
+            nested = template_kwargs.get(name)
+            value = override if override is not None else nested
+            if value is None:
+                value = defaults.get(name)
             if value is None:
                 continue
             if not isinstance(value, bool):
+                parameter = name
+                if override is None and nested is not None:
+                    parameter = f"chat_template_kwargs.{name}"
                 raise VLLMValidationError(
-                    f"{name} must be a boolean or null.", parameter=name
+                    f"{name} must be a boolean or null.", parameter=parameter
                 )
             flags[name] = value
 

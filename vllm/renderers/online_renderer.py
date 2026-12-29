@@ -313,7 +313,7 @@ class OnlineRenderer:
     def parser_chat_params(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatParams:
-        """Harmony validates the flags during rendering and ignores template kwargs."""
+        """Harmony validates generation flags separately and ignores template kwargs."""
         return ChatParams() if self.use_harmony else self.effective_chat_params(request)
 
     def prepare_parser(
@@ -647,11 +647,18 @@ class OnlineRenderer:
             engine_input=engine_inputs[0],
         )
 
+    def validate_harmony_generation_flags(
+        self, request: ChatCompletionRequest | ResponsesRequest | None
+    ) -> None:
+        if self.use_harmony and request is not None:
+            params = request.build_chat_params()
+            params.resolve_generation_flags(self.chat_template_config)
+
     def adjust_harmony_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:
         """Validate generation flags before applying Harmony adjustments."""
-        request.build_chat_params().resolve_generation_flags(self.chat_template_config)
+        self.validate_harmony_generation_flags(request)
         if self.parser is not None:
             self.make_parser(request, {}).adjust_request(request=request)
 

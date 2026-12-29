@@ -19,6 +19,7 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import
     MODEL_NAME,
     _generate_logprobs,
     _make_stream_chunk,
+    _make_usage_chunk,
 )
 from tests.utils import RemoteLaunchRenderServer
 from vllm.tokenizers import get_tokenizer
@@ -209,20 +210,33 @@ async def test_streaming_chat_derender_roundtrip(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "chunk, state",
+    [
+        pytest.param(_make_stream_chunk([42]), None, id="first"),
+        pytest.param(_make_stream_chunk([42]), {"role_sent": True}, id="next"),
+        pytest.param(_make_usage_chunk(1), None, id="usage"),
+    ],
+)
+@pytest.mark.parametrize(
     "continue_final, message, param",
     [
         (True, "Cannot set both", None),
-        ("false", "must be a boolean or null", "continue_final_message"),
+        (
+            "false",
+            "must be a boolean or null",
+            "chat_template_kwargs.continue_final_message",
+        ),
     ],
 )
 async def test_streaming_derender_reports_generation_flag_errors(
-    client, continue_final, message, param
+    client, chunk, state, continue_final, message, param
 ):
     resp = await client.post(
         "/v1/chat/completions/derender",
         json={
             "stream": True,
-            "generate_chunk": _make_stream_chunk([42]).model_dump(mode="json"),
+            "generate_chunk": chunk.model_dump(mode="json"),
+            "stream_state": state,
             "chat_request": {
                 "messages": [{"role": "assistant", "content": "Hello"}],
                 "add_generation_prompt": True,
