@@ -526,6 +526,21 @@ def fused_experts_cpu(
     )
 
 
+if hasattr(torch.ops._C, "quantize_fp8e4m3_vec"):
+
+    @register_fake("_C::quantize_fp8e4m3_vec")
+    def quantize_fp8e4m3_vec_fake(
+        input: torch.Tensor,
+        channelwise: bool,
+        scale_opt: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scale_shape = (input.size(0),) if channelwise else (1,)
+        return (
+            torch.empty(input.shape, dtype=torch.float8_e4m3fn, device=input.device),
+            torch.empty(scale_shape, dtype=torch.float32, device=input.device),
+        )
+
+
 if hasattr(torch.ops._C, "int8_scaled_mm_with_quant"):
 
     @register_fake("_C::int8_scaled_mm_with_quant")
