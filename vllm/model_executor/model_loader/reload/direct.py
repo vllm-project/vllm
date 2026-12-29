@@ -26,7 +26,9 @@ owner's `begin`.
 """
 
 import weakref
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 
 import torch
@@ -48,6 +50,8 @@ __all__ = [
     "direct_reload_enabled",
     "direct_reload_refusal",
     "finish_direct_reload",
+    "has_checkpoint_layout",
+    "is_module_skipped_in_reload",
     "loadable_tensors",
     "mark_loaded",
     "record_checkpoint_layout",
@@ -126,6 +130,33 @@ def reloads_directly(model: torch.nn.Module) -> bool:
 def direct_reload_active(model: torch.nn.Module) -> bool:
     """Whether `model` is between `begin_direct_reload` and its finish."""
     return getattr(model, "_direct_reload_begun", False)
+
+
+def has_checkpoint_layout(module: torch.nn.Module) -> bool:
+    """Whether `module` has direct-reload checkpoint layouts recorded."""
+    return any(hasattr(p, "_ckpt") for p in module.parameters())
+
+
+_skipped_reload_modules: ContextVar[Collection[int]] = ContextVar(
+    "skipped_reload_modules", default=()
+)
+
+
+@contextmanager
+def _skipped_modules_context(skip: Collection[int]):
+    if not skip:
+        yield
+        return
+    token = _skipped_reload_modules.set(skip)
+    try:
+        yield
+    finally:
+        _skipped_reload_modules.reset(token)
+
+
+def is_module_skipped_in_reload(module: torch.nn.Module) -> bool:
+    """Whether the active partial direct reload left `module` unchanged."""
+    return id(module) in _skipped_reload_modules.get()
 
 
 def _layout(t: torch.Tensor) -> tuple:
@@ -467,4 +498,5 @@ def finish_direct_reload(
         if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             module.__dict__.pop("_already_called_process_weights_after_loading", None)
 
-    process_weights_after_loading(model, model_config, device, skip=skip)
+    with _skipped_modules_context(skip):
+        process_weights_after_loading(model, model_config, device, skip=skip)

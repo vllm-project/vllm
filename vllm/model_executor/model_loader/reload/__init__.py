@@ -22,6 +22,7 @@ __all__ = [
     "finalize_layerwise_processing",
     "finalize_layerwise_reload",
     "finish_reload",
+    "is_module_skipped_in_reload",
     "LoadPlan",
     "SparsePlan",
     "check_plannable",
@@ -30,10 +31,12 @@ __all__ = [
     "plan_loads",
     "maybe_rewrap_lora",
     "maybe_unwrap_lora",
+    "reloads_layerwise",
     "start_reload",
     "weight_update_active",
 ]
 
+from .direct import is_module_skipped_in_reload
 from .layerwise import (
     finalize_layerwise_processing,
     finalize_layerwise_reload,
@@ -44,6 +47,7 @@ from .lifecycle import (
     finish_reload,
     maybe_rewrap_lora,
     maybe_unwrap_lora,
+    reloads_layerwise,
     start_reload,
     weight_update_active,
 )

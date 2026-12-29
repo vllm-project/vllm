@@ -68,8 +68,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import (
+    is_module_skipped_in_reload,
+    reloads_layerwise,
+)
 from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
-from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import is_weights_pre_processed, kernel_parameters
@@ -485,21 +488,42 @@ class Qwen3NextAttention(nn.Module):
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
-        """Group Q and gate rows once so the unfused split can return views."""
+        """Group Q and gate rows once so the unfused split can return views.
+
+        Under `weights_already_processed`, layout selection follows the
+        `_q_gate_deinterleaved` marker buffer exported with pre-processed
+        weights (or preserved on the module across `is_checkpoint_format=False`
+        in-place reloads, which must match the model's current runtime layout).
+        """
+        if is_module_skipped_in_reload(self.qkv_proj):
+            return
+
+        if is_weights_pre_processed():
+            marker = self._buffers.get("_q_gate_deinterleaved")
+            saved_deinterleaved = marker is not None and not marker.is_meta
+            if saved_deinterleaved:
+                self.register_buffer("_q_gate_deinterleaved", marker, persistent=False)
+                if (
+                    not self._can_deinterleave_q_gate
+                    or self.use_fused_qk_norm_rope_gate
+                    or hasattr(self.qkv_proj, "base_layer")
+                ):
+                    raise RuntimeError(
+                        "Pre-processed QKV weights use de-interleaved Q/gate "
+                        "layout, which is incompatible with the current "
+                        "attention, LoRA, or reload configuration."
+                    )
+            self.use_deinterleaved_q_gate = saved_deinterleaved
+            return
+
         self.use_deinterleaved_q_gate = False
+        if "_q_gate_deinterleaved" in self._buffers:
+            delattr(self, "_q_gate_deinterleaved")
         if not self._can_deinterleave_q_gate or self.use_fused_qk_norm_rope_gate:
             return
 
-        pre_processed = is_weights_pre_processed()
-        if (
-            not pre_processed
-            and self.qkv_proj in LAYERWISE_INFO
-            and not any(
-                hasattr(p, "_ckpt") for p in self.qkv_proj.parameters(recurse=False)
-            )
-        ):
-            # Model fell back to layerwise reload (no direct-reload `_ckpt`
-            # record); remember to skip on subsequent reloads.
+        if reloads_layerwise(self.qkv_proj):
+            # Model fell back to layerwise reload; skip on subsequent reloads.
             self._can_deinterleave_q_gate = False
             return
 
@@ -507,15 +531,17 @@ class Qwen3NextAttention(nn.Module):
         if channels is None:
             return
 
-        if not pre_processed:
-            for param, dim in channels:
-                # [..., heads, 2, head_dim, ...] -> [..., 2, heads, head_dim, ...]
-                q_gate = param.narrow(dim, 0, 2 * self.q_size)
-                heads = q_gate.unflatten(dim, (self.num_heads, 2, self.head_dim))
-                reordered = (
-                    heads.transpose(dim, dim + 1).flatten(dim, dim + 2).contiguous()
-                )
-                q_gate.copy_(reordered)
+        for param, dim in channels:
+            # [..., heads, 2, head_dim, ...] -> [..., 2, heads, head_dim, ...]
+            q_gate = param.narrow(dim, 0, 2 * self.q_size)
+            heads = q_gate.unflatten(dim, (self.num_heads, 2, self.head_dim))
+            reordered = heads.transpose(dim, dim + 1).flatten(dim, dim + 2).contiguous()
+            q_gate.copy_(reordered)
+        self.register_buffer(
+            "_q_gate_deinterleaved",
+            torch.empty(0, dtype=torch.uint8, device="cpu"),
+            persistent=False,
+        )
         self.use_deinterleaved_q_gate = True
 
     def _project_qkv_gate(

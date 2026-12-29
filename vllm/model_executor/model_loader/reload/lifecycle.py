@@ -7,14 +7,24 @@ import torch
 
 from vllm.config import ModelConfig
 
-from .direct import begin_direct_reload, finish_direct_reload, reloads_directly
-from .layerwise import finalize_layerwise_reload, initialize_layerwise_reload
+from .direct import (
+    begin_direct_reload,
+    finish_direct_reload,
+    has_checkpoint_layout,
+    reloads_directly,
+)
+from .layerwise import (
+    LAYERWISE_INFO,
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+)
 from .staging import check_not_staging
 
 __all__ = [
     "finish_reload",
     "maybe_rewrap_lora",
     "maybe_unwrap_lora",
+    "reloads_layerwise",
     "start_reload",
     "weight_update_active",
 ]
@@ -28,6 +38,15 @@ def weight_update_active() -> bool:
     only part of the checkpoint. Process-wide, so a module nested in the model
     passed to `start_reload` sees it too."""
     return _weight_update_active
+
+
+def reloads_layerwise(module: torch.nn.Module) -> bool:
+    """Whether `module` was registered for reloading and fell back to layerwise."""
+    return (
+        module in LAYERWISE_INFO
+        and not reloads_directly(module)
+        and not has_checkpoint_layout(module)
+    )
 
 
 def maybe_unwrap_lora(model: torch.nn.Module) -> None:

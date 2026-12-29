@@ -11,8 +11,14 @@ from tests.config_utils import create_test_model_config, create_test_vllm_config
 from vllm.config import LoRAConfig, WeightTransferConfig, set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.model_loader import reload
-from vllm.model_executor.model_loader.reload.direct import reloads_directly
-from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.model_loader.reload.direct import (
+    reloads_directly,
+    track_loaded_params,
+)
+from vllm.model_executor.model_loader.utils import (
+    _register_processed_tensors,
+    process_weights_after_loading,
+)
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed
 from vllm.platforms import current_platform
@@ -155,6 +161,8 @@ def test_q_gate_reload(dist_init, monkeypatch, mode, online_expert, update_qkv):
     process_weights_after_loading(model, config, device)
     direct = mode != "layerwise" and not online_expert
     assert reloads_directly(model) == direct
+    assert reload.reloads_layerwise(model) == (not direct)
+    assert reload.reloads_layerwise(attn) == (not direct)
     assert attn.use_deinterleaved_q_gate == direct
     expected = (
         {name: p.clone() for name, p in proj.named_parameters()} if direct else raw
@@ -168,6 +176,138 @@ def test_q_gate_reload(dist_init, monkeypatch, mode, online_expert, update_qkv):
     for name, param in proj.named_parameters():
         target = expected[name] + 1 if update_qkv else expected[name]
         assert torch.equal(param, target)
+
+
+@torch.no_grad()
+def test_q_gate_partial_direct_reload(dist_init, monkeypatch):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    attn = _gated_attention()
+    # Avoid CPU weight prepacking on linear layers while keeping norm/RoPE fp32.
+    attn.qkv_proj.double()
+    attn.o_proj.double()
+
+    class _AttnModel(torch.nn.Module):
+        def __init__(self, layer: torch.nn.Module) -> None:
+            super().__init__()
+            self.attn = layer
+
+        def load_weights(self, weights):
+            params = dict(self.named_parameters())
+            loaded = set()
+            for name, tensor in weights:
+                param = params[name]
+                loader = getattr(param, "weight_loader", None)
+                if name.startswith("attn.qkv_proj.") and loader is not None:
+                    loader(param, tensor, None)
+                elif loader is not None:
+                    loader(param, tensor)
+                else:
+                    param.data.copy_(tensor)
+                loaded.add(name)
+            return loaded
+
+    model = _AttnModel(attn)
+    config, device = create_test_model_config(attn.config), torch.device("cpu")
+    rng = torch.Generator().manual_seed(42)
+    raw = {
+        name: torch.randn(p.shape, dtype=p.dtype, generator=rng)
+        for name, p in model.named_parameters()
+    }
+    x = torch.randn(8, attn.hidden_size, generator=rng)
+    positions = torch.arange(x.size(0))
+
+    def project():
+        qkv = torch.nn.functional.linear(
+            x, attn.qkv_proj.weight.float(), attn.qkv_proj.bias.float()
+        )
+        return attn._project_qkv_gate(qkv, positions)
+
+    reload.record_metadata_for_reloading(model)
+    track_loaded_params(model)
+    model.load_weights(raw.items())
+    expected = project()
+    process_weights_after_loading(model, config, device)
+    assert reloads_directly(model)
+    assert attn.use_deinterleaved_q_gate
+    deinterleaved = {k: p.clone() for k, p in attn.qkv_proj.named_parameters()}
+    torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    # Partial update omitting QKV must leave its de-interleaved rows untouched.
+    reload.start_reload(model)
+    model.load_weights([("attn.o_proj.weight", raw["attn.o_proj.weight"] + 1)])
+    reload.finish_reload(model, config, device, allow_partial=True)
+    assert attn.use_deinterleaved_q_gate
+    for name, param in attn.qkv_proj.named_parameters():
+        assert torch.equal(param, deinterleaved[name])
+    assert torch.equal(attn.o_proj.weight, raw["attn.o_proj.weight"] + 1)
+    torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    # Partial update resending QKV must de-interleave the new rows once.
+    reload.start_reload(model)
+    model.load_weights(
+        [
+            (f"attn.qkv_proj.{k}", raw[f"attn.qkv_proj.{k}"] + 2)
+            for k in ("weight", "bias")
+        ]
+    )
+    reload.finish_reload(model, config, device, allow_partial=True)
+    assert attn.use_deinterleaved_q_gate
+    for name, param in attn.qkv_proj.named_parameters():
+        assert torch.equal(param, deinterleaved[name] + 2)
+    assert torch.equal(attn.o_proj.weight, raw["attn.o_proj.weight"] + 1)
+
+
+@pytest.mark.parametrize("saved_deinterleaved", [False, True])
+@torch.no_grad()
+def test_q_gate_pre_processed_weights_match_saved_layout(
+    dist_init, saved_deinterleaved
+):
+    from vllm.preload.ipc_backends.base import storage_bytes
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.utils import build_manifest, rebuild_tensors
+
+    source = _gated_attention(deinterleave=saved_deinterleaved)
+    rng = torch.Generator().manual_seed(42)
+    source.qkv_proj.weight.normal_(generator=rng)
+    source.qkv_proj.bias.normal_(generator=rng)
+    x = torch.randn(8, source.hidden_size, generator=rng)
+    positions = torch.arange(x.size(0))
+
+    def project(attn):
+        qkv = torch.nn.functional.linear(x, attn.qkv_proj.weight, attn.qkv_proj.bias)
+        return attn._project_qkv_gate(qkv, positions)
+
+    expected = project(source)
+    finalize_model_weights(source)
+    assert source.use_deinterleaved_q_gate == saved_deinterleaved
+
+    tensors, kinds, aliases = collect_tensors(source)
+    manifest, storages = build_manifest(tensors, kinds)
+    rebuilt = rebuild_tensors(manifest, [storage_bytes(s).clone() for s in storages])
+
+    target = _gated_attention(deinterleave=True)
+    _register_processed_tensors(target, rebuilt, manifest, aliases)
+    with weights_already_processed():
+        finalize_model_weights(target)
+    assert target.use_deinterleaved_q_gate == saved_deinterleaved
+    assert "_q_gate_deinterleaved" not in target.state_dict()
+    torch.testing.assert_close(project(target), expected, rtol=0, atol=0)
+
+    if saved_deinterleaved:
+        target.use_fused_qk_norm_rope_gate = True
+        with (
+            pytest.raises(RuntimeError, match="de-interleaved"),
+            weights_already_processed(),
+        ):
+            finalize_model_weights(target)
+
+        lora_target = _gated_attention(deinterleave=True, lora_config=LoRAConfig())
+        _register_processed_tensors(lora_target, rebuilt, manifest, aliases)
+        with (
+            pytest.raises(RuntimeError, match="de-interleaved"),
+            weights_already_processed(),
+        ):
+            finalize_model_weights(lora_target)
 
 
 @pytest.mark.parametrize(
