@@ -44,7 +44,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         prefill_mode = cudagraph_mode
         if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # A FULL graph would hold the unpartitioned batch.
-            prefill_mode = cudagraph_mode.mixed_mode()
+            prefill_mode = (
+                CUDAGraphMode.PIECEWISE
+                if cudagraph_mode.has_piecewise_cudagraphs()
+                else CUDAGraphMode.NONE
+            )
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,

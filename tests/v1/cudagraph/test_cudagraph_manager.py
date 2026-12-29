@@ -1312,12 +1312,16 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
 
 
 @pytest.mark.parametrize(
-    "num_reqs,num_spec_tokens,shard_decodes,target_tokens,draft_mode",
+    "num_reqs,num_spec_tokens,shard_decodes,target_tokens,mode,draft_mode",
     [
-        pytest.param(3, 3, False, 12, CUDAGraphMode.NONE, id="dcp-3x4"),
-        pytest.param(1, 2, True, 3, CUDAGraphMode.NONE, id="no-dcp-1x3"),
-        pytest.param(4, 3, False, 16, CUDAGraphMode.PIECEWISE, id="same-size"),
+        (3, 3, False, 12, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.NONE),
+        (1, 2, True, 3, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.NONE),
+        (4, 3, False, 16, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
+        # Without PIECEWISE graphs it runs eagerly, never in a FULL graph.
+        (4, 3, False, 16, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (4, 3, False, 16, CUDAGraphMode.FULL, CUDAGraphMode.NONE),
     ],
+    ids=["dcp-3x4", "no-dcp-1x3", "same-size", "full-decode-only", "full"],
 )
 def test_pcp_draft_prefill_keeps_the_target_size(
     monkeypatch,
@@ -1325,6 +1329,7 @@ def test_pcp_draft_prefill_keeps_the_target_size(
     num_spec_tokens,
     shard_decodes,
     target_tokens,
+    mode,
     draft_mode,
 ):
     """The target's FULL decode sizes can be missing from the draft's PIECEWISE
@@ -1390,7 +1395,7 @@ def test_pcp_draft_prefill_keeps_the_target_size(
         _run_multi_step_decode=MagicMock(),
     )
     monkeypatch.setattr(spec_module, "prepare_prefill_inputs", MagicMock())
-    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+    speculator.init_cudagraph_manager(mode)
     assert speculator.prefill_cudagraph_manager is not None
     speculator.prefill_cudagraph_manager._graphs_captured = True
 
