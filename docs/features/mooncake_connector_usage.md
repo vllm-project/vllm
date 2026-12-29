@@ -236,9 +236,10 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 - **layerwise_transfer_interval**: Positive integer, default `1`. In layerwise mode, P attempts a batch submission after this many distinct transformer-layer save hooks in each forward. For example, `"kv_connector_extra_config": {"transfer_mode": "layerwise", "layerwise_transfer_interval": 4}` batches every four layers. Set this on P; D does not need the same interval. Repeated hooks for the same layer do not count toward a new batch. A single readiness event fences each batch, and all ready descriptors for the same destination session (including multiple requests) share a WRITE call. In-flight sends or late D readiness may merge more layers into a later batch. Cached-prefix transfers can start immediately; `wait_for_save` flushes remaining layers, including a partial final batch. Larger intervals reduce event/submission overhead but delay transfer overlap; they do not reduce model compute operators or KV payload bytes. Ignored in request mode.
 - **num_workers**: Size of the thread pool one worker uses to move KV caches: the prefiller's send pool with `MooncakeConnector`, the decoder's read pool with `MooncakePullConnector`. (default 10)
 - **mooncake_protocol**: Mooncake connector protocol. (default "rdma")
-- **device_name**: Comma-separated whitelist of RDMA devices (e.g. `"mlx5_0,mlx5_1"`) to restrict topology discovery to. Empty discovers every device. Useful on hosts exposing a mix of InfiniBand and RoCE ports, where both peers must settle on the same link layer.
+- **device_name** restricts RDMA discovery to a comma-separated list of devices such as `"mlx5_0,mlx5_1"`. An empty name leaves the choice to Mooncake and any filters in `tent_config` or the environment.
 - **transfer_engine**: `"te"` (default) or `"tent"`, the Mooncake transfer engine that moves the KV blocks. `"te"` is Mooncake's Transfer Engine; `"tent"` is Transfer Engine NEXT. Left unset, `MC_USE_TENT` or `MC_USE_TEV1` selects `"tent"`; setting `"te"` while either variable is set is an error rather than a silent override. Both sides of a transfer must run the same engine.
-- **tent_config**: Optional object deep-merged into the TENT configuration vLLM generates. The generated keys cover `metadata_type`, `rpc_server_hostname`, the requested transport, the RDMA device whitelist, and `metrics.enabled`; overrides replace them.
+- **tent_config** adds native TENT settings and can replace generated defaults. Explicit protocol and device requirements must agree with the top-level fields.
+- **config_report_dir** selects the absolute directory for [startup reports](#startup-reports). Omit it to use the vLLM cache or set it to `null` or `""` to disable file output.
 - **transfer_timeout_s**: Seconds a `"tent"` transfer waits for the engine before giving up on it. (default 60) `0` waits forever, which leaves a sender pinned when a peer disappears mid-transfer. On expiry the engine drains in-flight work and either returns each range's terminal state or raises if descriptors remain pending.
 - **kv_lease_duration**: Seconds the prefiller holds a finished request's KV blocks before the decoder must renew them. (default unset)
     - Unset keeps the fixed `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
@@ -269,6 +270,55 @@ With `transfer_engine: "tent"`, vLLM submits the KV ranges ready for a peer in o
 - The engine names its segment after the configured `rpc_server_hostname`; that name has to be the address peers reach this worker by.
 - TENT metrics are off by default because the connector passes no metrics port; set `tent_config: {"metrics": {"enabled": true, "http_port": 9100 + rank}}` to enable the engine's own HTTP metrics without colliding with other ranks on the host.
 - `mooncake_protocol` and `device_name` keep their meaning: the protocol (`rdma`, `tcp`, or `memfabric`) selects the TENT transport, and the whitelist becomes `topology/rdma_whitelist`. With `rdma`, NVLink stays enabled next to it so same-host peers use it; other protocols turn it off.
+
+### Startup reports
+
+Use the startup report to check which settings Mooncake applied on each rank and why they may differ from what you requested. After initializing the transfer engine and before registering KV memory, each worker compares its connector configuration with the settings returned by `get_config_report()` and writes a YAML file. Comparing reports across ranks can reveal different environment overrides or NIC limits.
+
+Under `settings`, `vllm.*` records the connector inputs and `mooncake.*` records the engine settings. For a Mooncake setting, `source` identifies which input determined the `resolved` value, `history` lists the other inputs, and `effective` shows what the engine actually used.
+
+!!! note "Configuration checks"
+    The worker reports all conflicts with explicit functional requirements before failing startup. Changes to the default protocol or performance settings only trigger warnings. If `get_config_report()` is missing or fails, the worker skips native checks and YAML output.
+
+| Setting type | Requested | Effective | Worker action |
+| --- | --- | --- | --- |
+| Functional | Explicit `mooncake_protocol=rdma` | `MC_FORCE_TCP=1` forces TCP | Fail startup |
+| Functional | `device_name=mlx5_0` | RDMA is active with only `mlx5_1` on the whitelist | Fail startup |
+| Performance | `MC_MAX_WR=65536` | The NIC limits `max_qp_wr` to `32768` | Warn and continue |
+
+!!! tip "Find the full report"
+    Search the worker log for `Mooncake configuration` to find each rank's YAML report. The default directory is `$VLLM_CACHE_ROOT/mooncake/config_reports/instance-<instance_id>/`. Set `config_report_dir` to `null` or `""` to disable file output while keeping checks and logs.
+
+In this excerpt from a prefiller's report, `tent_config` requested a queue depth of 4096. The environment variable `MC_MAX_WR` overrode it with 65536, but the NIC limited it to 32768. The worker recorded both changes in one warning and continued startup.
+
+```yaml
+report_version: 1
+worker:
+  kv_role: kv_producer
+  rank: 0
+native:
+  schema_version: 1
+validation:
+  result: no_conflict
+  errors: []
+  warnings:
+    - key: mooncake.tent.transports.rdma.endpoint.max_qp_wr
+      changes: [input_override, effective_change]
+      inputs: {MC_MAX_WR: 65536, caller_config: 4096}
+      evidence:
+        - key: mooncake.tent.transports.rdma.endpoint.max_qp_wr
+          effective: 32768
+          reason: device_limit
+settings:
+  mooncake.tent.transports.rdma.endpoint.max_qp_wr:
+    source: MC_MAX_WR
+    resolved: 65536
+    effective: 32768
+    reason: device_limit
+    history:
+      - {source: native_default, value: 256}
+      - {source: caller_config, value: 4096}
+```
 
 ## Prometheus metrics
 
