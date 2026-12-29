@@ -25,12 +25,14 @@ from vllm.model_executor.layers.quantization.modelopt import (
     Shapes,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    FLOAT4_E2M1_MAX_RECIPROCAL,
+    _round_to_fp4,
     dequantize_to_dtype,
     ref_nvfp4_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Static
 from vllm.model_executor.utils import replace_parameter
-from vllm.models.muse_glimmer.amd import decode_gemm
+from vllm.models.muse_glimmer.amd import decode_gemm, wide_gemm
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -200,6 +202,21 @@ def _gemm(
     )
 
 
+@triton.jit
+def _round_to_f16(X, G, Y, K: tl.constexpr, T: tl.constexpr, E2M1_INV: tl.constexpr):
+    # ref_nvfp4_quant_dequant without its last step: `G` times the rounded
+    # activations, E2M1 times an E4M3 scale, which F16 holds exactly.
+    start = tl.program_id(0) * K + tl.program_id(1) * T
+    k = start + tl.arange(0, T // 16)[:, None] * 16 + tl.arange(0, 16)[None, :]
+    x = tl.load(X + k).to(tl.float32)
+    g = tl.load(G)
+    scale = tl.clamp(g * (tl.max(tl.abs(x), axis=1) * E2M1_INV), -448.0, 448.0)
+    scale = scale.to(tl.float8e4nv).to(tl.float32)
+    inverse = tl.where(scale == 0.0, 0.0, g / scale)
+    v = _round_to_fp4(tl.clamp(x * inverse[:, None], -6.0, 6.0))
+    tl.store(Y + k, (v * scale[:, None]).to(tl.float16))
+
+
 @triton.jit(do_not_specialize=["size"])
 def _reduce(T, Y, G, size, SK: tl.constexpr, B: tl.constexpr):
     j = tl.program_id(0) * B + tl.arange(0, B)
@@ -328,6 +345,23 @@ def _linear(
     return y
 
 
+def _wide_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    g: torch.Tensor,
+    packed_scales: torch.Tensor,
+    gx: torch.Tensor | None,
+) -> torch.Tensor:
+    """`_linear` on wide_gemm.py's kernel. With `gx`, the activations are rounded
+    to NVFP4 with that global multiplier."""
+    if gx is not None:
+        m, k = x.shape
+        rounded = torch.empty((m, k), dtype=torch.float16, device=x.device)
+        _round_to_f16[(m, k // 512)](x, gx, rounded, k, 512, FLOAT4_E2M1_MAX_RECIPROCAL)
+        x = rounded
+    return wide_gemm.wide_gemm(x, w, packed_scales, g, gx)
+
+
 class _GlimmerNvFp4Kernel(EmulationNvFp4LinearKernel):
     def __init__(self, config: NvFp4LinearLayerConfig) -> None:
         super().__init__(config)
@@ -360,6 +394,8 @@ class _GlimmerNvFp4Kernel(EmulationNvFp4LinearKernel):
             layer.weight_scale_packed = None
             return
         decode_gemm.warm(n, k, w.device)
+        if wide_gemm.available():
+            wide_gemm.warm(n, k, w.device)
         packed_scales = decode_gemm.pack_scales(s.view(torch.uint8))
         # A parameter, so that a reload in the kernels' format sends it too
         replace_parameter(layer, "weight_scale_packed", packed_scales)
@@ -389,15 +425,18 @@ class _GlimmerNvFp4Kernel(EmulationNvFp4LinearKernel):
             )
             return F.linear(x, weight, bias)
         a = x.reshape(-1, x.shape[-1]).contiguous()
-        if not layer.is_w4a16_nvfp4:
-            a = ref_nvfp4_quant_dequant(a, layer.input_global_scale_inv, 16)
-        y = _linear(
-            a,
-            layer.weight,
-            layer.weight_scale,
-            layer.weight_global_scale,
-            packed_scales,
-        )
+        w, s, g = layer.weight, layer.weight_scale, layer.weight_global_scale
+        gx = None if layer.is_w4a16_nvfp4 else layer.input_global_scale_inv
+        if (
+            packed_scales is not None
+            and wide_gemm.supports(a.size(0), w.size(0), a.size(1), gx is not None)
+            and not torch.compiler.is_compiling()
+        ):
+            y = _wide_linear(a, w, g, packed_scales, gx)
+        else:
+            if gx is not None:
+                a = ref_nvfp4_quant_dequant(a, gx, 16)
+            y = _linear(a, w, s, g, packed_scales)
         if bias is not None:
             y = y + bias
         return y.view(*x.shape[:-1], y.size(-1))
