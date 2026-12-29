@@ -34,7 +34,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentContext,
     ParentManager,
     SecondaryTierManager,
-    SecondaryTierRequestContext,
+    StoreScope,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
@@ -90,8 +90,8 @@ class _FakeTier(SecondaryTierManager):
         self.polls += 1
         return ()
 
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
-        return SecondaryTierRequestContext()
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
+        return StoreScope.NEW
 
     def drain_jobs(self) -> None:
         pass

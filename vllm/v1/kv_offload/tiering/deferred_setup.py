@@ -11,7 +11,7 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
-    SecondaryTierRequestContext,
+    StoreScope,
 )
 
 logger = init_logger(__name__)
@@ -75,12 +75,12 @@ class DeferredPrimaryRegionSetup(SecondaryTierManager):
     def is_ready(self) -> bool:
         return self._ready
 
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
         if self._ready:
             return super().on_new_request(req_context)
         assert self._skipped_requests is not None
         self._skipped_requests.add(req_context.req_id)
-        return SecondaryTierRequestContext(receives_stores=False)
+        return StoreScope.NONE
 
     def _request_is_ready(self, req_context: ReqContext) -> bool:
         return self._ready and (

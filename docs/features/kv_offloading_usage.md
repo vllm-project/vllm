@@ -227,6 +227,14 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP and DCP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
 
+With `store_trigger="on_compute"`, the connector also offers cached attention
+chunks to the CPU tier when a request starts or resumes. For example, if the
+GPU supplies the first two chunks and the CPU supplies the third, the CPU
+tier can refresh all three and restore any missing GPU-served chunks.
+Request-level tiers such as P2P can receive these hits. The filesystem tier
+only receives newly computed chunks. This behavior is automatic and requires
+no additional setting.
+
 ## Canonical Layout
 
 By default, each worker copies its own GPU page to the CPU tier unchanged, so an offloaded block is stored in whatever form that worker happens to hold it.
@@ -805,6 +813,8 @@ Implement `SecondaryTierManager` (`vllm/v1/kv_offload/tiering/base.py`) in your 
 ```
 
 `type` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `module_path` and looks up `type` as a class name in that module.
+
+`on_new_request()` returns a `StoreScope` that selects which of the request's chunks the tier stores: `NEW` (default) for the ones the request computes, `REQUEST` for every chunk including cache hits, or `NONE`.
 
 A `submit_load()` implementation receives its `TransferJob` un-materialized: promotion jobs allocate their primary-tier CPU slots lazily, so the tier must call `job_metadata.materialize()` before reading `keys` or `chunk_ids`, which raise `ValueError` until then. A `False` return means the primary tier could not fit the promotion. In that case, complete the job without transferring (the manager marks those chunks for recomputation). `job_metadata.materialize()` must be called under the `manager_lock`. It is safe to call `job_metadata.materialize()` inside `submit_load()`, without explicit lock acquisition, as `submit_load()` is called with the lock held. If materializing from a tier worker thread,
 

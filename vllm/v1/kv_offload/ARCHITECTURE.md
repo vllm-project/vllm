@@ -45,7 +45,7 @@ Native offload core
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
-| Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
+| Store triggers (`on_compute`, `on_hit`, `on_handoff`, `on_preemption`) | When finished/prompt/hit/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
@@ -78,9 +78,10 @@ Native offload core
    reports the keys a request gains through `on_request_keys`, before the
    commit or store that first passes them, and the tiering manager forwards
    them to its tiers.
-   `RequestOffloadingContext` is the manager's `on_new_request` return: the
-   offload policy it applies to that request, not stored state. Managers and
-   tiers key their own per-request state by `req_id`.
+   Managers and tiers key their own per-request state by `req_id`. A secondary
+   tier's `on_new_request` returns its `StoreScope` for the request: no chunks,
+   the ones the request computes, or all of them. The tiering manager keeps and
+   applies it. The connector never sees it.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires

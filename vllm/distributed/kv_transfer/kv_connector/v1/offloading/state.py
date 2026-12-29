@@ -33,7 +33,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     StoreTrigger,
     TierFilter,
     TierMatcher,
@@ -489,7 +488,6 @@ def parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
 class RequestOffloadState:
     config: SchedulerOffloadConfig
     req: Request
-    offloading_context: RequestOffloadingContext
     load_tier_filter: TierFilter = field(init=False)
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
@@ -501,6 +499,8 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Set while lookup is deferred or restarted, until the first scheduled step.
+    admission_pending: bool = False
     # Offload tokens beyond the locally computed prefix that this admission's
     # own lookup confirmed readable from the offload tiers and Core adopted.
     # 0 when lookup missed (e.g. when this connector cannot read the

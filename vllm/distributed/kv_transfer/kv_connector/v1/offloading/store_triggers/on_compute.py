@@ -31,10 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_offload.base import (
-    OffloadPolicy,
-    StoreTrigger,
-)
+from vllm.v1.kv_offload.base import StoreTrigger
 
 logger = init_logger(__name__)
 
@@ -77,22 +74,24 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._drain_declines: dict[ReqId, int] = {}
 
     @override
-    def on_load_scheduled(
+    def on_request_admitted(
         self,
         req_status: RequestOffloadState,
-        num_cached_tokens: int,
+        num_hit_tokens: int,
     ) -> None:
-        # Skip prefix-hit chunks for block-level policy; for
-        # request-level, the next stored chunk stays at 0 so all
-        # chunks (including hits) are offloaded.
+        # Start at the hit boundary: ON_HIT offers the chunks below it.
         # Round down: after a partial-tail hit the last chunk is only
         # checkpointed up to the hit, so it must still be offered.
-        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
-            return
-        self._next_stored_chunk_idxs[req_status.req.request_id] = [
-            num_cached_tokens // group_config.tokens_per_chunk
+        req_id = req_status.req.request_id
+        next_idxs = [
+            num_hit_tokens // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
         ]
+        # A preempted request can hit chunks that it computed itself and that
+        # were declined. They are still new.
+        if (previous := self._next_stored_chunk_idxs.get(req_id)) is not None:
+            next_idxs = [min(pair) for pair in zip(previous, next_idxs, strict=True)]
+        self._next_stored_chunk_idxs[req_id] = next_idxs
 
     @override
     def on_request_removed(self, req_id: ReqId) -> None:
@@ -101,17 +100,13 @@ class OnComputeStoreHandler(StoreTriggerHandler):
 
     @override
     def on_request_restarted(self, req_id: ReqId) -> None:
-        # Offer every chunk again.
-        self._next_stored_chunk_idxs.pop(req_id, None)
+        # Keep the progress: on_request_admitted() lowers it to the next hit.
         self._forget_drain(req_id)
 
     @override
     def on_load_failed(self, req_status: RequestOffloadState) -> None:
         # Core has already truncated computed tokens to the surviving prefix.
         # Lower the cursor so the recomputed suffix can be offered again.
-        # Request-level policy still offers every chunk, including hits.
-        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
-            return
         req_id = req_status.req.request_id
         floor = [
             req_status.req.num_computed_tokens // group_config.tokens_per_chunk
@@ -165,8 +160,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             # the prefix into the GPU cache instead of this connector. Lookup
             # starts after any GPU hit, so it cannot certify that local prefix.
             if (
-                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and req_status.num_locally_computed_tokens == 0
+                req_status.num_locally_computed_tokens == 0
                 and req_status.num_offload_hit_tokens > 0
             ):
                 # The hit boundary in chunks for this admission, as recorded by
@@ -188,6 +182,33 @@ class OnComputeStoreHandler(StoreTriggerHandler):
 
     @override
     def build_store_jobs(
+        self,
+        scheduler_output: SchedulerOutput,
+        req_states: Mapping[ReqId, RequestOffloadState],
+        sink: StoreJobSink,
+    ) -> None:
+        self._build_chunk_jobs(scheduler_output, req_states, sink)
+
+        # Recurrent groups are not in the chunk drain. The finish callback
+        # snapshotted the last retained decode block before Core freed it.
+        finished_boundary_state_offloads = {}
+        for req_id in scheduler_output.finished_req_ids or ():
+            req_status = req_states.get(req_id)
+            if req_status is not None and req_status.finished_boundary_state_offloads:
+                finished_boundary_state_offloads[req_id] = (
+                    req_status.finished_boundary_state_offloads
+                )
+        if finished_boundary_state_offloads:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_boundary_state_offloads,
+                req_states,
+                sink,
+                finished_source=True,
+            )
+
+    def _build_chunk_jobs(
         self,
         scheduler_output: SchedulerOutput,
         req_states: Mapping[ReqId, RequestOffloadState],
@@ -241,25 +262,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             if req_status is not None:
                 self._offer(req_status, scheduler_output, sink, drain=False)
 
-        # Recurrent groups are not in the chunk drain. The finish callback
-        # snapshotted the last retained decode block before Core freed it.
-        finished_boundary_state_offloads = {}
-        for req_id in finished:
-            req_status = req_states.get(req_id)
-            if req_status is not None and req_status.finished_boundary_state_offloads:
-                finished_boundary_state_offloads[req_id] = (
-                    req_status.finished_boundary_state_offloads
-                )
-        if finished_boundary_state_offloads:
-            build_aligned_boundary_store_jobs(
-                self._config,
-                self._events_tracker,
-                finished_boundary_state_offloads,
-                req_states,
-                sink,
-                finished_source=True,
-            )
-
     @override
     def draining_req_ids(self) -> Collection[ReqId]:
         return self._draining
@@ -280,14 +282,24 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             was made.
 
         """
-        req_id = req_status.req.request_id
         next_idxs = self._next_idxs(req_status)
         candidates = select_store_candidates(
-            self._config,
-            scheduler_output,
-            req_status,
-            next_idxs,
+            self._config, scheduler_output, req_status, next_idxs
         )
+        return self._store_candidates(
+            req_status, next_idxs, candidates, sink, drain=drain
+        )
+
+    def _store_candidates(
+        self,
+        req_status: RequestOffloadState,
+        next_idxs: list[int],
+        candidates: StoreCandidates | None,
+        sink: StoreJobSink,
+        *,
+        drain: bool,
+    ) -> _OfferResult:
+        req_id = req_status.req.request_id
         if candidates is None:
             # Only the drain path checks the done flag.
             return _OfferResult(True)

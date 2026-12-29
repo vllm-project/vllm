@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnHitStoreHandler,
     OnPreemptionStoreHandler,
     StoreTriggerHandler,
 )
@@ -78,7 +79,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -468,6 +468,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if handler_cls is None:
                 raise ValueError(f"Unsupported store trigger: {trigger!r}")
             handler_classes.append(handler_cls)
+        if StoreTrigger.ON_COMPUTE in self.config.store_triggers:
+            # After ON_COMPUTE, so that a chunk offered by both counts as new
+            # and reaches the tiers that take only new chunks.
+            handler_classes.append(OnHitStoreHandler)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
@@ -1507,14 +1511,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
-            offloading_context=RequestOffloadingContext(),
         )
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
-                req_status.offloading_context = self.manager.on_new_request(
-                    req_status.make_req_context()
-                )
+                self.manager.on_new_request(req_status.make_req_context())
         except Exception:
             del self._req_status[request.request_id]
             raise
@@ -1587,6 +1588,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_state.block_ids.clear()
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
+        req_status.admission_pending = True
         req_status.num_offload_hit_tokens = 0
 
         if req_status.transfer_jobs:
@@ -2226,9 +2228,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
-        for handler in self._store_handlers.values():
-            handler.on_load_scheduled(req_status, num_cached_tokens)
-
         src_spec = self.manager.prepare_load(
             keys_to_load,
             positions,
@@ -2329,6 +2328,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self._current_batch_write_candidate_block_ids.update(
                         bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                     )
+
+            if is_full_table and req_status.admission_pending:
+                # Only now is the hit final: Core can shorten it after the
+                # lookup, and an async load can fail.
+                req_status.admission_pending = False
+                # A sibling connector can load tokens that our tiers lack.
+                hit_tokens = min(
+                    req_status.req.num_computed_tokens,
+                    req_status.num_locally_computed_tokens
+                    + req_status.num_offload_hit_tokens,
+                )
+                for handler in self._store_handlers.values():
+                    handler.on_request_admitted(req_status, hit_tokens)
 
         self._current_batch_write_candidate_block_ids.update(
             bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0

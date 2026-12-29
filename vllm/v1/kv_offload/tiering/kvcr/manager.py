@@ -82,7 +82,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentContext,
     ParentManager,
     SecondaryTierManager,
-    SecondaryTierRequestContext,
+    StoreScope,
     TransferJob,
 )
 
@@ -692,13 +692,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return events
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
         if (hint := req_context.kv_hints) is not None:
             self._kvcr.submit_hint(
                 request_id=req_context.req_id,
                 hints=hint,
             )
-        return SecondaryTierRequestContext()
+        return StoreScope.NEW
 
     def _positions_of(self, req_context: ReqContext) -> dict[OffloadKey, int]:
         return self._request_positions.setdefault(req_context.req_id, {})
