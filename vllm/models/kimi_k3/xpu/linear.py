@@ -87,7 +87,7 @@ from vllm.models.kimi_k3.nvidia.model import (
 from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
     specialized_decode_config,
 )
-from vllm.models.kimi_k3.xpu.kda import KimiK3XpuDeltaAttention
+from vllm.models.kimi_k3.xpu.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.xpu.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.xpu.ops.attn_res import attn_res
 from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
@@ -566,7 +566,7 @@ class KimiDecoderLayer(nn.Module):
             kda_config = config.linear_attn_config
             assert kda_config is not None
             if kda_config.get("use_full_rank_gate", False):
-                self.self_attn = KimiK3XpuDeltaAttention(
+                self.self_attn = KimiK3DeltaAttention(
                     config,
                     vllm_config,
                     prefix=f"{prefix}.self_attn",

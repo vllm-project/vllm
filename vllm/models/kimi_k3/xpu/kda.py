@@ -8,7 +8,7 @@ from einops import rearrange
 from vllm.config import VllmConfig
 from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
 from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
-from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
+from vllm.models.kimi_k3.nvidia import kda as nvidia_kda
 from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
     get_full_num_tokens,
     is_residual_sp_active,
@@ -17,7 +17,7 @@ from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 
-class KimiK3XpuDeltaAttention(KimiK3DeltaAttention):
+class KimiK3DeltaAttention(nvidia_kda.KimiK3DeltaAttention):
     def __init__(
         self, config: KimiLinearConfig, vllm_config: VllmConfig, prefix: str = ""
     ) -> None:
