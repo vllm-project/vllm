@@ -1,263 +1,209 @@
 # Custom Logits Processors
 
-!!! important
-    Some logits processors design changes are still in progress and the API may
-    change in the near future. We hope to stabilize this part of the API soon
+A logits processor changes the scores of candidate tokens before vLLM samples the next token. For generation models, you can load a processor when the engine starts and configure it separately for each request.
 
-A "custom" logits processor is written by a user of vLLM and is loaded into vLLM at initialization without needing to modify or recompile the vLLM source code. It is the opposite of a built-in logits processor.
+Suppose request A asks to keep only token 67 and request B opts out. The sampler passes both requests to the same processor. A might occupy the first row of the logits tensor now, the second row on the next step, or several rows during speculative decoding.
 
-This document shows how to write, load and use a custom logits processor.
+[Model Runner V2 (MRV2)](../design/model_runner_v2.md) gives each active request a **slot** in a persistent table. Store the request's settings in that slot. Each time the sampler calls `apply()`, it provides a mapping from the current logits rows to their slots.
 
-## Logits Processors Background
+## From logits rows to request slots
 
-A logits processor adjusts the next-token probability distribution, usually with the intention of steering the model towards a desired type of behavior.
+Each row of `logits` holds one score per vocabulary token. Suppose the runner assigns slot 2 to A and slot 5 to B. When the batch order changes, the runner updates the mapping and the processor keeps its settings in place.
 
-In vLLM, logits processors operate at batch granularity. During a given engine step, the logits processor consumes a `(num_logits_rows) x (vocab_size)` tensor of raw logits output by the model. Note that a logits row is not a request: rows are reordered every step, and under speculative decoding a request owns one row per draft token. The logits processor applies a transformation to the rows of the logits tensor, while leaving other rows unmodified. The transformed logits tensor is then used for sampling.
+```text
+                 Step 1                       Step 2
+             row   slot   target          row   slot   target
+          A    0 --> 2 --> 67          B    0 --> 5 --> off
+          B    1 --> 5 --> off         A    1 --> 2 --> 67
 
-## Creating a Custom Logits Processor
-
-Custom logits processors must subclass `vllm.v1.worker.gpu.sample.logits_processor.LogitsProcessor` and define (at minimum) the following methods:
-
-* `__init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState)`:
-    * `vllm_config`: engine configuration data structure
-    * `req_states`: a narrow, read-only view of the persistent batch, exposing the on-device token history (`all_token_ids`, `prompt_len`, `prefill_len`, `total_len`) plus `device`, `max_num_reqs` and `vocab_size`
-
-* `add_request(self, req_idx, sampling_params) -> bool`:
-    * Initialize per-slot state for a request entering the batch. Slots are recycled through a free list, so per-slot state must be fully (re)initialized here; there is no removal hook, since freed slots are never read
-    * Return whether this processor modifies logits for the request. The sampler skips the logits-processing pipeline for batches in which no request needs it
-
-* `apply_staged_writes(self) -> None` (optional):
-    * Flush host-side writes staged by `add_request()` to the device; called before the forward pass of every step that admits new requests, so only state set in `add_request()` is flushed. Read data that changes every step from `ctx` in `apply()`
-
-* `validate_params(cls, sampling_params) -> None` (optional classmethod):
-    * Raise `ValueError` for invalid per-request arguments (especially custom arguments); runs at request admission, so invalid arguments fail the request instead of reaching the sampler
-
-* `apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor`:
-    * Consume a `(num_logits_rows) x (vocab_size)` logits tensor and the step's batch layout (`ctx`: row-to-slot mappings, `input_ids`, positions)
-    * Apply logits processor transformation at batch granularity
-    * Return a transformed logits tensor. You can modify the input logits in-place or out-of-place; in-place is more memory-efficient
-
-### Passing Custom Argument to a Custom Logits Processor
-
-Unlike built-in logits processors, custom logits processors may require configuration arguments that are not hard-coded into `SamplingParams` or the vLLM server REST API. To solve this problem, custom logits processors may leverage vLLM [custom arguments](./custom_arguments.md) support to receive configuration settings from the user (although you are also free to design a custom logits processor which utilizes the pre-existing fields in `SamplingParams`.)
-
-### Example Custom Logits Processor Implementation
-
-The contrived example below implements a custom logits processor which masks out all tokens except for one (`target_token`) for the requests that enable it. The processor is disabled for any request that does not specify `target_token`; `add_request()` reports this via its return value, so the sampler can skip the logits-processing pipeline entirely when no request enables the processor. To determine whether the logits processor is enabled and which token to leave unmasked, the processor checks `SamplingParams.extra_args` for a `target_token` custom argument associated with each request:
-
-??? code "Example custom logits processor definition"
-
-    ``` python
-    import torch
-    from vllm.config import VllmConfig
-    from vllm.sampling_params import SamplingParams
-    from vllm.v1.worker.gpu.sample.logits_processor import (
-        LogitsProcRequestState,
-        LogitsContext,
-        LogitsProcessor,
-    )
-
-
-    class TargetTokenLogitsProcessor(LogitsProcessor):
-        """Masks out all tokens except `target_token` (a per-request custom
-        argument); requests without it are left alone."""
-
-        def __init__(self, vllm_config: "VllmConfig", req_states: LogitsProcRequestState):
-            # Per-slot target; -1 means disabled. Staged on the host and
-            # flushed to the device in apply_staged_writes().
-            self.target_token = torch.full(
-                (req_states.max_num_reqs,), -1, dtype=torch.int64
-            )
-            self.target_token_dev = torch.full(
-                (req_states.max_num_reqs,), -1, dtype=torch.int64, device=req_states.device
-            )
-
-        def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
-            target = (sampling_params.extra_args or {}).get("target_token")
-            self.target_token[req_idx] = target if target is not None else -1
-            return target is not None
-
-        def apply_staged_writes(self) -> None:
-            self.target_token_dev.copy_(self.target_token, non_blocking=True)
-
-        def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
-            # ctx.expanded_idx_mapping maps each logits row to its request slot.
-            cols = self.target_token_dev[ctx.expanded_idx_mapping.long()]
-            rows = torch.nonzero(cols >= 0).squeeze(1)
-            if rows.numel() == 0:
-                return logits
-            kept = logits[rows, cols[rows]].clone()
-            logits[rows] = float("-inf")
-            logits[rows, cols[rows]] = kept
-            return logits
-    ```
-
-Per-request state is keyed by the request slot index, and slots are recycled through a free list. The example keeps a per-slot state where `-1` means disabled; note that `add_request()` overwrites the slot's entry unconditionally, which is what keeps recycled slots from leaking state between requests.
-
-## Ways to Load Your Custom Logits Processor in vLLM
-
-Logits processors are loaded at initialization. Critically, the set of loaded logits processors cannot be modified after the vLLM engine finishes loading, and new logits processors cannot be loaded on-demand for individual requests.
-
-Loaded classes are validated against the Model Runner V2 interface; a class that does not subclass `vllm.v1.worker.gpu.sample.logits_processor.LogitsProcessor` is rejected with a clear error.
-
-This section details different ways of making your logits processor visible to vLLM and triggering vLLM to load your logits processor.
-
-### Method 1: Pass the Custom Logits Processor Fully-Qualified Class Name (FQCN) to vLLM at Initialization Time
-
-This method is supported in both offline and online vLLM usage scenarios. The custom logits processor's FQCN (in the form of `dotted.path.to.module:ClassName`) can be passed as an argument to the `LLM` and `AsyncLLM` Python constructors, or as a CLI argument to `vllm serve` with the following syntax
-
-``` bash
-vllm serve ... --logits-processors <logits processor 1> <logits processor 2> ...
+row to slot      [2, 5]                       [5, 2]
 ```
 
-The only requirements on the FQCN are
+On step 2, row 0 maps to slot 5, so the processor leaves it alone. Row 1 maps to slot 2, so the processor keeps token 67.
 
-1. Python's `importlib.import_module()` must be able to resolve the dotted path portion of the FQCN and load it as a module
+### When one request has several rows
 
-2. The class-name portion of the FQCN must be possible to import from the loaded module
+With [speculative decoding](speculative_decoding/README.md), suppose A has two draft tokens and B has none. The target model produces two rows to verify A's draft tokens and one more to predict the next token if both are accepted.
 
-3. The object pointed to by the FQCN must be a subclass of `LogitsProcessor`
+The sampler passes two mappings in the [`LogitsContext`][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsContext] argument to `apply(logits, ctx)`. `ctx.idx_mapping` has one entry per request. **`ctx.expanded_idx_mapping` has one entry per logits row.**
 
-See examples below:
+```text
+Request                    B       A
+ctx.idx_mapping            5       2
+                           |       +-------+-------+
+                           |       |       |       |
+Logits row                 0       1       2       3
+ctx.expanded_idx_mapping   5       2       2       2
+ctx.expanded_local_pos     0       0       1       2
+Target                    off     67      67      67
+```
 
-??? code "Passing custom logits processor FQCN to `LLM` in Python"
+With `-1` for requests that opt out, `targets[ctx.expanded_idx_mapping]` gives `[-1, 67, 67, 67]`. All three rows for A use the same setting. If a rule depends on the position within a request, `ctx.expanded_local_pos` distinguishes those rows.
 
-    ``` python
-    # Pass in FQCN
-    llm = LLM(
-        model="facebook/opt-125m",
-        logits_processors=["your.module.path:TargetTokenLogitsProcessor"],
-    )
-    ```
+## Implement the processor
 
-??? code "Passing custom logits processor FQCN to `AsyncLLM` in Python"
+Subclass [`LogitsProcessor`][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsProcessor] from `vllm.v1.worker.gpu.sample.logits_processor`. The `v1` package contains the MRV2 interface. The loader rejects processors written for Model Runner V1.
 
-    ``` python
-    # Pass in FQCN
-    engine_args = AsyncEngineArgs(model="facebook/opt-125m",
-                                  logits_processors=["your.module.path:TargetTokenLogitsProcessor"])
-    async_llm = AsyncLLM.from_engine_args(engine_args)
-    ```
+Only `apply()` is abstract. A processor that applies the same rule to every row can implement just that method. For a per-request rule, the hooks separate request setup from the work repeated at each sampling step.
 
-??? code "Passing custom logits processor FQCN to vLLM server via CLI"
+| Hook | What it does |
+| --- | --- |
+| `__init__(vllm_config, req_states)` | Allocate storage for `req_states.max_num_reqs` slots. Treat the runner's [request state][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsProcRequestState] as read-only. |
+| `validate_params(sampling_params)` | Check arguments at request admission. Implement this as a class method and raise `ValueError` for invalid values. |
+| `add_request(req_idx, sampling_params)` | Initialize slot `req_idx` and return whether the request uses this processor. |
+| `apply_staged_writes()` | Flush pending updates together before the forward pass on steps that admit requests. |
+| `apply(logits, ctx)` | Return the updated `float32` tensor of shape `[num_logits_rows, vocab_size]`. You can modify it in place. |
 
-    ```bash
-    vllm serve facebook/opt-125m --logits-processors your.module.path:TargetTokenLogitsProcessor
-    ```
+**Returning `False` from `add_request()` does not filter out rows.** The sampler can skip the processing pipeline if no request needs it. When A and B are processed together, `apply()` receives both requests and must leave B's rows unchanged.
 
-### Method 2: Automatically Detect Custom Logits Processors Installed in Your Python Environment As Entry Points
+**Always initialize the slot, even when a request opts out.** The runner releases a slot when a request finishes or is preempted. There is no removal hook. If C takes over slot 2 and omits the setting, `add_request()` must clear A's target or C will inherit token 67.
 
-[`setuptools`](https://setuptools.pypa.io/en/latest/userguide/entry_point.html) can enable installed packages to make themselves available as plugins to other Python programs, via pieces of metadata known as "entry points".
+If your processor uses token history, keep a reference to `req_states` in `__init__()`. The runner updates `req_states.all_token_ids` in place with committed tokens up to each slot's `total_len`. The current draft tokens are in `ctx.input_ids`.
 
-During initialization, vLLM automatically scans the `vllm.logits_processors` entry point group and loads any installed logits processors which it finds.
+### Stage updates before the forward pass
 
-Suppose that you have developed a Python package that holds your custom logits processors. You can expose each logits processor to vLLM by adding a unique entrypoint for each logits processor to your logits processor Python package. The example below shows how to add an entrypoint to your project's `pyproject.toml` file:
+The CPU can prepare the next batch while the GPU is still sampling the current one. In the example below, `add_request()` updates a CPU table. After both requests have joined, `apply_staged_writes()` queues one copy of the table for the GPU.
 
-??? code "Exposing a custom logits processor as a Python entrypoint"
+```text
+CPU   add_request(A)   add_request(B)    apply_staged_writes()
+      set slot 2       reset slot 5      queue a snapshot
+                                                |
+GPU   finish the previous step  ----------------+--> copy --> forward --> apply()
+                                                                         ^
+                                                      current row map ---+
+```
 
-    ``` toml
-    [project.entry-points."vllm.logits_processors"]
-    target_token_logits_processor = "your.module.path:TargetTokenLogitsProcessor"
-    ```
+### Where the processor runs
 
-Once your package is installed, your custom logits processor will be loaded automatically whenever vLLM is initialized. You do *not* need to pass the custom logits processor to the `LLM` or `AsyncLLM` constructors or to the vLLM server explicitly at initialization time if your logits processor is exposed as an entry point.
+The sampler calls custom processors after it applies token restrictions and before it scales logits by temperature.
 
-!!! note
-    vLLM will *always* load *all* logits processors which are exposed via entrypoints under the `vllm.logits_processors` grouping.
+```text
+Model logits
+     |
+Grammar mask
+     |
+Logit bias, penalties, bad words
+     |
+Custom processors  <--- apply(logits, ctx)
+     |
+Thinking budget
+     |
+Temperature, min_p, top_k / top_p
+     |
+Sampling
+```
 
-### Method 3 (Offline-only): Pass a Python Class Object to the vLLM Constructor
+If the grammar has already masked token 67 with `-inf`, forcing it would either violate the grammar or leave no valid token. The example leaves that row unchanged. A later stage can still force the end marker when the request exhausts its thinking budget.
 
-You can pass one or more custom logits processor class objects to the `LLM` and `AsyncLLM` constructors. This option is very flexible, as the logits processor classes may either be (1) defined locally within the same Python source file where `LLM` or `AsyncLLM` is instantiated, or (2) imported from a Python package.
+## Example processor for a single allowed token
 
-??? code "Passing custom logits processor class object to `LLM` or `AsyncLLM` in Python"
+Save this example as `target_token.py`. The processor rejects negative IDs and non-integer values. If `target_token` is missing or greater than or equal to the vocabulary size, the processor leaves the request's logits unchanged.
 
-    ``` python
-    # Import custom logits processor
-    from some.module import TargetTokenLogitsProcessor
+```python
+import torch
 
-    # ...or...
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
-    # Define custom logits processor locally
-    from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
-    class TargetTokenLogitsProcessor(LogitsProcessor):
-        # See TargetTokenLogitsProcessor implementation above
-        ...
+class TargetTokenLogitsProcessor(LogitsProcessor):
+    def __init__(self, vllm_config, req_states):
+        self.host = torch.full((req_states.max_num_reqs,), -1, device="cpu")
+        self.targets = torch.empty_like(self.host, device=req_states.device)
+        self.token_ids = torch.arange(req_states.vocab_size, device=req_states.device)
 
-    # Pass class object to LLM constructor
+    @classmethod
+    def validate_params(cls, sampling_params):
+        args = sampling_params.extra_args or {}
+        if "target_token" in args:
+            target = args["target_token"]
+            if type(target) is not int or target < 0:
+                raise ValueError("target_token must be a non-negative integer")
+
+    def add_request(self, req_idx, sampling_params):
+        target = (sampling_params.extra_args or {}).get("target_token", -1)
+        enabled = 0 <= target < self.token_ids.numel()
+        self.host[req_idx] = target if enabled else -1
+        return enabled
+
+    def apply_staged_writes(self):
+        self.targets.copy_(self.host.pin_memory(), non_blocking=True)
+
+    def apply(self, logits, ctx):
+        targets = self.targets[ctx.expanded_idx_mapping].unsqueeze(1)
+        selected = self.token_ids == targets
+        allowed = (selected & logits.isfinite()).any(dim=1, keepdim=True)
+        return logits.masked_fill_(allowed & ~selected, -torch.inf)
+```
+
+- **Copy a snapshot.** `self.host.pin_memory()` makes a separate pinned copy. The CPU can update `self.host` for the next step while the GPU is still reading the snapshot.
+- **Keep the decision on the GPU.** `allowed` has shape `[num_logits_rows, 1]` and is true only where the selected token has a finite score. For B, `-1` matches no token. Using `torch.nonzero()` on a CUDA mask to collect enabled rows would make the CPU wait for the GPU to determine the result size.
+
+This example builds a mask the size of the logits tensor for clarity. For a large vocabulary, account for that temporary memory when designing your processor.
+
+## Load the processor and configure requests
+
+The set of processors stays fixed for the lifetime of the engine. Each request can supply [custom arguments](custom_arguments.md) to the loaded processors.
+
+### Offline inference
+
+Pass the class or its import path (`module:ClassName`) to `LLM`. Here A and B use the same prompt. Only A supplies `target_token` in `SamplingParams.extra_args`.
+
+```python
+from vllm import LLM, SamplingParams
+
+from target_token import TargetTokenLogitsProcessor
+
+if __name__ == "__main__":
     llm = LLM(
         model="facebook/opt-125m",
         logits_processors=[TargetTokenLogitsProcessor],
     )
-
-    # Pass class object to AsyncLLM constructor
-    engine_args = AsyncEngineArgs(model="facebook/opt-125m",
-                                  logits_processors=[TargetTokenLogitsProcessor])
-    async_llm = AsyncLLM.from_engine_args(engine_args)
-    ```
-
-## Invoking a Custom Logits Processor Against a Request
-
-The design of the custom logits processor determines whether the logits processor must be enabled/disabled for a given request, and what arguments must be provided to configure the logits processor.
-
-The examples below show how a user would pass a custom argument (`target_token`) to `TargetTokenLogitsProcessor` in order to (1) enable the logits processor for that particular request and (2) control the logits processor's behavior.
-
-??? code "vLLM REST API: configure custom logits processor for a request"
-
-    ``` bash
-    curl http://localhost:8000/v1/completions \
-        -H "Content-Type: application/json" \
-        -d '{
-            "model": "Qwen/Qwen2.5-1.5B-Instruct",
-            ...
-            "vllm_xargs": {"target_token": 67}
-        }'
-    ```
-
-??? code "OpenAI SDK: configure custom logits processor for a request"
-
-    ``` python
-    batch = await client.completions.create(
-        model="Qwen/Qwen2.5-1.5B-Instruct",
-        ...,
-        extra_body={
-            "vllm_xargs": {
-                "target_token": 67
-            }
-        }
+    outputs = llm.generate(
+        ["Hello", "Hello"],
+        [
+            SamplingParams(max_tokens=1, extra_args={"target_token": 67}),
+            SamplingParams(max_tokens=1),
+        ],
     )
-    ```
+    for output in outputs:
+        print(output.outputs[0].token_ids)
+```
 
-??? code "Offline: configure custom logits processor for an `LLM` request"
+The first line should print `[67]`. The second request samples normally and can also produce 67 by chance.
 
-    ``` python
-    outputs_logitproc = llm.generate("your prompt",
-                                     SamplingParams(...,
-                                        extra_args={"target_token": 67}))
-    ```
+For `AsyncLLM`, pass the same `logits_processors` list to `AsyncEngineArgs` and the per-request `SamplingParams` to `generate()`.
 
-??? code "Offline: configure custom logits processor for an `AsyncLLM` request"
+### Online serving
 
-    ``` python
-    async for out in engine.generate(request_id="your request id",
-                                     prompt="your prompt",
-                                     sampling_params=SamplingParams(...,
-                                        extra_args={"target_token": 67})):
+Make the module importable by the server and its workers. If you saved `target_token.py` in the current directory, run the following command.
 
-        # Process async request outputs
-        ...
-    ```
+```bash
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" vllm serve facebook/opt-125m \
+    --logits-processors target_token:TargetTokenLogitsProcessor
+```
 
-## Best Practices for Writing Custom Logits Processors
+Send `vllm_xargs` in the request body. The processor receives these values in `sampling_params.extra_args`.
 
-* Write an efficient `apply()` implementation in light of the fact that logits processors operate at batch granularity. For example, you may be able to use efficient vectorized operations to implement `apply()`, and to stage per-request state into contiguous tensors in `add_request()` instead of per-row Python loops
+```bash
+curl http://localhost:8000/v1/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "facebook/opt-125m",
+        "prompt": "Hello",
+        "max_tokens": 1,
+        "vllm_xargs": {"target_token": 67}
+    }'
+```
 
-* It is up to the logits processor author to determine:
+With the OpenAI Python SDK, pass `extra_body={"vllm_xargs": {"target_token": 67}}` to `client.completions.create()`.
 
-    1. **The per-request attributes which configure the logits processor's behavior against that request.** Your custom logits processor's `add_request()` override determines how `SamplingParams` fields are mapped into logits processor state
+### Automatic loading with Python entry points
 
-    2. **The conditions under which the logits processor is or is not enabled on a per-request basis.** Unless your intention is for the custom logits processor to act on all requests all the time, you should write your logits processor in such a way that it is possible to disable the logits processor for a given request, i.e. by defaulting an argument to `None` or by passing in a specific do-nothing argument value i.e. `0.0`. Return `False` from `add_request()` for such requests so that the sampler can skip the logits-processing pipeline for batches in which no request needs it
+To load the processor automatically, register it in your package's `pyproject.toml` and install the package in the vLLM environment.
 
-* Stage host-side writes in `add_request()` and flush them in `apply_staged_writes()`, instead of writing device tensors directly; this is the discipline every built-in sampler state follows
+```toml
+[project.entry-points."vllm.logits_processors"]
+target_token = "target_token:TargetTokenLogitsProcessor"
+```
 
-* Since there is no removal hook, `add_request()` must fully (re)initialize the slot's state; do not rely on state left behind by the slot's previous occupant
+For generation models, vLLM loads processors in this entry point group before those listed explicitly. Choose one registration method per processor to avoid applying it twice.
