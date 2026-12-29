@@ -999,12 +999,13 @@ class KVCacheManager:
         return events
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        """Get the blocks of a request."""
-        return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+        """Snapshot block positions. Individual blocks retain live pool metadata."""
+        groups = self.coordinator.get_blocks(request_id)
+        return self.create_kv_cache_blocks(tuple(group.copy() for group in groups))
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
-        return self.get_blocks(request_id).get_block_ids()
+        return KVCacheBlocks(self.coordinator.get_blocks(request_id)).get_block_ids()
 
     def get_num_skipped_blocks(self, num_computed_tokens: int) -> tuple[int, ...]:
         """Return the number of leading whole blocks skipped by each group."""
@@ -1048,7 +1049,7 @@ class KVCacheManager:
         block_ids: list[list[int]] = []
         for manager, blocks in zip(
             self.coordinator.single_type_managers,
-            self.get_blocks(request_id).blocks,
+            self.coordinator.get_blocks(request_id),
         ):
             if not isinstance(manager, CrossAttentionManager):
                 # The manager's block size includes DCP sharding.
@@ -1065,7 +1066,7 @@ class KVCacheManager:
         first_token: int | None = None
         for manager, blocks, group_block_ids in zip(
             self.coordinator.single_type_managers,
-            self.get_blocks(request_id).blocks,
+            self.coordinator.get_blocks(request_id),
             block_ids,
         ):
             for idx, block in enumerate(blocks):

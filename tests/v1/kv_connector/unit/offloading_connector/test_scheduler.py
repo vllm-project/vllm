@@ -49,6 +49,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    occupy_free_blocks,
     set_mtp_config,
 )
 from tests.v1.spec_decode.utils import attach_speculator_config
@@ -4140,8 +4141,8 @@ def test_tiering_on_preemption_cascades_to_secondary(tmp_path, monkeypatch):
         assert isinstance(meta, OffloadingConnectorMetadata) and not meta.store_jobs
         scheduler.update_from_output(out, create_model_runner_output([req]))
 
-        pool = scheduler.kv_cache_manager.block_pool
-        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        kv_cache_manager = scheduler.kv_cache_manager
+        held = occupy_free_blocks(kv_cache_manager)
         try:
             out = scheduler.schedule()
             assert out.preempted_req_ids == {req.request_id}
@@ -4150,7 +4151,7 @@ def test_tiering_on_preemption_cascades_to_secondary(tmp_path, monkeypatch):
             _report_jobs(scheduler, out, set(meta.store_jobs))
             assert len(secondary.chunks) == 2
         finally:
-            pool.free_blocks(held)
+            kv_cache_manager.free_block_ids(held)
     finally:
         scheduler.shutdown()
 
@@ -5967,8 +5968,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    kv_cache_manager = runner.scheduler.kv_cache_manager
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -5991,7 +5991,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
+    held = occupy_free_blocks(kv_cache_manager)
 
     # request should be preempted now
     runner.run(
@@ -6002,7 +6002,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    kv_cache_manager.free_block_ids(held)
     runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = (
@@ -9180,8 +9180,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    kv_cache_manager = runner.scheduler.kv_cache_manager
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -9203,7 +9202,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    free_block_queue.num_free_blocks = 0
+    held = occupy_free_blocks(kv_cache_manager)
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -9212,7 +9211,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    kv_cache_manager.free_block_ids(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 
@@ -11980,8 +11979,8 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
                 break
         assert producer.num_computed_tokens == 64
 
-        pool = engine.kv_cache_manager.block_pool
-        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        kv_cache_manager = engine.kv_cache_manager
+        held = occupy_free_blocks(kv_cache_manager)
         try:
             preempt = engine.schedule()
             assert preempt.preempted_req_ids == {producer.request_id}
@@ -11989,7 +11988,7 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
             assert isinstance(preempt_meta, OffloadingConnectorMetadata)
             _report_jobs(engine, preempt, set(preempt_meta.store_jobs))
         finally:
-            pool.free_blocks(held)
+            kv_cache_manager.free_block_ids(held)
 
         for _ in range(64):
             step = engine.schedule()
@@ -12044,12 +12043,11 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
     engine = _make_sparse_mamba_offload_engine(num_blocks=12)
     try:
         producer = _finish_sparse_mamba_producer(engine)
-        pool = engine.kv_cache_manager.block_pool
-        assert pool.get_num_free_blocks() == 11
+        assert engine.kv_cache_manager.get_num_free_blocks() == 11
         block_hash = producer.block_hashes[5]
         source_id = engine.kv_cache_manager.get_cached_block_id(block_hash, 1)
         assert source_id is not None
-        assert pool.blocks[source_id].ref_cnt == 0
+        assert engine.kv_cache_manager.block_pool.blocks[source_id].ref_cnt == 0
 
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)

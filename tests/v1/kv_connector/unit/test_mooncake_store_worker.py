@@ -6904,7 +6904,7 @@ def _parked_load() -> tuple[
     scheduler.recompute_kv_load_failures = True
     (request,) = create_requests(1, num_tokens=64, req_ids=["load"])
     scheduler.add_request(request)
-    free_before = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    free_before = scheduler.kv_cache_manager.get_num_free_blocks()
     output = scheduler.schedule()
     blocks = list(scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0])
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -6920,7 +6920,6 @@ def test_failed_get_frees_hbm_and_request_recomputes(
 ):
     monkeypatch.setattr(current_platform, "device_type", "cpu")
     scheduler, request, free_before, old_blocks, output = _parked_load()
-    pool = scheduler.kv_cache_manager.block_pool
     store = MagicMock()
     if failure == "exception":
         store.batch_get_into_multi_buffers.side_effect = RuntimeError("unavailable")
@@ -6959,7 +6958,7 @@ def test_failed_get_frees_hbm_and_request_recomputes(
     assert scheduler._handle_blocked_waiting_request(request)
     assert request.status == RequestStatus.WAITING
     assert all(block.ref_cnt == 0 for block in old_blocks)
-    assert pool.get_num_free_blocks() == free_before
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before
     retried = scheduler.schedule()
     assert request.status == RequestStatus.RUNNING
     assert retried.num_scheduled_tokens[request.request_id] == 64
@@ -6995,7 +6994,7 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
         ),
     )
     assert all(block.ref_cnt == 0 for block in blocks)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before
 
 
 @pytest.fixture
