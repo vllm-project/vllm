@@ -42,9 +42,7 @@ class InMemoryLookupManager(AsyncLookupManager):
         self._pending_results.ready = self._results_ready
         self.batch_lookup_calls = 0
 
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         self.batch_lookup_calls += 1
         return [k in self._existing for k in keys]
 
@@ -52,12 +50,12 @@ class InMemoryLookupManager(AsyncLookupManager):
 class TestAsyncLookupManager:
     @pytest.mark.parametrize("fail_after", [0, 1])
     def test_iterator_failure_returns_misses_and_preserves_progress(self, fail_after):
+        failing_key = _key(1 + fail_after)
+
         class FailingIteratorLookupManager(AsyncLookupManager):
-            def batch_lookup(
-                self, keys: list[OffloadKey], req_context: ReqContext
-            ) -> Iterable[bool]:
-                for index, _ in enumerate(keys):
-                    if req_context.req_id == "failing" and index == fail_after:
+            def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
+                for key in keys:
+                    if key == failing_key:
                         raise OSError("storage lookup failed during iteration")
                     yield True
 
@@ -88,7 +86,7 @@ class TestAsyncLookupManager:
     ):
         mgr = InMemoryLookupManager()
         monkeypatch.setattr(
-            mgr, "batch_lookup", lambda keys, req_context: iter([True] * num_results)
+            mgr, "batch_lookup", lambda keys: iter([True] * num_results)
         )
         try:
             assert mgr.lookup([_key(1)], _ctx())[0] is None
@@ -171,13 +169,13 @@ class TestAsyncLookupManager:
         release_group_b = threading.Event()
         batch_lookup = mgr.batch_lookup
 
-        def blocking_lookup(keys, req_context):
-            groups_started.append(req_context.req_id)
-            if req_context.req_id == ctx_b.req_id:
+        def blocking_lookup(keys):
+            groups_started.append(keys)
+            if key_b in keys:
                 group_b_started.set()
                 if not release_group_b.wait(timeout=5):
                     raise TimeoutError("Test did not release the blocked group")
-            return batch_lookup(keys, req_context)
+            return batch_lookup(keys)
 
         monkeypatch.setattr(mgr, "batch_lookup", blocking_lookup)
         try:
@@ -185,7 +183,7 @@ class TestAsyncLookupManager:
             assert mgr.lookup([key_b], ctx_b)[0] is None
             mgr.flush()
             assert group_b_started.wait(timeout=5)
-            assert groups_started == [ctx_a.req_id, ctx_b.req_id]
+            assert groups_started == [[key_a], [key_b]]
 
             assert mgr.lookup([key_a], ctx_a)[0] is True
             assert mgr.lookup([key_b], ctx_b)[0] is None
@@ -214,7 +212,7 @@ class TestAsyncLookupManager:
         iterator_started = threading.Event()
         release_iterator = threading.Event()
 
-        def lazy_lookup(keys, req_context):
+        def lazy_lookup(keys):
             def results():
                 iterator_started.set()
                 yield keys[0] in mgr._existing
@@ -261,23 +259,39 @@ class TestAsyncLookupManager:
         assert _key(1) not in mgr._lookup_state
         mgr.shutdown()
 
-    def test_idle_worker_releases_completed_request(self):
+    def test_pending_lookup_does_not_retain_request_context(self):
         class TrackedContext(ReqContext):
             __slots__ = ("__weakref__",)
 
         mgr = InMemoryLookupManager()
         try:
-            released = threading.Event()
             ctx = TrackedContext(req_id="r1")
-            weakref.finalize(ctx, released.set)
+            ref = weakref.ref(ctx)
             assert mgr.lookup([_key(1)], ctx) == [None]
+            del ctx
+            assert ref() is None
+        finally:
+            mgr.shutdown()
+
+    def test_idle_worker_releases_completed_key(self):
+        released = threading.Event()
+
+        class TrackedKey(bytes):
+            def __del__(self):
+                released.set()
+
+        mgr = InMemoryLookupManager()
+        try:
+            ctx = _ctx()
+            key = OffloadKey(TrackedKey(_key(1)))
+            assert mgr.lookup([key], ctx) == [None]
+            del key
             mgr.flush()
             assert mgr._results_ready.wait(timeout=5)
             mgr.drain_results()
             mgr.cleanup(ctx.req_id)
-            del ctx
 
-            # No further batch or shutdown should be needed to release the context.
+            # No further batch or shutdown should be needed to release the key.
             assert released.wait(timeout=5)
         finally:
             mgr.shutdown()
@@ -308,14 +322,12 @@ class TestAsyncLookupManager:
         ctx_b = _ctx("req_b")
         probe_started = threading.Event()
         release_probe = threading.Event()
-        probed_requests: list[str] = []
+        probed_groups: list[list[OffloadKey]] = []
 
         class PausedLookup(InMemoryLookupManager):
-            def batch_lookup(
-                self, keys: list[OffloadKey], req_context: ReqContext
-            ) -> list[bool]:
-                probed_requests.append(req_context.req_id)
-                hits = list(super().batch_lookup(keys, req_context))
+            def batch_lookup(self, keys: list[OffloadKey]) -> list[bool]:
+                probed_groups.append(keys)
+                hits = list(super().batch_lookup(keys))
                 probe_started.set()
                 if not release_probe.wait(timeout=5):
                     raise TimeoutError("Test did not release the backend probe")
@@ -355,7 +367,7 @@ class TestAsyncLookupManager:
             release_probe.set()
             mgr.shutdown()
 
-        assert probed_requests == ["req_a", "req_b" if reset else "req_c"]
+        assert probed_groups == [[key], [key if reset else _key(3)]]
 
     @pytest.mark.parametrize(
         "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]
@@ -582,8 +594,8 @@ class TestAsyncLookupManager:
         release_probe = threading.Event()
         batch_lookup = mgr.batch_lookup
 
-        def blocking_lookup(keys, req_context):
-            results = list(batch_lookup(keys, req_context))
+        def blocking_lookup(keys):
+            results = list(batch_lookup(keys))
             probe_started.set()
             if not release_probe.wait(timeout=5):
                 raise TimeoutError("Test did not release the backend probe")
@@ -622,10 +634,10 @@ class TestAsyncLookupManager:
         batch_lookup = mgr.batch_lookup
         calls = 0
 
-        def blocking_lookup(keys, req_context):
+        def blocking_lookup(keys):
             nonlocal calls
             calls += 1
-            results = list(batch_lookup(keys, req_context))
+            results = list(batch_lookup(keys))
             if calls == 2:
                 probe_started.set()
                 if not release_probe.wait(timeout=5):

@@ -44,6 +44,7 @@ mark_present()).
 import queue
 import threading
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -107,14 +108,14 @@ class AsyncLookupManager(ABC):
         # Probes with an older generation were queued before the last reset().
         self._first_live_generation = 0
 
-        # Accumulates (key, req_context, generation) triples during lookup().
+        # Accumulates (key, req_id, generation) triples during lookup().
         # Flushed as one queue item per step by flush().
-        self._lookup_batch: list[tuple[OffloadKey, ReqContext, int]] = []
+        self._lookup_batch: list[tuple[OffloadKey, str, int]] = []
 
         # Scheduler → worker: one full step's batch per item.
         # None is used as a shutdown sentinel.
         self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | None
+            list[tuple[OffloadKey, str, int]] | None
         ] = queue.SimpleQueue()
 
         # Worker → scheduler: completed request-group result batches.
@@ -133,9 +134,7 @@ class AsyncLookupManager(ABC):
         self._thread.start()
 
     @abstractmethod
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         """Check whether a batch of blocks exist in this tier.
 
         Called from the worker thread — must be synchronous and must not
@@ -156,8 +155,8 @@ class AsyncLookupManager(ABC):
         """Non-blocking lookup called from the scheduler thread.
 
         New keys join this step's probe batch; known keys return their
-        cached verdict. Each key gets the requesting context in its batch
-        entry, so all keys of one call share the calling request's context.
+        cached verdict. The worker groups new keys by request ID without
+        retaining the request context.
 
         Returns:
             One result per key, in order: True if the block is present in
@@ -177,7 +176,7 @@ class AsyncLookupManager(ABC):
                 state = LookupState(generation=self._next_generation)
                 self._next_generation += 1
                 self._lookup_state[key] = state
-                self._lookup_batch.append((key, req_context, state.generation))
+                self._lookup_batch.append((key, req_id, state.generation))
             state.request_ids.add(req_id)
             req_keys.add(key)
             results.append(state.result)
@@ -197,13 +196,14 @@ class AsyncLookupManager(ABC):
         batch = self._lookup_batch
         self._lookup_batch = []
         in_flight_batch = []
-        for key, req_context, generation in batch:
+        for entry in batch:
+            key, _, generation = entry
             state = self._lookup_state.get(key)
             if state is None or state.generation != generation:
                 continue
             assert state.phase is LookupPhase.PENDING
             state.phase = LookupPhase.IN_FLIGHT
-            in_flight_batch.append((key, req_context, generation))
+            in_flight_batch.append(entry)
         if in_flight_batch:
             self._lookup_queue.put(in_flight_batch)
 
@@ -326,23 +326,19 @@ class AsyncLookupManager(ABC):
             # Drop the batch before blocking on the next queue read.
             del pending
 
-    def _process_batch(self, pending: list[tuple[OffloadKey, ReqContext, int]]) -> None:
-        # Group by req_id.
-        batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
-        for key, req_context, generation in pending:
-            req_id = req_context.req_id
-            if req_id not in batches:
-                batches[req_id] = (req_context, [])
-            batches[req_id][1].append((key, generation))
+    def _process_batch(self, pending: list[tuple[OffloadKey, str, int]]) -> None:
+        batches: dict[str, list[tuple[OffloadKey, int]]] = defaultdict(list)
+        for key, req_id, generation in pending:
+            batches[req_id].append((key, generation))
 
-        for req_context, entries in batches.values():
+        for entries in batches.values():
             # reset() clears _lookup_batch, so a batch never mixes generations
             # from before and after a reset. One entry represents the group.
             if entries[0][1] < self._first_live_generation:
                 continue
             keys = [key for key, _ in entries]
             try:
-                hits = list(self.batch_lookup(keys, req_context))
+                hits = list(self.batch_lookup(keys))
             except Exception as exc:
                 logger.warning(
                     "batch_lookup failed on tier %s for %d keys: %s",
