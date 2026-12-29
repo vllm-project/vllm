@@ -6,10 +6,8 @@
 use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
+#[cfg(feature = "frontend")]
 use vllm_managed_engine::cli::repartition_managed_engine_args;
-
-use crate::bench::BenchCommand;
-use crate::frontend::FrontendCommand;
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -35,11 +33,13 @@ impl Cli {
     {
         let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
         // `serve` forwards the arguments it does not own to Python.
+        #[cfg(feature = "frontend")]
         let (original_args, args) = (
             args.clone(),
             repartition_managed_engine_args::<Self>(&args, Some("serve"))?,
         );
         let cli = <Self as Parser>::try_parse_from(&args)?;
+        #[cfg(feature = "frontend")]
         if let Command::Frontend(command) = &cli.command {
             command.debug_cli(&original_args, &args);
         }
@@ -54,9 +54,11 @@ impl Cli {
     reason = "parsed once per process, so boxing the arguments would only burden callers"
 )]
 pub enum Command {
+    #[cfg(feature = "frontend")]
     #[command(flatten)]
-    Frontend(FrontendCommand),
+    Frontend(crate::frontend::FrontendCommand),
     /// Run vLLM benchmarks.
+    #[cfg(feature = "bench")]
     #[command(subcommand)]
-    Bench(BenchCommand),
+    Bench(crate::bench::BenchCommand),
 }

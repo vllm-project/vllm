@@ -25,8 +25,6 @@ use zeromq::{SocketRecv as _, SocketSend as _, ZmqMessage};
 
 use crate::common::ReservedPort;
 
-mod common;
-
 fn serve(model: &Path, socket: &Path, alias: &str, args: &[&str]) -> Result<Child> {
     Ok(Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
         .arg("serve")

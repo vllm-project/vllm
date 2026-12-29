@@ -4,13 +4,25 @@
 //! The `vllm-rs` command line, and the parts of it that another Rust
 //! application can embed.
 //!
-//! An application that serves its own [`Llm`](vllm_server::LlmSource::Provided)
-//! flattens [`ServerArgs`] and [`ListenerArgs`] into its own parser to take the
-//! server flags of `vllm-rs serve`, and converts them with
-//! [`ServerArgs::server_config`]. See `examples/provided_llm.rs`.
+//! An application that serves its own `Llm` flattens `ServerArgs` and
+//! `ListenerArgs` into its own parser to take the server flags of
+//! `vllm-rs serve`, and converts them with `ServerArgs::server_config`. See
+//! `examples/provided_llm.rs`. That needs only the `frontend` feature; `bench`
+//! adds the benchmark client.
 
+// With one of the features, `Command` has a single variant.
+#![cfg_attr(
+    not(all(feature = "frontend", feature = "bench")),
+    allow(irrefutable_let_patterns)
+)]
+
+#[cfg(not(any(feature = "frontend", feature = "bench")))]
+compile_error!("`vllm-cmd` requires the `frontend` or `bench` feature");
+
+#[cfg(feature = "bench")]
 mod bench;
 mod command;
+#[cfg(feature = "frontend")]
 mod frontend;
 mod process;
 
@@ -23,6 +35,7 @@ use tracing::error;
 use vllm_tracing::LogLevel;
 
 use crate::command::{Cli, Command};
+#[cfg(feature = "frontend")]
 pub use crate::frontend::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
 pub use crate::process::{build_runtime, raise_nofile_limit, shutdown_signal};
 
@@ -40,8 +53,10 @@ pub fn run() -> ExitCode {
         Cli::parse()
     };
 
-    let result = match cli.command {
+    let result: anyhow::Result<()> = match cli.command {
+        #[cfg(feature = "frontend")]
         Command::Frontend(command) => command.run(process_label),
+        #[cfg(feature = "bench")]
         Command::Bench(command) => command.run(),
     };
     match result {

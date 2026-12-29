@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 
 use crate::common::ReservedPort;
 
-mod common;
-
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
