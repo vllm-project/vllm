@@ -119,7 +119,7 @@ class MooncakeArtifactStore(ArtifactStore):
         return ret == 0
 
 
-# Shared backends for preload --warmup-cache-stores; a new backend is one entry.
+# Shared warmup-cache store backends; a new backend is one entry.
 STORE_BACKENDS: dict[str, Callable[[], ArtifactStore]] = {
     "mooncake": MooncakeArtifactStore,
 }

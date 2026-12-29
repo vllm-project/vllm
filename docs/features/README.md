@@ -2,6 +2,7 @@
 
 ## KV Cache Offloading
 
+- [OffloadingConnector](kv_offloading_usage.md)
 - [UMBPStoreConnector](umbp_store_connector_usage.md)
 
 ## Compatibility Matrix
