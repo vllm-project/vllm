@@ -436,6 +436,9 @@ def test_flashinfer_b12x_serves_static_nvfp4_checkpoint(
     with vllm_runner(
         "nvidia/Qwen3-30B-A3B-NVFP4",
         max_model_len=1024,
+        kv_cache_memory_bytes=512 << 20,
+        # Unified-memory GPUs cannot provide the default utilization at startup.
+        gpu_memory_utilization=0.5,
         kernel_config={"enable_jit_warmup": False, "moe_backend": "flashinfer_b12x"},
     ) as llm:
         assert all(llm.collective_rpc(_rebuild_moe_quant_configs))
