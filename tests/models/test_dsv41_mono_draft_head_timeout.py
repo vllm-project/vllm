@@ -3,7 +3,7 @@
 """GPU regression test for the DSpark sharded Markov draft-head poll timeout.
 
 Runs the real Triton `_markov_head_kernel` with a mailbox that never receives the
-peer words. A timed-out row must report the named timeout error and write token 0,
+peer words. A timed-out row must clear the ok word and write token 0,
 never an out-of-range payload token.
 """
 
@@ -49,7 +49,7 @@ def test_draft_head_timeout_index_range(word: int) -> None:
     p = [dummy.data_ptr()] * D.MAX_PEERS
     epoch = torch.zeros(1, dtype=torch.int32, device=device)
     done = torch.zeros(1, dtype=torch.int32, device=device)
-    error = torch.zeros(1, dtype=torch.int32, device=device)
+    ok = torch.ones(1, dtype=torch.int32, device=device)
     best = torch.zeros((2, steps, lanes), dtype=torch.int64, device=device)
     count = torch.zeros((2, steps), dtype=torch.int32, device=device)
     D._markov_head_kernel[(1,)](
@@ -65,7 +65,7 @@ def test_draft_head_timeout_index_range(word: int) -> None:
         *p,
         epoch,
         done,
-        error,
+        ok,
         rank,
         0,
         vocab,
@@ -84,13 +84,12 @@ def test_draft_head_timeout_index_range(word: int) -> None:
         MAX_POLLS=2,
         FOLD=True,
         LANES=lanes,
-        ERR_CODE=D.WAIT_ERR_DRAFT_HEAD_POLL,
         num_warps=4,
         num_stages=1,
     )
     torch.accelerator.synchronize()
 
-    assert int(error.item()) == D.WAIT_ERR_DRAFT_HEAD_POLL
+    assert int(ok.item()) == 0
     assert int(tokens[0, 0].item()) == 0, (
         f"timed-out row emitted token {int(tokens[0, 0].item())}, "
         f"outside vocab 0..{vocab - 1}"

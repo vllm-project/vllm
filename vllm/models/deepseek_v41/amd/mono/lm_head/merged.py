@@ -34,7 +34,7 @@ decomposes over shards.
 All programs of both kernels run once per launch on every rank in the same
 order; a rank cannot write the next launch's words before every peer read this
 launch's, because the next forward needs a collective with every rank. The poll
-is bounded: a launch that never gets its words sets `error` and returns token
+is bounded: a launch that never gets its words clears `ok` and returns token
 0 for that row, so the GPU cannot hang forever or emit an out-of-range id.
 
 The mailbox protocol is the one of `draft_head.py`.
@@ -46,7 +46,6 @@ import torch
 import torch.distributed as dist
 
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
-from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_LM_HEAD_POLL
 from vllm.models.deepseek_v41.amd.mono.draft_head import MAX_PEERS, push_to_peers
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -217,7 +216,7 @@ def _pick_push_kernel(
 @triton.jit(do_not_specialize=["tag", "num_bonus"])
 def _final_kernel(
     mail_ptr,
-    err_ptr,
+    ok_ptr,  # [1] int32, 1 until a poll times out
     tag,
     sampled_ptr,
     sampled_stride,
@@ -258,7 +257,6 @@ def _final_kernel(
     NUM_DRAFT: tl.constexpr,
     DBLOCK: tl.constexpr,
     MAX_POLLS: tl.constexpr,
-    ERR_CODE: tl.constexpr,
 ):
     req = tl.program_id(0)
     req_state = tl.load(idx_mapping_ptr + req).to(tl.int64)
@@ -314,13 +312,13 @@ def _final_kernel(
         pending = tl.sum((((got >> 49) & 0x7FFF) != tag64).to(tl.int32))
         polls += 1
     if pending > 0:
-        tl.store(err_ptr, ERR_CODE)
+        tl.store(ok_ptr, 0)
     # Clear the consumed words so a row that is inactive for a full tag period
     # cannot leave an old word with the next period's tag in the mailbox.
     tl.store(at, 0, mask=mk)
     # A row whose words never arrived must not use stale or zero payloads as a
     # token id: return token 0 for that row so verify/POST stay in range. Token 0
-    # is a real token: only the caller's assert on the error word keeps it from
+    # is a real token: only the caller's assert on `ok` keeps it from
     # being served.
     bad_row = (~qm) | (
         tl.sum((((got >> 49) & 0x7FFF) != tag64).to(tl.int32), axis=1) > 0
@@ -408,7 +406,8 @@ class MergedHead:
         self.mail = cast(torch.Tensor, self.peer.bytes).view(torch.int64)
         self.addresses = (self.peer.addresses.tolist() + [0] * MAX_PEERS)[:MAX_PEERS]
         self.mail.zero_()
-        self.error = torch.zeros(1, dtype=torch.int32, device=device)
+        # never set back: a timeout fails the process
+        self.ok = torch.ones(1, dtype=torch.int32, device=device)
         self.tag = 0
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -425,19 +424,14 @@ class MergedHead:
             if self.group is not None:
                 dist.barrier(group=self.group)
         if not compile_only:
-            if kernel is _final_kernel:
-                self.error.zero_()
             kernel[grid](*args, **kwargs)
             if kernel is _final_kernel:
                 self.check_error()
 
     def check_error(self) -> None:
-        """Report a timed-out mailbox poll asynchronously; no host wait."""
-        torch._assert_async(
-            self.error[0] == 0,
-            "DSv4.1 mono fused LM head: poll timed out "
-            f"(error code {WAIT_ERR_LM_HEAD_POLL})",
-        )
+        """Report a timed-out mailbox poll asynchronously; no host wait. The word
+        itself is the condition: a comparison would be one more launch a step."""
+        torch._assert_async(self.ok, "DSv4.1 mono fused LM head: poll timed out")
 
     def next_tag(self) -> int:
         self.tag = self.tag % _TAG_MASK + 1
@@ -510,7 +504,7 @@ class MergedHead:
             (num_reqs,),
             (
                 self.mail,
-                self.error,
+                self.ok,
                 tag,
                 sampled,
                 sampled.stride(0),
@@ -553,7 +547,6 @@ class MergedHead:
                 NUM_DRAFT=num_draft,
                 DBLOCK=triton.next_power_of_2(num_draft),
                 MAX_POLLS=_MAX_POLLS,
-                ERR_CODE=WAIT_ERR_LM_HEAD_POLL,
                 num_warps=1,
             ),
             compile_only,

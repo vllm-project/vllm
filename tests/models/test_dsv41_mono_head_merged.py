@@ -241,7 +241,7 @@ def _check_head(rank: int, tp_group, device) -> None:
         st = _state(it, device)
         torch.accelerator.synchronize()
         dist.barrier(group=tp_group.cpu_group)
-        head.error.zero_()
+        head.ok.fill_(1)
         torch.cuda._sleep((rank + it) % TP * MAX_SKEW_CYCLES // TP)
         tag = head.next_tag()
         head.pick_push(
@@ -261,7 +261,7 @@ def _check_head(rank: int, tp_group, device) -> None:
         )  # fmt: skip
         torch.accelerator.synchronize()
 
-        if int(head.error.item()):
+        if not int(head.ok.item()):
             mismatches.append(f"{tag_name}: poll error, words never arrived")
         # Only the columns a request sampled are written (a chunked-prefill
         # request samples none).

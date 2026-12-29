@@ -31,7 +31,7 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
     bin_counts = torch.zeros(guard_len, dtype=torch.int32, device=device)
     bin_counts[vocab:] = sentinel
     mail = torch.full((1,), word, dtype=torch.int64, device=device)
-    err = torch.zeros(1, dtype=torch.int32, device=device)
+    ok = torch.ones(1, dtype=torch.int32, device=device)
     sampled = torch.full((1, 1), -7, dtype=torch.int64, device=device)
     num_sampled = torch.zeros(1, dtype=torch.int32, device=device)
     num_rejected = torch.zeros(1, dtype=torch.int32, device=device)
@@ -55,7 +55,7 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
     verified = torch.zeros(1, dtype=torch.int64, device=device)
     M._final_kernel[(1,)](
         mail,
-        err,
+        ok,
         1,
         sampled,
         sampled.stride(0),
@@ -96,7 +96,6 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
         NUM_DRAFT=2,
         DBLOCK=2,
         MAX_POLLS=4,
-        ERR_CODE=M.WAIT_ERR_LM_HEAD_POLL,
         num_warps=1,
     )
     torch.accelerator.synchronize()
@@ -104,9 +103,7 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
     changed = [
         vocab + i for i in (bin_counts[vocab:] != sentinel).nonzero().flatten().tolist()
     ]
-    assert int(err.item()) == M.WAIT_ERR_LM_HEAD_POLL, (
-        "error word must carry WAIT_ERR_LM_HEAD_POLL on a poll timeout"
-    )
+    assert int(ok.item()) == 0, "a poll timeout must clear the ok word"
     assert int(sampled[0, 0].item()) == 0, (
         f"timed-out row emitted token {int(sampled[0, 0].item())}"
     )

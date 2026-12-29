@@ -19,7 +19,6 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
-from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_DRAFT_HEAD_POLL
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -112,7 +111,7 @@ def _markov_head_kernel(
     p7,
     epoch_ptr,  # [1] int32, moved on by the last CTA
     done_ptr,  # [1] int32, CTAs finished
-    err_ptr,  # [1] int32, sticky wait timeout
+    ok_ptr,  # [1] int32, 1 until a poll times out
     rank,
     vstart,  # the shard's first token id
     nvalid,  # the shard's token ids that are in the vocabulary
@@ -132,7 +131,6 @@ def _markov_head_kernel(
     MAX_POLLS: tl.constexpr,
     FOLD: tl.constexpr,
     LANES: tl.constexpr,
-    ERR_CODE: tl.constexpr,
 ):
     t = tl.program_id(0)
     epoch = tl.load(epoch_ptr)
@@ -261,14 +259,14 @@ def _markov_head_kernel(
             pending = tl.sum((low < 0).to(tl.int32))
             polls += 1
         if pending > 0:
-            tl.store(err_ptr, ERR_CODE)
+            tl.store(ok_ptr, 0)
         # the polled lanes are fewer than the MFMA's columns: spread them
         low = tl.sum(
             tl.where(lane_p[:, None] == lane[None, :], low[:, None], 0), axis=0
         )
         bad = low < 0
         win = PAYLOAD - low
-        # token 0 is a real token: the caller's assert on the error word fails
+        # token 0 is a real token: the caller's assert on `ok` fails
         # the step before a timed-out draft is used
         prev = tl.where(live & ~bad, 0x1FFFF - (win & 0x1FFFF), 0)
         if t == 0:
@@ -325,7 +323,8 @@ class ShardedMarkovHead:
         self.done = torch.zeros(1, dtype=torch.int32, device=device)
         self.best = torch.zeros(2, steps, self.lanes, dtype=torch.int64, device=device)
         self.count = torch.zeros(2, steps, dtype=torch.int32, device=device)
-        self.error = torch.zeros(1, dtype=torch.int32, device=device)
+        # never set back: a timeout fails the process
+        self.ok = torch.ones(1, dtype=torch.int32, device=device)
         # nobody may launch before every rank zeroed its mailbox
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -356,7 +355,7 @@ class ShardedMarkovHead:
             *self.addresses,
             self.epoch,
             self.done,
-            self.error,
+            self.ok,
             self.rank,
             self.vocab_start,
             self.nvalid,
@@ -375,15 +374,11 @@ class ShardedMarkovHead:
             MAX_POLLS=_MAX_POLLS,
             FOLD=FOLD,
             LANES=self.lanes,
-            ERR_CODE=WAIT_ERR_DRAFT_HEAD_POLL,
             num_warps=NUM_WARPS,
             num_stages=1,
         )
-        torch._assert_async(
-            self.error[0] == 0,
-            "DSpark sharded Markov head: poll timed out "
-            f"(error code {WAIT_ERR_DRAFT_HEAD_POLL})",
-        )
+        # the word itself: a comparison would be one more launch a step
+        torch._assert_async(self.ok, "DSpark sharded Markov head: poll timed out")
 
     def close(self) -> None:
         self.peer.close()
