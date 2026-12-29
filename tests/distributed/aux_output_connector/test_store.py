@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import threading
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
+from vllm.distributed.aux_output_connector import worker as worker_module
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
     AuxRequestOutput,
@@ -36,7 +37,9 @@ from vllm.distributed.aux_output_connector.store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
+    PendingAuxOutput,
 )
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import async_utils
@@ -72,19 +75,13 @@ def test_background_store_publishes_without_blocking_caller():
 def _kv_cache_manager(
     cached: dict, hashes_per_block: int = 1, num_blocks: int = 0
 ) -> SimpleNamespace:
-    block_pool = SimpleNamespace(
-        get_cached_block=lambda block_hash, _: cached.get(block_hash),
-        hash_block_size=_BLOCK_SIZE,
-    )
-    manager = SimpleNamespace(
-        block_size=hashes_per_block * _BLOCK_SIZE, block_pool=block_pool
-    )
+    block_size = hashes_per_block * _BLOCK_SIZE
     return SimpleNamespace(
-        coordinator=SimpleNamespace(
-            single_type_managers=[manager], scheduler_block_size=manager.block_size
-        ),
-        block_pool=block_pool,
-        kv_cache_config=SimpleNamespace(num_blocks=num_blocks),
+        group_block_sizes=(block_size,),
+        hash_block_size=_BLOCK_SIZE,
+        enable_partial_hash_hits=False,
+        has_cached_block=lambda block_hash, _: bool(cached.get(block_hash)),
+        kv_cache_config=SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=()),
     )
 
 
@@ -268,6 +265,42 @@ def test_worker_skips_aux_outputs_for_internal_warmup_step():
     assert worker.prepare_output(_input_batch([], np.array([]), np.array([]))) is None
     worker._capturer.snapshot_routing_data.assert_not_called()
     worker.close()
+
+
+@pytest.mark.parametrize("pin_available", [True, False])
+def test_aux_output_copy_reuses_slot_across_devices(monkeypatch, pin_available):
+    """Upgrade a pageable slot when needed and reuse it on the next copy."""
+    if not pin_available:
+        monkeypatch.setattr(worker_module, "is_pin_memory_available", lambda: False)
+    rows = torch.arange(6, dtype=torch.int32).reshape(1, *_SHAPE)
+    device = (
+        torch.accelerator.current_accelerator()
+        if torch.accelerator.is_available()
+        else torch.device("cpu")
+    )
+    outputs = []
+    with closing(_make_worker(1, max_concurrent_batches=1)) as worker:
+        for src in (rows, (rows + 1).to(device), rows + 2):
+            pending = PendingAuxOutput(
+                connector=worker,
+                request_ids=["request"],
+                token_starts=np.array([0]),
+                query_start_loc=np.array([0, 1]),
+                routed_experts_gpu=src,
+            )
+            pending.enqueue_cpu_copy(np.array([1]), np.array([0]))
+            if src.device.type != "cpu":
+                torch.accelerator.synchronize()
+            out = pending.routed_experts
+            assert out is not None
+            np.testing.assert_array_equal(out, src.cpu().numpy())
+            outputs.append(out)
+
+    first, second, third = outputs
+    expect_pinned = pin_available and device.type != "cpu" and is_pin_memory_available()
+    assert not first.base.is_pinned()
+    assert second.base.is_pinned() == expect_pinned
+    assert np.shares_memory(second, third)
 
 
 def test_next_step_does_not_consume_pending_output(monkeypatch):
@@ -510,17 +543,15 @@ def test_worker_rejects_mismatched_capture_profile(routing):
     [
         (4, [4, 5, 6], 6),
         (0, [0], 2),
-        (None, [], 3),
     ],
-    ids=["overlap", "gap", "unaligned-initial-capture"],
+    ids=["overlap", "gap"],
 )
 def test_logical_buffer_rejects_noncontiguous_capture(
     initial_start, initial_rows, invalid_start
 ):
     buffer = RoutedExpertsBuffer(np.dtype("uint8"), (1,), 4, 1, 4, 1)
-    if initial_start is not None:
-        rows = np.asarray(initial_rows, dtype=np.uint8).reshape(-1, 1)
-        assert buffer.capture("request", initial_start, rows) == []
+    rows = np.asarray(initial_rows, dtype=np.uint8).reshape(-1, 1)
+    assert buffer.capture("request", initial_start, rows) == []
 
     with pytest.raises(AssertionError, match="not contiguous"):
         buffer.capture(
@@ -1937,18 +1968,45 @@ def test_prompt_end_offset_through_worker_and_scheduler(chunk_size, max_tokens):
         worker.close()
 
 
-def test_worker_skips_initial_partial_block():
+@pytest.mark.parametrize("num_keys", [0, 2])
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [(5, 6, 0, 1), (6, 7, 0, 1), (7, 8, 0, 1), (8, 9, 0, 1)],
+        [(5, 10, 0, 1)],
+        [(5, 7, 0, 0), (7, 10, 0, 1), (10, 11, 0, 1)],
+        [(5, 6, 0, 0), (6, 7, 0, 0), (7, 8, 0, 1), (8, 9, 0, 1)],
+        [(6, 7, 0, 0), (7, 13, 0, 1)],
+        [(5, 7, 0, 0), (7, 11, 4, 0), (7, 10, 0, 1)],
+    ],
+    ids=["decode", "one-step", "chunked", "within-block", "past-blocks", "rejected"],
+)
+def test_worker_emits_initial_partial_block(steps, num_keys):
+    """KV loaded up to mid-block: that block's rows go to the request alone."""
     worker = _make_worker(1)
-    rows = np.arange(9 * 6, dtype=_DTYPE).reshape(9, *_SHAPE)
+    rows = np.arange(13 * 6, dtype=_DTYPE).reshape(13, *_SHAPE)
+    keys = [bytes([index]) * 32 for index in range(num_keys)]
+    emit = 6
     try:
-        for start in range(5, 9):
-            emit = max(6, start)
-            step = _metadata(0, [_request_metadata("decode", start, 1, emit, [])], {})
+        for start, end, rejected, sampled in steps:
+            step = _metadata(
+                0, [_request_metadata("request", start, end - start, emit, keys)], {}
+            )
+            keys = []
             output = _process_output(
-                worker, step, rows[start : start + 1], ["decode"], np.array([0])
-            )["decode"]
-            assert output.token_start == emit
-            np.testing.assert_array_equal(output.rows, rows[emit : start + 1])
+                worker,
+                step,
+                rows[start:end],
+                ["request"],
+                np.array([rejected]),
+                np.array([sampled], dtype=np.int32),
+            )
+            if not sampled:
+                assert not output
+                continue
+            assert output["request"].token_start == emit
+            np.testing.assert_array_equal(output["request"].rows, rows[emit:end])
+            emit = max(emit, end)
     finally:
         worker.close()
 
@@ -2144,6 +2202,7 @@ def _offload_test_configs(
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             data_parallel_index=0,
             data_parallel_size=1,
             data_parallel_rank_local=0,

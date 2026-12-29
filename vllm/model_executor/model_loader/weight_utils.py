@@ -56,9 +56,11 @@ from vllm.model_executor.utils import copy_weight_
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
+from vllm.transformers_utils.utils import parse_safetensors_file_metadata
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.file_utils import atomic_writer as atomic_writer
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.mem_constants import GiB_bytes
 
 try:
     from runai_model_streamer import SafetensorsStreamer
@@ -307,7 +309,9 @@ def get_quant_config(
         assert isinstance(online_args, QuantizationConfigArgs)
         # Activation-only overrides apply to pre-quantized checkpoints; without
         # a weight key, standalone online quantization would silently no-op.
-        specs = [(kind, getattr(online_args, kind)) for kind in ("linear", "moe")]
+        specs = [
+            (kind, getattr(online_args, kind)) for kind in ("linear", "moe", "lm_head")
+        ]
         specs += [(f"targets[{p}]", t) for p, t in (online_args.targets or {}).items()]
         for name, spec in specs:
             if isinstance(spec, QuantSpec) and "weight" not in spec.fields_set:
@@ -1126,7 +1130,7 @@ def safetensors_weights_iterator(
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
-    is_net_fs = fs_type in ("nfs", "nfs4", "lustre")
+    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
@@ -1158,14 +1162,14 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre). If you want to force "
+                "recognized network FS (NFS/Lustre/WekaFS). If you want to force "
                 "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre) and the checkpoint size "
+                "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
                 "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
@@ -1324,6 +1328,9 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+_FASTSAFETENSORS_CHUNK_BYTES = 5 * GiB_bytes
+
+
 @contextmanager
 def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
     # Single-rank loading needs no collectives. Other pipeline stages do not
@@ -1369,16 +1376,29 @@ def fastsafetensors_weights_iterator(
     nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
+    # Tensors cannot be split, so shards with one over the chunk size are memory-mapped.
+    mmap_files = [
+        path
+        for path in hf_weights_files
+        if any(
+            info["data_offsets"][1] - info["data_offsets"][0]
+            > _FASTSAFETENSORS_CHUNK_BYTES
+            for name, info in parse_safetensors_file_metadata(path).items()
+            if name != "__metadata__"
+        )
+    ]
+    gpu_files = [path for path in hf_weights_files if path not in mmap_files]
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
         return ParallelLoader(
             pg=pg,
-            hf_weights_files=hf_weights_files,
+            hf_weights_files=gpu_files,
             queue_size=queue_size,
             use_tqdm_on_load=tqdm_enabled,
             device=str(device),
             nogds=nogds,
+            max_batch_bytes=_FASTSAFETENSORS_CHUNK_BYTES,
         )
 
     # GDS can fail either at construction or lazily inside the producer
@@ -1410,6 +1430,9 @@ def fastsafetensors_weights_iterator(
         finally:
             if pl is not None:
                 pl.close()
+
+    if mmap_files:
+        yield from safetensors_weights_iterator(mmap_files, use_tqdm_on_load)
 
 
 _ENGRAM_WEIGHT_RE = re.compile(

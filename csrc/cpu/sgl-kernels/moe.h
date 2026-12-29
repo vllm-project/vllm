@@ -106,6 +106,41 @@ inline void sum_stub(scalar_t* __restrict__ out, const scalar_t* __restrict__ in
   }
 }
 
+// acc from [topk, K] to [K] with one weight per row: out = sum_t input[t] * weights[t]
+//   accumulated in float32 (fused multiply-add, in row order), rounded once
+template <typename scalar_t>
+inline void weighted_sum_stub(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ input,
+    const float* __restrict__ weights,
+    int64_t topk,
+    int64_t K) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int kVecSize = bVec::size();
+  int64_t d;
+#pragma GCC unroll 4
+  for (d = 0; d <= K - kVecSize; d += kVecSize) {
+    fVec sum_fvec0 = fVec(0.f);
+    fVec sum_fvec1 = fVec(0.f);
+    for (int64_t t = 0; t < topk; ++t) {
+      const fVec weight_fvec = fVec(weights[t]);
+      auto [x_fvec0, x_fvec1] = load_float_vec2(input + t * K + d);
+      sum_fvec0 = at::vec::fmadd(x_fvec0, weight_fvec, sum_fvec0);
+      sum_fvec1 = at::vec::fmadd(x_fvec1, weight_fvec, sum_fvec1);
+    }
+    bVec out_bvec = convert_from_float_ext<scalar_t>(sum_fvec0, sum_fvec1);
+    out_bvec.store(out + d);
+  }
+  for (; d < K; ++d) {
+    float sum_val = 0.f;
+    for (int64_t t = 0; t < topk; ++t) {
+      sum_val = std::fma(static_cast<float>(input[t * K + d]), weights[t], sum_val);
+    }
+    out[d] = static_cast<scalar_t>(sum_val);
+  }
+}
+
 // out = input + input2 * scale
 template <typename scalar_t, typename input_t>
 inline void add_mul_stub(

@@ -33,6 +33,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mhc import (
+    HAS_AITER_MHC,
     HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM,
     MHCPostOp,
     MHCPreDelayedOp,
@@ -60,6 +61,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.model_executor.warmup.rocm_mhc_pre_mix_warmup import MHC_PRE_MIX_KERNEL
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -361,6 +363,13 @@ class DeepseekV4DecoderLayer(nn.Module):
         # attn_norm / ffn_norm into its collapse, so the separate norms are
         # skipped for the seams it takes.
         self.fuse_seam_norm = HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM
+        if HAS_AITER_MHC and not self.fuse_seam_norm:
+            # The unfused delayed seam recovers the pre gate in a Triton kernel.
+            MHC_PRE_MIX_KERNEL.register_warmup(
+                hc_mult=self.hc_mult,
+                hidden_size=self.hidden_size,
+                max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+            )
         # Mega-MHC runs those seams in one launch from packed copies of the fn
         # weights. Its scratch is per stream and must exist before capture,
         # which DBO's ubatch streams do not guarantee.
@@ -1444,11 +1453,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
                 if is_pp_missing_parameter(name, self):
                     break
-                if name not in params_dict:
-                    head, _, leaf = name.rpartition(".")
-                    suffixed = f"{head}.base_layer.{leaf}"
-                    if suffixed in params_dict:
-                        name = suffixed
                 name = _resolve_param_name(name)
                 param = params_dict[name]
                 weight_loader = param.weight_loader
@@ -1490,20 +1494,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             return_success=True,
                         )
                         if success:
-                            name = name_mapped
+                            loaded_params.add(name_mapped)
                             break
-                    loaded_params.add(name_mapped)
                     continue
                 else:
                     if is_pp_missing_parameter(name, self):
                         continue
-                    # Non-LoRA params on a LoRA-wrapped module live at
-                    # ``<head>.base_layer.<leaf>``; the checkpoint is plain.
-                    if name not in params_dict:
-                        head, _, leaf = name.rpartition(".")
-                        suffixed = f"{head}.base_layer.{leaf}"
-                        if suffixed in params_dict:
-                            name = suffixed
                     name = _resolve_param_name(name)
                     param = params_dict[name]
                     weight_loader = getattr(
@@ -1596,10 +1592,6 @@ def _make_deepseek_v4_weights_mapper(
         # ``w{1,2,3}_weight_scale`` (no _inv suffix). Linear scales use the
         # parameter name registered by their quantization method.
         scale_regex = {
-            # ``.base_layer.``-namespace variant (LoRA-wrapped experts).
-            re.compile(
-                r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
-            ): r"\1.weight_scale",
             re.compile(r"(\.experts\.\d+\.w[123])\.scale$"): r"\1.weight_scale",
             # The ``embed.weight`` -> ``embed_tokens.weight`` suffix rule
             # renames the engram fp8 table but not its scale; route the
@@ -1617,10 +1609,6 @@ def _make_deepseek_v4_weights_mapper(
         # scales as ``w{13,2}_weight_scale_inv``. Map all ``.scale`` keys
         # there.
         scale_regex = {
-            # ``.base_layer.``-namespace variant of the above.
-            re.compile(
-                r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
-            ): r"\1.weight_scale_inv",
             # Same engram reroute as the fp4 branch above.
             re.compile(r"(engram\.embed)\.scale$"): r"\1_tokens.weight_scale_inv",
             # Quark exports spell the same tensor ``embed.weight_scale``,
@@ -1723,6 +1711,8 @@ class DeepseekV41LLMForCausalLM(
     # The MTP draft head is not LoRA-adapted.
     lora_skip_prefixes = ["mtp."]
 
+    quantized_lm_head: ParallelLMHead | None = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1785,23 +1775,26 @@ class DeepseekV41LLMForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def use_quantized_lm_head(self, head: ParallelLMHead) -> None:
+        object.__setattr__(self, "quantized_lm_head", head)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        head = self.quantized_lm_head or self.lm_head
         # amd_kernels route `lm_head` (gemm.bf16_gemm)
-        logits = akr_draft.lm_head_logits(
-            self.logits_processor, self.lm_head, hidden_states
-        )
+        logits = akr_draft.lm_head_logits(self.logits_processor, head, hidden_states)
         if logits is None:
-            logits = self.logits_processor(self.lm_head, hidden_states)
+            logits = self.logits_processor(head, hidden_states)
         return logits
 
     def compute_logits_local(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        head = self.quantized_lm_head or self.lm_head
+        return self.logits_processor(head, hidden_states, skip_gather=True)
 
     @staticmethod
     def get_model_state_cls():

@@ -20,12 +20,16 @@ class MxFp4LinearLayerConfig:
     byte) and per-block weight scales (group size 32).
 
     Attributes:
-        activation_quant_key: Identifies the activation quantization format,
-            or `None` when activations must not be quantized.
+        activation_quant_key: The activation format or `None` for unquantized inputs.
+        has_static_input_scale: Whether the scheme loads a checkpoint input scale.
+        activation_override_is_set: Whether the user explicitly set the activation,
+            including `None` for unquantized activations.
 
     """
 
     activation_quant_key: QuantKey | None = None
+    has_static_input_scale: bool = False
+    activation_override_is_set: bool = False
 
 
 class MxFp4LinearKernel(LinearKernel[MxFp4LinearLayerConfig]):
