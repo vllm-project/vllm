@@ -96,6 +96,80 @@ def _parent_ctx(view, lock=None):
     return ParentContext(lock or threading.Lock(), view)
 
 
+def test_gdn_live_canonical_cpu_rows(tmp_path):
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _gdn_hybrid_profile,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.v1.kv_offload.cpu.rows import TensorRows
+
+    config, cache = _gdn_hybrid_profile(2)
+    config.kv_transfer_config.kv_connector_extra_config["blocks_per_chunk"] = 2
+    spec = TieringOffloadingSpec(build_offloading_config(config, cache))
+    region = region_module.SharedOffloadRegion(
+        engine_id="gdn-layout",
+        num_chunks=spec.num_chunks,
+        rank=None,
+        kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+        cpu_page_size=spec.cpu_page_size_per_worker,
+        populate=False,
+        mmap_path=str(tmp_path / "primary.mmap"),
+        unlink_owner=False,
+    )
+    try:
+        first, second = (
+            TensorRows.of(region.create_next_canonical_view(2048)) for _ in range(2)
+        )
+        spec._validate_canonical_rows([first, second], region)
+        with pytest.raises(ValueError, match="segment count"):
+            spec._validate_canonical_rows([first], region)
+        with pytest.raises(ValueError, match="segment layout"):
+            spec._validate_canonical_rows([second, first], region)
+        for field, value in second._asdict().items():
+            damaged = second._replace(**{field: value + 1})
+            with pytest.raises(ValueError, match="segment layout"):
+                spec._validate_canonical_rows([first, damaged], region)
+    finally:
+        region.cleanup()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(
+    "tier",
+    [
+        {"type": "p2p"},
+        {"type": "kvcr"},
+        {"type": "obj"},
+        {"type": "ExternalTier", "module_path": "external_tier"},
+    ],
+)
+def test_gdn_rejects_unsupported_tiers_before_registration(tier, mixed):
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _gdn_hybrid_profile,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    config, cache = _gdn_hybrid_profile(2)
+    tiers = [{"type": "fs", "root_dir": "/unused"}] if mixed else []
+    config.kv_transfer_config.kv_connector_extra_config["secondary_tiers"] = [
+        *tiers,
+        tier,
+    ]
+    resolved = build_offloading_config(config, cache)
+    with (
+        patch.object(SecondaryTierFactory, "get_tier_class") as resolve,
+        patch.object(tiering_spec_module, "SharedOffloadRegion") as region,
+        pytest.raises(ValueError, match="only supports the filesystem tier"),
+    ):
+        TieringOffloadingSpec(resolved)
+    resolve.assert_not_called()
+    region.assert_not_called()
+
+
 def _mock_mmap_region(num_chunks: int, row_bytes: int = 16):
     """Create a mock SharedOffloadRegion for testing."""
     mock = MagicMock()
