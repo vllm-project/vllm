@@ -58,8 +58,25 @@ pub(super) fn request_template_fuel(value: Option<&OsStr>) -> Result<Option<u64>
 
 /// Render the `chat` template of `env` with `ctx`.
 fn render(env: &Environment<'_>, ctx: TemplateContext<'_>) -> Result<String> {
+    // Transformers binds `tools` and `documents` to `None` when absent, so
+    // templates guarding with `tools is none` take the no-tools branch.
+    // Serialize those defaults before `ctx` so an explicit `template_kwargs`
+    // entry still applies when the corresponding request field is unset.
+    #[derive(Serialize)]
+    struct WithOptionalDefaults<'a> {
+        tools: Option<()>,
+        documents: Option<()>,
+        #[serde(flatten)]
+        ctx: TemplateContext<'a>,
+    }
+
     let tmpl = env.get_template("chat")?;
-    tmpl.render(Serde(ctx)).map_err(|error| match error.kind() {
+    tmpl.render(Serde(WithOptionalDefaults {
+        tools: None,
+        documents: None,
+        ctx,
+    }))
+    .map_err(|error| match error.kind() {
         ErrorKind::OutOfFuel => TemplateError::OutOfFuel(error),
         _ => TemplateError::Jinja(error),
     })
@@ -84,6 +101,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_filter("tojson", hf_tojson_filter);
     env.add_filter("length", length);
     env.add_filter("count", length);
+    env.add_test("iterable", is_iterable);
     env.add_function("__hf_generation", render_generation);
     env.add_function("strftime_now", |format: String| {
         // Like Python on glibc, keep unknown directives and a trailing '%' literal.
@@ -103,13 +121,20 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 }
 
 /// Jinja2's `length` filter (alias `count`), which is Python's `len`: an
-/// undefined value has length 0, so templates may guard an absent `tools` with
-/// `tools | length > 0`. Other values keep MiniJinja's behavior.
+/// undefined value has length 0, so templates may guard an absent variable with
+/// `var | length > 0`. Other values keep MiniJinja's behavior.
 fn length(value: &Value) -> std::result::Result<usize, MinijinjaError> {
     if value.is_undefined() {
         return Ok(0);
     }
     minijinja::filters::length(value)
+}
+
+/// Jinja2's `iterable` test, matching Python's `iter(value)`: `none` is not
+/// iterable, so templates guarding with `tools is iterable and tools | length > 0`
+/// short-circuit when `tools` is `none` instead of failing in `length`.
+fn is_iterable(value: &Value) -> bool {
+    !value.is_none() && minijinja::tests::is_iterable(value)
 }
 
 /// Error source attached by [`raise_exception`], so that an exception thrown
@@ -496,6 +521,97 @@ mod tests {
         .unwrap();
         let error = template.apply(TemplateContext::default()).unwrap_err();
         expect!["failed to render jinja template: invalid operation: cannot calculate length of value of type none (in chat:1)"].assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn test_absent_tools_and_documents_are_none() {
+        // OLMo 3 and similar templates branch on `tools is none` when no tools
+        // are provided, matching Transformers' `tools=None` and `documents=None`.
+        let template = compile(
+            concat!(
+                "{% if tools is none %}no-tools{% else %}has-tools{% endif %}|",
+                "{% if documents is none %}no-docs{% else %}has-docs{% endif %}",
+            )
+            .to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            template.apply(TemplateContext::default()).unwrap(),
+            "no-tools|no-docs"
+        );
+
+        let tool = TemplateTool {
+            tool_type: "function",
+            function: crate::renderer::hf::TemplateToolDefinition {
+                name: "get_weather".to_string(),
+                description: None,
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+                strict: None,
+                defer_loading: None,
+            },
+        };
+        let doc: ChatDocument = [("title".to_string(), "doc".to_string())].into();
+        assert_eq!(
+            template
+                .apply(TemplateContext {
+                    tools: Some(&[tool]),
+                    documents: Some(&[doc]),
+                    ..Default::default()
+                })
+                .unwrap(),
+            "has-tools|has-docs"
+        );
+    }
+
+    #[test]
+    fn test_none_is_not_iterable() {
+        // MiniJinja's built-in `is iterable` returns true for `none`, which
+        // breaks templates guarding with `tools is iterable and tools | length > 0`
+        // once absent `tools` is serialized as `none`.
+        let template = compile(
+            "{{ none is iterable }}|{{ tools is iterable }}|{{ [1] is iterable }}|{{ 'a' is iterable }}"
+                .to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            template.apply(TemplateContext::default()).unwrap(),
+            "False|False|True|True"
+        );
+    }
+
+    #[test]
+    fn test_template_kwargs_override_none_defaults_when_request_fields_unset() {
+        let template = compile(
+            concat!(
+                "{% if documents is none %}none{% else %}{{ documents[0].title }}{% endif %}|",
+                "{% if tools is none %}none{% else %}{{ tools[0].function.name }}{% endif %}",
+            )
+            .to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+
+        let kwargs = HashMap::from([
+            (
+                "documents".to_string(),
+                serde_json::json!([{"title": "from-kwargs"}]),
+            ),
+            (
+                "tools".to_string(),
+                serde_json::json!([{"type": "function", "function": {"name": "kwarg_tool"}}]),
+            ),
+        ]);
+        assert_eq!(
+            template
+                .apply(TemplateContext {
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                })
+                .unwrap(),
+            "from-kwargs|kwarg_tool"
+        );
     }
 
     /// Each turn costs a fixed number of instructions, like a chat template's message loop.
