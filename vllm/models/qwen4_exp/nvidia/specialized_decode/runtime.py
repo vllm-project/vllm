@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """vLLM runtime for the NVIDIA SM90 Qwen4-35B-A3B monokernel (`--monokernel`).
 
-Collapses the 30 GDN layers, 40 MoE blocks (routed + shared), and 81 HyperConnection
-modules of a pure decode or uniform MTP-verify step (`num_tokens <= MAX_T`) into 12
-persistent SM90 CuTe-DSL launches (`2 CTAs/SM x 512 threads`), while keeping the
-embedding, PLE block, and 10 QSA sparse-attention modules in stock vLLM inside the
-same FULL CUDA graph.
+Collapses the 30 GDN layers, 40 MoE blocks (routed + shared), 81 HyperConnection
+modules, and all 10 QSA `qkv_proj` (+ fused indexer Q/K) + `o_proj` projections
+(plus all 80/80 cross-GPU AllReduces on TP=2/4/8) of a decode or uniform
+MTP-verify step (`num_tokens <= MAX_T`) into 11 persistent SM90 CuTe-DSL launches
+(`2 CTAs/SM x 512 threads`), while keeping the embedding, PLE block, and QSA
+indexer + sparse-attention core in stock vLLM inside the same FULL CUDA graph.
+Also fuses the MTP draft model (`Qwen4ExpMultiTokenPredictor`) into 2 persistent
+launches per draft step (`SM90MonoMTP`).
 
 Zero extra weight copies for the 256 routed experts: `w13_weight` and `w2_weight`
 are read directly in-place from vLLM's FusedMoE parameters.
@@ -182,6 +185,285 @@ def _routed_experts(experts):
     return getattr(experts, "routed_experts", experts)
 
 
+def _keep_contiguous_tensor(
+    aux: list[torch.Tensor], t: torch.Tensor, dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    out = t.detach()
+    if dtype is not None and out.dtype != dtype:
+        out = out.to(dtype)
+    if not out.is_contiguous():
+        out = out.contiguous()
+    if out is not t:
+        aux.append(out)
+    return out
+
+
+def _row_major_weight_tensor(
+    aux: list[torch.Tensor], t: torch.Tensor, expected_n: int, expected_k: int
+) -> torch.Tensor:
+    """Return contiguous `[N, K]` view (zero-copy for col-major `[K, N]`)."""
+    w = t.detach()
+    if tuple(w.shape) == (expected_k, expected_n) and (
+        expected_n != expected_k or (not w.is_contiguous() and w.t().is_contiguous())
+    ):
+        w = w.t()
+    assert tuple(w.shape) == (expected_n, expected_k), (
+        f"weight shape {tuple(w.shape)} != ({expected_n}, {expected_k})"
+    )
+    if not w.is_contiguous():
+        w = w.contiguous()
+        aux.append(w)
+    return w
+
+
+def _fp8_linear_scale_tensor(
+    aux: list[torch.Tensor],
+    mod,
+    fp8_mode: int,
+    expected_n: int,
+    expected_k: int,
+    *,
+    repeat_n_to: int | None = None,
+) -> torch.Tensor:
+    sc = (
+        getattr(mod, "weight_scale_inv", None)
+        if fp8_mode == 2
+        else getattr(mod, "weight_scale", None)
+    )
+    if sc is None:
+        sc = getattr(mod, "weight_scale", None) or getattr(
+            mod, "weight_scale_inv", None
+        )
+    assert sc is not None, f"missing FP8 weight scale on {type(mod).__name__}"
+    sc = _keep_contiguous_tensor(aux, sc, torch.float32)
+    if fp8_mode == 1:
+        assert sc.numel() == 1, f"expected scalar FP8 scale, got {sc.shape}"
+    else:
+        want_nb = (expected_n + 127) // 128
+        want_kb = (expected_k + 127) // 128
+        assert tuple(sc.shape) == (want_nb, want_kb), (
+            f"block FP8 scale {tuple(sc.shape)} != ({want_nb}, {want_kb})"
+        )
+        if repeat_n_to is not None and want_nb == 1 and repeat_n_to == 2:
+            sc = sc.repeat(2, 1).contiguous()
+            aux.append(sc)
+    return sc
+
+
+def _try_extract_qsa_proj(
+    aux: list[torch.Tensor],
+    att,
+    fp8_mode: int,
+    want_w_dtype: torch.dtype,
+    gdn_val_local: int,
+) -> tuple[int, int, int, int, int, int, int] | None:
+    """Return `(qkv_dim, num_heads, head_dim, w_qkv, s_qkv, w_o, s_o)` or None."""
+    if not (
+        getattr(att, "fuse_indexer_projection", False)
+        and getattr(att, "use_fused_qsa_prepare", False)
+    ):
+        return None
+    if att.num_heads * att.head_dim != gdn_val_local:
+        return None
+    qkv_dim = 2 * att.q_size + 2 * att.kv_size + att.index_qk_size
+    if qkv_dim <= 0 or qkv_dim % 128 != 0:
+        return None
+    qkv_w_raw = getattr(att.qkv_proj, "weight", None)
+    o_w_raw = getattr(att.o_proj, "weight", None)
+    if (
+        qkv_w_raw is None
+        or o_w_raw is None
+        or qkv_w_raw.dtype != want_w_dtype
+        or o_w_raw.dtype != want_w_dtype
+    ):
+        return None
+    try:
+        w_qkv = _row_major_weight_tensor(aux, qkv_w_raw, qkv_dim, C.HIDDEN)
+        w_o = _row_major_weight_tensor(aux, o_w_raw, C.HIDDEN, gdn_val_local)
+        s_qkv_ptr = 0
+        s_o_ptr = 0
+        if fp8_mode != 0:
+            s_qkv = _fp8_linear_scale_tensor(
+                aux, att.qkv_proj, fp8_mode, qkv_dim, C.HIDDEN
+            )
+            s_o = _fp8_linear_scale_tensor(
+                aux, att.o_proj, fp8_mode, C.HIDDEN, gdn_val_local
+            )
+            s_qkv_ptr = s_qkv.data_ptr()
+            s_o_ptr = s_o.data_ptr()
+    except AssertionError:
+        return None
+    return (
+        qkv_dim,
+        att.num_heads,
+        att.head_dim,
+        w_qkv.data_ptr(),
+        s_qkv_ptr,
+        w_o.data_ptr(),
+        s_o_ptr,
+    )
+
+
+def _populate_hc_moe_row(
+    aux: list[torch.Tensor],
+    row: list[int],
+    layer,
+    layer_idx: int,
+    *,
+    fp8_mode: int,
+    want_w_dtype: torch.dtype,
+    moe_inter_local: int,
+    n_blks_shard: int,
+    k_blks_w2: int,
+) -> None:
+    """Populate attn_hc (0..2), mlp_hc (12..14), and moe (15..20, 25..28) ptrs."""
+    ahc = layer.attn_hyper_connection
+    t0 = _keep_contiguous_tensor(aux, ahc.hc_norm.weight)
+    t1 = _keep_contiguous_tensor(aux, ahc.input_mix_weight_down_block_inject.weight)
+    t2 = _keep_contiguous_tensor(aux, ahc.input_mix_weight_up.weight)
+    assert t0.numel() == C.HC_DIM, f"ahc norm {t0.shape}"
+    assert t1.shape[0] >= C.HC_LOWRANK + C.HC and t1.shape[1] == C.HC_DIM, (
+        f"ahc down {t1.shape}"
+    )
+    assert tuple(t2.shape) == (C.HC_DIM, C.HC_LOWRANK), f"ahc up {t2.shape}"
+    row[0], row[1], row[2] = t0.data_ptr(), t1.data_ptr(), t2.data_ptr()
+
+    mhc = layer.mlp_hyper_connection
+    m0 = _keep_contiguous_tensor(aux, mhc.hc_norm.weight)
+    m1 = _keep_contiguous_tensor(aux, mhc.input_mix_weight_down_block_inject.weight)
+    m2 = _keep_contiguous_tensor(aux, mhc.input_mix_weight_up.weight)
+    assert m0.numel() == C.HC_DIM, f"mhc norm {m0.shape}"
+    assert m1.shape[0] >= C.HC_LOWRANK + C.HC and m1.shape[1] == C.HC_DIM, (
+        f"mhc down {m1.shape}"
+    )
+    assert tuple(m2.shape) == (C.HC_DIM, C.HC_LOWRANK), f"mhc up {m2.shape}"
+    row[12], row[13], row[14] = m0.data_ptr(), m1.data_ptr(), m2.data_ptr()
+
+    mlp = layer.mlp
+    experts = _routed_experts(mlp.experts)
+    w13 = experts.w13_weight.data
+    w2 = experts.w2_weight.data
+    if not (w13.is_contiguous() and w2.is_contiguous()):
+        raise ValueError(
+            f"SM90 monokernel requires contiguous w13/w2 on layer {layer_idx}"
+        )
+    assert w13.dtype == want_w_dtype and w2.dtype == want_w_dtype, (
+        f"MoE weight dtype mismatch: {w13.dtype}, {w2.dtype}"
+    )
+    assert w13.shape[0] >= C.N_EXPERTS and tuple(w13.shape[1:]) == (
+        2 * moe_inter_local,
+        C.HIDDEN,
+    ), f"w13 {w13.shape}"
+    assert w2.shape[0] >= C.N_EXPERTS and tuple(w2.shape[1:]) == (
+        C.HIDDEN,
+        moe_inter_local,
+    ), f"w2 {w2.shape}"
+    wg = _keep_contiguous_tensor(aux, mlp.gate.weight, torch.bfloat16)
+    wsg = _keep_contiguous_tensor(aux, mlp.shared_expert_gate.weight, torch.bfloat16)
+    assert tuple(wg.shape) == (C.N_EXPERTS, C.HIDDEN), f"gate {wg.shape}"
+    assert wsg.shape[0] >= 1 and wsg.shape[1] == C.HIDDEN, f"sh_gate {wsg.shape}"
+    row[15] = wg.data_ptr()
+    row[16] = wsg.data_ptr()
+    row[17] = w13.data_ptr()
+    row[18] = w2.data_ptr()
+
+    w13_sc = None
+    w2_sc = None
+    if fp8_mode != 0:
+        sc_attr13 = "w13_weight_scale_inv" if fp8_mode == 2 else "w13_weight_scale"
+        sc_attr2 = "w2_weight_scale_inv" if fp8_mode == 2 else "w2_weight_scale"
+        w13_sc = _keep_contiguous_tensor(
+            aux, getattr(experts, sc_attr13), torch.float32
+        )
+        w2_sc = _keep_contiguous_tensor(aux, getattr(experts, sc_attr2), torch.float32)
+        if fp8_mode == 1:
+            assert w13_sc.ndim == 1 and w13_sc.shape[0] >= C.N_EXPERTS, (
+                f"w13_scale {w13_sc.shape}"
+            )
+            assert w2_sc.ndim == 1 and w2_sc.shape[0] >= C.N_EXPERTS, (
+                f"w2_scale {w2_sc.shape}"
+            )
+        else:
+            assert tuple(w13_sc.shape[1:]) == (2 * n_blks_shard, 16), (
+                f"w13_scale_inv {w13_sc.shape}"
+            )
+            assert tuple(w2_sc.shape[1:]) == (16, k_blks_w2), (
+                f"w2_scale_inv {w2_sc.shape}"
+            )
+        row[25] = w13_sc.data_ptr()
+        row[26] = w2_sc.data_ptr()
+
+    if mlp.shared_expert is not None:
+        wsh13 = _row_major_weight_tensor(
+            aux,
+            mlp.shared_expert.gate_up_proj.weight,
+            2 * moe_inter_local,
+            C.HIDDEN,
+        )
+        wsh2 = _row_major_weight_tensor(
+            aux, mlp.shared_expert.down_proj.weight, C.HIDDEN, moe_inter_local
+        )
+        assert wsh13.dtype == want_w_dtype and wsh2.dtype == want_w_dtype, (
+            f"shared expert dtype {wsh13.dtype}, {wsh2.dtype}"
+        )
+        row[19] = wsh13.data_ptr()
+        row[20] = wsh2.data_ptr()
+        if fp8_mode != 0:
+            s_sh13 = _fp8_linear_scale_tensor(
+                aux,
+                mlp.shared_expert.gate_up_proj,
+                fp8_mode,
+                2 * moe_inter_local,
+                C.HIDDEN,
+                repeat_n_to=2 * n_blks_shard,
+            )
+            s_sh2 = _fp8_linear_scale_tensor(
+                aux,
+                mlp.shared_expert.down_proj,
+                fp8_mode,
+                C.HIDDEN,
+                moe_inter_local,
+            )
+            row[27] = s_sh13.data_ptr()
+            row[28] = s_sh2.data_ptr()
+    else:
+        row[19] = w13[C.N_EXPERTS].data_ptr()
+        row[20] = w2[C.N_EXPERTS].data_ptr()
+        if fp8_mode != 0:
+            assert w13_sc is not None and w2_sc is not None
+            row[27] = w13_sc[C.N_EXPERTS].data_ptr()
+            row[28] = w2_sc[C.N_EXPERTS].data_ptr()
+
+
+def _detect_fp8_mode(layer0) -> int:
+    ex0 = _routed_experts(layer0.mlp.experts)
+    if ex0.w13_weight.dtype == torch.float8_e4m3fn:
+        if getattr(ex0, "w13_weight_scale_inv", None) is not None:
+            return 2
+        return 1
+    if ex0.w13_weight.dtype == torch.bfloat16:
+        return 0
+    raise ValueError(
+        f"SM90 monokernel unsupported weight dtype: {ex0.w13_weight.dtype}"
+    )
+
+
+def _is_capture_warmup() -> bool:
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import get_forward_context
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+    ctx = get_forward_context()
+    if (
+        ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE
+        or ctx.is_padding is None
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    with gpu_sync_allowed():
+        return bool(ctx.is_padding.all())
+
+
 class SM90MonoDecode:
     """NVIDIA SM90 persistent monokernel executor for one `Qwen4ExpModel`."""
 
@@ -204,6 +486,10 @@ class SM90MonoDecode:
         self.tp_size: int = 1
         self.tp_rank: int = 0
         self.fp8_mode: int = 0  # 0=BF16, 1=per-tensor/expert FP8, 2=block-128x128 FP8
+        self.fuse_qsa_proj: bool = False
+        self.qsa_qkv_dim: int = 0
+        self.qsa_num_heads: int = 0
+        self.qsa_head_dim: int = 0
         # Keep small FP32/contiguous parameter views alive for the lifetime of the model
         self._aux_tensors: list[torch.Tensor] = []
         self._layer_static_ptrs: dict[int, list[int]] = {}
@@ -220,71 +506,10 @@ class SM90MonoDecode:
         self.blk_buf: torch.Tensor | None = None
         self.inj_buf: torch.Tensor | None = None
         self.sample_out: torch.Tensor | None = None
+        self.qsa_qkv_buf: torch.Tensor | None = None
+        self.qsa_attn_buf: torch.Tensor | None = None
         self.sidx: torch.Tensor | None = None
         self.nacc: torch.Tensor | None = None
-
-    def _keep_contiguous(
-        self, t: torch.Tensor, dtype: torch.dtype | None = None
-    ) -> torch.Tensor:
-        out = t.detach()
-        if dtype is not None and out.dtype != dtype:
-            out = out.to(dtype)
-        if not out.is_contiguous():
-            out = out.contiguous()
-        if out is not t:
-            self._aux_tensors.append(out)
-        return out
-
-    def _row_major_weight(
-        self, t: torch.Tensor, expected_n: int, expected_k: int
-    ) -> torch.Tensor:
-        """Return contiguous `[N, K]` view (zero-copy for col-major `[K, N]`)."""
-        w = t.detach()
-        if tuple(w.shape) == (expected_k, expected_n) and (
-            expected_n != expected_k
-            or (not w.is_contiguous() and w.t().is_contiguous())
-        ):
-            w = w.t()
-        assert tuple(w.shape) == (expected_n, expected_k), (
-            f"weight shape {tuple(w.shape)} != ({expected_n}, {expected_k})"
-        )
-        if not w.is_contiguous():
-            w = w.contiguous()
-            self._aux_tensors.append(w)
-        return w
-
-    def _fp8_linear_scale(
-        self,
-        mod,
-        fp8_mode: int,
-        expected_n: int,
-        expected_k: int,
-        *,
-        repeat_n_to: int | None = None,
-    ) -> torch.Tensor:
-        sc = (
-            getattr(mod, "weight_scale_inv", None)
-            if fp8_mode == 2
-            else getattr(mod, "weight_scale", None)
-        )
-        if sc is None:
-            sc = getattr(mod, "weight_scale", None) or getattr(
-                mod, "weight_scale_inv", None
-            )
-        assert sc is not None, f"missing FP8 weight scale on {type(mod).__name__}"
-        sc = self._keep_contiguous(sc, torch.float32)
-        if fp8_mode == 1:
-            assert sc.numel() == 1, f"expected scalar FP8 scale, got {sc.shape}"
-        else:
-            want_nb = (expected_n + 127) // 128
-            want_kb = (expected_k + 127) // 128
-            assert tuple(sc.shape) == (want_nb, want_kb), (
-                f"block FP8 scale {tuple(sc.shape)} != ({want_nb}, {want_kb})"
-            )
-            if repeat_n_to is not None and want_nb == 1 and repeat_n_to == 2:
-                sc = sc.repeat(2, 1).contiguous()
-                self._aux_tensors.append(sc)
-        return sc
 
     def build(self) -> None:
         """Capture weight pointers, setup NVLink P2P (TP>1), and allocate buffers."""
@@ -314,52 +539,54 @@ class SM90MonoDecode:
         gdn_val_local = C.GDN_VAL_DIM // tp
 
         # Detect BF16 vs FP8 (per-tensor/expert vs block-128x128) from layer 0 MoE
-        ex0 = _routed_experts(layers[0].mlp.experts)
-        if ex0.w13_weight.dtype == torch.float8_e4m3fn:
-            if getattr(ex0, "w13_weight_scale_inv", None) is not None:
-                self.fp8_mode = 2
-            else:
-                self.fp8_mode = 1
-        elif ex0.w13_weight.dtype == torch.bfloat16:
-            self.fp8_mode = 0
-        else:
-            raise ValueError(
-                f"SM90 monokernel unsupported weight dtype: {ex0.w13_weight.dtype}"
-            )
+        self.fp8_mode = _detect_fp8_mode(layers[0])
         fp8_mode = self.fp8_mode
         want_w_dtype = torch.float8_e4m3fn if fp8_mode != 0 else torch.bfloat16
         n_blks_shard = max(1, moe_inter_local // 128)
         k_blks_w2 = max(1, moe_inter_local // 128)
 
+        qsa_proj_ok = True
+        qsa_qkv_dim = 0
+        qsa_num_heads = 0
+        qsa_head_dim = 0
+
         for i, layer in enumerate(layers):
             row = [0] * PTRS_PER_LAYER
-            # 0..2: attn_hc (always BF16)
-            ahc = layer.attn_hyper_connection
-            t0 = self._keep_contiguous(ahc.hc_norm.weight)
-            t1 = self._keep_contiguous(ahc.input_mix_weight_down_block_inject.weight)
-            t2 = self._keep_contiguous(ahc.input_mix_weight_up.weight)
-            assert t0.numel() == C.HC_DIM, f"ahc norm {t0.shape}"
-            assert t1.shape[0] >= C.HC_LOWRANK + C.HC and t1.shape[1] == C.HC_DIM, (
-                f"ahc down {t1.shape}"
+            _populate_hc_moe_row(
+                self._aux_tensors,
+                row,
+                layer,
+                i,
+                fp8_mode=fp8_mode,
+                want_w_dtype=want_w_dtype,
+                moe_inter_local=moe_inter_local,
+                n_blks_shard=n_blks_shard,
+                k_blks_w2=k_blks_w2,
             )
-            assert tuple(t2.shape) == (C.HC_DIM, C.HC_LOWRANK), f"ahc up {t2.shape}"
-            row[0], row[1], row[2] = t0.data_ptr(), t1.data_ptr(), t2.data_ptr()
 
             # 3..9: gdn weights (10..11 filled by _bind() once KV caches exist)
             if layer.layer_type == "linear_attention":
                 att = layer.linear_attn
-                g3 = self._row_major_weight(
-                    att.in_proj_qkvz.weight, gdn_qkvz_local, C.HIDDEN
+                g3 = _row_major_weight_tensor(
+                    self._aux_tensors, att.in_proj_qkvz.weight, gdn_qkvz_local, C.HIDDEN
                 )
-                g4 = self._row_major_weight(
-                    att.in_proj_ba.weight, gdn_ba_local, C.HIDDEN
+                g4 = _row_major_weight_tensor(
+                    self._aux_tensors, att.in_proj_ba.weight, gdn_ba_local, C.HIDDEN
                 )
-                g5 = self._keep_contiguous(att.conv1d.weight.squeeze(1), torch.bfloat16)
-                g6 = self._keep_contiguous(att.A_log, torch.float32)
-                g7 = self._keep_contiguous(att.dt_bias, torch.float32)
-                g8 = self._keep_contiguous(att.norm.weight, torch.float32)
-                g9 = self._row_major_weight(
-                    att.out_proj.weight, C.HIDDEN, gdn_val_local
+                g5 = _keep_contiguous_tensor(
+                    self._aux_tensors, att.conv1d.weight.squeeze(1), torch.bfloat16
+                )
+                g6 = _keep_contiguous_tensor(
+                    self._aux_tensors, att.A_log, torch.float32
+                )
+                g7 = _keep_contiguous_tensor(
+                    self._aux_tensors, att.dt_bias, torch.float32
+                )
+                g8 = _keep_contiguous_tensor(
+                    self._aux_tensors, att.norm.weight, torch.float32
+                )
+                g9 = _row_major_weight_tensor(
+                    self._aux_tensors, att.out_proj.weight, C.HIDDEN, gdn_val_local
                 )
                 assert g3.dtype == want_w_dtype, f"qkvz dtype {g3.dtype}"
                 assert g4.dtype == want_w_dtype, f"ba dtype {g4.dtype}"
@@ -378,137 +605,71 @@ class SM90MonoDecode:
                     g9.data_ptr(),
                 )
                 if fp8_mode != 0:
-                    s_qkvz = self._fp8_linear_scale(
-                        att.in_proj_qkvz, fp8_mode, gdn_qkvz_local, C.HIDDEN
+                    s_qkvz = _fp8_linear_scale_tensor(
+                        self._aux_tensors,
+                        att.in_proj_qkvz,
+                        fp8_mode,
+                        gdn_qkvz_local,
+                        C.HIDDEN,
                     )
-                    s_ba = self._fp8_linear_scale(
-                        att.in_proj_ba, fp8_mode, gdn_ba_local, C.HIDDEN
+                    s_ba = _fp8_linear_scale_tensor(
+                        self._aux_tensors,
+                        att.in_proj_ba,
+                        fp8_mode,
+                        gdn_ba_local,
+                        C.HIDDEN,
                     )
-                    s_out = self._fp8_linear_scale(
-                        att.out_proj, fp8_mode, C.HIDDEN, gdn_val_local
+                    s_out = _fp8_linear_scale_tensor(
+                        self._aux_tensors,
+                        att.out_proj,
+                        fp8_mode,
+                        C.HIDDEN,
+                        gdn_val_local,
                     )
                     row[22] = s_qkvz.data_ptr()
                     row[23] = s_ba.data_ptr()
                     row[24] = s_out.data_ptr()
-
-            # 12..14: mlp_hc (always BF16)
-            mhc = layer.mlp_hyper_connection
-            m0 = self._keep_contiguous(mhc.hc_norm.weight)
-            m1 = self._keep_contiguous(mhc.input_mix_weight_down_block_inject.weight)
-            m2 = self._keep_contiguous(mhc.input_mix_weight_up.weight)
-            assert m0.numel() == C.HC_DIM, f"mhc norm {m0.shape}"
-            assert m1.shape[0] >= C.HC_LOWRANK + C.HC and m1.shape[1] == C.HC_DIM, (
-                f"mhc down {m1.shape}"
-            )
-            assert tuple(m2.shape) == (C.HC_DIM, C.HC_LOWRANK), f"mhc up {m2.shape}"
-            row[12], row[13], row[14] = m0.data_ptr(), m1.data_ptr(), m2.data_ptr()
-
-            # 15..20: moe (w13 & w2 read strictly IN-PLACE!)
-            mlp = layer.mlp
-            experts = _routed_experts(mlp.experts)
-            w13 = experts.w13_weight.data
-            w2 = experts.w2_weight.data
-            if not (w13.is_contiguous() and w2.is_contiguous()):
-                raise ValueError(
-                    f"SM90 monokernel requires contiguous w13/w2 on layer {i}"
-                )
-            assert w13.dtype == want_w_dtype and w2.dtype == want_w_dtype, (
-                f"MoE weight dtype mismatch: {w13.dtype}, {w2.dtype}"
-            )
-            assert w13.shape[0] >= C.N_EXPERTS and tuple(w13.shape[1:]) == (
-                2 * moe_inter_local,
-                C.HIDDEN,
-            ), f"w13 {w13.shape}"
-            assert w2.shape[0] >= C.N_EXPERTS and tuple(w2.shape[1:]) == (
-                C.HIDDEN,
-                moe_inter_local,
-            ), f"w2 {w2.shape}"
-            wg = self._keep_contiguous(mlp.gate.weight, torch.bfloat16)
-            wsg = self._keep_contiguous(mlp.shared_expert_gate.weight, torch.bfloat16)
-            assert tuple(wg.shape) == (C.N_EXPERTS, C.HIDDEN), f"gate {wg.shape}"
-            assert wsg.shape[0] >= 1 and wsg.shape[1] == C.HIDDEN, (
-                f"sh_gate {wsg.shape}"
-            )
-            row[15] = wg.data_ptr()
-            row[16] = wsg.data_ptr()
-            row[17] = w13.data_ptr()
-            row[18] = w2.data_ptr()
-
-            w13_sc = None
-            w2_sc = None
-            if fp8_mode != 0:
-                sc_attr13 = (
-                    "w13_weight_scale_inv" if fp8_mode == 2 else "w13_weight_scale"
-                )
-                sc_attr2 = "w2_weight_scale_inv" if fp8_mode == 2 else "w2_weight_scale"
-                w13_sc = self._keep_contiguous(
-                    getattr(experts, sc_attr13), torch.float32
-                )
-                w2_sc = self._keep_contiguous(getattr(experts, sc_attr2), torch.float32)
-                if fp8_mode == 1:
-                    assert w13_sc.ndim == 1 and w13_sc.shape[0] >= C.N_EXPERTS, (
-                        f"w13_scale {w13_sc.shape}"
-                    )
-                    assert w2_sc.ndim == 1 and w2_sc.shape[0] >= C.N_EXPERTS, (
-                        f"w2_scale {w2_sc.shape}"
-                    )
-                else:
-                    assert tuple(w13_sc.shape[1:]) == (2 * n_blks_shard, 16), (
-                        f"w13_scale_inv {w13_sc.shape}"
-                    )
-                    assert tuple(w2_sc.shape[1:]) == (16, k_blks_w2), (
-                        f"w2_scale_inv {w2_sc.shape}"
-                    )
-                row[25] = w13_sc.data_ptr()
-                row[26] = w2_sc.data_ptr()
-
-            if mlp.shared_expert is not None:
-                wsh13 = self._row_major_weight(
-                    mlp.shared_expert.gate_up_proj.weight,
-                    2 * moe_inter_local,
-                    C.HIDDEN,
-                )
-                wsh2 = self._row_major_weight(
-                    mlp.shared_expert.down_proj.weight, C.HIDDEN, moe_inter_local
-                )
-                assert wsh13.dtype == want_w_dtype and wsh2.dtype == want_w_dtype, (
-                    f"shared expert dtype {wsh13.dtype}, {wsh2.dtype}"
-                )
-                row[19] = wsh13.data_ptr()
-                row[20] = wsh2.data_ptr()
-                if fp8_mode != 0:
-                    s_sh13 = self._fp8_linear_scale(
-                        mlp.shared_expert.gate_up_proj,
-                        fp8_mode,
-                        2 * moe_inter_local,
-                        C.HIDDEN,
-                        repeat_n_to=2 * n_blks_shard,
-                    )
-                    s_sh2 = self._fp8_linear_scale(
-                        mlp.shared_expert.down_proj,
-                        fp8_mode,
-                        C.HIDDEN,
-                        moe_inter_local,
-                    )
-                    row[27] = s_sh13.data_ptr()
-                    row[28] = s_sh2.data_ptr()
             else:
-                row[19] = w13[C.N_EXPERTS].data_ptr()
-                row[20] = w2[C.N_EXPERTS].data_ptr()
-                if fp8_mode != 0:
-                    assert w13_sc is not None and w2_sc is not None
-                    row[27] = w13_sc[C.N_EXPERTS].data_ptr()
-                    row[28] = w2_sc[C.N_EXPERTS].data_ptr()
+                qsa_info = _try_extract_qsa_proj(
+                    self._aux_tensors,
+                    layer.self_attn,
+                    fp8_mode,
+                    want_w_dtype,
+                    gdn_val_local,
+                )
+                if qsa_info is None:
+                    qsa_proj_ok = False
+                else:
+                    qd, nh, hd, w_qkv_p, s_qkv_p, w_o_p, s_o_p = qsa_info
+                    if qsa_qkv_dim == 0:
+                        qsa_qkv_dim, qsa_num_heads, qsa_head_dim = qd, nh, hd
+                    elif qd != qsa_qkv_dim or nh != qsa_num_heads or hd != qsa_head_dim:
+                        qsa_proj_ok = False
+                    row[29] = w_qkv_p
+                    row[30] = s_qkv_p
+                    row[31] = w_o_p
+                    row[32] = s_o_p
 
             self._layer_static_ptrs[i] = row
+
+        self.fuse_qsa_proj = qsa_proj_ok and qsa_qkv_dim > 0
+        self.qsa_qkv_dim = qsa_qkv_dim if self.fuse_qsa_proj else 0
+        self.qsa_num_heads = qsa_num_heads if self.fuse_qsa_proj else 0
+        self.qsa_head_dim = qsa_head_dim if self.fuse_qsa_proj else 0
 
         # Final mixer pointers
         fm = self.model.hyper_connection_mixer
         assert fm is not None
         f_row = [0] * PTRS_PER_LAYER
-        f_row[0] = self._keep_contiguous(fm.hc_norm.weight).data_ptr()
-        f_row[1] = self._keep_contiguous(fm.input_mix_weight_down.weight).data_ptr()
-        f_row[2] = self._keep_contiguous(fm.input_mix_weight_up.weight).data_ptr()
+        f_row[0] = _keep_contiguous_tensor(
+            self._aux_tensors, fm.hc_norm.weight
+        ).data_ptr()
+        f_row[1] = _keep_contiguous_tensor(
+            self._aux_tensors, fm.input_mix_weight_down.weight
+        ).data_ptr()
+        f_row[2] = _keep_contiguous_tensor(
+            self._aux_tensors, fm.input_mix_weight_up.weight
+        ).data_ptr()
         self._final_mix_ptrs = f_row
 
         # Fixed working buffers (tiny: < 1 MB total!)
@@ -520,6 +681,17 @@ class SM90MonoDecode:
         self.sample_out = torch.empty(
             C.MAX_T, C.HIDDEN, dtype=torch.bfloat16, device=dev
         )
+        if self.fuse_qsa_proj:
+            self.qsa_qkv_buf = torch.empty(
+                C.MAX_T, self.qsa_qkv_dim, dtype=torch.bfloat16, device=dev
+            )
+            self.qsa_attn_buf = torch.empty(
+                C.MAX_T,
+                self.qsa_num_heads,
+                self.qsa_head_dim,
+                dtype=torch.bfloat16,
+                device=dev,
+            )
         # Up to num_gdn_layers KV-cache groups (Qwen4-35B-A3B has 3 GDN groups)
         n_gdn_total = sum(1 for lyr in layers if lyr.layer_type == "linear_attention")
         self.sidx = torch.zeros(
@@ -531,13 +703,14 @@ class SM90MonoDecode:
             self.fp8_mode
         ]
         logger.info(
-            "Qwen4 SM90 monokernel ready (dtype=%s, TP=%d, rank=%d, NVLink P2P=%s): "
-            "%d launches (%d CTAs = %dx%d SMs), up to %d reqs x %d tok, "
-            "zero extra expert weight copies.",
+            "Qwen4 SM90 monokernel ready (dtype=%s, TP=%d, rank=%d, NVLink P2P=%s, "
+            "fused_qsa_proj=%s): %d launches (%d CTAs = %dx%d SMs), up to %d reqs "
+            "x %d tok, zero extra expert weight copies.",
             mode_name,
             self.tp_size,
             self.tp_rank,
             self.p2p is not None,
+            self.fuse_qsa_proj,
             len(self.specs),
             self.runner.num_blocks,
             self.runner.ctas_per_sm,
@@ -626,22 +799,10 @@ class SM90MonoDecode:
             gate_sigmoid=self.gate_sigmoid,
             tp_size=self.tp_size,
             fp8_mode=self.fp8_mode,
+            lead_qsa_o=self.fuse_qsa_proj and (spec.lead_qsa is not None),
+            trail_qsa_qkv=self.fuse_qsa_proj and (spec.trail_qsa is not None),
+            qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
         )
-
-    def _capture_warmup(self) -> bool:
-        from vllm.config import CUDAGraphMode
-        from vllm.forward_context import get_forward_context
-        from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-
-        ctx = get_forward_context()
-        if (
-            ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or ctx.is_padding is None
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return False
-        with gpu_sync_allowed():
-            return bool(ctx.is_padding.all())
 
     def try_forward(
         self,
@@ -773,9 +934,13 @@ class SM90MonoDecode:
                 h_cur = self.h_buf[h_ping, :S]
 
             h_next = self.h_buf[1 - h_ping, :S]
-            blk_out_dst = (
-                self.sample_out[:S] if spec.final_mix else self.blk_buf[li % 2, :S]
-            )
+            if spec.final_mix:
+                blk_out_dst = self.sample_out[:S]
+            elif spec.trail_qsa is not None and self.fuse_qsa_proj:
+                assert self.qsa_qkv_buf is not None
+                blk_out_dst = self.qsa_qkv_buf[:S]
+            else:
+                blk_out_dst = self.blk_buf[li % 2, :S]
             inj_out_dst = self.inj_buf[li % 2, :S]
 
             key = self._launch_key(spec, R)
@@ -801,11 +966,18 @@ class SM90MonoDecode:
             qsa_inj = None
 
             if spec.trail_qsa is not None:
-                # Run vLLM's stock QSA self_attn inside the same FULL CUDA graph!
+                # Run vLLM's stock QSA core inside the same FULL CUDA graph!
                 qsa_layer = model.layers[spec.trail_qsa]
-                qsa_attn_out = qsa_layer.self_attn(
-                    hidden_states=blk_out_dst, positions=positions
-                ).contiguous()
+                if self.fuse_qsa_proj:
+                    assert self.qsa_attn_buf is not None
+                    qsa_layer.self_attn.forward_core_only(
+                        blk_out_dst, positions, self.qsa_attn_buf[:S]
+                    )
+                    qsa_attn_out = self.qsa_attn_buf[:S].view(S, -1)
+                else:
+                    qsa_attn_out = qsa_layer.self_attn(
+                        hidden_states=blk_out_dst, positions=positions
+                    ).contiguous()
                 qsa_inj = inj_out_dst
                 pending_blk = None
                 pending_inj = None
@@ -816,9 +988,311 @@ class SM90MonoDecode:
         if model._mtp_hidden_buffer is not None:
             model._mtp_hidden_buffer[:S].copy_(h_cur)
 
-        if self._capture_warmup():
+        if _is_capture_warmup():
             return None
         return self.sample_out[:S]
+
+
+class SM90MonoMTP:
+    """NVIDIA SM90 persistent monokernel executor for `Qwen4ExpMultiTokenPredictor`.
+
+    Collapses each MTP draft step's QSA decoder layer (`attn_hc -> qsa.qkv_proj`
+    + `qsa.o_proj -> mlp_hc -> MoE -> hyper_connection_mixer`, plus both TP
+    NVLink P2P AllReduces) into 2 persistent SM90 launches bracketing the stock
+    QSA indexer + sparse-attention core.
+    """
+
+    def __init__(self, model, vllm_config: VllmConfig) -> None:
+        self.model = model
+        self.vllm_config = vllm_config
+        self.runner: SM90MonoRunner | None = None
+        self.p2p: SM90P2PComm | None = None
+        self.tp_size: int = 1
+        self.tp_rank: int = 0
+        self.fp8_mode: int = 0
+        self.fuse_qsa_proj: bool = False
+        self.qsa_qkv_dim: int = 0
+        self.qsa_num_heads: int = 0
+        self.qsa_head_dim: int = 0
+        self._aux_tensors: list[torch.Tensor] = []
+        self._layer_tables: list[torch.Tensor] = []
+
+        self.h_buf: torch.Tensor | None = None
+        self.blk_buf: torch.Tensor | None = None
+        self.inj_buf: torch.Tensor | None = None
+        self.sample_out: torch.Tensor | None = None
+        self.multi_out: torch.Tensor | None = None
+        self.qsa_qkv_buf: torch.Tensor | None = None
+        self.qsa_attn_buf: torch.Tensor | None = None
+        self._dummy_i32: torch.Tensor | None = None
+
+    def build(self) -> None:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        layers = self.model.layers
+        if not layers:
+            return
+        dev = next(p.device for p in self.model.parameters() if p.is_cuda)
+        tp_group = get_tp_group()
+        self.tp_size = tp_group.world_size
+        self.tp_rank = tp_group.rank_in_group
+        tp = self.tp_size
+
+        self.runner = SM90MonoRunner(dev, ctas_per_sm=2)
+        self.p2p = SM90P2PComm(tp_group.cpu_group, dev) if tp > 1 else None
+        self._aux_tensors.clear()
+        self._layer_tables.clear()
+
+        moe_inter_local = C.MOE_INTER // tp
+        gdn_val_local = C.GDN_VAL_DIM // tp
+        self.fp8_mode = _detect_fp8_mode(layers[0])
+        fp8_mode = self.fp8_mode
+        want_w_dtype = torch.float8_e4m3fn if fp8_mode != 0 else torch.bfloat16
+        n_blks_shard = max(1, moe_inter_local // 128)
+        k_blks_w2 = max(1, moe_inter_local // 128)
+
+        fm = self.model.hyper_connection_mixer
+        f_row = [0] * PTRS_PER_LAYER
+        f_row[0] = _keep_contiguous_tensor(
+            self._aux_tensors, fm.hc_norm.weight
+        ).data_ptr()
+        f_row[1] = _keep_contiguous_tensor(
+            self._aux_tensors, fm.input_mix_weight_down.weight
+        ).data_ptr()
+        f_row[2] = _keep_contiguous_tensor(
+            self._aux_tensors, fm.input_mix_weight_up.weight
+        ).data_ptr()
+
+        qsa_proj_ok = True
+        qsa_qkv_dim = 0
+        qsa_num_heads = 0
+        qsa_head_dim = 0
+
+        for i, layer in enumerate(layers):
+            row = [0] * PTRS_PER_LAYER
+            _populate_hc_moe_row(
+                self._aux_tensors,
+                row,
+                layer,
+                i,
+                fp8_mode=fp8_mode,
+                want_w_dtype=want_w_dtype,
+                moe_inter_local=moe_inter_local,
+                n_blks_shard=n_blks_shard,
+                k_blks_w2=k_blks_w2,
+            )
+            qsa_info = _try_extract_qsa_proj(
+                self._aux_tensors,
+                layer.self_attn,
+                fp8_mode,
+                want_w_dtype,
+                gdn_val_local,
+            )
+            if qsa_info is None:
+                qsa_proj_ok = False
+            else:
+                qd, nh, hd, w_qkv_p, s_qkv_p, w_o_p, s_o_p = qsa_info
+                if qsa_qkv_dim == 0:
+                    qsa_qkv_dim, qsa_num_heads, qsa_head_dim = qd, nh, hd
+                elif qd != qsa_qkv_dim or nh != qsa_num_heads or hd != qsa_head_dim:
+                    qsa_proj_ok = False
+                row[29] = w_qkv_p
+                row[30] = s_qkv_p
+                row[31] = w_o_p
+                row[32] = s_o_p
+            self._layer_tables.append(
+                torch.tensor([row, f_row], dtype=torch.int64, device=dev)
+            )
+
+        self.fuse_qsa_proj = qsa_proj_ok and qsa_qkv_dim > 0
+        self.qsa_qkv_dim = qsa_qkv_dim if self.fuse_qsa_proj else 0
+        self.qsa_num_heads = qsa_num_heads if self.fuse_qsa_proj else 0
+        self.qsa_head_dim = qsa_head_dim if self.fuse_qsa_proj else 0
+
+        self.h_buf = torch.empty(2, C.MAX_T, C.HC_DIM, dtype=torch.bfloat16, device=dev)
+        self.blk_buf = torch.empty(
+            2, C.MAX_T, C.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
+        self.inj_buf = torch.empty(2, C.MAX_T, C.HC, dtype=torch.bfloat16, device=dev)
+        self.sample_out = torch.empty(
+            C.MAX_T, C.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
+        self.multi_out = torch.empty(
+            C.MAX_T, C.HC_DIM, dtype=torch.bfloat16, device=dev
+        )
+        if self.fuse_qsa_proj:
+            self.qsa_qkv_buf = torch.empty(
+                C.MAX_T, self.qsa_qkv_dim, dtype=torch.bfloat16, device=dev
+            )
+            self.qsa_attn_buf = torch.empty(
+                C.MAX_T,
+                self.qsa_num_heads,
+                self.qsa_head_dim,
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+        self._dummy_i32 = torch.zeros(1, dtype=torch.int32, device=dev)
+
+        mode_name = {0: "BF16", 1: "FP8(per-tensor)", 2: "FP8(block-128)"}[
+            self.fp8_mode
+        ]
+        logger.info(
+            "Qwen4 SM90 MTP draft monokernel ready (dtype=%s, TP=%d, rank=%d, "
+            "NVLink P2P=%s, fused_qsa_proj=%s): 2 persistent launches/draft step.",
+            mode_name,
+            self.tp_size,
+            self.tp_rank,
+            self.p2p is not None,
+            self.fuse_qsa_proj,
+        )
+
+    def _keys(self, num_tokens: int) -> tuple[LaunchKey, LaunchKey]:
+        base = dict(
+            nreq=num_tokens,
+            ntok=1,
+            conv_slot_stride=1,
+            conv_ch_stride=1,
+            conv_win_stride=1,
+            ssm_slot_stride=1,
+            sidx_row_stride=1,
+            ssm_bf16=True,
+            gate_sigmoid=False,
+            tp_size=self.tp_size,
+            fp8_mode=self.fp8_mode,
+        )
+        k1 = LaunchKey(
+            **base,
+            lead_moe=False,
+            lead_combine=False,
+            trail_mix=True,
+            final_mix=False,
+            lead_qsa_o=False,
+            lead_unit_inj=True,
+            trail_qsa_qkv=self.fuse_qsa_proj,
+            qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
+        )
+        k2 = LaunchKey(
+            **base,
+            lead_moe=True,
+            lead_combine=False,
+            trail_mix=False,
+            final_mix=True,
+            lead_qsa_o=self.fuse_qsa_proj,
+            lead_unit_inj=False,
+            trail_qsa_qkv=False,
+            qsa_qkv_dim=0,
+        )
+        return k1, k2
+
+    def try_forward(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor,
+        positions: torch.Tensor,
+        layer_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run the 2-launch MTP draft monokernel if step qualifies, else None."""
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+
+        if self.runner is None or self.model.use_hc_sequence_parallel:
+            return None
+        if not is_forward_context_available():
+            return None
+        ctx = get_forward_context()
+        if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return None
+        md = ctx.attn_metadata
+        if not isinstance(md, dict):
+            return None
+        S = int(hidden_states.shape[0])
+        if not (1 <= S <= C.MAX_T):
+            return None
+        layer = self.model.layers[layer_idx]
+        qsa = layer.self_attn
+        if qsa.layer_name not in md:
+            return None
+        kv = getattr(qsa, "kv_cache", None)
+        if kv is None:
+            return None
+        if isinstance(kv, torch.Tensor):
+            if kv.numel() == 0:
+                return None
+        elif not kv or kv[0].numel() == 0:
+            return None
+
+        assert (
+            self.h_buf is not None
+            and self.blk_buf is not None
+            and self.inj_buf is not None
+            and self.sample_out is not None
+            and self.multi_out is not None
+            and self._dummy_i32 is not None
+        )
+
+        self.h_buf[0, :S].copy_(hidden_states)
+        self.blk_buf[0, :S].copy_(prev_block_output)
+        k1, k2 = self._keys(S)
+        ptrs = self._layer_tables[layer_idx]
+        peer_bases = self.p2p.peer_bases if self.p2p is not None else None
+
+        # Launch 1: attn_hc(unit-combine h + prev_block_output) [+ qsa.qkv_proj]
+        if self.fuse_qsa_proj:
+            assert self.qsa_qkv_buf is not None
+            l1_blk_out = self.qsa_qkv_buf[:S]
+        else:
+            l1_blk_out = self.blk_buf[1, :S]
+
+        self.runner.launch(
+            k1,
+            h_in=self.h_buf[0, :S],
+            h_out=self.h_buf[1, :S],
+            ptrs=ptrs,
+            n_gdn=0,
+            sidx=self._dummy_i32,
+            nacc=self._dummy_i32,
+            blk_in_ext=self.blk_buf[0, :S],
+            inj_in_ext=None,
+            blk_out_ext=l1_blk_out,
+            inj_out_ext=self.inj_buf[0, :S],
+            peer_bases=peer_bases,
+            tp_rank=self.tp_rank,
+        )
+
+        # Stock QSA indexer + sparse-attention core
+        if self.fuse_qsa_proj:
+            assert self.qsa_attn_buf is not None
+            qsa.forward_core_only(l1_blk_out, positions, self.qsa_attn_buf[:S])
+            qsa_attn_out = self.qsa_attn_buf[:S].view(S, -1)
+        else:
+            qsa_attn_out = qsa(
+                hidden_states=l1_blk_out, positions=positions
+            ).contiguous()
+
+        # Launch 2: [qsa.o_proj + P2P] -> mlp_hc -> MoE (+ P2P) -> final HC mixer
+        self.runner.launch(
+            k2,
+            h_in=self.h_buf[1, :S],
+            h_out=self.multi_out[:S],
+            ptrs=ptrs,
+            n_gdn=0,
+            sidx=self._dummy_i32,
+            nacc=self._dummy_i32,
+            blk_in_ext=qsa_attn_out,
+            inj_in_ext=self.inj_buf[0, :S],
+            blk_out_ext=self.sample_out[:S],
+            inj_out_ext=self.inj_buf[1, :S],
+            peer_bases=peer_bases,
+            tp_rank=self.tp_rank,
+        )
+
+        if _is_capture_warmup():
+            return None
+        return self.sample_out[:S], self.multi_out[:S]
 
 
 def build_specialized_decode(model, vllm_config: VllmConfig) -> SM90MonoDecode | None:
@@ -832,3 +1306,17 @@ def build_specialized_decode(model, vllm_config: VllmConfig) -> SM90MonoDecode |
             + "; ".join(reasons)
         )
     return SM90MonoDecode(model, vllm_config)
+
+
+def build_specialized_mtp_decode(model, vllm_config: VllmConfig) -> SM90MonoMTP | None:
+    """Build `SM90MonoMTP` for the MTP draft model when `--monokernel` is enabled."""
+    if not vllm_config.kernel_config.monokernel:
+        return None
+    reasons = unsupported(vllm_config)
+    if reasons:
+        logger.warning(
+            "Qwen4 SM90 MTP draft --monokernel disabled (%s); using stock MTP.",
+            "; ".join(reasons),
+        )
+        return None
+    return SM90MonoMTP(model, vllm_config)

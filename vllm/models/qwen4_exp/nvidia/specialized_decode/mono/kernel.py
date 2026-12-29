@@ -22,9 +22,10 @@ from cutlass import Float32, Int32, Int64, Uint64
 
 from .config import THREADS
 from .layout import compute_scratch_layout
-from .stages.gdn import run_gdn_stage
+from .stages.gdn import run_gdn_stage, stage_gdn_out_proj
 from .stages.hc import run_hc_stage
 from .stages.moe import run_moe_stage
+from .stages.qsa_proj import stage_qsa_qkv_proj
 from .sync import (
     P2P_PAYLOAD_OFF,
     P2P_SLOT_BYTES,
@@ -35,7 +36,7 @@ from .sync import (
     p2p_sync_all_ranks,
 )
 
-# Pointer table row layout (29 x int64 = 232 bytes per layer row):
+# Pointer table row layout (33 x int64 = 264 bytes per layer row):
 #   0..2   : attn_hc (norm_w, w_down, w_up)
 #   3..11  : gdn (qkvz, ba, conv_w, a_log, dt_bias, norm_w, w_out, conv_s, ssm_s)
 #   12..14 : mlp_hc  (norm_w, w_down, w_up)
@@ -43,7 +44,8 @@ from .sync import (
 #   21     : gdn     sidx_addr (per-KV-group state_indices buffer pointer)
 #   22..24 : fp8     gdn weight scales (s_qkvz, s_ba, s_gdn_out)
 #   25..28 : fp8     moe weight scales (s_w13, s_w2, s_sh13, s_sh2)
-PTRS_PER_LAYER = 29
+#   29..32 : qsa     projections + scales (w_qsa_qkv, s_qsa_qkv, w_qsa_o, s_qsa_o)
+PTRS_PER_LAYER = 33
 PTR_ROW_BYTES = PTRS_PER_LAYER * 8
 
 
@@ -66,6 +68,10 @@ def build_mono_launcher(
     gate_sigmoid: bool,
     tp_size: int = 1,
     fp8_mode: int = 0,
+    lead_qsa_o: bool = False,
+    lead_unit_inj: bool = False,
+    trail_qsa_qkv: bool = False,
+    qsa_qkv_dim: int = 0,
 ):
     """Build and return a `@cute.jit` launcher for one specialized launch topology."""
     num_tokens = nreq * ntok
@@ -144,38 +150,103 @@ def build_mono_launcher(
         fuse_moe_f32: cutlass.Constexpr[bool] = trail_mix or final_mix
 
         # ------------------------------------------------------------------
-        # 1. Optional leading QSA tail: mlp_hc.combine_and_mix -> MoE
+        # 1. Optional leading QSA tail: [qsa.o_proj -> P2P] -> mlp_hc -> MoE
         # ------------------------------------------------------------------
         if cutlass.const_expr(lead_moe):
             p = ptrs_addr
-            phase = run_hc_stage(
-                cur_h,
-                h_out_addr,
-                blk_in_ext_addr,
-                inj_in_ext_addr,
-                ld_global_i64(p + Int64(12 * 8)),
-                ld_global_i64(p + Int64(13 * 8)),
-                ld_global_i64(p + Int64(14 * 8)),
-                xn_addr,
-                low_addr,
-                inj_sc_addr,
-                blk_in_sc,
-                sync_addr,
-                phase,
-                smem_f32,
-                bidx,
-                tidx,
-                num_tokens,
-                num_blocks,
-                True,
-                True,
-                True,
-                False,
-                tp_size,
-                False,
-                peer_bases_addr,
-                last_slot_off,
-            )
+            if cutlass.const_expr(lead_qsa_o):
+                o_slot_off = Int64(P2P_PAYLOAD_OFF) + Int64(
+                    Int32(p2p_phase & Uint64(3))
+                ) * Int64(P2P_SLOT_BYTES)
+                o_out_target = (
+                    my_p2p_base + o_slot_off
+                    if cutlass.const_expr(use_p2p)
+                    else blk_out_sc
+                )
+                stage_gdn_out_proj(
+                    blk_in_ext_addr,
+                    ld_global_i64(p + Int64(31 * 8)),
+                    o_out_target,
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    tp_size,
+                    ld_global_i64(p + Int64(32 * 8)),
+                    fp8_mode,
+                )
+                if cutlass.const_expr(use_p2p):
+                    phase, p2p_phase = p2p_sync_all_ranks(
+                        sync_addr,
+                        phase,
+                        peer_bases_addr,
+                        tp_rank,
+                        p2p_phase,
+                        tp_size,
+                        num_blocks,
+                        bidx,
+                        tidx,
+                    )
+                else:
+                    phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+                phase = run_hc_stage(
+                    cur_h,
+                    h_out_addr,
+                    blk_out_sc,
+                    inj_in_ext_addr,
+                    ld_global_i64(p + Int64(12 * 8)),
+                    ld_global_i64(p + Int64(13 * 8)),
+                    ld_global_i64(p + Int64(14 * 8)),
+                    xn_addr,
+                    low_addr,
+                    inj_sc_addr,
+                    blk_in_sc,
+                    sync_addr,
+                    phase,
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    True,
+                    True,
+                    True,
+                    False,
+                    tp_size,
+                    use_p2p,
+                    peer_bases_addr,
+                    o_slot_off,
+                )
+            else:
+                phase = run_hc_stage(
+                    cur_h,
+                    h_out_addr,
+                    blk_in_ext_addr,
+                    inj_in_ext_addr,
+                    ld_global_i64(p + Int64(12 * 8)),
+                    ld_global_i64(p + Int64(13 * 8)),
+                    ld_global_i64(p + Int64(14 * 8)),
+                    xn_addr,
+                    low_addr,
+                    inj_sc_addr,
+                    blk_in_sc,
+                    sync_addr,
+                    phase,
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    True,
+                    True,
+                    True,
+                    False,
+                    tp_size,
+                    False,
+                    peer_bases_addr,
+                    last_slot_off,
+                )
             phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
 
             moe_dst = blk_out_sc
@@ -506,38 +577,87 @@ def build_mono_launcher(
                     phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
 
         # ------------------------------------------------------------------
-        # 3. Optional trailing QSA attn_hc OR model-level final_mix
+        # 3. Optional trailing QSA attn_hc [+ qkv_proj] OR model final_mix
         # ------------------------------------------------------------------
         if cutlass.const_expr(trail_mix):
             p = ptrs_addr + Int64(row_idx) * Int64(PTR_ROW_BYTES)
-            phase = run_hc_stage(
-                cur_h,
-                h_out_addr,
-                moe_acc_addr,
-                inj_sc_addr,
-                ld_global_i64(p + Int64(0 * 8)),
-                ld_global_i64(p + Int64(1 * 8)),
-                ld_global_i64(p + Int64(2 * 8)),
-                xn_addr,
-                low_addr,
-                inj_out_ext_addr,
-                blk_out_ext_addr,
-                sync_addr,
-                phase,
-                smem_f32,
-                bidx,
-                tidx,
-                num_tokens,
-                num_blocks,
-                True,
-                True,
-                True,
-                True,
-                tp_size,
-                use_p2p,
-                peer_bases_addr,
-                last_slot_off,
+            trail_hc_out = (
+                blk_in_sc if cutlass.const_expr(trail_qsa_qkv) else blk_out_ext_addr
             )
+            if cutlass.const_expr(lead_unit_inj):
+                # Standalone MTP draft opening: unit-weight combine(h_in + blk_in_ext)
+                phase = run_hc_stage(
+                    cur_h,
+                    h_out_addr,
+                    blk_in_ext_addr,
+                    inj_in_ext_addr,
+                    ld_global_i64(p + Int64(0 * 8)),
+                    ld_global_i64(p + Int64(1 * 8)),
+                    ld_global_i64(p + Int64(2 * 8)),
+                    xn_addr,
+                    low_addr,
+                    inj_out_ext_addr,
+                    trail_hc_out,
+                    sync_addr,
+                    phase,
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    True,
+                    False,
+                    True,
+                    False,
+                    tp_size,
+                    False,
+                    peer_bases_addr,
+                    last_slot_off,
+                )
+            else:
+                phase = run_hc_stage(
+                    cur_h,
+                    h_out_addr,
+                    moe_acc_addr,
+                    inj_sc_addr,
+                    ld_global_i64(p + Int64(0 * 8)),
+                    ld_global_i64(p + Int64(1 * 8)),
+                    ld_global_i64(p + Int64(2 * 8)),
+                    xn_addr,
+                    low_addr,
+                    inj_out_ext_addr,
+                    trail_hc_out,
+                    sync_addr,
+                    phase,
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    True,
+                    True,
+                    True,
+                    True,
+                    tp_size,
+                    use_p2p,
+                    peer_bases_addr,
+                    last_slot_off,
+                )
+            if cutlass.const_expr(trail_qsa_qkv):
+                phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+                stage_qsa_qkv_proj(
+                    blk_in_sc,
+                    ld_global_i64(p + Int64(29 * 8)),
+                    blk_out_ext_addr,
+                    smem_f32,
+                    bidx,
+                    tidx,
+                    num_tokens,
+                    num_blocks,
+                    qsa_qkv_dim,
+                    ld_global_i64(p + Int64(30 * 8)),
+                    fp8_mode,
+                )
         elif cutlass.const_expr(final_mix):
             p = ptrs_addr + Int64(row_idx) * Int64(PTR_ROW_BYTES)
             phase = run_hc_stage(

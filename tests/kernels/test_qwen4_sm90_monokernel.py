@@ -1192,3 +1192,83 @@ def test_sm90_gdn_stage_fp8_parity(fp8_mode: int, nreq: int, ntok: int, tp_size:
     assert (out_mono.float() - ref_out.float()).abs().max().item() <= 2e-2
     assert (cs_mono.float() - ref_cs.float()).abs().max().item() <= 2e-2
     assert (ss_mono.float() - ref_ss.float()).abs().max().item() <= 2e-2
+
+
+@pytest.mark.parametrize(
+    "fp8_mode,num_tokens,qkv_dim",
+    [
+        (0, 1, 9856),
+        (0, 4, 9856),
+        (0, 1, 5248),
+        (0, 4, 3200),
+        (0, 1, 2176),
+        (1, 1, 9856),
+        (1, 4, 5248),
+        (2, 1, 9856),
+        (2, 4, 3200),
+        (2, 4, 2176),
+    ],
+)
+def test_sm90_qsa_qkv_proj_parity(fp8_mode: int, num_tokens: int, qkv_dim: int):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.qsa_proj import (
+        stage_qsa_qkv_proj,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(303 + fp8_mode * 19 + num_tokens * 7 + qkv_dim)
+
+    x = torch.randn(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.5
+    w_bf = torch.randn(qkv_dim, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.03
+    if fp8_mode == 0:
+        w_in = w_bf
+        s_in = torch.ones(1, dtype=torch.float32, device=dev)
+        ref = F.linear(x, w_bf)
+    elif fp8_mode == 1:
+        w_in, s_in = _quantize_fp8_per_tensor(w_bf)
+        ref = F.linear(x, _dequant_fp8(w_in, s_in, 1))
+    else:
+        w_in, s_in = _quantize_fp8_block128(w_bf)
+        ref = F.linear(x, _dequant_fp8(w_in, s_in, 2))
+
+    out = torch.empty(num_tokens, qkv_dim, dtype=torch.bfloat16, device=dev)
+
+    @cute.kernel
+    def k(xa: Int64, wa: Int64, oa: Int64, sa: Int64):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        stage_qsa_qkv_proj(
+            xa, wa, oa, sf, bidx, tidx, num_tokens, num_blocks, qkv_dim, sa, fp8_mode
+        )
+
+    @cute.jit
+    def ll(xa: Int64, wa: Int64, oa: Int64, sa: Int64, st: CUstream):
+        k(xa, wa, oa, sa).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(w_in.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(s_in.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    max_err = (out.float() - ref.float()).abs().max().item()
+    assert max_err <= 2e-2, f"QSA qkv_proj parity failed: max_err={max_err}"

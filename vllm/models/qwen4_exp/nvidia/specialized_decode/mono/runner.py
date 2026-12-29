@@ -34,6 +34,10 @@ class LaunchKey:
     gate_sigmoid: bool
     tp_size: int = 1
     fp8_mode: int = 0
+    lead_qsa_o: bool = False
+    lead_unit_inj: bool = False
+    trail_qsa_qkv: bool = False
+    qsa_qkv_dim: int = 0
 
 
 class SM90MonoRunner:
@@ -93,6 +97,10 @@ class SM90MonoRunner:
                 gate_sigmoid=key.gate_sigmoid,
                 tp_size=key.tp_size,
                 fp8_mode=key.fp8_mode,
+                lead_qsa_o=key.lead_qsa_o,
+                lead_unit_inj=key.lead_unit_inj,
+                trail_qsa_qkv=key.trail_qsa_qkv,
+                qsa_qkv_dim=key.qsa_qkv_dim,
             )
             z = Int64(self._dummy.data_ptr())
             fn = cute.compile(

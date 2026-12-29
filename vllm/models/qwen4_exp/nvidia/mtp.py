@@ -65,6 +65,7 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+from .specialized_decode.runtime import build_specialized_mtp_decode
 
 
 def _remap_ignored_layers(
@@ -295,6 +296,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
+        self.mono = build_specialized_mtp_decode(self, draft_vllm_config)
 
     def _iter_qsa_attentions(self):
         """Yield MTP attention modules that own a QSA indexer."""
@@ -320,16 +322,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self.topk_positions_buffer)
-        if all(buffer is None or not buffer.is_meta for buffer in buffers):
-            return
-        device = next((p.device for p in self.parameters() if p.is_cuda), None)
-        if device is None:
-            return
-        for buffer in buffers:
-            if buffer is not None and buffer.is_meta:
-                torch.utils.swap_tensors(
-                    buffer, torch.empty_like(buffer, device=device)
-                )
+        if not all(buffer is None or not buffer.is_meta for buffer in buffers):
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            if device is not None:
+                for buffer in buffers:
+                    if buffer is not None and buffer.is_meta:
+                        torch.utils.swap_tensors(
+                            buffer, torch.empty_like(buffer, device=device)
+                        )
+        if self.mono is not None:
+            self.mono.build()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.embed_tokens is not None, (
@@ -377,6 +379,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
+        if self.mono is not None and not self.use_hc_sequence_parallel:
+            mono_out = self.mono.try_forward(
+                hidden_states=hidden_states,
+                prev_block_output=prev_block_output,
+                positions=positions,
+                layer_idx=current_step_idx,
+            )
+            if mono_out is not None:
+                return mono_out
         if self.use_hc_sequence_parallel:
             if (
                 self.use_sequence_parallel
