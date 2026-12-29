@@ -24,6 +24,9 @@ class Dory2Config(PreTrainedConfig):
     n_recurrent_layers: int = 24
     n_output_layers: int = 14
     n_recurrent_loops: int = 4
+    # per_loop keeps separate KV caches for each recurrent loop. last_loop
+    # saves memory by keeping only the final loop's KV, so prefix cache hits
+    # and prefill chunk boundaries can change the output.
     recurrent_kv_cache_mode: str = "per_loop"
     # Trade GPU memory for faster decoding at a fixed n_recurrent_loops.
     # Folding keeps the original weights and adapters and adds per-loop copies

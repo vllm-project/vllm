@@ -537,6 +537,8 @@ def test_request_loops_isolate_prefixes_at_engine_admission(
         hits = [o.num_cached_tokens for o in outputs]
         assert hits[0] == hits[2] == 0
         assert hits[1] > 0 and hits[3] > 0
+        # In last_loop mode, earlier loops reuse the final loop's cached KV,
+        # so cold and warm prefixes can yield different log probabilities.
         if cache_mode == "per_loop":
             from tests.models.utils import check_logprobs_close
 
