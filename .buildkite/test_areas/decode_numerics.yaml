@@ -31,23 +31,14 @@ steps:
       source_file_dependencies:
       - .buildkite/check-decode-numerics.py
       - .buildkite/decode_numerics_allowlist.txt
+      - .buildkite/scripts/check-decode-numerics.sh
       - tests/tools/test_check_decode_numerics.py
       - tests/models/
       - vllm/models/
       commands:
       - pytest -v -s tests/tools/test_check_decode_numerics.py
-      # Warn, do not block: an AMD specialized decode with no `DecodeNumerics`
-      # adapter is worth seeing on the PR, and is not yet worth refusing. The
-      # annotation is written from the shell because the check stays on the
-      # standard library and knows nothing about Buildkite. Making this blocking
-      # later is dropping the annotate branch and letting the exit code through.
-      - |
-        rc=0
-        python3 /vllm-workspace/.buildkite/check-decode-numerics.py || rc=$?
-        # Exit 2 is the check saying it could not scan anything, which means
-        # this image stopped shipping the model source. That is a bug in the
-        # step, not a gap in a model, so it fails rather than warns.
-        if [ "$rc" -eq 2 ]; then exit 1; fi
-        if [ "$rc" -ne 0 ]; then
-          buildkite-agent annotate --style warning --context decode-numerics "Decode numerics coverage: see this job's log. An AMD specialized decode has no DecodeNumerics adapter, or the allowlist is stale. Guide: docs/contributing/model/specialized_decode_numerics.md" || true
-        fi
+      # The scan, and the warning annotation if it finds a gap. Both live in the
+      # script: this arm passes its commands through a layer that expands `$rc`
+      # and rewrites quotes, so anything with a shell variable in it has to be
+      # behind a file name. See the comment at the top of the script.
+      - bash .buildkite/scripts/check-decode-numerics.sh

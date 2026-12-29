@@ -17,13 +17,17 @@ fed to the check's own reader, so this needs neither the contract nor a GPU.
 """
 
 import importlib.util
+import os
 import shutil
+import subprocess
 import textwrap
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+STEP_SCRIPT = REPO_ROOT / ".buildkite" / "scripts" / "check-decode-numerics.sh"
+STEP_YAML = REPO_ROOT / ".buildkite" / "test_areas" / "decode_numerics.yaml"
 
 # `.buildkite/` is not a package and the filename is hyphenated, so the check
 # is loaded by path rather than imported.
@@ -569,6 +573,70 @@ def test_the_guide_the_warning_points_at_exists():
         pytest.skip("this image does not ship the contributing docs")
 
     assert guide.is_file(), f"the warning points at {checker.GUIDE_PATH}, which is gone"
+
+
+def _run_step_script(tmp_path, check_exit):
+    """Run the step's shell wrapper over a stub check and a stub agent.
+
+    Returns the exit status the step would take, and the annotation body, or
+    `None` if nothing was annotated.
+    """
+    scripts = tmp_path / ".buildkite" / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy(STEP_SCRIPT, scripts / STEP_SCRIPT.name)
+    (tmp_path / ".buildkite" / "check-decode-numerics.py").write_text(
+        f"import sys\n\nsys.exit({check_exit})\n"
+    )
+
+    written = tmp_path / "annotation.txt"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    agent = stub_bin / "buildkite-agent"
+    agent.write_text(f"#!/bin/bash\ncat > {written}\n")
+    agent.chmod(0o755)
+
+    proc = subprocess.run(
+        ["bash", str(scripts / STEP_SCRIPT.name)],
+        env={**os.environ, "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    body = written.read_text() if written.exists() else None
+    return proc.returncode, body
+
+
+@pytest.mark.parametrize(
+    ("check_exit", "step_exit", "annotates"),
+    [(0, 0, False), (1, 0, True), (2, 1, False)],
+    ids=["clean", "a package has no adapter", "the source tree is missing"],
+)
+def test_the_step_warns_without_failing(tmp_path, check_exit, step_exit, annotates):
+    # The branch that decides green-with-a-warning against red. It is shell, in
+    # an image this suite never runs in, so it is exercised against a stub check
+    # and a stub agent rather than read and hoped for.
+    returncode, annotation = _run_step_script(tmp_path, check_exit)
+
+    assert returncode == step_exit
+    assert (annotation is not None) is annotates
+    if annotation is not None:
+        assert checker.GUIDE_PATH in annotation
+
+
+def test_the_amd_step_keeps_its_shell_in_the_script():
+    # The AMD mirror rewrites step commands before running them: `$rc` expands
+    # to nothing and an apostrophe becomes a double quote, which is how an
+    # inline block here once became a bash syntax error. Anything holding shell
+    # belongs behind a file name.
+    mirror = STEP_YAML.read_text().split("mirror:", 1)[1]
+    commands = mirror.split("commands:", 1)[1]
+
+    for line in commands.splitlines():
+        line = line.strip()
+        if not line.startswith("- "):
+            continue
+        assert "$" not in line and "'" not in line, (
+            f"the AMD mirror rewrites this before it runs: {line}"
+        )
 
 
 def test_an_allowlisted_package_does_not_warn(fake_repo, capsys):
