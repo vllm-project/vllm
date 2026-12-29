@@ -633,6 +633,7 @@ async def test_pull_reads_and_reuses_a_validated_layout(pair):
     pair.ready("xfer-1", "p-req-1", [[2, 3]])
     pair.read({"d-req-1": ("xfer-1", [[10, 11]])})
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-1"}
+    assert await wait_for(lambda: finished_sent(producer)) == {"p-req-1"}
     assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
     assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
 
@@ -643,19 +644,42 @@ async def test_pull_reads_and_reuses_a_validated_layout(pair):
     pair.ready("xfer-2", "p-req-2", [[4]])
     pair.read({"d-req-2": ("xfer-2", [[12]])})
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-2"}
+    assert await wait_for(lambda: finished_sent(producer)) == {"p-req-2"}
     assert pair.decoder_kv[12].tolist() == [5] * pair.decoder_block_bytes
 
-    # The prefiller comes back with another layout, so the cached one is stale.
+    # The prefiller restarted. Only the first request is ready when the
+    # decoder discovers the stale layout, but both pulls must be settled.
     producer._kv_layout_id += 1
+    reads_before_restart = len(pair.engine.reads)
     pair.ready("xfer-3", "p-req-3", [[5]])
-    pair.read({"d-req-3": ("xfer-3", [[13]])})
-    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-3"}
-    assert decoder.get_block_ids_with_load_errors() == {13}
+    pair.read(
+        {
+            "d-req-3": ("xfer-3", [[13]]),
+            "d-late": ("xfer-late", [[14]]),
+        }
+    )
+    failed = {"d-req-3", "d-late"}
+    await wait_for(lambda: decoder.finished_recving_reqs == failed)
+    assert finished_recved(decoder) == failed
+    assert decoder.get_block_ids_with_load_errors() == {13, 14}
+    assert len(pair.engine.reads) == reads_before_restart
     assert worker_addr not in decoder._peer_layouts
+    assert await wait_for(lambda: finished_sent(producer)) == {"p-req-3"}
+
+    # The producer must remember the release until the late prefill finishes.
+    assert await wait_for(
+        lambda: run_on(producer.sender_loop, has_read_done(producer, "xfer-late"))
+    )
+    await run_on(
+        producer.sender_loop,
+        producer.record_send_reqs(send_metadata("p-late", "xfer-late", [[7]])),
+    )
+    assert finished_sent(producer) == {"p-late"}
 
     pair.ready("xfer-4", "p-req-4", [[6]])
     pair.read({"d-req-4": ("xfer-4", [[14]])})
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-4"}
+    assert not decoder.get_block_ids_with_load_errors()
     assert pair.decoder_kv[14].tolist() == [7] * pair.decoder_block_bytes
     assert [request.want_regions for request in seen] == [True, False, False, True]
 
