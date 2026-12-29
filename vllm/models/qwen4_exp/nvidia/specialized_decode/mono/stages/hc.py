@@ -415,31 +415,47 @@ def stage_hc_up_gate_mix(
 
     if cutlass.const_expr(num_tokens == 1):
         # 1 warp = 1 column of HIDDEN=2048; 32 threads x 16B = exact 512B row!
+        # Issue all 4 streams' weight loads up front (4x MLP = 32 KB/CTA in flight).
         k_byte = Int64(lane_id) * Int64(16)
         l0, l1, l2, l3 = ld_global_v4(low_addr + k_byte)
+        st_stride: cutlass.Constexpr[int] = HIDDEN * row_stride
         col = bidx * Int32(16) + warp_id
         while col < Int32(HIDDEN):
-            acc_mean = Float32(0.0)
-            for st_i in cutlass.range_constexpr(HC):
-                w_p = (
-                    w_up_addr
-                    + (Int64(st_i * HIDDEN) + Int64(col)) * Int64(row_stride)
-                    + k_byte
-                )
-                w0, w1, w2, w3 = ld_global_v4_nc(w_p)
-                g_val = warp_reduce_sum_f32(
-                    dot8_bf16(l0, l1, l2, l3, w0, w1, w2, w3, Float32(0.0))
-                )
-                if lane_id == Int32(0):
-                    xn_val = bf16_u32_to_f32(
-                        ld_global_u16(
-                            xn_addr + (Int64(st_i * HIDDEN) + Int64(col)) * Int64(2)
-                        )
-                    )
-                    acc_mean = acc_mean + sigmoid_f32(f32_round_bf16(g_val)) * xn_val
+            w_p0 = w_up_addr + Int64(col) * Int64(row_stride) + k_byte
+            wa0, wa1, wa2, wa3 = ld_global_v4_nc(w_p0)
+            wb0, wb1, wb2, wb3 = ld_global_v4_nc(w_p0 + Int64(st_stride))
+            wc0, wc1, wc2, wc3 = ld_global_v4_nc(w_p0 + Int64(2 * st_stride))
+            wd0, wd1, wd2, wd3 = ld_global_v4_nc(w_p0 + Int64(3 * st_stride))
+            g0 = warp_reduce_sum_f32(
+                dot8_bf16(l0, l1, l2, l3, wa0, wa1, wa2, wa3, Float32(0.0))
+            )
+            g1 = warp_reduce_sum_f32(
+                dot8_bf16(l0, l1, l2, l3, wb0, wb1, wb2, wb3, Float32(0.0))
+            )
+            g2 = warp_reduce_sum_f32(
+                dot8_bf16(l0, l1, l2, l3, wc0, wc1, wc2, wc3, Float32(0.0))
+            )
+            g3 = warp_reduce_sum_f32(
+                dot8_bf16(l0, l1, l2, l3, wd0, wd1, wd2, wd3, Float32(0.0))
+            )
             if lane_id == Int32(0):
+                c_off = Int64(col) * Int64(2)
+                x0 = bf16_u32_to_f32(ld_global_u16(xn_addr + c_off))
+                x1 = bf16_u32_to_f32(ld_global_u16(xn_addr + Int64(HIDDEN * 2) + c_off))
+                x2 = bf16_u32_to_f32(
+                    ld_global_u16(xn_addr + Int64(2 * HIDDEN * 2) + c_off)
+                )
+                x3 = bf16_u32_to_f32(
+                    ld_global_u16(xn_addr + Int64(3 * HIDDEN * 2) + c_off)
+                )
+                acc_mean = (
+                    sigmoid_f32(f32_round_bf16(g0)) * x0
+                    + sigmoid_f32(f32_round_bf16(g1)) * x1
+                    + sigmoid_f32(f32_round_bf16(g2)) * x2
+                    + sigmoid_f32(f32_round_bf16(g3)) * x3
+                )
                 st_global_u16(
-                    blk_in_addr + Int64(col) * Int64(2),
+                    blk_in_addr + c_off,
                     f32_to_bf16_u32(acc_mean * Float32(0.25)),
                 )
             col = col + Int32(num_blocks * 16)

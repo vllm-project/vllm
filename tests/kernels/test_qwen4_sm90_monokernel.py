@@ -1289,3 +1289,105 @@ def test_sm90_qsa_qkv_proj_parity(fp8_mode: int, num_tokens: int, qkv_dim: int):
 
     max_err = (out.float() - ref.float()).abs().max().item()
     assert max_err <= 2e-2, f"QSA qkv_proj parity failed: max_err={max_err}"
+
+
+def test_sm90_runner_disk_cache_roundtrip(tmp_path, monkeypatch):
+    """Verify persistent on-disk CuTe-DSL binary cache & CUDA Graph replay."""
+    _require_sm90_cutedsl()
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono import runner as rmod
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.kernel import (
+        PTRS_PER_LAYER,
+    )
+
+    monkeypatch.setenv("QWEN4_SM90_MONO_DISK_CACHE", "1")
+    monkeypatch.setenv("QWEN4_SM90_MONO_CACHE_DIR", str(tmp_path))
+
+    dev = torch.device("cuda")
+    r = rmod.SM90MonoRunner(dev)
+    key = rmod.LaunchKey(
+        nreq=1,
+        ntok=1,
+        lead_moe=False,
+        lead_combine=False,
+        trail_mix=True,
+        final_mix=False,
+        conv_slot_stride=1,
+        conv_ch_stride=1,
+        conv_win_stride=1,
+        ssm_slot_stride=1,
+        sidx_row_stride=1,
+        ssm_bf16=True,
+        gate_sigmoid=True,
+        tp_size=1,
+        fp8_mode=0,
+        lead_unit_inj=True,
+        has_gdn=False,
+    )
+    cache_key = (r.num_blocks, r.ctas_per_sm, key)
+    rmod._COMPILE_CACHE.pop(cache_key, None)
+
+    torch.manual_seed(777)
+    h_in = torch.randn(1, C.HC_DIM, dtype=torch.bfloat16, device=dev) * 0.2
+    blk_in = torch.randn(1, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.2
+    norm_w = torch.randn(C.HC, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.1
+    w_down = (
+        torch.randn(C.HC_LOWRANK + C.HC, C.HC_DIM, dtype=torch.bfloat16, device=dev)
+        * 0.02
+    )
+    w_up = torch.randn(C.HC_DIM, C.HC_LOWRANK, dtype=torch.bfloat16, device=dev) * 0.02
+    ptrs = torch.zeros((1, PTRS_PER_LAYER), dtype=torch.int64, device=dev)
+    ptrs[0, 0] = norm_w.data_ptr()
+    ptrs[0, 1] = w_down.data_ptr()
+    ptrs[0, 2] = w_up.data_ptr()
+
+    h_out1 = torch.empty_like(h_in)
+    blk_out1 = torch.empty_like(blk_in)
+    inj_out1 = torch.empty((1, C.HC), dtype=torch.bfloat16, device=dev)
+
+    # 1. Cold compile -> writes atomic .o binary to tmp_path
+    r.launch(
+        key,
+        h_in=h_in,
+        h_out=h_out1,
+        ptrs=ptrs,
+        n_gdn=0,
+        sidx=None,
+        nacc=None,
+        blk_in_ext=blk_in,
+        blk_out_ext=blk_out1,
+        inj_out_ext=inj_out1,
+    )
+    torch.accelerator.synchronize()
+    obj_files = list(tmp_path.glob("qwen4_mono_*.o"))
+    assert len(obj_files) == 1 and obj_files[0].stat().st_size > 1024
+
+    # 2. Drop in-memory cache -> must reload from disk via load_module
+    rmod._COMPILE_CACHE.pop(cache_key, None)
+    r.get_compiled(key)
+    assert rmod._COMPILE_CACHE[cache_key][0] is not None  # loaded ExternalBinaryModule
+
+    h_out2 = torch.empty_like(h_in)
+    blk_out2 = torch.empty_like(blk_in)
+    inj_out2 = torch.empty((1, C.HC), dtype=torch.bfloat16, device=dev)
+
+    # 3. Verify CUDA Graph capture & replay with disk-loaded module
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        r.launch(
+            key,
+            h_in=h_in,
+            h_out=h_out2,
+            ptrs=ptrs,
+            n_gdn=0,
+            sidx=None,
+            nacc=None,
+            blk_in_ext=blk_in,
+            blk_out_ext=blk_out2,
+            inj_out_ext=inj_out2,
+        )
+    g.replay()
+    torch.accelerator.synchronize()
+
+    assert torch.equal(h_out1, h_out2)
+    assert torch.equal(blk_out1, blk_out2)
+    assert torch.equal(inj_out1, inj_out2)
