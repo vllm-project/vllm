@@ -189,7 +189,7 @@ class OpenAIServingChat(GenerateBaseServing):
         self,
         request: ChatCompletionRequest,
         parser: Parser | None,
-        chat_params: ChatParams | None,
+        chat_params: ChatParams,
         prompt_token_ids: list[int] | None,
     ) -> dict[str, Any]:
         """`reasoning_ended` and `reasoning_parser_kwargs` for `generate()`."""
@@ -197,7 +197,7 @@ class OpenAIServingChat(GenerateBaseServing):
         if parser is not None and parser.reasoning_parser is not None:
             reasoning_parser_kwargs = {
                 "chat_template_kwargs": self._engine_chat_template_kwargs(
-                    self.online_renderer.parser_kwargs(chat_params)
+                    chat_params.chat_template_kwargs
                 ),
             }
         return {
@@ -433,7 +433,7 @@ class OpenAIServingChat(GenerateBaseServing):
         conversation: list[ConversationMessage],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        chat_params: ChatParams | None = None,
+        chat_params: ChatParams,
         mm_token_counts: dict[str, int] | None = None,
         parser: Parser | None = None,
     ) -> AsyncGenerator[str, None]:
@@ -472,7 +472,7 @@ class OpenAIServingChat(GenerateBaseServing):
         conversation: list[ConversationMessage],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        chat_params: ChatParams | None = None,
+        chat_params: ChatParams,
         mm_token_counts: dict[str, int] | None = None,
         parser: Parser | None = None,
     ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
@@ -501,14 +501,11 @@ class OpenAIServingChat(GenerateBaseServing):
 
         try:
             parser_cls = self.online_renderer.parser
-            if parser_cls is not None and chat_params is None:
-                chat_params = self.online_renderer.parser_chat_params(request)
-            chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
             processors = []
             for i in range(num_choices):
                 if parser_cls is not None and (i > 0 or parser is None):
                     parser = self.online_renderer.make_parser(
-                        request, chat_template_kwargs
+                        request, chat_params.chat_template_kwargs
                     )
                 processors.append(
                     ChatStreamProcessor(
@@ -545,8 +542,8 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cache_creation_tokens = res.num_cache_creation_tokens
                     # Send first response for each request.n (index) with
                     # the role
-                    role = self.online_renderer.get_chat_response_role(
-                        request, self.response_role, chat_params
+                    role = self.renderer.get_chat_response_role(
+                        request.messages, self.response_role, chat_params
                     )
 
                     # ``res.prompt`` is the rendered chat-templated prompt
@@ -937,7 +934,8 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         parser: Parser | None = None,
         mm_token_counts: dict[str, int] | None = None,
-        chat_params: ChatParams | None = None,
+        *,
+        chat_params: ChatParams,
     ) -> ErrorResponse | ChatCompletionResponse:
         created_time = int(time.time())
         final_res: RequestOutput | None = None
@@ -958,19 +956,18 @@ class OpenAIServingChat(GenerateBaseServing):
         choices: list[ChatCompletionResponseChoice] = []
         total_reasoning_tokens = 0
 
-        if parser is not None and chat_params is None:
-            chat_params = self.online_renderer.parser_chat_params(request)
-        role = self.online_renderer.get_chat_response_role(
-            request, self.response_role, chat_params
+        role = self.renderer.get_chat_response_role(
+            request.messages, self.response_role, chat_params
         )
-        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
         for i, output in enumerate(final_res.outputs):
             # check for error finish reason and raise GenerationError
             # finish_reason='error' indicates a retryable request-level internal error
             self._raise_if_error(output.finish_reason, request_id)
             if i > 0 and parser is not None:
                 # Parsers are stateful: like streaming, use one per choice.
-                parser = self.online_renderer.make_parser(request, chat_template_kwargs)
+                parser = self.online_renderer.make_parser(
+                    request, chat_params.chat_template_kwargs
+                )
             if parser is not None and final_res.prompt_token_ids is not None:
                 parser.set_prompt_token_ids(final_res.prompt_token_ids)
             token_ids = output.token_ids

@@ -288,9 +288,9 @@ class TestReasoningRenderParity:
         rendered = await render_parity._capture_responses(
             serving_responses, request, monkeypatch
         )
-        params = online_renderer.effective_chat_params(request)
-        parser_kwargs = online_renderer.parser_kwargs(params)
-        for kwargs in (rendered.chat_params.chat_template_kwargs, parser_kwargs):
+        parser_params = online_renderer.parser_chat_params(request)
+        for params in (rendered.chat_params, parser_params):
+            kwargs = params.chat_template_kwargs
             assert kwargs["reasoning_effort"] == "none"
             assert kwargs["enable_thinking"] is False
 
