@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.endpoints.local import (
     _canonical_block_sizes,
     pin_mmap_region,
 )
-from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -94,7 +94,8 @@ def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case, ca
     register, _ = host_register
     register.return_value = case != "pin_fails"
     runtime = MagicMock(spec=DeviceRuntime)
-    runtime.capabilities = RuntimeCapabilities(max_host_register_ranges=4)
+    monkeypatch.setattr(endpoint_module, "PIN_MEMORY", True)
+    monkeypatch.setattr(endpoint_module, "MAX_HOST_REGISTER_RANGES", 2)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
     with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
@@ -105,7 +106,6 @@ def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case, ca
             mmap_region=region,
             defer_host_setup=True,
             pin_pace=0.0,
-            local_world_size=2,
             runtime=runtime,
         )
         if case == "stopped":
@@ -166,7 +166,7 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
     """stop() waits for an in-flight host setup before rows can be released."""
     entered = threading.Event()
     release = threading.Event()
-    runtime = MagicMock(spec=DeviceRuntime, capabilities=RuntimeCapabilities())
+    runtime = MagicMock(spec=DeviceRuntime)
 
     def block() -> None:
         entered.set()
@@ -266,7 +266,8 @@ def test_pin_mmap_region_worker_slot_ranges(
         unlink_owner=True,
     )
     try:
-        pin_mmap_region(region, worker_slot_only=True, max_ranges=max_ranges)
+        monkeypatch.setattr(endpoint_module, "MAX_HOST_REGISTER_RANGES", max_ranges)
+        pin_mmap_region(region, worker_slot_only=True)
         base = region.base_tensor.data_ptr()
         assert register.call_args_list == [
             call(base + start * PAGE_SIZE, size * PAGE_SIZE) for start, size in pages
@@ -297,11 +298,11 @@ def _unmapped_registration_region(num_chunks, slot_size, num_workers):
 
 
 @pytest.mark.parametrize(
-    "num_rows,slot_mib,own_slots",
-    [(2, 2, False), (2, 3, True), ((1 << 16) + 1, 3, True)],
+    "num_rows,slot_mib,rows_per_range",
+    [(2, 2, None), (2, 3, 1), ((1 << 16) + 1, 3, 3)],
 )
 def test_pin_mmap_region_selects_by_savings_not_row_count(
-    num_rows, slot_mib, own_slots
+    num_rows, slot_mib, rows_per_range
 ):
     """Small savings favor whole-region calls; large row counts do not disable slots."""
     slot = slot_mib * 1024**2
@@ -318,11 +319,18 @@ def test_pin_mmap_region_selects_by_savings_not_row_count(
     pin_mmap_region(region, worker_slot_only=True)
 
     assert region.is_pinned
-    assert registrations == (
-        [(0x100000 + (2 * row + 1) * slot, slot) for row in range(num_rows)]
-        if own_slots
-        else [(0x100000, region.total_size_bytes)]
-    )
+    if rows_per_range is None:
+        assert registrations == [(0x100000, region.total_size_bytes)]
+        return
+
+    assert len(registrations) <= 1 << 15
+    assert registrations == [
+        (
+            0x100000 + (2 * row + 1) * slot,
+            (2 * min(rows_per_range, num_rows - row) - 1) * slot,
+        )
+        for row in range(0, num_rows, rows_per_range)
+    ]
 
 
 @pytest.mark.parametrize("fail_at", [0, 1, 2])

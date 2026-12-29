@@ -18,18 +18,17 @@ def test_inference_continues_during_secondary_memory_registration(
 ):
     """Serving and connector resets continue while P2P registers primary memory."""
     import threading
-    from dataclasses import replace
 
     from vllm import SamplingParams, TokensPrompt
     from vllm.config import KVTransferConfig
     from vllm.distributed.nixl_utils import NixlWrapper
+    from vllm.v1.kv_offload.cpu.endpoints import local
     from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     # The 16 MiB region would span multiple background registrations.
-    caps = replace(CudaRuntime.capabilities, max_host_register_ranges=1)
-    monkeypatch.setattr(CudaRuntime, "capabilities", caps)
+    monkeypatch.setattr(local, "MAX_HOST_REGISTER_RANGES", 1)
     host_register = mocker.spy(CudaRuntime, "register_host")
     started = threading.Event()
     release = threading.Event()
