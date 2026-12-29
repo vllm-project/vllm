@@ -16,6 +16,7 @@ from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
     ColumnParallelLinearWithLoRA,
+    MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     ReplicatedLinearWithLoRA,
     RowParallelLinearWithLoRA,
@@ -244,6 +245,44 @@ def test_replace_submodules(default_vllm_config, dist_init, dummy_model):
     )
     assert isinstance(model.get_submodule("dense2"), RowParallelLinearWithLoRA)
     assert isinstance(model.get_submodule("layer1.dense2"), RowParallelLinearWithLoRA)
+
+
+def test_warmup_dummy_lora_fits_unpacked_variable_slice_layer(
+    default_vllm_config, dist_init, dummy_model_variable_slice
+):
+    """The warm-up dummy LoRA loads on a merged layer with 3 outputs and no
+    packed mapping, and an adapter whose B covers only the first output is
+    still rejected."""
+    model = dummy_model_variable_slice
+    device = torch.device(DEVICES[0])
+    manager = LoRAModelManager(
+        model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=2, max_loras=2, lora_dtype=DEFAULT_DTYPE
+        ),
+        device,
+        default_vllm_config,
+    )
+    assert isinstance(
+        model.get_submodule("conv1d"), MergedColumnParallelLinearVariableSliceWithLoRA
+    )
+
+    manager.add_adapter(manager.create_dummy_lora(1, 8, model.embedding_modules))
+    assert manager.activate_adapter(1)
+
+    narrow = LoRALayerWeights(
+        "conv1d",
+        8,
+        16,
+        torch.zeros(8, 16, device=device),
+        torch.zeros(64, 8, device=device),
+    )
+    manager.add_adapter(LoRAModel(2, 8, {"conv1d": narrow}))
+    with pytest.raises(ValueError, match="does not fit module 'conv1d'"):
+        manager.activate_adapter(2)
 
 
 def test_wrap_replicated_linear_subclasses(default_vllm_config, dist_init, dummy_model):
