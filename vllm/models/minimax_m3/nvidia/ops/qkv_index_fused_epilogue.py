@@ -352,9 +352,7 @@ class QkvIndexFusedEpilogueKernel:
         # At cta_group=2, 2 x 256 + SF cols don't fit, so they overlap by 32
         # cols (even tiles at [0, 256), odd at [224, 480)).
         acc_odd = BN - 32 if cg == 2 else BN
-        sfa_tmem = 496
-        sfb0_tmem = sfa_tmem + 4
-        sfb1_tmem = sfb0_tmem + 4
+        sfa_tmem_off = 496
         # q / k / index_q / index_k norm weight index in sW
         W_Q, W_K, W_IQ, W_IK = range(4)
         bs = self.block_size
@@ -533,12 +531,26 @@ class QkvIndexFusedEpilogueKernel:
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
 
+            # Drain async tcgen05.commit arrivals targeting tma_empty_mbar
+            # before any CTA exits the cluster.
+            for _ in cutlass.range_constexpr(num_stages):
+                cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, tma_empty_parity)
+                tma_stage = (tma_stage + 1) % num_stages
+                if tma_stage == 0:
+                    tma_empty_parity ^= 1
+
         elif warp_id == MMA_WARP:
             # MMA warp (2-SM collective; only cta_rank 0 issues). tmem is
             # allocated by epilogue warp 0.
             if cutlass.const_expr(cg == 2):
                 cute.arch.setmaxregister_decrease(REG_DEC)
-            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
+            cute.arch.barrier(
+                barrier_id=BAR_TMEM_ALLOC, number_of_threads=(4 * cg + 1) * 32
+            )
+            tmem_base = taddr[0]
+            sfa_tmem = tmem_base + sfa_tmem_off
+            sfb0_tmem = sfa_tmem + 4
+            sfb1_tmem = sfb0_tmem + 4
 
             grid_mp, grid_n, total_tiles = num_tiles(M, N, cg)
             tma_stage = 0
@@ -553,7 +565,7 @@ class QkvIndexFusedEpilogueKernel:
                 tmem_stage = 0
                 tmem_parity = 1
                 for _ in range(raw_bid, total_tiles, num_bids):
-                    acc_base = acc_odd * tmem_stage
+                    acc_base = tmem_base + acc_odd * tmem_stage
                     cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
                     # the previous tile's overlap-region read (cols [224, 256));
                     # the single partial barrier phases once per tile
@@ -616,13 +628,27 @@ class QkvIndexFusedEpilogueKernel:
                     if tmem_stage == 0:
                         tmem_parity ^= 1
 
+                # Drain peer epilogue cluster-scope arrives on CTA0's empty and
+                # partial mbarriers before CTA0 exits.
+                for _ in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
+                    tmem_stage ^= 1
+                    if tmem_stage == 0:
+                        tmem_parity ^= 1
+                if cutlass.const_expr(cg == 2):
+                    cute.arch.mbarrier_wait(tmem_partial_mbar, tmem_stage ^ 1)
+
         else:
             # epilogue warps
             if cutlass.const_expr(cg == 2):
                 cute.arch.setmaxregister_increase(REG_INC)
             if warp_id == 0:
-                _tcgen05.alloc(taddr, cta_group=cg)
-                cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
+                _tcgen05.alloc(taddr, 512, cta_group=cg)
+                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=cg == 2)
+            cute.arch.barrier(
+                barrier_id=BAR_TMEM_ALLOC, number_of_threads=(4 * cg + 1) * 32
+            )
+            tmem_base = taddr[0]
 
             # warp w reads tmem rows (w % 4) * 32 of head cg * bid_n + w // 4;
             # thread t owns row t % 128. Padding rows (m >= M) compute garbage
@@ -648,7 +674,7 @@ class QkvIndexFusedEpilogueKernel:
             tmem_parity = 0
             for bid in range(raw_bid, total_tiles, num_bids):
                 bid_m, bid_n = tile_coords(bid, grid_mp, grid_n, cg, self.group_m)
-                acc_base = acc_odd * tmem_stage
+                acc_base = tmem_base + acc_odd * tmem_stage
 
                 if warp_id == 0:
                     cute.arch.mbarrier_wait(tmem_full_mbar + tmem_stage, tmem_parity)
@@ -809,7 +835,7 @@ class QkvIndexFusedEpilogueKernel:
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
             if warp_id == 0:
-                _tcgen05.dealloc(cta_group=cg)
+                _tcgen05.dealloc(tmem_base, 512, cta_group=cg)
 
 
 class _QkvIndexFusedEpilogueJit(
