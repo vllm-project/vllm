@@ -281,17 +281,14 @@ def test_unavailable_recurrent_op(monkeypatch, calls, triton):
 
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @pytest.mark.parametrize("name", ENTRIES)
-@pytest.mark.parametrize("backend", ["auto", "sycl"])
-def test_sycl_first(kernels, calls, triton, backend, name, lower_bound):
-    """SYCL serves every stage, except that "auto" runs the softplus-gate
-    prefill on Triton."""
-    ops = kda.get_kda_ops(backend, bounded_gate=lower_bound is not None)
+def test_auto_runs_sycl_without_loading_triton(
+    kernels, calls, triton, name, lower_bound
+):
+    ops = kda.get_kda_ops("auto", bounded_gate=lower_bound is not None)
     args, kwargs = _inputs(name, lower_bound=lower_bound)
-    softplus_prefill = backend == "auto" and name == PREFILL and lower_bound is None
-    expected = "triton" if softplus_prefill else "sycl"
-    assert getattr(ops, name)(*args, **kwargs) == expected
+    assert getattr(ops, name)(*args, **kwargs) == "sycl"
     _assert_forwarded(calls[-1], args, kwargs)
-    assert triton.loaded == softplus_prefill
+    assert not triton.loaded
 
 
 REJECTED = {

@@ -334,9 +334,7 @@ def get_kda_ops(
     Triton for what it does not cover, "sycl" never falls back and "triton"
     always uses Triton. `backend` applies to both stages; `prefill_backend`
     (chunk prefill) and `recurrent_backend` (decode, speculative verify and
-    packed decode) override it for one stage. An "auto" prefill with the
-    softplus gate (`bounded_gate=False`, Kimi-Linear) runs on Triton. Unknown
-    backends and "sycl" without the stage's SYCL op raise here rather than at
+    packed decode) override it for one stage. Unknown backends and "sycl" without the stage's SYCL op raise here rather than at
     the first forward.
     """
     prefill = backend if prefill_backend is None else prefill_backend
@@ -346,14 +344,6 @@ def get_kda_ops(
             raise ValueError(
                 f"Unknown XPU KDA backend {value!r}; expected one of {KDA_BACKENDS}."
             )
-    if prefill == "auto" and not bounded_gate:
-        # The SYCL chunk prefill is still slower than Triton with the softplus
-        # gate; drop this to run it on SYCL once vllm-xpu-kernels speeds it up.
-        prefill = "triton"
-        logger.info_once(
-            "XPU KDA softplus-gate prefill runs on Triton; set "
-            "VLLM_XPU_KDA_BACKEND=sycl to run it on SYCL."
-        )
     if _check_stage("prefill", prefill) and bounded_gate:
         _note_bounded_triton_prefill()
     _check_stage("recurrent", recurrent)

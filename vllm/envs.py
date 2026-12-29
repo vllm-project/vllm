@@ -2538,9 +2538,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Kernel backend for Kimi KDA layers on XPU. "auto" runs the
     # vllm-xpu-kernels SYCL ops and falls back to Triton when they are missing
-    # or do not cover the inputs, but runs the softplus-gate (Kimi-Linear)
-    # prefill on Triton; "sycl" requires the SYCL ops and never falls back;
-    # "triton" always uses Triton. Applies to every KDA stage without an
+    # or do not cover the inputs; "sycl" requires the SYCL ops and never falls
+    # back; "triton" always uses Triton. Applies to every KDA stage without an
     # explicit --kda-prefill-backend / --kda-decode-backend (which take
     # precedence); a non-auto value that differs from such an explicit choice
     # raises.
