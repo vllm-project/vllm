@@ -103,6 +103,7 @@
 /rust/src/server/src/routes/rl/ @aoshen02 @BugenZhao
 /tools/build_rust.sh @BugenZhao @njhill
 /rust-toolchain.toml @BugenZhao @njhill
+/.cargo/ @BugenZhao @njhill
 /.buildkite/test_areas/rust* @BugenZhao @njhill
 
 # Input/Output Processing
