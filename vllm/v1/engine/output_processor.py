@@ -827,6 +827,13 @@ class OutputProcessor:
                 if req_state.streaming_input:
                     # Input chunks sent since may re-create the session.
                     reqs_to_abort.append(req_id)
+                if not req_state.is_prefilling:
+                    self._record_finished(
+                        req_state,
+                        engine_core_output,
+                        FinishReason.ERROR,
+                        iteration_stats,
+                    )
                 continue
 
             if engine_core_output.remaining_prefill_tokens is not None:
@@ -939,12 +946,9 @@ class OutputProcessor:
                         # chunk may re-create the session.
                         reqs_to_abort.append(req_id)
 
-                    # Track per-request stats
-                    self._update_stats_from_finished(
-                        req_state, finish_reason, iteration_stats
+                    self._record_finished(
+                        req_state, engine_core_output, finish_reason, iteration_stats
                     )
-                    if self.tracing_enabled:
-                        self.do_tracing(engine_core_output, req_state, iteration_stats)
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,
@@ -986,6 +990,18 @@ class OutputProcessor:
             if not parent_req.child_requests:
                 self.parent_requests.pop(parent_req.request_id, None)
         self._update_admission_stats()
+
+    def _record_finished(
+        self,
+        req_state: RequestState,
+        engine_core_output: EngineCoreOutput,
+        finish_reason: FinishReason,
+        iteration_stats: IterationStats | None,
+    ) -> None:
+        """Record the per-request stats and trace of a finished request."""
+        self._update_stats_from_finished(req_state, finish_reason, iteration_stats)
+        if self.tracing_enabled:
+            self.do_tracing(engine_core_output, req_state, iteration_stats)
 
     def _update_admission_stats(self) -> None:
         if self.admission_stats is not None:

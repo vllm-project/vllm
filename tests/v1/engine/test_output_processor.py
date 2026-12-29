@@ -2002,10 +2002,12 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
 @pytest.mark.parametrize("stream_interval", [1, 10])
 async def test_engine_error_follows_unread_output(stream_interval: int):
     """A stream the engine fails, e.g. at the shutdown deadline, first delivers
-    the tokens not yet read or held back by the stream interval."""
+    the tokens not yet read or held back by the stream interval, and is counted
+    in the stats."""
     processor = OutputProcessor(
-        None, collect_stats=False, stream_interval=stream_interval
+        None, collect_stats=True, stream_interval=stream_interval
     )
+    iteration_stats = IterationStats()
     queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "stream-req")
     request = _make_streaming_input_request("stream-req", [1, 2, 3])
     processor.add_request(request, None, queue=queue)
@@ -2019,8 +2021,13 @@ async def test_engine_error_follows_unread_output(stream_interval: int):
             "stream-req", [], finish_reason=FinishReason.ERROR, error=error
         ),
     ):
-        processor.process_outputs([output])
+        processor.process_outputs(
+            [output], engine_core_timestamp=1.0, iteration_stats=iteration_stats
+        )
 
+    [finished] = iteration_stats.finished_requests
+    assert finished.finish_reason == FinishReason.ERROR
+    assert finished.num_generation_tokens == 3
     output = await queue.get()
     assert isinstance(output, RequestOutput)
     assert not output.finished
