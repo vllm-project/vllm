@@ -26,9 +26,17 @@ from vllm.v1.worker.gpu.input_batch import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
+
+
+def get_prefill_mask(batch: "BatchReqState | InputBatch") -> np.ndarray:
+    """Use the same attention phase for dispatch sizing and PCP partitioning."""
+    if batch.prefill_runs_as_decode_np is None:
+        return batch.is_prefilling_np
+    return batch.is_prefilling_np & ~batch.prefill_runs_as_decode_np
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,7 +378,7 @@ class PCPManager:
 
         num_scheduled_tokens = global_batch.num_scheduled_tokens
         num_computed_tokens = global_batch.num_computed_tokens_np
-        is_prefilling = global_batch.is_prefilling_np
+        is_prefilling = get_prefill_mask(global_batch)
 
         padded_num_tokens = None
         padded_num_reqs = None
@@ -512,9 +520,16 @@ class PCPManager:
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
-        real_local_is_prefilling_np = (
-            local_num_computed_prefill_tokens_np < local_prefill_len_np
-        )
+        if self.dcp_world_size > 1:
+            # A segment can start inside the placeholder drafts. Inferring its
+            # phase from that offset would make ranks disagree on KV gathers.
+            real_local_is_prefilling_np = is_prefilling[
+                local_to_global_batch_req_idx_np
+            ]
+        else:
+            real_local_is_prefilling_np = (
+                local_num_computed_prefill_tokens_np < local_prefill_len_np
+            )
         local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
         local_is_prefilling_np[:num_local_reqs] = real_local_is_prefilling_np
         local_has_prefill = bool(local_is_prefilling_np.any())

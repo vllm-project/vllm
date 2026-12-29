@@ -17,10 +17,16 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.worker.gpu import pcp_manager as pcp
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -187,6 +193,84 @@ def test_padded_prompt_tail_with_prior_context_is_uniform_decode():
     state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
     assert not state.decode_graph_eligible
     assert uniform_tok_count is None
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize(
+    "requests, drafts, expected_lens",
+    [
+        ({"tail": (4096, 4097)}, 0, [1]),
+        ({"tail": (4096, 4097)}, 3, [4]),
+        ({"tail": (4096, 4097)}, 5, [6]),
+        # A true prompt chunk has the same width as the padded tail.
+        ({"prompt": (0, 4), "tail": (4096, 4097)}, 3, [4, 1, 1]),
+        # A fresh one-token prompt can be padded alongside a running decode.
+        ({"decode": (16, 16), "tail": (0, 1)}, 3, [4, 1, 1]),
+    ],
+)
+def test_pcp_dcp_prompt_tail_partition(rank, requests, drafts, expected_lens):
+    """All ranks must agree on which rows need a prefill KV gather."""
+    width = 1 + drafts
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = dict.fromkeys(requests, width)
+    output.total_num_scheduled_tokens = width * len(requests)
+    if drafts:
+        output.scheduled_spec_decode_tokens = {"tail": [-1] * drafts}
+    if "decode" in requests:
+        output.scheduled_spec_decode_tokens["decode"] = list(range(drafts))
+
+    device = torch.device("cpu")
+    runner = _make_runner(requests, decode_query_len=width)
+    manager = pcp.PCPManager(
+        pcp_world_size=2,
+        pcp_rank=rank,
+        device=device,
+        shard_decode_requests=False,
+        max_num_reqs=2,
+        max_num_tokens=8,
+        dcp_world_size=2,
+        dcp_rank=rank,
+    )
+    runner.pcp_manager = manager
+    state, uniform = runner.gather_batch_req_state(output, False)
+    assert state.has_prefill and state.is_prefilling_np[state.req_ids.index("tail")]
+    assert uniform is None and not state.decode_graph_eligible
+
+    batch = InputBatch.make_dummy(
+        len(requests),
+        state.num_tokens,
+        InputBuffers(2, 8, device),
+        is_padding=False,
+        is_prefill=True,
+    )
+    batch.req_ids = state.req_ids
+    batch.prefill_len_np = state.prefill_len_np
+    batch.num_computed_tokens_np = state.num_computed_prefill_tokens_np
+    batch.num_computed_prefill_tokens_np = state.num_computed_prefill_tokens_np
+    batch.is_prefilling_np = state.is_prefilling_np
+    batch.prefill_runs_as_decode_np = state.prefill_runs_as_decode_np
+    context = torch.from_numpy(batch.num_computed_tokens_np)
+    batch.positions += context.repeat_interleave(width)
+    batch.seq_lens_cpu_upper_bound += context
+    local = manager.partition_batch(
+        batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, state.num_tokens, None)
+    )
+    assert local.num_scheduled_tokens.tolist() == expected_lens
+    assert not local.is_prefilling_np[0]
+    assert local.is_prefilling_np[1:].all()
+    assert manager.global_batch is batch
+    assert batch.is_prefilling_np[batch.req_ids.index("tail")]
+    dispatch_tokens = manager.get_num_tokens_for_dispatch(
+        state.num_scheduled_tokens, pcp.get_prefill_mask(state)
+    )
+    assert dispatch_tokens == local.num_tokens
+
+    metadata = _make_common_attn_metadata(local.num_scheduled_tokens.tolist())
+    metadata.is_prefilling = torch.from_numpy(local.is_prefilling_np)
+    _, _, decode_tokens, _ = split_decodes_and_prefills(
+        metadata, decode_threshold=width, treat_short_extends_as_decodes=False
+    )
+    assert decode_tokens == width
 
 
 def test_dummy_batches_stay_uniform_decode():
