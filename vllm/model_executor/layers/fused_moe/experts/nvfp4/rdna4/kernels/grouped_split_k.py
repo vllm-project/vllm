@@ -8,7 +8,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 
-from .ops import (
+from ..common import (
     WAVE,
     _fma,
     _optimized_activation,
@@ -29,14 +29,14 @@ def _exchange(a, b, half):
     return (half == 0).select(a, peer), (half == 0).select(peer, b)
 
 
-def _read_k64(weights, codes, expert, n, group, half, mode):
+def _read_k64(weights, codes, expert, n, group, half, wide_activations):
     """Issue one vector scale read for four consecutive K16 groups."""
     short = fx.make_copy_atom(fx.rocdl.BufferCopy32b(5), fx.Uint8)
     long = fx.make_copy_atom(fx.rocdl.BufferCopy128b(5), fx.Uint8)
     scales = fx.make_rmem_tensor(4, fx.Uint8)
     fx.copy(short, fx.slice(codes, (0, 0, None, expert, n, group)), scales)
     packed = fx.make_rmem_tensor(4, fx.Uint32)
-    if mode == 1:
+    if wide_activations:
         for j in fx.range_constexpr(4):
             b = fx.make_rmem_tensor(4, fx.Uint8)
             fx.copy(
@@ -59,7 +59,7 @@ def _read_k64(weights, codes, expert, n, group, half, mode):
 
 
 @flyc.kernel
-def _stripe_impl(
+def _grouped_split_k_impl(
     a: fx.Tensor,
     scale_a: fx.Tensor,
     w: fx.Tensor,
@@ -75,7 +75,7 @@ def _stripe_impl(
     ACT: fx.Constexpr,
     LAYOUT: fx.Constexpr,
 ):
-    CAP, MODE, SPLIT, WIDE, BUFFER, FLEX, ROLLS, CODE = LAYOUT
+    CAP, SPLIT, WIDE, UNROLL, CODE = LAYOUT
     # All split-K schedules are gate/up on the K=2560, top-10 geometry.
     COLS = 2
     tile = fx.block_idx.x // (N // 16)
@@ -118,21 +118,17 @@ def _stripe_impl(
         BANDS = BM // 16
         channel = ordinal * 16 + lane % 16
         factor = factors[expert]
-        AW = 16 if WIDE else 8
-        if fx.const_expr(BUFFER):
-            a_words = fx.flat_divide(
-                fx.rocdl.make_buffer_tensor(a, max_size=False), (1, AW)
-            )
-            sa = fx.make_copy_atom(
-                fx.rocdl.BufferCopy128b(0) if WIDE else fx.rocdl.BufferCopy64b(0),
-                fx.Float8E4M3FN,
-            )
+        if fx.const_expr(WIDE):
+            a_words = fx.flat_divide(a, (1, 16))
+            sa = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float8E4M3FN)
         else:
-            a_words = fx.flat_divide(a, (1, AW))
-            sa = fx.make_copy_atom(fx.UniversalCopy(AW * 8), fx.Float8E4M3FN)
+            a_words = fx.flat_divide(
+                fx.rocdl.make_buffer_tensor(a, max_size=False), (1, 8)
+            )
+            sa = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), fx.Float8E4M3FN)
         b_words = fx.flat_divide(
             fx.rocdl.make_buffer_tensor(w, max_size=False),
-            (1, 1, 4 if MODE == 1 else 16),
+            (1, 1, 4 if WIDE else 16),
         )
         scale_words = fx.flat_divide(
             fx.rocdl.make_buffer_tensor(scales, max_size=False), (1, 1, 4)
@@ -162,7 +158,7 @@ def _stripe_impl(
             for col in fx.range_constexpr(COLS):
                 idx = channel + N * col
                 data, codes = _read_k64(
-                    b_words, scale_words, expert, idx, stage, half, MODE
+                    b_words, scale_words, expert, idx, stage, half, WIDE
                 )
                 for j in fx.range_constexpr(4):
                     blocks[4 * col + j] = data[j]
@@ -206,15 +202,9 @@ def _stripe_impl(
                         index = col * WIDTH + row
                         acc[index] = _fma(partial[row], scale, acc[index])
 
-        if fx.const_expr(ROLLS):
-            for block in range(PARTS // 2):
-                for j in fx.range_constexpr(2):
-                    update(acc, b, partial, left, block * 2 + j)
-            if fx.const_expr(PARTS % 2):
-                update(acc, b, partial, left, PARTS - 1)
-        else:
-            for part in range(PARTS):
-                update(acc, b, partial, left, part)
+        for block in range(PARTS // UNROLL):
+            for j in fx.range_constexpr(UNROLL):
+                update(acc, b, partial, left, block * UNROLL + j)
 
         # Keep each WMMA vector together before the inter-wave reduction.
         for i in fx.range_constexpr(COLS * BANDS):
@@ -259,7 +249,7 @@ def _stripe_impl(
 
     if tile < total[0]:
         expert, first, rows = (tiles[tile, 0], tiles[tile, 1], tiles[tile, 2])
-        if fx.const_expr(FLEX and CAP == 32):
+        if fx.const_expr(CAP == 32):
             if rows <= 16:
                 project(16, expert, first, rows, out)
             else:
@@ -269,7 +259,7 @@ def _stripe_impl(
 
 
 @flyc.jit
-def launch_split_k(
+def launch_grouped_split_k(
     a,
     scale_a,
     w,
@@ -286,8 +276,8 @@ def launch_split_k(
     LAYOUT: fx.Constexpr,
     stream: fx.Stream,
 ):
-    SPLIT = LAYOUT[2]
-    _stripe_impl(
+    SPLIT = LAYOUT[1]
+    _grouped_split_k_impl(
         a,
         scale_a,
         w,

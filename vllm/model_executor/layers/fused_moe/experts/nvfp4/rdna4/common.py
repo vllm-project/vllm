@@ -1,12 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""E2M1 decoding, E4M3 conversion and BF16 gating shared by the projection kernels."""
+"""Shared RDNA 4 NVFP4 configuration, geometry and FlyDSL operations."""
 
 import math
+from dataclasses import astuple, dataclass
+from functools import cached_property
+from math import isqrt
+from typing import TYPE_CHECKING
 
-import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm
+from vllm.utils.import_utils import LazyLoader
+
+if TYPE_CHECKING:
+    import flydsl.expr as fx
+    from flydsl._mlir.dialects import llvm
+else:
+    # The oracle can inspect schedules before FlyDSL availability is known.
+    fx = LazyLoader("fx", globals(), "flydsl.expr")
+    llvm = LazyLoader("llvm", globals(), "flydsl._mlir.dialects.llvm")
+
+# Hidden width, intermediate width per rank, expert count and top-k.
+Geometry = tuple[int, int, int, int]
+
+EP_SIZES = (2, 4)
+MAX_TOKENS = 8192
+# The log-space midpoint between 2**p and 2**(p+1) is sqrt(2 * 4**p).
+BUCKET_ENDS = (
+    *(isqrt(2 << (2 * p)) for p in range(MAX_TOKENS.bit_length() - 1)),
+    MAX_TOKENS,
+)
+
+
+def max_tiles(routes: int, experts: int, height: int) -> int:
+    # One short tile per active expert, then only whole tiles.
+    active = min(experts, routes)
+    return active + (routes - active) // height
+
+
+@dataclass(frozen=True)
+class Rdna4Nvfp4W4a8Config:
+    """Kernel fields follow the positional constexpr layout of the FlyDSL launcher."""
+
+    @cached_property
+    def kernel_args(self) -> tuple:
+        return astuple(self)
+
 
 DOWN = ("down", 0.0, 0.0)
 WAVE = 32
@@ -219,29 +257,19 @@ def _output_pair(g, u, act, fast, short, store, policy):
     return _store_bf16(_rounded(result, short) * up, store)
 
 
-def _slab_view(tensor, K, MODE):
+def _slab_view(tensor, K, width):
     rows = fx.get_scalar(tensor.shape[0])
-    width = (64, 128, 256, 512, 32)[(MODE - 1) % 5]
     return fx.make_view(
         fx.get_iter(tensor), fx.make_layout((rows * (K // width), width), (width, 1))
     )
 
 
-def _slab_pos(row, col, rows, K, LANES, MODE):
-    span = (64, 128, 256, 512, 32)[(MODE - 1) % 5]
-    n = span // LANES
-    if MODE <= 5:
-        return col // n * rows + row, col % n
-    if MODE <= 10:
-        # Rotate within complete groups of K slices. A 64B slice still
-        # contains exactly four distinct K16 groups.
-        slices = K // span
-        mask = (slices & (-slices)) - 1
-        return (col // n ^ (row & mask)) * rows + row, col % n
+def _slab_pos(row, col, rows, K, lanes, width):
+    n = width // lanes
     # Group 16 contiguous rows. Pack the final partial group without padding.
     first = row // 16 * 16
     batch = fx.min(rows - first, fx.Int32(16))
-    return first * (K // span) + col // n * batch + row % 16, col % n
+    return first * (K // width) + col // n * batch + row % 16, col % n
 
 
 def _wave_max(v):

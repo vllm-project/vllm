@@ -9,9 +9,9 @@ from typing import NamedTuple
 
 import torch
 
-from .selector import BUCKET_ENDS, MAX_TOKENS, Grouped, Panel, max_tiles, select
-
-Geometry = tuple[int, int, int, int]
+from .common import BUCKET_ENDS, MAX_TOKENS, Geometry, max_tiles
+from .config import Grouped
+from .selector import select
 
 
 class Buffer(NamedTuple):
@@ -29,31 +29,31 @@ def _layout(tokens: int, geometry: Geometry) -> tuple[int, tuple[Buffer, ...]]:
     offset = 0
     buffers = []
 
-    def reserve(name: str, dtype: torch.dtype, *shape: int):
+    def reserve(name: str, dtype: torch.dtype, shape: tuple[int, ...]):
         nonlocal offset
         buffers.append(Buffer(name, offset, shape, dtype))
         offset += (prod(shape) * dtype.itemsize + 15) // 16 * 16
 
-    reserve("mid", torch.bfloat16, routes, i)
+    reserve("mid", torch.bfloat16, (routes, i))
     if isinstance(plan, Grouped):
         gate, down = plan.gate, plan.down
-        reserve("x8", torch.float8_e4m3fn, tokens, h)
-        reserve("sx", torch.float32, tokens)
-        reserve("mid8", torch.float8_e4m3fn, routes, i)
-        reserve("sm", torch.float32, routes)
-        reserve("parts", torch.bfloat16, routes, h // down.windows)
+        reserve("x8", torch.float8_e4m3fn, (tokens, h))
+        reserve("sx", torch.float32, (tokens,))
+        reserve("mid8", torch.float8_e4m3fn, (routes, i))
+        reserve("sm", torch.float32, (routes,))
+        reserve("parts", torch.bfloat16, (routes, h // down.windows))
         if down.sorted_rows:
-            reserve("ordinals", torch.int32, routes)
-        reserve("order", torch.int32, routes)
-        reserve("total", torch.int32, 3)
+            reserve("ordinals", torch.int32, (routes,))
+        reserve("order", torch.int32, (routes,))
+        reserve("total", torch.int32, (3,))
         gate_tiles = max_tiles(routes, experts, gate.bm)
-        reserve("gate", torch.int32, gate_tiles, 3)
+        reserve("gate", torch.int32, (gate_tiles, 3))
         if gate.bm != down.bm:
-            reserve("down", torch.int32, max_tiles(routes, experts, down.bm), 3)
-        if isinstance(gate, Panel) and gate.complete:
-            reserve("gate_done", torch.int32, gate_tiles)
-        if down.complete:
-            reserve("down_done", torch.int32, tokens * (h // down.bn))
+            reserve("down", torch.int32, (max_tiles(routes, experts, down.bm), 3))
+        if plan.encode is None:
+            reserve("gate_done", torch.int32, (gate_tiles,))
+        if plan.reduce is None:
+            reserve("down_done", torch.int32, (tokens * (h // down.bn),))
     return offset, tuple(buffers)
 
 

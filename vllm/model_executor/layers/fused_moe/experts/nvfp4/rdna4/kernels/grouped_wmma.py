@@ -8,7 +8,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 
-from .ops import (
+from ..common import (
     DOWN,
     WAVE,
     _fma,
@@ -24,6 +24,7 @@ from .ops import (
     _weight_codes,
     _weighted,
 )
+from ..config import LDS_AFTER_WAIT, LDS_PAIRED, LDS_PAIRED_SHORT, LDS_SHORT
 
 
 def _swizzle(tile, width):
@@ -58,15 +59,7 @@ def _visit(tile, q, tiles, cols, policy):
     return inside.select(updated_row, tile), inside.select(updated_col, q)
 
 
-def _neighbor(word, step, quad):
-    if quad and step <= 2:
-        pat = 0xB1 if step == 1 else 0x4E
-        bits = word.ir_value()
-        return fx.Uint32(fx.rocdl.update_dpp(bits.type, bits, bits, pat, 15, 15, True))
-    return fx.shuffle_xor(word, step, 32)
-
-
-def _transpose(data, lane, width, quad):
+def _transpose(data, lane, width):
     # The even lane takes both low halves. The odd lane takes both high
     # halves. The next exchange doubles the span of each stored vector.
     words = data.load().bitcast(fx.Uint32)
@@ -74,7 +67,7 @@ def _transpose(data, lane, width, quad):
     select = (lane % 2 == 0).select(fx.Int32(0x05040100), fx.Int32(0x03020706))
     for j in fx.range_constexpr(width // 2):
         mine = fx.Uint32(words[j])
-        other = _neighbor(mine, 1, quad)
+        other = fx.shuffle_xor(mine, 1, WAVE)
         regs[j] = fx.Uint32(fx.rocdl.perm_b32(other, mine, select))
     for stage in fx.range_constexpr(1, width.bit_length() - 1):
         distance = 1 << stage
@@ -84,7 +77,7 @@ def _transpose(data, lane, width, quad):
                 start = base + j
                 low = regs[start]
                 high = regs[start + distance // 2]
-                incoming = _neighbor(upper.select(low, high), distance, quad)
+                incoming = fx.shuffle_xor(upper.select(low, high), distance, WAVE)
                 regs[start] = upper.select(incoming, low)
                 regs[start + distance // 2] = upper.select(high, incoming)
     result = fx.make_rmem_tensor(width, fx.BFloat16)
@@ -107,10 +100,9 @@ def _matrix_schedule(rows, cols, repeat, width, bk, rule, full_rows, first_row):
     assert first_row + rows <= pitch
     size = pitch * n * 8
     steps = bk // 16
-    style = rule - 1
-    dual = style % 2
-    kind = style // 2 % 4
-    issue = style // 8 % 4
+    dual = rule in (LDS_PAIRED, LDS_PAIRED_SHORT)
+    short = rule in (LDS_SHORT, LDS_PAIRED_SHORT)
+    after_wait = rule == LDS_AFTER_WAIT
     # All measured schedules place accumulators at v0, with two pad VGPRs.
     begin, offset = 0, 2
     stride = 2 * (rows + n)
@@ -118,11 +110,11 @@ def _matrix_schedule(rows, cols, repeat, width, bk, rule, full_rows, first_row):
     width_b = (n + 1) // 2 if dual else n
     depth = 2
     if products in (6, 12):
-        chunk = 3 if kind & 2 else 6
+        chunk = 3 if short else 6
     elif products == 16:
-        chunk = 4 if kind & 2 else 8
+        chunk = 4 if short else 8
     else:
-        chunk = min(products, 4) if kind & 2 else products
+        chunk = min(products, 4) if short else products
     acc = begin
     work = acc + size + offset
     buf = work + chunk * 8
@@ -174,10 +166,7 @@ def _matrix_schedule(rows, cols, repeat, width, bk, rule, full_rows, first_row):
     def emit_compute(t):
         pairs = []
         for j in range(products):
-            if kind & 1:
-                row, col = divmod(j, n)
-            else:
-                col, row = divmod(j, rows)
+            col, row = divmod(j, rows)
             pairs.append((t, row, col))
         block = []
         for j in range(0, len(pairs), chunk):
@@ -211,22 +200,13 @@ def _matrix_schedule(rows, cols, repeat, width, bk, rule, full_rows, first_row):
     for t in range(steps):
         ahead = t + depth - 1
         load = lines_for_load(ahead) if ahead < steps else []
-        if issue == 0:
+        if not after_wait:
             result.extend(load)
-            load = []
-            keep = min(depth - 1, steps - 1 - t)
-        else:
-            keep = min(depth - 2, steps - 1 - t)
-        result.append(f"s_wait_dscnt {keep * (width_a + width_b)}")
-        part = emit_compute(t)
-        if issue == 1:
+        keep = width_a + width_b if load and not after_wait else 0
+        result.append(f"s_wait_dscnt {keep}")
+        if after_wait:
             result.extend(load)
-            load = []
-        for i, line in enumerate(part):
-            result.append(line)
-            if load and i % 2 == 0:
-                result.append(load.pop(0))
-        result.extend(load)
+        result.extend(emit_compute(t))
     return "\n".join(result), binding
 
 
@@ -250,7 +230,7 @@ def _scale_pair(word, index):
 
 
 @flyc.kernel
-def _panel_impl(
+def _grouped_wmma_impl(
     a: fx.Tensor,
     scale_a: fx.Tensor,
     w: fx.Tensor,
@@ -269,6 +249,7 @@ def _panel_impl(
     K: fx.Constexpr,
     TOP: fx.Constexpr,
     ACT: fx.Constexpr,
+    FUSED: fx.Constexpr,
     LAYOUT: fx.Constexpr,
 ):
     (
@@ -277,11 +258,12 @@ def _panel_impl(
         BK,
         GM,
         GN,
+        GRID,
+        STRIPE,
         MASKED,
         TIE,
         LANES,
         SORTED,
-        STRIPE,
         WINDOWS,
         APOL,
         WPOL,
@@ -289,7 +271,6 @@ def _panel_impl(
         UNROLL,
         DOUBLE,
         STATIC,
-        GRID,
         EARLY,
         SHIFT,
         PACK_OUT,
@@ -302,22 +283,22 @@ def _panel_impl(
         DISTANCE,
         STAGGER,
         DPOL,
-        WAVE_MAP,
+        REVERSE_WAVES,
         BANK,
         ISSUE,
         _,
         CVT_PAIR,
         CODE,
-        VECTOR,
+        TRANSPOSE_STORE,
         TAIL,
         VISIT,
         SLAB,
         FOLD,
         OFFSET,
-        FRINGE,
-        MODE,
+        TAIL_SCALE_WIDTH,
+        COMPACT_TAIL,
         SPLIT_BANDS,
-        HEIGHT_TAG,
+        FIXED_LOOP,
         READ_ORDER,
     ) = LAYOUT
     AHEAD = 1 if DISTANCE else 0
@@ -328,7 +309,7 @@ def _panel_impl(
     NT = CW * RW * WAVE
     GROUPS = BK // 16
     RESIDUE = K % BK
-    SCALE_WIDTH = (8 if FRINGE & 1 else 4) if RESIDUE else GROUPS
+    SCALE_WIDTH = TAIL_SCALE_WIDTH if RESIDUE else GROUPS
     B_GROUPS = BK // 32
     A_GROUPS = BK // 16
     A_COUNT = BM * A_GROUPS
@@ -351,7 +332,7 @@ def _panel_impl(
     STEPS = K // BK
     tid = fx.thread_idx.x
     lane, wave = (tid % WAVE, tid // WAVE)
-    if fx.const_expr(WAVE_MAP):
+    if fx.const_expr(REVERSE_WAVES):
         wave = (RW - 1 - wave // CW) * CW + wave % CW
     half = lane // 16
 
@@ -394,12 +375,10 @@ def _panel_impl(
         tile = fx.block_idx.x // (NC // BN)
         ordinal = fx.block_idx.x % (NC // BN)
     extent = fx.get_scalar(tiles.shape[0])
-    if fx.const_expr(PAIR or MODE <= 8):
+    if fx.const_expr(not STRIPE):
         tile, ordinal = _visit(tile, ordinal, extent, NC // BN, VISIT)
-    COMPACT = MODE > 4 and (not PAIR)
-    SWEEP = MODE > 8 and (not PAIR)
     ROLL = max(1, STRIPE // BN)
-    if fx.const_expr(SWEEP):
+    if fx.const_expr(STRIPE):
         tile = fx.block_idx.x // ROLL
         group_index = fx.block_idx.y
         ordinal = group_index * ROLL + fx.block_idx.x % ROLL
@@ -461,9 +440,7 @@ def _panel_impl(
     read_a = fx.make_copy_atom(fx.rocdl.BufferCopy128b(APOL), fx.Float8E4M3FN)
     read_b = fx.make_copy_atom(fx.rocdl.BufferCopy128b(WPOL), fx.Uint8)
     read_s = fx.make_copy_atom(
-        fx.rocdl.BufferCopy16b(SPOL)
-        if GROUPS == 2
-        else fx.rocdl.BufferCopy32b(SPOL)
+        fx.rocdl.BufferCopy32b(SPOL)
         if SCALE_WIDTH == 4
         else fx.rocdl.BufferCopy64b(SPOL)
         if SCALE_WIDTH == 8
@@ -471,29 +448,15 @@ def _panel_impl(
         fx.Uint8,
     )
     if fx.const_expr(CACHE):
+        # One 128-bit read covers both K128 panels in each unrolled pair.
         span = UNROLL * GROUPS
         reserved = fx.make_rmem_tensor(span * S_LOADS, fx.Uint8)
         full_scales = fx.flat_divide(reserved, (span,))
         scaled = fx.flat_divide(reserved, (GROUPS,))
-        if fx.const_expr(CACHE and STEPS % UNROLL):
-            sw = fx.make_view(
-                fx.get_iter(scales),
-                fx.make_layout(
-                    (E, WIDTH, STEPS - UNROLL + 1, span),
-                    (NROWS * (K // 16), K // 16, GROUPS, 1),
-                ),
-            )
-            sv_pack = fx.rocdl.make_buffer_tensor(sw, max_size=False)
-        else:
-            sv_pack = fx.flat_divide(
-                fx.rocdl.make_buffer_tensor(scales, max_size=False), (1, 1, span)
-            )
-        scale_load = fx.make_copy_atom(
-            fx.rocdl.BufferCopy64b(SPOL)
-            if span == 8
-            else fx.rocdl.BufferCopy128b(SPOL),
-            fx.Uint8,
+        sv_pack = fx.flat_divide(
+            fx.rocdl.make_buffer_tensor(scales, max_size=False), (1, 1, span)
         )
+        scale_load = fx.make_copy_atom(fx.rocdl.BufferCopy128b(SPOL), fx.Uint8)
     copy_a = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Float8E4M3FN)
     copy_b = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Uint8)
     copy_s = fx.make_copy_atom(fx.UniversalCopy(GROUPS * 8), fx.Uint8)
@@ -511,12 +474,12 @@ def _panel_impl(
     )
     lhs = _swizzle(lhs, BK)
     rhs = _swizzle(rhs, BK)
-    length = 1 + NT // 32 if PAIR else BM + 1 if COMPACT else BM
+    length = 1 if PAIR else BM + 1
     finished = (
         alloc.allocate(fx.Array[fx.Int32, length, 16])
         .peek()
         .view(fx.make_layout(length, 1))
-        if MODE
+        if FUSED
         else arrivals
     )
     storage_spaces = ir.ArrayAttr.get(
@@ -561,7 +524,7 @@ def _panel_impl(
     acc = fx.make_rmem_tensor(COLS * REPS * SLOTS, fx.Float32)
     if fx.const_expr(BANK):
         bank_levels = K // BK
-        bank_span = (1, 2, 4, 1)[TRANSFER % 4]
+        bank_span = 2 if TRANSFER == 1 else 1
         bank_vector = bank_span * GROUPS
         bank_gap = 1 if TRANSFER % 4 == 3 else 0
         if fx.const_expr(TRANSFER < 4):
@@ -587,9 +550,6 @@ def _panel_impl(
             fx.Uint8,
         )
 
-    def place(row, stage):
-        return row
-
     def load_bank(expert):
         count = S_COUNT * (bank_levels // bank_span)
 
@@ -602,14 +562,7 @@ def _panel_impl(
             fx.copy(scale_read, source, packed)
             pieces = fx.flat_divide(packed, (GROUPS,))
             for off in fx.range_constexpr(bank_span):
-                target = fx.slice(
-                    bank,
-                    (
-                        place(row, chunk * bank_span + off),
-                        chunk * bank_span + off,
-                        None,
-                    ),
-                )
+                target = fx.slice(bank, (row, chunk * bank_span + off, None))
                 fx.copy(copy_s, fx.slice(pieces, (None, off)), target)
 
         for j in fx.range_constexpr((count + NT - 1) // NT):
@@ -637,15 +590,13 @@ def _panel_impl(
             stage = (raw >= steps).select(raw - steps, raw)
         return stage
 
-    def read_bank(expert, stage):
-        if fx.const_expr(STAGGER):
-            stage = rotate(expert, stage)
+    def read_bank(stage):
         codes = fx.flat_divide(active_s, (GROUPS,))
         for j in fx.range_constexpr(COLS * REPS):
             row = scale_col(j) + j // COLS * BN
             fx.copy(
                 copy_s,
-                fx.slice(bank, (place(row, stage), stage, None)),
+                fx.slice(bank, (row, stage, None)),
                 fx.slice(codes, (None, j)),
             )
 
@@ -664,26 +615,15 @@ def _panel_impl(
             common = scalar
         data = fx.rocdl.make_buffer_tensor(view, max_size=False)
         resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(data))
-        if fx.const_expr(width == 4):
-            word = fx.rocdl.raw_ptr_buffer_load(
-                fx.Uint32.ir_type,
-                resource,
-                fx.Int32(address),
-                fx.Int32(common),
-                aux=policy,
-            )
-            words = fx.make_rmem_tensor(1, fx.Uint32)
-            words[0] = fx.Uint32(word)
-        else:
-            words = fx.make_rmem_tensor(width // 4, fx.Uint32)
-            value = fx.rocdl.raw_ptr_buffer_load(
-                words.load().type,
-                resource,
-                fx.Int32(address),
-                fx.Int32(common),
-                aux=policy,
-            )
-            words.store(value)
+        words = fx.make_rmem_tensor(width // 4, fx.Uint32)
+        value = fx.rocdl.raw_ptr_buffer_load(
+            words.load().type,
+            resource,
+            fx.Int32(address),
+            fx.Int32(common),
+            aux=policy,
+        )
+        words.store(value)
         target.store(words.load().bitcast(fx.Uint8))
 
     def offset_input(target, row, chunk, stage):
@@ -745,26 +685,8 @@ def _panel_impl(
             for j in fx.range_constexpr(S_LOADS):
                 col = column_base + scale_col(j) + j // COLS * N
                 if fx.const_expr(which % UNROLL == 0):
-                    if fx.const_expr(STEPS % UNROLL):
-                        src = fx.slice(sv_pack, (expert, col, stage, None))
-                    else:
-                        src = fx.slice(
-                            sv_pack, (0, 0, None, expert, col, stage // UNROLL)
-                        )
-                    if fx.const_expr(OFFSET & 4):
-                        offset_copy(
-                            scales,
-                            fx.slice(full_scales, (None, j)),
-                            expert,
-                            col,
-                            0,
-                            stage * GROUPS,
-                            span,
-                            SPOL,
-                            OFFSET & 8,
-                        )
-                    else:
-                        fx.copy(scale_load, src, fx.slice(full_scales, (None, j)))
+                    src = fx.slice(sv_pack, (0, 0, None, expert, col, stage // UNROLL))
+                    fx.copy(scale_load, src, fx.slice(full_scales, (None, j)))
                 fx.copy(
                     copy_s,
                     fx.slice(scaled, (None, j * UNROLL + which % UNROLL)),
@@ -797,23 +719,10 @@ def _panel_impl(
                 r, c = _slab_pos(
                     a_indices[j], chunk, fx.get_scalar(a.shape[0]), K, 16, SLAB
                 )
-                if fx.const_expr(SKIP == 1):
-                    r = (a_indices[j] >= 0).select(r, fx.Int32(-1))
                 src = fx.slice(av, (0, None, r, c))
             else:
                 src = fx.slice(av, (0, None, a_indices[j], chunk))
-            if fx.const_expr(SKIP >= 2):
-                if a_indices[j] >= 0:
-                    if fx.const_expr(OFFSET & 1):
-                        offset_input(
-                            fx.slice(target_a, (None, j)),
-                            a_indices[j],
-                            tid % A_GROUPS,
-                            stage,
-                        )
-                    else:
-                        fx.copy(read_a, src, fx.slice(target_a, (None, j)))
-            elif True if (j + 1) * NT <= A_COUNT else point < A_COUNT:
+            if True if (j + 1) * NT <= A_COUNT else point < A_COUNT:
                 if fx.const_expr(OFFSET & 1):
                     offset_input(
                         fx.slice(target_a, (None, j)),
@@ -855,10 +764,7 @@ def _panel_impl(
         target_a = fx.flat_divide(_stage(lhs, which, STRIDE_A), (1, 8))
         for j in fx.range_constexpr(A_LOADS):
             point = tid + j * NT
-            if fx.const_expr(SKIP == 3):
-                if a_indices[j] >= 0:
-                    publish_a(target_a, j, point)
-            elif True if (j + 1) * NT <= A_COUNT else point < A_COUNT:
+            if True if (j + 1) * NT <= A_COUNT else point < A_COUNT:
                 publish_a(target_a, j, point)
 
     def publish(which, finish):
@@ -1018,25 +924,19 @@ def _panel_impl(
         else:
             fetch(expert, stage, which)
         if fx.const_expr(BANK):
-            read_bank(expert, stage - 1)
+            read_bank(stage - 1)
         if fx.const_expr(live):
             multiply((which - 1) % BUFFERS, begin(rows), live, acc)
         elif begin(rows) < rows:
             compute((which - 1) % BUFFERS, rows, acc)
-        if fx.const_expr(ISSUE):
-            width = 1 << (ISSUE - 1) % 4
-            pattern = (ISSUE - 1) // 4
+        lds_reads, valu, wmma = ISSUE
+        if fx.const_expr(wmma):
             calls = BANDS * COLS * REPS * GROUPS
-            for _ in fx.range_constexpr(calls // width):
-                if fx.const_expr(pattern == 5):
-                    fx.rocdl.sched_group_barrier(8, width, 0)
-                if fx.const_expr(pattern >= 2):
-                    fx.rocdl.sched_group_barrier(256, width, 0)
-                if fx.const_expr(pattern != 2):
-                    count = (4, 8, 0, 4, 8, 6)[pattern]
-                    fx.rocdl.sched_group_barrier(2, width * count, 0)
-                if fx.const_expr(pattern != 5):
-                    fx.rocdl.sched_group_barrier(8, width, 0)
+            for _ in fx.range_constexpr(calls // wmma):
+                if fx.const_expr(lds_reads):
+                    fx.rocdl.sched_group_barrier(0x100, lds_reads, 0)
+                fx.rocdl.sched_group_barrier(0x002, valu, 0)
+                fx.rocdl.sched_group_barrier(0x008, wmma, 0)
         if fx.const_expr(not DOUBLE):
             sync()
         publish(which % BUFFERS, True)
@@ -1112,92 +1012,47 @@ def _panel_impl(
         if fx.const_expr(BANK):
             load_bank(expert)
         fetch(expert, 0, 0)
-        if fx.const_expr(HEIGHT_TAG):
 
-            def fixed_loop(live):
-                if fx.const_expr(CACHE and STEPS % UNROLL):
-                    prefix = STEPS % UNROLL
-                    for off in fx.range_constexpr(1, prefix):
-                        step_panel(expert, rows, off, off, True, live)
-                    for loop in range(STEPS // UNROLL):
-                        for off in fx.range_constexpr(UNROLL):
-                            step_panel(
-                                expert,
-                                rows,
-                                prefix + loop * UNROLL + off,
-                                off,
-                                True,
-                                live,
-                            )
-                else:
-                    for loop in range((STEPS - 1) // UNROLL):
-                        for off in fx.range_constexpr(UNROLL):
-                            step_panel(
-                                expert,
-                                rows,
-                                loop * UNROLL + off + 1,
-                                off + 1,
-                                True,
-                                live,
-                            )
-                    for off in fx.range_constexpr((STEPS - 1) % UNROLL):
-                        step_panel(
-                            expert,
-                            rows,
-                            (STEPS - 1) // UNROLL * UNROLL + off + 1,
-                            off + 1,
-                            True,
-                            live,
-                        )
-
-            publish(0, True)
-            if rows <= RW * 16:
-                fixed_loop(16)
-            elif rows <= RW * 32:
-                fixed_loop(32)
-            else:
-                fixed_loop(GM)
-        elif fx.const_expr(AHEAD):
-            advance()
-            publish(0, True)
-            fetch(expert, 1, 1)
-            for loop in range((STEPS - 1 - AHEAD) // UNROLL):
+        def run_panels(live):
+            # Panel zero is already staged. Prefetch leaves one panel to drain.
+            steps = STEPS - 1 - AHEAD
+            for loop in range(steps // UNROLL):
                 for off in fx.range_constexpr(UNROLL):
-                    step_panel(expert, rows, loop * UNROLL + off + 1, off + 1)
-            for off in fx.range_constexpr((STEPS - 1 - AHEAD) % UNROLL):
+                    step_panel(
+                        expert, rows, loop * UNROLL + off + 1, off + 1, True, live
+                    )
+            for off in fx.range_constexpr(steps % UNROLL):
                 step_panel(
                     expert,
                     rows,
-                    (STEPS - 1 - AHEAD) // UNROLL * UNROLL + off + 1,
+                    steps // UNROLL * UNROLL + off + 1,
                     off + 1,
+                    True,
+                    live,
                 )
-            for off in fx.range_constexpr(AHEAD):
-                step_panel(
-                    expert, rows, STEPS - AHEAD + off, STEPS - AHEAD + off, False
-                )
-        else:
-            publish(0, True)
-            if fx.const_expr(CACHE and STEPS % UNROLL):
-                prefix = STEPS % UNROLL
-                for off in fx.range_constexpr(1, prefix):
-                    step_panel(expert, rows, off, off)
-                for loop in range(STEPS // UNROLL):
-                    for off in fx.range_constexpr(UNROLL):
-                        step_panel(expert, rows, prefix + loop * UNROLL + off, off)
+
+        if fx.const_expr(AHEAD):
+            advance()
+        publish(0, True)
+        if fx.const_expr(AHEAD):
+            fetch(expert, 1, 1)
+        if fx.const_expr(FIXED_LOOP):
+            if rows <= RW * 16:
+                run_panels(16)
+            elif rows <= RW * 32:
+                run_panels(32)
             else:
-                for loop in range((STEPS - 1) // UNROLL):
-                    for off in fx.range_constexpr(UNROLL):
-                        step_panel(expert, rows, loop * UNROLL + off + 1, off + 1)
-                for off in fx.range_constexpr((STEPS - 1) % UNROLL):
-                    step_panel(
-                        expert, rows, (STEPS - 1) // UNROLL * UNROLL + off + 1, off + 1
-                    )
+                run_panels(GM)
+        else:
+            run_panels(0)
+        if fx.const_expr(AHEAD):
+            step_panel(expert, rows, STEPS - 1, STEPS - 1, False)
         if fx.const_expr(BANK):
-            read_bank(expert, STEPS - 1)
+            read_bank(STEPS - 1)
         if fx.const_expr(RESIDUE):
-            if fx.const_expr(FRINGE & 6):
-                last_b = RESIDUE // 32 if FRINGE & 2 else B_GROUPS
-                last_a = RESIDUE // 16 if FRINGE & 4 else A_GROUPS
+            if fx.const_expr(COMPACT_TAIL):
+                last_b = RESIDUE // 32
+                last_a = RESIDUE // 16
                 count_b = BN * last_b
                 count_a = BM * last_a
                 read_rows = (count_a + NT - 1) // NT
@@ -1208,8 +1063,6 @@ def _panel_impl(
                     if live:
                         col = column_base + point // last_b
                         word = point % last_b
-                        if fx.const_expr(not FRINGE & 2):
-                            word = fx.min(word, fx.Int32(RESIDUE // 32 - 1))
                         chunk = (K - RESIDUE) // 32 + word
                         src = fx.slice(bv, (0, 0, None, expert, col, chunk))
                         fx.copy(read_b, src, fx.slice(target_b, (None, j)))
@@ -1233,8 +1086,6 @@ def _panel_impl(
                     if live:
                         pos = first + fx.min(point // last_a, rows - 1)
                         word = point % last_a
-                        if fx.const_expr(not FRINGE & 4):
-                            word = fx.min(word, fx.Int32(RESIDUE // 16 - 1))
                         chunk = (K - RESIDUE) // 16 + word
                         src = fx.slice(av, (0, None, pos, chunk))
                         fx.copy(read_a, src, fx.slice(target_a, (None, j)))
@@ -1284,122 +1135,53 @@ def _panel_impl(
                     )
                     for j in fx.range_constexpr(PACK):
                         acc[i * PACK + j] = z[j]
-            if fx.const_expr(VECTOR):
-                V = 2 << (VECTOR - 1) % 3
-                if fx.const_expr(MASKED):
-                    result = fx.flat_divide(
-                        fx.rocdl.make_buffer_tensor(out, max_size=False), (1, V)
-                    )
-                    store = fx.make_copy_atom(
-                        fx.rocdl.BufferCopy32b(DPOL)
-                        if V == 2
-                        else fx.rocdl.BufferCopy64b(DPOL)
-                        if V == 4
-                        else fx.rocdl.BufferCopy128b(DPOL),
-                        fx.BFloat16,
-                    )
-                else:
-                    result = fx.flat_divide(out, (1, V))
-                    store = fx.make_copy_atom(fx.UniversalCopy(V * 16), fx.BFloat16)
-                if fx.const_expr(FETCH and (not EARLY)):
-                    gather(routes, row_factors, mixing)
-
-                def stripe_output(complete):
-                    for group in fx.range_constexpr(SLOTS // V):
-                        raw = fx.make_rmem_tensor(COLS * V, fx.BFloat16)
-                        dest = fx.Int32(0)
-                        for j in fx.range_constexpr(V):
-                            slot = group * V + j
-                            row = m_base + fx.get_scalar(owned[slot][0])
-                            pos = (
-                                first + row
-                                if complete
-                                else first + fx.min(row, rows - 1)
-                            )
-                            if fx.const_expr(FETCH):
-                                route = broadcast(routes[slot // 16], slot)
-                                mult = broadcast(
-                                    row_factors[slot // 16].bitcast(fx.Int32), slot
-                                ).bitcast(fx.Float32)
-                                if fx.const_expr(not PAIR):
-                                    wt = broadcast(
-                                        mixing[slot // 16].bitcast(fx.Int32), slot
-                                    ).bitcast(fx.Float32)
-                            elif fx.const_expr(EARLY):
-                                route = routed[slot]
-                                mult = row_scales[slot]
-                                if fx.const_expr(not PAIR):
-                                    wt = route_weights[slot]
-                            else:
-                                route = order[pos]
-                                if fx.const_expr(FOLD):
-                                    mult, wt = scale_a[pos], fx.Float32(1.0)
-                                else:
-                                    mult = scale_a[token(route) if PAIR else pos]
-                                    if fx.const_expr(not PAIR):
-                                        wt = weights[route]
-                            to = pos if PAIR or SORTED else route
-                            if fx.const_expr(not complete):
-                                to = (row < limit).select(to, fx.Int32(-1))
-                            dest = (lane % V == j).select(to, dest)
-                            for col in fx.range_constexpr(COLS):
-                                index = col * SLOTS + slot
-                                if fx.const_expr(PAIR):
-                                    g = _rescale(
-                                        _restore_value(acc[index], CODE),
-                                        factor,
-                                        mult,
-                                        TAIL,
-                                    )
-                                    u = _rescale(
-                                        _restore_value(acc[COLS * SLOTS + index], CODE),
-                                        factor,
-                                        mult,
-                                        TAIL,
-                                    )
-                                    raw[col * V + j] = _output_pair(
-                                        g, u, ACT, True, True, PACK_OUT, TAIL
-                                    )
-                                else:
-                                    raw[col * V + j] = _store_bf16(
-                                        _weighted(
-                                            _restore_value(acc[index], CODE),
-                                            factor,
-                                            mult,
-                                            wt,
-                                            TAIL,
-                                        ),
-                                        PACK_OUT,
-                                    )
+            if fx.const_expr(TRANSPOSE_STORE):
+                # Down projection only. Each lane gathers four weighted rows,
+                # then exchanges BF16 pairs for one contiguous 64-bit store.
+                V = 4
+                result = fx.flat_divide(
+                    fx.rocdl.make_buffer_tensor(out, max_size=False), (1, V)
+                )
+                store = fx.make_copy_atom(fx.rocdl.BufferCopy64b(DPOL), fx.BFloat16)
+                gather(routes, row_factors, mixing)
+                for group in fx.range_constexpr(SLOTS // V):
+                    raw = fx.make_rmem_tensor(COLS * V, fx.BFloat16)
+                    dest = fx.Int32(0)
+                    for j in fx.range_constexpr(V):
+                        slot = group * V + j
+                        row = m_base + fx.get_scalar(owned[slot][0])
+                        route = broadcast(routes[slot // 16], slot)
+                        mult = broadcast(
+                            row_factors[slot // 16].bitcast(fx.Int32), slot
+                        ).bitcast(fx.Float32)
+                        wt = broadcast(
+                            mixing[slot // 16].bitcast(fx.Int32), slot
+                        ).bitcast(fx.Float32)
+                        to = (row < limit).select(route, fx.Int32(-1))
+                        dest = (lane % V == j).select(to, dest)
                         for col in fx.range_constexpr(COLS):
-                            channel = column_base + n_base + col * 16 + lane % 16
-                            data = fx.make_rmem_tensor(V, fx.BFloat16)
-                            for j in fx.range_constexpr(V):
-                                data[j] = raw[col * V + j]
-                            packed = _transpose(data, lane, V, VECTOR >= 4)
-                            if fx.const_expr(STRIPE):
-                                row = (dest >= 0).select(
-                                    dest
-                                    + channel // STRIPE * fx.get_scalar(order.shape),
-                                    fx.Int32(-1),
-                                )
-                                channel = channel % STRIPE
-                            else:
-                                row = dest
-                            if True if MASKED or complete else row >= 0:
-                                fx.copy(
-                                    store,
-                                    packed,
-                                    fx.slice(result, (0, None, row, channel // V)),
-                                )
-
-                if fx.const_expr(WHOLE):
-                    if m_base + GM <= limit:
-                        stripe_output(True)
-                    else:
-                        stripe_output(False)
-                else:
-                    stripe_output(False)
+                            index = col * SLOTS + slot
+                            raw[col * V + j] = _store_bf16(
+                                _weighted(
+                                    _restore_value(acc[index], CODE),
+                                    factor,
+                                    mult,
+                                    wt,
+                                    TAIL,
+                                ),
+                                PACK_OUT,
+                            )
+                    for col in fx.range_constexpr(COLS):
+                        channel = column_base + n_base + col * 16 + lane % 16
+                        data = fx.make_rmem_tensor(V, fx.BFloat16)
+                        for j in fx.range_constexpr(V):
+                            data[j] = raw[col * V + j]
+                        packed = _transpose(data, lane, V)
+                        fx.copy(
+                            store,
+                            packed,
+                            fx.slice(result, (0, None, dest, channel // V)),
+                        )
             else:
                 if fx.const_expr(MASKED):
                     result = fx.flat_divide(
@@ -1436,7 +1218,7 @@ def _panel_impl(
                         if fx.const_expr(PAIR):
                             x_scale = (
                                 multiplier
-                                if FETCH or FOLD
+                                if FETCH
                                 else row_scales[slot]
                                 if EARLY
                                 else scale_a[token(route)]
@@ -1510,14 +1292,15 @@ def _panel_impl(
                     output(False)
 
         finish(acc, out, weights)
-        if fx.const_expr(MODE):
-            if tid == 0 if COMPACT else False:
-                finished[BM] = fx.Int32(0)
+        if fx.const_expr(FUSED):
+            if fx.const_expr(not PAIR):  # noqa: SIM102 - separate compile-time and lane predicates
+                if tid == 0:
+                    finished[BM] = fx.Int32(0)
 
             def finalize(finished, dynamic):
                 publish_global()
                 if fx.const_expr(PAIR):
-                    GRAIN = (32, 16, 64)[(MODE - 1) % 3]
+                    GRAIN = 16
                     RECORD = (N // 8 + GRAIN - 1) // GRAIN
                     RING = NT // GRAIN
                     if tid == 0:
@@ -1555,47 +1338,27 @@ def _panel_impl(
                                             fx.slice(values, (0, None, at, g)),
                                             fx.slice(result_subview, (None, rep)),
                                         )
-                                    if fx.const_expr(MODE <= 3):
-                                        for octet in fx.range_constexpr(8):
-                                            amax = fx.maximumf(
-                                                amax,
-                                                fx.absf(
-                                                    vals[rep * 8 + octet].to(fx.Float32)
-                                                ),
-                                            )
-                                if fx.const_expr(MODE > 3):
-                                    pairbits = vals.load().bitcast(fx.Uint32)
-                                    both = fx.Uint32(0)
-                                    for item in fx.range_constexpr(4 * RECORD):
-                                        val = fx.Uint32(pairbits[item]) & 2147450879
-                                        both = fx.Uint32(
-                                            llvm.inline_asm(
-                                                fx.Uint32.ir_type,
-                                                [both.ir_value(), val.ir_value()],
-                                                "v_pk_max_u16 $0, $1, $2",
-                                                "=v,v,v",
-                                                has_side_effects=False,
-                                            )
+                                pairbits = vals.load().bitcast(fx.Uint32)
+                                both = fx.Uint32(0)
+                                for item in fx.range_constexpr(4 * RECORD):
+                                    val = fx.Uint32(pairbits[item]) & 2147450879
+                                    both = fx.Uint32(
+                                        llvm.inline_asm(
+                                            fx.Uint32.ir_type,
+                                            [both.ir_value(), val.ir_value()],
+                                            "v_pk_max_u16 $0, $1, $2",
+                                            "=v,v,v",
+                                            has_side_effects=False,
                                         )
-                                    amax = fx.maximumf(
-                                        (both << 16).bitcast(fx.Float32),
-                                        (both & fx.Uint32(4294901760)).bitcast(
-                                            fx.Float32
-                                        ),
                                     )
-                            for bit in fx.range_constexpr(4 if GRAIN == 16 else 5):
+                                amax = fx.maximumf(
+                                    (both << 16).bitcast(fx.Float32),
+                                    (both & fx.Uint32(4294901760)).bitcast(fx.Float32),
+                                )
+                            for bit in fx.range_constexpr(4):
                                 amax = fx.maximumf(
                                     amax, fx.shuffle_xor(amax, 1 << bit, WAVE)
                                 )
-                            if fx.const_expr(GRAIN > 32):
-                                if lane == 0:
-                                    finished[tid // WAVE + 1] = amax.bitcast(fx.Int32)
-                                sync()
-                                amax = fx.maximumf(
-                                    amax,
-                                    finished[(tid // WAVE ^ 1) + 1].bitcast(fx.Float32),
-                                )
-                                sync()
                             factor_out = (amax == 0.0).select(
                                 fx.Float32(1.0), amax * 0.002232142857142857
                             )
@@ -1637,20 +1400,16 @@ def _panel_impl(
                                 ordering=fx.AtomicOrdering.AcqRel,
                                 syncscope=fx.rocdl.SyncScope.Agent,
                             )
-                            if fx.const_expr(COMPACT):
-                                if ticket_down == TOP - 1:
-                                    final_index = fx.atomic_add(
-                                        fx.get_iter(finished) + BM,
-                                        1,
-                                        syncscope=fx.rocdl.SyncScope.Workgroup,
-                                    )
-                                    finished[final_index] = token_id
-                            else:
-                                finished[row] = (ticket_down == TOP - 1).select(
-                                    token_id, fx.Int32(-1)
+                            if ticket_down == TOP - 1:
+                                final_index = fx.atomic_add(
+                                    fx.get_iter(finished) + BM,
+                                    1,
+                                    syncscope=fx.rocdl.SyncScope.Workgroup,
                                 )
+                                finished[final_index] = token_id
                     publish_global()
-                    RESULT_VEC = 1 << (MODE - 1) % 4
+                    # Two-tile stripes use four BF16 values per lane.
+                    RESULT_VEC = 4 if STRIPE > BN else 8
                     GROUP = BN // RESULT_VEC
                     ROWS = NT // GROUP
                     block = tid // GROUP
@@ -1660,7 +1419,7 @@ def _panel_impl(
                     )
                     partials = fx.flat_divide(out, (1, RESULT_VEC))
                     final = fx.flat_divide(encoded, (1, RESULT_VEC))
-                    count = finished[BM] if COMPACT else rows
+                    count = finished[BM]
                     input_column = col % (STRIPE // RESULT_VEC) if STRIPE else col
                     bias = (
                         column_base // STRIPE * fx.get_scalar(route_ids.shape)
@@ -1671,47 +1430,42 @@ def _panel_impl(
                         rel = start + block
                         if rel < count:
                             chosen = finished[rel]
-                            if True if COMPACT else chosen >= 0:
-                                values = fx.make_rmem_tensor(
-                                    TOP * RESULT_VEC, fx.BFloat16
-                                )
-                                result_subview = fx.flat_divide(values, (RESULT_VEC,))
-                                for j in fx.range_constexpr(TOP):
-                                    fx.copy(
-                                        atom,
-                                        fx.slice(
-                                            partials,
-                                            (
-                                                0,
-                                                None,
-                                                bias + chosen * TOP + j,
-                                                input_column,
-                                            ),
-                                        ),
-                                        fx.slice(result_subview, (None, j)),
-                                    )
-                                reduced = fx.make_rmem_tensor(RESULT_VEC, fx.Float32)
-                                reduced.fill(0)
-                                for j in fx.range_constexpr(TOP):
-                                    for q in fx.range_constexpr(RESULT_VEC):
-                                        value = values[j * RESULT_VEC + q].to(
-                                            fx.Float32
-                                        )
-                                        reduced[q] = reduced[q] + value
-                                result = fx.make_rmem_tensor(RESULT_VEC, fx.BFloat16)
-                                for q in fx.range_constexpr(RESULT_VEC):
-                                    result[q] = reduced[q].to(fx.BFloat16)
+                            values = fx.make_rmem_tensor(TOP * RESULT_VEC, fx.BFloat16)
+                            result_subview = fx.flat_divide(values, (RESULT_VEC,))
+                            for j in fx.range_constexpr(TOP):
                                 fx.copy(
                                     atom,
-                                    result,
-                                    fx.slice(final, (0, None, chosen, col)),
+                                    fx.slice(
+                                        partials,
+                                        (
+                                            0,
+                                            None,
+                                            bias + chosen * TOP + j,
+                                            input_column,
+                                        ),
+                                    ),
+                                    fx.slice(result_subview, (None, j)),
                                 )
+                            reduced = fx.make_rmem_tensor(RESULT_VEC, fx.Float32)
+                            reduced.fill(0)
+                            for j in fx.range_constexpr(TOP):
+                                for q in fx.range_constexpr(RESULT_VEC):
+                                    value = values[j * RESULT_VEC + q].to(fx.Float32)
+                                    reduced[q] = reduced[q] + value
+                            result = fx.make_rmem_tensor(RESULT_VEC, fx.BFloat16)
+                            for q in fx.range_constexpr(RESULT_VEC):
+                                result[q] = reduced[q].to(fx.BFloat16)
+                            fx.copy(
+                                atom,
+                                result,
+                                fx.slice(final, (0, None, chosen, col)),
+                            )
 
             finalize(finished, dynamic)
 
 
 @flyc.jit
-def launch_panel(
+def launch_grouped_wmma(
     a,
     scale_a,
     w,
@@ -1730,19 +1484,16 @@ def launch_panel(
     K: fx.Constexpr,
     TOP: fx.Constexpr,
     ACT: fx.Constexpr,
+    FUSED: fx.Constexpr,
     LAYOUT: fx.Constexpr,
-    GRID: fx.Constexpr,
-    MODE: fx.Constexpr,
-    STRIPE: fx.Constexpr,
     stream: fx.Stream,
 ):
-    BM, BN, _, GM, GN = LAYOUT[:5]
+    BM, BN, _, GM, GN, GRID, STRIPE = LAYOUT[:7]
     EXTENT = fx.get_scalar(tiles.shape[0])
     ROW_GROUPS = BM // GM
     POINTS = N // BN
-    SWEEP = MODE > 8 and ACT == DOWN
     ROLL = max(1, STRIPE // BN)
-    _panel_impl(
+    _grouped_wmma_impl(
         a,
         scale_a,
         w,
@@ -1761,10 +1512,11 @@ def launch_panel(
         K,
         TOP,
         ACT,
+        FUSED,
         LAYOUT,
     ).launch(
         grid=(EXTENT * ROLL, N // BN // ROLL, 1)
-        if SWEEP
+        if STRIPE
         else (POINTS, EXTENT, 1)
         if GRID
         else (EXTENT * POINTS, 1, 1),

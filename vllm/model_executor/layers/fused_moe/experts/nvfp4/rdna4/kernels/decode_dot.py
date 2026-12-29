@@ -8,7 +8,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 
-from .ops import (
+from ..common import (
     DOWN,
     WAVE,
     _fma,
@@ -42,7 +42,7 @@ def _dot_add(values, sub):
 
 
 @flyc.kernel
-def _native_impl(
+def _decode_dot_impl(
     a: fx.Tensor,
     w: fx.Tensor,
     scales: fx.Tensor,
@@ -50,7 +50,6 @@ def _native_impl(
     ids: fx.Tensor,
     weights: fx.Tensor,
     out: fx.Tensor,
-    E: fx.Constexpr,
     N: fx.Constexpr,
     K: fx.Constexpr,
     TOP: fx.Constexpr,
@@ -109,6 +108,7 @@ def _native_impl(
     route = row if PAIR else row * TOP + fx.min(slot, fx.Int32(TOP - 1))
     token = row // TOP if PAIR else route
     index = ids[route]
+    E = fx.get_scalar(factors.shape)
     valid = (index >= 0) & (index < E) & (slot < TOP)
     expert = valid.select(index, fx.Int32(0))
     factor = factors[expert]
@@ -256,7 +256,7 @@ def _native_impl(
 
 
 @flyc.jit
-def launch_dot(
+def launch_decode_dot(
     a,
     w,
     scales,
@@ -264,7 +264,6 @@ def launch_dot(
     ids,
     weights,
     out,
-    E: fx.Constexpr,
     N: fx.Constexpr,
     K: fx.Constexpr,
     TOP: fx.Constexpr,
@@ -285,8 +284,8 @@ def launch_dot(
     WIDTH = SUB * SLOTS
     X = N // max(1, WAVE // WIDTH) // MULT
     R = fx.get_scalar(out.shape[0])
-    _native_impl(
-        a, w, scales, factors, ids, weights, out, E, N, K, TOP, ACT, LAYOUT
+    _decode_dot_impl(
+        a, w, scales, factors, ids, weights, out, N, K, TOP, ACT, LAYOUT
     ).launch(
         grid=(X, R, 1) if GRID else (R * X, 1, 1),
         block=(max(WAVE, WIDTH), 1, 1),

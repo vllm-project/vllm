@@ -8,7 +8,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu
 
-from .ops import WAVE, _pack_fp8, _wave_max
+from ..common import WAVE, _pack_fp8, _wave_max
 
 
 def _wave_sum(value, lane):
@@ -20,7 +20,7 @@ def _wave_sum(value, lane):
 
 
 @flyc.kernel
-def _front_impl(
+def _expert_routing_impl(
     x: fx.Tensor,
     codes: fx.Tensor,
     scales: fx.Tensor,
@@ -338,7 +338,7 @@ def _front_impl(
 
 
 @flyc.jit
-def launch_routing(
+def launch_expert_routing(
     x,
     codes,
     scales,
@@ -366,7 +366,7 @@ def launch_routing(
     stream: fx.Stream,
 ):
     blocks = 1 + fx.get_scalar(x.shape[0])
-    _front_impl(
+    _expert_routing_impl(
         x,
         codes,
         scales,

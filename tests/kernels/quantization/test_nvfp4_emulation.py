@@ -947,30 +947,98 @@ def _rdna4_config(
 
 def test_rdna4_nvfp4_routing_specializations() -> None:
     """Share scans only when the loop bounds and packed counter widths agree."""
-    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.selector import (
-        Routing,
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.config import (
+        ExpertRoutingConfig,
     )
 
-    retained = Routing(512, True, 264)
+    retained = ExpertRoutingConfig(512, True, 264)
     assert retained.scan_config(64, 128, 64, 16) == retained.scan_config(
         256, 128, 64, 16
     )
     assert retained.scan_config(1024, 128, 64, 16) == (2, 0, 0)
-    packed = Routing(512, True, 488)
+    packed = ExpertRoutingConfig(512, True, 488)
     assert packed.scan_config(64, 128, 48, 48) == (1, 7, 7)
     assert packed.scan_config(128, 128, 48, 48) == (1, 8, 8)
     # The packed sum would exceed 31 bits. A large scan also rereads IDs.
     assert packed.scan_config(32768, 128, 48, 32) == (0, 0, 0)
 
 
+def test_rdna4_nvfp4_projection_layouts() -> None:
+    """Every tuned projection must cover K and use a compatible output layout."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.config import (
+        Grouped,
+        GroupedSplitKConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.schedules import (
+        SCHEDULES,
+    )
+
+    for (h, i, _, _), plans in SCHEDULES.items():
+        for plan in plans:
+            if not isinstance(plan, Grouped):
+                continue
+            for layout, k in ((plan.gate, h), (plan.down, i)):
+                if isinstance(layout, GroupedSplitKConfig):
+                    assert k % (64 * layout.split * layout.unroll) == 0
+                    continue
+                assert layout.bk in (64, 128, 256)
+                if k % layout.bk:
+                    assert k % (16 * layout.tail_scale_width) == 0
+                if layout.cache_scales:
+                    assert layout.bk * layout.unroll == 256
+                    assert k % 256 == 0
+                if layout.bank:
+                    assert not layout.stagger
+                if layout.slab_width:
+                    assert k % layout.slab_width == 0
+                    assert not layout.skip_padding
+                if layout.transpose_store:
+                    assert layout is plan.down and layout.masked
+                    assert layout.fetch and not layout.gather
+                    assert not (layout.sorted_rows or layout.stripe or layout.fold)
+
+
+def test_rdna4_nvfp4_fused_workspace() -> None:
+    """Only fused stages need completion counters in the captured workspace."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.config import (
+        Grouped,
+        GroupedWmmaConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.schedules import (
+        SCHEDULES,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.workspace import (
+        views,
+        workspace_size,
+    )
+
+    for geometry, plans in SCHEDULES.items():
+        for power, plan in enumerate(plans):
+            if not isinstance(plan, Grouped):
+                continue
+            tokens = 1 << power
+            size = workspace_size(tokens, geometry)
+            scratch = torch.empty(size, dtype=torch.bfloat16, device="meta")
+            buffers = views(scratch, tokens, geometry)
+            assert ("gate_done" in buffers) == (plan.encode is None)
+            assert ("down_done" in buffers) == (plan.reduce is None)
+            if plan.encode is None:
+                assert isinstance(plan.gate, GroupedWmmaConfig)
+            if plan.down.stripe:
+                assert plan.reduce is None
+                assert plan.down.stripe in (plan.down.bn, 2 * plan.down.bn)
+
+
 def test_rdna4_nvfp4_schedule_boundaries() -> None:
     """Sharding preserves the nearest measured plan on both sides of each midpoint."""
-    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.selector import (
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.common import (
         EP_SIZES,
         MAX_TOKENS,
-        SCHEDULES,
-        select,
     )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.schedules import (
+        SCHEDULES,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.selector import select
 
     for (h, i, e, k), plans in SCHEDULES.items():
         for shards in (1, *EP_SIZES):
@@ -1035,11 +1103,11 @@ def test_rdna4_nvfp4_dp_ep(dp: int, ep: int) -> None:
 @torch.inference_mode()
 def test_rdna4_nvfp4_warmed_silu() -> None:
     """Exercise a warmed dot and grouped panel at a BF16 rounding boundary."""
-    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.launch import (
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.launch import (
         moe_nvfp4,
         warmup,
     )
-    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.workspace import (
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.workspace import (
         workspace_size,
     )
 

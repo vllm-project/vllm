@@ -163,7 +163,7 @@ def backend_to_kernel_cls(
             HummingIndexedExperts,
         ]
     elif backend == NvFp4MoeBackend.FLYDSL:
-        from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.experts import (
+        from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.experts import (
             Rdna4FlydslNvFp4Experts,
         )
 

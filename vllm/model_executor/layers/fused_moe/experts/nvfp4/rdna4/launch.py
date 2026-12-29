@@ -15,21 +15,23 @@ from flydsl.compiler.kernel_function import CompilationContext
 
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 
-from .decode import launch_dot
-from .encode import launch_encode, launch_metadata, launch_reduce
-from .ops import DOWN, WAVE
-from .panel import launch_panel
-from .routing import launch_routing
-from .selector import MAX_TOKENS, Direct, Panel, SplitK, select
-from .split_k import launch_split_k
-from .workspace import Geometry, views, workspace_size
+from .common import DOWN, MAX_TOKENS, WAVE, Geometry
+from .config import Direct, GroupedSplitKConfig
+from .kernels.decode_dot import launch_decode_dot
+from .kernels.expert_routing import launch_expert_routing
+from .kernels.fp8_quant import launch_fp8_quant, launch_fp8_quant_with_metadata
+from .kernels.grouped_split_k import launch_grouped_split_k
+from .kernels.grouped_wmma import launch_grouped_wmma
+from .kernels.topk_reduce import launch_topk_reduce
+from .selector import select
+from .workspace import views, workspace_size
 
 # Calling a FlyDSL JIT launcher directly retraces it even on an artifact
 # cache hit. Keep compiled functions alive for the lifetime of captured graphs.
 _executables: dict[tuple, Callable] = {}
 
 
-def _run(launcher, *args):
+def _run(launcher: Callable, args: tuple) -> None:
     # Torch tensors have dynamic dimensions and strides except the first
     # unit stride. Everything between tensor arguments and stream is constexpr.
     signature = tuple(
@@ -62,38 +64,40 @@ def _chunk(
     ids, weights = topk_ids.view(-1), topk_weights.view(-1)
     if isinstance(plan, Direct):
         _run(
-            launch_dot,
-            x,
-            w1,
-            s1,
-            g1,
-            ids,
-            weights,
-            mid,
-            experts,
-            i,
-            h,
-            top,
-            act,
-            tuple(plan.gate),
-            stream,
+            launch_decode_dot,
+            (
+                x,
+                w1,
+                s1,
+                g1,
+                ids,
+                weights,
+                mid,
+                i,
+                h,
+                top,
+                act,
+                plan.gate.kernel_args,
+                stream,
+            ),
         )
         _run(
-            launch_dot,
-            mid,
-            w2,
-            s2,
-            g2,
-            ids,
-            weights,
-            out,
-            experts,
-            h,
-            i,
-            top,
-            DOWN,
-            tuple(plan.down),
-            stream,
+            launch_decode_dot,
+            (
+                mid,
+                w2,
+                s2,
+                g2,
+                ids,
+                weights,
+                out,
+                h,
+                i,
+                top,
+                DOWN,
+                plan.down.kernel_args,
+                stream,
+            ),
         )
         return
 
@@ -108,102 +112,134 @@ def _chunk(
     if down.stripe:
         parts = parts.view(-1, down.stripe)
     capacity = (1 << (tokens - 1).bit_length()) * top
-    complete_gate = isinstance(gate, Panel) and bool(gate.complete)
     _run(
-        launch_routing,
-        x,
-        ws["x8"],
-        ws["sx"],
-        ids,
-        order,
-        gate_tiles,
-        down_tiles,
-        total,
-        ws.get("ordinals", ids),
-        ws.get("gate_done", total),
-        ws.get("down_done", total),
-        parts,
-        out,
-        complete_gate,
-        h // down.bn if down.complete else 0,
-        top,
-        plan.route.scan_config(capacity, experts, gate.bm, down.bm),
-        experts,
-        gate.bm,
-        down.bm,
-        h,
-        plan.route.style,
-        plan.route.threads,
-        down.sorted_rows,
-        stream,
+        launch_expert_routing,
+        (
+            x,
+            ws["x8"],
+            ws["sx"],
+            ids,
+            order,
+            gate_tiles,
+            down_tiles,
+            total,
+            ws.get("ordinals", ids),
+            ws.get("gate_done", total),
+            ws.get("down_done", total),
+            parts,
+            out,
+            plan.encode is None,
+            h // down.bn if plan.reduce is None else 0,
+            top,
+            plan.route.scan_config(capacity, experts, gate.bm, down.bm),
+            experts,
+            gate.bm,
+            down.bm,
+            h,
+            plan.route.style,
+            plan.route.threads,
+            down.sorted_rows,
+            stream,
+        ),
     )
 
     def project(layout, a, sa, w, s, g, tiles, dst, n, k, activation):
-        args = (a, sa, w, s, g, order, tiles, total)
-        if isinstance(layout, SplitK):
+        if isinstance(layout, GroupedSplitKConfig):
             _run(
-                launch_split_k, *args, dst, n, k, top, activation, tuple(layout), stream
+                launch_grouped_split_k,
+                (
+                    a,
+                    sa,
+                    w,
+                    s,
+                    g,
+                    order,
+                    tiles,
+                    total,
+                    dst,
+                    n,
+                    k,
+                    top,
+                    activation,
+                    layout.kernel_args,
+                    stream,
+                ),
             )
             return
 
         # The last producer of an entire intermediate row can quantize
         # it immediately. For down it can instead reduce all top-k slots.
         # Unused operands are compiled out of ordinary panels.
-        if layout.complete:
+        fused = plan.reduce is None if activation == DOWN else plan.encode is None
+        if fused:
             arrivals = ws["down_done" if activation == DOWN else "gate_done"]
             result = out if activation == DOWN else ws["mid8"]
-            extra = (arrivals, result, ws["sm"], ids)
+            dynamic, route_ids = ws["sm"], ids
         else:
-            extra = (total, dst, sa, order)
+            arrivals, result, dynamic, route_ids = total, dst, sa, order
         hints = (
             CompilationContext.compile_hints({"waves_per_eu": layout.min_waves})
-            if layout.min_waves and not layout.complete
+            if layout.min_waves and not fused
             else nullcontext()
         )
         with hints:
             _run(
-                launch_panel,
-                *args,
-                weights,
-                dst,
-                *extra,
-                n,
-                k,
-                top,
-                activation,
-                tuple(layout),
-                layout.grid_2d,
-                layout.complete,
-                layout.stripe,
-                stream,
+                launch_grouped_wmma,
+                (
+                    a,
+                    sa,
+                    w,
+                    s,
+                    g,
+                    order,
+                    tiles,
+                    total,
+                    weights,
+                    dst,
+                    arrivals,
+                    result,
+                    dynamic,
+                    route_ids,
+                    n,
+                    k,
+                    top,
+                    activation,
+                    fused,
+                    layout.kernel_args,
+                    stream,
+                ),
             )
 
     project(gate, ws["x8"], ws["sx"], w1, s1, g1, gate_tiles, mid, i, h, act)
     b, sb = ws["mid8"], ws["sm"]
-    if not complete_gate:
-        encode = plan.encode
-        assert encode is not None
+    encode = plan.encode
+    if encode is not None:
         if down.fold:
             assert encode.rows == 1
             _run(
-                launch_metadata,
-                mid,
-                b,
-                sb,
-                order,
-                weights,
-                total,
-                ids,
-                g2,
-                i,
-                tuple(encode),
-                down.fold,
-                stream,
+                launch_fp8_quant_with_metadata,
+                (
+                    mid,
+                    b,
+                    sb,
+                    order,
+                    weights,
+                    total,
+                    ids,
+                    g2,
+                    i,
+                    encode.kernel_args,
+                    down.fold,
+                    stream,
+                ),
             )
         else:
             assert top % encode.rows == 0
             assert encode.rows == 1 or encode.threads == WAVE
-            _run(launch_encode, mid, b, sb, i, tuple(encode), down.slab, stream)
+            _run(
+                launch_fp8_quant,
+                (mid, b, sb, i, encode.kernel_args, down.slab_width, stream),
+            )
 
     # A window limits the scratch used for the partial top-k outputs.
     span = h // down.windows
@@ -222,19 +258,21 @@ def _chunk(
             i,
             DOWN,
         )
-        if not down.complete:
-            assert plan.reduce is not None
+        if plan.reduce is not None:
             _run(
-                launch_reduce,
-                parts,
-                ws.get("ordinals", ids),
-                total,
-                out[:, window],
-                experts,
-                span,
-                top,
-                (*plan.reduce, down.sorted_rows),
-                stream,
+                launch_topk_reduce,
+                (
+                    parts,
+                    ws.get("ordinals", ids),
+                    total,
+                    out[:, window],
+                    g2,
+                    span,
+                    top,
+                    plan.reduce.kernel_args,
+                    down.sorted_rows,
+                    stream,
+                ),
             )
 
 

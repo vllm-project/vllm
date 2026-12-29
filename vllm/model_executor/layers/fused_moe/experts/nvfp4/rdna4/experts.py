@@ -25,7 +25,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
-from .selector import EP_SIZES, SCHEDULES
+from .common import EP_SIZES
+from .schedules import SCHEDULES
 from .workspace import workspace_size
 
 
