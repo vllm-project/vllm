@@ -17,6 +17,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
+    CopyRun,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
@@ -1251,3 +1253,87 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     # them every group is queried, even after one spans nodes, since each
     # query is a collective that the group's other ranks also join.
     assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])
+
+
+@pytest.mark.parametrize(
+    ("secondary_tiers", "num_writers", "spanning_group", "rejected", "queried_groups"),
+    [
+        ([], 2, "tp", True, ["tp"]),
+        ([], 2, "pp", False, ["tp"]),
+        ([], 2, None, False, ["tp"]),
+        ([], 1, "tp", False, []),
+        ([{"type": "example"}], 2, None, False, ["pcp", "pp", "tp"]),
+    ],
+)
+def test_tiering_spec_rejects_replicated_canonical_pages_across_nodes(
+    monkeypatch,
+    secondary_tiers,
+    num_writers,
+    spanning_group,
+    rejected,
+    queried_groups,
+):
+    """Replicated canonical pages rotate writes across TP peers in node-local
+    /dev/shm, so a node-spanning TP group must be rejected even without
+    secondary tiers."""
+    import vllm.distributed.parallel_state as parallel_state
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=4096,
+        rank=1,
+        world_size=4,
+        tp_size=2,
+        pp_size=2,
+        canonical_layout=True,
+        extra_config={"secondary_tiers": secondary_tiers},
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+
+    mapping = CanonicalPageMapping(
+        canonical_page_size_bytes=4096,
+        local_page_size_bytes=4096,
+        runs=(CopyRun(0, 0, 4096, 1, 4096, 4096),),
+        num_writers=num_writers,
+        writer_index=0,
+        parallelism_agnostic=True,
+    )
+    kv_caches = CanonicalKVCaches(
+        tensors=[],
+        group_data_refs=[[CanonicalKVCacheRef(0, 4096, mapping=mapping)]],
+    )
+
+    groups = {
+        name: MagicMock(world_size=2, cpu_group=name) for name in ("tp", "pp", "pcp")
+    }
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: groups["tp"])
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: groups["pp"])
+    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: groups["pcp"])
+    queried: list[str] = []
+
+    def same_node_as(group, source_rank):
+        queried.append(group)
+        return [True, group != spanning_group]
+
+    monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
+    region_ctor = MagicMock()
+    worker_ctor = MagicMock()
+    endpoint_ctor = MagicMock()
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region_ctor)
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", worker_ctor)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", endpoint_ctor)
+
+    if rejected:
+        with pytest.raises(NotImplementedError, match="spans several nodes"):
+            spec.create_worker(kv_caches)
+        # Rejected before any CPU memory is allocated.
+        region_ctor.assert_not_called()
+        worker_ctor.assert_not_called()
+        endpoint_ctor.assert_not_called()
+    else:
+        spec.create_worker(kv_caches)
+        region_ctor.assert_called_once()
+        worker_ctor.assert_called_once()
+        endpoint_ctor.assert_called_once()
+    assert sorted(queried) == queried_groups
