@@ -228,6 +228,7 @@ fn resolve_multimodal_render_info(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -400,7 +401,7 @@ mod tests {
 
         let rendered = backend.chat_renderer().render(&request).unwrap();
 
-        assert!(matches!(rendered.prompt, Prompt::TokenIds(_)));
+        assert_matches!(rendered.prompt, Prompt::TokenIds(_));
         assert_eq!(
             rendered.effective_template_kwargs["thinking_effort"],
             "medium"
@@ -689,10 +690,10 @@ mod tests {
         };
         let kwarg = || serde_json::json!("from kwargs");
 
-        assert!(matches!(
+        assert_matches!(
             prepare(false, None, kwarg()).await,
             Err(crate::Error::UntrustedRequestChatTemplate)
-        ));
+        );
         assert_eq!(prepare(true, None, kwarg()).await.unwrap(), "from kwargs");
         // The top-level field wins over the kwarg, which is then not read.
         assert_eq!(
@@ -743,10 +744,10 @@ mod tests {
                 .unwrap_err()
         };
         // The HF renderer goes on to its trust check.
-        assert!(matches!(
+        assert_matches!(
             prepare(HF_CONFIG).await,
             crate::Error::UntrustedRequestChatTemplate
-        ));
+        );
         let error = prepare(NATIVE_CONFIG).await;
         assert_eq!(
             error.kind(),
@@ -968,7 +969,7 @@ mod tests {
 
         let prompt =
             backend.chat_renderer().render(&request_with_user_text("hello")).unwrap().prompt;
-        assert!(matches!(prompt, Prompt::TokenIds(_)));
+        assert_matches!(prompt, Prompt::TokenIds(_));
 
         let mut request = request_with_user_text("hello");
         backend
