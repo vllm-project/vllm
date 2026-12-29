@@ -194,27 +194,38 @@ def test_cohere_rejects_string_generation_flag(server: RemoteOpenAIServer):
     assert response.json()["error"]["param"] == "body.add_generation_prompt"
 
 
+_COHERE_INPUTS = [{"content": [{"type": "text", "text": "Hello"}]}]
+
+
 def test_cohere_chat_generation_prompt(server: RemoteOpenAIServer):
-    def input_tokens(add_generation_prompt):
+    def input_tokens(**kwargs):
         response = requests.post(
             server.url_for("v2/embed"),
-            json={
-                "model": MODEL_NAME,
-                "inputs": [{"content": [{"type": "text", "text": "Hello"}]}],
-                "add_generation_prompt": add_generation_prompt,
-            },
+            json={"model": MODEL_NAME, "inputs": _COHERE_INPUTS, **kwargs},
+            timeout=10,
         )
         response.raise_for_status()
         return response.json()["meta"]["billed_units"]["input_tokens"]
 
-    assert input_tokens(None) == input_tokens(False) < input_tokens(True)
+    nested = {"add_generation_prompt": True}
+    default = input_tokens(add_generation_prompt=False)
+    prompted = input_tokens(add_generation_prompt=True)
+    assert default < prompted
+    assert input_tokens(add_generation_prompt=None) == default
+    assert input_tokens(chat_template_kwargs=nested) == prompted
+    override = input_tokens(add_generation_prompt=False, chat_template_kwargs=nested)
+    assert override == default
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        {"texts": ["Hello"]},
-        {"inputs": [{"content": [{"type": "text", "text": "Hello"}]}]},
+        {"texts": ["Hello"], "continue_final_message": True},
+        {"inputs": _COHERE_INPUTS, "continue_final_message": True},
+        {
+            "inputs": _COHERE_INPUTS,
+            "chat_template_kwargs": {"continue_final_message": True},
+        },
     ],
 )
 def test_cohere_rejects_conflicting_generation_flags(
@@ -226,7 +237,6 @@ def test_cohere_rejects_conflicting_generation_flags(
             "model": MODEL_NAME,
             **payload,
             "add_generation_prompt": True,
-            "continue_final_message": True,
         },
         timeout=10,
     )

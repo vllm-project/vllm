@@ -208,6 +208,35 @@ async def test_streaming_chat_derender_roundtrip(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "continue_final, message, param",
+    [
+        (True, "Cannot set both", None),
+        ("false", "must be a boolean or null", "continue_final_message"),
+    ],
+)
+async def test_streaming_derender_reports_generation_flag_errors(
+    client, continue_final, message, param
+):
+    resp = await client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": True,
+            "generate_chunk": _make_stream_chunk([42]).model_dump(mode="json"),
+            "chat_request": {
+                "messages": [{"role": "assistant", "content": "Hello"}],
+                "add_generation_prompt": True,
+                "chat_template_kwargs": {"continue_final_message": continue_final},
+            },
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    error = resp.json()["error"]
+    assert message in error["message"]
+    assert error["param"] == param
+
+
+@pytest.mark.asyncio
 async def test_streaming_derender_invalid_body_returns_400(client):
     """Missing required field in streaming request returns 400."""
     r = await client.post(

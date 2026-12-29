@@ -286,6 +286,7 @@ class CohereEmbedRequest(MultimodalRequestMixin, ChatGenerationFlagsMixin):
     texts: list[str] | None = None
     images: list[str] | None = None
     inputs: list[CohereEmbedInput] | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
     output_dimension: int | None = None
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"

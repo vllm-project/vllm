@@ -19,6 +19,7 @@ from vllm.entrypoints.openai.models.serving import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.renderers.online_derenderer import OnlineDerenderer, resolve_prompt_tokens
@@ -390,15 +391,10 @@ class ServingDerender(BaseServing):
                 prompt_tokens=request.prompt_tokens,
                 prompt_token_ids=request.prompt_token_ids,
             )
+        except VLLMValidationError as exc:
+            return self.create_error_response(exc)
         except Exception as exc:
-            # The two ValueErrors derender_chat_stream can raise directly
-            # (missing chat_request, >1 choice per chunk) are already
-            # pre-checked above, so anything reaching here comes from the
-            # parser replaying entirely client controlled state. Hermes
-            # swallows its own streaming exceptions but finalize_generation
-            # and engine based parsers don't, so an unexpected parser
-            # failure on malformed (but well typed) state must surface as
-            # a 400 here rather than an unhandled 500.
+            # Parsers can fail while replaying malformed client-supplied state.
             logger.debug(
                 "derender stream replay failed: %s: %s", type(exc).__name__, exc
             )

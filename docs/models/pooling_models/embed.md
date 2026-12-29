@@ -386,6 +386,13 @@ Our API is also compatible with [Cohere's Embed v2 API](https://docs.cohere.com/
 | `embedding_types` | list[string] | No | Output types (default: `["float"]`) |
 | `output_dimension` | int | No | Truncate embeddings to this dimension (Matryoshka) |
 | `truncate` | string | No | `END`, `START`, or `NONE` (default: `END`) |
+| `chat_template_kwargs` | object | No | Additional arguments for the chat template (vLLM extension) |
+
+For inputs rendered through a chat template, the top-level `add_generation_prompt`
+and `continue_final_message` flags override the corresponding values in
+`chat_template_kwargs` when set to `true` or `false`. See
+[argument precedence](../../serving/online_serving/README.md#argument-precedence).
+These options have no effect on texts encoded directly.
 
 #### Text embedding
 
