@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.fused_moe.utils import remap_topk_to_local
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8DynamicTokenSym,
@@ -24,7 +25,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
-from .selector import SCHEDULES
+from .selector import EP_SIZES, SCHEDULES
 from .workspace import workspace_size
 
 
@@ -67,7 +68,18 @@ class Rdna4FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return not moe_parallel_config.use_ep
+        pc = moe_parallel_config
+        if pc.use_passthrough_all2all:
+            return False
+        if not pc.use_ep:
+            return True
+        return (
+            pc.ep_size in EP_SIZES
+            and not pc.enable_eplb
+            and not pc.is_sequence_parallel
+            and pc.pcp_size == 1
+            and (not pc.use_all2all_kernels or pc.use_ag_rs_all2all_kernels)
+        )
 
     @staticmethod
     def executed_activation_key(
@@ -94,10 +106,18 @@ class Rdna4FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
     ) -> tuple[bool, str | None]:
         if moe_config.in_dtype != torch.bfloat16:
             return False, "requires BF16 activations"
+        if (
+            moe_config.use_ep
+            and moe_config.num_local_experts * moe_config.ep_size
+            != moe_config.num_experts
+        ):
+            return False, "requires evenly partitioned expert banks"
         geometry = (
             moe_config.hidden_dim,
             moe_config.intermediate_size_per_partition,
-            moe_config.num_local_experts,
+            moe_config.num_experts
+            if moe_config.use_ep
+            else moe_config.num_local_experts,
             moe_config.experts_per_token,
         )
         if geometry not in SCHEDULES:
@@ -172,7 +192,8 @@ class Rdna4FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
                 geometry=(h, i, e, self.moe_config.experts_per_token),
                 activation=self._activation_key(self.moe_config.activation),
                 device_id=layer.w13_weight.device.index,
-                max_tokens=self.moe_config.max_num_tokens,
+                # All-gather dispatch concatenates the DP ranks' token batches.
+                max_tokens=self.moe_config.max_num_tokens * self.moe_config.dp_size,
             )
 
     def _activation_key(self, activation: MoEActivation) -> tuple[str, float, float]:
@@ -202,7 +223,17 @@ class Rdna4FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
     ) -> None:
         from .launch import moe_nvfp4
 
-        assert expert_map is None
+        if self.moe_config.use_ep:
+            if expert_map is None or expert_map.numel() != global_num_experts:
+                raise ValueError("Expected a global-to-local expert map for EP")
+            # The shared remapper handles negative sentinels but assumes every
+            # nonnegative ID is a valid index into the global expert map.
+            valid_ids = torch.where(topk_ids < global_num_experts, topk_ids, -1)
+            topk_ids = remap_topk_to_local(
+                valid_ids.contiguous(), expert_map, out_dtype=torch.int32
+            )
+        else:
+            assert expert_map is None
         assert self.w1_scale is not None and self.w2_scale is not None
         assert self.g1_alphas is not None and self.g2_alphas is not None
         if apply_router_weight_on_input:

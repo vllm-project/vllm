@@ -1035,10 +1035,20 @@ SCHEDULES: dict[tuple[int, int, int, int], tuple[Direct | Grouped, ...]] = {
 # fmt: on
 
 
+# Sharding changes local worklist bounds but preserves both projection widths.
+EP_SIZES = (2, 4)
+_LOCAL_SCHEDULES = {
+    (h, i, e // size, k): plans
+    for (h, i, e, k), plans in SCHEDULES.items()
+    for size in (1, *EP_SIZES)
+}
+assert len(_LOCAL_SCHEDULES) == len(SCHEDULES) * (1 + len(EP_SIZES))
+
+
 def select(tokens: int, geometry: tuple[int, int, int, int]) -> Direct | Grouped:
     """Select the nearest power of two in log space without reading device data."""
     if not 1 <= tokens <= MAX_TOKENS:
         raise ValueError("Expected a nonempty chunk of at most 8192 rows")
     index = tokens.bit_length() - 1
     index += tokens * tokens >= 2 << (2 * index)
-    return SCHEDULES[geometry][index]
+    return _LOCAL_SCHEDULES[geometry][index]

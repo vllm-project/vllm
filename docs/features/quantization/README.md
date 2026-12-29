@@ -72,10 +72,11 @@ This changes the activation precision from NVFP4 and can change generated
 tokens. `VLLM_STRICT_QUANT_SCHEME=1` rejects this change. Leave
 `--moe-backend` at `auto` to keep the default selection.
 
-The selector uses the local dimensions below and the number of input tokens.
+The selector uses the dimensions below and the number of input tokens.
+For expert parallelism the expert count refers to the full model.
 It processes larger batches in chunks of up to 8192 tokens.
 
-| Hidden size | Intermediate size per rank | Local experts | Top-k |
+| Hidden size | Intermediate size per rank | Experts | Top-k |
 | ---: | ---: | ---: | ---: |
 | 2048 | 512 | 256 | 8 |
 | 2048 | 768 | 128 | 8 |
@@ -84,7 +85,30 @@ It processes larger batches in chunks of up to 8192 tokens.
 | 2816 | 704 | 128 | 8 |
 
 Use BF16 inputs, standard activation layout and gated SiLU, tanh GELU or SiTU.
-Explicit requests fail for other shapes, expert parallelism, expert bias,
+With `--enable-expert-parallel`,
+each pipeline stage divides the experts evenly across two or four ranks
+(TP × DP). Each rank keeps the full intermediate width and maps global
+router IDs to its local experts. The extra BF16 rounding before reduction
+can change the result.
+
+| Layout | Additional server arguments |
+| --- | --- |
+| TP2 with EP2 | `--tensor-parallel-size 2 --enable-expert-parallel` |
+| DP2 with EP2 | `--data-parallel-size 2 --enable-expert-parallel` |
+| DP2 with TP2 and EP4 | `--data-parallel-size 2 --tensor-parallel-size 2 --enable-expert-parallel` |
+
+For DP greater than one, use the default `allgather_reducescatter` backend.
+vLLM gathers the token batches before expert computation and returns the
+reduced outputs to the originating ranks. With TP alone, vLLM sums the
+partial outputs across TP ranks. Leave prefill context parallelism at one
+and disable sequence parallelism and expert load balancing for EP.
+
+Pipeline parallelism splits layers independently. For example,
+`--pipeline-parallel-size 2` uses two devices by itself and four with DP2
+and EP2. Without EP, the intermediate size **after** partitioning must
+match the table.
+
+Explicit requests fail for other shapes, other EP configurations, expert bias,
 LoRA, SwiGLU clamps or custom SwiGLU parameters, and per-token NVFP4 overrides.
 
 ## Hadamard Input Transforms (QuIP)

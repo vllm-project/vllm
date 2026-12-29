@@ -956,6 +956,21 @@ def test_rdna4_nvfp4_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
         assert (
             ModelOptNvFp4FusedMoE(modelopt, moe).nvfp4_backend == NvFp4MoeBackend.FLYDSL
         )
+        parallel = replace(moe.moe_parallel_config, use_ep=True, ep_size=2)
+        sharded = replace(moe, num_local_experts=64, moe_parallel_config=parallel)
+        with pytest.raises(ValueError, match="evenly partitioned"):
+            ModelOptNvFp4FusedMoE(modelopt, replace(sharded, num_local_experts=63))
+        for invalid in (
+            replace(parallel, enable_eplb=True),
+            replace(parallel, dp_size=2, all2all_backend="deepep_high_throughput"),
+            replace(parallel, sp_size=2),
+            replace(parallel, all2all_backend="passthrough"),
+            replace(parallel, pcp_size=2),
+        ):
+            with pytest.raises(ValueError, match="parallel config"):
+                ModelOptNvFp4FusedMoE(
+                    modelopt, replace(sharded, moe_parallel_config=invalid)
+                )
         with pytest.raises(ValueError, match="no RDNA 4 NVFP4 schedule"):
             ModelOptNvFp4FusedMoE(modelopt, replace(moe, experts_per_token=4))
         with pytest.raises(ValueError, match="requires BF16"):
@@ -965,6 +980,18 @@ def test_rdna4_nvfp4_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
         with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"):
             ModelOptNvFp4FusedMoE(modelopt, moe)
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
+@pytest.mark.parametrize(("dp", "ep"), [(2, 2), (2, 4), (4, 4)])
+def test_rdna4_nvfp4_dp_ep(dp: int, ep: int) -> None:
+    """Data parallel dispatch retains full intermediate width on each expert rank."""
+    moe = _rdna4_config((2048, 768, 128, 8), MoEActivation.SILU)
+    parallel = replace(moe.moe_parallel_config, use_ep=True, ep_size=ep, dp_size=dp)
+    moe = replace(moe, num_local_experts=128 // ep, moe_parallel_config=parallel)
+    with set_current_vllm_config(VllmConfig()):
+        backend, _ = select_nvfp4_moe_backend(moe, kNvfp4Static, kNvfp4Dynamic)
+    assert backend == NvFp4MoeBackend.FLYDSL
 
 
 @pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
@@ -1052,19 +1079,37 @@ def _rdna4_reference(x, weights, ids, w1, w2, s1, s2, g1, g2, activation):
         ((2048, 768, 128, 8), 8193, MoEActivation.SILU),  # second chunk
     ],
 )
+@pytest.mark.parametrize("ep_size", [1, 2, 4])
 @torch.inference_mode()
 def test_rdna4_nvfp4_moe_replay(
-    geometry: tuple[int, int, int, int], m: int, activation: MoEActivation
+    geometry: tuple[int, int, int, int], m: int, activation: MoEActivation, ep_size: int
 ) -> None:
     """Replay with changed, repeated and invalid slots over poisoned scratch."""
     set_random_seed(123)
     h, i, e, top_k = geometry
     moe = _rdna4_config(geometry, activation)
 
+    local_e = e // ep_size
+    offset = e - local_e
+    expert_map = None
+    if ep_size > 1:
+        moe = replace(
+            moe,
+            num_local_experts=local_e,
+            moe_parallel_config=replace(
+                moe.moe_parallel_config,
+                ep_size=ep_size,
+                ep_rank=ep_size - 1,
+                use_ep=True,
+            ),
+        )
+        expert_map = torch.full((e,), -1, device="cuda", dtype=torch.int32)
+        expert_map[offset:] = torch.arange(local_e, device="cuda", dtype=torch.int32)
+
     def bank(n, k):
-        w = torch.randint(256, (e, n, k // 2), device="cuda", dtype=torch.uint8)
-        s = torch.rand(e, n, k // 16, device="cuda").to(torch.float8_e4m3fn)
-        g = (0.25 + 0.125 * torch.rand(e, device="cuda")) / math.sqrt(k)
+        w = torch.randint(256, (local_e, n, k // 2), device="cuda", dtype=torch.uint8)
+        s = torch.rand(local_e, n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+        g = (0.25 + 0.125 * torch.rand(local_e, device="cuda")) / math.sqrt(k)
         return w, s, g
 
     w1, s1, g1 = bank(2 * i, h)
@@ -1080,7 +1125,7 @@ def test_rdna4_nvfp4_moe_replay(
         quant = make_nvfp4_moe_quant_config(backend, s1, s2, g1, g2, one, one)
         experts = cls(moe, quant)
     assert isinstance(experts, mk.FusedMoEExpertsModular)
-    sizes = experts.workspace_shapes(m, 2 * i, h, top_k, e, e, None, activation)
+    sizes = experts.workspace_shapes(m, 2 * i, h, top_k, e, local_e, None, activation)
     ws13, ws2, out = (x.new_empty(shape) for shape in sizes)
 
     def run():
@@ -1093,7 +1138,7 @@ def test_rdna4_nvfp4_moe_replay(
             ids,
             activation,
             e,
-            expert_map=None,
+            expert_map=expert_map,
             a1q_scale=None,
             a2_scale=None,
             workspace13=ws13,
@@ -1119,12 +1164,23 @@ def test_rdna4_nvfp4_moe_replay(
     ids.fill_(-1)
     replay()
     assert torch.count_nonzero(out) == 0
+    if ep_size > 1:
+        ids.fill_(offset - 1)
+        replay()
+        assert torch.count_nonzero(out) == 0
     ids.random_(e - 8, e)
     ids[:, 0] = ids[:, 1]
     ids[::2, 2] = e
+    if ep_size > 1:
+        ids[:, 3] = 0
+    original = ids.clone()
     weights[:, 0].neg_()
     replay()
-    ref = _rdna4_reference(x, weights, ids, w1, w2, s1, s2, g1, g2, activation)
+    assert torch.equal(ids, original)
+    reference_ids = ids - offset
+    ref = _rdna4_reference(
+        x, weights, reference_ids, w1, w2, s1, s2, g1, g2, activation
+    )
     torch.testing.assert_close(out.float(), ref.float(), atol=0.008, rtol=0.018)
     assert (out.float() - ref).norm() < 0.002 * ref.float().norm()
     first = out.clone()
