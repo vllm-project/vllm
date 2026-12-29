@@ -255,6 +255,20 @@ def ld_global_i64(addr: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
+def st_global_i64(addr: Int64, val: Int64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int64(val).ir_value(loc=loc, ip=ip)],
+        "st.global.s64 [$0], $1;",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def red_add_global_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,

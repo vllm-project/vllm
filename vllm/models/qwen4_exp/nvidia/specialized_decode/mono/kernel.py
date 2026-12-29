@@ -20,12 +20,17 @@ import cutlass.cute as cute
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64, Uint64
 
-from .config import THREADS
+from .config import HIDDEN, THREADS
 from .layout import compute_scratch_layout
 from .stages.gdn import run_gdn_stage, stage_gdn_out_proj
 from .stages.hc import run_hc_stage
-from .stages.lm_head import stage_lm_head
+from .stages.lm_head import stage_lm_head, stage_lm_head_argmax
 from .stages.moe import run_moe_stage
+from .stages.mtp_pre import (
+    stage_mtp_fc_gather_p2p,
+    stage_mtp_fc_proj,
+    stage_mtp_pre_fc_norm,
+)
 from .stages.qsa_proj import stage_qsa_qkv_proj
 from .sync import (
     P2P_PAYLOAD_OFF,
@@ -77,6 +82,9 @@ def build_mono_launcher(
     fuse_lm_head: bool = False,
     lm_head_vocab: int = 0,
     lm_head_fp8_mode: int = 0,
+    lm_head_argmax: bool = False,
+    lead_mtp_pre: bool = False,
+    mtp_fc_fp8_mode: int = 0,
 ):
     """Build and return a `@cute.jit` launcher for one specialized launch topology."""
     num_tokens = nreq * ntok
@@ -591,11 +599,89 @@ def build_mono_launcher(
                 blk_in_sc if cutlass.const_expr(trail_qsa_qkv) else blk_out_ext_addr
             )
             if cutlass.const_expr(lead_unit_inj):
-                # Standalone MTP draft opening: unit-weight combine(h_in + blk_in_ext)
+                # Standalone MTP draft opening:
+                # Optional fused pre_fc_norms + fc_embedding + fc_hidden (+ P2P gather)
+                mtp_h_in = cur_h
+                mtp_blk_in = blk_in_ext_addr
+                if cutlass.const_expr(lead_mtp_pre):
+                    stage_mtp_pre_fc_norm(
+                        blk_in_ext_addr,
+                        cur_h,
+                        ld_global_i64(p + Int64(3 * 8)),
+                        ld_global_i64(p + Int64(4 * 8)),
+                        blk_in_sc,
+                        xn_addr,
+                        smem_f32,
+                        bidx,
+                        tidx,
+                        num_tokens,
+                        num_blocks,
+                    )
+                    phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+                    fc_slot_off = Int64(P2P_PAYLOAD_OFF) + Int64(
+                        Int32(p2p_phase & Uint64(3))
+                    ) * Int64(P2P_SLOT_BYTES)
+                    fc_emb_dst = (
+                        my_p2p_base + fc_slot_off
+                        if cutlass.const_expr(use_p2p)
+                        else blk_out_sc
+                    )
+                    fc_hid_dst = (
+                        my_p2p_base
+                        + fc_slot_off
+                        + Int64(num_tokens * (HIDDEN // tp_size) * 2)
+                        if cutlass.const_expr(use_p2p)
+                        else qkvz_addr
+                    )
+                    stage_mtp_fc_proj(
+                        blk_in_sc,
+                        xn_addr,
+                        ld_global_i64(p + Int64(5 * 8)),
+                        ld_global_i64(p + Int64(6 * 8)),
+                        fc_emb_dst,
+                        fc_hid_dst,
+                        smem_f32,
+                        bidx,
+                        tidx,
+                        num_tokens,
+                        num_blocks,
+                        tp_size,
+                        ld_global_i64(p + Int64(22 * 8)),
+                        ld_global_i64(p + Int64(23 * 8)),
+                        mtp_fc_fp8_mode,
+                    )
+                    if cutlass.const_expr(use_p2p):
+                        phase, p2p_phase = p2p_sync_all_ranks(
+                            sync_addr,
+                            phase,
+                            peer_bases_addr,
+                            tp_rank,
+                            p2p_phase,
+                            tp_size,
+                            num_blocks,
+                            bidx,
+                            tidx,
+                        )
+                        stage_mtp_fc_gather_p2p(
+                            peer_bases_addr,
+                            fc_slot_off,
+                            blk_out_sc,
+                            qkvz_addr,
+                            bidx,
+                            tidx,
+                            num_tokens,
+                            num_blocks,
+                            tp_size,
+                        )
+                    phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
+                    mtp_h_in = qkvz_addr
+                    mtp_blk_in = blk_out_sc
+
+                # Unit-weight combine(h_in + prev_block_output) -> attn_hc
                 phase = run_hc_stage(
-                    cur_h,
+                    mtp_h_in,
                     h_out_addr,
-                    blk_in_ext_addr,
+                    mtp_blk_in,
                     inj_in_ext_addr,
                     ld_global_i64(p + Int64(0 * 8)),
                     ld_global_i64(p + Int64(1 * 8)),
@@ -698,18 +784,40 @@ def build_mono_launcher(
                 fuse_lm_head and num_tokens == 1 and lm_head_vocab > 0
             ):
                 phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
-                stage_lm_head(
-                    blk_out_ext_addr,
-                    ld_global_i64(p + Int64(29 * 8)),
-                    ld_global_i64(p + Int64(31 * 8)),
-                    smem_f32,
-                    bidx,
-                    tidx,
-                    num_blocks,
-                    lm_head_vocab,
-                    ld_global_i64(p + Int64(30 * 8)),
-                    lm_head_fp8_mode,
-                )
+                if cutlass.const_expr(lm_head_argmax):
+                    phase, p2p_phase = stage_lm_head_argmax(
+                        blk_out_ext_addr,
+                        ld_global_i64(p + Int64(29 * 8)),
+                        ld_global_i64(p + Int64(31 * 8)),
+                        moe_mid_addr,
+                        ld_global_i64(p + Int64(32 * 8)),
+                        sync_addr,
+                        phase,
+                        smem_f32,
+                        bidx,
+                        tidx,
+                        num_blocks,
+                        lm_head_vocab,
+                        ld_global_i64(p + Int64(30 * 8)),
+                        lm_head_fp8_mode,
+                        tp_size,
+                        peer_bases_addr,
+                        tp_rank,
+                        p2p_phase,
+                    )
+                else:
+                    stage_lm_head(
+                        blk_out_ext_addr,
+                        ld_global_i64(p + Int64(29 * 8)),
+                        ld_global_i64(p + Int64(31 * 8)),
+                        smem_f32,
+                        bidx,
+                        tidx,
+                        num_blocks,
+                        lm_head_vocab,
+                        ld_global_i64(p + Int64(30 * 8)),
+                        lm_head_fp8_mode,
+                    )
 
     @cute.jit
     def launcher(

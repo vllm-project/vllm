@@ -1190,6 +1190,12 @@ class SM90MonoMTP:
         self.fuse_lm_head: bool = False
         self.lm_head_vocab: int = 0
         self.lm_head_fp8_mode: int = 0
+        spec = vllm_config.speculative_config
+        self.use_argmax_head: bool = bool(
+            getattr(spec, "use_local_argmax_reduction", False)
+        )
+        self.fuse_mtp_pre: bool = False
+        self.mtp_fc_fp8_mode: int = 0
         self._parent_mtp = None
         self._lm_head_bound: bool = False
         self._aux_tensors: list[torch.Tensor] = []
@@ -1200,6 +1206,7 @@ class SM90MonoMTP:
         self.inj_buf: torch.Tensor | None = None
         self.sample_out: torch.Tensor | None = None
         self.logits_buf: torch.Tensor | None = None
+        self.argmax_buf: torch.Tensor | None = None
         self.multi_out: torch.Tensor | None = None
         self.qsa_qkv_buf: torch.Tensor | None = None
         self.qsa_attn_buf: torch.Tensor | None = None
@@ -1229,18 +1236,35 @@ class SM90MonoMTP:
         self.fuse_lm_head = True
         self.lm_head_vocab = vl
         self.lm_head_fp8_mode = lm_fp8
-        self.logits_buf = torch.empty(
-            1, vl, dtype=torch.bfloat16, device=self.runner.device
-        )
-        logits_p = self.logits_buf.data_ptr()
+        shard = getattr(lm_head, "shard_indices", None)
+        vocab_start = int(shard.org_vocab_start_index) if shard is not None else 0
+        num_pad = int(shard.num_org_vocab_padding) if shard is not None else 0
+        org_vocab = int(getattr(lp, "org_vocab_size", vl))
+        valid_local = max(0, min(vl - num_pad, org_vocab - vocab_start))
+        vocab_meta = (vocab_start & 0xFFFFFFFF) | ((valid_local & 0xFFFFFFFF) << 32)
+        if self.use_argmax_head:
+            self.argmax_buf = torch.empty(
+                1, dtype=torch.int64, device=self.runner.device
+            )
+            out_p = self.argmax_buf.data_ptr()
+            self.logits_buf = None
+        else:
+            self.logits_buf = torch.empty(
+                1, vl, dtype=torch.bfloat16, device=self.runner.device
+            )
+            out_p = self.logits_buf.data_ptr()
+            self.argmax_buf = None
         for tbl in self._layer_tables:
             tbl[1, 29] = w_lm_p
             tbl[1, 30] = s_lm_p
-            tbl[1, 31] = logits_p
+            tbl[1, 31] = out_p
+            tbl[1, 32] = vocab_meta
         logger.info(
-            "Qwen4 SM90 MTP draft fused LM Head enabled (vocab_local=%d, fp8_mode=%d).",
+            "Qwen4 SM90 MTP draft fused LM Head enabled (vocab_local=%d, "
+            "fp8_mode=%d, in_kernel_argmax=%s).",
             vl,
             lm_fp8,
+            self.use_argmax_head,
         )
 
     def try_consume_fused_logits(
@@ -1251,6 +1275,7 @@ class SM90MonoMTP:
     ) -> torch.Tensor | None:
         if (
             not self.fuse_lm_head
+            or self.use_argmax_head
             or self.logits_buf is None
             or self.sample_out is None
             or hidden_states.ndim != 2
@@ -1259,6 +1284,22 @@ class SM90MonoMTP:
         ):
             return None
         return _consume_fused_logits(self.logits_buf, logits_processor, lm_head)
+
+    def try_consume_fused_argmax(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        if (
+            not self.fuse_lm_head
+            or not self.use_argmax_head
+            or self.argmax_buf is None
+            or self.sample_out is None
+            or hidden_states.ndim != 2
+            or hidden_states.shape != (1, C.HIDDEN)
+            or hidden_states.data_ptr() != self.sample_out.data_ptr()
+        ):
+            return None
+        return self.argmax_buf[:1]
 
     def build(self) -> None:
         from vllm.distributed.parallel_state import get_tp_group
@@ -1298,6 +1339,77 @@ class SM90MonoMTP:
             self._aux_tensors, fm.input_mix_weight_up.weight
         ).data_ptr()
 
+        # Extract MTP pre-FC norm + fc_embedding + fc_hidden weights for Launch 1 fusion
+        fc_local = C.HIDDEN // tp
+        pre_fc_ptrs: tuple[int, int, int, int, int, int, int] | None = None
+        try:
+            ew = _keep_contiguous_tensor(
+                self._aux_tensors,
+                self.model.pre_fc_norm_embedding.weight,
+                torch.bfloat16,
+            )
+            hw = _keep_contiguous_tensor(
+                self._aux_tensors,
+                self.model.pre_fc_norm_hidden.weight,
+                torch.bfloat16,
+            )
+            w_fe_raw = self.model.fc_embedding.weight
+            w_fh_raw = self.model.fc_hidden.weight
+            if (
+                ew.numel() == C.HIDDEN
+                and hw.numel() == C.HC_DIM
+                and w_fe_raw.dtype == w_fh_raw.dtype
+                and w_fe_raw.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            ):
+                if w_fe_raw.dtype == torch.bfloat16:
+                    fc_fp8 = 0
+                elif (
+                    getattr(self.model.fc_embedding, "weight_scale_inv", None)
+                    is not None
+                ):
+                    fc_fp8 = 2
+                else:
+                    fc_fp8 = 1
+                w_fe = _row_major_weight_tensor(
+                    self._aux_tensors, w_fe_raw, fc_local, C.HIDDEN
+                )
+                w_fh = _row_major_weight_tensor(
+                    self._aux_tensors, w_fh_raw, fc_local, C.HIDDEN
+                )
+                s_fe_p = 0
+                s_fh_p = 0
+                if fc_fp8 != 0:
+                    s_fe = _fp8_linear_scale_tensor(
+                        self._aux_tensors,
+                        self.model.fc_embedding,
+                        fc_fp8,
+                        fc_local,
+                        C.HIDDEN,
+                    )
+                    s_fh = _fp8_linear_scale_tensor(
+                        self._aux_tensors,
+                        self.model.fc_hidden,
+                        fc_fp8,
+                        fc_local,
+                        C.HIDDEN,
+                    )
+                    s_fe_p = s_fe.data_ptr()
+                    s_fh_p = s_fh.data_ptr()
+                pre_fc_ptrs = (
+                    fc_fp8,
+                    ew.data_ptr(),
+                    hw.data_ptr(),
+                    w_fe.data_ptr(),
+                    w_fh.data_ptr(),
+                    s_fe_p,
+                    s_fh_p,
+                )
+        except AssertionError:
+            pre_fc_ptrs = None
+
+        self.fuse_mtp_pre = pre_fc_ptrs is not None
+        self.mtp_fc_fp8_mode = pre_fc_ptrs[0] if pre_fc_ptrs is not None else 0
+
         qsa_proj_ok = True
         qsa_qkv_dim = 0
         qsa_num_heads = 0
@@ -1316,6 +1428,14 @@ class SM90MonoMTP:
                 n_blks_shard=n_blks_shard,
                 k_blks_w2=k_blks_w2,
             )
+            if pre_fc_ptrs is not None:
+                _, ew_p, hw_p, wfe_p, wfh_p, sfe_p, sfh_p = pre_fc_ptrs
+                row[3] = ew_p
+                row[4] = hw_p
+                row[5] = wfe_p
+                row[6] = wfh_p
+                row[22] = sfe_p
+                row[23] = sfh_p
             qsa_info = _try_extract_qsa_proj(
                 self._aux_tensors,
                 layer.self_attn,
@@ -1373,15 +1493,19 @@ class SM90MonoMTP:
         ]
         logger.info(
             "Qwen4 SM90 MTP draft monokernel ready (dtype=%s, TP=%d, rank=%d, "
-            "NVLink P2P=%s, fused_qsa_proj=%s): 2 persistent launches/draft step.",
+            "NVLink P2P=%s, fused_qsa_proj=%s, fused_pre_fc=%s): "
+            "2 persistent launches/draft step.",
             mode_name,
             self.tp_size,
             self.tp_rank,
             self.p2p is not None,
             self.fuse_qsa_proj,
+            self.fuse_mtp_pre,
         )
 
-    def _keys(self, num_tokens: int) -> tuple[LaunchKey, LaunchKey]:
+    def _keys(
+        self, num_tokens: int, *, lead_mtp_pre: bool = False
+    ) -> tuple[LaunchKey, LaunchKey]:
         base = dict(
             nreq=num_tokens,
             ntok=1,
@@ -1406,6 +1530,8 @@ class SM90MonoMTP:
             lead_unit_inj=True,
             trail_qsa_qkv=self.fuse_qsa_proj,
             qsa_qkv_dim=self.qsa_qkv_dim if self.fuse_qsa_proj else 0,
+            lead_mtp_pre=lead_mtp_pre,
+            mtp_fc_fp8_mode=self.mtp_fc_fp8_mode if lead_mtp_pre else 0,
         )
         do_lm = self.fuse_lm_head and num_tokens == 1
         k2 = LaunchKey(
@@ -1421,6 +1547,7 @@ class SM90MonoMTP:
             fuse_lm_head=do_lm,
             lm_head_vocab=self.lm_head_vocab if do_lm else 0,
             lm_head_fp8_mode=self.lm_head_fp8_mode if do_lm else 0,
+            lm_head_argmax=do_lm and self.use_argmax_head,
         )
         return k1, k2
 
@@ -1431,6 +1558,7 @@ class SM90MonoMTP:
         prev_block_output: torch.Tensor,
         positions: torch.Tensor,
         layer_idx: int,
+        raw_inputs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Run the 2-launch MTP draft monokernel if step qualifies, else None."""
         from vllm.config import CUDAGraphMode
@@ -1475,13 +1603,24 @@ class SM90MonoMTP:
         )
 
         self._maybe_bind_lm_head()
-        self.h_buf[0, :S].copy_(hidden_states)
-        self.blk_buf[0, :S].copy_(prev_block_output)
-        k1, k2 = self._keys(S)
+        lead_pre = raw_inputs and self.fuse_mtp_pre
+        if (
+            lead_pre
+            and hidden_states.is_contiguous()
+            and prev_block_output.is_contiguous()
+        ):
+            h_in_l1 = hidden_states
+            blk_in_l1 = prev_block_output
+        else:
+            self.h_buf[0, :S].copy_(hidden_states)
+            self.blk_buf[0, :S].copy_(prev_block_output)
+            h_in_l1 = self.h_buf[0, :S]
+            blk_in_l1 = self.blk_buf[0, :S]
+        k1, k2 = self._keys(S, lead_mtp_pre=lead_pre)
         ptrs = self._layer_tables[layer_idx]
         peer_bases = self.p2p.peer_bases if self.p2p is not None else None
 
-        # Launch 1: attn_hc(unit-combine h + prev_block_output) [+ qsa.qkv_proj]
+        # Launch 1: [pre_fc_norms+fc_emb+fc_hid+P2P] -> attn_hc -> [qsa.qkv_proj]
         if self.fuse_qsa_proj:
             assert self.qsa_qkv_buf is not None
             l1_blk_out = self.qsa_qkv_buf[:S]
@@ -1490,13 +1629,13 @@ class SM90MonoMTP:
 
         self.runner.launch(
             k1,
-            h_in=self.h_buf[0, :S],
+            h_in=h_in_l1,
             h_out=self.h_buf[1, :S],
             ptrs=ptrs,
             n_gdn=0,
             sidx=self._dummy_i32,
             nacc=self._dummy_i32,
-            blk_in_ext=self.blk_buf[0, :S],
+            blk_in_ext=blk_in_l1,
             inj_in_ext=None,
             blk_out_ext=l1_blk_out,
             inj_out_ext=self.inj_buf[0, :S],

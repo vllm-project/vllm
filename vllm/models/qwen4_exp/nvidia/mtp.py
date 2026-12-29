@@ -355,9 +355,24 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
+        num_tokens = hidden_states.shape[0]
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        if (
+            self.mono is not None
+            and self.mono.fuse_mtp_pre
+            and not self.use_hc_sequence_parallel
+        ):
+            mono_out = self.mono.try_forward(
+                hidden_states=hidden_states.view(num_tokens, hc_count * hidden_size),
+                prev_block_output=inputs_embeds,
+                positions=positions,
+                layer_idx=current_step_idx,
+                raw_inputs=True,
+            )
+            if mono_out is not None:
+                return mono_out
         # Both pre-FC norms in one launch; the hidden norm is independent of
         # fc_embedding, so it can be hoisted above it.
-        num_tokens = hidden_states.shape[0]
         inputs_embeds, hidden_states = fused_pre_fc_norms_split(
             inputs_embeds,
             hidden_states.view(num_tokens, hc_count * hidden_size),
@@ -377,7 +392,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden_states = hidden_states.flatten(-2)
         prev_block_output = inputs_embeds
 
-        current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
         if self.mono is not None and not self.use_hc_sequence_parallel:
             mono_out = self.mono.try_forward(
@@ -532,6 +546,18 @@ class Qwen4ExpMTP(
             if fused is not None:
                 return fused
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
+        if self.model.mono is not None:
+            fused = self.model.mono.try_consume_fused_argmax(hidden_states)
+            if fused is not None:
+                return fused
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:
