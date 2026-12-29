@@ -700,9 +700,7 @@ class NixlBaseConnectorScheduler:
     def lookahead_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> int:
-        """The count `get_num_new_matched_tokens` would report, for a request
-        admission has not reached yet."""
-        return self._count_matched_tokens(request, num_computed_tokens)[0]
+        return self.get_num_new_matched_tokens(request, num_computed_tokens)[0]
 
     ############################################################
     # Abstract methods that subclasses must implement
@@ -711,12 +709,6 @@ class NixlBaseConnectorScheduler:
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        raise NotImplementedError
-
-    def _count_matched_tokens(
-        self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
-        """`get_num_new_matched_tokens`'s result, without changing any state."""
         raise NotImplementedError
 
     def update_state_after_alloc(

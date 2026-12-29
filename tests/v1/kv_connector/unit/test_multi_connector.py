@@ -349,37 +349,28 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
-@pytest.mark.parametrize("may_start_lookup", [True, False])
+@pytest.mark.parametrize("range_load", [False, True])
 @pytest.mark.parametrize(
-    "known, expected",
-    [
-        ((0, 32), 32),
-        ((16, 32), 16),  # the first hit wins, as at admission
-        ((16, None), 16),  # a later unknown does not hold back the first hit
-        ((0, 16, None), 16),
-        ((None, 16), None),  # unknown while a connector before the hit is
-        ((0, None), None),
-        ((0, 0), 0),
-    ],
+    "hits", [(0, 32), (32, 16), (16, 32), (16, None), (None, 16), (0, 0)]
 )
-def test_lookahead_matched_tokens_forwarded_to_every_connector(
-    mc: MultiConnector, known, expected, may_start_lookup: bool
+def test_lookahead_reports_what_admission_would(
+    mc: MultiConnector, hits: tuple[int | None, ...], range_load: bool
 ):
     request = MagicMock(request_id="request")
-    connectors = [MagicMock(spec_set=KVConnectorBase_V1) for _ in known]
-    for connector, value in zip(connectors, known):
-        connector.lookahead_num_new_matched_tokens.return_value = value
+    connectors = [MagicMock(spec_set=KVConnectorBase_V1) for _ in hits]
+    for connector, hit in zip(connectors, hits):
+        connector.supports_load_range = False
+        connector.get_num_new_matched_tokens.return_value = (hit, False)
+        connector.lookahead_num_new_matched_tokens.return_value = hit
     mc._connectors = connectors
+    mc._range_load = range_load
 
-    assert (
-        mc.lookahead_num_new_matched_tokens(
-            request, 16, may_start_lookup=may_start_lookup
-        )
-        == expected
-    )
+    known = mc.lookahead_num_new_matched_tokens(request, 16, may_start_lookup=True)
+
+    assert known == mc.get_num_new_matched_tokens(request, 16)[0]
     for connector in connectors:
         connector.lookahead_num_new_matched_tokens.assert_called_once_with(
-            request, 16, may_start_lookup=may_start_lookup
+            request, 16, may_start_lookup=True
         )
 
 

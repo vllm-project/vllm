@@ -451,9 +451,8 @@ def test_queue_scan_stops_at_kv_without_double_probe(monkeypatch):
 
 
 def test_queue_scan_charges_blocks_of_remote_prefill():
-    """A request whose prompt the KV connector loads (P/D) queues no prefill
-    tokens, but its load still fills KV blocks: once a release stops for lack
-    of them, the scan charges those blocks before the requests behind it."""
+    """A prompt that the KV connector loads is no queued prefill, but it needs
+    KV blocks, which the scan charges before the requests behind it."""
     scheduler, hold = _hold_scheduler(
         num_blocks=30,
         block_size=16,
@@ -465,17 +464,14 @@ def test_queue_scan_charges_blocks_of_remote_prefill():
     scheduler.add_request(dec)
     _finish_step(scheduler, scheduler.schedule())
 
-    remote = create_request(num_tokens=300, do_remote_prefill=True)
-    (local,) = create_requests(num_requests=1, num_tokens=200, req_ids=["l"])
-    scheduler.add_request(remote)
-    scheduler.add_request(local)
+    scheduler.add_request(create_request(num_tokens=300, do_remote_prefill=True))
+    scheduler.add_request(create_requests(1, 200, req_ids=["l"])[0])
     assert scheduler.schedule().num_scheduled_tokens.keys() == {"d"}
     assert scheduler.prefill_kv_stopped
 
     scheduler.finish_requests(dec.request_id, RequestStatus.FINISHED_ABORTED)
     row = hold.local_row()
-    # 29 free blocks: the remote prompt's 19 leave 10, short of the 13 that
-    # the local one needs.
+    # The remote prompt takes 19 of the 29 free blocks, the local one needs 13.
     assert row.x == 0 and row.queued == 0
 
 

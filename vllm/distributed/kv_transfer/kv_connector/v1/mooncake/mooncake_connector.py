@@ -943,7 +943,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def lookahead_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int, *, may_start_lookup: bool
     ) -> int:
-        # Decided by the request's kv_transfer_params alone, without a lookup.
+        # The request's kv_transfer_params decide it, without a lookup.
         return self.get_num_new_matched_tokens(request, num_computed_tokens)[0]
 
     def update_state_after_alloc(

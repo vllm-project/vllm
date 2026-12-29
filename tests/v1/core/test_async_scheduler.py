@@ -980,17 +980,14 @@ class _NoIter(list):
 @pytest.mark.parametrize(
     ("use_kv_connector", "expected"),
     [
-        # NIXL knows from kv_transfer_params that the remote prompt is loaded,
-        # all but its last token: 400 + 1 = 401 tokens -> ceil(401 / 4).
+        # NIXL knows from kv_transfer_params that it loads the remote prompt,
+        # all but its last token: ceil((400 + 1) / 4).
         ("NixlConnector", 101),
-        # A connector without a lookahead: both prompts in full, 800 / 4.
+        # This connector knows nothing before admission: (400 + 400) / 4.
         (mock_kv(matched_tokens=384, is_async=True), 200),
     ],
 )
 def test_pp_microbatch_cap_counts_connector_lookahead(use_kv_connector, expected: int):
-    """Waiting requests count the tokens the KV connector reports ahead of
-    admission as cached; a connector that reports none leaves the estimate as
-    without one."""
     from tests.v1.kv_connector.unit.utils import create_request
 
     scheduler = _create_async_pp_scheduler(

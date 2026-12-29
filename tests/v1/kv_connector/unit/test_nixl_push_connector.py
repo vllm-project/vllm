@@ -172,8 +172,8 @@ class TestPushScheduler:
             assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
 
     def test_lookahead_without_transfer_id_keeps_request_state(self):
-        """Ahead of admission, a D-side request without a transfer_id gets the
-        count admission would report, and keeps its params and heartbeat."""
+        """Admission turns this request into a local prefill; the lookahead
+        reports its count and leaves its params and heartbeat alone."""
         sched = make_nixl_push_scheduler()
         request = create_request(num_tokens=64, do_remote_prefill=True)
         assert request.kv_transfer_params is not None
