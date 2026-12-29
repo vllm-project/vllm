@@ -21,7 +21,12 @@ from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, Tokenizer
 from tests.quantization.utils import is_quant_method_supported
 from tests.utils import RemoteLaunchRenderServer
 from vllm import SamplingParams, envs
-from vllm.config import ModelConfig, MultiModalConfig
+from vllm.config import (
+    LoadConfig,
+    ModelConfig,
+    MultiModalConfig,
+    set_current_vllm_config,
+)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
@@ -30,6 +35,8 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptLinearMethod,
 )
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLDummyInputsBuilder,
     NanoNemotronVLImagePixelInputsDynamic,
@@ -38,6 +45,7 @@ from vllm.model_executor.models.nano_nemotron_vl import (
     NemotronH_Nano_VL_V2,
     _has_vision_final_layernorm,
 )
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalDataParser,
@@ -957,6 +965,7 @@ class _LanguageModel:
 
     def load_weights(self, weights):
         self.loaded_weights = list(weights)
+        return {name for name, _ in self.loaded_weights}
 
 
 class _MissingMultiModalModule:
@@ -978,20 +987,25 @@ class _VisionModel:
 
     def load_weights(self, weights):
         self.loaded_weights = list(weights)
+        return {name for name, _ in self.loaded_weights}
 
 
-def test_nano_nemotron_vl_skips_multimodal_weights_in_text_only_mode():
+@pytest.mark.core_model
+@pytest.mark.parametrize("text_only", [True, False], ids=["text_only", "later_pp_rank"])
+def test_nano_nemotron_vl_skips_absent_towers(text_only):
     model = _uninitialized_model()
     language_model = _LanguageModel()
-    object.__setattr__(model, "model_config", _ModelConfig())
+    config = _ModelConfig() if text_only else _ImageOnlyModelConfig()
+    tower = _MissingMultiModalModule() if text_only else StageMissingLayer("vision")
+    object.__setattr__(model, "model_config", config)
     object.__setattr__(model, "language_model", language_model)
     object.__setattr__(model, "mlp1", _AdapterModule())
-    object.__setattr__(model, "vision_model", _MissingMultiModalModule())
+    object.__setattr__(model, "vision_model", tower)
     object.__setattr__(model, "vision_final_layernorm", _MissingMultiModalModule())
     object.__setattr__(model, "sound_encoder", None)
 
     language_weight = torch.tensor(1.0)
-    model.load_weights(
+    loaded = model.load_weights(
         [
             ("language_model.layers.0.weight", language_weight),
             ("mlp1.0.weight", torch.empty(0)),
@@ -1002,9 +1016,11 @@ def test_nano_nemotron_vl_skips_multimodal_weights_in_text_only_mode():
         ]
     )
 
+    assert loaded == {"language_model.layers.0.weight"}
     assert language_model.loaded_weights == [("layers.0.weight", language_weight)]
 
 
+@pytest.mark.core_model
 def test_nano_nemotron_vl_loads_vision_weights_without_sound_encoder():
     model = _uninitialized_model()
     language_model = _LanguageModel()
@@ -1018,7 +1034,7 @@ def test_nano_nemotron_vl_loads_vision_weights_without_sound_encoder():
 
     language_weight = torch.tensor(1.0)
     vision_weight = torch.tensor([2.0, 3.0])
-    model.load_weights(
+    loaded = model.load_weights(
         [
             ("language_model.layers.0.weight", language_weight),
             ("vision_model.radio_model.encoder.weight", vision_weight),
@@ -1026,6 +1042,10 @@ def test_nano_nemotron_vl_loads_vision_weights_without_sound_encoder():
     )
 
     assert language_model.loaded_weights == [("layers.0.weight", language_weight)]
+    assert loaded == {
+        "language_model.layers.0.weight",
+        "vision_model.radio_model.encoder.weight",
+    }
     assert len(vision_model.loaded_weights) == 1
     name, loaded_weight = vision_model.loaded_weights[0]
     assert name == "radio_model.encoder.weight"
@@ -1066,6 +1086,20 @@ def _vision_norm_model(use_layernorm=True):
     model.ps_version = "v2"
     model.video_temporal_patch_size = 2
     return model
+
+
+@pytest.mark.core_model
+def test_nemotron_tracks_connector_weights_without_language_model():
+    model = _vision_norm_model()
+    model.language_model = StageMissingLayer("language_model")
+    model.mlp1 = nn.Linear(4, 4, bias=False)
+    weights = [
+        ("language_model.layers.0.weight", torch.empty(0)),
+        ("mlp1.weight", torch.ones(4, 4)),
+        ("vision_projector.vision_final_layernorm.weight", torch.ones(4)),
+    ]
+    loaded = model.load_weights(iter(weights))
+    assert loaded == {"mlp1.weight", "vision_final_layernorm.weight"}
 
 
 @pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
@@ -1173,19 +1207,7 @@ def test_checkpoint_names_map_to_vision_modules(exclude_modules):
     )
 
 
-@pytest.mark.core_model
-@pytest.mark.skipif(
-    not (
-        is_quant_method_supported("modelopt_mixed")
-        and is_quant_method_supported("modelopt")
-    ),
-    reason="ModelOpt mixed-precision FP8 is not supported on this platform.",
-)
-def test_quantized_vision_layers_load_from_checkpoint(
-    tmp_path, vllm_runner, enable_pickle
-):
-    """A MIXED_PRECISION recipe that names tower and projector layers loads
-    their FP8 checkpoint tensors and runs image generation end to end."""
+def _make_nemotron_checkpoint(tmp_path, *, quantized=False):
     recipe = {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
@@ -1238,7 +1260,7 @@ def test_quantized_vision_layers_load_from_checkpoint(
         projector_hidden_size=64,
         norm_mean=_NORM_MEAN,
         norm_std=_NORM_STD,
-        quantization_config=recipe,
+        quantization_config=recipe if quantized else None,
     ).save_pretrained(tmp_path)
     image_tokens = ["<img>", "<image>", "</img>"]
     vocab = {token: i for i, token in enumerate(["[UNK]", *image_tokens])}
@@ -1311,25 +1333,97 @@ def test_quantized_vision_layers_load_from_checkpoint(
     }
     expected_fp8: dict[str, torch.Tensor] = {}
     for name, shape in shapes.items():
+        if not quantized:
+            tensors[f"{name}.weight"] = rand(*shape)
+            continue
         q = torch.randint(-4, 5, shape, generator=gen).to(torch.float8_e4m3fn)
         tensors[f"{name}.weight"] = q
         tensors[f"{name}.weight_scale"] = torch.tensor(2.0**-7)
         tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
         expected_fp8[name] = q.float() * 2.0**-7
+    return tensors, expected_fp8
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    "extra_config", [{}, {"enable_weights_track": True}], ids=["default", "explicit"]
+)
+def test_nemotron_tracks_audio_projection_weights(tmp_path, dist_init, extra_config):
+    tensors, _ = _make_nemotron_checkpoint(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path), dtype="bfloat16", max_model_len=256, enforce_eager=True
+    ).create_engine_config()
+    config.model_config.hf_config.sound_config = PreTrainedConfig(
+        hidden_size=8,
+        num_hidden_layers=0,
+        subsampling_conv_channels=2,
+        projection_hidden_size=8,
+        projection_bias=False,
+        sampling_rate=16000,
+    )
+    with set_current_vllm_config(config):
+        model = initialize_model(config)
+        assert isinstance(model, NemotronH_Nano_VL_V2)
+        assert model.sound_encoder is not None
+        for name, param in model.sound_encoder.encoder.named_parameters():
+            tensors[f"sound_encoder.encoder.{name}"] = torch.ones_like(param)
+        for name, param in model.sound_encoder.projection.named_parameters():
+            tensors[f"sound_projection.{name}"] = torch.ones_like(param)
+
+        loader = DefaultModelLoader(LoadConfig(model_loader_extra_config=extra_config))
+        path = tmp_path / "model.safetensors"
+        save_file(tensors, path)
+        loader.load_weights(model, config.model_config)
+        expected = tensors.pop("sound_projection.linear2.weight")
+        assert torch.equal(model.sound_encoder.projection.linear2.weight, expected)
+
+        save_file(tensors, path)
+        with pytest.raises(
+            ValueError, match=r"\{'sound_encoder\.projection\.linear2\.weight'\}"
+        ):
+            loader.load_weights(model, config.model_config)
+
+
+@pytest.mark.core_model
+def test_nemotron_rejects_missing_adapter_weight(tmp_path, vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    tensors, _ = _make_nemotron_checkpoint(tmp_path)
+    del tensors["mlp1.0.weight"]
+    save_file(tensors, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match=r"mlp1\.0\.weight"):
+        vllm_runner(
+            str(tmp_path), dtype="bfloat16", max_model_len=256, enforce_eager=True
+        )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not (
+        is_quant_method_supported("modelopt_mixed")
+        and is_quant_method_supported("modelopt")
+    ),
+    reason="ModelOpt mixed-precision FP8 is not supported on this platform.",
+)
+def test_quantized_vision_layers_load_from_checkpoint(
+    tmp_path, vllm_runner, enable_pickle
+):
+    """A MIXED_PRECISION recipe that names tower and projector layers loads
+    their FP8 checkpoint tensors and runs image generation end to end."""
+    tensors, expected_fp8 = _make_nemotron_checkpoint(tmp_path, quantized=True)
     save_file(tensors, tmp_path / "model.safetensors")
 
     def check_model(loaded: nn.Module) -> None:
         model = cast(NemotronH_Nano_VL_V2, loaded)
         layer = model.vision_model.encoder.layer[0]
         for name, linear in zip(
-            shapes, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
+            expected_fp8, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
         ):
             assert isinstance(linear.quant_method, ModelOptLinearMethod)
             assert linear.weight.dtype == current_platform.fp8_dtype()
             # Compare dequantized values: backends may transpose the weight or
             # rescale it (FNUZ), but must keep weight * scale.
             weight = linear.weight.float() * linear.weight_scale
-            if weight.shape != shapes[name]:
+            if weight.shape != expected_fp8[name].shape:
                 weight = weight.t()
             assert torch.equal(weight.cpu(), expected_fp8[name])
         for linear in (
