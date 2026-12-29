@@ -326,8 +326,6 @@ in the following order.
 4. Model defaults, if loaded
 5. Task defaults
 
-See [Pooling models](../../models/pooling_models/README.md#chat-template-config) for pooling defaults.
-
 #### `add_generation_prompt`
 
 `add_generation_prompt` adds a generation prompt to start a new assistant message.
@@ -335,6 +333,7 @@ For example, a ChatML template can append `<|im_start|>assistant` followed by a 
 
 The default is `true` for generative models.
 When `continue_final_message=true`, the default changes to `false`.
+See [Pooling models](../../models/pooling_models/README.md#chat-template-config) for pooling defaults.
 
 The Responses API infers `continue_final_message` from the input and sets
 `add_generation_prompt` to its inverse.
