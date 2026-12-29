@@ -1251,15 +1251,17 @@ class Scheduler(SchedulerInterface):
                             ext_tokens -= ext_tokens % self.block_size
                             load_kv_async = load_kv_async and ext_tokens > 0
 
-                        if (
-                            partial_tail
-                            and ext_tokens > partial_tail
-                            and self.aux_output_connector is not None
-                        ):
-                            # Ask replay before trimming the local tail for the load.
+                        if partial_tail and ext_tokens <= partial_tail:
+                            # Remote does not exceed the full local hit: keep the
+                            # local sub-block tail and load nothing external.
+                            ext_tokens = 0
+                            load_kv_async = False
+
+                        if self.aux_output_connector is not None and ext_tokens > 0:
                             ext_tokens = self.aux_output_connector.cap_external_hit(
                                 request, block_aligned_local, ext_tokens
                             )
+                            load_kv_async &= ext_tokens > 0
 
                         if partial_tail and ext_tokens > partial_tail:
                             # Remote strictly exceeds the full local hit: drop the
@@ -1272,26 +1274,10 @@ class Scheduler(SchedulerInterface):
                                 )
                             )
                             num_new_local_computed_tokens = block_aligned_local
-                            num_external_computed_tokens = ext_tokens
                         elif partial_tail:
-                            # Remote does not exceed the full local hit: keep the
-                            # local sub-block tail and load nothing external.
-                            num_external_computed_tokens = 0
-                            # Nothing to load remotely -> not an async-load step;
-                            # clearing avoids the `load_kv_async` assert below.
+                            ext_tokens = 0
                             load_kv_async = False
-                        else:
-                            num_external_computed_tokens = ext_tokens
-
-                        if self.aux_output_connector is not None:
-                            num_external_computed_tokens = (
-                                self.aux_output_connector.cap_external_hit(
-                                    request,
-                                    num_new_local_computed_tokens,
-                                    num_external_computed_tokens,
-                                )
-                            )
-                            load_kv_async &= num_external_computed_tokens > 0
+                        num_external_computed_tokens = ext_tokens
 
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external tokens back the deeper local hit, so its
