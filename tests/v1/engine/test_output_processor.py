@@ -2084,6 +2084,42 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
         queue.get_nowait()
 
 
+def test_request_span_keeps_its_parent(monkeypatch: pytest.MonkeyPatch):
+    """The engine core ends requests by their ID alone, for example on a pause.
+    Their spans still belong to the trace of the caller."""
+    headers = {"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+    extract_context, span = MagicMock(), MagicMock()
+    module = "vllm.v1.engine.output_processor"
+    monkeypatch.setattr(f"{module}.extract_trace_context", extract_context)
+    monkeypatch.setattr(f"{module}.instrument_manual", span)
+    output_processor = OutputProcessor(
+        tokenizer=None, collect_stats=True, tracing_enabled=True
+    )
+    request = EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(detokenize=False),
+        pooling_params=None,
+        trace_headers=headers,
+    )
+    output_processor.add_request(request, None)
+
+    output_processor.process_outputs(
+        [EngineCoreOutput(request.request_id, [], finish_reason=FinishReason.ABORT)],
+        engine_core_timestamp=1.0,
+        iteration_stats=IterationStats(),
+    )
+
+    extract_context.assert_called_once_with(headers)
+    assert span.call_args.kwargs["context"] is extract_context.return_value
+
+
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))
 def test_sampling_masks_follow_output_kind(output_kind):
     state = RequestState.__new__(RequestState)

@@ -3044,7 +3044,6 @@ class Scheduler(SchedulerInterface):
                         ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,
-                        trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
@@ -3103,7 +3102,6 @@ class Scheduler(SchedulerInterface):
                         new_token_ids=[],
                         finish_reason=request.get_finished_reason(),
                         events=request.take_events(),
-                        trace_headers=request.trace_headers,
                         error=request_errors.get(request.request_id),
                     )
                 )
