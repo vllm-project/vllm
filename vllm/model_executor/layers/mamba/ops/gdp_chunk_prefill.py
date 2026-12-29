@@ -22,6 +22,7 @@ and state cache directly, avoiding expanded input tensors. Five stages compute:
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.index import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -164,13 +165,19 @@ def _solve_rows(
 
 
 @triton.jit
+def _masked_exp(x, mask):
+    # Mask before exponentiation to avoid overflow above the diagonal.
+    LOG2E: tl.constexpr = 1.4426950408889634
+    return tl.exp2(tl.where(mask, x * LOG2E, -float("inf")))
+
+
+@triton.jit
 def _gram(b_kb0, b_kb1, b_k0, b_k1, b_g_row, b_g_col, mask):
     """Masked Gram block: beta_i (k_i . k_j) exp(g_i - g_j)."""
     b_A = tl.zeros([16, 16], dtype=tl.float32)
     b_A += tl.dot(b_kb0, tl.trans(b_k0))
     b_A += tl.dot(b_kb1, tl.trans(b_k1))
-    b_A = b_A * tl.exp(b_g_row[:, None] - b_g_col[None, :])
-    return tl.where(mask, b_A, 0)
+    return b_A * _masked_exp(b_g_row[:, None] - b_g_col[None, :], mask)
 
 
 @triton.jit(do_not_specialize=["stride_b", "stride_a"])
@@ -401,7 +408,7 @@ def _gdp_wu_kernel(
             k + (row * G + i_g)[:, None] * K + o_k[None, :], mask=m_k, other=0.0
         )
         b_kb = (b_k * b_beta[:, None] * b_g[:, None]).to(b_k.dtype)
-        b_w = tl.dot(b_A, b_kb)
+        b_w = tl.dot(b_A, b_kb, allow_tf32=False)
         tl.store(
             w + (row * H + i_h)[:, None] * K + o_k[None, :],
             b_w.to(w.dtype.element_ty),
@@ -584,10 +591,8 @@ def _gdp_output_kernel(
     b_g = tl.load(gc + (bos + o_t) * H + i_h, mask=m_t, other=0.0)
     b_gq = tl.load(gc + (bos + o_q) * H + i_h, mask=m_q, other=0.0)
     b_o = b_o * tl.exp(b_gq)[:, None]
-    b_A = b_A * tl.exp(b_gq[:, None] - b_g[None, :])
-    b_A = tl.where(
-        (o_q[:, None] >= o_t[None, :]) & (m_q[:, None] & m_t[None, :]), b_A, 0
-    )
+    mask = (o_q[:, None] >= o_t[None, :]) & m_q[:, None] & m_t[None, :]
+    b_A = b_A * _masked_exp(b_gq[:, None] - b_g[None, :], mask)
 
     b_v = tl.load(
         v_new + ((bos + o_t) * H + i_h)[:, None] * V + o_v[None, :],
@@ -609,7 +614,7 @@ def gdp_chunk_prefill_supported(
         head_k_dim <= 64
         and head_v_dim <= 32
         and num_householder >= 1
-        and torch.version.hip is None
+        and current_platform.is_cuda()
     )
 
 

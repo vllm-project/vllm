@@ -6,6 +6,7 @@
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
 @triton.jit
@@ -24,6 +25,7 @@ def fused_recurrent_gated_delta_product_kernel(
     stride_o_tok: tl.constexpr,
     stride_state_slot: tl.constexpr,
     stride_indices_seq: tl.constexpr,
+    NULL_BLOCK: tl.constexpr,
     M: tl.constexpr,  # Householder sub-steps per real token
     H: tl.constexpr,  # key/query groups
     HV: tl.constexpr,  # value heads
@@ -49,7 +51,7 @@ def fused_recurrent_gated_delta_product_kernel(
 
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
 
-    if state_idx <= 0:
+    if (state_idx < 0) | (state_idx == NULL_BLOCK):
         # NULL slot: the kernel skips this sequence; keep its output rows defined.
         zero = tl.zeros([BV], dtype=tl.float32).to(o.dtype.element_ty)
         p_o = o + tok * stride_o_tok + i_hv * V + o_v
@@ -152,6 +154,7 @@ def fused_recurrent_gated_delta_product(
         stride_o_tok=out.stride(0),
         stride_state_slot=ssm_state.stride(0),
         stride_indices_seq=stride_seq,
+        NULL_BLOCK=NULL_BLOCK_ID,
         M=M,
         H=H,
         HV=HV,
