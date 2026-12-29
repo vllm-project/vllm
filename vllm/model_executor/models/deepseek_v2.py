@@ -33,15 +33,21 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm._custom_ops as ops
-import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
@@ -65,7 +71,6 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    DCPGroupColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -729,6 +734,7 @@ class Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
+        self.k_cache.parallel_group = ParallelGroup.INDEXER
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
         from vllm.v1.attention.backends.mla.indexer import get_max_prefill_buffer_size
@@ -1003,36 +1009,27 @@ class DeepseekV2MLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
-        # The env var predates the config field and still wins if set explicitly.
-        qrep_requested = (
-            envs.VLLM_DCP_Q_REPLICATE
-            if envs.is_set("VLLM_DCP_Q_REPLICATE")
-            else bool(vllm_config.parallel_config.dcp_q_replicate)
-        )
-        qrep_enabled = (
-            qrep_requested
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
-        )
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
-        )
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
         if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = q_proj_cls(
+            self.q_b_proj = ColumnParallelLinear(
                 self.q_lora_rank,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_b_proj",
+                tp_rank=q_group.rank_in_group,
+                tp_size=q_group.world_size,
             )
         else:
-            self.q_proj = q_proj_cls(
+            self.q_proj = ColumnParallelLinear(
                 proj_input_size,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_proj",
+                tp_rank=q_group.rank_in_group,
+                tp_size=q_group.world_size,
             )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
@@ -1647,6 +1644,7 @@ class DeepseekV2Model(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 is_expert_weight = False
@@ -1731,10 +1729,7 @@ class DeepseekV2Model(nn.Module):
                             return_success=True,
                         )
                         if success:
-                            if not is_fusion_moe_shared_experts_layer:
-                                name = name_mapped
-                            else:
-                                loaded_params.add(name_mapped)
+                            loaded_params.add(name_mapped)
                             break
                     else:
                         if is_expert_weight:
@@ -1761,8 +1756,7 @@ class DeepseekV2Model(nn.Module):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
-            if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
+                        loaded_params.add(name)
 
         return loaded_params
 
@@ -1898,10 +1892,6 @@ class DeepseekV2ForCausalLM(
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

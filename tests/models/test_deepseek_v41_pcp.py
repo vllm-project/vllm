@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41 import attention as attention_module
 from vllm.models.deepseek_v41.amd import model as amd_model_module
@@ -105,21 +106,27 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
             assert response.usage.completion_tokens == 8
 
 
-@pytest.mark.parametrize("pcp_size", [1, 2])
-def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
+@pytest.mark.parametrize(
+    "pcp_size,pcp_partitioned", [(1, False), (2, False), (2, True)]
+)
+def test_replay_kv_publishes_all_pcp_owners(pcp_size, pcp_partitioned, monkeypatch):
     """The KV-only source publishes the same rank-major payload as attention."""
+    effective_pcp = pcp_size if pcp_partitioned else 1
     kv, latent = torch.arange(6).view(2, 3).float(), torch.ones(2, 3)
     positions = torch.tensor([10, 11])
-    cache_kv = torch.cat([kv + 10 * rank for rank in range(pcp_size)])
-    cache_latent = torch.cat([latent + rank for rank in range(pcp_size)])
-    cache_positions = torch.cat([positions + 10 * rank for rank in range(pcp_size)])
-    slots = torch.arange(2 * pcp_size)
+    cache_kv = torch.cat([kv + 10 * rank for rank in range(effective_pcp)])
+    cache_latent = torch.cat([latent + rank for rank in range(effective_pcp)])
+    cache_positions = torch.cat(
+        [positions + 10 * rank for rank in range(effective_pcp)]
+    )
+    slots = torch.arange(2 * effective_pcp)
     slots[1] = -1  # APC replay rows must keep their PAD slots.
     metadata = SimpleNamespace(
         slot_mapping=slots[:2],
-        cache_slot_mapping=slots,
-        cache_positions=cache_positions,
+        cache_slot_mapping=slots if pcp_partitioned else None,
+        cache_positions=cache_positions if pcp_partitioned else None,
         block_size=64,
+        pcp_partitioned=pcp_partitioned,
     )
     gather = Mock(side_effect=[cache_kv, cache_latent])
     monkeypatch.setattr(
@@ -157,7 +164,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     for publish in (compressor.insert_cache, indexer._produce_k):
         torch.testing.assert_close(publish.call_args.args[0], cache_latent)
         torch.testing.assert_close(publish.call_args.args[1], cache_positions)
-    assert gather.call_count == (2 if pcp_size > 1 else 0)
+    assert gather.call_count == (2 if pcp_partitioned else 0)
 
 
 @pytest.mark.parametrize("model_module", [model_module, amd_model_module])
@@ -191,7 +198,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
     )
     embed = Mock(side_effect=lambda ids: ids[:, None].float())
     run_layers = Mock(
-        side_effect=lambda layer_ids, hidden, *args: (
+        side_effect=lambda layer_ids, hidden, *args, **kwargs: (
             (hidden, None, None, None, hidden, [], None, False)
             if is_amd
             else (hidden, None, None, None, hidden)
@@ -298,6 +305,87 @@ def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive
     )
     with pytest.raises(NotImplementedError, match="fixed-length DSpark"):
         model_module.DeepseekV4Model(vllm_config=config)
+
+
+@pytest.mark.parametrize(
+    "overrides,pp_size,is_cuda,error",
+    [
+        ({}, 1, True, None),
+        ({"kv_connector": "NixlConnector"}, 1, True, None),
+        (
+            {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"transfer_mode": "push"},
+            },
+            1,
+            True,
+            "NIXL pull connector",
+        ),
+        ({"kv_connector": "NixlPushConnector"}, 1, True, "NIXL pull connector"),
+        (
+            {"kv_connector_module_path": "custom_connector"},
+            1,
+            True,
+            "built-in connector",
+        ),
+        ({"kv_buffer_device": "cpu"}, 1, True, "kv_buffer_device"),
+        ({}, 2, True, "PP=1"),
+        ({}, 1, False, "requires CUDA"),
+    ],
+)
+def test_pcp_nixl_pull_config(
+    default_vllm_config, monkeypatch, overrides, pp_size, is_cuda, error
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.data_parallel_size = 2
+    config.scheduler_config.async_scheduling = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_producer",
+        **(
+            {"kv_connector": "NixlPullConnector", "kv_buffer_device": "cuda"}
+            | overrides
+        ),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if error is None:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match=error):
+            model_module._validate_pcp_kv_transfer(config)
+
+
+@pytest.mark.parametrize(
+    "extra,overrides,is_cuda,accepted",
+    [
+        ({}, {}, True, True),
+        ({"transfer_mode": "layerwise"}, {}, True, True),
+        ({}, {}, False, False),
+        ({}, {"kv_buffer_device": "cpu"}, True, False),
+        ({}, {"kv_connector_module_path": "custom_connector"}, True, False),
+    ],
+    ids=["default", "layerwise", "non-cuda", "cpu-buffer", "custom-connector"],
+)
+def test_pcp_mooncake_config(
+    default_vllm_config, monkeypatch, extra, overrides, is_cuda, accepted
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+        **({"kv_buffer_device": "cuda"} | overrides),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if accepted:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match="requires CUDA"):
+            model_module._validate_pcp_kv_transfer(config)
 
 
 def _rocm_pcp_config():

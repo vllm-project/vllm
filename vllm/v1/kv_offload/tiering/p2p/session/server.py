@@ -44,11 +44,7 @@ _CANCEL_DRAIN_TIMEOUT_S = 10.0
 # attempt calls into NIXL on the scheduler thread, so an unconfirmed
 # cancellation is retried at this rate instead of on every poll tick.
 _CANCEL_RETRY_INTERVAL_S = 0.1
-# Cap on time the server holds a HIT_PENDING / RETRY key from an inbound
-# LookupMsg before falling back to MISS. Long enough that an in-flight
-# primary write or a just-started promotion typically completes; short
-# enough that the consumer doesn't sit idle on a stuck producer.
-_LOOKUP_PENDING_TIMEOUT_S = 5.0
+_PENDING_SERVE_TIMEOUT_S = 5.0
 
 
 class StoreResult(NamedTuple):
@@ -76,6 +72,15 @@ class _MatchResult(NamedTuple):
 
 
 @dataclass(slots=True)
+class _PendingFetch:
+    keys: Sequence[OffloadKey]
+    block_indexes: Sequence[int]
+    deadline: float
+    ctx: ReqContext | None = None
+    pending: list[OffloadKey] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class _OutboundRequestState:
     """Server-role state for a single fetch round of a peer request.
 
@@ -84,10 +89,7 @@ class _OutboundRequestState:
     terminals touch only their own round.
     """
 
-    # Supply came from inbound lookup pins (symmetric): no late
-    # submit_store can arrive, so unmatched fetch demand fails fast. PD
-    # rounds park demand for stores instead.
-    lookup_supplied: bool = False
+    lookup_hits: set[OffloadKey] | None = None
     demand_received: bool = False
     available: dict[OffloadKey, tuple[int, int]] = field(
         default_factory=dict
@@ -113,7 +115,7 @@ class _OutboundRequestState:
 
     def add_stored_blocks(
         self,
-        keys: Sequence[OffloadKey],
+        keys: Iterable[OffloadKey],
         block_ids: Sequence[int],
         job_id: int,
     ) -> _MatchResult:
@@ -143,9 +145,6 @@ class _OutboundRequestState:
         block_indexes: Sequence[int],
     ) -> _MatchResult:
         """Register the peer's fetch demand. Returns matched pairs."""
-        self.demand_received = True
-        self.remaining = len(keys)
-
         local_idxs: list[int] = []
         remote_idxs: list[int] = []
         job_ids: set[int] = set()
@@ -198,7 +197,6 @@ class _ActiveLookup:
     lookup_id: int
     kv_request_id: str
     ctx: ReqContext
-    # Wire round these probes belong to; pins park under it.
     round_seq: int = 0
     # Keys from the inbound LookupMsg, preserved in wire order so
     # the aggregated response goes back in the same order.
@@ -207,7 +205,7 @@ class _ActiveLookup:
     # here once definitively resolved; still-pending keys are only
     # in ``pending``.
     resolved: dict[OffloadKey, bool] = field(default_factory=dict)
-    # Keys still awaiting resolution (HIT_PENDING / RETRY from
+    # Keys still awaiting resolution (RETRY from
     # ``parent.lookup``); re-polled by ``_resolve_pending_lookups``.
     pending: set[OffloadKey] = field(default_factory=set)
     # Absolute deadline (``time.monotonic``). Once reached, remaining
@@ -221,7 +219,7 @@ class _PendingLookup(NamedTuple):
 
     Enqueued by `on_lookup` during dispatch and drained by the next
     `serve_external_requests`. The deadline for any resulting
-    HIT_PENDING / RETRY key is measured from `enqueued_at`.
+    RETRY key is measured from `enqueued_at`.
     """
 
     keys: list[OffloadKey]
@@ -246,7 +244,7 @@ class _ServerRequestState:
     outbound: dict[int, _OutboundRequestState] = field(default_factory=dict)
     # Raw inbound LookupMsgs not yet processed against the ParentManager.
     pending_lookups: list[_PendingLookup] = field(default_factory=list)
-    # Per-LookupMsg state parked with HIT_PENDING / RETRY keys, keyed by
+    # Per-LookupMsg state parked with RETRY keys, keyed by
     # the (globally unique) lookup_id and re-polled each serve.
     lookups: dict[int, _ActiveLookup] = field(default_factory=dict)
     # Transfer ids in ``ServerRole._inflight`` for this id. Kept in sync
@@ -298,6 +296,7 @@ class ServerRole:
         # Keys a peer demanded and when, until report_demand().
         self._demands: list[tuple[list[OffloadKey], float]] = []
         self._lookup_id_counter: int = 0
+        self._pending_fetches: dict[tuple[str, int], _PendingFetch] = {}
         # Parked aborts awaiting drain, keyed by (kv_request_id, round)
         # with the abort start time.
         self._pending_aborts: dict[tuple[str, int], float] = {}
@@ -345,26 +344,16 @@ class ServerRole:
         keys: Sequence[OffloadKey],
         block_ids: Sequence[int],
         job_id: JobId,
-        round_seq: int = 0,
-        *,
-        from_lookup: bool = False,
     ) -> None:
-        """New blocks stored locally — match within their fetch round.
-
-        Lookup pins carry the round they were probed under; PD
-        submit_store batches share PD's single round 0.
-        """
-        self._store_jobs[job_id] = time.monotonic()
+        round_seq = 0
         st = self._get_or_create_request(kv_request_id)
         rnd = st.outbound.get(round_seq)
         if rnd is None:
             rnd = st.outbound[round_seq] = _OutboundRequestState()
-        if rnd.cancelled:
-            self._store_jobs.pop(job_id)
+        if rnd.cancelled or rnd.lookup_hits is not None:
             self._pending_store_results.append(StoreResult(job_id, success=False))
             return
-        if from_lookup:
-            rnd.lookup_supplied = True
+        self._store_jobs[job_id] = time.monotonic()
         result = rnd.add_stored_blocks(keys, block_ids, job_id)
         if result.keys:
             self._demands.append((result.keys, time.monotonic()))
@@ -400,10 +389,25 @@ class ServerRole:
             raise ValueError(
                 f"duplicate fetch for kv_request_id={kv_request_id} round={round_seq}"
             )
+        if keys and len(set(keys)) != len(keys):
+            raise ValueError(
+                f"duplicate keys for kv_request_id={kv_request_id} round={round_seq}"
+            )
         st = self._get_or_create_request(kv_request_id)
         req = st.outbound.get(round_seq)
         if req is None:
             req = st.outbound[round_seq] = _OutboundRequestState()
+        req.demand_received = True
+        req.remaining = len(keys)
+        if keys and req.lookup_hits is not None:
+            if req.finishing or not req.lookup_hits.issuperset(keys):
+                self._finalize_outbound(kv_request_id, round_seq, success=False)
+                return
+            req.lookup_hits.clear()
+            self._pending_fetches[kv_request_id, round_seq] = _PendingFetch(
+                keys, block_indexes, time.monotonic() + _PENDING_SERVE_TIMEOUT_S
+            )
+            return
         result = req.add_fetch_demand(keys, block_indexes)
         if result.keys:
             self._demands.append((result.keys, time.monotonic()))
@@ -413,23 +417,6 @@ class ServerRole:
             self._finish_inbound_lookups(kv_request_id)
             for key in list(st.outbound):
                 self._finalize_outbound(kv_request_id, key, send_done=False)
-            return
-        if req.lookup_supplied and req.demanded:
-            # A symmetric round's supply always precedes its fetch, so
-            # unmatched demand is unservable — fail now, not at the load
-            # timeout. PD rounds keep parking demand for stores that
-            # arrive later.
-            logger.warning(
-                "P2PSession %s: fetch kv_request_id=%s round=%s demanded %d "
-                "blocks but %d have no pinned supply; failing fetch "
-                "immediately",
-                self._peer_id,
-                kv_request_id,
-                round_seq,
-                len(keys),
-                len(req.demanded),
-            )
-            self._finalize_outbound(kv_request_id, round_seq, success=False)
             return
         if result.local_idxs:
             # _submit_transfer owns the round from here: on a failed
@@ -499,7 +486,7 @@ class ServerRole:
 
         Called once per scheduler step with a `parent` handle valid
         only for this call. Drains newly-enqueued LookupMsgs, re-polls
-        any parked HIT_PENDING / RETRY keys, and releases the
+        any parked RETRY keys, and releases the
         bookkeeping for lookups closed since the last serve.
         """
         for kv_request_id in list(self._serve_pending):
@@ -520,6 +507,15 @@ class ServerRole:
                 self._serve_pending.discard(kv_request_id)
                 self._maybe_prune(kv_request_id)
 
+        if self._pending_fetches:
+            for (kv_request_id, round_seq), fetch in list(
+                self._pending_fetches.items()
+            ):
+                was_idle = not self._inflight
+                self._claim_fetch(kv_request_id, round_seq, fetch, parent)
+                if was_idle and self._inflight:
+                    self._poll_transfers(self._pending_store_results)
+
         if self._finished_lookup_ctxs:
             for ctx in self._finished_lookup_ctxs:
                 parent.on_request_finished(ctx)
@@ -535,37 +531,62 @@ class ServerRole:
         lookup: _ActiveLookup,
         keys: Iterable[OffloadKey],
         parent: ParentManager,
-    ) -> list[OffloadKey]:
-        """Poll `keys` against the tiering manager and pin any HITs.
-
-        For each key not already definitively resolved, query
-        `parent.lookup` and record the outcome on `lookup`: HIT / MISS
-        land in `resolved` and clear `pending`; HIT_PENDING / RETRY park
-        in `pending` for a later serve. Newly-HIT keys are pinned in one
-        batch via `_pin_and_register_hits` and also returned (for
-        caller logging).
-
-        Shared by the first-sighting pass (`_process_inbound_lookup`)
-        and the re-poll pass (`_resolve_pending_lookups`); callers pass
-        a de-duplicated `keys` collection.
-        """
-        new_hits: list[OffloadKey] = []
-        for h in keys:
-            if h in lookup.resolved:
+    ) -> None:
+        keys = list(keys)
+        if not keys:
+            return
+        results = parent.lookup(keys, lookup.ctx)
+        assert len(results) == len(keys), "lookup must answer every key"
+        for key, result in zip(keys, results):
+            if result is LookupResult.RETRY:
+                lookup.pending.add(key)
                 continue
-            result = parent.lookup(h, lookup.ctx)
-            if result is LookupResult.HIT:
-                new_hits.append(h)
-                lookup.resolved[h] = True
-                lookup.pending.discard(h)
-            elif result is LookupResult.MISS:
-                lookup.resolved[h] = False
-                lookup.pending.discard(h)
-            else:
-                lookup.pending.add(h)
-        if new_hits:
-            self._pin_and_register_hits(lookup, new_hits, parent)
-        return new_hits
+            lookup.pending.discard(key)
+            lookup.resolved[key] = result is not LookupResult.MISS
+
+    def _claim_fetch(
+        self,
+        kv_request_id: str,
+        round_seq: int,
+        fetch: _PendingFetch,
+        parent: ParentManager,
+    ) -> None:
+        rnd = self._requests[kv_request_id].outbound[round_seq]
+        if time.monotonic() >= fetch.deadline:
+            self._finalize_outbound(kv_request_id, round_seq, success=False)
+            return
+        if fetch.ctx is None:
+            self._lookup_id_counter += 1
+            fetch.ctx = ReqContext(
+                req_id=f"p2p:{self._peer_id}:{kv_request_id}:fetch{self._lookup_id_counter}"
+            )
+            parent.on_new_request(fetch.ctx)
+            keys = fetch.keys
+        else:
+            keys = [
+                key for key in fetch.pending if not parent.is_landing(key, fetch.ctx)
+            ]
+            if not keys:
+                return
+        claim = parent.claim_hits(keys, fetch.ctx)
+        job = claim.job
+        if job is not None:
+            self._store_jobs[job.job_id] = time.monotonic()
+            rnd.add_stored_blocks(job.keys, job.chunk_ids.tolist(), job.job_id)
+        if claim.missing_keys or claim.rejected_keys:
+            self._finalize_outbound(kv_request_id, round_seq, success=False)
+            return
+        if len(rnd.available) < len(fetch.keys):
+            if not fetch.pending:
+                fetch.pending = claim.pending_keys
+            elif job is not None:
+                fetch.pending = [k for k in fetch.pending if k not in rnd.available]
+            return
+        del self._pending_fetches[kv_request_id, round_seq]
+        parent.on_request_finished(fetch.ctx)
+        result = rnd.add_fetch_demand(fetch.keys, fetch.block_indexes)
+        self._demands.append((result.keys, time.monotonic()))
+        self._submit_transfer(kv_request_id, result, rnd, round_seq)
 
     def _process_inbound_lookup(
         self,
@@ -576,13 +597,6 @@ class ServerRole:
         parent: ParentManager,
     ) -> None:
         """Resolve one enqueued LookupMsg against `parent`.
-
-        For each key, query the tiering manager via `parent.lookup`
-        and pin any HITs immediately via `parent.create_store_job`
-        (plumbed into the existing `add_stored_blocks` matching path so
-        the eventual FetchMsg finds them). HIT_PENDING / RETRY keys park
-        in `_ActiveLookup` for re-polling by
-        `_resolve_pending_lookups`.
 
         The outbound `LookupRespMsg` is deferred until every key has
         settled to HIT or MISS (or the batch-level `deadline` fires,
@@ -599,7 +613,7 @@ class ServerRole:
             ctx=ctx,
             round_seq=round_seq,
             keys=list(keys),
-            deadline=enqueued_at + _LOOKUP_PENDING_TIMEOUT_S,
+            deadline=enqueued_at + _PENDING_SERVE_TIMEOUT_S,
         )
 
         # Open per-request bookkeeping for this synthetic ctx before the
@@ -609,17 +623,7 @@ class ServerRole:
 
         # dict.fromkeys de-duplicates keys within the LookupMsg while
         # preserving wire order — each unique key is polled once.
-        hit_keys = self._poll_lookup_keys(lookup, dict.fromkeys(lookup.keys), parent)
-
-        logger.debug(
-            "P2P LOOKUP server %s: RESOLVED kv_request_id=%s hits=%d misses=%d "
-            "pending=%d",
-            self._peer_id,
-            kv_request_id,
-            len(hit_keys),
-            sum(1 for v in lookup.resolved.values() if not v),
-            len(lookup.pending),
-        )
+        self._poll_lookup_keys(lookup, dict.fromkeys(lookup.keys), parent)
 
         if lookup.pending:
             self._get_or_create_request(kv_request_id).lookups[lookup_id] = lookup
@@ -627,33 +631,6 @@ class ServerRole:
             # Every key resolved on first sight — emit the aggregated
             # response now and close the synthetic request.
             self._finalize_lookup(lookup, parent)
-
-    def _pin_and_register_hits(
-        self,
-        lookup: _ActiveLookup,
-        keys: list[OffloadKey],
-        parent: ParentManager,
-    ) -> None:
-        """Pin primary slots for HIT keys and park them as the lookup's
-        round supply via `add_stored_blocks`.
-
-        Caller has already confirmed every key is HIT, so the JobMetadata
-        returned by `parent.create_store_job` carries parallel
-        `keys`/`block_ids` of length `len(keys)`. Nothing can evict
-        between that confirmation and the pin because the whole
-        `serve_external_requests` call runs inside one hold of the tiering
-        manager's lock -- which is why that call must never release it
-        partway through.
-        """
-        meta = parent.create_store_job(keys, lookup.ctx)
-        self.add_stored_blocks(
-            lookup.kv_request_id,
-            list(meta.keys),
-            meta.chunk_ids.tolist(),
-            meta.job_id,
-            round_seq=lookup.round_seq,
-            from_lookup=True,
-        )
 
     def _resolve_pending_lookups(
         self, kv_request_id: str, parent: ParentManager
@@ -664,10 +641,7 @@ class ServerRole:
         re-calls `parent.lookup` per still-pending key, moving HIT/MISS
         results into `resolved`. If `deadline` has passed, remaining
         `pending` keys are force-resolved to MISS so the consumer
-        can fall back instead of waiting on a stuck producer. Newly-HIT
-        keys are pinned via `parent.create_store_job` in one call per
-        affected lookup. Lookups whose `pending` empties out get their
-        aggregated LookupRespMsg sent by `_finalize_lookup`.
+        can fall back instead of waiting on a stuck producer.
         """
         st = self._requests.get(kv_request_id)
         if st is None or not st.lookups:
@@ -700,6 +674,17 @@ class ServerRole:
         if lookup.keys:
             hits = [lookup.resolved[h] for h in lookup.keys]
             n_hit = sum(1 for v in hits if v)
+            if n_hit:
+                st = self._requests[lookup.kv_request_id]
+                rnd = st.outbound.get(lookup.round_seq)
+                if rnd is None:
+                    rnd = st.outbound[lookup.round_seq] = _OutboundRequestState(
+                        lookup_hits=set()
+                    )
+                if rnd.lookup_hits is not None and not rnd.demand_received:
+                    rnd.lookup_hits.update(
+                        k for k, hit in lookup.resolved.items() if hit
+                    )
             logger.debug(
                 "P2P LOOKUP server %s: SEND LookupRespMsg kv_request_id=%s "
                 "keys=%d hits=%d misses=%d",
@@ -722,13 +707,7 @@ class ServerRole:
     def _finish_inbound_lookups(self, kv_request_id: str) -> None:
         """Close the server-side lookup phase for `kv_request_id`.
 
-        Pops every parked `_ActiveLookup` for this id (so
-        `_resolve_pending_lookups` cannot promote a HIT_PENDING /
-        RETRY key into a fresh `parent.create_store_job` after this
-        point) and queues each `lookup.ctx` for
-        `parent.on_request_finished` (fired by the next
-        `serve_external_requests`, since no parent handle is available
-        during dispatch) so the TieringManager can release per-lookup
+        Queues each lookup context for release of per-request
         bookkeeping. Any still-unprocessed raw LookupMsg for this id is
         dropped — it never got `on_new_request`, so nothing is owed.
         The aggregated LookupRespMsg is skipped — the client already
@@ -795,13 +774,15 @@ class ServerRole:
             if st is None:
                 continue
             for round_key, rnd in list(st.outbound.items()):
-                if not rnd.lookup_supplied:
+                if rnd.lookup_hits is None:
                     reaped_pd_ids.add(kv_request_id)
+                else:
+                    rnd.lookup_hits.clear()
                 rnd.available.clear()
                 rnd.finishing = True
                 self._pending_store_results.extend(self._fail_unwritten_round_jobs(rnd))
                 if not rnd.inflight and (
-                    rnd.demand_received or not rnd.lookup_supplied
+                    rnd.demand_received or rnd.lookup_hits is None
                 ):
                     self._finalize_cancelled(kv_request_id, round_key)
         results = self._pending_store_results
@@ -809,14 +790,15 @@ class ServerRole:
         return StoreDrainResult(results, reaped_pd_ids)
 
     def collect_results(self) -> list[StoreResult]:
-        """Drain timeouts, deferred results, and transport completions.
-
-        Inbound LookupMsg resolution (including re-polling HIT_PENDING /
-        RETRY keys) is NOT done here — it runs in
-        `serve_external_requests` where the ParentManager is available.
-        """
+        """Drain timeouts, deferred results, and transport completions."""
         results: list[StoreResult] = self._timeout_pending_store_jobs()
+        self._poll_transfers(results)
+        if self._pending_store_results:
+            results.extend(self._pending_store_results)
+            self._pending_store_results.clear()
+        return results
 
+    def _poll_transfers(self, results: list[StoreResult]) -> None:
         # Scope the poll to this peer: the transport is shared across all peer
         # sessions of the engine, and poll() drains completed handles. An
         # unscoped poll here would consume sibling sessions' completions and
@@ -897,13 +879,6 @@ class ServerRole:
         if self.peer_fault is None:
             self._check_stalled_transfers()
 
-        # Finalizing transfers can queue results for supplied but unfetched blocks.
-        if self._pending_store_results:
-            results.extend(self._pending_store_results)
-            self._pending_store_results.clear()
-
-        return results
-
     def collect_idle_timeouts(self) -> list[StoreResult]:
         """Run only the store-job timeout sweep.
 
@@ -939,6 +914,7 @@ class ServerRole:
             retained = {tid: frozenset(self._inflight[tid].job_ids) for tid in still}
         held = set().union(*retained.values())
         failed_stores = [jid for jid in self._store_jobs if jid not in held]
+        failed_stores.extend(result.job_id for result in self._pending_store_results)
         self._store_jobs.clear()
         self._inflight.clear()
         self._pending_store_results.clear()
@@ -949,6 +925,10 @@ class ServerRole:
         failed_serves = [
             lu.ctx for st in self._requests.values() for lu in st.lookups.values()
         ]
+        failed_serves.extend(
+            f.ctx for f in self._pending_fetches.values() if f.ctx is not None
+        )
+        self._pending_fetches.clear()
         failed_serves.extend(self._finished_lookup_ctxs)
         self._requests.clear()
         self._serve_pending.clear()
@@ -956,6 +936,14 @@ class ServerRole:
         self._slow_aborts.clear()
         self._finished_lookup_ctxs.clear()
         return failed_stores, failed_serves, retained
+
+    @property
+    def has_pending_fetches(self) -> bool:
+        return bool(self._pending_fetches)
+
+    @property
+    def has_pending_results(self) -> bool:
+        return bool(self._pending_store_results)
 
     @property
     def has_inflight_transfers(self) -> bool:
@@ -1085,6 +1073,9 @@ class ServerRole:
         req = st.outbound[round_key]
         if req.cancelled and req.inflight:
             return
+        fetch = self._pending_fetches.pop((kv_request_id, round_key), None)
+        if fetch is not None and fetch.ctx is not None:
+            self._finished_lookup_ctxs.append(fetch.ctx)
         del st.outbound[round_key]
         if req.cancelled:
             success = False
@@ -1364,8 +1355,7 @@ class ServerRole:
             results.append(StoreResult(job_id=jid, success=False))
             logger.warning("P2PSession %s: store job %d timed out", self._peer_id, jid)
         # A failed store job's primary slots are unpinned by the engine, so its
-        # blocks must no longer be offered to a fetch. A symmetric round then
-        # fails fast in on_fetch instead of reading a slot that may be reused.
+        # blocks must no longer be offered to a fetch.
         expired = set(timed_out)
         for st in self._requests.values():
             for rnd in st.outbound.values():

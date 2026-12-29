@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from dataclasses import replace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    set_mtp_config,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -266,9 +268,8 @@ def test_basic_lifecycle():
     BLOCK_SIZE = vllm_config.cache_config.block_size
     NUM_EXTERNAL_FULL_BLOCKS = 2
     NUM_TOKENS = int(BLOCK_SIZE * (NUM_EXTERNAL_FULL_BLOCKS + 0.5))
-    START_FREE_BLOCK_QUEUE_SIZE = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    manager = scheduler.kv_cache_manager
+    initial_free = manager.get_num_free_blocks()
 
     request = create_request(
         request_id=1,
@@ -300,14 +301,11 @@ def test_basic_lifecycle():
     assert request.num_computed_tokens == NUM_TOKENS
 
     # ... but should have (uncached) blocks allocated to it.
-    block_pool = scheduler.kv_cache_manager.block_pool
-    assert block_pool.free_block_queue.num_free_blocks < START_FREE_BLOCK_QUEUE_SIZE
-    assert len(block_pool.cached_block_hash_to_block) == 0
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
-    for block in blocks:
-        assert block.block_hash is None
+    assert manager.get_num_free_blocks() == initial_free - NUM_EXTERNAL_FULL_BLOCKS - 1
+    assert not any(manager.has_cached_block(h, 0) for h in request.block_hashes)
+    blocks = manager.get_blocks(request_id)
+    assert blocks.get_block_ids()[0]
+    assert blocks.get_num_hashed_blocks_per_group() == (0,)
 
     # (1b): forward()
     model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
@@ -344,15 +342,11 @@ def test_basic_lifecycle():
     assert len(scheduler.running) == 1
     assert _kv_fetch_stages(scheduler) == (0, 0, 0)
 
-    # Confirm the block are actually allocated.
-    num_hashed_blocks = 0
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
-    for block in blocks:
-        assert block.ref_cnt == 1
-        num_hashed_blocks += 1 if block.block_hash is not None else 0
-    assert num_hashed_blocks == NUM_EXTERNAL_FULL_BLOCKS
+    blocks = manager.get_blocks(request_id)
+    assert blocks.get_num_hashed_blocks_per_group() == (NUM_EXTERNAL_FULL_BLOCKS,)
+    assert all(
+        manager.get_block_ref_count(bid) == 1 for bid in blocks.get_block_ids()[0]
+    )
 
     # Confirm the rest of the prompt is scheduled in this step.
     scheduled_req = scheduler_output.scheduled_new_reqs[0]
@@ -572,24 +566,14 @@ def test_no_spurious_prefix_caching():
     assert len(scheduler.running) == 1
     assert _num_waiting_requests(scheduler) == 1
 
-    local_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_local.request_id]
-    remote_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_remote.request_id]
-
-    # Local should have cached blocks (but not all due to preallocate).
-    num_hashed_blocks = 0
-    for block in local_blocks:
-        assert block.ref_cnt == 1
-        num_hashed_blocks += 1 if block.block_hash is not None else 0
-    assert num_hashed_blocks > 0
-
-    # Remote blocks should not be cached.
-    for block in remote_blocks:
-        assert block.ref_cnt == 1
-        assert block.block_hash is None
+    manager = scheduler.kv_cache_manager
+    local = manager.get_blocks(request_local.request_id)
+    remote = manager.get_blocks(request_remote.request_id)
+    assert local.get_num_hashed_blocks_per_group()[0] > 0
+    assert remote.get_num_hashed_blocks_per_group() == (0,)
+    for blocks in (local, remote):
+        ids = blocks.get_block_ids()[0]
+        assert ids and all(manager.get_block_ref_count(bid) == 1 for bid in ids)
 
 
 def test_full_block_prompt():
@@ -615,11 +599,7 @@ def test_full_block_prompt():
     # STEP (1): Initialize a recv.
     scheduler_output = scheduler.schedule()
     # All blocks should be allocated.
-    num_blocks = len(
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ]
-    )
+    num_blocks = len(scheduler.kv_cache_manager.get_block_ids(request_id)[0])
     assert num_blocks == NUM_EXTERNAL_FULL_BLOCKS
     model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
     scheduler.update_from_output(scheduler_output, model_runner_output)
@@ -639,11 +619,7 @@ def test_full_block_prompt():
 
     # We need to recompute the final token of the prompt to generate
     # the first new token, so we should not have a new block.
-    num_blocks = len(
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ]
-    )
+    num_blocks = len(scheduler.kv_cache_manager.get_block_ids(request_id)[0])
     assert num_blocks == NUM_EXTERNAL_FULL_BLOCKS
     assert scheduler_output.scheduled_new_reqs[0].num_computed_tokens == NUM_TOKENS - 1
     assert scheduler_output.num_scheduled_tokens[request_id] == 1
@@ -990,11 +966,11 @@ def test_async_load_reserves_blocks_for_inflight():
     assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert req_b.status == RequestStatus.WAITING
 
-    req_to_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks
-    assert req_a.request_id in req_to_blocks
-    assert req_b.request_id not in req_to_blocks
+    manager = scheduler.kv_cache_manager
+    (loaded,) = manager.get_block_ids(req_a.request_id)
+    assert len(loaded) == 1
+    assert not any(manager.get_block_ids(req_b.request_id))
+    assert manager.get_num_free_blocks() == 6
 
 
 def test_async_loads_both_admitted_when_pool_fits():
@@ -1026,6 +1002,234 @@ def test_async_loads_both_admitted_when_pool_fits():
 
     for req in reqs:
         assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "num_hit_tokens", "max_model_len", "num_blocks", "num_spec"),
+    [(40, 40, 2048, 4, 3), (2047, 2047, 2048, 129, 3), (232, 224, 240, 16, 16)],
+    ids=["room-in-last-block", "full-hit-at-limit", "partial-hit-at-limit"],
+)
+def test_async_load_admitted_when_decode_step_adds_no_block(
+    num_tokens, num_hit_tokens, max_model_len, num_blocks, num_spec
+):
+    """A load is admitted when its sequence and first spec decode step fit,
+    including when the step adds no block (room in the last block, or capped
+    at max_model_len)."""
+    block_size = 16
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_model_len=max_model_len,
+        num_speculative_tokens=num_spec,
+    )
+    vllm_config.model_config.max_model_len = max_model_len
+    scheduler = create_scheduler(vllm_config, num_blocks=num_blocks)
+    request = create_request(
+        request_id=1,
+        block_size=block_size,
+        num_tokens=num_tokens,
+        do_remote_prefill=True,
+        max_tokens=1,
+    )
+    scheduler.add_request(request)
+
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        return_value=(num_hit_tokens, True),
+    ):
+        scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        create_model_runner_output([], finished_recving={request.request_id}),
+    )
+    scheduler_output = scheduler.schedule()
+    assert scheduler_output.num_scheduled_tokens[request.request_id] > 0
+    scheduler.update_from_output(
+        scheduler_output, create_model_runner_output([request], use_eos=True)
+    )
+    assert request.is_finished()
+
+
+def _run_until_finished(scheduler, reqs, max_steps: int) -> int:
+    """Step until all `reqs` finish, landing each load one step after it starts.
+    Returns the number of steps with nothing scheduled and no load in flight."""
+    loaded: set[str] = set()
+
+    def started_loads() -> set[str]:
+        started = {
+            req.request_id
+            for req in reqs
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        }
+        started -= loaded
+        loaded.update(started)
+        return started
+
+    num_stalled_steps = 0
+    loading = started_loads()
+    for _ in range(max_steps):
+        if all(req.is_finished() for req in reqs):
+            break
+        scheduler_output = scheduler.schedule()
+        req_ids = list(scheduler_output.num_scheduled_tokens)
+        started = started_loads()
+        if not req_ids and not loading and not started:
+            num_stalled_steps += 1
+        sampled_token_ids = [
+            [0]
+            if scheduler.requests[req_id].num_computed_tokens
+            >= scheduler.requests[req_id].num_tokens
+            else []
+            for req_id in req_ids
+        ]
+        model_runner_output = ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=sampled_token_ids,
+            kv_connector_output=(
+                KVConnectorOutput(finished_recving=loading) if loading else None
+            ),
+        )
+        loading = started
+        scheduler.update_from_output(scheduler_output, model_runner_output)
+    return num_stalled_steps
+
+
+def test_async_load_reserves_sliding_window_blocks_for_inflight():
+    """A parked load's reservation counts the sliding-window blocks it still
+    needs, not its null-padded skipped prefix as held, so later loads can't
+    take them and stall every request."""
+    block_size = 16
+    vllm_config = create_vllm_config(
+        block_size=block_size, max_num_batched_tokens=block_size * 16
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=160,
+        kv_cache_config=make_kv_cache_config(
+            block_size, swa_enabled=True, sw_size=block_size * 2, num_blocks=160
+        ),
+    )
+    reqs = [
+        create_request(
+            request_id=i,
+            block_size=block_size,
+            num_tokens=block_size * 80,
+            do_remote_prefill=True,
+            max_tokens=1,
+        )
+        for i in (1, 2, 3)
+    ]
+    for req in reqs:
+        scheduler.add_request(req)
+
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        return_value=(block_size * 64, True),
+    ):
+        scheduler_output = scheduler.schedule()
+        # 16 full-attention blocks, plus the sliding-window cap less the 2
+        # window blocks held.
+        assert scheduler._parked_reservations[reqs[0]] == 32
+        assert [req.status for req in reqs] == [
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+            RequestStatus.WAITING,
+            RequestStatus.WAITING,
+        ]
+        scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+        num_stalled_steps = _run_until_finished(scheduler, reqs, max_steps=30)
+
+    assert num_stalled_steps == 0
+    assert all(req.is_finished() for req in reqs)
+    scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
+    assert_scheduler_empty(scheduler)
+
+
+def test_parked_reservation_counts_shared_sliding_window_blocks():
+    """Sharing blocks a parked load would recycle raises its reservation: the
+    sharer's admission counts the growth and the cache is refreshed."""
+    block_size = 16
+    vllm_config = create_vllm_config(
+        block_size=block_size, max_num_batched_tokens=block_size * 4
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=400,
+        kv_cache_config=make_kv_cache_config(
+            block_size, swa_enabled=True, sw_size=block_size * 2, num_blocks=400
+        ),
+    )
+    prefix = block_size * 2
+    warmup = create_request(
+        request_id=1,
+        block_size=block_size,
+        num_tokens=prefix,
+        common_prefix_len=prefix,
+        max_tokens=1,
+    )
+    scheduler.add_request(warmup)
+    scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output([warmup], use_eos=True)
+    )
+    assert warmup.is_finished()
+
+    # A local prefix hit plus one remote block; `req_a`'s remaining prefill
+    # exceeds the sliding-window cap.
+    remote_tokens = prefix + block_size
+
+    def matched(request, num_computed_tokens, *_args, **_kwargs):
+        if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            return (0, False)
+        external = remote_tokens - num_computed_tokens
+        return (external, True) if external > 0 else (0, False)
+
+    req_a, req_b = (
+        create_request(
+            request_id=request_id,
+            block_size=block_size,
+            num_tokens=num_tokens,
+            common_prefix_len=prefix,
+            do_remote_prefill=True,
+            max_tokens=1,
+        )
+        for request_id, num_tokens in (
+            (2, remote_tokens + block_size * 16),
+            (3, prefix + block_size),
+        )
+    )
+    reserved: list[int] = []
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+
+    def spy_allocate_slots(*args, **kwargs):
+        reserved.append(kwargs.get("reserved_blocks", 0))
+        return allocate_slots(*args, **kwargs)
+
+    with patch.object(
+        scheduler.connector, "get_num_new_matched_tokens", side_effect=matched
+    ):
+        scheduler.add_request(req_a)
+        scheduler.schedule()
+        assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        before = scheduler._parked_reservations[req_a]
+
+        scheduler.add_request(req_b)
+        with patch.object(
+            scheduler.kv_cache_manager,
+            "allocate_slots",
+            side_effect=spy_allocate_slots,
+        ):
+            scheduler.schedule()
+
+    assert req_b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    after = scheduler._parked_reservations[req_a]
+    assert after > before
+    assert reserved == [after]
+    assert after == scheduler._request_remaining_blocks(req_a)
+    assert scheduler._parked_reserved_blocks == sum(
+        scheduler._parked_reservations.values()
+    )
 
 
 @pytest.mark.parametrize(
@@ -1238,3 +1442,49 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "MooncakeConnector"])
+def test_load_covers_every_allocated_sliding_window_block(kv_connector):
+    """The blocks that multi-module MTP retains below the window must be loaded
+    too: they are allocated, and prefix cached once the load finishes."""
+    vllm_config = create_vllm_config(
+        kv_connector=kv_connector, disable_hybrid_kv_cache_manager=False
+    )
+    set_mtp_config(vllm_config, 4)
+    kv_cache_config = make_kv_cache_config(
+        block_size=16, swa_enabled=True, sw_size=64, num_blocks=1000
+    )
+    swa_group = kv_cache_config.kv_cache_groups[1]
+    swa_group.manager_config = swa_group.manager_config.replace_params(
+        extra_retained_tokens=vllm_config.num_reprefillable_tokens
+    )
+    scheduler = create_scheduler(
+        vllm_config, num_blocks=1000, kv_cache_config=kv_cache_config
+    )
+    # Every alignment of the window with the blocks.
+    requests = [
+        create_request(request_id=i, num_tokens=128 + i, do_remote_prefill=True)
+        for i in range(1, 17)
+    ]
+    for request in requests:
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params |= {
+            "remote_num_tokens": (
+                request.num_prompt_tokens - vllm_config.num_reprefillable_tokens
+            ),
+            "remote_bootstrap_addr": "http://my-host:1234",
+            "transfer_id": request.request_id,
+        }
+        scheduler.add_request(request)
+
+    meta: Any = scheduler.schedule().kv_connector_metadata
+    reqs_to_recv = meta.reqs_to_recv
+    if kv_connector == "MooncakeConnector":
+        reqs_to_recv = reqs_to_recv["my-engine-id"]
+    for request in requests:
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+        assert (
+            list(reqs_to_recv[request.request_id].local_block_ids)
+            == blocks.get_unhashed_block_ids_all_groups()
+        )

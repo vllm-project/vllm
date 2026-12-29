@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 
 from vllm.assets.video import VideoAsset
 from vllm.model_executor.models.glm4_1v import (
@@ -26,20 +28,28 @@ from ...utils import build_model_context
         "max_video_pixels",
         "max_tokens",
         "expected_num_frames",
+        "expected_num_frames_legacy",
     ),
     [
-        (47_040_000, 124_988, 11),
-        (47_040_000, 30_000, 24),
-        (100_352_000, 124_988, 21),
-        (100_352_000, 30_000, 7),
-        (100_352_000, 0, 1),
+        (47_040_000, 124_988, 23, 11),
+        (47_040_000, 30_000, 23, 24),
+        (100_352_000, 124_988, 79, 21),
+        (100_352_000, 30_000, 7, 7),
+        (100_352_000, 0, 1, 1),
     ],
 )
 def test_get_max_video_frames_matches_glm_resize(
     max_video_pixels: int,
     max_tokens: int,
     expected_num_frames: int,
+    expected_num_frames_legacy: int,
 ):
+    # transformers#51155 counts the frames padded to `temporal_patch_size`
+    # in the pixel budget of `smart_resize`, which changes the result for odd
+    # frame counts.
+    if Version(transformers.__version__) < Version("5.26.0"):
+        expected_num_frames = expected_num_frames_legacy
+
     info = Mock(spec=Glm4vProcessingInfo)
     info.get_image_size_with_most_features.return_value = (2184, 2184)
     info._get_video_max_pixels.return_value = max_video_pixels

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CuTe DSL device helpers of the SM80 kernels: global loads by address and
-FP8/FP4 decoding with integer operations.
+"""CuTe DSL device helpers of the SM80 kernels: global loads by address,
+GPU-scope ordering and FP8/FP4 decoding with integer operations.
 
 SM80 has no instruction that converts E4M3 or E2M1 to a wider type (they
 arrive with SM89 and SM100), so these decoders place a code's bits in an FP32
@@ -39,14 +39,14 @@ E2M1_SCALE_BF16X2 = 0x7E807E80
 NEGATIVE_ZERO_BF16X2 = 0x80008000
 
 
-def _asm(result, operands, text, constraints, *, loc, ip):
-    """A side-effect-free inline PTX statement."""
+def _asm(result, operands, text, constraints, *, side_effects=False, loc, ip):
+    """One inline PTX statement."""
     return llvm.inline_asm(
         result,
         operands,
         text,
         constraints,
-        has_side_effects=False,
+        has_side_effects=side_effects,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -63,6 +63,66 @@ def load_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
             [Int64(address).ir_value(loc=loc, ip=ip)],
             "ld.global.nc.u32 $0, [$1];",
             "=r,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def load_u64(address: Int64, *, loc=None, ip=None) -> Int64:
+    """One 64-bit word that the kernel only reads (a mailbox base)."""
+    return Int64(
+        _asm(
+            T.i64(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u64 $0, [$1];",
+            "=l,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def load_fragment(address: Int64, *, volatile: bool = False, loc=None, ip=None):
+    """A 16-byte fragment as four words; `volatile` for polling a slot that
+    peers store into."""
+    opcode = "ld.volatile.global.v4.u32" if volatile else "ld.global.v4.u32"
+    loaded = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        f"{opcode} {{$0, $1, $2, $3}}, [$4];",
+        "=r,=r,=r,=r,l",
+        side_effects=volatile,
+        loc=loc,
+        ip=ip,
+    )
+    return [
+        Uint32(llvm.extractvalue(T.i32(), loaded, [i], loc=loc, ip=ip))
+        for i in range(4)
+    ]
+
+
+@dsl_user_op
+def fence_gpu(*, loc=None, ip=None) -> None:
+    """Order this thread's memory accesses at GPU scope (acquire-release)."""
+    _asm(None, [], "fence.acq_rel.gpu;", "", side_effects=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ticket(address: Int64, *, loc=None, ip=None) -> Uint32:
+    """Atomically add one to the counter at `address`; the old value."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [
+                Int64(address).ir_value(loc=loc, ip=ip),
+                Uint32(1).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            side_effects=True,
             loc=loc,
             ip=ip,
         )

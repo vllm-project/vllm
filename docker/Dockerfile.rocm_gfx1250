@@ -151,6 +151,8 @@ ARG COMMON_WORKDIR
 # (rustc spawns enough concurrent processes to hit RLIMIT_NOFILE otherwise).
 ENV CARGO_BUILD_JOBS=4
 ENV CARGO_NET_RETRY=10
+# Setting this explicitly also applies it to git dependencies, which otherwise have no stall timeout.
+ENV CARGO_HTTP_TIMEOUT=60
 ENV RUSTUP_MAX_RETRIES=10
 
 RUN --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
@@ -332,6 +334,7 @@ RUN cd /opt/rixl && \
     mkdir -p /app/install && \
     _ucx_install_dir=${UCX_HOME} \
     ./contrib/build-wheel.sh \
+        --python-version ${PYTHON_VERSION} \
         --output-dir /app/install \
         --rocm-dir ${ROCM_PATH} \
         --ucx-plugins-dir ${UCX_HOME}/lib/ucx \
@@ -710,10 +713,6 @@ ARG AINIC_VERSION
 COPY --from=export_vllm /benchmarks ${COMMON_WORKDIR}/vllm/benchmarks
 COPY --from=export_vllm /examples ${COMMON_WORKDIR}/vllm/examples
 COPY --from=export_vllm /docker ${COMMON_WORKDIR}/vllm/docker
-
-# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc
-# See: https://github.com/ROCm/rocm-libraries/issues/6266
-ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 
 ENV TOKENIZERS_PARALLELISM=false
 

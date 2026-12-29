@@ -57,7 +57,7 @@ def _on_rdna4() -> bool:
 def _kernel_tier() -> str:
     from vllm.platforms.rocm import get_cdna_version, get_rdna_version
 
-    if get_rdna_version() == 3:
+    if 3 <= get_rdna_version() < 4:
         return "wmma"
     if get_cdna_version() == 3:
         return "mfma"
@@ -95,7 +95,6 @@ def _max_capture_size(vllm_config: VllmConfig) -> int:
 
 
 class RocmOctaveAttentionBackend(AttentionBackend):
-    accept_output_buffer: bool = True
     forward_includes_kv_cache_update: bool = False
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
@@ -137,7 +136,7 @@ class RocmOctaveAttentionBackend(AttentionBackend):
 
         # DeviceCapability is unreliable on ROCm; use the gcnArchName.
         return current_platform.is_rocm() and (
-            get_rdna_version() == 3 or get_cdna_version() == 3 or _on_rdna4()
+            3 <= get_rdna_version() < 4 or get_cdna_version() == 3 or _on_rdna4()
         )
 
     @classmethod

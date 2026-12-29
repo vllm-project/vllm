@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared helpers for the KV offloading tests."""
 
+import time
+from collections.abc import Sized
+from types import SimpleNamespace
 from typing import Any
 
 from vllm.v1.kv_offload.config import (
@@ -11,6 +14,40 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.stats import MetricType, OffloadingStats, StatsKey
+
+
+def positions_for(keys: Sized) -> range:
+    """End-token positions for a prefix of 16-token chunks."""
+    return range(16, 16 * len(keys) + 1, 16)
+
+
+def flatten_stats(stats: OffloadingStats) -> dict[str, int | float]:
+    """Map `name` or `name:labelvalues` to the value of each metric.
+
+    A histogram maps to its `_count` and `_sum`.
+    """
+    flat: dict[str, int | float] = {}
+    for name, samples in stats.data[StatsKey.DATA].items():
+        is_histogram = stats.data[StatsKey.TYPES][name] == MetricType.HISTOGRAM
+        for labelvalues, value in samples.items():
+            key = f"{name}:{labelvalues}" if labelvalues else name
+            if is_histogram:
+                flat[f"{key}_count"] = len(value)
+                flat[f"{key}_sum"] = sum(value)
+            else:
+                flat[key] = value
+    return flat
+
+
+def elapse_p2p_retention_window(monkeypatch):
+    from vllm.v1.kv_offload.tiering.p2p import manager
+
+    offset = manager._REAPED_ID_RETENTION_S + 1
+    clock = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + offset, sleep=time.sleep
+    )
+    monkeypatch.setattr(manager, "time", clock)
 
 
 def make_offloading_config(
@@ -34,9 +71,11 @@ def make_offloading_config(
     data_parallel_size: int = 1,
     data_parallel_rank_local: int | None = None,
     is_parallelism_agnostic: bool = False,
+    per_rank_engine: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
     extra_config: dict[str, Any] | None = None,
+    default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
     normalized_extra_config = dict(extra_config or {})
     if spec_name is not None:
@@ -74,7 +113,10 @@ def make_offloading_config(
             data_parallel_size=data_parallel_size,
             data_parallel_rank_local=data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        kv_cache_layout="LBNHC",
+        default_num_blocks=default_num_blocks,
     )
