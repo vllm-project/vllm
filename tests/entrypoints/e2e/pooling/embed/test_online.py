@@ -164,6 +164,20 @@ def hf_model(hf_runner):
         yield hf_model
 
 
+def test_cohere_rejects_string_generation_flag(server: RemoteOpenAIServer):
+    response = requests.post(
+        server.url_for("v2/embed"),
+        json={
+            "model": MODEL_NAME,
+            "texts": ["Hello"],
+            "add_generation_prompt": "false",
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "body.add_generation_prompt"
+
+
 def test_cohere_chat_generation_prompt(server: RemoteOpenAIServer):
     def input_tokens(add_generation_prompt):
         response = requests.post(

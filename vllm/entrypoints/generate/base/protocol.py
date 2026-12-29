@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
+    StrictBool,
     model_serializer,
 )
 
@@ -40,7 +41,7 @@ TopLogprobsParam: TypeAlias = Annotated[
 
 # Keep request flags separate from template defaults until the renderer merges them.
 AddGenerationPromptParam: TypeAlias = Annotated[
-    bool | None,
+    StrictBool | None,
     Field(
         description=(
             "If true, add a generation prompt to start a new assistant message. "
@@ -52,7 +53,7 @@ AddGenerationPromptParam: TypeAlias = Annotated[
 ]
 
 ContinueFinalMessageParam: TypeAlias = Annotated[
-    bool | None,
+    StrictBool | None,
     Field(
         description=(
             "If true, leave the final message open without an EOS token, "
