@@ -2896,9 +2896,9 @@ class MambaManager(SingleTypeKVCacheManager):
         """Cache the held latest decode-crossed boundary state."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
-            in_flight_tokens = request.num_in_flight_tokens
-            if request.resumable:
-                in_flight_tokens -= request.num_stale_output_tokens
+            in_flight_tokens = (
+                request.num_in_flight_tokens - request.num_stale_output_tokens
+            )
             idx = self._decode_resume_block_idx(
                 request.request_id,
                 max(0, request.num_computed_tokens - in_flight_tokens),
