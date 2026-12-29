@@ -159,6 +159,8 @@ class InputBatch:
         num_tokens_after_padding = num_tokens
         if num_active_tokens is not None:
             num_tokens = min(num_active_tokens, num_tokens_after_padding)
+            if num_active_reqs is None:
+                num_reqs = min(num_reqs, num_tokens)
         if num_active_reqs is not None:
             num_reqs = min(num_active_reqs, num_reqs_after_padding, num_tokens)
             if max_query_len is not None and max_query_len > 0:
@@ -166,8 +168,7 @@ class InputBatch:
                     max(num_reqs, cdiv(num_tokens, max_query_len)),
                     num_reqs_after_padding,
                 )
-            assert num_reqs > 0
-        assert num_reqs <= num_tokens
+        assert 0 < num_reqs <= num_tokens
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
             num_reqs = min(num_reqs, num_tokens // uniform_token_count)

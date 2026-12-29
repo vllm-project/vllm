@@ -470,22 +470,38 @@ class AdaptiveVerificationManager:
         req_cap = self.req_states.max_num_reqs
         if max_probe_reqs is not None:
             req_cap = max(1, min(req_cap, max_probe_reqs))
-        size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        query_len = 1 + self.num_speculative_steps
+        if max_probe_reqs is not None and req_cap < self.req_states.max_num_reqs:
+            max_cg_tokens = min(req_cap * query_len, max_num_tokens)
+            cg_sizes = [s for s in capture_sizes if s <= max_cg_tokens]
+            if capture_sizes and (
+                not cg_sizes
+                or (cg_sizes[-1] < capture_sizes[-1] and max_cg_tokens > cg_sizes[-1])
+            ):
+                # Keep the largest token count that still fits `req_cap` decode
+                # requests within `query_len` so FULL decode graphs stay profiled
+                # even when `max_probe_reqs` is tighter than `capture_sizes`.
+                cg_sizes.append(min(max_cg_tokens, capture_sizes[-1]))
+        else:
+            cg_sizes = [s for s in capture_sizes if s <= max_num_tokens]
+        self._cudagraph_limit = cg_sizes[-1] if cg_sizes else 0
         # Also profile beyond the capture limit (piecewise/eager) and warm JIT.
-        tail_sizes: set[int] = set()
+        tail_sizes: set[int] = {
+            s for s in capture_sizes if self._cudagraph_limit < s <= max_num_tokens
+        }
+        size = capture_sizes[-1] if capture_sizes else 0
         if size:
             tail_sizes.add(min(size + size // 2, max_num_tokens))
             while size < max_num_tokens:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
-            tail_sizes -= set(capture_sizes)
+            tail_sizes -= set(cg_sizes)
         # Fewest requests carrying num_tokens at two contexts separate KV cost.
-        query_len = 1 + self.num_speculative_steps
         long_ctx = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
         if max_model_len is not None:
             long_ctx = min(long_ctx, max(0, max_model_len - query_len))
         short_ctx = long_ctx // _PROFILE_SHORT_CONTEXT_FRACTION
-        for num_tokens in capture_sizes + sorted(tail_sizes):
+        for num_tokens in cg_sizes + sorted(tail_sizes):
             num_reqs = min(-(-num_tokens // query_len), req_cap, num_tokens)
             if max_model_len is not None:
                 max_ctx = max(0, max_model_len - -(-num_tokens // num_reqs))

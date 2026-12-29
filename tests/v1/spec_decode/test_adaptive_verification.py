@@ -1092,3 +1092,54 @@ def test_validate_adaptive_verification_rejects_empty_decode_pcp_and_ubatch():
 
     with pytest.raises(ValueError, match="encoder-decoder"):
         VllmConfig._validate_adaptive_verification(_make_cfg(is_encoder_decoder=True))
+
+
+def test_batches_to_profile_keeps_cudagraph_limit_within_probe_req_cap():
+    """Capture sizes exceeding `req_cap * query_len` move past `_cudagraph_limit`
+    so every size at or below `_cudagraph_limit` stays FULL-graph eligible."""
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.req_states = SimpleNamespace(max_num_batched_tokens=512, max_num_reqs=64)
+    manager.num_speculative_steps = 3  # query_len = 4
+
+    # req_cap=6 -> max_cg_tokens=24; 32 and 128 cannot hit FULL decode graphs.
+    batches = list(
+        manager.batches_to_profile([4, 32, 128], max_probe_reqs=6, max_model_len=512)
+    )
+    assert manager._cudagraph_limit == 24
+    cg_batches = [b for b in batches if b["num_tokens"] <= manager._cudagraph_limit]
+    assert {b["num_tokens"] for b in cg_batches} == {4, 24}
+    for b in cg_batches:
+        assert -(-b["num_tokens"] // b["num_reqs"]) <= 4
+
+    # Even when `req_cap * query_len < capture_sizes[0]`, a FULL-graph-eligible
+    # batch at `req_cap * query_len` is still emitted so `draft_curve` is non-empty.
+    tight_batches = list(
+        manager.batches_to_profile([16, 32, 64], max_probe_reqs=2, max_model_len=512)
+    )
+    assert manager._cudagraph_limit == 8
+    tight_cg = [b for b in tight_batches if b["num_tokens"] <= manager._cudagraph_limit]
+    assert {b["num_tokens"] for b in tight_cg} == {8}
+    assert all(b["num_reqs"] == 2 for b in tight_cg)
+
+
+def test_make_dummy_clamps_reqs_when_only_active_tokens_shrunk():
+    """Shrinking `num_active_tokens` without `num_active_reqs` preserves
+    `0 < num_reqs <= num_tokens` (e.g. DP-padded profile runs)."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+    buf = InputBuffers(16, 32, torch.device("cpu"))
+    batch = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=16,
+        input_buffers=buf,
+        max_query_len=4,
+        is_padding=False,
+        num_reqs_after_padding=8,
+        num_active_reqs=None,
+        num_active_tokens=3,
+    )
+    assert batch.num_tokens == 3
+    assert batch.num_reqs == 3
+    assert batch.num_reqs_after_padding == 8
+    assert batch.num_tokens_after_padding == 16
+    assert int(batch.num_scheduled_tokens.sum()) == 3
