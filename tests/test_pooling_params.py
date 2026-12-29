@@ -74,6 +74,33 @@ def test_removed_pooling_parameters(parameter: str, value: Any, message: str):
             PoolingParams(task=value)
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"logit_mean": float("nan")},
+        {"logit_mean": float("inf")},
+        {"logit_mean": float("-inf")},
+        {"logit_sigma": float("nan")},
+        {"logit_sigma": float("inf")},
+        {"logit_sigma": float("-inf")},
+        {"logit_sigma": 0.0},
+        {"logit_sigma": -1.0},
+    ],
+)
+def test_pooler_config_rejects_invalid_logit_calibration(kwargs):
+    # Non-finite or non-positive calibration values would silently turn
+    # every classification score into NaN, a constant, or a reversed
+    # ranking instead of failing at configuration time.
+    with pytest.raises(ValidationError, match="logit_"):
+        PoolerConfig(**kwargs)
+
+
+def test_pooler_config_accepts_valid_logit_calibration():
+    config = PoolerConfig(logit_mean=0.5, logit_sigma=2.0)
+    assert config.logit_mean == 0.5
+    assert config.logit_sigma == 2.0
+
+
 def test_embed():
     task = "embed"
     model_config = MockModelConfig(pooler_config=PoolerConfig(seq_pooling_type="CLS"))
