@@ -15,6 +15,7 @@ use super::DeepSeekV41ChatRenderer;
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::renderer::DeepSeekV4ChatRenderer;
 use crate::renderer::test_utils::{
     FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
     tool_declaration_request, tool_search_request,
@@ -67,6 +68,27 @@ fn renders_shared_deepseek_fixtures_with_v41_reference_encoding() {
         );
         expected.assert_eq(&render(&request));
     }
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_deepseek_recipe() {
+    let mut request = request();
+    request.messages.push(ChatMessage::assistant_blocks(vec![
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: "call_1".to_string(),
+            name: "tune".to_string(),
+            arguments: r#"{"rate": 1e-05}"#.to_string(),
+        }),
+    ]));
+    // deepseek-recipe spells floats as Python does for V4.1 only.
+    assert!(render(&request).contains(r#"string="false">1e-05</"#));
+    let v4 = DeepSeekV4ChatRenderer::default()
+        .render(&request)
+        .unwrap()
+        .prompt
+        .into_text()
+        .unwrap();
+    assert!(v4.contains(r#"string="false">0.00001</"#), "{v4}");
 }
 
 #[test]
