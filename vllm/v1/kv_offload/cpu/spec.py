@@ -415,6 +415,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
+                layer_major=True,
+                tensor_page_sizes=[
+                    t.page_size_bytes * self.blocks_per_chunk for t in kv_caches.tensors
+                ],
             )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,

@@ -25,6 +25,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.coalesce import (
+    DirectGroupLayout,
+    build_direct_group_layout,
+    fill_direct_group,
+)
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -95,6 +100,8 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        registration_boundaries: Sequence[int] = (),
+        coalesce: bool = True,
     ):
         """Initialize a CopyPlanner.
 
@@ -106,6 +113,11 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            registration_boundaries: immutable sorted interior host-memory
+                registration boundary addresses that coalesced descriptors
+                must not cross.
+            coalesce: if True, coalesce contiguous direct-layout runs into
+                larger copy descriptors.
 
         """
         assert len(cpu_rows) > 0
@@ -113,6 +125,11 @@ class CopyPlanner:
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
+        self._pin_interior_bounds: np.ndarray | None = (
+            np.asarray(sorted(registration_boundaries), dtype=np.uint64)
+            if registration_boundaries
+            else None
+        )
 
         assert all(r.size % blocks_per_chunk == 0 for r in cpu_rows)
         rows = np.array(
@@ -133,12 +150,31 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
+        self._direct_layouts: list[DirectGroupLayout] = (
+            []
+            if canonical_layout
+            else [
+                build_direct_group_layout(
+                    cols, layer_refs, blocks_per_chunk, coalesce=coalesce
+                )
+                for cols, layer_refs in zip(self._cpu_columns, layer_refs_per_group)
+            ]
+        )
+        self._direct_group_bytes: list[int] = (
+            []
+            if canonical_layout
+            else [
+                sum(ref.page_size_bytes for ref in layer_refs)
+                for layer_refs in layer_refs_per_group
+            ]
+        )
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
 
-        Exact for the direct layout. The canonical path may fill fewer:
-        writer rotation later drops the blocks this rank does not write."""
+        Direct transfers may fill fewer when contiguous runs are coalesced;
+        canonical transfers may fill fewer when writer rotation drops blocks
+        this rank does not write."""
         num_copy_ops = 0
         for g_idx, (group_size, layer_refs) in enumerate(
             zip(group_sizes, self.layer_refs_per_group)
@@ -219,38 +255,65 @@ class CopyPlanner:
         """Fill the copy descriptors of one transfer.
 
         Returns (number of descriptors filled, bytes they copy)."""
-        cpu_blocks = cpu_spec.block_ids.astype(np.uint64)
+        cpu_blocks = cpu_spec.block_ids.astype(np.uint64, copy=False)
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
 
         cpu_offset = 0
         op_idx = 0
+        num_direct_bytes = 0
+        out_direct = (
+            (all_src, all_dst, all_sizes)
+            if self.device_to_cpu
+            else (all_dst, all_src, all_sizes)
+        )
         for g in iter_pointer_groups(device_ptrs, self.blocks_per_chunk):
             cpu_end_offset = cpu_offset + g.n_chunks
             assert cpu_end_offset <= num_cpu_blocks
 
             # CPU chunk of each block, and the block's page within that chunk
-            blocks = np.arange(g.skip, g.skip + g.group_size, dtype=np.uint64)
-            chunk_idxs, pages = np.divmod(blocks, self.blocks_per_chunk)
-            chunk_ids = cpu_blocks[cpu_offset:cpu_end_offset][chunk_idxs]
-
-            # Pointers have one row per ref and one column per block
-            base, stride, page_size = self._cpu_columns[g.group_idx]
-            cpu_ptrs = base + chunk_ids * stride + pages * page_size
-            ops = slice(g.dev_ptr_offset, g.dev_ptr_offset + cpu_ptrs.size)
-            dev_ptrs = device_ptrs.ptrs[ops].reshape(cpu_ptrs.shape)
-            src, dst = (
-                (dev_ptrs, cpu_ptrs) if self.device_to_cpu else (cpu_ptrs, dev_ptrs)
-            )
-            if self._canonical_copy_plans is None:
-                # Direct (worker-private) layout: one whole-page copy per pointer
-                all_src[ops] = src.ravel()
-                all_dst[ops] = dst.ravel()
-                all_sizes[ops] = device_ptrs.sizes[ops]
-                op_idx = ops.stop
+            if self.blocks_per_chunk == 1:
+                chunk_ids = cpu_blocks[cpu_offset:cpu_end_offset]
+                pages: np.ndarray | None = None
             else:
+                blocks = np.arange(g.skip, g.skip + g.group_size, dtype=np.uint64)
+                chunk_idxs, pages = np.divmod(blocks, self.blocks_per_chunk)
+                chunk_ids = cpu_blocks[cpu_offset:cpu_end_offset][chunk_idxs]
+
+            cols = self._cpu_columns[g.group_idx]
+            num_refs = cols.shape[1]
+            dev_ops = slice(
+                g.dev_ptr_offset, g.dev_ptr_offset + num_refs * g.group_size
+            )
+            dev_ptrs = device_ptrs.ptrs[dev_ops].reshape(num_refs, g.group_size)
+            if self._canonical_copy_plans is None:
+                op_idx = fill_direct_group(
+                    cols,
+                    self._direct_layouts[g.group_idx],
+                    dev_ptrs,
+                    device_ptrs.sizes[dev_ops],
+                    chunk_ids,
+                    pages,
+                    self.blocks_per_chunk,
+                    self._pin_interior_bounds,
+                    out_direct,
+                    op_idx,
+                )
+                num_direct_bytes += g.group_size * self._direct_group_bytes[g.group_idx]
+            else:
+                base, stride, page_size = cols
+                cpu_ptrs = base + chunk_ids * stride
+                if pages is not None:
+                    cpu_ptrs = cpu_ptrs + pages * page_size
+                src, dst = (
+                    (dev_ptrs, cpu_ptrs) if self.device_to_cpu else (cpu_ptrs, dev_ptrs)
+                )
                 # Page ids agree across ranks, so replicas take turns writing by id
-                page_ids = chunk_ids * self.blocks_per_chunk + pages
+                page_ids = (
+                    chunk_ids
+                    if pages is None
+                    else chunk_ids * self.blocks_per_chunk + pages
+                )
                 op_idx = self._fill_canonical_ops(
                     g.group_idx, src, dst, page_ids, all_src, all_dst, all_sizes, op_idx
                 )
@@ -258,7 +321,12 @@ class CopyPlanner:
 
         assert cpu_offset == num_cpu_blocks
         assert op_idx <= len(all_sizes)
-        return op_idx, int(all_sizes[:op_idx].sum())
+        num_bytes = (
+            num_direct_bytes
+            if self._canonical_copy_plans is None
+            else int(all_sizes[:op_idx].sum())
+        )
+        return op_idx, num_bytes
 
 
 class SingleDirectionOffloadingHandler(CopyPlanner):
@@ -278,6 +346,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        registration_boundaries: Sequence[int] = (),
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -291,6 +360,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            registration_boundaries: immutable sorted interior host-memory
+                registration boundary addresses that coalesced descriptors
+                must not cross.
 
         """
         super().__init__(
@@ -299,6 +371,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            registration_boundaries=registration_boundaries,
+            coalesce=engine.supports_coalescing,
         )
         self._engine = engine
 
@@ -583,6 +657,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         cpu_rows = endpoint.cpu_rows
         blocks_per_chunk = endpoint.blocks_per_chunk
         layer_refs = endpoint.layer_refs_per_group
+        registration_boundaries = endpoint.registration_boundaries
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
@@ -592,6 +667,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
                 engine=endpoint.create_engine(device_to_cpu),
+                registration_boundaries=registration_boundaries,
             )
 
         self._store_handler = make_handler(device_to_cpu=True)

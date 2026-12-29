@@ -41,6 +41,12 @@ class CPUEndpoint(ABC):
     def layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
         """The data refs the rows were built for, per group."""
 
+    @property
+    def registration_boundaries(self) -> tuple[int, ...]:
+        """Sorted interior host-memory registration boundary addresses that
+        coalesced copy descriptors must not cross."""
+        return ()
+
     @abstractmethod
     def create_engine(self, device_to_cpu: bool) -> CopyEngine:
         """Create the copy engine for one direction."""

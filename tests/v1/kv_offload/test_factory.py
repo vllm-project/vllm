@@ -1248,3 +1248,49 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     # them every group is queried, even after one spans nodes, since each
     # query is a collective that the group's other ranks also join.
     assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])
+
+
+def test_cpu_spec_passes_layer_major_and_tensor_page_sizes_to_region(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPUOffloadingSpec requests layer-major layout and hands tensor page
+    sizes to SharedOffloadRegion so the region owns the fit check."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True, async_init=True)
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    page_sizes = [page // 2, 4 * page, page // 2]
+    cpu_page_size = sum(page_sizes)
+    spec = _create_spec(
+        cpu_bytes_to_use=64 * cpu_page_size,
+        worker_kv_bytes_per_block=cpu_page_size,
+        blocks_per_chunk=2,
+        extra_config={"async_init": True},
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+
+    region_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "SharedOffloadRegion",
+        lambda **kwargs: region_calls.append(kwargs) or MagicMock(),
+    )
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr(spec, "_shared_region_barrier", MagicMock())
+    _patch_local_rank(monkeypatch, 0)
+
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.empty(0, dtype=torch.int8), page_size_bytes=sz
+            )
+            for sz in page_sizes
+        ],
+        group_data_refs=[],
+    )
+    spec.create_worker(kv_caches)
+    assert len(region_calls) == 1
+    assert region_calls[0]["layer_major"] is True
+    assert region_calls[0]["tensor_page_sizes"] == [sz * 2 for sz in page_sizes]
