@@ -962,9 +962,13 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
         model.model.aux_hidden_state_layers = ()
         assert [a.shape for a in aux] == [(5, L.HIDDEN)]
 
-        # (c) Weight-reload refusal
+        # (c) Weight-reload refusal, before vLLM resets any layer
+        from vllm.model_executor.model_loader.reload.inplace import (
+            reload_weights,
+        )
+
         with pytest.raises(RuntimeError, match="does not support reloading"):
-            model.load_weights([])
+            reload_weights(cfg, model, iter(()), None, True)
 
         # (d) Padded FULL_DECODE_ONLY CUDA-graph capture & replay
         for real_rows, cap_width in ((5, 8), (45, 48)):

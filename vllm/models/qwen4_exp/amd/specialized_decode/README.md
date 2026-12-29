@@ -84,14 +84,24 @@ from uniform (128 rows of natural text: ~300 distinct experts a layer, up to
 ### Refusals
 
 Default-deny, in three stages, each reporting every reason in one error
-(`wide/runtime/__init__.py`, `wide/runtime/guards.py`): the config (TP other than 1, PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
-connectors, routed-expert capture, speculative decoding, sleep mode, CPU
-weight offload, weight updates, other GDN cache dtypes,
-an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
-(`VLLM_BATCH_INVARIANT=1`), other model shapes, no capture size in 1-64
-(MI350P: 1-128), a GPU other than gfx950 with 128 or 256 CUs); the loaded
-model (every layer's modules, quantization methods, weight layouts and shapes); the GDN caches at every bind (dtypes, shapes,
-dense slots). The TP ranks agree on every stage.
+(`wide/runtime/__init__.py`, `wide/runtime/guards.py`):
+
+- the config, before the weights load: TP other than 1, PP, DP, EP, EPLB, DCP,
+  PCP, DBO, MoE sequence parallelism, LoRA, KV connectors, routed-expert
+  capture, intermediate hidden states (nonnegative `hidden_state_layer_ids`),
+  speculative decoding, ReplaySSM, sleep mode, CPU weight offload, weight
+  updates, other GDN cache dtypes, an unfused shared expert,
+  `STOCK_TORCH_COMPILE`, decode without FULL CUDA graphs, no capture size in
+  1-64 (MI350P: 1-128), batch-invariant mode (`VLLM_BATCH_INVARIANT=1`), other
+  model shapes, more than 48 layers, router weights without top-k
+  renormalization, a GDN output gate other than sigmoid, and a GPU other than
+  gfx950 with 128 or 256 CUs;
+- the loaded model: every layer's modules, quantization methods, weight layouts
+  and shapes;
+- the GDN caches at every bind: dtypes, shapes, dense slots.
+
+The TP ranks agree on the last two. A weight reload after startup raises before
+any weight is written.
 
 ### Numerics
 

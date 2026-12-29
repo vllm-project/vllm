@@ -16,7 +16,6 @@ __all__ = [
     "SERVED_TPS",
     "DecodeConfig",
     "decode_widths",
-    "piecewise_graphs_only",
     "serves_wide",
     "specialized_decode_config",
     "unsupported",
@@ -121,6 +120,11 @@ def unsupported(vllm_config) -> list[str]:
             vllm_config.aux_output_config.enable_return_routed_experts,
             "routed-expert capture",
         ),
+        # the kernels do not return the layers' hidden states
+        (
+            bool(vllm_config.aux_output_config.intermediate_hidden_state_layers),
+            "intermediate hidden states (nonnegative hidden_state_layer_ids)",
+        ),
         # the kernels read the loaded weights in place
         (mc.enable_sleep_mode, "sleep mode"),
         (
@@ -161,8 +165,8 @@ def unsupported(vllm_config) -> list[str]:
             "torch.compile (compilation mode STOCK_TORCH_COMPILE)",
         ),
         (
-            piecewise_graphs_only(vllm_config),
-            "PIECEWISE-only CUDA graphs (they capture vLLM's decode; use FULL ones)",
+            not full_decode_graphs(vllm_config),
+            "decode without FULL CUDA graphs (cudagraph_mode NONE or PIECEWISE)",
         ),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode (VLLM_BATCH_INVARIANT=1)"),
     )
@@ -205,11 +209,9 @@ def platform_reasons(tp: int) -> list[str]:
     return []
 
 
-def piecewise_graphs_only(vllm_config) -> bool:
-    """Decode steps captured as PIECEWISE graphs only: plan() runs them stock."""
+def full_decode_graphs(vllm_config) -> bool:
+    """Decode steps run as FULL graphs, or the mode is not resolved yet."""
     from vllm.config import CUDAGraphMode
 
     mode = vllm_config.compilation_config.cudagraph_mode
-    if mode is None or mode == CUDAGraphMode.NONE:
-        return False
-    return mode.decode_mode() != CUDAGraphMode.FULL
+    return mode is None or mode.decode_mode() == CUDAGraphMode.FULL

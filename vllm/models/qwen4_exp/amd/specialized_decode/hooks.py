@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
     DecodeConfig,
     specialized_decode_config,
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     )
 
 
-class SpecializedDecodeMixin:
+class SpecializedDecodeMixin(WeightReloadValidator):
     """`self.model` is the `Qwen4ExpModel` the executor runs over."""
 
     model: "Qwen4ExpModel"
@@ -47,8 +48,10 @@ class SpecializedDecodeMixin:
             self.model, self.specialized_decode_config
         )
 
-    def check_specialized_decode_weight_reload(self) -> None:
-        if getattr(self, "specialized_decode", None) is not None:
+    def validate_weight_reload(self) -> None:
+        """Refuses a reload before any weight is written: a reload resets the
+        layers before it calls `load_weights`."""
+        if self.specialized_decode is not None:
             raise RuntimeError(
                 "Qwen3.8-Flash-Next specialized decode (--monokernel) caches "
                 "weight pointers at build time and does not support reloading "
@@ -66,13 +69,15 @@ class SpecializedDecodeMixin:
 
     def run_specialized_decode(
         self, step: "Step", input_ids, positions, inputs_embeds, kwargs
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
+        """The planned step's hidden states; None if vLLM's forward has to run
+        too (`SpecializedDecode.capture_warmup`)."""
         decode = self.specialized_decode
         if decode is None:
             raise RuntimeError(
                 "run_specialized_decode called before build_specialized_decode"
             )
-        return decode.run(
+        hidden_states = decode.run(
             step,
             input_ids,
             positions,
@@ -80,3 +85,4 @@ class SpecializedDecodeMixin:
             kwargs.get("query_start_loc"),
             kwargs.get("ngram_context"),
         )
+        return None if decode.capture_warmup() else hidden_states

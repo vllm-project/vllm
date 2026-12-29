@@ -1607,6 +1607,20 @@ def _refuse_piecewise(config, monkeypatch):
     config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
 
+def _refuse_eager(config, monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+
+
+def _refuse_hidden_states(config, monkeypatch):
+    from vllm.config.aux_output import AuxOutputConfig
+
+    config.aux_output_config = AuxOutputConfig(
+        hidden_state_layer_ids=[1], object_key_prefix="test"
+    )
+
+
 def _refuse_wide_graphs(config, monkeypatch):
     config.compilation_config.decode_cudagraph_capture_request_sizes = [256]
 
@@ -1618,7 +1632,9 @@ def _refuse_wide_graphs(config, monkeypatch):
         (_refuse_expert_parallel, "expert parallelism"),
         (_refuse_kv_connector, "KV transfer connectors"),
         (_refuse_batch_invariant, "VLLM_BATCH_INVARIANT"),
-        (_refuse_piecewise, "PIECEWISE-only"),
+        (_refuse_piecewise, "without FULL CUDA graphs"),
+        (_refuse_eager, "without FULL CUDA graphs"),
+        (_refuse_hidden_states, "intermediate hidden states"),
         (_refuse_wide_graphs, "no decode CUDA graph size"),
     ],
 )

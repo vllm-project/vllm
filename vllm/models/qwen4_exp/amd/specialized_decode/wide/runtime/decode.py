@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import (
     get_forward_context,
@@ -113,6 +114,8 @@ class SpecializedDecode:
         return out
 
     def _kv_key(self) -> tuple[int, int] | None:
+        """What the launches hold of the first GDN layer's recurrent state: its
+        address and slot stride. None before a KV cache is bound."""
         layer = next(
             ly for ly in self.model.layers if ly.layer_type == "linear_attention"
         )
@@ -121,7 +124,7 @@ class SpecializedDecode:
             return None
         if state[1].numel() == 0:
             return None
-        return state[1].data_ptr(), state[1].numel()
+        return state[1].data_ptr(), state[1].stride(0)
 
     def bind_caches(self) -> None:
         """Checks the GDN states vLLM just bound (the CUDA-graph memory
@@ -160,8 +163,7 @@ class SpecializedDecode:
         md = get_forward_context().attn_metadata
         if step_reason(md, self.gdn_prefix, width) is not None:
             return None
-        if not isinstance(md, dict):
-            raise RuntimeError(f"Expected attn_metadata dict, got {type(md).__name__}")
+        assert isinstance(md, dict)  # by `step_reason`
         if self._kv_key() != self._kv:
             raise RuntimeError(
                 f"{NAME}: the KV cache was re-bound without bind_caches "
@@ -169,6 +171,18 @@ class SpecializedDecode:
             )
         logger.info_once("%s: first specialized step (%d rows)", NAME, width)
         return Step(width, md)
+
+    @staticmethod
+    def capture_warmup() -> bool:
+        """Whether this eager step warms up a CUDA graph capture (every row is
+        padding). A PIECEWISE graph of this size captures vLLM's forward, which
+        then has to run in the warm-up as well."""
+        ctx = get_forward_context()
+        return (
+            ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and ctx.is_padding is not None
+            and bool(ctx.is_padding.all())
+        )
 
     def run(
         self,
