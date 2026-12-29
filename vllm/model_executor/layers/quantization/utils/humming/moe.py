@@ -1,28 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Configure, prepare weights for, and assemble Humming MoE kernels."""
+"""Configure Humming MoE kernels and prepare their weights."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
 
-import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.model_executor.layers.quantization.utils.humming.schema as humming_schema
 from vllm import envs
-from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.all2all_utils import (
-    maybe_make_prepare_finalize,
-)
 from vllm.model_executor.layers.fused_moe.config import (
-    FusedMoEConfig,
     FusedMoEQuantConfig,
     FusedMoEQuantDesc,
-)
-from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
-    BatchedHummingGroupedExperts,
-    HummingGroupedExperts,
-    HummingIndexedExperts,
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
@@ -35,16 +24,12 @@ from vllm.model_executor.layers.quantization.utils.humming.schema import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP8_DTYPE,
     GroupShape,
-    QuantKey,
 )
 from vllm.model_executor.utils import replace_parameter
-from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.utils.humming import LayerConfig
-
-logger = init_logger(__name__)
 
 
 @dataclass(kw_only=True)
@@ -198,105 +183,6 @@ def get_humming_moe_quant_config(
             value = get_live_param(layer, f"{sublayer}_{name}")
             setattr(config, key, value)
     return config
-
-
-def select_humming_moe_experts(
-    config: FusedMoEConfig,
-    weight_key: QuantKey | None,
-    activation_key: QuantKey | None,
-) -> type[mk.FusedMoEExperts] | None:
-    """Select the primary Humming MoE Experts class
-    Note: Shape-specific fallbacks may still occur at runtime.
-    """
-    if not has_humming():
-        return None
-
-    # NOTE: the kernels are selected in the following order.
-    AVAILABLE_EXPERTS: list[type[mk.FusedMoEExperts]] = [
-        BatchedHummingGroupedExperts,
-        HummingGroupedExperts,
-        HummingIndexedExperts,
-    ]
-
-    # NOTE(rob): We need to peak into the P/F selection to determine
-    # if we are using the batched or standard expert format, which
-    # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
-    activation_format = config.activation_format
-
-    def _make_log_backend(experts_cls: type[mk.FusedMoEExperts]):
-        return f"Using {experts_cls.__name__} Humming MoE backend."
-
-    def _make_log_unsupported(
-        experts_cls: type[mk.FusedMoEExperts], reason: str | None
-    ) -> str:
-        if reason:
-            return (
-                f"Humming MoE experts {experts_cls.__name__} does not support the "
-                f"deployment configuration since {reason}."
-            )
-        else:
-            return (
-                f"Humming MoE experts '{experts_cls.__name__}' does not support the "
-                "deployment configuration."
-            )
-
-    for k_cls in AVAILABLE_EXPERTS:
-        supported, reason = k_cls.is_supported_config(
-            k_cls,
-            config,
-            weight_key,
-            activation_key,
-            activation_format,
-        )
-        if supported:
-            logger.debug_once(_make_log_backend(k_cls))
-            return k_cls
-        else:
-            logger.debug_once(_make_log_unsupported(k_cls, reason))
-
-    return None
-
-
-def make_humming_moe_kernel(
-    moe_quant_config: FusedMoEQuantConfig,
-    moe_config: FusedMoEConfig,
-    experts_cls: type[mk.FusedMoEExperts],
-    routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-) -> mk.FusedMoEKernel:
-    # Create Prepare/Finalize.
-    prepare_finalize = maybe_make_prepare_finalize(
-        moe=moe_config,
-        quant_config=moe_quant_config,
-        routing_tables=routing_tables,
-        allow_new_interface=True,
-        use_monolithic=issubclass(experts_cls, mk.FusedMoEExpertsMonolithic),
-    )
-    assert prepare_finalize is not None
-
-    logger.info_once("Using %s", prepare_finalize.__class__.__name__)
-
-    # Create Experts.
-    if prepare_finalize.activation_format.is_batched:
-        max_num_tokens = prepare_finalize.max_num_tokens_per_rank()
-        assert max_num_tokens is not None
-        experts = experts_cls(
-            moe_config=moe_config,
-            quant_config=moe_quant_config,
-            max_num_tokens=max_num_tokens,
-            num_dispatchers=prepare_finalize.num_dispatchers(),
-        )
-    else:
-        experts = experts_cls(
-            moe_config=moe_config,
-            quant_config=moe_quant_config,
-        )
-
-    kernel = mk.FusedMoEKernel(
-        prepare_finalize,
-        experts,
-    )
-
-    return kernel
 
 
 def _extract_sublayer_tensors(

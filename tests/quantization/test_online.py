@@ -522,6 +522,7 @@ def test_online_fp8_per_channel_linear_matches_reference(
         )
     layer.weight.weight_loader(layer.weight, weight)
 
+    assert isinstance(layer.quant_method, Fp8PtpcOnlineLinearMethod)
     kernel = type(layer.quant_method.fp8_linear).__name__
     assert linear_backend == "auto" or kernel.lower().startswith(linear_backend)
     ref = x.float() @ weight.float().T

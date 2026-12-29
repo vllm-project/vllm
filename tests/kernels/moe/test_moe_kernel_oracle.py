@@ -75,6 +75,11 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp6 import (
+    Mxfp6MoeBackend,
+    Mxfp6MoEKernelOracle,
+    select_mxfp6_moe_backend,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     _BACKEND_NAME_MAP,
     Mxfp8MoEKernelOracle,
@@ -117,6 +122,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
+    kMxfp8Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
 )
@@ -255,6 +261,21 @@ ASSEMBLY_CASES = {
         {},
         "Using %s MoE backend",
     ),
+    "w4a8_humming": (
+        lambda quant_config, moe_config, experts_cls: make_w4a8_moe_kernel(
+            W4A8MoeBackend.HUMMING,
+            quant_config,
+            moe_config,
+            experts_cls,
+            None,
+            None,
+            128,
+        ),
+        HummingGroupedExperts,
+        {},
+        {},
+        None,
+    ),
     "w4a8": (
         lambda quant_config, moe_config, experts_cls: make_w4a8_moe_kernel(
             W4A8MoeBackend.CUTLASS,
@@ -364,6 +385,7 @@ TRY_BACKEND_CASES = [
         UnquantizedMoEKernelOracle, UnquantizedMoeBackend.TRITON, id="unquantized"
     ),
     pytest.param(W4A8Int8MoEKernelOracle, W4A8Int8MoeBackend.CPU_INT4, id="w4a8_int8"),
+    pytest.param(Mxfp6MoEKernelOracle, Mxfp6MoeBackend.HUMMING, id="mxfp6"),
     pytest.param(Mxfp8MoEKernelOracle, Fp8MoeBackend.MARLIN, id="mxfp8"),
 ]
 
@@ -406,6 +428,37 @@ def test_try_backend(oracle_class, backend, monkeypatch):
         TritonExperts, "is_supported_config", staticmethod(lambda *_: (True, None))
     )
     assert oracle.try_backend(backend, [TritonExperts]) == (TritonExperts, [])
+
+
+def test_mxfp6_rejects_unsupported_backend_before_activation(monkeypatch):
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    config = make_dummy_moe_config()
+    config.moe_backend = "triton"
+    with pytest.raises(
+        ValueError, match="runs only on Humming, got moe_backend='triton'"
+    ):
+        select_mxfp6_moe_backend(config, kMxfp8Dynamic)
+
+
+def test_mxfp6_requantization_source_skips_checkpoint_backend(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.oracle.base import (
+        RequantizationSourceExperts,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w6a8_mxfp6 import (  # noqa: E501
+        CompressedTensorsW6A8Mxfp6MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    # The backend and activation policy apply to the target, never the source.
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    config = make_dummy_moe_config()
+    config.moe_backend = "triton"
+    with skip_checkpoint_backend_selection():
+        method = CompressedTensorsW6A8Mxfp6MoEMethod(config, kMxfp8Dynamic)
+    assert method.experts_cls is RequantizationSourceExperts
+    assert method.activation_key is None
 
 
 def test_activation_format_is_derived_from_config() -> None:
