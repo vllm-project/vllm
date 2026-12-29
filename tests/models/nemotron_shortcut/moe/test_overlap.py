@@ -232,11 +232,10 @@ def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype):
     )
 
 
-def test_eager_steps_join_the_dispatch_before_the_mixer(group):
-    """Outside a full-graph capture (eager steps, including the eager warmup
-    before each full-graph capture), the compute stream waits for the side
-    stream's dispatch at `receive_staged`, so the two never run concurrently
-    with the mixer's attention or GDP op."""
+def test_eager_steps_overlap_the_dispatch_with_the_mixer(group):
+    """In eager steps `receive_staged` does not wait: the side stream's
+    dispatch keeps running beside the mixer's attention or GDP op, and the
+    experts stage waits for it."""
     moe = _moe(torch.bfloat16)
     routed, shared = _inputs(moe)
     projection = shared * 0.5
@@ -248,7 +247,7 @@ def test_eager_steps_join_the_dispatch_before_the_mixer(group):
     received.record()
     received.synchronize()
 
-    assert moe.experts._dispatch_done.query()
+    assert not moe.experts._dispatch_done.query()
 
     combine = moe.run_staged_experts(dispatch, projection)
     output = moe.finish_staged(combine, shared)
