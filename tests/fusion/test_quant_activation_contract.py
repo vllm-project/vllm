@@ -47,6 +47,9 @@ from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp8.emulation import (
+    EmulationMxfp8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
@@ -95,6 +98,9 @@ from vllm.model_executor.layers.quantization.online.mxfp8 import (
 )
 from vllm.model_executor.layers.quantization.utils.humming.act_quant import (
     maybe_humming_act_quant,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    _mxfp8_e4m3_quantize_torch,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -551,17 +557,17 @@ def test_bridge_marks_supporting_and_skips_others():
 
 
 @pytest.mark.parametrize("pre_processed", [False, True])
-@pytest.mark.parametrize("cls", [XPUMxFp8LinearKernel, TorchMxFp8LinearKernel])
+@pytest.mark.parametrize("cls", [XPUMxFp8LinearKernel, EmulationMxfp8LinearKernel])
 @pytest.mark.parametrize("method_cls", [Mxfp8OnlineLinearMethod, INCMxfp8LinearScheme])
 def test_mxfp8_linear_methods_expose_input_quant_key(
     monkeypatch, method_cls, cls, pre_processed
 ):
     monkeypatch.setattr(cls, "process_weights_after_loading", lambda *_: None)
     monkeypatch.setattr(cls, "supports_pre_processed_weights", True, raising=False)
+    module = sys.modules[method_cls.__module__]
+    monkeypatch.setattr(module, "is_weights_pre_processed", lambda: pre_processed)
     monkeypatch.setattr(
-        sys.modules[method_cls.__module__],
-        "is_weights_pre_processed",
-        lambda: pre_processed,
+        module, "mxfp8_e4m3_quantize", _mxfp8_e4m3_quantize_torch, raising=False
     )
     method = method_cls.__new__(method_cls)
     method.requantization_source = None
