@@ -430,7 +430,8 @@ class Scheduler(SchedulerInterface):
         )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
-        self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        # Pending input ID -> whether the worker has the full payload.
+        self._pending_encoder_input_ids: dict[str, dict[int, bool]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -1909,12 +1910,20 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
+        use_local_cache = not self.is_encoder_decoder and self.ec_connector is None
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                cached_encoder_input_ids=(
+                    self.encoder_cache_manager.get_cached_input_ids(req).difference(
+                        scheduled_encoder_inputs.get(req.request_id, ())
+                    )
+                    if req.mm_features and use_local_cache
+                    else None
+                ),
                 # Recomputing a failed KV load can roll a request back below them.
                 strip_computed_prompt_embeds=self.connector is None
                 or not self.recompute_kv_load_failures,
@@ -3410,9 +3419,10 @@ class Scheduler(SchedulerInterface):
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
+            original = self.requests[new_request.req_id].mm_features
             self._pending_encoder_input_ids[new_request.req_id] = {
-                i
-                for i, feature in enumerate(new_request.mm_features)
+                i: feature.data is new_request.mm_features[i].data
+                for i, feature in enumerate(original)
                 if feature.data is not None
                 and "address" not in feature.data
                 and feature.shm_encoder_input_source is None
@@ -3433,13 +3443,20 @@ class Scheduler(SchedulerInterface):
             )
             for input_id in list(pending):
                 if input_id in encoding:
+                    # A cache reset can require pixels stripped on install.
+                    if not pending[input_id]:
+                        data = request.mm_features[input_id].data
+                        updates.setdefault(req_id, {})[input_id] = data
+                        pending[input_id] = True
                     continue
                 position = request.mm_features[input_id].mm_position
                 if position.offset + position.length <= computed or (
                     self.is_encoder_decoder and computed > 0
                 ):
-                    updates.setdefault(req_id, {})[input_id] = None
-                    pending.remove(input_id)
+                    # Stripped M-RoPE inputs still carry CPU metadata.
+                    full_payload = pending.pop(input_id)
+                    if full_payload or self.model_uses_mrope:
+                        updates.setdefault(req_id, {})[input_id] = None
         return updates
 
     def _free_encoder_inputs(self, request: Request) -> None:

@@ -116,10 +116,6 @@ CHECKPOINTS = [
         known={
             "image image_sizes: keep_on_cpu": KEEP_ON_CPU,
             "image num_img_tokens: only in Rust": RUST_SIZES,
-            "image token IDs": (
-                "HF tokenizes the text around each image separately, each with a BOS"
-            ),
-            "image placeholders": "see token IDs",
         },
     ),
     Checkpoint(
@@ -263,11 +259,6 @@ CHECKPOINTS = [
         "thinkingmachines/Inkling-2-Small",
         ("image",),
         pixel_step=1 / 64,
-        known={
-            "image vision_pixels: values": (
-                "Rust composites a transparent image on white, Python on a checkerboard"
-            )
-        },
     ),
     Checkpoint(
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
