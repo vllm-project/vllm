@@ -16,6 +16,8 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
 
 class _SeparateBAProjection(nn.ModuleDict):
@@ -40,6 +42,10 @@ class OlmoHybridGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             norm_eps=1e-5,
             a_log_dtype=vllm_config.model_config.dtype,
         )
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        # Batch invariance is validated for the Qwen layer only.
+        return GDNAttentionBackend
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         output = torch.empty_like(hidden_states)

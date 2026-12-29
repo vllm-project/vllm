@@ -19,6 +19,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
@@ -43,6 +44,7 @@ from vllm.multimodal.processing.processor import (
     cached_encode,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .idefics2_vision_model import Idefics2VarlenMetadata, Idefics2VisionTransformer
 from .interfaces import (
@@ -57,6 +59,7 @@ from .interfaces import (
     _require_is_multimodal,
 )
 from .minicpmv import (
+    _I,
     _MAX_FRAMES_PER_VIDEO,
     MiniCPMVDummyInputsBuilder,
     MiniCPMVImageEmbeddingInputs,
@@ -68,7 +71,7 @@ from .minicpmv import (
     _image_kwargs_from_video,
 )
 from .module_mapping import MultiModelKeys
-from .qwen3_5 import Qwen3_5ForCausalLM
+from .qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -82,11 +85,11 @@ from .vision import is_vit_use_data_parallel
 def _minicpmv4_6_field_config(hf_inputs: Mapping[str, torch.Tensor]):
     fields = dict(
         pixel_values=MultiModalFieldConfig.batched("image"),
-        tgt_sizes=MultiModalFieldConfig.batched("image"),
+        tgt_sizes=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
         image_embeds=MultiModalFieldConfig.batched("image"),
         video_pixel_values=MultiModalFieldConfig.batched("video"),
         video_image_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
-        video_tgt_sizes=MultiModalFieldConfig.batched("video"),
+        video_tgt_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         video_embeds=MultiModalFieldConfig.batched("video"),
     )
     if "use_vit_merger" in hf_inputs:
@@ -234,7 +237,7 @@ def _scoped_mm_kwarg(
     return None
 
 
-class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
+class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor[_I]):
     def _resolve_downsample_mode(
         self,
         mm_kwargs: Mapping[str, object],
@@ -524,6 +527,27 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
                 for _ in per_video_pixel_values
             ],
         }
+
+    def process_mm_inputs(
+        self,
+        mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
+    ) -> Mapping[str, NestedTensors]:
+        if not self.info.ctx.get_mm_config().mm_device_do_normalize:
+            return super().process_mm_inputs(mm_data, mm_kwargs)
+
+        mm_inputs: dict = {
+            **super().process_mm_inputs(
+                mm_data, {**mm_kwargs, "do_rescale": False, "do_normalize": False}
+            )
+        }
+        # The image processor casts to float32 even when it skips the rescale.
+        for key in mm_inputs.keys() & {"pixel_values", "video_pixel_values"}:
+            mm_inputs[key] = [
+                u8 if (u8 := pv.to(torch.uint8)).eq(pv).all() else pv
+                for pv in mm_inputs[key]
+            ]
+        return mm_inputs
 
     def _get_prompt_updates(
         self,
@@ -1340,7 +1364,7 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
             all_merged.append(self._apply_mlp_downsample(hs, H, W))
             new_tgt_sizes[b] = torch.tensor(
                 [new_H, new_W],
-                device=device,
+                device=tgt_sizes.device,
                 dtype=tgt_sizes.dtype,
             )
 
@@ -1479,6 +1503,7 @@ class MiniCPMV4_6ForConditionalGeneration(
     SupportsMRoPE,
 ):
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
@@ -1552,6 +1577,9 @@ class MiniCPMV4_6ForConditionalGeneration(
             )
             if self._drop_vision_last_layer():
                 self.vpm.encoder.layers = self.vpm.encoder.layers[:-1]
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
 
             self.vit_merger = MiniCPMV4_6ViTWindowAttentionMerger(
                 config.vision_config,
@@ -1568,9 +1596,13 @@ class MiniCPMV4_6ForConditionalGeneration(
         # picks up the expected text config when introspecting the hf config.
         with self._mark_language_model(vllm_config):
             saved_model_type = config.model_type
-            config.model_type = "qwen3_5_text"
+            is_moe = (
+                vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
+            )
+            text_model = Qwen3_5MoeForCausalLM if is_moe else Qwen3_5ForCausalLM
+            config.model_type = "qwen3_5_moe_text" if is_moe else "qwen3_5_text"
             try:
-                self.language_model = Qwen3_5ForCausalLM(
+                self.language_model = text_model(
                     vllm_config=vllm_config,
                     prefix=maybe_prefix(prefix, "language_model"),
                 )
@@ -1653,16 +1685,19 @@ class MiniCPMV4_6ForConditionalGeneration(
         device = pixel_values[0].device
         target_dtype = self.vpm.embeddings.patch_embedding.weight.dtype
 
+        pixel_dtype = self.input_norm.input_dtype
+        if pixel_dtype and any(pv.is_floating_point() for pv in pixel_values):
+            pixel_dtype = torch.float32
         all_pixel_values = torch.zeros(
             B,
             3,
             P,
             L,
-            dtype=target_dtype,
+            dtype=pixel_dtype or target_dtype,
             device=device,
         )
         for i, pv in enumerate(pixel_values):
-            all_pixel_values[i, ..., : pv.shape[-1]] = pv.to(target_dtype)
+            all_pixel_values[i, ..., : pv.shape[-1]] = pv
 
         num_patches = tgt_sizes.prod(-1)
         max_patches = int(num_patches.max().item())
@@ -1676,7 +1711,7 @@ class MiniCPMV4_6ForConditionalGeneration(
             patch_attn_mask[i, : num_patches[i]] = True
 
         hidden_states = self.vpm.embeddings(
-            all_pixel_values,
+            self.input_norm(all_pixel_values, target_dtype),
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
         )
@@ -1685,7 +1720,7 @@ class MiniCPMV4_6ForConditionalGeneration(
         attention_mask = None
         if self.vpm.prefer_varlen_attention:
             varlen = self.vpm.get_varlen_metadata(patch_attn_mask)
-        elif torch.any(~patch_attn_mask):
+        elif (num_patches < max_patches).any():
             mask_dtype = hidden_states.dtype
             min_val = torch.finfo(mask_dtype).min
             attention_mask = (~patch_attn_mask).to(dtype=mask_dtype) * min_val
@@ -1712,6 +1747,8 @@ class MiniCPMV4_6ForConditionalGeneration(
             )
             if varlen is not None:
                 merged_lens = tgt_sizes.prod(-1)
+                if merged_lens.device != device:
+                    merged_lens = async_tensor_h2d(merged_lens, device)
                 merged_mask = (
                     torch.arange(hidden_states.size(1), device=device)
                     < merged_lens[:, None]

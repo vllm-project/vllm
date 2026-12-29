@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -172,6 +173,7 @@ def _fused_moe_lora_one_shot_kernel(
     BLOCK_K: tl.constexpr,
     EVEN_K: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
+    A_ALIGNED_16: tl.constexpr,
     HAS_ROW_MAP: tl.constexpr,
 ):
     pid_full = tl.program_id(axis=0)
@@ -256,6 +258,10 @@ def _fused_moe_lora_one_shot_kernel(
 
     A_base = cur_A_ptr + lora_id * stride_A_lora + expert_id * stride_A_expert
     B_base = cur_B_ptr + lora_id * stride_B_lora + expert_id * stride_B_expert
+    if A_ALIGNED_16:
+        # A_base comes from a pointer table, so Triton cannot infer alignment.
+        # The host checks it before launch.
+        A_base = tl.multiple_of(A_base, 16)
 
     # SHRINK: tmp[BLOCK_M, BLOCK_R] = x @ A^T, accumulated in fp32 registers.
     offs_r = tl.arange(0, BLOCK_R)
@@ -263,8 +269,9 @@ def _fused_moe_lora_one_shot_kernel(
     # Clamp rank offsets so OOB rows of A / B map to address 0; the mask
     # zeros the loaded values. Required when BLOCK_R > actual_rank
     # (e.g. rank=4 padded to 16) -- without clamping, tl.load would address
-    # the next expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # the next expert's memory. Skipped otherwise: the clamp hides the
+    # contiguity of B's rank dim and scalarizes its loads.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     x_ptrs = x_ptr + offs_x_row[:, None] * stride_xm + offs_k[None, :] * stride_xk
@@ -320,6 +327,42 @@ def _fused_moe_lora_one_shot_kernel(
             tl.store(out_ptrs, prev + acc.to(out_ptr.dtype.element_ty), mask=out_mask)
         else:
             tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=out_mask)
+
+
+def _can_use_aligned_lora_a(
+    lora_a_stacked: list[torch.Tensor], output: torch.Tensor
+) -> bool:
+    """Return True if each LoRA A row base is 16-byte aligned.
+
+    The kernel reads each A base pointer from a table and adds the lora
+    and expert offsets. This checks those base pointers and the strides
+    the kernel uses.
+    """
+    if not lora_a_stacked:
+        return False
+
+    reference = lora_a_stacked[0]
+    if reference.dim() != 4:
+        return False
+
+    expected_shape = reference.shape
+    expected_stride = reference.stride()
+    itemsize = reference.element_size()
+    byte_strides = tuple(stride * itemsize for stride in expected_stride)
+    if byte_strides[3] != itemsize or any(
+        stride % 16 != 0 for stride in byte_strides[:3]
+    ):
+        return False
+
+    return all(
+        weight.dim() == 4
+        and weight.shape == expected_shape
+        and weight.stride() == expected_stride
+        and weight.dtype == output.dtype
+        and weight.device == output.device
+        and weight.data_ptr() % 16 == 0
+        for weight in lora_a_stacked
+    )
 
 
 def _run_fused_moe_lora_one_shot(
@@ -411,6 +454,7 @@ def _run_fused_moe_lora_one_shot(
 
     A_ptrs = _get_ptr(lora_a_stacked, device)
     B_ptrs = _get_ptr(lora_b_stacked, device)
+    a_aligned_16 = _can_use_aligned_lora_a(lora_a_stacked, output)
 
     # Flatten (num_tokens, top_k) → flat_token axis. The kernel addresses
     # output via offs_token * stride_om, which is correct iff the dim-0 /
@@ -480,6 +524,13 @@ def _run_fused_moe_lora_one_shot(
         work_per_expert = topk_weights.numel() / max(num_experts, 1)
         block_k = 128 if work_per_expert >= 16 else 64
 
+    if a_aligned_16 and current_platform.is_cuda_alike():
+        # Aligned A tiles are staged in shared memory with x, one per
+        # pipeline stage. Lower the stage count when they would not fit.
+        stage_shmem_bytes = (BLOCK_M + BLOCK_R) * block_k * output.element_size()
+        max_stages = get_max_shared_memory_bytes(device.index) // stage_shmem_bytes
+        ns = min(ns, max(1, max_stages))
+
     grid = (M_blocks * npid, num_slices, grid_lora_dim)
 
     _fused_moe_lora_one_shot_kernel[grid](
@@ -525,6 +576,7 @@ def _run_fused_moe_lora_one_shot(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         ADD_INPUTS=add_inputs,
+        A_ALIGNED_16=a_aligned_16,
         HAS_ROW_MAP=row_map is not None,
         num_warps=nw,
         num_stages=ns,
@@ -615,8 +667,8 @@ def _fused_moe_lora_small_batch_kernel(
     # Clamp OOB rank lanes so they address row 0 of A/B; the mask zeros
     # the loaded values. Required when BLOCK_R > actual_rank (e.g. rank=4
     # padded to 16) -- without clamping, tl.load would address the next
-    # expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # expert's memory. Skipped otherwise, as in the one-shot kernel.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     # Persistent stride loop: when grid < work_total each program walks
@@ -1079,7 +1131,11 @@ def _fused_moe_lora_kernel(
     )
     # get a_ptr,b_ptr,c_ptr
     cur_a_ptr = a_ptr + (slice_id % num_slice_a) * slice_a_size
-    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(c_ptr.dtype.element_ty))
+    if c_ptr.dtype.element_ty == tl.float32:
+        w_dtype = a_ptr.dtype.element_ty
+    else:
+        w_dtype = c_ptr.dtype.element_ty
+    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(w_dtype))
     cur_c_ptr = c_ptr + (slice_id % num_slice_c) * slice_c_size
 
     offs_k = pid_sk * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
@@ -1176,8 +1232,7 @@ def _fused_moe_lora_kernel(
         # branches (TMA desc path returns fp32, tl.load returns the pointer's
         # element type). Casting to bfloat16 here silently changes fp16 LoRA
         # operands and can produce incorrect results.
-        dot_dtype = a_ptr.dtype.element_ty
-        accumulator += tl.dot(a.to(dot_dtype), b.to(dot_dtype))
+        accumulator += tl.dot(a.to(w_dtype), b.to(w_dtype))
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
@@ -1554,9 +1609,10 @@ def _fused_moe_lora(
     assert output.shape[0] == topk_weights.shape[0]
     assert top_k_num == topk_weights.shape[1]
 
-    # Fast path: single fused kernel
+    # BI keeps the reduction and residual-rounding path fixed across batches.
     if (
-        not fully_sharded
+        not envs.VLLM_BATCH_INVARIANT
+        and not fully_sharded
         and max_lora_rank <= _FUSED_MOE_LORA_ONE_SHOT_MAX_RANK
         and topk_weights.shape[0] > FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS
     ):
@@ -1660,7 +1716,7 @@ def _fused_moe_lora(
 
     a_intermediate_cache1 = torch.zeros(
         intermediate_cache_shape,
-        dtype=output.dtype,
+        dtype=torch.float32 if shrink_split_k > 1 else output.dtype,
         device=device,
     )
 

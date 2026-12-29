@@ -78,6 +78,7 @@ class INCConfig(QuantizationConfig):
         extra_config: dict[str, Any] | None = None,
         data_type: str = "int",
         backend: str = "auto",
+        act_bits: int | None = None,
     ) -> None:
         super().__init__()
 
@@ -120,6 +121,8 @@ class INCConfig(QuantizationConfig):
         self.extra_config = extra_config
         self.data_type = data_type
         self.backend = backend
+        # AutoRound omits activation metadata for weight-only exports.
+        self.act_bits = 16 if act_bits is None else act_bits
         self.pack_factor = Fraction(32, weight_bits)
         self.config_parser = INCConfigParser(self)
         # Modules the checkpoint stores only as a floating-point `weight`;
@@ -307,6 +310,7 @@ class INCConfig(QuantizationConfig):
             extra_config=cls.get_from_keys_or(config, ["extra_config"], None),
             data_type=data_type,
             backend=cls.get_from_keys_or(config, ["backend", "vllm_backend"], "auto"),
+            act_bits=config.get("act_bits"),
         )
         quant_config._validate_raw_config(config)
         return quant_config

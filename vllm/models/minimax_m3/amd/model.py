@@ -13,7 +13,7 @@ The MiniMax-M3-preview config selects a single set of branches:
     * use_gemma_norm == True  -> Gemma-style RMSNorm everywhere
     * attention_output_gate == False
     * scoring_func == "sigmoid" with a routing-bias correction term
-    * "minimax_m3_sparse" layer_types -> a subset of layers run the extra
+    * "indexed_attention" layer_types -> a subset of layers run the extra
       "index" attention branch.
 """
 
@@ -38,8 +38,9 @@ from vllm.config import (
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     _FUSED_QUANT_MAX_M,
@@ -56,7 +57,6 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
-    RoutedExperts,
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
@@ -75,13 +75,15 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kNvfp4DynamicToken,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -105,9 +107,15 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     pp_splits_layer_sharing,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
+from vllm.models.minimax_m3.amd import (
+    akr_arnorm,
+    akr_attn,
+    akr_config,
+    akr_gemm,
+    akr_moe,
+)
 from vllm.models.minimax_m3.amd.glue import M3Glue
 from vllm.models.minimax_m3.amd.glue.carry import Mxfp8Carry
 from vllm.models.minimax_m3.amd.indexer_msa import (
@@ -151,6 +159,7 @@ from vllm.models.minimax_m3.common.mm_preprocess import (
     MiniMaxM3VLProcessingInfo,
 )
 from vllm.models.minimax_m3.common.sparse_attention import (
+    SPARSE_LAYER_TYPES,
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
     MiniMaxM3SparseMetadata,
@@ -179,7 +188,7 @@ logger = init_logger(__name__)
 
 def _sparse_attention_layer_ids(config: PreTrainedConfig) -> set[int]:
     """Layer ids whose attention runs the extra sparse "index" branch."""
-    return {i for i, t in enumerate(config.layer_types) if t == "minimax_m3_sparse"}
+    return {i for i, t in enumerate(config.layer_types) if t in SPARSE_LAYER_TYPES}
 
 
 def _sparse_attention_layer_ordinals(config: PreTrainedConfig) -> dict[int, int]:
@@ -457,30 +466,6 @@ class MiniMaxM3MoE(nn.Module):
                 f"the number of experts {config.num_local_experts}."
             )
 
-        # MiniMax-M3.1 like checkpoints (`quant_method: mxfp8`, `moe_quant_algo:
-        # NVFP4`) have no native NVFP4 MoE backend on ROCm: the routed experts must be
-        # re-quantized online.
-        experts_prefix = f"{prefix}.experts"
-        if (
-            isinstance(quant_config, ModelOptMxFp8Config)
-            and quant_config.moe_quant_algo == "NVFP4"
-            and not quant_config.is_layer_excluded(experts_prefix)
-            and (
-                quant_config.online_quantization_config is None
-                or quant_config.online_quantization_config.resolve_quant_method_cls(
-                    RoutedExperts, experts_prefix
-                )
-                is None
-            )
-        ):
-            raise NotImplementedError(
-                "This MiniMax model with NVFP4 MoE experts "
-                "(`moe_quant_algo: NVFP4`, `moe_quant_format: nvfp4-pack-quantized`) "
-                "is not supported on ROCm. Please use `--quantization-config.moe "
-                "mxfp8` (or `--quantization-config.moe mxfp4`) to re-quantize the "
-                "MoE to MXFP8 (or MXFP4) when loading to serve on ROCm."
-            )
-
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.n_shared_experts = 1
 
@@ -559,6 +544,8 @@ class MiniMaxM3MoE(nn.Module):
             if self.use_aiter_moe_fse
             else RoutedScaleMode.OUTPUT,
             router_logits_dtype=self.gate.out_dtype,
+            # The NVFP4 checkpoint's input_global_scale values are placeholders.
+            qat_activation_key=kNvfp4DynamicToken,
             shared_experts=self.shared_experts,
             n_shared_experts=(
                 self.n_shared_experts if self.is_fused_shared_expert_enabled else None
@@ -569,6 +556,14 @@ class MiniMaxM3MoE(nn.Module):
             ckpt_names=("w1", "w2", "w3"),
             prefix=f"{prefix}.experts",
         )
+
+        self.use_akr_moe = akr_moe.setup(self, config, prefix)
+        self._akr_weights = None
+
+    def process_weights_after_loading(self) -> None:
+        # after the quant methods' passes (finalize_model_weights: children first)
+        if self.use_akr_moe:
+            self._akr_weights = akr_moe.build_weights(self)
 
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
@@ -584,6 +579,8 @@ class MiniMaxM3MoE(nn.Module):
         the shared expert's gate_up_proj (the routed path needs the bf16 rows)."""
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.use_akr_moe:
+            return akr_moe.forward(self, hidden_states).view(num_tokens, hidden_dim)
         if shared_prequant is not None:
             assert self.shared_experts is not None
             self.shared_experts.set_prequant(hidden_states, shared_prequant)
@@ -820,7 +817,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.index_k_norm = MiniMAXGemmaRMSNorm(
             self.idx_head_dim, eps=config.rms_norm_eps
         )
-        self.index_rotary_emb = self.rotary_emb
 
         # Attention-backend wiring.
         vllm_config = get_current_vllm_config()
@@ -849,6 +845,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # One fused kernel inserts both caches, so NVFP4 K/V needs an NVFP4
         # index cache.
         self.use_nvfp4_kv = get_kv_quant_mode(self.kv_cache_dtype).is_nvfp4
+        self.akr_qkv_insert = akr_attn.qkv_on(self)
         # Whether the attention can emit MXFP8 for o_proj; resolved on first use.
         self._o_proj_mxfp8: bool | None = None
         # Indexer and main attention are separate impls. This indexer is
@@ -1136,9 +1133,63 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
-        # Single fused projection emitting [q | k | v | index_q | index_k].
-        qkv, _ = self.qkv_proj(hidden_states)
+        fwd_slot_mapping = get_forward_context().slot_mapping
+        if (
+            self.akr_qkv_insert
+            and isinstance(fwd_slot_mapping, dict)
+            and self.layer_name in fwd_slot_mapping
+        ):
+            # the QKV GEMM (its split-K partials where amd_kernels defers the
+            # reduce) and the norm / RoPE / NVFP4 inserts in one library call
+            assert self.indexer is not None
+            q, index_q = akr_attn.qkv_norm_rope_nvfp4_insert(
+                self,
+                hidden_states,
+                positions,
+                fwd_slot_mapping[self.layer_name],
+                fwd_slot_mapping[self.indexer.index_cache.prefix],
+            )
+            attn_output = self._attend_nvfp4(q, index_q)
+        else:
+            # Single fused projection emitting [q | k | v | index_q | index_k].
+            qkv, _ = self.qkv_proj(hidden_states)
+            attn_output = self.attend(positions, qkv)
+        output, _ = self.o_proj(attn_output)
+        return output
 
+    def _attend_nvfp4(
+        self, q: torch.Tensor, index_q: torch.Tensor
+    ) -> torch.Tensor | QuantizedActivation:
+        """The NVFP4 attention -> o_proj's input: on pure decode steps the decode's
+        MXFP8 output, from amd_kernels (`akr_attn.oproj_quant`) or, with its
+        attention route off, from the in-tree decode (`_emits_o_proj_mxfp8`)."""
+        index_arg = None if self.skip_index_topk else index_q
+        quant = akr_attn.oproj_quant(self, q.shape[0])
+        if (
+            quant is None
+            and not akr_config.on("attention")
+            and self._emits_o_proj_mxfp8()
+        ):
+            out_q = q.new_empty((q.shape[0], self.q_size), dtype=MXFP8_VALUE_DTYPE)
+            out_scale = q.new_empty(
+                (q.shape[0], self.q_size // MXFP8_BLOCK_SIZE),
+                dtype=MXFP8_SCALE_DTYPE,
+            )
+            self._run_attention(q, index_arg, None, out_q=out_q, out_scale=out_scale)
+            return QuantizedActivation(
+                out_q, out_scale, q.dtype, out_q.shape, kMxfp8Dynamic
+            )
+        output = torch.empty_like(q)
+        self._run_attention(q, index_arg, output, quant)
+        if quant is None:
+            return output
+        return akr_attn.oproj_input(quant, q.shape[0], self.q_size)
+
+    def attend(
+        self, positions: torch.Tensor, qkv: torch.Tensor
+    ) -> torch.Tensor | QuantizedActivation:
+        """The attention of this rank's heads, before o_proj. Returns the output buffer
+        itself: under breakable capture `_run_attention` returns a weak view of it."""
         # Horizontally-fused per-head Gemma QK-norm + partial NeoX RoPE on the
         # main (q/k) and index (index_q/index_k) branches, all read straight out
         # of the single fused ``qkv`` tensor. Once the paged caches are bound the
@@ -1158,7 +1209,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             or self.layer_name not in fwd_slot_mapping
         ):
             # Memory-profiling run: caches not yet bound, slot_mapping is empty.
-            return qkv.new_zeros((num_tokens, self.hidden_size))
+            return qkv.new_zeros((num_tokens, self.q_size))
 
         main_slot_mapping = fwd_slot_mapping[self.layer_name]
         if self.use_nvfp4_kv:
@@ -1169,26 +1220,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 main_slot_mapping,
                 fwd_slot_mapping[self.indexer.index_cache.prefix],
             )
-            index_arg = None if self.skip_index_topk else index_q
-            attn_output: torch.Tensor | QuantizedActivation
-            if self._emits_o_proj_mxfp8():
-                # Decode-only: the attention kernel writes MXFP8 for o_proj.
-                out_q = q.new_empty((q.shape[0], self.q_size), dtype=MXFP8_VALUE_DTYPE)
-                out_scale = q.new_empty(
-                    (q.shape[0], self.q_size // MXFP8_BLOCK_SIZE),
-                    dtype=MXFP8_SCALE_DTYPE,
-                )
-                self._run_attention(
-                    q, index_arg, None, out_q=out_q, out_scale=out_scale
-                )
-                attn_output = QuantizedActivation(
-                    out_q, out_scale, q.dtype, out_q.shape, kMxfp8Dynamic
-                )
-            else:
-                output = torch.empty_like(q)
-                attn_output = self._run_attention(q, index_arg, output)
-            output, _ = self.o_proj(attn_output)
-            return output
+            return self._attend_nvfp4(q, index_q)
         q = qkv.new_empty((num_tokens, self.q_size))
         key_cache = value_cache = page16_slot_mapping = None
         k_scale = v_scale = None
@@ -1385,8 +1417,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 )
 
         output = torch.empty_like(q)
-        attn_output = self._run_attention(q, index_q, output)
-        output, _ = self.o_proj(attn_output)
+        self._run_attention(q, index_q, output)
         return output
 
     def _emits_o_proj_mxfp8(self) -> bool:
@@ -1417,6 +1448,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         query: torch.Tensor,
         index_query: torch.Tensor | None,
         output: torch.Tensor | None,
+        quant_out: tuple[torch.Tensor, torch.Tensor, int] | None = None,
         out_q: torch.Tensor | None = None,
         out_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
@@ -1495,7 +1527,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 output,
                 decode_sparse_table=decode_sparse_table,
             )
-        return self.impl.forward(self, query, self.kv_cache, output)
+        kw = {} if quant_out is None else {"quant_out": quant_out}  # the NVFP4 impl's
+        return self.impl.forward(self, query, self.kv_cache, output, **kw)
 
 
 def _mxfp8_linear_kernel(linear: nn.Module):
@@ -1518,7 +1551,12 @@ def _can_fuse_input_norm_mxfp8(qkv_proj: nn.Module) -> bool:
         return False
     kernel = _mxfp8_linear_kernel(qkv_proj)
     return isinstance(
-        kernel, (RocmDotScaledMxfp8LinearKernel, AiterFlyDSLMxfp8LinearKernel)
+        kernel,
+        (
+            RocmDotScaledMxfp8LinearKernel,
+            AiterFlyDSLMxfp8LinearKernel,
+            AiterTritonMxfp8LinearKernel,
+        ),
     ) and kernel.supports_quantized_input(qkv_proj)
 
 
@@ -1598,7 +1636,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.post_attention_layernorm = MiniMAXGemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.fuse_input_norm_mxfp8 = _can_fuse_input_norm_mxfp8(self.self_attn.qkv_proj)
+        self.akr_qkv = akr_gemm.mark_akr_linear(self.self_attn.qkv_proj)
+        akr_gemm.mark_akr_linear(self.self_attn.o_proj)
+        self.fuse_input_norm_mxfp8 = not self.akr_qkv and _can_fuse_input_norm_mxfp8(
+            self.self_attn.qkv_proj
+        )
         if self.fuse_input_norm_mxfp8:
             logger.info_once("Fusing input_layernorm with qkv_proj's MXFP8 input quant")
         # The FFN's first projection: the dense MLP's, or the MoE shared
@@ -1606,6 +1648,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ffn_mlp = (
             self.block_sparse_moe.shared_experts if self.is_moe_layer else self.mlp
         )
+        if self.is_moe_layer and self.block_sparse_moe.use_akr_moe:
+            ffn_mlp = None  # the amd_kernels MoE block runs its shared expert itself
+        elif ffn_mlp is not None:
+            akr_gemm.mark_akr_linear(ffn_mlp.gate_up_proj)
+            akr_gemm.mark_akr_linear(ffn_mlp.down_proj)
         self.fuse_post_norm_mxfp8 = ffn_mlp is not None and _can_fuse_input_norm_mxfp8(
             ffn_mlp.gate_up_proj
         )
@@ -1616,6 +1663,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 "Fusing post_attention_layernorm with the FFN gate_up_proj's "
                 "MXFP8 input quant"
             )
+        # the FFN all-reduce deferred into the next norm (MiniMaxM3Model plans it)
+        self.akr_defer_ffn: str | None = None
 
     def forward(
         self,
@@ -1640,6 +1689,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         elif residual is None:
             residual = hidden_states
             attn_input = self.input_layernorm(hidden_states)
+        elif self.akr_qkv:
+            # the previous FFN's deferred all-reduce, if any, + add + norm + quant
+            attn_input, residual = akr_arnorm.input_norm(
+                hidden_states, residual, self.input_layernorm, self.self_attn.qkv_proj
+            )
         elif self.fuse_input_norm_mxfp8:
             x_q, x_scale, residual = gemma_fused_add_rmsnorm_mxfp8(
                 hidden_states,
@@ -1656,6 +1710,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=attn_input,
         )
+
+        if self.akr_defer_ffn is not None:
+            # None outside the kernels' rows and DBO microbatches: the stock path runs
+            tail = akr_arnorm.layer_tail(self, hidden_states, residual)
+            if tail is not None:
+                return tail
 
         # the glue: the whole MoE half from the o_proj partial, when this
         # forward's plan selected it (glue/runtime.py)
@@ -1707,7 +1767,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1795,8 +1855,16 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             )
             if use_nvfp4_kv:
                 # A TP collective (IPC buffers), outside graph capture.
-                init_rocm_nvfp4_indexer_decode_cp(
-                    vllm_config.model_config.max_model_len
+                if not akr_config.on("indexer"):
+                    init_rocm_nvfp4_indexer_decode_cp(
+                        vllm_config.model_config.max_model_len
+                    )
+                # the decode scorer (a TP collective) and every variant's warm-up
+                akr_attn.init_and_warm_up(
+                    vllm_config,
+                    config.num_attention_heads // tp_size,
+                    num_kv_heads,
+                    num_index_heads,
                 )
         else:
             self.topk_indices_buffer = None
@@ -1843,9 +1911,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self._mono: MonoDecode | None = None
         if vllm_config.kernel_config.monokernel:
             self._init_monokernel(vllm_config)
+        self.akr_arnorm = False
+        if akr_config.on("norm"):
+            self._plan_akr_arnorm(vllm_config)
 
-        # MiniMax-M3.1 TP4 glue paths (glue/): None where they do not apply
-        self.m3_glue = M3Glue.create(self, vllm_config)
+        # MiniMax-M3.1 TP4 glue paths (glue/): None where they do not apply, and
+        # off while amd_kernels routes run (they own the same MoE half)
+        self.m3_glue = None if akr_config.routes() else M3Glue.create(self, vllm_config)
 
     def _init_monokernel(self, vllm_config: VllmConfig) -> None:
         """Run the selected MiniMax-M3 monokernels (`mono/selection.py`) that fit:
@@ -1909,6 +1981,46 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
         return None
 
+    def _plan_akr_arnorm(self, vllm_config: VllmConfig) -> None:
+        layers = self.layers[self.start_layer : self.end_layer]
+        reason = akr_arnorm.unsupported_reason(vllm_config)
+        if reason is None and self.specialized_decode_config is not None:
+            reason = "the specialized decode owns the layers"
+        if reason is None:
+            for layer in layers:
+                if not akr_gemm.is_akr_layer(layer.self_attn.qkv_proj):
+                    reason = f"layer {layer.layer_id} qkv is not on amd_kernels"
+                    break
+                if layer.is_moe_layer:
+                    if not getattr(layer.block_sparse_moe, "use_akr_moe", False):
+                        reason = f"layer {layer.layer_id} MoE is not on amd_kernels"
+                        break
+                elif not (
+                    akr_gemm.is_akr_layer(layer.mlp.gate_up_proj)
+                    and akr_gemm.is_akr_layer(layer.mlp.down_proj)
+                ):
+                    reason = f"layer {layer.layer_id} dense MLP is not on amd_kernels"
+                    break
+        if reason is not None:
+            logger.warning("amd_kernels norm off: %s", reason)
+            return
+        # each FFN all-reduce runs in the next norm, the last one in the final norm
+        for layer in layers:
+            layer.akr_defer_ffn = "next"
+        layers[-1].akr_defer_ffn = "final"
+        self.akr_arnorm = True
+        logger.info(
+            "amd_kernels norm: %d attention sites and %d deferred FFN "
+            "all-reduces on amd_kernels",
+            len(layers),
+            len(layers),
+        )
+
+    def process_weights_after_loading(self) -> None:
+        # after every layer's own processing (children first)
+        if self.akr_arnorm:
+            akr_arnorm.init(self)
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -1960,6 +2072,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             if decode is None:
                 for idx, layer in enumerate(layers, start=self.start_layer):
                     hidden_states, residual = layer(positions, hidden_states, residual)
+                    if isinstance(hidden_states, akr_arnorm.DeferredFfn):
+                        # the next layer's residual exists only after the next
+                        # norm's all-reduce: the norm appends the tap
+                        if idx + 1 in self.aux_hidden_state_layers:
+                            hidden_states.taps = aux_hidden_states
+                        continue
                     self._maybe_add_hidden_state(
                         aux_hidden_states, idx + 1, hidden_states, residual
                     )
@@ -1991,7 +2109,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 }
             )
 
-        hidden_states, _ = self.norm(hidden_states, residual)
+        if isinstance(hidden_states, akr_arnorm.DeferredFfn):
+            hidden_states, _ = akr_arnorm.deferred_norm(
+                hidden_states, residual, self.norm
+            )
+        else:
+            hidden_states, _ = self.norm(hidden_states, residual)
 
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
