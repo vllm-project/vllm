@@ -1001,6 +1001,18 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
             prompt, tokenizer_truncated = self._tokenize_text_prompt(prompt, params)
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        elif (
+            "prompt_token_ids" in prompt
+            # `_prompt_embeds` / `prompt_embeds` prompts carry the renderer's
+            # own embeds placeholder sentinel, which is >= the vocabulary and
+            # replaced before the embedding lookup: not caller-supplied IDs.
+            and "_prompt_embeds" not in prompt
+            and "prompt_embeds" not in prompt
+        ):
+            # IDs the caller passed directly were never produced by the
+            # tokenizer, which cannot emit ids outside its own vocabulary:
+            # validate them before they can index the embedding table.
+            self.validate_token_ids(cast(Sequence[int], prompt["prompt_token_ids"]))
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
@@ -1057,6 +1069,18 @@ class BaseRenderer(ABC, Generic[_T]):
                 prompt, params
             )
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        elif (
+            "prompt_token_ids" in prompt
+            # `_prompt_embeds` / `prompt_embeds` prompts carry the renderer's
+            # own embeds placeholder sentinel, which is >= the vocabulary and
+            # replaced before the embedding lookup: not caller-supplied IDs.
+            and "_prompt_embeds" not in prompt
+            and "prompt_embeds" not in prompt
+        ):
+            # IDs the caller passed directly were never produced by the
+            # tokenizer, which cannot emit ids outside its own vocabulary:
+            # validate them before they can index the embedding table.
+            self.validate_token_ids(cast(Sequence[int], prompt["prompt_token_ids"]))
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
