@@ -194,6 +194,11 @@ def is_init_field(cls: ConfigType, name: str) -> bool:
     return get_field(cls, name).init
 
 
+@runtime_checkable
+class SupportsPostReplace(Protocol):
+    def _post_replace(self, source: Any, changes: Mapping[str, Any]) -> None: ...
+
+
 def replace(dataclass_instance: ConfigT, /, **kwargs) -> ConfigT:
     """Like [`dataclasses.replace`](https://docs.python.org/3/library/dataclasses.html#dataclasses.replace),
     but compatible with Pydantic dataclasses which use `pydantic.fields.Field` instead
@@ -205,7 +210,10 @@ def replace(dataclass_instance: ConfigT, /, **kwargs) -> ConfigT:
         if is_init_field(cls, f.name)
     }
     dataclass_dict.update(kwargs)
-    return cls(**dataclass_dict)
+    result = cls(**dataclass_dict)
+    if isinstance(result, SupportsPostReplace):
+        result._post_replace(dataclass_instance, kwargs)
+    return result
 
 
 def getattr_iter(
