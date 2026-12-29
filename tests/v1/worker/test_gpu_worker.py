@@ -522,11 +522,25 @@ def _plan_platform(name="NVIDIA H100 PCIe"):
     )
 
 
+def _plan_world(*peer_votes: int):
+    """A world group whose other ranks cast `peer_votes`; records our votes."""
+    votes: list[int] = []
+
+    def cpu_all_reduce_(tensor):
+        votes.append(int(tensor.item()))
+        return tensor.add_(sum(peer_votes))
+
+    return SimpleNamespace(
+        world_size=1 + len(peer_votes), cpu_all_reduce_=cpu_all_reduce_, votes=votes
+    )
+
+
 @pytest.fixture
 def plan_env(monkeypatch: pytest.MonkeyPatch, tmp_path):
     """Enable the startup plan, isolated under a tmp cache root."""
     monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(startup_plan, "get_world_group", _plan_world)
     with patch.object(startup_plan, "current_platform", _plan_platform()):
         yield
 
@@ -564,6 +578,27 @@ def test_startup_plan_apply_gate(plan_env):
     explicit = _plan_worker(kv_bytes=7 * GiB_bytes)
     maybe_apply_startup_plan(explicit)
     assert explicit.cache_config.kv_cache_memory_bytes == 7 * GiB_bytes
+
+
+@pytest.mark.parametrize("peer_accepts", [True, False])
+@pytest.mark.parametrize("case", ["usable", "less_memory", "no_plan"])
+def test_startup_plan_needs_every_rank(plan_env, monkeypatch, case, peer_accepts):
+    """A plan applies on all ranks or none, and a rank without one still votes:
+    otherwise ranks run a different number of forwards and startup hangs."""
+    if case != "no_plan":
+        maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
+    world = _plan_world(int(peer_accepts))
+    monkeypatch.setattr(startup_plan, "get_world_group", lambda: world)
+
+    free_memory = (60 if case == "less_memory" else 78) * GiB_bytes
+    worker = _plan_worker(free_memory=free_memory)
+    maybe_apply_startup_plan(worker)
+
+    assert world.votes == [int(case == "usable")]
+    applied = case == "usable" and peer_accepts
+    assert worker.cache_config.kv_cache_memory_bytes == (
+        50 * GiB_bytes if applied else None
+    )
 
 
 def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):

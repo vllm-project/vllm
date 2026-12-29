@@ -12,10 +12,10 @@ When `VLLM_ENABLE_STARTUP_PLAN=1`, each worker persists that value under
 the torch.compile cache), keyed by a fingerprint of everything the value
 depends on, and later boots apply it automatically -- skipping the
 memory-profiling measurement and the CUDA-graph memory estimation pass --
-if and only if the fingerprint matches and the device has at least as much
-free memory as when the plan was recorded. On any mismatch the worker
-falls back to full profiling, so a stale plan costs nothing and is never
-trusted.
+if and only if, on every rank, the fingerprint matches and the device has at
+least as much free memory as when the plan was recorded. On any mismatch all
+workers fall back to full profiling, so a stale plan costs nothing and is
+never trusted.
 """
 
 import hashlib
@@ -28,6 +28,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
+from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -143,10 +144,25 @@ def _applicable_kv_cache_memory_bytes(
     return kv_bytes
 
 
+def _all_ranks_accept(accept: bool) -> bool:
+    """Whether every rank can apply its plan.
+
+    Profiling can run the forward once more than applying a plan does, so ranks
+    that decide differently would wait for each other in the forward's
+    collectives. The world group is used because expert parallelism runs those
+    collectives across data-parallel engines.
+    """
+    world_group = get_world_group()
+    votes = torch.tensor([int(accept)], dtype=torch.int32, device="cpu")
+    world_group.cpu_all_reduce_(votes)
+    return int(votes.item()) == world_group.world_size
+
+
 def maybe_apply_startup_plan(worker: "Worker") -> None:
     """If enabled and `--kv-cache-memory` was not set explicitly, apply a
     persisted plan by setting `worker.cache_config.kv_cache_memory_bytes`.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
+    Collective over the world group: the plan is applied on every rank or on
+    none. No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
     if (
         not envs.VLLM_ENABLE_STARTUP_PLAN
         or worker.cache_config.kv_cache_memory_bytes is not None
@@ -159,11 +175,21 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
         _pp_transport_in_use(worker),
     )
     plan = _load_plan(fingerprint)
-    if plan is None:
-        return
     current_free_memory = worker.init_snapshot.free_memory
-    kv_bytes = _applicable_kv_cache_memory_bytes(plan, current_free_memory)
-    if kv_bytes is None:
+    kv_bytes = (
+        _applicable_kv_cache_memory_bytes(plan, current_free_memory)
+        if plan is not None
+        else None
+    )
+    # Every rank votes, including one that has no plan to apply.
+    all_ranks_accept = _all_ranks_accept(kv_bytes is not None)
+    if plan is None or kv_bytes is None:
+        return
+    if not all_ranks_accept:
+        logger.info(
+            "Startup plan not applied: another rank cannot use its plan; "
+            "falling back to full memory profiling."
+        )
         return
     logger.info(
         "Applying persisted startup plan (fingerprint %s): "
