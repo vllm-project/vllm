@@ -409,7 +409,7 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
     """Linear method for AWQ Marlin.
 
     Uses choose_mp_linear_kernel to select the best available kernel
-    (Conch, Exllama, or Marlin) for the current platform.
+    (e.g. Marlin, Humming or Conch) for the current platform.
 
     Args:
         quant_config: The AWQ Marlin quantization config.

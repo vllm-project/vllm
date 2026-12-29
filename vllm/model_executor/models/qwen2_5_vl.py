@@ -43,10 +43,6 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.config.multimodal import VideoDummyOptions
 from vllm.distributed import parallel_state
@@ -58,7 +54,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
-from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -77,6 +73,7 @@ from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    PlaceholderRange,
     VideoItem,
 )
 from vllm.multimodal.parse import MultiModalDataItems
@@ -95,7 +92,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
-from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
+from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin, get_capture_grid_thw
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle,
@@ -109,8 +106,8 @@ from .interfaces import (
 )
 from .qwen2_vl import (
     Qwen2VLDummyInputsBuilder,
+    Qwen2VLFeatureProcessor,
     Qwen2VLMultiModalDataParser,
-    Qwen2VLMultiModalProcessor,
     Qwen2VLProcessingInfo,
 )
 from .utils import (
@@ -426,17 +423,6 @@ class Qwen2_5_VisionAttention(nn.Module):
         return output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen2_5_VisionBlock(nn.Module):
     def __init__(
         self,
@@ -450,7 +436,7 @@ class Qwen2_5_VisionBlock(nn.Module):
     ) -> None:
         super().__init__()
         if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+            norm_layer = partial(LayerNorm, eps=1e-6, enforce_enable=True)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.attn = Qwen2_5_VisionAttention(
@@ -492,13 +478,6 @@ class Qwen2_5_VisionBlock(nn.Module):
         return x
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen2_5_VisionPatchEmbed(nn.Module):
     def __init__(
         self,
@@ -528,13 +507,6 @@ class Qwen2_5_VisionPatchEmbed(nn.Module):
         return x
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen2_5_VisionPatchMerger(nn.Module):
     def __init__(
         self,
@@ -634,7 +606,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
         )
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
         # FP8 attention: Q/K/V become independent contiguous tensors after
         # quantization, so FlashInfer cu_seqlens uses uniform stride.
@@ -1148,8 +1120,14 @@ class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
 
+    def get_video_pruning_rate(self) -> float | None:
+        mm_config = self.ctx.get_mm_config()
+        if not mm_config.is_multimodal_pruning_enabled():
+            return None
+        return mm_config.video_pruning_rate
 
-class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
+
+class Qwen2_5_VLMultiModalProcessor(Qwen2VLFeatureProcessor):
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
@@ -1604,6 +1582,8 @@ class Qwen2_5_VLForConditionalGeneration(
         multimodal_embeddings: Sequence[torch.Tensor],
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -1618,6 +1598,7 @@ class Qwen2_5_VLForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Unused. Media boundaries are inferred from input IDs.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -1779,39 +1760,12 @@ class Qwen2_5_VLForConditionalGeneration(
         max_window_seqs_per_batch = self.visual.get_encoder_cudagraph_max_window_seqs(
             token_budget, max_batch_size, max_frames_per_batch
         )
-        # Use ceil here (not floor) so total captured capacity is never smaller
-        # than token_budget when token_budget is not divisible by max_batch_size
-        # (e.g., 324 budget with max_batch_size=8). Floor under-allocates
-        # input_buffer and can fail replay copy for valid single-item batches.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-
-        frames_per_item = max_frames_per_batch // max_batch_size
-        if frames_per_item > 1:
-            # Build the capture grid using a video-format layout so that
-            # cu_seqlens is sized for video replays from the start.
-            # cu_seqlens has one entry per attention sequence (one per frame),
-            # so using T > 1 per item makes the buffer large enough without
-            # relying solely on padding.
-            # Ceiling ensures frames_per_item * tokens_per_frame >= per_mm_item_output
-            # so the pixel_values buffer covers any valid single-item replay.
-            tokens_per_frame = (
-                per_mm_item_output + frames_per_item - 1
-            ) // frames_per_item
-            # Video-format grid_config (T=frames_per_item).
-            grid_config = [
-                [
-                    frames_per_item,
-                    spatial_merge_size,
-                    tokens_per_frame * spatial_merge_size,
-                ]
-                for _ in range(max_batch_size)
-            ]
-        else:
-            # Image-format grid_config (T=1).
-            grid_config = [
-                [1, spatial_merge_size, per_mm_item_output * spatial_merge_size]
-                for _ in range(max_batch_size)
-            ]
+        grid_config = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            spatial_merge_size,
+            self.visual.rotary_pos_emb.max_position_embeddings,
+        )
 
         # Create dummy pixel_values; uint8 when normalization is fused
         # on-device. Contents are overwritten before every replay.

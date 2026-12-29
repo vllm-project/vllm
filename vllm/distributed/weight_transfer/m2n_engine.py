@@ -507,7 +507,12 @@ class M2NWeightTransferEngine(
         try:
             if self._next_parameter_index != len(self._metas):
                 raise RuntimeError("did not load the complete nccl_m2n update")
-            finish_reload(self.model, self.model_config, self.device)
+            finish_reload(
+                self.model,
+                self.model_config,
+                self.device,
+                allow_partial=self.config.allow_partial_updates,
+            )
         finally:
             self._staging = {}
 
@@ -566,7 +571,7 @@ class M2NWeightTransferEngine(
         order = m2n_issue_order(self._routes, self._ordered, indices)
         consume = iter(sorted(self._ordered.intersection(indices)))
         next_consume = next(consume, None)
-        caller_stream = torch.cuda.current_stream()
+        caller_stream = torch.accelerator.current_stream()
         for route_index, nbytes in self._staging_bytes.items():
             if route_index not in self._staging:
                 self._staging[route_index] = torch.empty(
