@@ -235,6 +235,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 expert_gate=self.shared_expert_gate,
                 is_sequence_parallel=self.is_sequence_parallel,
                 disable_tp=self.replicate_shared_expert,
+                is_shared_expert=not self.replicate_shared_expert,
                 prefix=f"{prefix}.shared_expert",
             )
 

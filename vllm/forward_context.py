@@ -79,6 +79,21 @@ class DPMetadata:
 
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
+    _group_max_tokens: dict[tuple[int, int], int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def max_tokens_in_group(self, dp_rank: int, group_size: int) -> int:
+        """Cache the padding length across layers for a contiguous DP subgroup."""
+        if self._group_max_tokens is None:
+            self._group_max_tokens = {}
+        start = dp_rank // group_size * group_size
+        key = start, group_size
+        if key not in self._group_max_tokens:
+            counts = self.num_tokens_across_dp_cpu
+            assert counts.device.type == "cpu"
+            self._group_max_tokens[key] = int(counts.narrow(0, start, group_size).max())
+        return self._group_max_tokens[key]
 
     @staticmethod
     def make(

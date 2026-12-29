@@ -50,6 +50,7 @@ class ParallelGroup(enum.StrEnum):
     Q_PROJ = "q_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
+    SHARED_EXPERT = "shared_expert"
 
     @classmethod
     def _missing_(cls, value: object) -> "ParallelGroup | None":
@@ -908,9 +909,22 @@ class ParallelConfig:
         attn_tp = tp_groups.pop(attention, None)
         if attn_tp and attn_tp * pcp_groups.setdefault(attention, tp // attn_tp) != tp:
             raise ValueError("tp.attention x pcp.attention must equal tp.")
+        shared = ParallelGroup.SHARED_EXPERT
+        if shared in pcp_groups or shared in dcp_groups:
+            raise ValueError("Use -tp.shared_expert to shard shared expert weights.")
+        if shared in tp_groups:
+            size = tp_groups[shared]
+            width = tp * pcp
+            if size != tp and (size % width or width * self.data_parallel_size % size):
+                raise ValueError(
+                    f"tp.shared_expert={size} must equal TP ({tp}) or TP × PCP "
+                    f"({tp * pcp}) times a divisor of DP ({self.data_parallel_size})."
+                )
+            if self.enable_elastic_ep:
+                raise ValueError("tp.shared_expert requires a fixed set of ranks.")
         for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
             for group, size in groups.items():
-                if tp % size:
+                if group != shared and tp % size:
                     raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
         if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
             raise ValueError("-pcp.<group> requires pcp=1.")

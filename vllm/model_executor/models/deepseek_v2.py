@@ -65,6 +65,9 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    shared_expert_linear_kwargs,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -259,20 +262,21 @@ class DeepseekV2MLP(nn.Module):
         reduce_results: bool = True,
         is_sequence_parallel=False,
         prefix: str = "",
+        *,
+        is_shared_expert: bool = False,
     ) -> None:
         super().__init__()
-
-        # If is_sequence_parallel, the input and output tensors are sharded
-        # across the ranks within the tp_group. In this case the weights are
-        # replicated and no collective ops are needed.
-        # Otherwise we use standard TP with an allreduce at the end.
+        tp_kwargs = shared_expert_linear_kwargs(intermediate_size, is_shared_expert)
+        self.shared_expert_tp = bool(tp_kwargs)
+        disable_tp = is_sequence_parallel and not tp_kwargs
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
-            disable_tp=is_sequence_parallel,
+            disable_tp=disable_tp,
             prefix=f"{prefix}.gate_up_proj",
+            **tp_kwargs,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -280,8 +284,9 @@ class DeepseekV2MLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=reduce_results,
-            disable_tp=is_sequence_parallel,
+            disable_tp=disable_tp,
             prefix=f"{prefix}.down_proj",
+            **tp_kwargs,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -377,6 +382,7 @@ class DeepseekV2MoE(nn.Module):
                 is_sequence_parallel=self.is_sequence_parallel,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
+                is_shared_expert=True,
             )
 
         self.experts = FusedMoEFactory(

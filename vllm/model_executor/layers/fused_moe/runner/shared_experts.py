@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from enum import IntEnum
+from typing import TypedDict
 
 import torch
+import torch.nn.functional as F
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
+from vllm.distributed import GroupCoordinator, get_token_group, get_tp_group_override
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -21,6 +25,25 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
+
+
+class _LinearKwargs(TypedDict, total=False):
+    tp_group: GroupCoordinator
+
+
+def shared_expert_linear_kwargs(
+    intermediate_size: int, is_shared_expert: bool
+) -> _LinearKwargs:
+    """Only pass a group to platform linear layers for an explicit override."""
+    if not is_shared_expert:
+        return {}
+    group = get_tp_group_override(ParallelGroup.SHARED_EXPERT)
+    if group is not None and intermediate_size % group.world_size:
+        raise ValueError(
+            f"tp.shared_expert={group.world_size} must divide the shared expert "
+            f"intermediate size ({intermediate_size})."
+        )
+    return {"tp_group": group} if group is not None else {}
 
 
 class SharedExpertsOrder(IntEnum):
@@ -55,6 +78,16 @@ class SharedExperts(torch.nn.Module):
         self._output: list[torch.Tensor | None] = [None, None]
         self._layer = layer
         self._moe_config = moe_config
+        self._token_group = get_token_group(
+            ParallelGroup.SHARED_EXPERT,
+            is_sequence_parallel=moe_config.is_sequence_parallel,
+        )
+        if self._token_group is not None and not getattr(
+            layer, "shared_expert_tp", False
+        ):
+            raise ValueError(
+                f"{type(layer).__name__} does not support -tp.shared_expert."
+            )
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
 
@@ -98,7 +131,9 @@ class SharedExperts(torch.nn.Module):
         #     streams become independent branches under CUDA graph capture,
         #     and replay order is not guaranteed to match across ranks, which
         #     deadlocks NCCL (https://github.com/vllm-project/vllm/issues/60845).
-        if self._lora_fully_sharded:
+        # All peers must issue shared collectives in the same order, even
+        # when their local token counts select different overlap schedules.
+        if self._lora_fully_sharded or self._token_group is not None:
             return True
 
         # Both these comm backends have been shown to be safe for shared expert overlap.
@@ -176,6 +211,30 @@ class SharedExperts(torch.nn.Module):
         self._output[self._output_idx] = None
         return output
 
+    def _forward_sharded(
+        self, x: torch.Tensor, group: GroupCoordinator
+    ) -> torch.Tensor:
+        rows = x.shape[0]
+        pc = self._moe_config.moe_parallel_config
+        dp_size = group.world_size // (pc.pcp_size * pc.sp_size)
+        if dp_size > 1:
+            # The DP metadata counts rows per PCP rank, before SP splits them.
+            metadata = get_forward_context().dp_metadata
+            assert metadata is not None
+            max_rows = metadata.max_tokens_in_group(pc.dp_rank, dp_size)
+            # Even a fully idle subgroup can participate with one dummy row.
+            capacity = max(1, (max_rows + pc.sp_size - 1) // pc.sp_size)
+            if rows > capacity:
+                raise ValueError(
+                    f"Got {rows} shared expert rows, expected at most {capacity} "
+                    f"on DP rank {pc.dp_rank}."
+                )
+            if rows < capacity:
+                x = F.pad(x, (0, 0, 0, capacity - rows))
+        gathered = group.all_gather(x.contiguous(), dim=0)
+        partial = self._layer(gathered)
+        return group.reduce_scatter(partial, dim=0)[:rows]
+
     def forward(
         self,
         shared_experts_input: torch.Tensor,
@@ -188,6 +247,11 @@ class SharedExperts(torch.nn.Module):
 
         assert self._output[self._output_idx] is None
 
-        self._output[self._output_idx] = self._layer(shared_experts_input)
+        if self._token_group is not None:
+            self._output[self._output_idx] = self._forward_sharded(
+                shared_experts_input, self._token_group
+            )
+        else:
+            self._output[self._output_idx] = self._layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None

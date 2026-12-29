@@ -148,6 +148,7 @@ Parallelism groups let layers split work differently on the same GPUs. A flag su
 ```text
 model
 ├── q_proj
+├── shared_expert
 └── attention
     └── indexer
 ```
@@ -166,6 +167,14 @@ Support for group overrides depends on the model and attention backend. Startup 
 | `-tp 4 -pcp.attention 2` | Split prefill tokens across pairs of ranks during attention. |
 | `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
 | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
+
+### Shared expert weights
+
+Use `-tp.shared_expert N` to split the shared expert's gate, up, and down projections into **N total shards**. The intermediate size must be divisible by N. Choose the model TP size or `TP × PCP × D`, where D divides the DP size. Each group stays within one pipeline stage. Omitting the flag preserves the model's default, including replicated weights for sequence-parallel DeepSeek MoE layers.
+
+For example, `-tp 2 -dp 4 -tp.shared_expert 4` splits the weights across two consecutive DP ranks at a time. With replicated TP inputs, each TP rank exchanges tokens with its counterpart in the other DP rank. With sequence parallelism, all four ranks exchange tokens. The shared expert gathers inputs and reduce-scatters outputs independently of the routed experts.
+
+This requires a separate shared expert MLP, such as the one in DeepSeek-V2/V3. LoRA is unsupported. Use a full checkpoint when splitting across PCP or DP.
 
 ## CLI options
 
