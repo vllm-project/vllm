@@ -13,7 +13,6 @@ import os
 import signal
 import threading
 import time
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -1429,14 +1428,16 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
         reader.shutdown()
 
 
-@pytest.mark.parametrize("layout,family", [("LBNHC", "nhd"), ("LBHNC", "hnd")])
+@pytest.mark.parametrize(
+    "layout,family",
+    [("LBNHC", "nhd"), ("LBHNC", "hnd"), ("BLHNC", "blhnc"), ("BLNHC", "blnhc")],
+)
 def test_canonical_fs_upgrade_isolates_legacy_files(
     tmp_path, monkeypatch, layout, family
 ):
     """Rolling-upgrade peers cannot overwrite or delete the other format's files."""
     new_spec = _canonical_gqa_spec(2, layout)
-    # Reproduce the old TP2 allocation and version without changing FS behavior.
-    old_spec = TieringOffloadingSpec(replace(new_spec.config, canonical_kv_replicas=1))
+    old_spec = _canonical_gqa_spec(2, layout)
     tensors = [
         _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
         for spec in (old_spec, new_spec)
@@ -1559,17 +1560,23 @@ def test_direct_head_sharded_fs_misses_across_tp_sizes(tmp_path):
         canon_reader.shutdown()
 
 
-def test_canonical_fs_isolates_incompatible_kv_layouts(tmp_path):
+@pytest.mark.parametrize(
+    ("writer_layout", "other_layout"),
+    [("LBNHC", "LBHNC"), ("BLHNC", "LBHNC"), ("BLNHC", "LBNHC")],
+)
+def test_canonical_fs_isolates_incompatible_kv_layouts(
+    tmp_path, writer_layout, other_layout
+):
     """Canonical FS hits across TP for the same layout family and misses when
-    the KV cache layout family differs (NHD vs HND)."""
+    the KV cache layout family differs (including packed vs layer-outermost)."""
     writer_spec = make_gqa_offloading_spec(
-        1, canonical=True, layout="LBNHC", total_kv_heads=4
+        1, canonical=True, layout=writer_layout, total_kv_heads=4
     )
     same_layout_spec = make_gqa_offloading_spec(
-        2, canonical=True, layout="LBNHC", total_kv_heads=4
+        2, canonical=True, layout=writer_layout, total_kv_heads=4
     )
     other_layout_spec = make_gqa_offloading_spec(
-        2, canonical=True, layout="LBHNC", total_kv_heads=4
+        2, canonical=True, layout=other_layout, total_kv_heads=4
     )
     chunk_bytes = writer_spec.kv_bytes_per_chunk
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)

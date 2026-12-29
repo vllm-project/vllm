@@ -295,7 +295,10 @@ def certify_canonical_layer(
         return None
     if kv_cache_layout is not None:
         layout = _layout_from_name(kv_cache_layout)
-        if not (layout.is_layer_compact and layout.is_block_compact):
+        # A single MLA head stays contiguous even when H precedes L or B.
+        if not layout.is_block_compact and not (
+            type(spec) is MLAAttentionSpec and spec.num_kv_heads == 1
+        ):
             return None
     if spec.kv_quant_mode.is_per_token_head or spec.tokens_per_state != 1:
         return None
@@ -303,6 +306,10 @@ def certify_canonical_layer(
     if (
         isinstance(alignment, MultipleOf)
         and math.gcd(alignment.base, spec.block_size) != spec.block_size
+        and (
+            type(spec) is not MLAAttentionSpec
+            or spec.page_size_bytes != spec.real_page_size_bytes
+        )
     ):
         return None
     cp_size = dcp_size * pcp_size
@@ -386,9 +393,23 @@ def _layer_mapping(
     page = spec.real_page_size_bytes
 
     if isinstance(spec, MLAAttentionSpec):
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.shape[0] != num_blocks:
-            return None
         row = page // bs
+        if kv_cache is not None:
+            if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim != 4:
+                return None
+            elem = kv_cache.element_size()
+            kbs = kv_cache.shape[2]
+            if (
+                row % elem
+                or kbs <= 0
+                or bs % kbs
+                or tuple(kv_cache.shape)
+                != (num_blocks * (bs // kbs), 1, kbs, row // elem)
+                or kv_cache.stride(3) != 1
+                or (kbs > 1 and kv_cache.stride(2) * elem != row)
+                or (kbs < bs and kv_cache.stride(0) * elem != kbs * row)
+            ):
+                return None
         return CanonicalPageMapping(
             canonical_page_size_bytes=ctx.cp_size * page,
             local_page_size_bytes=page,

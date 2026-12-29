@@ -92,14 +92,23 @@ class FileMapper:
     ) -> "FileMapper":
         """Build a FileMapper from an OffloadingSpec."""
         config = offloading_spec.config
+        parallel = config.parallel
+        parallel_agnostic = parallel_agnostic and (
+            parallel.is_parallelism_agnostic or config.replicated_layout
+        )
+        # The bytes depend on which pipeline stage holds which layers, except in
+        # layouts shared across parallelism sizes.
         kv_cache_groups = [
             {
                 "tokens_per_block": group.tokens_per_block,
-                "layer_names": list(group.layer_names),
+                "layer_names": list(
+                    group.layer_names
+                    if parallel_agnostic
+                    else group.stage_layer_names or group.layer_names
+                ),
             }
             for group in config.groups
         ]
-        parallel = config.parallel
         canonical_format = None
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
@@ -116,11 +125,8 @@ class FileMapper:
             rank=parallel.rank,
             dtype=config.model.dtype,
             kv_cache_groups=kv_cache_groups,
-            parallel_agnostic=(
-                parallel_agnostic
-                and (parallel.is_parallelism_agnostic or config.replicated_layout)
-            ),
-            replicated_layout=parallel_agnostic and config.replicated_layout,
+            parallel_agnostic=parallel_agnostic,
+            replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
         )
