@@ -1,0 +1,185 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "PaddleOCR-VL-1.8"
+  slug: "paddleocr-vl-1.8"
+  provider: "PaddlePaddle"
+  description: >-
+    A 0.9B vision-language model for recognizing text, tables, formulas, charts
+    and seals in document regions. Pair it with PP-DocLayoutV4 for full pages.
+  date_added: 2026-12-03
+  date_updated: 2026-12-28
+  tasks:
+    - multimodal
+  related_recipes:
+    - "PaddlePaddle/PaddleOCR-VL-1.6"
+    - "PaddlePaddle/PaddleOCR-VL-1.5"
+    - "PaddlePaddle/PaddleOCR-VL"
+
+model:
+  model_id: "PaddlePaddle/PaddleOCR-VL-1.8"
+  min_vllm_version: "0.33.0"
+  architecture: dense
+  parameter_count: "0.9B"
+  active_parameters: "0.9B"
+  context_length: 131072
+  base_args:
+    - "--max-model-len"
+    - "16384"
+    - "--max-num-batched-tokens"
+    - "16384"
+    - "--disable-prefix-caching"
+    - "--mm-processor-cache-gb"
+    - "0"
+  base_env: {}
+
+dependencies:
+  - note: >-
+      For full-page parsing, install the CPU layout engine in a separate
+      Python 3.11 environment.
+    command: "uv pip install paddlepaddle==3.3.1"
+    optional: true
+  - note: "Install the v1.8 document parser in that same client environment."
+    command: 'uv pip install "paddleocr[doc-parser]>=3.8.0,<3.9"'
+    optional: true
+
+features:
+  paddleocr_pipeline:
+    label: "PaddleOCR pipeline"
+    description: >-
+      Allow per-request image processing settings from a trusted local
+      PaddleOCR client. Keep this disabled on public endpoints.
+    args:
+      - "--trust-request-mm-kwargs"
+
+opt_in_features:
+  - paddleocr_pipeline
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 3
+    supported_frontends: [python]
+    description: "BF16 recognition model with a 16,384-token serving limit."
+
+compatible_strategies:
+  - single_node_tp
+
+hardware_overrides: {}
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+
+guide: |
+  ## Overview
+
+  [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)
+  retains the 0.9B recognition architecture of PaddleOCR-VL-1.6 with
+  updated weights that improve recognition of rare Chinese characters,
+  minority-language scripts, complex tables and formulas.
+
+  The full PaddleOCR-VL-1.8 pipeline also introduces PP-DocLayoutV4
+  for improved layout detection and reading order prediction. The
+  official model card reports end-to-end scores of **97.44 on
+  OmniDocBench v1.6** and **94.67 on Real5-OmniDocBench**.
+
+  This recipe serves the recognition model with vLLM. For full-page
+  document parsing, the PaddleOCR client runs PP-DocLayoutV4, sends
+  cropped regions to vLLM and reconstructs the page in reading order.
+
+  ## Prerequisites
+
+  This recipe targets one BF16-capable GPU, vLLM 0.33.0 or later and the native
+  Transformers 5 processor. The region example uses the OpenAI Python client.
+  The model config advertises a 131,072-token context. This recipe limits each
+  request to 16,384 tokens, including the image and output, and sets the batch
+  token budget to 16,384.
+  Prefix caching and the multimodal processor cache are disabled for workloads
+  that process a different image on each request.
+
+  ### Install vLLM
+
+  ```bash
+  uv venv
+  source .venv/bin/activate
+  uv pip install -U "vllm>=0.33.0" --torch-backend auto
+  ```
+
+  For the full-page PaddleOCR pipeline, add `--trust-request-mm-kwargs`
+  to the launch command only if all clients are trusted.
+
+  ## Recognize a region
+
+  Save a cropped image as `region.png`. Set the task to match its contents.
+  The client sends the PNG inline so the server needs no access to local files.
+
+  ```python
+  import base64
+  from pathlib import Path
+  from openai import OpenAI
+
+  prompts = {
+      "ocr": "OCR:",
+      "table": "Table Recognition:",
+      "formula": "Formula Recognition:",
+      "chart": "Chart Recognition:",
+      "spotting": "Spotting:",
+      "seal": "Seal Recognition:",
+  }
+  task = "ocr"
+  image = base64.b64encode(Path("region.png").read_bytes()).decode("ascii")
+  client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")
+  response = client.chat.completions.create(
+      model="PaddlePaddle/PaddleOCR-VL-1.8",
+      messages=[{
+          "role": "user",
+          "content": [
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+              {"type": "text", "text": prompts[task]},
+          ],
+      }],
+      temperature=0.0,
+      max_tokens=2048,
+  )
+  print(response.choices[0].message.content)
+  ```
+
+  ## Parse a full page with PP-DocLayoutV4
+
+  PaddleOCR sends image size limits with each region request. The optional
+  PaddleOCR pipeline feature enables `--trust-request-mm-kwargs` for this
+  purpose. Restrict access to trusted clients before enabling it. For local
+  use, bind the server to loopback or publish the container port only on
+  the host's loopback interface.
+
+  Install the client dependencies in a separate environment and save the
+  input as `page.png`. The CPU client downloads PP-DocLayoutV4 on first use.
+  For offline use, pass its local directory as `layout_detection_model_dir`.
+  Set `vl_rec_api_model_name` to the model ID returned by `/v1/models`.
+
+  ```python
+  from paddleocr import PaddleOCRVL
+
+  pipeline = PaddleOCRVL(
+      pipeline_version="v1.8",
+      device="cpu",
+      enable_mkldnn=False,
+      use_queues=False,
+      vl_rec_max_concurrency=1,
+      vl_rec_backend="vllm-server",
+      vl_rec_server_url="http://127.0.0.1:8000/v1",
+      vl_rec_api_model_name="PaddlePaddle/PaddleOCR-VL-1.8",
+  )
+  try:
+      for page in pipeline.predict("page.png", max_new_tokens=2048):
+          page.save_to_json(save_path="output")
+          page.save_to_markdown(save_path="output")
+  finally:
+      pipeline.close()
+  ```
+
+  ## References
+
+  - [Model card and task prompts](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)
+  - [PaddleOCR-VL-1.8 technical report](https://arxiv.org/abs/2612.04209)
+  - [PaddleX document pipeline and tested backends](https://paddlepaddle.github.io/PaddleX/3.8/en/pipeline_usage/tutorials/ocr_pipelines/PaddleOCR-VL.html)
+  - [vLLM implementation of PaddleOCR-VL](https://github.com/vllm-project/vllm/pull/27758)
