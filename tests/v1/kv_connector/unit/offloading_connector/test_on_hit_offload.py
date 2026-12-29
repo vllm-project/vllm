@@ -121,7 +121,7 @@ def test_evicted_prefix_is_stored_after_an_async_load(request_runner, async_sche
     others = [make_offload_key(b"other%d" % i, 0) for i in range(3)]
     _store(manager, "others", others)
     _store(manager, "tail", [tail])
-    assert manager.lookup(head, ReqContext("probe")) is LookupResult.MISS
+    assert manager.lookup([head], ReqContext("probe"))[0] is LookupResult.MISS
 
     offers = []
     prepare_store = manager.prepare_store
@@ -143,7 +143,7 @@ def test_evicted_prefix_is_stored_after_an_async_load(request_runner, async_sche
     _finish(runner)
 
     assert offers == [(_ON_HIT, [head, tail], [head])]
-    assert manager.lookup(head, ReqContext("probe")) is LookupResult.HIT
+    assert manager.lookup([head], ReqContext("probe"))[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])

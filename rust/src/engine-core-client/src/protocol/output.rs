@@ -249,7 +249,7 @@ impl EngineCoreOutput {
     /// `remaining_prefill_tokens` and no token, pooling output, or finish.
     ///
     /// The scheduler sends such an output for a prefill step that produces
-    /// nothing else; otherwise the progress rides on the step's output.
+    /// nothing else.
     pub fn is_progress_only(&self) -> bool {
         self.remaining_prefill_tokens.is_some()
             && self.new_token_ids.is_empty()
@@ -651,7 +651,7 @@ mod tests {
         ] {
             let wire = (0, vec![OpaqueValue::Array(fields)]);
             let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
-            assert!(EngineCoreOutputs::from_frames(&frames).is_err());
+            EngineCoreOutputs::from_frames(&frames).unwrap_err();
         }
         let wire = (0, vec![("req-1", vec![42_u32])]);
         let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
@@ -912,7 +912,7 @@ mod tests {
 
         // Start rows that do not split the batched rows across the outputs fail.
         for starts in [vec![1, 2, 2], vec![0, 2, 1], vec![0, 2, 4], vec![0, 2]] {
-            assert!(decode(&packed(starts)).is_err());
+            decode(&packed(starts)).unwrap_err();
         }
     }
 
@@ -958,7 +958,7 @@ mod tests {
             assert_eq!(EngineCoreOutputs::from_frames(&frames).unwrap(), sent);
         }
         // Every output's rows go in one batch, so they must have the same width.
-        assert!(batch([3, 2]).into_frames(usize::MAX).is_err());
+        batch([3, 2]).into_frames(usize::MAX).unwrap_err();
 
         // An engine hands over row slices of its step's arrays, in their own
         // dtypes (int32 here, as NumPy has them): they are packed as bytes, and

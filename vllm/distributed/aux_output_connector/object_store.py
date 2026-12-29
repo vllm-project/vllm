@@ -583,11 +583,15 @@ def _iter_mr_chunks(
     slot is returned automatically before advancing to the next chunk or on
     error, so callers must finish decoding/copying within each loop body.
     """
-    chunk_fn = getattr(store, "read_pipe_chunk_size", None)
-    pipe_chunk = chunk_fn(all_keys) if callable(chunk_fn) else _READ_MR_PIPE_CHUNK
-    chunks = [
-        list(all_keys[i : i + pipe_chunk]) for i in range(0, len(all_keys), pipe_chunk)
-    ]
+    plan_fn = getattr(store, "plan_read_chunks", None)
+    chunks = (
+        plan_fn(all_keys)
+        if callable(plan_fn)
+        else [
+            list(all_keys[i : i + _READ_MR_PIPE_CHUNK])
+            for i in range(0, len(all_keys), _READ_MR_PIPE_CHUNK)
+        ]
+    )
     ready_q: queue.Queue[Any] = queue.Queue()
     stop_event = threading.Event()
     mr_store: Any = store
@@ -1328,6 +1332,12 @@ def _split_mr_chunks(objects: AuxObjects, max_bytes: int) -> list[AuxObjects]:
     return chunks
 
 
+def _map_serialize(fn: Any, items: Sequence[Any], nbytes: int) -> list[Any]:
+    if len(items) >= _PARALLEL_OBJECT_MIN_COUNT and nbytes >= _PARALLEL_READ_MIN_BYTES:
+        return _pool_map_wait(_get_read_pool(), fn, items)
+    return [fn(item) for item in items]
+
+
 class AuxObjectWriter:
     """Write objects in the background, as safetensors with one array per
     field and a checksum (XXH3-64 when `xxhash` is installed, else CRC-32) of
@@ -1371,6 +1381,8 @@ class AuxObjectWriter:
         self._pending: deque[_Batch] = deque()
         self._in_flight: deque[_Batch] = deque()
         self._active: _Batch | None = None
+        self._flush_waiters: list[threading.Event] = []
+        self._stopped = False
         self._closing = False
         self._failing = False
         self._markers: dict[str, bytes] = {}
@@ -1383,7 +1395,10 @@ class AuxObjectWriter:
         self._use_mr_pipeline = bool(getattr(store, "_supports_mr_put", False))
         self._free_mr_slots: queue.Queue[int] | None = None
         self._send_queue: (
-            queue.Queue[_PreparedBatch | dict[str, bytes] | None] | None
+            queue.Queue[
+                _PreparedBatch | dict[str, bytes] | list[threading.Event] | None
+            ]
+            | None
         ) = None
         self._sender_thread: threading.Thread | None = None
         if self._use_mr_pipeline:
@@ -1447,6 +1462,17 @@ class AuxObjectWriter:
                 self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
             self._cond.notify_all()
 
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait until all previously queued writes and drop markers settle."""
+        event = threading.Event()
+        with self._cond:
+            if self._stopped:
+                return
+            self._flush_waiters.append(event)
+            self._cond.notify_all()
+        if not event.wait(timeout=timeout_s):
+            raise TimeoutError(f"AuxObjectWriter.flush timed out after {timeout_s:g}s")
+
     def _num_queued(self) -> int:
         return len(self._pending) + len(self._in_flight)
 
@@ -1495,15 +1521,17 @@ class AuxObjectWriter:
         if slab_pair is None:
             return None
         slab_arr, slab_ptr = slab_pair
-        sizes_opt = [
-            _serialize_object_to_slice(
-                fields,
-                meta,
-                slab_arr[off : off + cap],
-                checksum_algo=algo,
-            )
+        work = [
+            (fields, meta, slab_arr[off : off + cap])
             for (_, fields, meta), off, cap in zip(objects, offsets, caps, strict=True)
         ]
+        sizes_opt = _map_serialize(
+            lambda item: _serialize_object_to_slice(
+                item[0], item[1], item[2], checksum_algo=algo
+            ),
+            work,
+            _batch_nbytes(objects),
+        )
         if not all(sz is not None for sz in sizes_opt):
             return None
         return _PreparedBatch(
@@ -1520,21 +1548,17 @@ class AuxObjectWriter:
         if existing := self._existing_content_keys([k for k, _, _ in objects]):
             objects = [obj for obj in objects if obj[0] not in existing]
         if not objects:
-            if slot is not None and self._free_mr_slots is not None:
-                self._free_mr_slots.put(slot)
             return _PreparedBatch(batch, None, [], ptrs=[], sizes=[])
         keys = [key for key, _, _ in objects]
-        if slot is not None:
-            if (
-                slab := self._try_mr_slab(batch, objects, keys, slot, algo)
-            ) is not None:
-                return slab
-            assert self._free_mr_slots is not None
-            self._free_mr_slots.put(slot)
-        values = [
-            _serialize_object(fields, meta, checksum_algo=algo)
-            for _, fields, meta in objects
-        ]
+        if slot is not None and (
+            (slab := self._try_mr_slab(batch, objects, keys, slot, algo)) is not None
+        ):
+            return slab
+        values = _map_serialize(
+            lambda obj: _serialize_object(obj[1], obj[2], checksum_algo=algo),
+            objects,
+            _batch_nbytes(objects),
+        )
         return _PreparedBatch(batch, None, keys, values=values)
 
     def _finish_send(self, prepared: _PreparedBatch) -> None:
@@ -1577,6 +1601,9 @@ class AuxObjectWriter:
                 return
             if isinstance(item, dict):
                 self._write_markers(item)
+            elif isinstance(item, list):
+                for ev in item:
+                    ev.set()
             else:
                 self._finish_send(item)
 
@@ -1622,10 +1649,16 @@ class AuxObjectWriter:
             while True:
                 batch: _Batch | None = None
                 markers: dict[str, bytes] = {}
+                waiters: list[threading.Event] = []
                 closing = False
                 with self._cond:
                     self._expire(time.monotonic())
-                    while not self._pending and not self._markers and not self._closing:
+                    while (
+                        not self._pending
+                        and not self._markers
+                        and not self._flush_waiters
+                        and not self._closing
+                    ):
                         self._cond.wait()
                         self._expire(time.monotonic())
                     if self._pending:
@@ -1636,17 +1669,22 @@ class AuxObjectWriter:
                             self._markers.pop(_drop_marker(key), None)
                     else:
                         markers, self._markers = self._markers, {}
+                        waiters, self._flush_waiters = self._flush_waiters, []
                         closing = self._closing
                 if batch is None:
                     if self._send_queue is not None:
                         if markers:
                             self._send_queue.put(markers)
+                        if waiters:
+                            self._send_queue.put(waiters)
                     else:
                         if closing:
                             markers = self._unwritten_markers | markers
                             self._unwritten_markers = {}
                         if markers:
                             self._write_markers(markers)
+                        for ev in waiters:
+                            ev.set()
                     if closing:
                         break
                     continue
@@ -1668,6 +1706,12 @@ class AuxObjectWriter:
                         from_prepare=True,
                     )
                     continue
+                if (
+                    slot is not None
+                    and prepared.slot is None
+                    and self._free_mr_slots is not None
+                ):
+                    self._free_mr_slots.put(slot)
                 if batch.on_done is not None:
                     batch.on_done()
                 if self._send_queue is not None:
@@ -1675,10 +1719,17 @@ class AuxObjectWriter:
                 else:
                     self._finish_send(prepared)
         finally:
-            if self._send_queue is not None and self._sender_thread is not None:
-                self._send_queue.put(None)
-                self._sender_thread.join()
-            self._store.close()
+            try:
+                if self._send_queue is not None and self._sender_thread is not None:
+                    self._send_queue.put(None)
+                    self._sender_thread.join()
+                self._store.close()
+            finally:
+                with self._cond:
+                    self._stopped = True
+                    remaining, self._flush_waiters = self._flush_waiters, []
+                for ev in remaining:
+                    ev.set()
 
     def _settle_batch(
         self, batch: _Batch, error: str | None, *, from_prepare: bool = False

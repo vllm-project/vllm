@@ -3,7 +3,15 @@
 Direct reload updates a running model's weights in place. It is the default
 (`VLLM_RELOAD_MODE=auto`), with or without `--weight-transfer-config`:
 weight-transfer updates and disk `reload_weights` calls both reload directly.
-Each update must cover the model's own checkpoint weights. A configuration
+Each update must cover the model's own checkpoint weights. With
+`--weight-transfer-config '{"allow_partial_updates": true}'`, an update may
+leave out whole linear and MoE layers (e.g. the frozen base weights of merged
+LoRA training): they keep their runtime weights and skip post-load processing.
+A layer must be sent whole or not at all, together with any layer it shares a
+parameter with, and padded weights must still be resent; otherwise the update
+raises. Level-2 sleep discards all weights, so it cannot be used between
+partial updates.
+A configuration
 direct reload refuses (see [Known Limitations](#known-limitations)) reloads
 layerwise instead (see [Layerwise (Re)loading](layerwise.md)) with a log
 saying why.
@@ -84,6 +92,7 @@ NVFP4A16 and MXFP4 checkpoints; see the case list for the rest.
 | ------------ | ------ | ------ |
 | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` | Inkling 2 | Reloads directly; no refit test has run yet |
 | `MiniMaxM3SparseForCausalLM`, `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | Values match after a reload, but NVFP4 TRT-LLM experts reallocate two kernel constants on every reload: [#72546](https://github.com/vllm-project/vllm/pull/72546) |
+| `Mistral5ForCausalLM`, `Mistral5ForConditionalGeneration` | Mistral 5 NemoChonk Nano | Reloads directly from disk. A weight transfer must send each MXFP8 `weight` and its `qscale_weight` in the same chunk, otherwise the update raises. Updates that leave out weights are not detected |
 
 ### Known Limitations
 

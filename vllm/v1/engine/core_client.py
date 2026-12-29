@@ -246,6 +246,9 @@ class EngineCoreClient(ABC):
     def get_weight_version(self) -> str:
         raise NotImplementedError
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        raise NotImplementedError
+
     async def execute_dummy_batch_async(self) -> None:
         raise NotImplementedError
 
@@ -259,6 +262,11 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def get_weight_version_async(self) -> str:
+        raise NotImplementedError
+
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
         raise NotImplementedError
 
     def abort_requests(self, request_ids: list[str]) -> None:
@@ -516,6 +524,11 @@ class InprocClient(EngineCoreClient):
 
     def get_weight_version(self) -> str:
         return self.engine_core.get_weight_version()
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.engine_core.finish_weight_update(weight_version)
+        if weight_version is not None:
+            self.engine_core.set_weight_version(weight_version, True)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.engine_core.add_lora(lora_request)
@@ -1201,6 +1214,11 @@ class SyncMPClient(MPClient):
     def get_weight_version(self) -> str:
         return self.call_utility("get_weight_version")
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.call_utility("finish_weight_update", weight_version)
+        if weight_version is not None:
+            self.call_utility("set_weight_version", weight_version, True)
+
     def collective_rpc(
         self,
         method: str | Callable[..., _R],
@@ -1509,6 +1527,13 @@ class AsyncMPClient(MPClient):
     async def get_weight_version_async(self) -> str:
         return await self.call_utility_consensus_async("get_weight_version")
 
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        await self.call_utility_async("finish_weight_update", weight_version)
+        if weight_version is not None:
+            await self.call_utility_async("set_weight_version", weight_version, True)
+
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
         return await self.call_utility_consensus_async("add_lora", lora_request)
 
@@ -1533,9 +1558,10 @@ class AsyncMPClient(MPClient):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        return await self.call_utility_async(
+        per_engine = await self.call_utility_all_async(
             "collective_rpc", method, timeout, args, kwargs
         )
+        return [result for workers in per_engine for result in workers]
 
     async def stage_weights_async(self, update_info: Any) -> None:
         # Every engine, as the status poll checks every engine.
@@ -1550,8 +1576,12 @@ class AsyncMPClient(MPClient):
         )
         return [status for workers in per_engine for status in workers]
 
-    async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async("compute_weight_checksums")
+    async def compute_weight_checksums_async(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        per_engine = await self.call_utility_all_async(
+            "compute_weight_checksums", model
+        )
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(
