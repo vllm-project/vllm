@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
@@ -79,6 +80,15 @@ class GroupOffloadConfig(NamedTuple):
             self.manager_cls, RSWAManager
         )
 
+    @property
+    def has_anchored_load(self) -> bool:
+        """Whether loads are anchored at the request end (DFlash).
+
+        Such a group's boundary chunks are not addressed by the same
+        token-position walk as full-attention and recurrent groups.
+        """
+        return issubclass(self.manager_cls, DFlashSlidingWindowManager)
+
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
         if not issubclass(self.manager_cls, DFlashSlidingWindowManager):
@@ -136,6 +146,36 @@ def resolve_mamba_align_size(
     return mamba_align_size
 
 
+def supports_hybrid_backfill(
+    kv_group_configs: Sequence[GroupOffloadConfig], kv_cache_config: KVCacheConfig
+) -> bool:
+    """Whether one boundary chunk from the tier restores every group's state.
+
+    Every Mamba group must be offloaded with prefix caching, and every
+    offloaded group must share one chunk size and resume from a single chunk:
+    full attention and one-chunk windows qualify, wider sliding windows and
+    end-anchored DFlash loads do not.
+    """
+    offloaded = {cfg.group_idx for cfg in kv_group_configs}
+    mamba_groups = [
+        (group_id, group)
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if is_mamba_group(group)
+    ]
+    return (
+        bool(mamba_groups)
+        and all(
+            group_id in offloaded and is_mamba_prefix_caching_group(group)
+            for group_id, group in mamba_groups
+        )
+        and len({cfg.tokens_per_chunk for cfg in kv_group_configs}) == 1
+        and all(
+            (cfg.sliding_window_size_in_chunks or 1) == 1 and not cfg.has_anchored_load
+            for cfg in kv_group_configs
+        )
+    )
+
+
 class SchedulerOffloadConfig(NamedTuple):
     kv_group_configs: tuple[GroupOffloadConfig, ...]
     blocks_per_chunk: int
@@ -155,6 +195,7 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    supports_hybrid_backfill: bool = False
 
     @property
     def supports_handoff(self) -> bool:
@@ -338,6 +379,9 @@ class SchedulerOffloadConfig(NamedTuple):
             cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,
             store_triggers=store_triggers,
+            supports_hybrid_backfill=supports_hybrid_backfill(
+                kv_group_configs, kv_cache_config
+            ),
         )
 
 

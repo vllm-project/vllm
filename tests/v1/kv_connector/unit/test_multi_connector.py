@@ -2186,6 +2186,8 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
+        # A divergent hybrid hit under MultiConnector reconciles.
+        "get_hybrid_backfill_tokens",
     }
 
     assert not mc.supports_load_range

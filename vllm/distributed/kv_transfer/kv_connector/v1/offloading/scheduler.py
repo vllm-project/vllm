@@ -2075,6 +2075,97 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
+    @property
+    def supports_hybrid_backfill(self) -> bool:
+        return self.config.supports_hybrid_backfill
+
+    def get_hybrid_backfill_tokens(
+        self, request: Request, num_computed_tokens: int, num_reconciled_tokens: int
+    ) -> tuple[int, int] | None:
+        """Find the deepest fully-backed boundary at or below a divergent hit.
+
+        Looks up every chunk boundary past `num_reconciled_tokens` and up to
+        `num_computed_tokens` in one manager call and commits the per-group
+        chunk set of the deepest one the tiers hold. Returns
+        `(num_local, num_external)` so the scheduler keeps the local prefix
+        below that boundary and loads just the boundary chunk, which restores
+        the lagging recurrent state. Returns `(0, 0)` when no boundary is fully
+        backed, or `None` while the lookup or the committed boundary is
+        pending; the plan then waits under this step's inputs, so the next
+        `get_num_new_matched_tokens()` commits it again.
+
+        Must be called after `get_num_new_matched_tokens()`, which refreshes
+        the per-group offload keys and releases any previous load plan.
+        """
+        if not self.supports_hybrid_backfill:
+            return (0, 0)
+        if (
+            request.skip_reading_external_kv
+            or not self._offloading_enabled
+            or not self.access_mode.can_read
+        ):
+            return (0, 0)
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or req_status.load_failed or req_status.transfer_jobs:
+            return (0, 0)
+
+        tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
+        if (cap := req_status.max_load_tokens) is not None and cap < tokens_per_chunk:
+            return (0, 0)
+        num_boundaries = min(
+            num_computed_tokens // tokens_per_chunk,
+            *(len(group_state.offload_keys) for group_state in req_status.group_states),
+        )
+        original_local = req_status.num_locally_computed_tokens
+        inputs = req_status.load_plan_inputs(req_status.last_max_num_new_tokens)
+        req_context = req_status.make_req_context()
+        self._release_plan(req_status)
+        self._report_request_keys(req_status)
+        candidates: list[tuple[int, KeyBatch]] = []
+        min_boundary = num_reconciled_tokens // tokens_per_chunk
+        for boundary in range(num_boundaries, min_boundary, -1):
+            req_status.num_locally_computed_tokens = (boundary - 1) * tokens_per_chunk
+            batch = self._keys_to_commit(req_status, boundary * tokens_per_chunk)
+            if batch.keys:
+                candidates.append((boundary, batch))
+        req_status.num_locally_computed_tokens = original_local
+
+        results: dict[OffloadKey, LookupResult] = {}
+        _ensure_results(
+            self.manager,
+            results,
+            (key for _, batch in candidates for key in batch.keys),
+            req_context,
+        )
+        for boundary, batch in candidates:
+            statuses = {results[key] for key in batch.keys}
+            if LookupResult.RETRY in statuses:
+                return None
+            if LookupResult.MISS in statuses:
+                continue
+            if self._chunks_being_loaded and not self._chunks_being_loaded.isdisjoint(
+                batch.keys
+            ):
+                # Another request is loading this boundary; wait for it.
+                return None
+            committed = self.manager.commit_hits(
+                batch.keys, batch.positions, req_context
+            )
+            if committed is None:
+                continue
+            req_status.load_sources = dict(committed.sources)
+            req_status.committed_plan = CommittedLoadPlan(
+                tuple(batch.keys), tuple(batch.positions), inputs
+            )
+            if LookupResult.HIT_PENDING in statuses or not committed.readable:
+                return None
+            num_local = (boundary - 1) * tokens_per_chunk
+            req_status.num_locally_computed_tokens = num_local
+            req_status.num_offload_hit_tokens = tokens_per_chunk
+            req_status.update_num_hit_chunks(boundary * tokens_per_chunk)
+            return (num_local, tokens_per_chunk)
+        return (0, 0)
+
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
