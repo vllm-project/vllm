@@ -188,3 +188,31 @@ def test_fused_sigmoid_gate_mul_block_fp8_matches_chain(shape, strided_gate, dty
     dist = (_fp8_codes(q) - _fp8_codes(ref_q)).abs()
     assert dist.max().item() <= 1
     assert (dist > 0).float().mean().item() <= 1e-4
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only Triton kernel")
+@torch.inference_mode()
+def test_minicpm5_attention_gate_reuses_kernel_across_token_counts(monkeypatch):
+    """MiniCPM5's strided gate must not recompile for each new prompt length,
+    which stalls the step that first sees it."""
+    from triton import knobs
+
+    from vllm.models.minicpm5_moe.nvidia.attention import apply_attention_gate
+
+    def check(num_tokens: int) -> None:
+        out = torch.randn(num_tokens, 512, dtype=torch.bfloat16, device="cuda")
+        # Q and the gate are interleaved per head.
+        q_gate = torch.randn(num_tokens, 4, 256, dtype=torch.bfloat16, device="cuda")
+        gate = q_gate[..., 128:]
+        expected = out * gate.reshape(out.shape).sigmoid()
+        assert torch.equal(apply_attention_gate(out, gate), expected)
+
+    set_random_seed(13)
+    check(8)
+    compiled = []
+    monkeypatch.setattr(
+        knobs.runtime, "jit_post_compile_hook", lambda **kw: compiled.append(kw)
+    )
+    for num_tokens in (1, 7, 129, 1003):
+        check(num_tokens)
+    assert not compiled
