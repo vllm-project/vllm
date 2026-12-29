@@ -6,7 +6,11 @@ import torch
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
+
+if current_platform.is_xpu():
+    current_stream = torch.xpu.current_stream
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.

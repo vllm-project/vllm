@@ -207,7 +207,7 @@ class DeepEPAll2AllManagerBase(All2AllManagerBase):
     """All2All communication based on DeepEP High-Throughput kernels."""
 
     def __init__(self, cpu_group, tcp_store_group=None):
-        assert has_deep_ep(), (
+        assert self._has_backend(), (
             "DeepEP kernels not found. Please follow https://github.com/vllm-project/vllm/blob/main/tools/ep_kernels/README.md"
             " to install DeepEP kernels."
         )  # noqa
@@ -217,6 +217,9 @@ class DeepEPAll2AllManagerBase(All2AllManagerBase):
         # This is the DeepEP default. Stick to it till we can establish
         # reasonable defaults based on profiling.
         self.num_sms = 20
+
+    def _has_backend(self) -> bool:
+        return has_deep_ep()
 
     def get_handle(self, kwargs):
         raise NotImplementedError
@@ -321,6 +324,19 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
     _mask: torch.Tensor | None = None
     _last_mask: torch.Tensor | None = None
 
+    @staticmethod
+    def _buffer_type():
+        from vllm.platforms import current_platform
+
+        if current_platform.is_xpu():
+            from deep_symm.moe_ep import Buffer
+        else:
+            from deep_ep import Buffer
+        return Buffer
+
+    def _has_backend(self) -> bool:
+        return self._buffer_type() is not None
+
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
         self.support_fault_tolerance = (
@@ -346,12 +362,24 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
             num_local_experts: Number of experts in an EP rank.
 
         """
-        import deep_ep  # type: ignore[import-not-found]
+        from vllm.platforms import current_platform
 
         # Defaults for internode and intranode are taken from DeepEP tests.
         num_nvl_bytes = envs.VLLM_DEEPEP_BUFFER_SIZE_MB * 1024 * 1024
         num_qps_per_rank = num_local_experts
-        num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(
+        if current_platform.is_xpu() and not self.internode:
+            return dict(
+                group=self.cpu_group,
+                num_pcie_bytes=self._buffer_type().get_low_latency_pcie_size_hint(
+                    max_num_tokens_per_dp_rank, token_hidden_size,
+                    num_ep_ranks, num_global_experts,
+                ),
+                num_rdma_bytes=0,
+                low_latency_mode=True,
+                explicitly_destroy=True,
+                enable_shrink=self.support_fault_tolerance,
+            )
+        num_rdma_bytes = self._buffer_type().get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank=max_num_tokens_per_dp_rank,
             hidden=token_hidden_size,
             num_ranks=num_ep_ranks,
@@ -372,19 +400,18 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
             explicitly_destroy=True,
             enable_shrink=self.support_fault_tolerance,
         )
+        if current_platform.is_xpu():
+            kwargs["num_pcie_bytes"] = kwargs.pop("num_nvl_bytes")
+            del kwargs["allow_nvlink_for_low_latency_mode"], kwargs["allow_mnnvl"]
         return kwargs
 
     def get_handle(self, kwargs):
         """The kwargs for DeepEPLLAll2AllManager is dictated by
         _make_all2all_kwargs.
         """
-        import deep_ep  # type: ignore[import-not-found]
-
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
         logger.debug("DeepEP all2all args %s", buffer_kwargs)
-        handle: deep_ep.Buffer = self.handle_cache.get_or_create(
-            buffer_kwargs, deep_ep.Buffer
-        )
+        handle = self.handle_cache.get_or_create(buffer_kwargs, self._buffer_type())
         DeepEPLLAll2AllManager._buffer = handle
         return handle
 

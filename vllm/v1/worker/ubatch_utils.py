@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -81,8 +82,10 @@ class SMControlContextManager:
 
 def create_sm_control_context(
     parallel_config: ParallelConfig,
-) -> SMControlContextManager:
+) -> SMControlContextManager | nullcontext[None]:
     """Reserve SMs for communication kernels while microbatches overlap."""
+    if current_platform.is_xpu():
+        return nullcontext()
     comm_sms: int = envs.VLLM_DBO_COMM_SMS
     rocm_deepep_ht_dbo = (
         current_platform.is_rocm()

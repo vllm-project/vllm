@@ -558,7 +558,7 @@ class UBatchRunner:
             try:
                 # New threads must select the worker's device.
                 torch.accelerator.set_device_index(self.device.index)
-                if for_capture:
+                if for_capture and current_platform.is_cuda_alike():
                     # Allocate cuBLAS workspaces before capture.
                     for stream in (compute_stream, self.comm_stream):
                         with torch.cuda.stream(stream):

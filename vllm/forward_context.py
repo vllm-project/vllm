@@ -79,6 +79,7 @@ class DPMetadata:
 
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
+    sp_size: int = 1
 
     @staticmethod
     def make(
@@ -112,10 +113,12 @@ class DPMetadata:
         self.local_sizes = _compute_sp_num_tokens(
             self.num_tokens_across_dp_cpu, sequence_parallel_size, pcp_size, use_ep
         )
+        self.sp_size = sequence_parallel_size
         try:
             yield self.local_sizes
         finally:
             self.local_sizes = None
+            self.sp_size = 1
 
     def get_chunk_sizes_across_dp_rank(self) -> list[int] | None:
         assert self.local_sizes is not None
