@@ -866,6 +866,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         keys = scan.keys
         tokens_per_chunk = group_config.tokens_per_chunk
+        # A sliding-window hit reads its last chunk, wherever it ends.
+        can_read_nothing = (
+            group_config.attention_chunk_size is not None
+            or group_config.reaches_from_request_end
+        )
 
         def longest_load(end_idx: int) -> tuple[int, int, int]:
             """Start, end and tokens of the longest hit up to `end_idx`."""
@@ -911,6 +916,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     if retry_start_idx is not None and idx >= retry_start_idx:
                         # The longer hit needs this chunk too.
                         retry_start_idx = None
+                    # Skip the ends that miss their last chunk too.
+                    min_idx = start_idx if can_read_nothing else 0
+                    while (
+                        idx > min_idx
+                        and results.get(keys[idx - 1]) is LookupResult.MISS
+                    ):
+                        idx -= 1
             start_idx, end_idx, num_tokens = longest_load(idx)
             idx = end_idx
         return None if retry_start_idx is not None else end_idx
@@ -1854,7 +1866,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _loads_any_chunk(
         self, req_status: RequestOffloadState, num_cached_tokens: int
     ) -> bool:
-        return any(
+        """Whether a hit that ends past the locally computed tokens loads a chunk
+        of any group."""
+        return bool(self._full_attention_groups) or any(
             start_chunk_idx < cdiv(num_cached_tokens, group_config.tokens_per_chunk)
             for group_config, _, start_chunk_idx in self._load_ranges(
                 req_status, num_cached_tokens

@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
     KeyChunk,
     add_store_job,
 )
+from vllm.v1.core.single_type_kv_cache_manager import ChunkedLocalAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -674,6 +675,48 @@ def test_preemption_swa_null_block_filtering(
     else:
         assert not loads
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
+
+
+def test_preemption_spills_the_attention_chunk_of_the_last_stored_chunk(
+    request_runner,
+):
+    """With 12-token chunks over 16-token attention chunks, a request preempted
+    after 32 tokens can resume at 24. That hit reads its attention chunk from
+    token 16 on, which starts in the second chunk."""
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    local = ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=16)
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        blocks_per_chunk=3,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], spec),
+            make_kv_cache_group(["local"], local),
+        ],
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner)
+    sched = runner.scheduler
+    pool = sched.kv_cache_manager.block_pool
+    runner.new_request(token_ids=[7] * 35, req_id="req0")
+    runner.new_request(token_ids=[8] * 31, req_id="victim")
+    for _ in range(2):
+        _complete_step(sched, sched.schedule(), token_id=9)
+
+    # req0 needs a block for its next token.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out = sched.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    (store_job,) = out.kv_connector_metadata.store_jobs.items()
+    assert store_job[1].src_spec.group_sizes == [6, 3]
+    _complete_step(sched, out, token_id=9, completed_jobs={store_job[0]: 1})
+    pool.free_blocks(held)
+
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    (load_job,) = sched.schedule().kv_connector_metadata.load_jobs.values()
+    assert load_job.dst_spec.group_sizes == [6, 2]
 
 
 def _new_block_ids(out) -> set[int]:
