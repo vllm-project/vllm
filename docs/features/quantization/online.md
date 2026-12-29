@@ -192,9 +192,10 @@ For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only:
 vllm serve <nvfp4-model> --quantization-config '{"linear":{"activation":null}}'
 ```
 
-For NVFP4 MoE checkpoints, an explicit `activation: null` runs the experts
-weight-only (W4A16) on the 16-bit activations instead of quantizing them to
-NVFP4, and ignores the checkpoint's activation scales:
+For ModelOpt and compressed-tensors NVFP4 MoE checkpoints, an explicit
+`activation: null` runs the experts weight-only (W4A16) on the 16-bit
+activations instead of quantizing them to NVFP4, and ignores the checkpoint's
+activation scales:
 
 ```bash
 vllm serve <nvfp4-model> --quantization-config '{"moe":{"activation":null}}'

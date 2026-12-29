@@ -1933,7 +1933,7 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
             QuantSpec(activation=None),
             QuantSpec(),
             False,
-            None,
+            kNvfp4Dynamic,
             None,
         ),
     ],
@@ -2047,30 +2047,30 @@ def test_ct_nvfp4_moe_activation_override_and_requantization(
         skip_checkpoint_backend_selection,
     )
 
-    quant_config = Mock()
-    quant_config._is_nvfp4_format = lambda scheme: scheme == "nvfp4"
-    quant_config.get_scheme.return_value = {
-        "weights": "nvfp4",
-        "input_activations": "nvfp4",
-    }
-    quant_config._is_static_tensor_w8a8.return_value = False
-    quant_config._is_dynamic_token_w8a8_fp8.return_value = False
-    quant_config._is_fp8_w8a8_sm90.return_value = False
-    quant_config._is_fp8_w8a8_sm100.return_value = False
-    quant_config._is_fp8_w8a8.return_value = False
-    quant_config._is_dynamic_token_w8a8.return_value = False
-    quant_config._is_fp4_a16.return_value = False
-    quant_config._is_mxfp4_format.return_value = False
-    quant_config._is_mxfp8_format.return_value = False
-    quant_config._is_mxfp6_format.return_value = False
-    quant_config._is_wNa16_group_channel.return_value = False
-    quant_config.online_quantization_config = (
-        SimpleNamespace(args=QuantizationConfigArgs(moe=online_moe_spec))
-        if online_moe_spec is not None
-        else None
+    quant_config = SimpleNamespace(
+        _add_fused_moe_to_target_scheme_map=lambda: None,
+        get_scheme_dict=lambda _layer, _name: {
+            "weights": "nvfp4",
+            "input_activations": "nvfp4",
+        },
+        _is_mxfp4_w4a8_fp8=lambda *_: False,
+        _is_mxfp4=lambda *_: False,
+        _is_mxfp6=lambda *_: False,
+        _is_mxfp8=lambda *_: False,
+        _is_wNa16_group_channel=lambda *_: False,
+        _is_nvfp4_format=lambda scheme: scheme == "nvfp4",
+        online_quantization_config=(
+            SimpleNamespace(args=QuantizationConfigArgs(moe=online_moe_spec))
+            if online_moe_spec is not None
+            else None
+        ),
     )
-    layer = Mock()
-    layer.moe_config = Mock()
+    layer = SimpleNamespace(
+        ckpt_gate_proj_name="gate_proj",
+        ckpt_up_proj_name="up_proj",
+        ckpt_down_proj_name="down_proj",
+        moe_config=Mock(),
+    )
     mock_select = MagicMock(return_value=(MagicMock(), MagicMock()))
     with (
         layer_target_spec_scope(target_spec),

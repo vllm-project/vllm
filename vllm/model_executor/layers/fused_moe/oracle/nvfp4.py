@@ -212,29 +212,22 @@ def _nvfp4_moe_activation_override(
     `QuantSpec` carrying `weight` (an online target) is ignored.
     """
     from vllm.config import get_current_vllm_config_or_none
-    from vllm.config.quantization import user_activation_override
+    from vllm.config.quantization import user_quant_spec
     from vllm.model_executor.layers.quantization.online.requantization import (
         is_requantization_source,
     )
 
     if is_requantization_source():
         return None, False
-    target_override, target_is_set = user_activation_override("moe", None)
-    if target_is_set:
-        return target_override, True
-    if moe_spec is not None:
-        if moe_spec.weight is not None:
-            return None, False
-        if "activation" in moe_spec.fields_set:
-            return moe_spec.activation, True
+    # A matching per-layer `targets` spec replaces global `moe` settings rather
+    # than falling through to them, matching `user_activation_override`.
+    target_spec = user_quant_spec("moe", None)
+    spec = target_spec if target_spec is not None else moe_spec
+    if spec is None:
+        spec = user_quant_spec("moe", get_current_vllm_config_or_none())
+    if spec is None or spec.weight is not None:
         return None, False
-    cfg = get_current_vllm_config_or_none()
-    model_cfg = cfg.model_config if cfg is not None else None
-    args = model_cfg.quantization_config if model_cfg is not None else None
-    cfg_moe = getattr(args, "moe", None)
-    if isinstance(cfg_moe, QuantSpec) and cfg_moe.weight is not None:
-        return None, False
-    return user_activation_override("moe", cfg)
+    return spec.activation, "activation" in spec.fields_set
 
 
 def has_nvfp4_moe_activation_override(
