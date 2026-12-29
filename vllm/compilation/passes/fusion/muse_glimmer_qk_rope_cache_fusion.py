@@ -238,8 +238,8 @@ class MuseGlimmerQkRopeCacheFusionPass(VllmPatternMatcherPass):
         super().__init__(config)
         self.patterns = PatternMatcherPass(pass_name="muse_qk_rope_cache_fusion")
 
-        from vllm.model_executor.models.muse_glimmer import _text_config
         from vllm.model_executor.models.utils import extract_layer_index
+        from vllm.models.muse_glimmer.common.model import _text_config
         from vllm.v1.attention.backends.rocm_aiter_fa import (
             AiterFlashAttentionBackend,
         )

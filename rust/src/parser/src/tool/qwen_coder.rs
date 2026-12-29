@@ -395,8 +395,7 @@ fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResul
 
 /// Trim a single leading and trailing newline from a parameter value.
 fn trim_one_wrapping_newline(value: &str) -> &str {
-    let value = value.strip_prefix('\n').unwrap_or(value);
-    value.strip_suffix('\n').unwrap_or(value)
+    value.trim_prefix('\n').trim_suffix('\n')
 }
 
 #[cfg(test)]
@@ -523,6 +522,7 @@ mod tests {
             tool_strict_level: ToolStrictLevel::Auto,
             parallel_tool_calls: false,
             answer: None,
+            commentary: None,
         };
         let with_think = tokenizer()
             .with_regular_token("<think>", 258)
@@ -1017,7 +1017,7 @@ mod tests {
             .parse_chunk("<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>")
             .unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]

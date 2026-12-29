@@ -20,11 +20,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend impo
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
     create_transfer_backend,
     resolve_transfer_engine,
+    resolve_transfer_engine_with_sources,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     TentTransferBackend,
     _import_tent_module,
 )
+
+from .test_mooncake_connector import _config_worker, _make_worker_vllm_config
 
 
 class OpCode(IntEnum):
@@ -559,6 +562,8 @@ def test_factory_defaults_to_te(engine) -> None:
     assert resolve_transfer_engine({}, environ={}) == "te"
     assert resolve_transfer_engine({"transfer_engine": "tent"}, environ={}) == "tent"
     assert resolve_transfer_engine({}, environ={"MC_USE_TENT": "1"}) == "tent"
+    assert resolve_transfer_engine({}, environ={"MC_USE_TEV1": "1"}) == "tent"
+    assert resolve_transfer_engine({"transfer_engine": "te"}, environ={}) == "te"
     with pytest.raises(RuntimeError, match="transfer_engine"):
         resolve_transfer_engine({"transfer_engine": "te"}, environ={"MC_USE_TENT": "1"})
     with pytest.raises(RuntimeError, match="transfer_engine"):
@@ -575,3 +580,56 @@ def test_factory_builds_tent_backend(engine) -> None:
     )
     assert isinstance(backend, TentTransferBackend)
     assert backend.rpc_port == 15012
+
+
+@pytest.mark.parametrize(
+    "env,enabled",
+    [
+        ({"MC_USE_TENT": "FaLsE", "MC_USE_TEV1": "OFF"}, ()),
+        ({"MC_USE_TENT": "", "MC_USE_TEV1": "0"}, ("MC_USE_TENT",)),
+        ({"MC_USE_TENT": "no", "MC_USE_TEV1": " false "}, ("MC_USE_TEV1",)),
+        ({"MC_USE_TENT": "1", "MC_USE_TEV1": "1"}, ("MC_USE_TENT", "MC_USE_TEV1")),
+    ],
+)
+def test_engine_selection_sources(env, enabled):
+    selection = resolve_transfer_engine_with_sources({"transfer_engine": "tent"}, env)
+    assert selection.sources == (
+        ("connector_default", "te"),
+        ("kv_connector_extra_config", "tent"),
+        *((name, "tent") for name in enabled),
+    )
+
+
+@pytest.mark.parametrize("timeout,error", [(-1, "finite non-negative"), (0, "mapping")])
+def test_worker_checks_timeout_before_tent_overrides(timeout, error):
+    config = _make_worker_vllm_config(
+        "kv_consumer",
+        {
+            "transfer_engine": "tent",
+            "transfer_timeout_s": timeout,
+            "tent_config": 123,
+        },
+    )
+    with pytest.raises(RuntimeError, match=error), _config_worker(config):
+        pass
+
+
+def test_worker_tent_config():
+    config = _make_worker_vllm_config(
+        "kv_consumer",
+        {
+            "transfer_engine": "tent",
+            "transfer_timeout_s": 45,
+            "device_name": "mlx5_0, mlx5_1",
+            "tent_config": {"log_level": "warning"},
+        },
+    )
+    with _config_worker(config) as (worker, mocks):
+        mocks["load_engine"].assert_not_called()
+        assert worker.worker_config.sources["transfer_timeout_s"][-1].raw_value == 45
+        (engine,) = BaseEngine.instances
+        assert engine.config["log_level"] == "warning"
+        assert engine.config["topology"]["rdma_whitelist"] == ["mlx5_0", "mlx5_1"]
+        engine.statuses = [Status.COMPLETED, Status.COMPLETED]
+        worker.transfer_backend.transfer("peer", TransferOp.WRITE, two_ranges())
+        assert engine.array_calls == [(2, "peer", OpCode.WRITE, 45000)]

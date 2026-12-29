@@ -216,8 +216,8 @@ class RequestState:
         self.lora_name = lora_request.lora_name if lora_request is not None else None
         self.output_kind = output_kind
         self.prompt = prompt
-        # The same list as every other holder of this prompt, and only extended
-        # in place, so hiding it from the cyclic GC here covers them all.
+        # The same list as every other holder of this prompt, so hiding it from
+        # the cyclic GC here covers them all.
         self.prompt_token_ids = gc_untrack(prompt_token_ids)
         self.prompt_embeds = prompt_embeds
         self.prompt_len = length_from_prompt_token_ids_or_embeds(
@@ -255,30 +255,52 @@ class RequestState:
 
         # Streaming input queue
         self.streaming_input = stream_input
+        # Output tokens before this offset belong to earlier input chunks.
+        self.streaming_output_start = 0
+        self._previous_prompt: tuple[str | None, list[int] | None, int] | None = None
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
 
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
-        # Apply the update to the request state.
+        # Keep the previous prompt until the scheduler accepts this turn.
+        self._previous_prompt = (
+            self.prompt,
+            self.prompt_token_ids,
+            self.streaming_output_start,
+        )
         self.streaming_input = not update.final
-        # TODO also include relevant output tokens in new prompt here
-        #     (match scheduler behavior).
         if update.prompt:
             self.prompt = (
                 (self.prompt + update.prompt) if self.prompt else update.prompt
             )
-        if self.prompt_token_ids:
-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
-        else:
-            self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
-        assert self.prompt_token_ids is not None
+        assert self.detokenizer is not None
+        output_token_ids = self.detokenizer.output_token_ids
+        # Match the scheduler: keep all output tokens but the last sampled one.
+        # Build a new list since prior outputs hold a reference to the current one.
+        self.prompt_token_ids = gc_untrack(
+            [
+                *(self.prompt_token_ids or ()),
+                *output_token_ids[self.streaming_output_start : -1],
+                *(update.prompt_token_ids or ()),
+            ]
+        )
+        self.streaming_output_start = len(output_token_ids)
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
         self.is_prefilling = True
 
     def observe_prefill(self, output: EngineCoreOutput) -> None:
+        if self._previous_prompt is not None:
+            # The scheduler ends a dropped update with an empty LENGTH output.
+            if output.finish_reason == FinishReason.LENGTH and not output.new_token_ids:
+                self.prompt, self.prompt_token_ids, self.streaming_output_start = (
+                    self._previous_prompt
+                )
+                self.prompt_len = len(self.prompt_token_ids or ())
+            self._previous_prompt = None
+
         stats = output.prefill_stats
 
         # The prefill worker's count overrides decode cache hits
@@ -816,6 +838,10 @@ class OutputProcessor:
                 if req_state.streaming_input:
                     # Input chunks sent since may re-create the session.
                     reqs_to_abort.append(req_id)
+                continue
+
+            if engine_core_output.remaining_prefill_tokens is not None:
+                # Prefill progress only; carries no output.
                 continue
 
             # 1) Compute stats for this iteration.

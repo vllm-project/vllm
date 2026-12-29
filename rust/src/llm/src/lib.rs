@@ -11,7 +11,6 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tracing::Span;
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -40,7 +39,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::{GenerateRequest, StopStrings};
+pub use request::{EncodedImage, GenerateRequest, MmInputFormat, MmInputs, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -64,9 +63,9 @@ pub type BoxGenerateOutputStream = BoxStream<'static, Result<GenerateOutput>>;
 pub struct LlmInfo {
     /// Effective context length, after the engine auto-fitted its KV cache.
     pub max_model_len: u32,
-    /// Effective model dtype, used to encode multimodal tensors. `None` when
-    /// it is not reported, which disables multimodal inputs.
-    pub model_dtype: Option<ModelDtype>,
+    /// The form multimodal inputs are passed in, whether or not the model takes
+    /// any.
+    pub mm_input_format: MmInputFormat,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
@@ -150,8 +149,9 @@ pub trait Llm: Any + Send + Sync {
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
-    /// An empty slice aborts every in-flight request.
-    async fn abort(&self, external_ids: &[String]) -> Result<()>;
+    /// An empty slice aborts every in-flight request. Returns the number of
+    /// engine requests aborted, where each of a request's `n` samples is one.
+    async fn abort(&self, external_ids: &[String]) -> Result<usize>;
 
     /// Shut down and stop background tasks.
     async fn shutdown(self: Box<Self>) -> Result<()>;
@@ -201,7 +201,9 @@ impl EngineCoreLlm {
         // KV cache limit used at runtime.
         let info = LlmInfo {
             max_model_len: client.max_model_len(),
-            model_dtype: Some(client.model_dtype()),
+            mm_input_format: MmInputFormat::Features {
+                dtype: client.model_dtype(),
+            },
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,
@@ -355,7 +357,6 @@ impl EngineCoreLlm {
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
-        self.check_mm_embeds_fit(req.mm_features.as_ref())?;
 
         // Clamp the request's stream interval to the frontend-level one, like
         // Python. Engine-core ignores it; the client batches deliveries by it.
@@ -367,6 +368,7 @@ impl EngineCoreLlm {
             (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
 
         let prepared = req.prepare(self.randomize_request_id)?;
+        self.check_mm_embeds_fit(prepared.engine_request.mm_features.as_ref())?;
         let remote_prefill_cached_tokens =
             prepared.remote_prefill_cached_tokens(self.trust_remote_prefill_cached_tokens)?;
         let prompt_token_ids = prepared.prompt_token_ids;
@@ -520,7 +522,7 @@ impl EngineCoreLlm {
     /// or already-finished ids resolve to nothing and are a safe no-op. The
     /// tracking entries themselves are removed when the corresponding output
     /// streams are dropped, not here.
-    pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
+    pub async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         // Empty `external_ids` means abort every in-flight request.
         let internal_ids = if external_ids.is_empty() {
             self.inflight.all_internal_ids()
@@ -528,10 +530,9 @@ impl EngineCoreLlm {
             self.inflight.resolve(external_ids)
         };
         if internal_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        self.client.abort(&internal_ids).await?;
-        Ok(())
+        Ok(self.client.abort(&internal_ids).await?)
     }
 
     /// Shut down the underlying engine-core client and its background tasks.
@@ -572,7 +573,7 @@ impl Llm for EngineCoreLlm {
         EngineCoreLlm::encode(self, request).await
     }
 
-    async fn abort(&self, external_ids: &[String]) -> Result<()> {
+    async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         EngineCoreLlm::abort(self, external_ids).await
     }
 
