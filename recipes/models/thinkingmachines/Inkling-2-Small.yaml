@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Multimodal (text and image in, text out) MoE from Thinking Machines Lab with 594B total and 17B active parameters, up to 1M context, attention residuals, relative-bias attention, short convolutions, and a bundled DSpark speculator."
   date_added: 2026-11-12
-  date_updated: 2026-11-20
+  date_updated: 2026-12-15
   difficulty: intermediate
   tasks:
     - multimodal
@@ -64,6 +64,10 @@ variants:
       - arch:sm100
       - arch:sm103
     description: "Routed experts in NVFP4 (layers 0-39) and MXFP8 (layers 40-47); attention, routers, attention-residual queries and the LM head in BF16/FP32. ~393 GB on disk including the 3.2 GB DSpark draft. Blackwell quantizes expert activations to the same format; Hopper keeps them in BF16 (W4A16/W8A16)."
+
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
 
 compatible_strategies:
   - single_node_tp
@@ -206,6 +210,19 @@ guide: |
     --dataset-name speed_bench --speed-bench-dataset-subset throughput_1k \
     --speed-bench-output-len 1024 --max-concurrency 16 --num-prompts 64
   ```
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.35.0+ (validation used v0.35.0 on the
+  default NVFP4/MXFP8 checkpoint, 4×H200 TP4, text-only requests).
+  v0.35.0 does not yet include
+  [vllm-project/vllm#70473](https://github.com/vllm-project/vllm/pull/70473),
+  which fixes same-step reads of not-yet-written convolution state with
+  prefix caching enabled on sm90+; since offloading relies on prefix
+  caching, use a nightly that includes #70473 (see Runtime above) until
+  a vLLM release contains it. Sizing observations from the validation
+  runs are in
+  [#74728](https://github.com/vllm-project/vllm/pull/74728).
 
   ## References
 
