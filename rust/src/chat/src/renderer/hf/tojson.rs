@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use serde_json_fmt::{JsonFormat, JsonSyntaxError};
 use thiserror_ext::AsReport;
 
-use super::float::float_text;
+use crate::renderer::python_json::float_text;
 
 /// Hugging Face-compatible `tojson` filter for chat templates.
 ///
