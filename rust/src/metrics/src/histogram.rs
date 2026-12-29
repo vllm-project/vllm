@@ -49,8 +49,7 @@ impl Histogram {
 
     pub fn observe(&self, value: f64) {
         let inner = &*self.inner;
-        // Unlike `prometheus_client`, which counts `+inf` and NaN in `_count` but in no bucket,
-        // put them in the `+Inf` bucket as the Go client does.
+        // NaN is above no bound; put it in the `+Inf` bucket as the Go client does.
         let index = inner
             .upper_bounds
             .iter()
