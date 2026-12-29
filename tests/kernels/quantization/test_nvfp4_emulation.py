@@ -945,6 +945,25 @@ def _rdna4_config(
     )
 
 
+def test_rdna4_nvfp4_schedule_boundaries() -> None:
+    """Sharding preserves the nearest measured plan on both sides of each midpoint."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_nvfp4.selector import (
+        EP_SIZES,
+        MAX_TOKENS,
+        SCHEDULES,
+        select,
+    )
+
+    for (h, i, e, k), plans in SCHEDULES.items():
+        for shards in (1, *EP_SIZES):
+            geometry = (h, i, e // shards, k)
+            assert select(MAX_TOKENS, geometry) == plans[-1]
+            for power in range(MAX_TOKENS.bit_length() - 1):
+                last = int((1 << power) * math.sqrt(2))
+                assert select(last, geometry) == plans[power]
+                assert select(last + 1, geometry) == plans[power + 1]
+
+
 @pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
 def test_rdna4_nvfp4_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only an explicit request can change the activation precision on gfx1201."""

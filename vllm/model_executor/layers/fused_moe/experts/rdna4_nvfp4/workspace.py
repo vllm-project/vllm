@@ -4,12 +4,12 @@
 """Pack typed, 16-byte aligned views into the modular expert workspace."""
 
 from functools import lru_cache
-from math import isqrt, prod
+from math import prod
 from typing import NamedTuple
 
 import torch
 
-from .selector import MAX_TOKENS, Grouped, Panel, select
+from .selector import BUCKET_ENDS, MAX_TOKENS, Grouped, Panel, select
 
 Geometry = tuple[int, int, int, int]
 
@@ -46,8 +46,7 @@ def _layout(tokens: int, geometry: Geometry) -> tuple[int, tuple[Buffer, ...]]:
         reserve("x8", torch.float8_e4m3fn, tokens, h)
         reserve("sx", torch.float32, tokens)
         reserve("mid8", torch.float8_e4m3fn, routes, i)
-        paired = down.metadata and not down.fold
-        reserve("sm", torch.float32, routes * (2 if paired else 1))
+        reserve("sm", torch.float32, routes)
         reserve("parts", torch.bfloat16, routes, h // down.windows)
         if down.sorted_rows:
             reserve("ordinals", torch.int32, routes)
@@ -75,8 +74,7 @@ def workspace_size(tokens: int, geometry: Geometry) -> int:
     if tokens == 0:
         return 0
     size = _layout(tokens, geometry)[0]
-    for power in range(MAX_TOKENS.bit_length() - 1):
-        last = isqrt(2 << (2 * power))
+    for last in BUCKET_ENDS:
         if last >= tokens:
             break
         size = max(size, _layout(last, geometry)[0])

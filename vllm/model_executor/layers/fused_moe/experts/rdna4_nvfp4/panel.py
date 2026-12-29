@@ -288,8 +288,6 @@ def _panel_impl(
         SPOL,
         UNROLL,
         DOUBLE,
-        FAST,
-        ROUND,
         STATIC,
         GRID,
         EARLY,
@@ -302,7 +300,6 @@ def _panel_impl(
         WHOLE,
         CACHE,
         DISTANCE,
-        META,
         STAGGER,
         DPOL,
         WAVE_MAP,
@@ -452,22 +449,6 @@ def _panel_impl(
             if SHIFT and TOP & TOP - 1 == 0
             else route // TOP
         )
-
-    def route_values(pos):
-        if fx.const_expr(FOLD):
-            mult = scale_a[pos]
-            coeff = fx.Float32(1.0)
-        else:
-            pair = fx.make_rmem_tensor(2, fx.Float32)
-            refs = fx.flat_divide(scale_a, (2,))
-            fx.copy(
-                fx.make_copy_atom(fx.UniversalCopy64b(), fx.Float32),
-                fx.slice(refs, (None, pos)),
-                pair,
-            )
-            mult = pair[0]
-            coeff = pair[1]
-        return (mult, coeff)
 
     activations = _slab_view(a, K, SLAB) if SLAB else a
     av = fx.flat_divide(
@@ -1118,8 +1099,9 @@ def _panel_impl(
                 position = first + fx.min(local_row, rows - 1)
                 idx = order[position]
                 routed[slot] = idx
-                if fx.const_expr(META):
-                    row_scales[slot], route_weights[slot] = route_values(position)
+                if fx.const_expr(FOLD):
+                    row_scales[slot] = scale_a[position]
+                    route_weights[slot] = fx.Float32(1.0)
                 else:
                     row_scales[slot] = scale_a[token(idx) if PAIR else position]
                     if fx.const_expr(not PAIR):
@@ -1348,8 +1330,8 @@ def _panel_impl(
                                     wt = route_weights[slot]
                             else:
                                 route = order[pos]
-                                if fx.const_expr(META):
-                                    mult, wt = route_values(pos)
+                                if fx.const_expr(FOLD):
+                                    mult, wt = scale_a[pos], fx.Float32(1.0)
                                 else:
                                     mult = scale_a[token(route) if PAIR else pos]
                                     if fx.const_expr(not PAIR):
@@ -1374,7 +1356,7 @@ def _panel_impl(
                                         TAIL,
                                     )
                                     raw[col * V + j] = _output_pair(
-                                        g, u, ACT, FAST, ROUND, PACK_OUT, TAIL
+                                        g, u, ACT, True, True, PACK_OUT, TAIL
                                     )
                                 else:
                                     raw[col * V + j] = _store_bf16(
@@ -1438,21 +1420,21 @@ def _panel_impl(
                             ).bitcast(fx.Float32)
                     else:
                         route = routed[slot] if EARLY else order[pos]
-                        if fx.const_expr(META):
+                        if fx.const_expr(FOLD):
                             if fx.const_expr(EARLY):
                                 multiplier, coefficient = (
                                     row_scales[slot],
                                     route_weights[slot],
                                 )
                             else:
-                                multiplier, coefficient = route_values(pos)
+                                multiplier, coefficient = scale_a[pos], fx.Float32(1.0)
                     for col in fx.range_constexpr(COLS):
                         index = col * SLOTS + slot
                         channel = column_base + n_base + col * 16 + lane % 16
                         if fx.const_expr(PAIR):
                             x_scale = (
                                 multiplier
-                                if FETCH or META
+                                if FETCH or FOLD
                                 else row_scales[slot]
                                 if EARLY
                                 else scale_a[token(route)]
@@ -1466,21 +1448,19 @@ def _panel_impl(
                                 x_scale,
                                 TAIL,
                             )
-                            answer = _output_pair(
-                                g, u, ACT, FAST, ROUND, PACK_OUT, TAIL
-                            )
+                            answer = _output_pair(g, u, ACT, True, True, PACK_OUT, TAIL)
                             dest = pos
                         else:
                             scale = (
                                 multiplier
-                                if FETCH or META
+                                if FETCH or FOLD
                                 else row_scales[slot]
                                 if EARLY
                                 else scale_a[pos]
                             )
                             coeff = (
                                 coefficient
-                                if FETCH or META
+                                if FETCH or FOLD
                                 else route_weights[slot]
                                 if EARLY
                                 else weights[route]

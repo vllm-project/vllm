@@ -22,37 +22,17 @@ def _finish_impl(
     TOP: fx.Constexpr,
     STYLE: fx.Constexpr,
 ):
-    WIDTH, NT, BUFFER, VARIANT, SORTED, STRIPE, ZIP = STYLE
-    CHECK = 10 <= VARIANT < 21
-    OOB = VARIANT >= 21
-    MODE = (
-        (0, 1, 4, 5, 6, 7, 8, 0)[VARIANT - 21]
-        if OOB
-        else (0, 0, 0, 1, 1, 4, 4, 4, 5, 7, 7)[VARIANT - 10]
-        if CHECK
-        else VARIANT
-    )
-    POLICY = (0, 0, 0, 0, 2, 5, 1, 2, 0, 5)[MODE]
+    WIDTH, NT, POLICY, BUFFER, UNIFORM_ROW, CHECK, OOB, SORTED = STYLE
     VEC = H // WIDTH
-    # Separate row and column grids require an exact multiple of NT vectors.
-    if fx.const_expr(MODE in (2, 3, 9)):
-        row = fx.block_idx.x if MODE == 3 else fx.block_idx.y
-        group = fx.block_idx.y if MODE == 3 else fx.block_idx.x
-        col = group * NT + fx.thread_idx.x
-    else:
-        wave = fx.block_idx.x * (NT // WAVE) + fx.thread_idx.x // WAVE
-        row = wave // (VEC // WAVE)
-        if fx.const_expr(MODE in (1, 7)):
-            row = fx.Int32(
-                llvm.call_intrinsic(
-                    fx.Int32.ir_type,
-                    "llvm.amdgcn.readfirstlane",
-                    [row.ir_value()],
-                    [],
-                    [],
-                )
+    wave = fx.block_idx.x * (NT // WAVE) + fx.thread_idx.x // WAVE
+    row = wave // (VEC // WAVE)
+    if fx.const_expr(UNIFORM_ROW):
+        row = fx.Int32(
+            llvm.call_intrinsic(
+                fx.Int32.ir_type, "llvm.amdgcn.readfirstlane", [row.ir_value()], [], []
             )
-        col = wave % (VEC // WAVE) * WAVE + fx.thread_idx.x % WAVE
+        )
+    col = wave % (VEC // WAVE) * WAVE + fx.thread_idx.x % WAVE
     total = fx.make_rmem_tensor(WIDTH, fx.Float32)
     total.fill(0)
     if fx.const_expr(BUFFER):
@@ -74,40 +54,22 @@ def _finish_impl(
     regs = fx.make_rmem_tensor(WIDTH, fx.BFloat16)
 
     def accumulate(full):
-        if fx.const_expr(MODE >= 8):
-            VP = 4 if TOP % 4 == 0 else 2 if TOP % 2 == 0 else 1
-            index_regs = fx.make_rmem_tensor(TOP, fx.Int32)
-            words = fx.flat_divide(index_regs, (VP,))
-            packed = fx.flat_divide(ids, (VP,))
-            read = fx.make_copy_atom(fx.UniversalCopy(VP * 32), fx.Int32)
-            for j in fx.range_constexpr(TOP // VP):
-                fx.copy(
-                    read,
-                    fx.slice(packed, (None, row * (TOP // VP) + j)),
-                    fx.slice(words, (None, j)),
-                )
         for slot in fx.range_constexpr(TOP):
             route = row * TOP + slot
             if fx.const_expr(full):
                 pos = ids[route] if SORTED else route
             else:
-                index = index_regs[slot] if MODE >= 8 else ids[route]
+                index = ids[route]
                 if fx.const_expr(SORTED):
                     pos = (index >= 0).select(index, fx.Int32(0))
                     live = index >= 0
                 else:
                     pos = route
                     live = (index >= 0) & (index < E)
-            if fx.const_expr(STRIPE):
-                src = pos + (col // (STRIPE // WIDTH)) * fx.get_scalar(ids.shape)
-                segment = col % (STRIPE // WIDTH)
-            else:
-                src, segment = pos, col
             if fx.const_expr(OOB and not full):
-                # Select the offset after adding any stripe displacement.
-                # The descriptor ends before the unsigned offset of row -1.
-                src = live.select(src, fx.Int32(-1))
-            fx.copy(load, fx.slice(inputs, (0, None, src, segment)), regs)
+                # Row -1 lies outside the buffer descriptor and loads as zero.
+                pos = live.select(pos, fx.Int32(-1))
+            fx.copy(load, fx.slice(inputs, (0, None, pos, col)), regs)
             for j in fx.range_constexpr(WIDTH):
                 if fx.const_expr(full or OOB):
                     total[j] = total[j] + regs[j].to(fx.Float32)
@@ -126,21 +88,9 @@ def _finish_impl(
                 accumulate(False)
         else:
             accumulate(False)
-        if fx.const_expr(ZIP):
-            width = WIDTH // 2
-            dest = fx.flat_divide(out, (1, width))
-            store = fx.make_copy_atom(fx.UniversalCopy(width * 16), fx.BFloat16)
-            region = 32 // WIDTH
-            base = col // region * (region * 2) + col % region
-            for j in fx.range_constexpr(2):
-                piece = fx.make_rmem_tensor(width, fx.BFloat16)
-                for i in fx.range_constexpr(width):
-                    piece[i] = total[2 * i + j].to(fx.BFloat16)
-                fx.copy(store, piece, fx.slice(dest, (0, None, row, base + j * region)))
-        else:
-            for j in fx.range_constexpr(WIDTH):
-                regs[j] = total[j].to(fx.BFloat16)
-            fx.copy(load, regs, fx.slice(outputs, (0, None, row, col)))
+        for j in fx.range_constexpr(WIDTH):
+            regs[j] = total[j].to(fx.BFloat16)
+        fx.copy(load, regs, fx.slice(outputs, (0, None, row, col)))
 
 
 @flyc.jit
@@ -155,15 +105,9 @@ def launch_reduce(
     STYLE: fx.Constexpr,
     stream: fx.Stream,
 ):
-    WIDTH, NT, _, MODE, _, _, _ = STYLE
-    VEC = H // WIDTH
+    WIDTH, NT = STYLE[:2]
     rows = fx.get_scalar(out.shape[0])
-    if fx.const_expr(MODE == 3):
-        grid = (rows, VEC // NT, 1)
-    elif fx.const_expr(MODE in (2, 9)):
-        grid = (VEC // NT, rows, 1)
-    else:
-        grid = (fx.ceildiv(rows * VEC, NT), 1, 1)
+    grid = (fx.ceildiv(rows * (H // WIDTH), NT), 1, 1)
     _finish_impl(parts, ids, counts, out, E, H, TOP, STYLE).launch(
         grid=grid, block=(NT, 1, 1), stream=stream
     )
@@ -181,14 +125,10 @@ def _encode_impl(
     factors: fx.Tensor,
     K: fx.Constexpr,
     STYLE: fx.Constexpr,
-    META: fx.Constexpr,
     FOLD: fx.Constexpr,
     SLAB: fx.Constexpr,
 ):
-    NT, SHUFFLE, WIDE = STYLE[:3]
-    # Route encoding can set separate buffer hints on BF16 reads and FP8 writes.
-    READ_HINT = STYLE[3] if len(STYLE) == 5 else 0
-    WRITE_HINT = STYLE[4] if len(STYLE) == 5 else 0
+    NT, SHUFFLE, READ_HINT, WRITE_HINT = STYLE
     # Map a whole row to one or several waves. Each lane owns K8 groups.
     row, tid = fx.block_idx.x, fx.thread_idx.x
     wave, lane = tid // WAVE, tid % WAVE
@@ -252,28 +192,16 @@ def _encode_impl(
             for bit in fx.range_constexpr((WAVES - 1).bit_length()):
                 peak = fx.maximumf(peak, fx.shuffle_xor(peak, 1 << bit, WAVE))
     scale = (peak == 0.0).select(fx.Float32(1.0), peak * (1.0 / 448.0))
-    if fx.const_expr(META):
-        # Keep both factors or fold the coefficient into the activation scale.
+    if fx.const_expr(FOLD):
         if (tid == 0) & (row < total[2]):
-            if fx.const_expr(FOLD):
-                route = order[row]
-                wt = weights[route]
-                if fx.const_expr(FOLD == 1):
-                    scales[row] = scale * wt
-                elif fx.const_expr(FOLD == 2):
-                    scales[row] = (scale * factors[ids[route]]) * wt
-                else:
-                    scales[row] = factors[ids[route]] * (scale * wt)
+            route = order[row]
+            wt = weights[route]
+            if fx.const_expr(FOLD == 1):
+                scales[row] = scale * wt
+            elif fx.const_expr(FOLD == 2):
+                scales[row] = (scale * factors[ids[route]]) * wt
             else:
-                refs = fx.flat_divide(scales, (2,))
-                info = fx.make_rmem_tensor(2, fx.Float32)
-                info[0] = scale
-                info[1] = weights[order[row]]
-                fx.copy(
-                    fx.make_copy_atom(fx.UniversalCopy64b(), fx.Float32),
-                    info,
-                    fx.slice(refs, (None, row)),
-                )
+                scales[row] = factors[ids[route]] * (scale * wt)
     elif tid == 0:
         scales[row] = scale
     inv = 1.0 / scale
@@ -291,12 +219,11 @@ def _encode_impl(
                 )
             out = fx.make_rmem_tensor(8, fx.Float8E4M3FN)
             out.store(result.load().bitcast(fx.Float8E4M3FN))
-            dest = group // 8 * 8 + group % 2 * 4 + group % 8 // 2 if WIDE else group
             if fx.const_expr(SLAB):
-                r, c = _slab_pos(row, dest, fx.get_scalar(codes.shape[0]), K, 8, SLAB)
+                r, c = _slab_pos(row, group, fx.get_scalar(codes.shape[0]), K, 8, SLAB)
                 fx.copy(write, out, fx.slice(dst, (0, None, r, c)))
             else:
-                fx.copy(write, out, fx.slice(dst, (0, None, row, dest)))
+                fx.copy(write, out, fx.slice(dst, (0, None, row, group)))
 
 
 @flyc.jit
@@ -310,7 +237,7 @@ def launch_encode(
     stream: fx.Stream,
 ):
     NT = STYLE[0]
-    _encode_impl(x, codes, scales, x, x, x, x, x, K, STYLE, False, 0, SLAB).launch(
+    _encode_impl(x, codes, scales, x, x, x, x, x, K, STYLE, 0, SLAB).launch(
         grid=(fx.get_scalar(x.shape[0]), 1, 1), block=(NT, 1, 1), stream=stream
     )
 
@@ -332,7 +259,7 @@ def launch_metadata(
 ):
     NT = STYLE[0]
     _encode_impl(
-        x, codes, scales, order, weights, total, ids, factors, K, STYLE, True, FOLD, 0
+        x, codes, scales, order, weights, total, ids, factors, K, STYLE, FOLD, 0
     ).launch(grid=(fx.get_scalar(x.shape[0]), 1, 1), block=(NT, 1, 1), stream=stream)
 
 
@@ -342,11 +269,10 @@ def _batch_impl(
     codes: fx.Tensor,
     scales: fx.Tensor,
     K: fx.Constexpr,
-    STYLE: fx.Constexpr,
+    ROWS: fx.Constexpr,
 ):
-    # A wave owns a row. Pair two adjacent output groups in a dwordx4 store.
-    _, _, WIDE, ROWS, WIDTH, SHORT = STYLE
-    PAIRS = WIDTH // 8
+    # Each wave owns one row of eight-element groups.
+    WIDTH = 8
     GROUPS = K // WIDTH
     REPS = (GROUPS + WAVE - 1) // WAVE
     row = fx.block_idx.x * ROWS + fx.thread_idx.x // WAVE
@@ -362,42 +288,14 @@ def _batch_impl(
         for rep in fx.range_constexpr(REPS):
             group = lane + rep * WAVE
             if group < GROUPS:
-                for q in fx.range_constexpr(PAIRS):
-                    if fx.const_expr(WIDE and PAIRS == 2):
-                        source = (
-                            group // 4 * 8 + 4 * (group % 2) + group % 4 // 2 + 2 * q
-                        )
-                    else:
-                        source = group * PAIRS + q
-                    fx.copy(
-                        read,
-                        fx.slice(src, (0, None, row, source)),
-                        fx.slice(chunks, (None, rep * PAIRS + q)),
-                    )
-        if fx.const_expr(SHORT):
-            # BF16 magnitudes are ordered by their unsigned fields.
-            packed = fx.Uint32(0)
-            words = regs.load().bitcast(fx.Uint32)
-            for j in fx.range_constexpr(REPS * WIDTH // 2):
-                val = fx.Uint32(words[j]) & 0x7FFF7FFF
-                packed = fx.Uint32(
-                    llvm.inline_asm(
-                        fx.Uint32.ir_type,
-                        [packed.ir_value(), val.ir_value()],
-                        "v_pk_max_u16 $0, $1, $2",
-                        "=v,v,v",
-                        has_side_effects=False,
-                    )
+                fx.copy(
+                    read,
+                    fx.slice(src, (0, None, row, group)),
+                    fx.slice(chunks, (None, rep)),
                 )
-            word = fx.make_rmem_tensor(1, fx.Uint32)
-            word[0] = packed
-            pair = fx.make_rmem_tensor(2, fx.BFloat16)
-            pair.store(word.load().bitcast(fx.BFloat16))
-            peak = fx.maximumf(pair[0].to(fx.Float32), pair[1].to(fx.Float32))
-        else:
-            peak = fx.Float32(0)
-            for j in fx.range_constexpr(REPS * WIDTH):
-                peak = fx.maximumf(peak, fx.absf(regs[j].to(fx.Float32)))
+        peak = fx.Float32(0)
+        for j in fx.range_constexpr(REPS * WIDTH):
+            peak = fx.maximumf(peak, fx.absf(regs[j].to(fx.Float32)))
         peak = _wave_max(peak)
         scale = (peak == 0.0).select(fx.Float32(1.0), peak * (1.0 / 448.0))
         if lane == 0:
@@ -406,9 +304,9 @@ def _batch_impl(
         for rep in fx.range_constexpr(REPS):
             group = lane + rep * WAVE
             if group < GROUPS:
-                result = fx.make_rmem_tensor(2 * PAIRS, fx.Uint32)
-                for j in fx.range_constexpr(2 * PAIRS):
-                    base = rep * WIDTH + j // 2 * 8 + j % 2
+                result = fx.make_rmem_tensor(2, fx.Uint32)
+                for j in fx.range_constexpr(2):
+                    base = rep * WIDTH + j
                     result[j] = _pack_fp8(
                         regs[base].to(fx.Float32) * inv,
                         regs[base + 2].to(fx.Float32) * inv,
@@ -417,20 +315,13 @@ def _batch_impl(
                     )
                 out = fx.make_rmem_tensor(WIDTH, fx.Float8E4M3FN)
                 out.store(result.load().bitcast(fx.Float8E4M3FN))
-                dest = (
-                    group // 8 * 8 + group % 2 * 4 + group % 8 // 2
-                    if WIDE and PAIRS == 1
-                    else group
-                )
-                fx.copy(write, out, fx.slice(dst, (0, None, row, dest)))
+                fx.copy(write, out, fx.slice(dst, (0, None, row, group)))
 
 
 @flyc.jit
-def launch_batch(
-    x, codes, scales, K: fx.Constexpr, STYLE: fx.Constexpr, stream: fx.Stream
-):
-    ROWS = STYLE[3]
-    _batch_impl(x, codes, scales, K, STYLE).launch(
+def launch_batch(x, codes, scales, K: fx.Constexpr, stream: fx.Stream):
+    ROWS = 4
+    _batch_impl(x, codes, scales, K, ROWS).launch(
         grid=(fx.ceildiv(fx.get_scalar(x.shape[0]), ROWS), 1, 1),
         block=(32 * ROWS, 1, 1),
         stream=stream,

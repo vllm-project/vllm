@@ -185,7 +185,9 @@ def _chunk(
     if not complete_gate:
         encode = plan.encode
         assert encode is not None
-        if down.metadata:
+        if encode == "batch":
+            _run(launch_batch, mid, b, sb, i, stream)
+        elif down.fold:
             _run(
                 launch_metadata,
                 mid,
@@ -197,14 +199,12 @@ def _chunk(
                 ids,
                 g2,
                 i,
-                encode,
+                tuple(encode),
                 down.fold,
                 stream,
             )
-        elif len(encode) == 6:
-            _run(launch_batch, mid, b, sb, i, encode, stream)
         else:
-            _run(launch_encode, mid, b, sb, i, encode, down.slab, stream)
+            _run(launch_encode, mid, b, sb, i, tuple(encode), down.slab, stream)
 
     # A window limits the scratch used for the partial top-k outputs.
     span = h // down.windows
@@ -234,7 +234,7 @@ def _chunk(
                 experts,
                 span,
                 top,
-                (*plan.reduce, down.sorted_rows, down.stripe, False),
+                (*plan.reduce, down.sorted_rows),
                 stream,
             )
 
