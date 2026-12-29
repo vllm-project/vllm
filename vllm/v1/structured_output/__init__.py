@@ -243,6 +243,7 @@ class StructuredOutputManager:
     ) -> set[int]:
         """Stop tokens that would end the request before its constrained output.
 
+        The ones `check_stop` honors, so not an EOS that `ignore_eos` ignores.
         Empty unless the prompt ends by opening reasoning and the parser sees
         its end token: otherwise the reasoning end may never come.
         """
@@ -258,7 +259,10 @@ class StructuredOutputManager:
             return set()
         if not reasoner.is_reasoning_end_streaming([end_id], [end_id]):
             return set()
-        return params.all_stop_token_ids - reasoner.reasoning_end_token_ids - {end_id}
+        stops = set(params.stop_token_ids_set)
+        if params.eos_token_id is not None:
+            stops.add(params.eos_token_id)
+        return stops - reasoner.reasoning_end_token_ids - {end_id}
 
     def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
         """Tokens masked while the request reasons.

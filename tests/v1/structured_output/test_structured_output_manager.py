@@ -792,25 +792,34 @@ def test_reasoning_rows_mask_grammar_invalid_implicit_end(
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
-    ("prefix", "stop_token", "masks_stop"),
+    ("prefix", "token", "stops", "ignore_eos", "masked"),
     [
-        pytest.param(THINK_START, EOS, True, id="open_block"),
+        pytest.param(THINK_START, EOS, (), False, True, id="open_block"),
         # Without an open block the reasoning end may never come.
-        pytest.param("", EOS, False, id="no_block"),
-        pytest.param(THINK_START + " 1 2", EOS, False, id="block_of_an_earlier_turn"),
+        pytest.param("", EOS, (), False, False, id="no_block"),
+        pytest.param(
+            THINK_START + " 1 2", EOS, (), False, False, id="block_of_an_earlier_turn"
+        ),
         # Stopping at the reasoning end is the caller's choice.
-        pytest.param(THINK_START, THINK_END, False, id="stop_at_reasoning_end"),
+        pytest.param(
+            THINK_START, THINK_END, (THINK_END,), False, False, id="stop_at_end"
+        ),
+        # An ignored EOS does not end the request, unless it is also a stop token.
+        pytest.param(THINK_START, EOS, (), True, False, id="ignore_eos"),
+        pytest.param(THINK_START, EOS, (EOS,), True, True, id="ignore_eos_but_stop"),
     ],
 )
 def test_reasoning_rows_mask_stop_tokens(
     tokenizer,
     backend: StructuredOutputsBackend,
     prefix: str,
-    stop_token: str,
-    masks_stop: bool,
+    token: str,
+    stops: tuple[str, ...],
+    ignore_eos: bool,
+    masked: bool,
 ):
     marker, end = _to_token_ids(tokenizer, (IMPLICIT_THINK_END, THINK_END))
-    (stop,) = _to_token_ids(tokenizer, (stop_token,))
+    (token_id,) = _to_token_ids(tokenizer, (token,))
     manager, request = _build_harness(
         tokenizer,
         backend,
@@ -820,8 +829,11 @@ def test_reasoning_rows_mask_stop_tokens(
         structured_outputs=StructuredOutputsParams(regex="[< 0-9]+"),
     )
     manager.reasoner_cls = MockEngineReasoner
-    request.sampling_params.all_stop_token_ids.add(stop)
-    drafts = _to_token_ids(tokenizer, (" ", stop_token))
+    request.sampling_params = SamplingParams(
+        stop_token_ids=_to_token_ids(tokenizer, stops), ignore_eos=ignore_eos
+    )
+    request.sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
+    drafts = _to_token_ids(tokenizer, (" ", token))
 
     bitmask = manager.grammar_bitmask(
         requests={request.request_id: request},
@@ -830,8 +842,8 @@ def test_reasoning_rows_mask_stop_tokens(
     )
     assert bitmask is not None
     row = bitmask[1].view(np.uint32)
-    allowed = bool(row[stop >> 5] >> np.uint32(stop & 31) & 1)
-    assert allowed is not masks_stop
+    allowed = bool(row[token_id >> 5] >> np.uint32(token_id & 31) & 1)
+    assert allowed is not masked
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

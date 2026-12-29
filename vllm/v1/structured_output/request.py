@@ -28,8 +28,8 @@ class StructuredOutputRequest:
     # Cached per request; do not share reasoning parsers across requests because
     # their behavior can depend on reasoning_parser_kwargs.
     reasoner: "ReasoningParser | None" = None
-    # Implicit reasoning-end tokens the grammar rejects as the first content
-    # token; masked while the request reasons. Computed on first use.
+    # Tokens masked while the request reasons: its stop tokens and the implicit
+    # reasoning ends the grammar rejects as first content. Computed on first use.
     masked_reasoning_end_ids: tuple[int, ...] | None = None
 
     @staticmethod
