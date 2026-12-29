@@ -971,6 +971,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     if(VLLM_GPU_ARCHES MATCHES "gfx115[0-3]")
       set(VLLM_ROCM_HAS_GFX115X ON)
       list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/rocm/gemm_int4_wmma_gfx1151.cu"
         "csrc/rocm/rdna35_gdn_chunked.cu")
     endif()
 

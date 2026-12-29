@@ -138,6 +138,11 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
 #endif
 
 #ifdef VLLM_ROCM_GFX115X
+  // fp16 W4A16 GEMM for up to 64 rows: w is [N, K/2] int8 in the
+  // wvSplitK_int4_g layout, zero_points [N/8, K/group_size] int32.
+  rocm_ops.def(
+      "gemm_int4_wmma_gfx1151(Tensor a, Tensor w, Tensor scales, "
+      "Tensor? zero_points, int group_size) -> Tensor");
   rocm_ops.def(
       "rdna35_gdn_chunked(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
       "Tensor? initial_state, Tensor cu_seqlens, Tensor! out, "
@@ -173,6 +178,7 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("rdna_prefill_attn", TORCH_BOX(&rdna_prefill_attn));
 #endif
 #ifdef VLLM_ROCM_GFX115X
+  rocm_ops.impl("gemm_int4_wmma_gfx1151", TORCH_BOX(&gemm_int4_wmma_gfx1151));
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
 #endif
 }

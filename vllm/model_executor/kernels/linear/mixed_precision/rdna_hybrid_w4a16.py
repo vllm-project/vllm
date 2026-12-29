@@ -5,14 +5,16 @@
 Routes based on the activation shape:
   M <= _max_skinny_batch_size() and K*M <= MEDIUM_SKINNY_LIMIT_ELEMENTS:
       HIP skinny GEMM (wvSplitK_int4_g)
+  fp16 on gfx1151 and M <= MAX_WMMA_BATCH_SIZE_GFX1151:
+      HIP WMMA GEMM (gemm_int4_wmma_gfx1151)
   M >= MIN_DENSE_M[dtype]:  dense GEMM on a cached dequantized copy, when
       `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "enable"
   otherwise: Triton W4A16 fused dequant GEMM
 
-Stores the weights ONCE as int8 [N, K//2] (ExLlama shuffle packed). Both
-paths read this single buffer: the HIP skinny kernel uses it directly, and
-the triton kernel reinterprets it as int32 [N, K//8] via a view (and
-transposes tiles in-register). No dual weight storage unless
+Stores the weights ONCE as int8 [N, K//2] (ExLlama shuffle packed). All
+paths read this single buffer: the HIP kernels use it directly, and the
+triton kernel reinterprets it as int32 [N, K//8] via a view (and transposes
+tiles in-register). No dual weight storage unless
 `rdna_hybrid_w4a16_prefill_dequant` caches the dense prefill copy.
 """
 
@@ -95,6 +97,7 @@ MAX_SKINNY_BATCH_SIZE = 5
 # On gfx1151 HIP beats Triton up to 8 rows and is level with it by 16. Other
 # gfx115x are untested and keep 5.
 MAX_SKINNY_BATCH_SIZE_GFX1151 = 8
+MAX_WMMA_BATCH_SIZE_GFX1151 = 64
 # 64 KiB per-workgroup LDS limit expressed in fp16 elements.
 # (AMD RDNA has 128 KiB total LDS per CU, but 64 KiB per workgroup.)
 LDS_CAPACITY_ELEMENTS = 64 * 1024 // 2  # 32768 fp16 elements
@@ -779,6 +782,16 @@ def _rdna_hybrid_w4a16_apply_impl(
     ):
         with _profile_scope(f"wvsplitk_int4 {M}x{N}x{K} g={group_size} {symmetry}"):
             return ops.wvSplitK_int4_g(w_q, x_2d, w_s, cu_count, group_size, w_zp, bias)
+
+    if (
+        M <= MAX_WMMA_BATCH_SIZE_GFX1151
+        and x_2d.dtype == torch.float16
+        and N % 64 == 0
+        and _on_gfx1151()
+    ):
+        with _profile_scope(f"wmma_int4 {M}x{N}x{K} g={group_size} {symmetry}"):
+            output = ops.gemm_int4_wmma_gfx1151(x_2d, w_q, w_s, w_zp, group_size)
+            return output if bias is None else output.add_(bias)
 
     if w_dequant is not None and MIN_DENSE_M[x_2d.dtype] <= M:
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K}"):

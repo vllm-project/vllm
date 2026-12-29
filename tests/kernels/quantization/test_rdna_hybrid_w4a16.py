@@ -105,13 +105,15 @@ def _rdna_hybrid_w4a16_reference(
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize(
     "M",
-    [1, MAX_SKINNY_BATCH_SIZE, MAX_SKINNY_BATCH_SIZE + 1, 8, 9, 64, 256],
+    [1, MAX_SKINNY_BATCH_SIZE, MAX_SKINNY_BATCH_SIZE + 1, 8, 9, 24, 33, 64, 256],
     ids=[
         "M=1_decode",
         "M=5_decode",
         "M=6",
         "M=8",
         "M=9_prefill",
+        "M=24_prefill",
+        "M=33_prefill",
         "M=64_prefill",
         "M=256_dense",
     ],
@@ -124,6 +126,7 @@ def test_rdna_hybrid_w4a16_apply_matches_reference(
 
     Verifies the dispatch logic in `_rdna_hybrid_w4a16_apply_impl`:
       - supported M and K*M: HIP wvSplitK_int4_g
+      - fp16 up to 64 rows on gfx1151: HIP WMMA GEMM
       - otherwise: Triton prefill kernel
     """
     if not torch.cuda.is_available():
@@ -1334,6 +1337,38 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(
 
     assert output.shape == (M, N)
     assert called == [expected_path]
+
+
+@pytest.mark.skipif(not on_gfx1151(), reason="The WMMA GEMM is gfx1151 only")
+@pytest.mark.parametrize(
+    "M,N,dtype,expected",
+    [
+        (8, 64, torch.float16, False),  # wvSplitK_int4_g
+        (9, 64, torch.float16, True),
+        (64, 64, torch.float16, True),
+        (65, 64, torch.float16, False),
+        (9, 32, torch.float16, False),  # N is not a multiple of 64
+        (9, 64, torch.bfloat16, False),
+    ],
+)
+def test_gfx1151_wmma_gemm_selection(M, N, dtype, expected, monkeypatch):
+    """fp16 decode batches past the skinny GEMM run on the WMMA GEMM."""
+    import vllm._custom_ops as ops
+
+    K, G = 1024, 128
+    x, _, b_q, scales, _, _ = _make_prefill_case(M, K, N, G, dtype, False)
+    calls = []
+    wmma_gemm = ops.gemm_int4_wmma_gfx1151
+
+    def record(*args):
+        calls.append(args)
+        return wmma_gemm(*args)
+
+    monkeypatch.setattr(ops, "gemm_int4_wmma_gfx1151", record)
+    hybrid_module._rdna_hybrid_w4a16_apply_impl(
+        x, b_q.view(torch.int8), scales, None, None, 40, G
+    )
+    assert bool(calls) == expected
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")

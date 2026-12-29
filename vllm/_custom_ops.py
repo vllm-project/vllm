@@ -2060,6 +2060,20 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int4_g
         )
 
 
+def gemm_int4_wmma_gfx1151(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    zero_points: torch.Tensor | None,
+    group_size: int,
+) -> torch.Tensor:
+    # activation: [M, K] fp16 with M <= 64. The other operands are laid out as
+    # for wvSplitK_int4_g. Returns [M, N].
+    return torch.ops._rocm_C.gemm_int4_wmma_gfx1151(
+        activation, weight, scale, zero_points, group_size
+    )
+
+
 def mxfp4_w4a8_gemv_rdna3(
     a: torch.Tensor,
     b_q: torch.Tensor,
