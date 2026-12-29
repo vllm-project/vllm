@@ -113,6 +113,30 @@ class TestSplitDelta:
         assert result[1].content == "c" and result[1].reasoning is None
         assert len(result[2].tool_calls) == 1 and result[2].content is None
 
+    def test_continuation_tool_before_content(self):
+        # A nameless continuation (the closing `}` of an open call) must be
+        # emitted before content, or the state machine closes the call with
+        # incomplete JSON and then fails on the nameless tail.
+        tc = _make_tool_call(0, arguments="}")
+        delta = DeltaMessage(content="Done", tool_calls=[tc])
+        result = split_delta(delta)
+        assert len(result) == 2
+        assert result[0].tool_calls == [tc] and result[0].content is None
+        assert result[1].content == "Done" and not result[1].tool_calls
+
+    def test_continuation_does_not_move_new_call_before_content(self):
+        # A continuation for call 0 must go before content, but a new
+        # call in the same delta keeps the legacy content-first order:
+        # the continuation rule is per index-group, not all-or-nothing.
+        cont = _make_tool_call(0, arguments="}")
+        new = _make_tool_call(1, name="f2", arguments='{"x":1}')
+        delta = DeltaMessage(content="commentary", tool_calls=[cont, new])
+        result = split_delta(delta)
+        assert len(result) == 3
+        assert result[0].tool_calls == [cont] and not result[0].content
+        assert result[1].content == "commentary" and not result[1].tool_calls
+        assert result[2].tool_calls == [new] and not result[2].content
+
     def test_tool_calls_grouped_by_index(self):
         tc0 = _make_tool_call(0, name="f1")
         tc1 = _make_tool_call(1, name="f2")
@@ -161,6 +185,63 @@ class TestProcessorCompoundDeltas:
         c_idx = types.index("response.output_text.delta")
         fc_idx = types.index("response.function_call_arguments.delta")
         assert r_idx < c_idx < fc_idx
+
+    def test_tool_close_and_content_in_one_delta(self):
+        processor = SimpleStreamingEventProcessor()
+        _run_through_processor(
+            processor, DeltaMessage(tool_calls=[_make_tool_call(0, name="f", arguments='{"a":1')])
+        )
+        events = _run_through_processor(
+            processor,
+            DeltaMessage(content="Done", tool_calls=[_make_tool_call(0, arguments="}")]),
+        )
+        types = [e.type for e in events]
+        assert "response.function_call_arguments.done" in types
+        assert "response.output_text.delta" in types
+        assert types.index("response.function_call_arguments.done") < types.index(
+            "response.output_text.delta"
+        )
+        done = next(
+            e for e in events if e.type == "response.function_call_arguments.done"
+        )
+        assert done.arguments == '{"a":1}'
+
+    def test_tool_close_new_call_and_content_in_one_delta(self):
+        # Closing call 0, commentary, and a new call 1 in one delta: the
+        # close must be processed before the content, but the new call
+        # must still open after the content (legacy order for new calls).
+        processor = SimpleStreamingEventProcessor()
+        _run_through_processor(
+            processor,
+            DeltaMessage(
+                tool_calls=[_make_tool_call(0, name="f", arguments='{"a":1')]
+            ),
+        )
+        events = _run_through_processor(
+            processor,
+            DeltaMessage(
+                content="commentary",
+                tool_calls=[
+                    _make_tool_call(0, arguments="}"),
+                    _make_tool_call(1, name="g", arguments='{"b":2}'),
+                ],
+            ),
+        )
+        types = [e.type for e in events]
+        done_idx = types.index("response.function_call_arguments.done")
+        content_idx = types.index("response.output_text.delta")
+        g_open_idx = next(
+            i
+            for i, e in enumerate(events)
+            if e.type == "response.output_item.added"
+            and e.item.type == "function_call"
+            and e.item.name == "g"
+        )
+        assert done_idx < content_idx < g_open_idx
+        done = next(
+            e for e in events if e.type == "response.function_call_arguments.done"
+        )
+        assert done.arguments == '{"a":1}'
 
     def test_parallel_tool_calls(self):
         tc0 = _make_tool_call(0, name="f1", arguments='{"a":1}')

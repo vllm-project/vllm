@@ -318,6 +318,15 @@ class MuseToolParser(ToolParser):
         self._stream_state: list[_StreamCallState | None] = []
         # Next OpenAI tool-call index to hand out (one per EMITTED call).
         self._stream_index: int = 0
+        # Serialized ``"key": value`` fragments for completed parameters,
+        # keyed by (invoke, parameter position, key, raw value, allowed
+        # schema types). The scanner re-derives every invoke from the
+        # cumulative text on each delta, so without this a completed
+        # parameter would be re-decoded and re-serialized on every
+        # subsequent delta.
+        self._param_part_cache: dict[
+            tuple[int, int, str, str, frozenset[str] | None], str
+        ] = {}
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -436,19 +445,6 @@ class MuseToolParser(ToolParser):
             return {}  # MuseGlimmer keeps legacy decoding, so it never walks.
         return self._parameter_types_cache.for_tools(getattr(request, "tools", None))
 
-    def _parameter_types_walked(
-        self, request: ChatCompletionRequest | ResponsesRequest | None
-    ) -> dict[str, ParameterTypes]:
-        """Schema types for the request's tools, always walked.
-
-        The streaming scanner needs the schema even when
-        ``_preserve_string_parameters`` is off (it decides which parameters
-        may stream as raw text), and the buffered decode uses it too so that
-        both paths agree: a parameter whose schema admits exactly the string
-        type keeps its raw text in both.
-        """
-        return self._parameter_types_cache.for_tools(getattr(request, "tools", None))
-
     @staticmethod
     def _normalize_name(emitted: str, registered: set[str]) -> str:
         """Map an emitted ATEM invoke name back to a registered tool name.
@@ -542,11 +538,45 @@ class MuseToolParser(ToolParser):
             + json.dumps(value, ensure_ascii=False)
         )
 
+    def _cached_param_part(
+        self,
+        invoke_index: int,
+        param_index: int,
+        key: str,
+        raw: str,
+        props: dict[str, set[str] | None],
+        extra: set[str] | None,
+    ) -> str:
+        """``_param_part`` for a completed parameter, decoded at most once.
+
+        A completed parameter's raw value is fixed by its close tag, and
+        the scan is deterministic left-to-right, so the (invoke, position,
+        key, raw, allowed-types) tuple identifies the same fragment on
+        every re-scan. The allowed types are part of the key because
+        decoding depends on them (a schema-string value keeps its raw
+        text); keying on the raw value alone would return a stale
+        fragment if the request schema ever changed mid-stream.
+        """
+        allowed = props.get(key, extra)
+        cache_key = (
+            invoke_index,
+            param_index,
+            key,
+            raw,
+            frozenset(allowed) if allowed is not None else None,
+        )
+        cached = self._param_part_cache.get(cache_key)
+        if cached is None:
+            cached = self._param_part(key, raw, props, extra)
+            self._param_part_cache[cache_key] = cached
+        return cached
+
     def _scan_stream_invokes(
         self,
         text: str,
         registered: set[str],
         types: dict[str, ParameterTypes],
+        stream_types: dict[str, ParameterTypes],
         prev_state: list[_StreamCallState | None],
     ) -> list[_StreamInvoke]:
         """Re-derive every invoke seen so far (open or closed) from *text*.
@@ -578,13 +608,23 @@ class MuseToolParser(ToolParser):
             name = prev.name if prev is not None else (
                 self._normalize_name(raw_name, registered) if raw_name else None
             )
+            # ``types`` is the decode semantics of the buffered path
+            # (walked for Muse, legacy/no-schema for Glimmer); ``stream_types``
+            # is non-empty only when raw string values may stream incrementally
+            # (i.e. string parameters are preserved). For Glimmer, string
+            # parameters therefore stay buffered and are decoded exactly as
+            # the buffered path decodes them, while the name still streams.
             props, extra = (types or {}).get(name, ({}, None)) if name else ({}, None)
+            stream_props, stream_extra = (
+                (stream_types or {}).get(name, ({}, None)) if name else ({}, None)
+            )
 
             close_at = text.find(_INVOKE_CLOSE, open_m.end())
             parts: list[str] = []
             open_key: str | None = None
             open_raw = ""
             invoke_closed = False
+            param_index = 0
             scan_pos = open_m.end()
             while True:
                 po = _PARAM_OPEN_RE.search(text, scan_pos)
@@ -611,8 +651,11 @@ class MuseToolParser(ToolParser):
                 pc = text.find(_PARAM_CLOSE, value_start)
                 if pc != -1 and (close_at == -1 or pc < close_at):
                     parts.append(
-                        self._param_part(key, text[value_start:pc], props, extra)
+                        self._cached_param_part(
+                            i, param_index, key, text[value_start:pc], props, extra
+                        )
                     )
+                    param_index += 1
                     scan_pos = pc + len(_PARAM_CLOSE)
                 else:
                     if close_at != -1 and (pc == -1 or pc > close_at):
@@ -621,13 +664,18 @@ class MuseToolParser(ToolParser):
                         raw = text[value_start:close_at]
                         if raw.endswith("\n"):
                             raw = raw[:-1]
-                        parts.append(self._param_part(key, raw, props, extra))
+                        parts.append(
+                            self._cached_param_part(
+                                i, param_index, key, raw, props, extra
+                            )
+                        )
+                        param_index += 1
                         invoke_closed = True
                         scan_pos = close_at + len(_INVOKE_CLOSE)
                     else:
                         # The value is still growing (no invoke close yet).
                         raw = text[value_start:n]
-                        if props.get(key, extra) == {"string"}:
+                        if stream_props.get(key, stream_extra) == {"string"}:
                             # Hold back a trailing fragment that could still
                             # turn out to be a close tag split across deltas
                             # (the value ends at a close tag, so a partial
@@ -683,7 +731,7 @@ class MuseToolParser(ToolParser):
         try:
             registered = self._registered_names(request)
             tool_calls = self._parse_tool_calls(
-                model_output, registered, self._parameter_types_walked(request)
+                model_output, registered, self._parameter_types(request)
             )
             if not tool_calls:
                 # A tool block was opened but no COMPLETE
@@ -751,14 +799,21 @@ class MuseToolParser(ToolParser):
             self._emitted_tool_calls = 0
             self._stream_state = []
             self._stream_index = 0
+            self._param_part_cache = {}
 
         try:
             registered = self._registered_names(request)
-            types = self._parameter_types_walked(request)
+            types = self._parameter_types(request)
+            # Raw string streaming is only sound when string parameters are
+            # preserved verbatim (Muse). Glimmer keeps legacy decoding, so
+            # its string parameters are buffered and decoded on completion
+            # exactly as the buffered path decodes them.
+            stream_types = types if self._preserve_string_parameters else {}
             entries = self._scan_stream_invokes(
                 self._tool_channel_text(current_text),
                 registered,
                 types,
+                stream_types,
                 self._stream_state,
             )
             content, reasoning, content_open, reasoning_open = self._visible_channels(
@@ -826,6 +881,14 @@ class MuseToolParser(ToolParser):
                     st.args_emitted = len(eff)
                     emitted += 1
 
+            # A delta may carry both the tail of an active tool call
+            # (typically its closing `}`) and the start of the following
+            # `to=user` reply. Emit both in one DeltaMessage: Chat clients
+            # take content and tool_calls as separate fields, and
+            # Responses' split_delta orders a nameless continuation
+            # fragment before content. Deferring the content here would
+            # lose it if this delta is the last one (there is no flush
+            # hook for this parser), so never hold content back.
             if not content_delta and not reasoning_delta and not tool_deltas:
                 return None
 

@@ -302,9 +302,11 @@ def _check_toolcall_stream(chunk):
             f"framing {f!r} leaked into reasoning (chunk={chunk})"
         )
         assert f not in content, f"framing {f!r} leaked into content (chunk={chunk})"
-    # (b) exactly one tool_call with correct name + args
-    assert len(tcs) == 1, f"expected 1 tool_call, got {len(tcs)} (chunk={chunk})"
-    name, args = _fn_of(tcs[0])
+    # (b) exactly one logical tool_call (name + argument fragments, which
+    # may arrive as several deltas) with correct name + args
+    assert tcs, f"expected a tool_call, got none (chunk={chunk})"
+    name = next((_fn_of(tc)[0] for tc in tcs if _fn_of(tc)[0]), None)
+    args = "".join(_fn_of(tc)[1] or "" for tc in tcs)
     assert name == "read.read", name
     assert json.loads(args) == {"path": "/etc/hostname"}, args
     assert tcs[0].index == 0 and tcs[0].type == "function" and tcs[0].id

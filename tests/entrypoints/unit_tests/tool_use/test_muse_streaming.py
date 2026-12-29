@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import vllm.tool_parsers.muse_tool_parser as M
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
+from vllm.entrypoints.openai.responses.streaming_events import split_delta
 from vllm.tool_parsers.muse_glimmer_tool_parser import MuseGlimmerToolParser
 from vllm.tool_parsers.muse_tool_parser import MuseToolParser
 
@@ -480,6 +481,128 @@ def test_schema_less_dict_tools(parser_cls, label, turn):
 @pytest.mark.parametrize("label,turn", [(t[0], t[1]) for t in TURNS], ids=[t[0] for t in TURNS])
 def test_name_arrives_before_argument_text(label, turn):
     name_before_args(f"muse_glimmer/{label}", MuseGlimmerToolParser, turn)
+
+
+TURN_QUOTED_STRING = (
+    self_msg("Quoted city.")
+    + tool_msg("get_weather", invoke("get_weather", [("city", '"Paris"')]))
+    + user_msg("Ok.")
+)
+
+
+@pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
+def test_quoted_string_keeps_each_parsers_semantics(parser_cls):
+    """A JSON-encoded string value: Muse preserves the raw text (quotes
+    included), Glimmer legacy-decodes it -- in both buffered and streamed
+    paths. Streaming must not silently change the buffered semantics."""
+    request = make_request()
+    buffered = parser_cls(object(), TOOLS).extract_tool_calls(
+        TURN_QUOTED_STRING, request
+    )
+    assert len(buffered.tool_calls) == 1
+    expected = json.loads(buffered.tool_calls[0].function.arguments)
+    if parser_cls is MuseToolParser:
+        assert expected == {"city": '"Paris"'}
+    else:
+        assert expected == {"city": "Paris"}
+    char_sweep(
+        f"{parser_cls.__name__}/quoted-string", parser_cls, TURN_QUOTED_STRING
+    )
+
+
+@pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
+def test_compound_tool_close_and_reply_emits_together(parser_cls):
+    """A chunk carrying both the closing `}` of an active call and the
+    start of the `to=user` reply emits both in one DeltaMessage. Ordering
+    for Responses is split_delta's job (continuation before content), not
+    the parser's: deferring the content would lose it if this chunk were
+    the last one."""
+    turn = TURN_SINGLE
+    request = make_request()
+    buffered = parser_cls(object(), TOOLS).extract_tool_calls(turn, request)
+    parser = parser_cls(object(), TOOLS)
+
+    def feed(prev, curr):
+        return parser.extract_tool_calls_streaming(
+            prev, curr, curr[len(prev):], [], [], [], request
+        )
+
+    first_cut = turn.find('<atem:parameter name="city">') + len(
+        '<atem:parameter name="city">'
+    ) + 2
+    first = feed("", turn[:first_cut])
+    assert first is not None and first.tool_calls
+    eot_at = turn.find("< |eot|>")
+    compound = feed(turn[:first_cut], turn[:eot_at])
+    assert compound is not None and compound.tool_calls
+    assert compound.content == (buffered.content or "")
+    assert any(
+        (tc.function.arguments or "").endswith("}")
+        for tc in compound.tool_calls
+    )
+    parts = split_delta(compound)
+    assert len(parts) == 2
+    assert parts[0].tool_calls and not parts[0].content
+    assert parts[1].content == compound.content and not parts[1].tool_calls
+    # Nothing left to flush: the closing marker adds no new content.
+    assert feed(turn[:eot_at], turn) is None
+
+
+@pytest.mark.parametrize("parser_cls", CLASSES, ids=["muse", "muse_glimmer"])
+def test_compound_final_open_reply_content_not_lost(parser_cls):
+    """If the compound chunk is the last delta and the reply has no
+    `eot` yet (truncation/abort), the content must still be emitted: the
+    parser has no finished/flush hook to recover deferred content."""
+    turn = TURN_SINGLE
+    request = make_request()
+    buffered = parser_cls(object(), TOOLS).extract_tool_calls(turn, request)
+    parser = parser_cls(object(), TOOLS)
+
+    def feed(prev, curr):
+        return parser.extract_tool_calls_streaming(
+            prev, curr, curr[len(prev):], [], [], [], request
+        )
+
+    first_cut = turn.find('<atem:parameter name="city">') + len(
+        '<atem:parameter name="city">'
+    ) + 2
+    assert feed("", turn[:first_cut]) is not None
+    final = feed(turn[:first_cut], turn[: turn.find("< |eot|>")])
+    assert final is not None and final.tool_calls
+    assert final.content == (buffered.content or "")
+
+
+def test_completed_param_decoded_once(monkeypatch):
+    """A completed array parameter must be decoded once, not on every
+    subsequent delta while a following string parameter streams."""
+    turn = self_msg("Query.") + tool_msg(
+        "run_query",
+        invoke(
+            "run_query",
+            [("tags", '["a", "b"]'), ("sql", "SELECT " + "x" * 200)],
+        ),
+    ) + user_msg("Done.")
+    original_loads = json.loads
+    decodes = 0
+
+    def counting_loads(value, *args, **kwargs):
+        nonlocal decodes
+        if value == '["a", "b"]':
+            decodes += 1
+        return original_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+    result = run_stream(
+        MuseToolParser(object(), TOOLS),
+        turn,
+        make_request(),
+        list(range(1, len(turn) + 1, 4)) + [len(turn)],
+    )
+    assert decodes == 1, decodes
+    assert json.loads(result.args[0]) == {
+        "tags": ["a", "b"],
+        "sql": "SELECT " + "x" * 200,
+    }
 
 
 if __name__ == "__main__":
