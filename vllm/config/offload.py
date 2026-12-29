@@ -69,8 +69,9 @@ class PrefetchOffloadConfig:
 
     offload_params: set[str] = Field(default_factory=set)
     """The set of parameter name segments to target for prefetch offloading.
-    Unmatched parameters are not offloaded. If this set is empty, ALL
-    parameters of each offloaded layer are offloaded.
+    Unmatched parameters are not offloaded. If this set is empty, all
+    accelerator parameters of each selected layer are offloaded. Parameters
+    already on CPU, such as host embedding tables, stay there.
     Uses segment matching: "w13_weight" matches "mlp.experts.w13_weight"
     but not "mlp.experts.w13_weight_scale".
     """

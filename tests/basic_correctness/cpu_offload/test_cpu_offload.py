@@ -14,6 +14,7 @@ from vllm.model_executor.offloader import (
     get_offloader,
     set_offloader,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
@@ -63,6 +64,63 @@ def test_uva_offloader_skips_meta_weights():
     layer = nn.Linear(8, 8, device="meta")
     offloader.wrap_modules(iter([layer]))
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
+
+
+def test_prefetch_skips_host_only_modules():
+    layer = nn.Linear(4, 4, device="cpu")
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+    offloader.wrap_modules(iter([layer]))
+    assert not offloader.module_offloaders
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+@pytest.mark.parametrize("params", [set(), {"table", "weight"}])
+def test_prefetch_keeps_host_parameters_on_cpu(params):
+    device = current_platform.device_type
+
+    class Layer(nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.table = nn.Parameter(torch.zeros(4, device="cpu"))
+            self.weight = nn.Parameter(torch.full((4,), value, device=device))
+
+        def forward(self, x):
+            return x * self.weight
+
+    def build_layers():
+        first = Layer(2.0)
+        yield first
+        # The next layer may only fit once this weight is offloaded.
+        assert first.weight.device.type == "cpu"
+        yield Layer(3.0)
+
+    offloader = PrefetchOffloader(1, 1, 1, offload_params=params)
+    original = get_offloader()
+    try:
+        set_offloader(offloader)
+        layers = offloader.wrap_modules(build_layers())
+        offloader.post_init()
+        assert offloader.total_offloaded_bytes == sum(m.weight.nbytes for m in layers)
+        assert all(m.table.device.type == "cpu" for m in layers)
+        x = torch.ones(4, device=device)
+        for _ in range(2):
+            y = layers[0](x)
+            z = layers[1](y)
+            torch.testing.assert_close(y, x * 2)
+            torch.testing.assert_close(z, x * 6)
+        offloader.sync_prev_onload()
+    finally:
+        set_offloader(original)
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+@pytest.mark.parametrize("group_size", [1, 2])
+def test_prefetch_rejects_shared_weights(group_size):
+    layers = [nn.Linear(4, 4, device=current_platform.device_type) for _ in range(2)]
+    layers[1].weight = layers[0].weight
+    offloader = PrefetchOffloader(group_size, 1, 1)
+    with pytest.raises(ValueError, match="shared"):
+        offloader.wrap_modules(iter(layers))
 
 
 @pytest.mark.parametrize(
