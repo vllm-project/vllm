@@ -13,8 +13,8 @@
 //! - Videos sample frames following the model contract (fps-based count,
 //!   `num_frames_per_video` cap, frame-factor alignment, then temporal
 //!   downsample alignment with last-frame padding), share one resize grid
-//!   across all frames, and carry per-clip timestamps/positions for the
-//!   placeholder expansion in [`super::MuseSparkSpec`].
+//!   across all frames, and carry per-clip counts for the placeholder
+//!   expansion in [`super::MuseSparkSpec`].
 //!
 //! Because resized images/videos are variable-shape, the normalized fp32
 //! pixels are emitted as one flat `[sum(3 * H' * W')]` buffer; per-item
@@ -29,6 +29,7 @@ use llm_multimodal::{
 };
 
 use super::transform::resize_lanczos_pil_rgb;
+use crate::multimodal::models::PreProcessorConfigExt;
 
 /// 80ms @ 24kHz per latent token (mirrors vLLM `WAVEFORM_PER_TOKEN`).
 pub(crate) const WAVEFORM_PER_TOKEN: usize = 1920;
@@ -71,7 +72,6 @@ pub struct MuseSparkVisionParams {
     pub image_std: [f64; 3],
     pub video_downsample_factor: usize,
     pub num_frames_per_video: usize,
-    pub sampling_fps: Option<f64>,
     pub frame_factor: Option<usize>,
     pub max_num_tokens_per_frame: usize,
 }
@@ -91,7 +91,6 @@ impl Default for MuseSparkVisionParams {
             image_std: MUSE_SPARK_IMAGE_STD,
             video_downsample_factor: DEFAULT_VIDEO_DOWNSAMPLE_FACTOR,
             num_frames_per_video: DEFAULT_NUM_FRAMES_PER_VIDEO,
-            sampling_fps: Some(DEFAULT_SAMPLING_FPS),
             frame_factor: Some(DEFAULT_FRAME_FACTOR),
             max_num_tokens_per_frame: DEFAULT_MAX_NUM_TOKENS_PER_FRAME,
         }
@@ -135,9 +134,6 @@ impl MuseSparkVisionParams {
         }
         if let Some(value) = config.get_extra::<usize>("num_frames") {
             params.num_frames_per_video = value;
-        }
-        if let Some(value) = config.get_extra::<f64>("fps") {
-            params.sampling_fps = Some(value);
         }
         if let Some(value) = config.get_extra::<usize>("max_video_frame_tokens") {
             params.max_num_tokens_per_frame = value;
@@ -382,7 +378,7 @@ fn append_normalized_planes(rgb: &RgbImage, mean: [f64; 3], std: [f64; 3], out: 
     let pixels = (rgb.width() as usize) * (rgb.height() as usize);
     let base = out.len();
     out.resize(base + 3 * pixels, 0.0);
-    for (i, px) in rgb.as_raw().chunks_exact(3).enumerate() {
+    for (i, px) in rgb.as_raw().as_chunks::<3>().0.iter().enumerate() {
         for c in 0..3 {
             let scaled = px[c] as f32 / 255.0;
             out[base + c * pixels + i] = (scaled - mean[c] as f32) / std[c] as f32;
@@ -464,17 +460,11 @@ impl MuseSparkVisionProcessor {
     /// `_preprocess_single_video` + `preprocess_video` +
     /// `compute_video_clip_metadata`.
     ///
-    /// Frames arrive pre-sampled by the media connector at the model's
-    /// `sampling_fps` rate, so the connector output count already equals the
-    /// model's FPS-based target; here we only apply the
+    /// Frames arrive pre-sampled by the media connector at the model's `fps`,
+    /// so the connector output count already equals the model's FPS-based
+    /// target; here we only apply the
     /// `num_frames_per_video` cap and the frame-factor / temporal-downsample
     /// alignment.
-    ///
-    /// Frame `i` (index into the incoming, connector-sampled frames) is
-    /// stamped at `i / sampling_fps`; this assumes uniform sampling at the
-    /// model's configured fps (the connector default is 2 fps, matching the
-    /// model's `video_processor.fps: 2.0`), like Qwen3-VL's timestamp
-    /// synthesis.
     fn preprocess_video_frames(
         &self,
         frames: &[RgbImage],
@@ -482,12 +472,6 @@ impl MuseSparkVisionProcessor {
         let params = &self.params;
         if frames.is_empty() {
             return Err(TransformError::EmptyBatch);
-        }
-        let sample_fps = params.sampling_fps.unwrap_or(DEFAULT_SAMPLING_FPS);
-        if !sample_fps.is_finite() || sample_fps <= 0.0 {
-            return Err(TransformError::ShapeError(format!(
-                "MuseSpark video sampling_fps must be finite and positive, got {sample_fps}"
-            )));
         }
 
         // Frame counts must stay divisible by both the frame factor and the
@@ -503,7 +487,6 @@ impl MuseSparkVisionProcessor {
         } else {
             (0..frames.len()).collect()
         };
-        let mut timestamps: Vec<f64> = indices.iter().map(|&i| i as f64 / sample_fps).collect();
 
         // Align to the temporal downsample factor: truncate, or pad with the
         // last frame when fewer frames than the factor remain.
@@ -511,13 +494,10 @@ impl MuseSparkVisionProcessor {
         let mut aligned = indices.len() / vds * vds;
         if aligned == 0 {
             aligned = vds;
-            let (&last_index, &last_ts) =
-                indices.last().zip(timestamps.last()).ok_or(TransformError::EmptyBatch)?;
+            let &last_index = indices.last().ok_or(TransformError::EmptyBatch)?;
             indices.resize(aligned, last_index);
-            timestamps.resize(aligned, last_ts);
         }
         indices.truncate(aligned);
-        timestamps.truncate(aligned);
 
         // Effective per-frame token budget.
         let max_tokens_per_frame = if params.max_num_tokens_per_frame > 0 {
@@ -565,12 +545,6 @@ impl MuseSparkVisionProcessor {
         // is computed in token patches of `patch * downsample_factor`.
         let patches_per_clip = tokens_per_frame;
         let patch_count = patches_per_clip * num_clips;
-        // First-frame timestamp of each clip, emitted as f32 (`FloatVec`):
-        // with the uniform-fps synthesis all values are multiples of 0.5 and
-        // exactly representable in f32, so the `{timestamp:.2f}` prompt text
-        // still rounds exactly like the reference.
-        let clip_timestamps: Vec<f32> =
-            (0..num_clips).map(|i| timestamps[i * params.patch_temporal] as f32).collect();
 
         let pixel_count = 3 * target_h * target_w * aligned;
         let encoder_input =
@@ -608,10 +582,6 @@ impl MuseSparkVisionProcessor {
         .with_extra(
             "video_clip_patches_per_clip",
             ModelSpecificValue::int_1d(vec![patches_per_clip as i64]),
-        )
-        .with_extra(
-            "video_clip_timestamps",
-            ModelSpecificValue::FloatVec(clip_timestamps),
         ))
     }
 }
@@ -747,6 +717,8 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use image::Rgb;
 
     use super::*;
@@ -791,8 +763,9 @@ mod tests {
         let frames = vec![image(28, 28, Rgb([128; 3])); 8];
         let output = processor.preprocess_video(&frames, &clip()).unwrap();
         assert_eq!(output.feature_token_counts, vec![4]);
-        assert!(
-            matches!(&output.model_specific["video_frame_counts"], ModelSpecificValue::IntTensor { data, .. } if data == &[4])
+        assert_matches!(
+            &output.model_specific["video_frame_counts"],
+            ModelSpecificValue::IntTensor { data, .. } if data == &[4]
         );
     }
 
@@ -920,18 +893,18 @@ mod tests {
         assert_eq!(result.encoder_input.shape(), &[3 * 112 * 56]);
         // White pixels normalize to (1.0 - 0.5) / 0.5 = 1.0.
         assert!(result.encoder_input.as_f32().iter().all(|&v| (v - 1.0).abs() < 1e-6));
-        assert!(matches!(
+        assert_matches!(
             result.model_specific.get("image_patch_counts"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![8]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             result.model_specific.get("image_pixel_counts"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![3 * 112 * 56]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             result.model_specific.get("image_target_hw"),
             Some(ModelSpecificValue::IntTensor { data, shape }) if data == &vec![56, 112] && shape == &vec![1, 2]
-        ));
+        );
     }
 
     #[test]
@@ -951,18 +924,14 @@ mod tests {
         // tokens_per_frame: 256-token budget keeps 4x2 grid = 8; 2 clips.
         assert_eq!(result.feature_token_counts, vec![16]);
         assert_eq!(result.encoder_input.shape(), &[4 * 3 * 56 * 112]);
-        assert!(matches!(
+        assert_matches!(
             result.model_specific.get("video_clip_num_clips"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![2]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             result.model_specific.get("video_clip_patches_per_clip"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![8]
-        ));
-        assert!(matches!(
-            result.model_specific.get("video_clip_timestamps"),
-            Some(ModelSpecificValue::FloatVec(ts)) if ts == &vec![0.0, 1.0]
-        ));
+        );
     }
 
     #[test]
@@ -973,20 +942,16 @@ mod tests {
 
         // One frame is padded (last frame repeated) to vds=2 -> one clip.
         assert_eq!(result.encoder_input.shape(), &[2 * 3 * 56 * 112]);
-        assert!(matches!(
+        assert_matches!(
             result.model_specific.get("video_clip_num_clips"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![1]
-        ));
-        assert!(matches!(
-            result.model_specific.get("video_clip_timestamps"),
-            Some(ModelSpecificValue::FloatVec(ts)) if ts == &vec![0.0]
-        ));
+        );
     }
 
     #[test]
     fn video_rejects_rgba_frames() {
         let processor = MuseSparkVisionProcessor::default();
         let frames = vec![DynamicImage::ImageRgba8(image::RgbaImage::new(56, 56))];
-        assert!(processor.preprocess_video(&frames, &clip()).is_err());
+        processor.preprocess_video(&frames, &clip()).unwrap_err();
     }
 }
