@@ -273,6 +273,7 @@ def test_full_weight_transfer_flow(vllm_runner):
         llm = weakref.proxy(runner.llm)
 
         assert llm.get_weight_version() == "default"
+        assert llm.get_weight_update_state() == "committed"
 
         # Step 1: Initialize weight transfer engine
         llm.init_weight_transfer_engine(
@@ -294,11 +295,13 @@ def test_full_weight_transfer_flow(vllm_runner):
         )
 
         assert llm.get_weight_version() == "default"
+        assert llm.get_weight_update_state() == "incomplete"
 
         # Step 4: Finish weight update
         llm.finish_weight_update("step-42")
 
         assert llm.get_weight_version() == "step-42"
+        assert llm.get_weight_update_state() == "committed"
 
         llm.finish_weight_update("step-42")
         assert llm.get_weight_version() == "step-42"
@@ -340,6 +343,8 @@ def test_full_weight_transfer_flow(vllm_runner):
         with pytest.raises(Exception, match="without a matching"):
             llm.finish_weight_update("step-42")
         assert any(llm.collective_rpc("has_incomplete_weight_update"))
+        assert llm.get_weight_update_state() == "poisoned"
+        assert llm.get_weight_version() == "step-42"
 
         llm.update_weight_version("manual-version")
         assert llm.get_weight_version() == "manual-version"
@@ -415,3 +420,42 @@ async def test_no_engine_commits_a_version_another_failed_to_finish(monkeypatch)
         (b"engine-0", "finish_weight_update"),
         (b"engine-1", "finish_weight_update"),
     ]
+
+
+def test_a_finished_update_is_incomplete_until_its_version_is_committed(monkeypatch):
+    from vllm.distributed.weight_transfer.state import WeightVersionState
+    from vllm.v1.engine.core import EngineCore
+
+    engine = object.__new__(EngineCore)
+    engine._weight_version = WeightVersionState()
+    worker_finish_fails = False
+
+    def collective_rpc(method: str) -> list:
+        if method == "get_weight_update_state":
+            return ["committed"]
+        if method == "finish_weight_update" and worker_finish_fails:
+            raise RuntimeError("finish_weight_update called without a matching")
+        return [False]
+
+    monkeypatch.setattr(engine, "collective_rpc", collective_rpc)
+
+    engine.finish_weight_update("step-1")
+    assert engine.get_weight_info() == ("default", "incomplete")
+    engine.set_weight_version("step-1", from_finish=True)
+    assert engine.get_weight_info() == ("step-1", "committed")
+
+    engine.finish_weight_update("step-2")
+    worker_finish_fails = True
+    engine.finish_weight_update("step-2")
+    assert engine.get_weight_info() == ("step-1", "incomplete")
+
+    with pytest.raises(RuntimeError, match="without a matching"):
+        engine.finish_weight_update("step-3")
+    assert engine.get_weight_info() == ("step-1", "incomplete")
+
+    engine.set_weight_version("manual")
+    assert engine.get_weight_info() == ("manual", "committed")
+
+    worker_finish_fails = False
+    engine.finish_weight_update(None)
+    assert engine.get_weight_info() == ("manual", "committed")
