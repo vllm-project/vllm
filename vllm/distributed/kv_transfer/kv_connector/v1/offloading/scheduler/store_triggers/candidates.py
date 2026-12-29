@@ -535,6 +535,8 @@ def _decode_window(
         RequestStatus.FINISHED_STOPPED,
         RequestStatus.FINISHED_LENGTH_CAPPED,
         RequestStatus.FINISHED_REPETITION,
+        # The output processor reports stop strings to Core as aborts.
+        RequestStatus.FINISHED_ABORTED,
     ):
         return None
     # A declined store can leave the cursor inside the first window. Follow

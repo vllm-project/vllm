@@ -9975,11 +9975,16 @@ def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("stop_string", [False, True])
 @pytest.mark.parametrize(
     "sparse,preempt", [(False, False), (True, False), (False, True), (True, True)]
 )
 def test_offload_swa_decode_window_on_stop(
-    request_runner, async_scheduling: bool, sparse: bool, preempt: bool
+    request_runner,
+    async_scheduling: bool,
+    sparse: bool,
+    preempt: bool,
+    stop_string: bool,
 ):
     """A short prompt crosses the first reusable boundary during decode."""
     groups = _full_and_swa_groups(16, 4, sliding_window=8)
@@ -10005,7 +10010,7 @@ def test_offload_swa_decode_window_on_stop(
     prompt = list(range(10))
     output = list(range(100, 108))
     runner.new_request(token_ids=prompt)
-    # At 18 computed tokens the reader can resume at 16. It needs [8, 16).
+    # Both endings let the reader resume at 16. It needs [8, 16).
     blocks = ((0, 0), (1, 2), (1, 3))
     remaining = output
     if preempt:
@@ -10013,14 +10018,24 @@ def test_offload_swa_decode_window_on_stop(
         assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
         assert runner.scheduler.requests["0"].num_preemptions == 1
         remaining = output[2:]
-    runner.run(decoded_tokens=remaining + [EOS_TOKEN_ID], expected_stored=blocks)
+    if stop_string:
+        # The output processor aborts after seeing the stop string. Its token
+        # is absent from the next prompt.
+        stop_token = 108
+        runner.run(decoded_tokens=remaining + [stop_token], expected_stored=blocks[:1])
+        runner.scheduler.finish_requests(
+            (str(runner.req_id),), RequestStatus.FINISHED_ABORTED
+        )
+        runner.run(decoded_tokens=[], expected_stored=blocks[1:])
+    else:
+        runner.run(decoded_tokens=remaining + [EOS_TOKEN_ID], expected_stored=blocks)
 
     runner.scheduler.reset_prefix_cache()
     runner.manager.lookup.side_effect = lambda keys, ctx: [
         LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
         for key in keys
     ]
-    runner.new_request(token_ids=prompt + output + [EOS_TOKEN_ID, 123])
+    runner.new_request(token_ids=prompt + output + [123])
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
 
 
