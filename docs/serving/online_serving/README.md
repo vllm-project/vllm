@@ -309,6 +309,9 @@ the detected format, which can be one of:
 If the result is not what you expect, you can set the `--chat-template-content-format` CLI argument
 to override which format to use.
 
+For an operator-owned document that is injected into every chat-like request before the chat
+template runs, see [Serve-Time Constitution](../../features/constitution.md).
+
 ## Ray Serve LLM
 
 Ray Serve LLM enables scalable, production-grade serving of the vLLM engine. It integrates tightly with vLLM and extends it with features such as auto-scaling, load balancing, and back-pressure.
