@@ -116,6 +116,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
         self._num_write_pending_chunks: int = 0
+        self._invalidation_epoch: int = 0
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
@@ -142,6 +143,13 @@ class CPUOffloadingManager(OffloadingManager):
         self.counts: OrderedDict[OffloadKey, int] | None = (
             OrderedDict() if store_threshold >= 2 else None
         )
+
+    @property
+    def invalidation_epoch(self) -> int:
+        """How many ready chunks were invalidated while in use. An idle chunk
+        is removed at once and an invalidated pending write reads `MISS`, so
+        neither counts."""
+        return self._invalidation_epoch
 
     # --- chunk pool ---
 
@@ -215,6 +223,8 @@ class CPUOffloadingManager(OffloadingManager):
                 removed_keys.append(key)
             else:
                 chunk.invalidated = True
+                if chunk.is_ready:
+                    self._invalidation_epoch += 1
         self._add_removed_event(removed_keys)
         self._count_hint_keys(
             INVALIDATE_ACTION_TYPE,
