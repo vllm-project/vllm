@@ -2458,12 +2458,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._shutdown_tiers()
 
     def _shutdown_tiers(self) -> None:
-        shutdown_error: Exception | None = None
+        failed = False
         for tier_idx, tier in enumerate(self.secondary_tiers):
             try:
                 tier.shutdown()
-            except Exception as exc:
-                shutdown_error = exc
+            except Exception:
+                failed = True
                 logger.exception(
                     "Failed to shut down secondary tier #%d "
                     "(tier_type=%s, impl_class=%s)",
@@ -2472,7 +2472,5 @@ class TieringOffloadingManager(OffloadingManager):
                     type(tier).__name__,
                 )
 
-        if shutdown_error is not None:
-            raise shutdown_error
-
-        self.primary_tier.shutdown()
+        if not failed:
+            self.primary_tier.shutdown()

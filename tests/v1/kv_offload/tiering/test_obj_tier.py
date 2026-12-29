@@ -950,8 +950,7 @@ class TestMockObjTierFailures:
         monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
         obj_tier.submit_store(make_job(1, [key(1)], [0]))
 
-        with pytest.raises(TimeoutError):
-            manager.shutdown()
+        manager.shutdown()
         release_xfer.assert_not_called()
         assert obj_tier._primary_reg is not None
         assert manager.primary_tier.get_kv_memoryview().nbytes > 0

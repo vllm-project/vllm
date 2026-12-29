@@ -375,8 +375,7 @@ def test_shutdown_preserves_primary_until_registration_finishes(
                 0,
             )
             for _ in range(2):
-                with pytest.raises(TimeoutError, match="registration"):
-                    manager.shutdown()
+                manager.shutdown()
                 assert region.mmap_obj is not None
     finally:
         release.set()

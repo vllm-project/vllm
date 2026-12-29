@@ -459,9 +459,8 @@ class InprocClient(EngineCoreClient):
             self.engine_core.abort_requests(request_ids)
 
     def shutdown(self, timeout: float | None = None) -> None:
-        if self._finalizer.alive:
+        if self._finalizer.detach() is not None:
             self.engine_core.shutdown()
-            self._finalizer.detach()
 
     def profile(
         self,
