@@ -69,6 +69,37 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 ```
 
+## Variable-length decode fallback for MTP
+
+With the V2 GPU model runner, set `enable_dynamic_sd_varlen` in the
+speculative config to try a FULL decode graph when a batch mixes query
+lengths. For example, four requests verifying three drafts each can be
+joined by a request with one prompt token left after a prefix cache hit.
+The resulting query lengths are `[4, 4, 4, 4, 1]`, even if the next draft
+step switches to one draft per request.
+
+```json
+{
+  "method": "mtp",
+  "num_speculative_tokens": 3,
+  "num_speculative_tokens_per_batch_size": [[1, 4, 3], [5, 16, 1]],
+  "enable_dynamic_sd_varlen": true
+}
+```
+
+The option defaults to false. It requires separate FULL decode graphs and
+variable-length support across the target model. It leaves adaptive
+verification disabled unless separately configured. Uniform graphs take
+priority. For each query width whose batch limit is below the maximum,
+the runner may capture one extra graph per LoRA case. It picks the largest
+existing decode token size above the tier capacity and at most one more
+request wide. In the example, a 20-token graph can serve the 17-token
+batch. If no size fits, the usual fallback applies.
+
+Extra graphs can increase startup time and memory use. Compare with the
+option disabled on your workload, especially when new requests rarely
+join a running decode batch.
+
 ## Limitations
 
 * Tested with Eagle, Eagle-3, and DFlash. Other SD methods may or may not work out of the box

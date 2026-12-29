@@ -501,8 +501,13 @@ class HYV4FlashMLASparseBackend(FlashMLASparseBackend):
         if (
             config is not None
             and config.speculative_config is not None
-            and config.speculative_config.method == "dfly"
-            and config.speculative_config.enable_adaptive_verification
+            and (
+                (
+                    config.speculative_config.method == "dfly"
+                    and config.speculative_config.enable_adaptive_verification
+                )
+                or config.speculative_config.uses_dynamic_sd_varlen()
+            )
         ):
             return HYV4FlashMLASparseMetadataBuilder
         return FlashMLASparseMetadataBuilder
