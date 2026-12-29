@@ -521,7 +521,7 @@ def bmm_kernel(
     along K in a fixed order to preserve batch invariance.
     """
     pid_b = tl.program_id(0)
-    pid = tl.program_id(1)
+    pid = tl.program_id(1) + tl.program_id(2) * tl.num_programs(1)
 
     if pid_b >= B:
         return
@@ -1034,11 +1034,11 @@ def bmm_batch_invariant(a, b, *, out=None):
             and block_m + block_n <= max_sum
         ):
             cfg["num_stages"] = 4
-    # grid = (B, num_tiles_per_matrix)
-    grid = (
-        B,
-        triton.cdiv(M, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"]),
-    )
+
+    # Spread the tiles over Y and Z to keep grid Y within CUDA's 65,535 limit.
+    tiles = triton.cdiv(M, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"])
+    grid_z = max(1, triton.cdiv(tiles, 65535))
+    grid = (B, triton.cdiv(tiles, grid_z), grid_z)
 
     bmm_kernel[grid](
         a,
