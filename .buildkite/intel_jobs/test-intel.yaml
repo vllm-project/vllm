@@ -4,6 +4,7 @@ steps:
     soft_fail: true
     depends_on: []
     key: image-build-xpu
+    timeout_in_minutes: 300
     commands:
       - bash -lc '.buildkite/image_build/image_build_xpu.sh "public.ecr.aws/q9t5s3a7" "vllm-ci-test-repo" "$BUILDKITE_COMMIT"'
     env:

@@ -41,7 +41,7 @@ RUN curl -fsSL --retry 3 "https://github.com/intel/sycl-tla/archive/${CUTLASS_RE
     tar -xzf /tmp/tla.tar.gz --strip-components=1 -C "$VLLM_CUTLASS_SRC_DIR" && \
     rm /tmp/tla.tar.gz
 
-ENV MAX_JOBS=32 \
+ENV MAX_JOBS=8 \
     VLLM_XPU_ENABLE_XE2=ON \
     VLLM_XPU_ENABLE_XE3P=OFF \
     VLLM_XPU_ENABLE_ONEDNN=OFF \
