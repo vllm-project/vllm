@@ -12,7 +12,7 @@ Ownership:
     planning    regions, prepped descriptor lists, addresses -> requests
     job         one transfer's state and its locked transitions
     posting     the thread that waits for the fence and posts requests
-    engine      this module: the CopyEngine/TransferHandle contract and completion
+    engine      this module: the CopyEngine/CopyStream contract and completion
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
     CopyShutdownError,
-    TransferHandle,
+    CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.nixl.job import (
     Job,
@@ -43,7 +43,7 @@ logger = init_logger(__name__)
 _SYNC_POLL_S = 1e-4
 
 
-class NixlTransfer(TransferHandle):
+class NixlCopyStream(CopyStream):
     """One job; its engine posts it and `done()` polls it."""
 
     def __init__(self, engine: NixlCopyEngine):
@@ -64,20 +64,22 @@ class NixlTransfer(TransferHandle):
         except RuntimeError:
             logger.debug("NIXL transfer failed before its compute wait", exc_info=True)
 
-    def wait_for(self, previous: TransferHandle) -> None:
+    def wait_for(self, previous: CopyStream) -> None:
         # The poster runs jobs one at a time; ordering across engines would be
         # silently dropped, so reject it rather than pretend it is honored.
         if (
-            not isinstance(previous, NixlTransfer)
+            not isinstance(previous, NixlCopyStream)
             or previous._engine is not self._engine
         ):
-            raise RuntimeError("NIXL transfers only order within one engine")
+            raise RuntimeError("NIXL streams only order within one engine")
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
         previous = self._job
         if previous is not None:
+            # The worker pools streams and only reuses one after reading its
+            # completion, so a finished job can be discarded.
             if not previous.finished.is_set():
-                raise RuntimeError("transfer already in flight")
+                raise RuntimeError("stream already in flight")
             self._job = None
             self._state = None
         assert self._fence is not None, "wait_for_compute must precede submit"
@@ -150,8 +152,8 @@ class NixlCopyEngine(CopyEngine):
     def enqueue(self, job: Job) -> None:
         self._poster.enqueue(job)
 
-    def new_transfer(self) -> TransferHandle:
-        return NixlTransfer(self)
+    def new_stream(self) -> CopyStream:
+        return NixlCopyStream(self)
 
     def new_batch(self, num_ops: int) -> CopyBatch:
         return CopyBatch(

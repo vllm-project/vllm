@@ -5,7 +5,7 @@
 See `engine.py` for the request flow; the modules split as: `types` (config
 and the agent handle), `planning` (regions and requests), `job` (one
 transfer's state), `posting` (the fence-and-post thread), and `engine` (the
-`CopyEngine`/`TransferHandle` implementation).
+`CopyEngine`/`CopyStream` implementation).
 """
 
 from vllm.v1.kv_offload.cpu.engines.nixl.engine import NixlCopyEngine

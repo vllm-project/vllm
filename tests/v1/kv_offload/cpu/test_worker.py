@@ -31,12 +31,12 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
     CopyShutdownError,
-    TransferHandle,
+    CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.torch import (
     TorchCopyEngine,
+    TorchCopyStream,
     TorchEngineConfig,
-    TorchTransfer,
 )
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
@@ -61,7 +61,7 @@ NUM_MAPPINGS = [3]
 NUM_MAPPINGS_PER_GROUP = [2]
 
 
-class FakeTransferHandle(TransferHandle):
+class FakeCopyStream(CopyStream):
     def __init__(self, submit_fn=None) -> None:
         self.submit_fn = submit_fn or (lambda batch, num_ops: None)
         self.ready = False
@@ -69,7 +69,7 @@ class FakeTransferHandle(TransferHandle):
         self.elapsed_called = False
         self.waited_compute = 0
         self.compute_waited = 0
-        self.waited_for: list[FakeTransferHandle] = []
+        self.waited_for: list[FakeCopyStream] = []
         self.aborted = 0
         self.abort_error: Exception | None = None
         self.synchronize_error: Exception | None = None
@@ -84,8 +84,8 @@ class FakeTransferHandle(TransferHandle):
         if self.make_compute_wait_error is not None:
             raise self.make_compute_wait_error
 
-    def wait_for(self, previous: TransferHandle) -> None:
-        assert isinstance(previous, FakeTransferHandle)
+    def wait_for(self, previous: CopyStream) -> None:
+        assert isinstance(previous, FakeCopyStream)
         self.waited_for.append(previous)
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
@@ -117,10 +117,10 @@ class FakeCopyEngine(CopyEngine):
         self.submit_fn = submit_fn
         self.abort_error: Exception | None = None
 
-    def new_transfer(self) -> FakeTransferHandle:
-        handle = FakeTransferHandle(self.submit_fn)
-        handle.abort_error = self.abort_error
-        return handle
+    def new_stream(self) -> FakeCopyStream:
+        stream = FakeCopyStream(self.submit_fn)
+        stream.abort_error = self.abort_error
+        return stream
 
     def new_batch(self, num_ops: int) -> CopyBatch:
         return CopyBatch(
@@ -208,15 +208,15 @@ def test_torch_stream_times_transfers_only_when_enabled(
         copy_fn=MagicMock(),
         enable_timing=enable_timing,
     )
-    stream = TorchCopyEngine(config, device_to_cpu=True).new_transfer()
+    stream = TorchCopyEngine(config, device_to_cpu=True).new_stream()
 
     assert created == [{"enable_timing": enable_timing}] * 2
     expected = pytest.approx(0.004) if enable_timing else None
     assert stream.elapsed_seconds() == expected
 
 
-def test_torch_engine_runs_transfers_on_one_device_stream() -> None:
-    """Transfers of one engine share the stream created with the engine."""
+def test_torch_engine_gives_each_transfer_its_own_stream() -> None:
+    """Each transfer owns the CUDA stream created for it."""
     device = MagicMock()
     device.Stream.side_effect = lambda: object()
     engine = TorchCopyEngine(
@@ -224,21 +224,13 @@ def test_torch_engine_runs_transfers_on_one_device_stream() -> None:
         device_to_cpu=False,
     )
 
-    first = engine.new_transfer()
-    second = engine.new_transfer()
-    assert isinstance(first, TorchTransfer)
-    assert isinstance(second, TorchTransfer)
+    first = engine.new_stream()
+    second = engine.new_stream()
+    assert isinstance(first, TorchCopyStream)
+    assert isinstance(second, TorchCopyStream)
 
-    assert first._stream is second._stream
-    device.Stream.assert_called_once_with()
-
-    other = TorchCopyEngine(
-        TorchEngineConfig(device_module=device, copy_fn=MagicMock()),
-        device_to_cpu=True,
-    )
-    other_transfer = other.new_transfer()
-    assert isinstance(other_transfer, TorchTransfer)
-    assert other_transfer._stream is not first._stream
+    assert first._stream is not second._stream
+    assert device.Stream.call_count == 2
 
 
 def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
@@ -353,14 +345,16 @@ def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
     skipped_stream = MagicMock()
     handler._transfers = deque(
         [
-            MagicMock(handle=failed_stream, submitted=True, failed=False),
-            MagicMock(handle=skipped_stream, submitted=True, failed=False),
+            MagicMock(stream=failed_stream, submitted=True, failed=False),
+            MagicMock(stream=skipped_stream, submitted=True, failed=False),
         ]
     )
     handler._job_transfers = {1: MagicMock(), 2: MagicMock()}
+    handler._stream_pool = [MagicMock()]
     handler._buffer_pool = [MagicMock()]
     handler._fatal = None
-    handler._inflight_ops = 0
+    handler._step_ops = 0
+    handler._step_open = False
 
     with pytest.raises(CopyShutdownError, match="could not be quiesced"):
         handler.shutdown()
@@ -378,11 +372,13 @@ def _bare_handler(device_to_cpu: bool = True):
     handler.device_to_cpu = device_to_cpu
     handler._transfers = deque()
     handler._job_transfers = {}
+    handler._stream_pool = []
     handler._buffer_pool = []
     handler._engine = FakeCopyEngine()
     handler._fatal = None
     handler._quarantined = []
-    handler._inflight_ops = 0
+    handler._step_ops = 0
+    handler._step_open = False
     return handler
 
 
@@ -409,11 +405,11 @@ def _submit(handler, job_id: int) -> bool:
     return handler.transfer_async(job_id, device_ptrs, cpu_spec)
 
 
-def test_load_stays_queued_until_inflight_copies_drop(
+def test_load_stays_queued_until_the_next_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A load waits in the host queue while the stream is already at its cap."""
-    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_INFLIGHT_COPY_OPS", 1)
+    """A load over the step budget waits for the next begin_step, not a poll."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_STEP_COPY_OPS", 1)
     handler = _submittable_handler()
 
     assert _submit(handler, 1) is True
@@ -422,19 +418,71 @@ def test_load_stays_queued_until_inflight_copies_drop(
     assert first.submitted
     assert not second.submitted
     assert handler.get_finished() == []
+    # A poll between steps must not refill the submit budget.
+    assert handler.get_finished() == []
+    assert not second.submitted
 
-    first.handle.ready = True
+    handler.begin_step()
+    assert second.submitted
+    assert not first.stream.ready
+    assert not second.stream.ready
+
+
+def test_poll_does_not_submit_the_next_queued_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completion of the first load does not submit the next one on a poll."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_STEP_COPY_OPS", 1)
+    handler = _submittable_handler()
+    assert _submit(handler, 1) is True
+    assert _submit(handler, 2) is True
+    first, second = handler._transfers
+    handler.get_finished()
+
+    first.stream.ready = True
     results = handler.get_finished()
     assert [(r.job_id, r.success) for r in results] == [(1, True)]
+    assert not second.submitted
+
+    handler.begin_step()
     assert second.submitted
-    assert not second.handle.ready
+
+
+def test_single_transfer_larger_than_the_step_budget_still_submits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first job of a step submits even when it exceeds the budget."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_STEP_COPY_OPS", 1)
+    handler = _submittable_handler()
+    handler._fill_group_ops = lambda g_idx, **kwargs: (4, 128)
+
+    assert _submit(handler, 1) is True
+    (transfer,) = handler._transfers
+    assert transfer.submitted
+    assert transfer.op_idx == 4
+
+
+def test_wait_submits_a_load_still_held_by_the_step_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait() flushes jobs the step budget left queued."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_STEP_COPY_OPS", 1)
+    handler = _submittable_handler()
+    assert _submit(handler, 1) is True
+    assert _submit(handler, 2) is True
+    first, second = handler._transfers
+    assert first.submitted and not second.submitted
+
+    handler.wait({2})
+    assert second.submitted
+    assert second.stream.synchronized == 1
 
 
 def test_fatal_store_reports_a_transfer_still_waiting_in_the_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A fatal store must drain jobs that were accepted but not submitted."""
-    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_INFLIGHT_COPY_OPS", 1)
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_STEP_COPY_OPS", 1)
     handler = _submittable_handler()
     assert _submit(handler, 1) is True
     assert _submit(handler, 2) is True
@@ -444,7 +492,7 @@ def test_fatal_store_reports_a_transfer_still_waiting_in_the_queue(
     def fail_poll() -> bool:
         raise TimeoutError("peer stalled")
 
-    first.handle.done = fail_poll
+    first.stream.done = fail_poll
     results = handler.get_finished()
     assert [(r.job_id, r.success, r.fatal) for r in results] == [
         (1, False, True),
@@ -458,7 +506,7 @@ def test_fatal_launch_does_not_submit_the_next_queued_transfer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Once the direction is fatal, later accepted jobs stay unsubmitted."""
-    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_INFLIGHT_COPY_OPS", 1)
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.worker.MAX_STEP_COPY_OPS", 1)
     handler = _submittable_handler()
     assert _submit(handler, 1) is True
     assert _submit(handler, 2) is True
@@ -472,10 +520,12 @@ def test_fatal_launch_does_not_submit_the_next_queued_transfer(
         calls["n"] += 1
         raise TimeoutError("peer stalled")
 
-    second.handle.submit_fn = fail_next
-    third.handle.submit_fn = fail_next
-    first.handle.ready = True
+    first.stream.ready = True
     handler.get_finished()
+    handler._engine.submit_fn = fail_next
+    for stream in handler._stream_pool:
+        stream.submit_fn = fail_next
+    handler.begin_step()
     assert calls["n"] == 1
     assert second.submitted
     assert not third.submitted
@@ -526,7 +576,7 @@ def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
     failing = MagicMock()
     failing.job_id = 7
     failing.failed = False
-    failing.handle.done.side_effect = TimeoutError("peer stalled")
+    failing.stream.done.side_effect = TimeoutError("peer stalled")
     queued = MagicMock()
     queued.job_id = 8
     queued.failed = False
@@ -547,7 +597,7 @@ def test_fatal_wait_error_disables_the_direction() -> None:
     transfer = MagicMock()
     transfer.failed = False
     transfer.num_bytes = 8
-    transfer.handle.synchronize.side_effect = TimeoutError("peer stalled")
+    transfer.stream.synchronize.side_effect = TimeoutError("peer stalled")
     handler._job_transfers = {7: transfer}
 
     with pytest.raises(TimeoutError, match="peer stalled"):
@@ -597,7 +647,7 @@ def test_wait_does_not_raise_a_fatal_store() -> None:
 def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> None:
     handler = _submittable_handler(device_to_cpu=device_to_cpu)
     assert _submit(handler, 1) and _submit(handler, 2)
-    older, newest = (transfer.handle for transfer in handler._transfers)
+    older, newest = (transfer.stream for transfer in handler._transfers)
     newest.make_compute_wait_error = RuntimeError("failed")
     newest.synchronize_error = RuntimeError("failed")
 
@@ -613,7 +663,7 @@ def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> No
 def test_make_compute_wait_contains_a_fatal_store() -> None:
     handler = _submittable_handler()
     assert _submit(handler, 1) and _submit(handler, 2)
-    newest = handler._transfers[-1].handle
+    newest = handler._transfers[-1].stream
     newest.make_compute_wait_error = TimeoutError("stalled")
     newest.synchronize_error = TimeoutError("stalled")
 
@@ -627,7 +677,7 @@ def test_make_compute_wait_contains_a_fatal_store() -> None:
 def test_make_compute_wait_raises_a_fatal_load() -> None:
     handler = _submittable_handler(device_to_cpu=False)
     assert _submit(handler, 1)
-    stream = handler._transfers[0].handle
+    stream = handler._transfers[0].stream
     stream.make_compute_wait_error = TimeoutError("stalled")
     stream.synchronize_error = TimeoutError("stalled")
 
@@ -666,7 +716,7 @@ def test_submit_failure_is_not_reported_until_stream_drains() -> None:
     assert _submit(handler, 7) is True
 
     (transfer,) = handler._transfers
-    stream = transfer.handle
+    stream = transfer.stream
     assert stream.aborted == 1
     assert (transfer.job_id, transfer.failed) == (7, True)
     assert handler._job_transfers == {7: transfer}
@@ -697,14 +747,14 @@ def test_submit_failure_still_fences_wait_and_next_submission() -> None:
 
     handler = _submittable_handler(fail_submit)
     _submit(handler, 7)
-    failed_stream = handler._transfers[0].handle
+    failed_stream = handler._transfers[0].stream
 
     handler.wait({7})
     assert failed_stream.synchronized == 1
 
     handler._engine.submit_fn = None
     _submit(handler, 8)
-    next_stream = handler._transfers[-1].handle
+    next_stream = handler._transfers[-1].stream
 
     assert next_stream.waited_for == [failed_stream]
 
@@ -730,7 +780,7 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     """A device error latched after submit surfaces at poll time, not as a raise."""
     handler = _bare_handler()
     failing = MagicMock()
-    failing.handle.done.side_effect = RuntimeError("device lost")
+    failing.stream.done.side_effect = RuntimeError("device lost")
     failing.job_id = 3
     failing.submitted = True
     failing.op_idx = 0
@@ -739,8 +789,8 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     ready.failed = False
     ready.submitted = True
     ready.op_idx = 0
-    ready.handle.done.return_value = True
-    ready.handle.elapsed_seconds.return_value = 0.002
+    ready.stream.done.return_value = True
+    ready.stream.elapsed_seconds.return_value = 0.002
     ready.num_bytes = 512
     handler._transfers.extend([failing, ready])
     handler._job_transfers = {3: failing, 4: ready}
@@ -767,8 +817,8 @@ def test_get_finished_succeeds_when_transfer_timing_is_unavailable() -> None:
     ready.failed = False
     ready.submitted = True
     ready.op_idx = 0
-    ready.handle.done.return_value = True
-    ready.handle.elapsed_seconds.side_effect = RuntimeError(
+    ready.stream.done.return_value = True
+    ready.stream.elapsed_seconds.side_effect = RuntimeError(
         "expected other to be a torch.Event object"
     )
     ready.num_bytes = 512
@@ -795,7 +845,7 @@ def test_get_finished_contains_non_runtime_errors() -> None:
     broken.job_id = 5
     broken.failed = False
     broken.submitted = True
-    broken.handle.done.side_effect = AttributeError("no such op")
+    broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
 
     with pytest.raises(AttributeError, match="no such op"):
@@ -814,7 +864,7 @@ def test_submit_contains_non_runtime_errors() -> None:
     handler = _submittable_handler(bad_submit, device_to_cpu=False)
 
     assert _submit(handler, 7) is True
-    stream = handler._transfers[0].handle
+    stream = handler._transfers[0].stream
     assert stream.aborted == 0
     with pytest.raises(AttributeError, match="no such op"):
         handler.get_finished()
@@ -838,7 +888,7 @@ def test_wait_failure_is_reported_by_the_next_poll() -> None:
     transfer = MagicMock(
         job_id=9, num_bytes=512, failed=False, submitted=True, op_idx=0
     )
-    transfer.handle = stream
+    transfer.stream = stream
     handler._job_transfers[9] = transfer
     handler._transfers.append(transfer)
 

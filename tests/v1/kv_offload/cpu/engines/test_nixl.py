@@ -223,7 +223,7 @@ def test_write_moves_device_to_host() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 64), 1)
     stream.synchronize()
@@ -250,7 +250,7 @@ def test_read_moves_host_to_device() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=False,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(PEER_A_BASE, device.ctypes.data, 64), 1)
     stream.synchronize()
@@ -272,7 +272,7 @@ def test_submit_does_not_wait_for_the_compute_fence() -> None:
         device_to_cpu=True,
         fence=fence,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     submitted = threading.Event()
 
@@ -308,7 +308,7 @@ def test_stream_is_reusable() -> None:
         ],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     stream.synchronize()
@@ -335,7 +335,7 @@ def test_submit_after_close_raises() -> None:
     )
     engine.close()
 
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     with pytest.raises(CopyShutdownError, match="closed"):
         stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
@@ -358,12 +358,12 @@ def test_abort_before_posting_skips_the_transfer() -> None:
         ],
         device_to_cpu=True,
     )
-    first = engine.new_transfer()
+    first = engine.new_stream()
     first.wait_for_compute()
     first.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     _wait_until(lambda: len(agent.xfers) == 1)
 
-    second = engine.new_transfer()
+    second = engine.new_stream()
     second.wait_for_compute()
     second.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
     second.abort()
@@ -389,7 +389,7 @@ def test_abort_in_flight_drains_and_releases() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     _wait_until(lambda: len(agent.xfers) == 1)
@@ -414,7 +414,7 @@ def test_compute_fence_timeout_is_fatal() -> None:
         fence=FakeFence(ready=False),
         timeout_s=0.01,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     with pytest.raises(TimeoutError, match="compute fence"):
@@ -442,7 +442,7 @@ def test_done_while_posting_is_incomplete() -> None:
         return original(*args, **kwargs)
 
     agent.make_prepped_xfer = blocked  # type: ignore[method-assign]
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -468,7 +468,7 @@ def test_batch_splits_by_remote_region() -> None:
         ],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -497,7 +497,7 @@ def test_batch_splits_by_descriptor_bound() -> None:
         device_to_cpu=True,
         max_descriptors=2,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -524,7 +524,7 @@ def test_batch_splits_by_byte_bound() -> None:
         device_to_cpu=True,
         max_request_bytes=16,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -556,10 +556,10 @@ def test_jobs_run_one_at_a_time_in_submission_order() -> None:
         ],
         device_to_cpu=True,
     )
-    first_stream = engine.new_transfer()
+    first_stream = engine.new_stream()
     first_stream.wait_for_compute()
     first_stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
-    second_stream = engine.new_transfer()
+    second_stream = engine.new_stream()
     second_stream.wait_for_compute()
     second_stream.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
 
@@ -588,7 +588,7 @@ def test_error_state_is_a_failed_job() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -610,14 +610,14 @@ def test_setup_error_is_a_failed_job_and_the_engine_continues() -> None:
         device_to_cpu=True,
     )
 
-    failed = engine.new_transfer()
+    failed = engine.new_stream()
     failed.wait_for_compute()
     failed.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     with pytest.raises(RuntimeError, match="NIXL transfer setup failed"):
         failed.synchronize()
 
     agent.fail_setup = False
-    healthy = engine.new_transfer()
+    healthy = engine.new_stream()
     healthy.wait_for_compute()
     healthy.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     healthy.synchronize()
@@ -637,7 +637,7 @@ def test_state_error_is_retried_then_fails_the_request() -> None:
         device_to_cpu=True,
         timeout_s=0.05,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -648,7 +648,7 @@ def test_state_error_is_retried_then_fails_the_request() -> None:
     assert agent.released == agent.xfers
 
     agent.raise_check = False
-    later = engine.new_transfer()
+    later = engine.new_stream()
     later.wait_for_compute()
     later.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     later.synchronize()
@@ -667,7 +667,7 @@ def test_stuck_transfer_faults_its_peer_and_releases() -> None:
         device_to_cpu=True,
         timeout_s=0.01,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     with pytest.raises(RuntimeError, match="transfer failed"):
@@ -685,7 +685,7 @@ def test_address_outside_every_region_is_fatal() -> None:
         [_local(host), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     with pytest.raises(ValueError, match="outside every NIXL region"):
         stream.submit(_batch(0, PEER_B_BASE, 8), 1)
@@ -732,7 +732,7 @@ def test_large_batch_uses_the_vector_path() -> None:
         device_to_cpu=True,
         max_descriptors=32,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -770,7 +770,7 @@ def test_large_batch_maps_two_remote_regions() -> None:
         (PEER_A_BASE if i % 2 == 0 else PEER_B_BASE) + (i // 2) * 8
         for i in range(count)
     ]
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -795,7 +795,7 @@ def test_zero_ops_completes_immediately() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(0, PEER_A_BASE, 0), 0)
     stream.synchronize()
@@ -814,7 +814,7 @@ def test_close_stops_the_poster_and_releases_prepped_lists() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     stream.synchronize()
@@ -839,7 +839,7 @@ def test_make_compute_wait_blocks_until_completion() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -892,7 +892,7 @@ def test_close_during_fence_wait_posts_nothing() -> None:
         fence=FakeFence(ready=False),
         timeout_s=0.05,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -916,7 +916,7 @@ def test_close_keeps_descriptors_until_unresolved_handles_settle() -> None:
         device_to_cpu=True,
         timeout_s=0.05,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     _wait_until(lambda: len(agent.xfers) == 1)
@@ -946,7 +946,7 @@ def test_close_after_a_fatal_reports_it_and_keeps_the_descriptors() -> None:
         fence=FakeFence(ready=False),
         timeout_s=0.05,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -975,7 +975,7 @@ def test_posting_thread_error_fails_the_job_fatally() -> None:
         fence=FakeFence(raise_error=True),
         timeout_s=0.05,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
@@ -1010,11 +1010,11 @@ def test_multi_peer_stall_does_not_block_a_healthy_peer() -> None:
         device_to_cpu=True,
         timeout_s=0.05,
     )
-    first = engine.new_transfer()
+    first = engine.new_stream()
     first.wait_for_compute()
     first.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 
-    second = engine.new_transfer()
+    second = engine.new_stream()
     second.wait_for_compute()
     second.wait_for(first)
     second.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
@@ -1046,7 +1046,7 @@ def test_stall_faults_only_the_unresponsive_peer_of_a_job() -> None:
         device_to_cpu=True,
         timeout_s=0.05,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -1087,7 +1087,7 @@ def test_stop_between_requests_fails_the_job() -> None:
         engine._poster.stop(CopyShutdownError("NIXL engine closed"))
 
     agent.on_transfer = stop_after_the_first
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -1131,7 +1131,7 @@ def test_transfer_error_after_a_post_keeps_the_descriptors() -> None:
             raise RuntimeError("transfer boom")
 
     agent.on_transfer = raise_on_second
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(
         _batch(
@@ -1171,7 +1171,7 @@ def test_make_compute_wait_does_not_raise_for_a_failed_job() -> None:
         [_local(device), _remote(host, "peer", PEER_A_BASE)],
         device_to_cpu=True,
     )
-    stream = engine.new_transfer()
+    stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
 

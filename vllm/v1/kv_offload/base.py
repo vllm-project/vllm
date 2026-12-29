@@ -919,6 +919,15 @@ class OffloadingWorker(ABC):
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """Order the compute work submitted next after these transfers end."""
 
+    def begin_step(self) -> None:
+        """Open this step's transfer-submit window.
+
+        Called once per engine step before new jobs are submitted. Workers
+        that bound host submit work use it to admit the next slice; polls
+        between steps must not reopen that window.
+        """
+        return
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 
