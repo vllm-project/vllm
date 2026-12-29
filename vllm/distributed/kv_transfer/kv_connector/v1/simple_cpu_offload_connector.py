@@ -97,6 +97,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             and extra_config.get("kv_offload_backend", "cpu") == "cpu"
         )
 
+    @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # Copies whole pages of hashed blocks after step KV finalize, so a loaded
+        # block is the canonical page a local prefix-cache hit would reuse.
+        return True
+
     def __init__(
         self,
         vllm_config: VllmConfig,

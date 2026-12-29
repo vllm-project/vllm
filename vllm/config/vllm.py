@@ -95,10 +95,6 @@ else:
 
 logger = init_logger(__name__)
 
-# KV connectors that copy only whole, hashed Mamba pages, after all KV writes to
-# them, including ReplaySSM materialization and tracker updates.
-_REPLAYSSM_KV_CONNECTORS = ("SimpleCPUOffloadConnector",)
-
 _QWEN3_5_ARCHITECTURES = frozenset(
     {
         "Qwen3_5ForCausalLM",
@@ -4372,42 +4368,23 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            # A ReplaySSM Mamba page holds the whole state, rings and trackers
-            # included, and a block-end page is canonical once the step that
-            # produced it is postprocessed. SimpleCPUOffloadConnector copies
-            # whole pages of hashed blocks after the step's KV finalize, so a
-            # loaded block is the page a local prefix-cache hit would reuse.
-            # Other connectors split pages into named state components or send
-            # a request's running state, which ReplaySSM pages do not support.
-            connector = self.kv_transfer_config.kv_connector
-            children = self.kv_transfer_config._connector_children()
-            module_path = self.kv_transfer_config.kv_connector_module_path
-            if module_path is not None:
-                children = [
-                    {"kv_connector": connector, "kv_connector_module_path": module_path}
-                ]
-            unsupported = []
-            for child in children:
-                name = child.get("kv_connector")
-                module_path = child.get("kv_connector_module_path")
-                if module_path is not None:
-                    # Loads an external class, whatever its name.
-                    unsupported.append(f"{module_path}:{name}")
-                elif name not in _REPLAYSSM_KV_CONNECTORS:
-                    unsupported.append(name or "none")
-            if not children or unsupported:
-                got = ", ".join(dict.fromkeys(unsupported)) or connector
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_replayssm(self.kv_transfer_config):
                 hint = (
-                    ". For --kv-offloading-size with the native backend, set "
-                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1"
-                    if "OffloadingConnector" in unsupported
+                    " For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1."
+                    if self.kv_transfer_config.has_connector("OffloadingConnector")
                     else ""
                 )
                 raise ValueError(
-                    "--use-replayssm supports only "
-                    f"{', '.join(_REPLAYSSM_KV_CONNECTORS)} among KV connectors "
-                    "(no P/D disaggregation or other KV cache offload); got "
-                    f"{got}{hint}"
+                    "--use-replayssm is not supported by KV connector "
+                    f"{self.kv_transfer_config.kv_connector}.{hint}"
                 )
         return self
 
