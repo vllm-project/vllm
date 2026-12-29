@@ -271,8 +271,9 @@ def _apply_moe_activation_masked(
             "SITU requires activation_situ_beta from FusedMoEConfig"
         )
     elif activation == MoEActivation.SWIGLUOAI:
-        masked_clamp_limit = 7.0
-        masked_alpha = 1.702
+        masked_clamp_limit = 7.0 if config.clamp_limit is None else config.clamp_limit
+        if config is _DEFAULT_APPLY_MOE_ACTIVATION_CONFIG:
+            masked_alpha = 1.702
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         assert config.clamp_limit is not None, (
             "SWIGLUOAI_UNINTERLEAVE requires clamp_limit"
@@ -384,7 +385,9 @@ def apply_moe_activation(
             else config.activation_situ_linear_beta,
         )
     elif activation == MoEActivation.SWIGLUOAI:
-        torch.ops._C.swigluoai_and_mul(output, input)
+        alpha = 1.702 if activation_config is None else config.alpha
+        limit = 7.0 if config.clamp_limit is None else config.clamp_limit
+        torch.ops._C.swigluoai_and_mul(output, input, alpha, limit)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         # SwiGLU-OAI on packed w13 (gate = first half, up = second half).
         assert config.clamp_limit is not None, (

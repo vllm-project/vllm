@@ -76,6 +76,31 @@ def test_moe_silu_clamp_uses_native_xpu_fallback(
     torch.testing.assert_close(output, expected)
 
 
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize(
+    ("config", "alpha", "limit"),
+    [
+        (None, 1.702, 7.0),
+        (ApplyMoEActivationConfig(alpha=1.702, clamp_limit=3.0), 1.702, 3.0),
+        (ApplyMoEActivationConfig(alpha=1.0), 1.0, 7.0),
+        (ApplyMoEActivationConfig(alpha=1.0, clamp_limit=3.0), 1.0, 3.0),
+    ],
+)
+def test_moe_swigluoai_config(default_vllm_config, masked, config, alpha, limit):
+    x = torch.tensor([[8.0, 8.0, 1.0, -8.0]], device=CUDA_DEVICES[0])
+    output = x.new_empty(1, 2)
+    counts = x.new_ones(1, dtype=torch.int32) if masked else None
+    apply_moe_activation(
+        MoEActivation.SWIGLUOAI,
+        output,
+        x,
+        activation_config=config,
+        valid_token_counts=counts,
+    )
+    expected = SwigluOAIAndMul(alpha=alpha, limit=limit).forward_native(x)
+    torch.testing.assert_close(output, expected)
+
+
 def _assert_masked_moe_activation(
     activation: MoEActivation,
     activation_config: ApplyMoEActivationConfig,
