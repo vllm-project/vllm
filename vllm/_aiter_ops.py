@@ -2270,24 +2270,6 @@ def _rocm_aiter_fp8_attn_impl(
     return output.to(output_dtype).reshape(batch_size, q_len, *output.shape[1:])
 
 
-def _rocm_aiter_fp8_attn_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q_descale: torch.Tensor,
-    k_descale: torch.Tensor,
-    v_descale: torch.Tensor,
-    batch_size: int,
-    output_dtype: torch.dtype,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty(
-        (*q.shape[:-1], v.shape[-1]), device=q.device, dtype=output_dtype
-    )
-
-
 def _mhc_delayed_pre_tail(
     gemm_out: torch.Tensor,
     sqrsum: torch.Tensor,
@@ -3910,14 +3892,6 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
-                op_name="aiter_fp8_attn_wrapper",
-                op_func=_rocm_aiter_fp8_attn_impl,
-                mutates_args=[],
-                fake_impl=_rocm_aiter_fp8_attn_fake,
-                dispatch_key=current_platform.dispatch_key,
-            )
-
-            direct_register_custom_op(
                 op_name="rocm_aiter_gemm_a8wfp4",
                 op_func=_rocm_aiter_gemm_a8wfp4_impl,
                 mutates_args=[],
@@ -4170,6 +4144,69 @@ class rocm_aiter_ops:
         output_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_hipb_mm_fp8(A, B, As, Bs, bias, output_dtype)
+
+    @classmethod
+    def is_linear_hipb_w4a16_enabled(cls) -> bool:
+        """AITER's linear ops are enabled and the installed AITER has the
+        hipBLASLt W4A16 GEMM. Whether hipBLASLt has kernels for a layer on
+        this GPU is `hipb_w4a16_is_supported`'s question."""
+        return cls._AITER_ENABLED and cls._LINEAR_ENABLED and cls.has_hipb_w4a16()
+
+    @staticmethod
+    @functools.cache
+    def has_hipb_w4a16() -> bool:
+        """Whether the installed AITER exposes hipBLASLt's W4A16 GEMM."""
+        if not (current_platform.is_rocm() and IS_AITER_FOUND):
+            return False
+        import aiter
+
+        return hasattr(aiter, "hipb_w4a16_mm")
+
+    @staticmethod
+    def hipb_w4a16_is_supported(
+        dtype: torch.dtype,
+        n: int,
+        k: int,
+        group_size: int,
+        has_zp: bool,
+        lda: int,
+        batch_sizes: tuple[int, ...],
+    ) -> bool:
+        """Whether AITER has a W4A16 kernel on this GPU for an [N, K] int4
+        weight with row stride `lda` (in int4 elements) at every batch size in
+        `batch_sizes`."""
+        import aiter
+
+        _ensure_hipb_mm_extension_initialized()
+        return aiter.hipb_w4a16_is_supported(
+            dtype, n, k, group_size, has_zp, lda=lda, batch_sizes=batch_sizes
+        )
+
+    @staticmethod
+    def hipb_w4a16_scale_buffer(
+        w_s: torch.Tensor, w_zp: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The scale argument of `hipb_w4a16_mm`: `w_s` [N, K//G] when
+        symmetric, else one uint8 buffer holding `w_s` and, at the next 256 B
+        boundary, the [ceil(N/8), K//G] int32 zero-points."""
+        from aiter import hipb_w4a16_scale_buffer
+
+        return hipb_w4a16_scale_buffer(w_s, w_zp)
+
+    @staticmethod
+    def hipb_w4a16_mm(
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        scale: torch.Tensor,
+        group_size: int,
+        has_zp: bool,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`x @ dequant(w_q).T + bias` for [N, K//2] int4 weights in K order."""
+        from aiter import hipb_w4a16_mm
+
+        _ensure_hipb_mm_extension_initialized()
+        return hipb_w4a16_mm(x, w_q, scale, group_size, has_zp, bias=bias)
 
     @staticmethod
     def triton_gemm_a8w8_blockscale(
@@ -5735,7 +5772,7 @@ class rocm_aiter_ops:
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.ops.vllm.aiter_fp8_attn_wrapper(
+        return _rocm_aiter_fp8_attn_impl(
             q,
             k,
             v,
@@ -5986,12 +6023,7 @@ class rocm_aiter_ops:
             next_pre_mix: shape (..., hc_mult), dtype torch.float32
 
         """
-        from aiter.ops.mhc import (
-            get_mhc_fused_post_pre_config,
-            get_mhc_pre_splitk,
-            mhc_fused_post_pre_gemm_sqrsum,
-            mhc_pre_gemm_sqrsum,
-        )
+        from aiter.ops.mhc import mhc_fused_post_pre_gemm_sqrsum, mhc_pre_gemm_sqrsum
 
         assert residual.dtype == torch.bfloat16
         assert fn.dtype == torch.float32
@@ -6025,13 +6057,9 @@ class rocm_aiter_ops:
         fuse_post = sublayer_out is not None
         # AITER's Python wrappers allocate without explicit device arguments.
         with torch.device(device):
-            if fuse_post:
-                # Keyed on the per-stream K, i.e. hidden_size, not hc_mult * it.
-                splitk, tile_m, tile_n, tile_k = get_mhc_fused_post_pre_config(
-                    num_tokens, hidden_size
-                )
-            else:
-                splitk, tile_k = get_mhc_pre_splitk(num_tokens, hc_hidden_size)
+            splitk, *tiles = rocm_aiter_ops.mhc_pre_delayed_config(
+                num_tokens, hc_mult, hidden_size, fuse_post
+            )
             # AITER pads the GEMM output to a multiple of 32 columns.
             gemm_pad = torch.empty(
                 splitk,
@@ -6059,14 +6087,12 @@ class rocm_aiter_ops:
                     post_layer_mix.view(-1, hc_mult, 1).squeeze(-1),
                     comb_res_mix.view(-1, hc_mult, hc_mult),
                     fn,
-                    tile_m,
-                    tile_n,
-                    tile_k,
+                    *tiles,
                     0,
                 )
             else:
                 projected = residual_flat
-                mhc_pre_gemm_sqrsum(gemm_out, sqrsum, projected, fn, tile_k, 0)
+                mhc_pre_gemm_sqrsum(gemm_out, sqrsum, projected, fn, *tiles, 0)
 
         post_mix, comb_mix, layer_input, next_pre_mix = _mhc_delayed_pre_tail(
             gemm_out,
@@ -6355,6 +6381,19 @@ class rocm_aiter_ops:
             norm_weight=torch.ones(hidden_size, dtype=torch.bfloat16, device=device),
             w_preshuffle_bf16=True,
         )
+
+    @staticmethod
+    def mhc_pre_delayed_config(
+        num_tokens: int, hc_mult: int, hidden_size: int, fuse_post: bool
+    ) -> tuple[int, ...]:
+        """AITER's split-k count, then its tile sizes, for `mhc_pre_delayed` at
+        `num_tokens`, with or without the post folded in."""
+        from aiter.ops.mhc import get_mhc_fused_post_pre_config, get_mhc_pre_splitk
+
+        if fuse_post:
+            # Keyed on the per-stream K, i.e. hidden_size, not hc_mult * it.
+            return get_mhc_fused_post_pre_config(num_tokens, hidden_size)
+        return get_mhc_pre_splitk(num_tokens, hc_mult * hidden_size)
 
     @staticmethod
     def mhc_fused_post_pre_delayed_prefers_unfused(num_tokens: int) -> bool:

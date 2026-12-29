@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 import (
+    AiterHipbW4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.conch import (
     ConchLinearKernel,
 )
@@ -26,6 +29,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearKernel,
     MPLinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.pytorch import (
+    TorchInt4W4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
     RDNA3W4A16LinearKernel,
 )
@@ -46,6 +52,7 @@ from vllm.model_executor.kernels.linear.mixed_precision.zentorch import (
 __all__ = [
     "MPLinearKernel",
     "MPLinearLayerConfig",
+    "AiterHipbW4A16LinearKernel",
     "ConchLinearKernel",
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
@@ -53,6 +60,7 @@ __all__ = [
     "HummingLinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
+    "TorchInt4W4A16LinearKernel",
     "RDNA3W4A16LinearKernel",
     "RDNAHybridW4A16LinearKernel",
     "TritonW4A16LinearKernel",
