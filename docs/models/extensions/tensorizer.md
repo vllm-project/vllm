@@ -1,6 +1,6 @@
 # Loading models with CoreWeave's Tensorizer
 
-vLLM supports loading models with [CoreWeave's Tensorizer](https://docs.coreweave.com/coreweave-machine-learning-and-ai/inference/tensorizer).
+vLLM supports loading models with [CoreWeave's Tensorizer](https://github.com/coreweave/tensorizer).
 vLLM model tensors that have been serialized to disk, an HTTP/HTTPS endpoint, or S3 endpoint can be deserialized
 at runtime extremely quickly directly to the GPU, resulting in significantly
 shorter Pod startup times and CPU memory usage. Tensor encryption is also supported.
@@ -35,6 +35,8 @@ python examples/features/tensorize_vllm_model.py \
 This saves the model tensors at `s3://my-bucket/vllm/facebook/opt-125m/v1`.
 
 ## Serving the model using Tensorizer
+
+When loading a vLLM-tensorized checkpoint, vLLM constructs the model with placeholder weights on PyTorch's `meta` device. Tensorizer then loads the weights directly onto each rank's device, avoiding a second allocation for the initial weights.
 
 Once the model is serialized where you want it, you can load the model using `vllm serve` or the `LLM` entrypoint. You can pass the directory where you saved the model to the `model` argument for `LLM()` and `vllm serve`. For example, to serve the tensorized model saved previously, you'd do:
 

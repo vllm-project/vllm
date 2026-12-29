@@ -172,19 +172,11 @@ inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 // https://github.com/thu-pacman/chitu/blob/1ed2078ec26581ebdca05b7306d4385f86edaa7c/csrc/cuda/marlin/marlin_gemm/dequant.h#L387
 //
 inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
-  const __m512i mask0 = _mm512_set1_epi16(0x80);  // sign bit
-  const __m512i mask1 = _mm512_set1_epi16(0x7F);  // exponent and mantissa
-  const __m512i mask2 = _mm512_set1_epi16(0x4000);
-
-  __m512i x = _mm512_cvtepu8_epi16(a);
-  __m512i vsign = _mm512_and_si512(x, mask0);
-  vsign = _mm512_slli_epi16(vsign, 8);
-
-  __m512i vexp_and_mant = _mm512_and_si512(x, mask1);
-  vexp_and_mant = _mm512_slli_epi16(vexp_and_mant, 4);
-
-  // _MM_TERNLOG_A | _MM_TERNLOG_B | _MM_TERNLOG_C: 0b11111110
-  return (__m512bh)(_mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110));
+  __m512i b16 = _mm512_cvtepi8_epi16(a);
+  const __mmask32 is_nonzero = _mm512_test_epi16_mask(b16, _mm512_set1_epi16(0x7f));
+  // (b16 & 0x087f) | 0x0400 -> 0000_s100_0eee_emmm
+  b16 = _mm512_ternarylogic_epi32(b16, _mm512_set1_epi16(0x087f), _mm512_set1_epi16(0x0400), 0xea);
+  return (__m512bh)_mm512_maskz_slli_epi16(is_nonzero, b16, 4);
 }
 
 // bias for conversion of fp8 to bf16 1/256 in float32
@@ -612,6 +604,15 @@ inline __attribute__((always_inline)) __m512 _mm512_rcp14_sigmoid_glu_ps(__m512 
   return _mm512_mul_ps(x, _mm512_rcp14_sigmoid_ps(xa));
 }
 
+// gelu_tanh(x) = x * sigmoid(2z), z = sqrt(2/pi) * (x + 0.044715 * x^3)
+inline __attribute__((always_inline)) __m512 _mm512_rcp14_gelu_tanh_ps(__m512 x) {
+  const __m512 c0 = _mm512_set1_ps(1.5957691216057308f);   // 2 * sqrt(2/pi)
+  const __m512 c1 = _mm512_set1_ps(0.07135481627260025f);  // 2 * sqrt(2/pi) * 0.044715
+  __m512 x2 = _mm512_mul_ps(x, x);
+  __m512 z2 = _mm512_fmadd_ps(_mm512_mul_ps(c1, x2), x, _mm512_mul_ps(c0, x));  // c0*x + c1*x^3
+  return _mm512_mul_ps(x, _mm512_rcp14_sigmoid_ps(z2));
+}
+
 #endif
 
 inline at::vec::Vectorized<float> fast_sigmoid(const at::vec::Vectorized<float>& x) {
@@ -628,6 +629,26 @@ inline at::vec::Vectorized<float> fast_silu(const at::vec::Vectorized<float>& x)
   return at::vec::Vectorized<float>(_mm512_rcp14_silu_ps(x));
 #else
   return x * fast_sigmoid(x);
+#endif
+}
+
+// exact (erf) gelu, matching torch.nn.functional.gelu(approximate="none")
+inline at::vec::Vectorized<float> fast_gelu(const at::vec::Vectorized<float>& x) {
+  const auto half = at::vec::Vectorized<float>(0.5f);
+  const auto one = at::vec::Vectorized<float>(1.f);
+  const auto inv_sqrt2 = at::vec::Vectorized<float>(0.70710678118654752440f);
+  return half * x * (one + (x * inv_sqrt2).erf());
+}
+
+// tanh-approx gelu: x * sigmoid(2z), z = sqrt(2/pi) * (x + 0.044715 * x^3)
+inline at::vec::Vectorized<float> fast_gelu_tanh(const at::vec::Vectorized<float>& x) {
+#if defined(CPU_CAPABILITY_AVX512)
+  return at::vec::Vectorized<float>(_mm512_rcp14_gelu_tanh_ps(x));
+#else
+  const auto c0 = at::vec::Vectorized<float>(1.5957691216057308f);   // 2 * sqrt(2/pi)
+  const auto c1 = at::vec::Vectorized<float>(0.07135481627260025f);  // 2 * sqrt(2/pi) * 0.044715
+  const auto z2 = c0 * x + c1 * x * x * x;
+  return x * fast_sigmoid(z2);
 #endif
 }
 

@@ -130,7 +130,7 @@ enabling the corresponding APIs.
 | Classification Usages       | `LLM.classify(...)` | `classify`                        | `cross-encoder` (see note) | linear classifier        |
 | Embedding Usages            | `LLM.embed(...)`    | `embed`                           | `bi-encoder`               | cosine similarity        |
 | Token Classification Usages | N/A                 | `token_classify`                  | N/A                        | N/A                      |
-| Token Embedding Usages      | N/A                 | `token_embed`                     | `late-interaction`         | late interaction(MaxSim) |
+| Token Embedding Usages      | `LLM.embed(...)`    | `token_embed`                     | `late-interaction`         | late interaction(MaxSim) |
 | Reward Usages               | N/A                 | `classify` & `token_classify`     | N/A                        | N/A                      |
 | Scoring Usages              | `LLM.score(...)`    | N/A                               | N/A                        | N/A                      |
 | Plugins Usages              | N/A                 | `plugin`                          | N/A                        | N/A                      |
@@ -146,9 +146,9 @@ For more information about `LLM.classify`, see [this page](classify.md#offline-i
 
 ### `LLM.embed`
 
-The [embed][vllm.LLM.embed] method outputs an embedding vector for each prompt.
+The [embed][vllm.LLM.embed] method outputs one embedding vector per prompt with the `embed` task, or a matrix of token vectors with the `token_embed` task. Eligible token embedding models also support [late chunking](token_embed.md#fixed-length-late-chunking) through this method.
 It is primarily designed for [embedding models](embed.md).
-For more information about `LLM.embed`, see [this page](embed.md#offline-inference).
+For more information about `LLM.embed`, see the [sequence embedding](embed.md#offline-inference) and [token embedding](token_embed.md#offline-inference) guides.
 
 ### `LLM.score`
 
@@ -178,14 +178,22 @@ print(f"Data: {data!r}")
 Our online Server provides endpoints that correspond to the offline APIs:
 
 - Corresponding to `LLM.embed`:
-    - [Cohere Embed API](embed.md#cohere-embed-api) (`/v2/embed`)
+    - [Cohere Embed API](embed.md#cohere-embed-api) (`/v2/embed`) for the `embed` task
     - [OpenAI-compatible Embeddings API](embed.md#openai-compatible-embeddings-api) (`/v1/embeddings`)
+    - [Token Embeddings API](token_embed.md#online-serving) (`/v1/embeddings`) for the `token_embed` task, returning token or chunk vectors as a vLLM extension
 - Corresponding to `LLM.classify`:
     - [Classification API](classify.md#online-serving)(`/classify`)
 - Corresponding to `LLM.score`:
     - [Score API](scoring.md#score-api) (`/score`, `/v1/score`)
     - [Cohere Rerank API](scoring.md#cohere-rerank-api) (`/rerank`, `/v1/rerank`, `/v2/rerank`)
 - Pooling API (`/pooling`) is similar to `LLM.encode`, being applicable to all types of pooling models.
+
+Completion-style input batches to `/v1/embeddings`, `/pooling`, and
+`/classify` are limited to 1,024 items by default. The same limit applies to
+each input list in scoring and reranking requests. Split larger batches
+across requests or set `VLLM_MAX_COMPLETION_PROMPTS` when starting the server
+to use a different limit. IO processor plugins define and validate their
+own `data` payloads.
 
 The following introduces the Pooling API. For other APIs, please refer to the link above.
 
@@ -229,6 +237,29 @@ for output in response.json()["data"]:
     data = output["data"]
     print(f"Data: {data!r} (size={len(data)})")
 ```
+
+## vLLM Pooling Options
+
+### Multimodal options
+
+The offline `LLM.encode`, `LLM.embed`, `LLM.classify`, and `LLM.score` methods
+accept `media_io_kwargs` and `mm_processor_kwargs`. `media_io_kwargs` is keyed by
+modality and is merged with the engine-level media IO settings. These options
+are forwarded to media IO connectors and the Hugging Face multimodal processor,
+respectively.
+
+The OpenAI-compatible `/v1/embeddings`, Cohere `/v2/embed`, `/classify`, `/score`,
+and reranking requests accept these fields as well. For online requests,
+non-empty `media_io_kwargs` and `mm_processor_kwargs` require starting the server
+with `--trust-request-mm-kwargs`; they are rejected by default because they can
+change media loading and preprocessing. See [the security guide](../../usage/security.md#per-request-multimodal-arguments).
+
+### Cache options
+
+The offline `LLM.encode`, `LLM.embed`, `LLM.classify`, and `LLM.score` methods
+and the supported online pooling requests accept `cache_salt` to separate
+prefix-cache entries between callers. Use an unpredictable value when callers
+share a prefix cache.
 
 ## Configuration
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, eof, repeat, seq, terminated};
 use winnow::prelude::*;
@@ -9,7 +10,7 @@ use winnow::token::{literal, rest, take_until, take_while};
 
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
-use super::{Result, ToolCallDelta, ToolParserOutput};
+use super::{JsonStyle, Result, ToolCallDelta, ToolParserError, ToolParserOutput};
 use crate::tool::Tool;
 
 mod glm45_moe;
@@ -60,7 +61,7 @@ enum GlmEvent {
 
 /// Tool parser core for GLM XML-style tool calls.
 struct GlmXmlToolParser {
-    buffer: String,
+    buffer: DecodedText,
     mode: GlmMode,
     emitted_tool_count: usize,
     tool_parameters: ToolSchemas,
@@ -71,7 +72,7 @@ impl GlmXmlToolParser {
     /// Create a GLM XML tool parser with a function-name separator.
     fn new(tools: &[Tool], separator: Separator) -> Self {
         Self {
-            buffer: String::new(),
+            buffer: DecodedText::default(),
             mode: GlmMode::Text,
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
@@ -83,7 +84,7 @@ impl GlmXmlToolParser {
     fn apply_event(&mut self, event: GlmEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             GlmEvent::Text { len: consumed_len } => {
-                output.push_text(&self.buffer[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             GlmEvent::ToolCallStart => {
                 self.mode = GlmMode::ToolCall {
@@ -93,7 +94,9 @@ impl GlmXmlToolParser {
             GlmEvent::ToolCall { name, raw_params } => {
                 self.mode = GlmMode::AfterToolCall;
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
-                let arguments = serde_json::to_string(&arguments)
+                // The template renders JSON values with Python separators.
+                let arguments = JsonStyle::Spaced
+                    .to_string(&arguments)
                     .map_err(|error| parsing_failed!("failed to serialize arguments: {}", error))?;
 
                 output.push_call(ToolCallDelta {
@@ -108,20 +111,20 @@ impl GlmXmlToolParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = GlmMode::Text;
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer)
     }
 
-    fn parse_into(&mut self, chunk: &str, output: &mut ToolParserOutput) -> Result<()> {
-        self.buffer.push_str(chunk);
+    fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
+        self.buffer.append(chunk);
 
-        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
+        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer.text, |input| {
             parse_next_glm_event(input, &mut self.mode, self.separator)
         })? {
             self.apply_event(event, output)?;
-            self.buffer.drain(..consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -129,11 +132,11 @@ impl GlmXmlToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        if !self.buffer.is_empty() {
+        if !self.buffer.text.is_empty() {
             match self.mode {
-                GlmMode::Text => output.push_text(&self.buffer),
+                GlmMode::Text => output.push_text(self.buffer.take()),
                 GlmMode::ToolCall { .. } => {
-                    return Err(parsing_failed!("incomplete GLM MoE tool call"));
+                    return Err(ToolParserError::IncompleteToolCall { parser: "GLM MoE" });
                 }
                 GlmMode::AfterToolCall => {}
             }
@@ -275,8 +278,10 @@ mod tests {
     use thiserror_ext::AsReport;
 
     use super::{Glm45MoeToolParser, Glm47MoeToolParser};
-    use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
-    use crate::tool::{ToolParser, ToolParserTestExt as _};
+    use crate::tool::test_utils::{
+        collect_stream, skipped_special_token, split_by_chars, test_tokenizer, test_tools,
+    };
+    use crate::tool::{ToolParser, ToolParserContext, ToolParserOutput, ToolParserTestExt as _};
 
     fn glm45_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {
         let params = params
@@ -325,8 +330,16 @@ mod tests {
         let tools = test_tools();
         let text = glm45_tool_call("get_weather", &[("city", "  Paris \n"), ("days", " 2 ")]);
         for mut parser in [
-            Glm45MoeToolParser::create(&tools).unwrap(),
-            Glm47MoeToolParser::create(&tools).unwrap(),
+            Glm45MoeToolParser::create(ToolParserContext {
+                tools: &tools,
+                tokenizer: test_tokenizer(),
+            })
+            .unwrap(),
+            Glm47MoeToolParser::create(ToolParserContext {
+                tools: &tools,
+                tokenizer: test_tokenizer(),
+            })
+            .unwrap(),
         ] {
             let output = parser.parse_complete(&text).unwrap();
             assert_eq!(
@@ -341,8 +354,16 @@ mod tests {
         let tools = test_tools();
         let text = glm45_tool_call("get_weather", &[("city", "  Paris \n"), ("days", " 2 ")]);
         for mut parser in [
-            Glm45MoeToolParser::create(&tools).unwrap(),
-            Glm47MoeToolParser::create(&tools).unwrap(),
+            Glm45MoeToolParser::create(ToolParserContext {
+                tools: &tools,
+                tokenizer: test_tokenizer(),
+            })
+            .unwrap(),
+            Glm47MoeToolParser::create(ToolParserContext {
+                tools: &tools,
+                tokenizer: test_tokenizer(),
+            })
+            .unwrap(),
         ] {
             let output = collect_stream(&mut *parser, &split_by_chars(&text, 7));
             assert_eq!(
@@ -457,6 +478,22 @@ mod tests {
         let error = parser.finish().unwrap_err();
 
         assert!(error.as_report().to_string().contains("incomplete GLM MoE tool call"));
+    }
+
+    /// A token the decoder skips after the opener adds no text, so `finish`
+    /// treats the stream as it does a bare opener.
+    #[test]
+    fn glm45_finish_ignores_a_skipped_special_token_after_the_opener() {
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        parser.parse_chunk("<tool_call>").unwrap();
+        parser
+            .parse_into(skipped_special_token(), &mut ToolParserOutput::default())
+            .unwrap();
+        let output = parser.finish().unwrap();
+
+        assert_eq!(output.normal_text(), "");
+        assert!(output.calls().is_empty());
     }
 
     #[test]

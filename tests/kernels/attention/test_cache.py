@@ -2,13 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tests.kernels.utils import DEFAULT_OPCHECK_TEST_UTILS, opcheck
 from vllm import _custom_ops as ops
-from vllm.model_executor.layers.quantization.utils.quant_utils import scaled_dequantize
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
+    scaled_dequantize,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import nvfp4_split_data_scale, set_random_seed
 
@@ -164,6 +168,56 @@ def test_reshape_and_cache(
     else:
         torch.testing.assert_close(key_cache, cloned_key_cache)
         torch.testing.assert_close(value_cache, cloned_value_cache)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@torch.inference_mode()
+def test_rocm_attn_kv_cache_update_writes_all_heads() -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/62697.
+
+    32 KV heads x 256 in fp16 needs more than the 512 chunks of x elements per
+    token that the native reshape_and_cache kernel writes.
+    """
+    from vllm.v1.attention.backends.rocm_attn import RocmAttentionImpl
+    from vllm.v1.attention.ops.paged_attn import PagedAttention
+
+    set_random_seed(0)
+    num_tokens, num_kv_heads, head_size, block_size, num_blocks = 42, 32, 256, 16, 8
+    device, dtype = CUDA_DEVICES[0], torch.float16
+    key = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype, device=device)
+    value = torch.randn_like(key)
+    slot_mapping = torch.randperm(num_blocks * block_size, device=device)[:num_tokens]
+    kv_cache = torch.zeros(
+        2, num_blocks, block_size, num_kv_heads * head_size, dtype=dtype, device=device
+    )
+    scale = torch.tensor(1.0, device=device)
+    impl = RocmAttentionImpl(
+        num_heads=num_kv_heads,
+        head_size=head_size,
+        scale=head_size**-0.5,
+        num_kv_heads=num_kv_heads,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    impl.do_kv_cache_update(
+        SimpleNamespace(_k_scale=scale, _v_scale=scale),
+        key,
+        value,
+        kv_cache.transpose(0, 1),
+        slot_mapping,
+    )
+
+    key_cache, value_cache = PagedAttention.split_kv_cache(
+        kv_cache, num_kv_heads, head_size
+    )
+    block_idx, block_offset = slot_mapping // block_size, slot_mapping % block_size
+    torch.testing.assert_close(
+        key_cache[block_idx, :, :, block_offset].flatten(2), key, atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        value_cache[block_idx, :, :, block_offset], value, atol=0, rtol=0
+    )
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
@@ -508,6 +562,187 @@ def test_nvfp4_4over6_selects_lower_error_scale(
     assert four_over_six_mse < default_mse
 
 
+# MiMo-V2.6 Flash: K 192 / V 128, 4 KV heads, block sizes 16 and 64 in use.
+ASYM_HEAD_SIZE = 192
+ASYM_HEAD_SIZE_V = 128
+ASYM_NUM_KV_HEADS = 4
+ASYM_BLOCK_SIZES = [16, 64]
+ASYM_NUM_TOKENS = [6, 512]
+# "unified": one page holds K's head group then V's, addressed the way ROCm
+# AITER unified attention hands the kernel (transpose(1, 2).split(head_size)).
+# "grouped": the same page content laid out per token, which gives the other
+# (page-contiguous, head-strided) stride pattern. No in-tree backend produces it
+# today; it keeps both stride shapes covered for asymmetric head dims.
+ASYM_LAYOUTS = ["unified", "grouped"]
+
+
+def test_reshape_and_cache_flash_asymmetric_tiny_head() -> None:
+    """A single small head still fills the cache correctly."""
+    set_random_seed(0)
+    device = "cuda:0"
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_tokens, num_heads = 4, 1
+    head_size, v_head_size = 16, 8
+    block_size, num_blocks = 16, 2
+    content = head_size + v_head_size
+
+    packed = torch.zeros(
+        num_blocks, num_heads, block_size, content, dtype=torch.bfloat16
+    )
+    key_cache, value_cache = packed.transpose(1, 2).split(
+        [head_size, v_head_size], dim=-1
+    )
+    slot_mapping = torch.tensor([0, 5, 16, 31], dtype=torch.long)
+    key = torch.randn(num_tokens, num_heads, head_size, dtype=torch.bfloat16)
+    value = torch.randn(num_tokens, num_heads, v_head_size, dtype=torch.bfloat16)
+    k_scale = torch.tensor(1.0, dtype=torch.float32)
+    v_scale = torch.tensor(1.0, dtype=torch.float32)
+
+    ops.reshape_and_cache_flash(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        "auto",
+        k_scale,
+        v_scale,
+    )
+
+    expected_key = torch.zeros_like(key_cache)
+    expected_value = torch.zeros_like(value_cache)
+    for token, slot in enumerate(slot_mapping.tolist()):
+        block, offset = slot // block_size, slot % block_size
+        expected_key[block, offset] = key[token]
+        expected_value[block, offset] = value[token]
+    torch.testing.assert_close(key_cache, expected_key)
+    torch.testing.assert_close(value_cache, expected_value)
+
+
+@pytest.mark.parametrize("kv_cache_layout", ASYM_LAYOUTS)
+@pytest.mark.parametrize("kv_scale_type", KV_SCALE_TYPES)
+@pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
+@pytest.mark.parametrize("block_size", ASYM_BLOCK_SIZES)
+@pytest.mark.parametrize("num_tokens", ASYM_NUM_TOKENS)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_asymmetric_head_sizes(
+    kv_cache_layout: str,
+    kv_scale_type: str,
+    kv_cache_dtype: str,
+    block_size: int,
+    num_tokens: int,
+) -> None:
+    """V is written with its own head width and head stride.
+
+    Both layouts keep K and V in one layer buffer, so only per-head geometry
+    differs between the two sides.
+    """
+    set_random_seed(0)
+    device = "cuda:0"
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_heads = ASYM_NUM_KV_HEADS
+    num_blocks = num_tokens // block_size + 2
+    content = ASYM_HEAD_SIZE + ASYM_HEAD_SIZE_V
+    # A kernel that copies K's width into V runs past the page, so leave enough
+    # slack to turn that into a failed assertion instead of an out-of-bounds
+    # write that takes the whole test process down.
+    guard = num_heads * content
+    cache_dtype = torch.uint8 if kv_cache_dtype == "fp8" else torch.bfloat16
+    # The last slot is always written: a too-wide copy would run past the end.
+    num_slots = block_size * num_blocks
+    slot_mapping = torch.randperm(num_slots - 1, device=device)[: num_tokens - 1]
+    slot_mapping = torch.cat(
+        [slot_mapping, torch.tensor([num_slots - 1], device=device)]
+    ).to(torch.long)
+
+    key = torch.randn(
+        num_tokens, num_heads, ASYM_HEAD_SIZE, dtype=torch.bfloat16, device=device
+    )
+    value = torch.randn(
+        num_tokens, num_heads, ASYM_HEAD_SIZE_V, dtype=torch.bfloat16, device=device
+    )
+
+    # K and V are views of one packed layer buffer, as in vLLM.
+    content = ASYM_HEAD_SIZE + ASYM_HEAD_SIZE_V
+    if kv_cache_layout == "unified":
+        # [num_blocks, num_heads, block_size, content], split per side.
+        num_bytes = num_blocks * num_heads * block_size * content
+        buf = torch.zeros(num_bytes + guard, dtype=cache_dtype, device=device)
+        packed = buf[:num_bytes].view(num_blocks, num_heads, block_size, content)
+        key_cache, value_cache = packed.transpose(1, 2).split(
+            [ASYM_HEAD_SIZE, ASYM_HEAD_SIZE_V], dim=-1
+        )
+    else:
+        # [num_blocks, block_size, num_heads, content], K group then V group.
+        num_bytes = num_blocks * block_size * num_heads * content
+        buf = torch.zeros(num_bytes + guard, dtype=cache_dtype, device=device)
+        packed = buf[:num_bytes].view(num_blocks, block_size, num_heads, content)
+        key_cache, value_cache = packed.split(
+            [ASYM_HEAD_SIZE, ASYM_HEAD_SIZE_V], dim=-1
+        )
+
+    if kv_cache_dtype == "fp8":
+        # Compare in fp16 after dequantizing, as the symmetric case does.
+        expected_key = torch.zeros(key_cache.shape, dtype=torch.float16, device=device)
+        expected_value = torch.zeros(
+            value_cache.shape, dtype=torch.float16, device=device
+        )
+    else:
+        expected_key = torch.zeros_like(key_cache)
+        expected_value = torch.zeros_like(value_cache)
+    for token, slot in enumerate(slot_mapping.tolist()):
+        block, offset = slot // block_size, slot % block_size
+        expected_key[block, offset] = key[token]
+        expected_value[block, offset] = value[token]
+
+    scale_shape = (1,) if kv_scale_type == "tensor" else (num_heads,)
+    k_scale = torch.ones(scale_shape, dtype=torch.float32, device=device)
+    v_scale = torch.ones(scale_shape, dtype=torch.float32, device=device)
+
+    ops.reshape_and_cache_flash(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    torch.accelerator.synchronize()
+
+    if kv_cache_dtype == "fp8":
+
+        def _dequant(cache, scale):
+            # gfx94x stores fp8 as e4m3fnuz; reinterpret with the platform dtype
+            # so the bytes are decoded the way the kernel wrote them.
+            values = cache.view(current_platform.fp8_dtype()).to(torch.float16)
+            scale = scale.to(torch.float16)
+            if scale.numel() == 1:
+                return values * scale
+            # per-attn-head scales broadcast over the head dimension
+            return values * scale.view(1, 1, -1, 1)
+
+        result_key = _dequant(key_cache, k_scale)
+        result_value = _dequant(value_cache, v_scale)
+        torch.testing.assert_close(result_key, expected_key, atol=0.001, rtol=0.1)
+        torch.testing.assert_close(result_value, expected_value, atol=0.001, rtol=0.1)
+    else:
+        torch.testing.assert_close(key_cache, expected_key)
+        torch.testing.assert_close(value_cache, expected_value)
+        # Untouched slots stay zero, and nothing is written behind the cache.
+        assert torch.count_nonzero(key_cache) == num_tokens * num_heads * ASYM_HEAD_SIZE
+        assert (
+            torch.count_nonzero(value_cache)
+            == num_tokens * num_heads * ASYM_HEAD_SIZE_V
+        )
+    assert torch.count_nonzero(buf[num_bytes:]) == 0
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
 @pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
@@ -543,6 +778,78 @@ def test_reshape_and_cache_flash_unaligned_rows(
         kv_scale_type="tensor",
         implementation=implementation,
     )
+
+
+@pytest.mark.parametrize("num_heads,head_size", [(1, 8), (3, 7), (3, 16), (20, 8)])
+@pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
+@pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
+@pytest.mark.parametrize("kv_scale_type", KV_SCALE_TYPES)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_small_heads(
+    kv_cache_factory_flashinfer,
+    num_heads: int,
+    head_size: int,
+    kv_cache_dtype: str,
+    kv_cache_layout: str,
+    kv_scale_type: str,
+) -> None:
+    """Rows smaller than a warp, or not a whole number of warps, are written
+    completely, also with a block size that is not a power of two."""
+    test_reshape_and_cache_flash(
+        kv_cache_factory_flashinfer,
+        num_tokens=42,
+        num_heads=num_heads,
+        head_size=head_size,
+        block_size=12,
+        num_blocks=16,
+        dtype=torch.bfloat16,
+        seed=0,
+        device=CUDA_DEVICES[0],
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_layout=kv_cache_layout,
+        kv_scale_type=kv_scale_type,
+        implementation="cuda",
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("head_size", [128, 46])
+@torch.inference_mode()
+def test_reshape_and_cache_flash_fp8_codes(dtype: torch.dtype, head_size: int) -> None:
+    """Per-head scaled fp8 codes match x / scale to one code, padded (-1) and
+    unlisted slots stay untouched, and an empty batch is a no-op."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    num_heads, block_size, num_blocks = 4, 16, 2
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
+    slots = torch.tensor([0, 5, -1, 16, 31], device=device)
+    shape = (len(slots), num_heads, head_size)
+    key, value = (torch.randn(shape, dtype=dtype, device=device) for _ in range(2))
+    key[0] = value[0] = 0
+    k_scale = torch.tensor([0.0, 0.013, 0.7, 3.0], device=device)
+    v_scale = k_scale.flip(0)
+    key[:, 0] = value[:, 3] = 0  # a zero scale only comes with all-zero data
+    caches = torch.full(
+        (2, num_blocks, block_size, num_heads, head_size),
+        0x5A,
+        dtype=torch.uint8,
+        device=device,
+    )
+    expected = caches.clone()
+
+    ops.reshape_and_cache_flash(
+        key[:0], value[:0], *caches, slots[:0], "fp8", k_scale, v_scale
+    )
+    assert torch.equal(caches, expected)
+
+    ops.reshape_and_cache_flash(key, value, *caches, slots, "fp8", k_scale, v_scale)
+    written = slots[slots >= 0]
+    for out, x, scale in zip(expected, (key, value), (k_scale, v_scale)):
+        ref = (x.float() / scale[:, None]).nan_to_num(0).clamp(-fp8_max, fp8_max)
+        out.flatten(0, 1)[written] = ref[slots >= 0].to(fp8_dtype).view(torch.uint8)
+    # Codes of equal sign are ordered by magnitude, so neighbors differ by 1.
+    assert (caches.short() - expected.short()).abs().max() <= 1
 
 
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)
@@ -912,8 +1219,6 @@ def test_concat_and_cache_ds_mla(
     seed: int,
     device: str,
 ) -> None:
-    if current_platform.is_rocm():
-        pytest.skip("concat_and_cache_mla doesn't support fp8_ds_mla on ROCm")
     if dtype.itemsize != 2:
         pytest.skip("ds_mla only supports 16-bit input")
     if kv_lora_rank != 512:
@@ -943,6 +1248,7 @@ def test_concat_and_cache_ds_mla(
 
     ref_cache = torch.zeros_like(kv_cache, dtype=kv_cache.dtype)
     tile_data = torch.zeros(128, dtype=dtype, device=device)
+    _, fp8_max = get_fp8_min_max()
 
     for i in range(num_tokens):
         slot = slot_mapping[i].item()
@@ -966,7 +1272,7 @@ def test_concat_and_cache_ds_mla(
             manual_max = abs(tile_data_float[0])
             for j in range(1, 128):
                 manual_max = max(manual_max, abs(tile_data_float[j]))
-            raw_scale = torch.clamp(manual_max / 448.0, min=1e-4)
+            raw_scale = torch.clamp(manual_max / fp8_max, min=1e-4)
             tile_scale = torch.exp2(torch.ceil(torch.log2(raw_scale)))
 
             ref_cache_32bit[kv_lora_rank // 4 + tile_idx] = tile_scale
@@ -1014,12 +1320,16 @@ def test_concat_and_cache_ds_mla(
 
 @pytest.mark.parametrize("device", CUDA_DEVICES)
 @pytest.mark.parametrize("block_size", [64, 256])
+@pytest.mark.parametrize(
+    "entry_size,row_padding,page_padding",
+    [(528, 0, 0), (656, 0, 0), (528, 128, 1), (656, 16, 1)],
+)
 @torch.inference_mode()
-def test_concat_and_cache_ds_mla_nope(device: str, block_size: int) -> None:
-    """NoPE matches zero RoPE, clears valid tails, and preserves unused slots."""
+def test_concat_and_cache_ds_mla_nope(
+    device: str, block_size: int, entry_size: int, row_padding: int, page_padding: int
+) -> None:
+    """NoPE matches zero RoPE and preserves unused slots and stride padding."""
     dtype = torch.bfloat16
-    if current_platform.is_rocm():
-        pytest.skip("concat_and_cache_mla doesn't support fp8_ds_mla on ROCm")
     num_tokens, num_blocks = 3, 2
     set_random_seed(0)
     torch.set_default_device(device)
@@ -1032,28 +1342,51 @@ def test_concat_and_cache_ds_mla_nope(device: str, block_size: int) -> None:
     k_pe = torch.empty(num_tokens, 0, dtype=dtype, device=device)
     zero_k_pe = torch.zeros(num_tokens, 64, dtype=dtype, device=device)
     scale = torch.tensor(1.0, dtype=torch.float32, device=device)
-    kv_cache = torch.full(
+    storage = torch.full(
+        (num_blocks, block_size + page_padding, entry_size + row_padding),
+        0xFF,
+        dtype=torch.uint8,
+        device=device,
+    )
+    kv_cache = storage[:, :block_size, :entry_size]
+    ref_cache = torch.full(
         (num_blocks, block_size, 656), 0xFF, dtype=torch.uint8, device=device
     )
-    ref_cache = kv_cache.clone()
 
     opcheck(
         torch.ops._C_cache_ops.concat_and_cache_mla,
         (kv_c, k_pe, kv_cache, slot_mapping, "fp8_ds_mla", scale),
         test_utils=DEFAULT_OPCHECK_TEST_UTILS,
     )
-    kv_cache.fill_(0xFF)
+    storage.fill_(0xFF)
     ops.concat_and_cache_mla(kv_c, k_pe, kv_cache, slot_mapping, "fp8_ds_mla", scale)
     ops.concat_and_cache_mla(
         kv_c, zero_k_pe, ref_cache, slot_mapping, "fp8_ds_mla", scale
     )
 
-    torch.testing.assert_close(kv_cache, ref_cache, atol=0, rtol=0)
-    rows = kv_cache.view(num_blocks * block_size, 656)
-    assert (rows[slot_mapping[:2], 528:] == 0).all()
+    torch.testing.assert_close(kv_cache, ref_cache[..., :entry_size], atol=0, rtol=0)
+    rows = kv_cache.reshape(num_blocks * block_size, entry_size)
+    if entry_size == 656:
+        assert (rows[slot_mapping[:2], 528:] == 0).all()
     untouched = torch.ones(num_blocks * block_size, dtype=torch.bool, device=device)
     untouched[slot_mapping[:2]] = False
     assert (rows[untouched] == 0xFF).all()
+    assert (storage[..., entry_size:] == 0xFF).all()
+    assert (storage[:, block_size:] == 0xFF).all()
+
+    if entry_size == 528:
+        with pytest.raises(RuntimeError, match="528-byte rows with pe_dim == 0"):
+            ops.concat_and_cache_mla(
+                kv_c, zero_k_pe, kv_cache, slot_mapping, "fp8_ds_mla", scale
+            )
+        with pytest.raises(RuntimeError, match="at least 656 bytes"):
+            ops.cp_gather_and_upconvert_fp8_kv_cache(
+                kv_cache,
+                torch.empty(1, 576, dtype=dtype, device=device),
+                torch.zeros(1, 1, dtype=torch.int32, device=device),
+                torch.zeros(1, dtype=torch.int32, device=device),
+                1,
+            )
 
 
 # Bytes per token for the nvfp4_ds_mla cache layout (see flashmla_sparse.py).
@@ -1106,6 +1439,7 @@ def _nvfp4_sf_element_order(wire_sf_bytes: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("num_blocks", NUM_BLOCKS_MLA)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("kv_cache_dtype", ["nvfp4_ds_mla", "nvfp4"])
 @torch.inference_mode()
 def test_concat_and_cache_nvfp4_ds_mla(
     kv_lora_rank: int,
@@ -1115,6 +1449,7 @@ def test_concat_and_cache_nvfp4_ds_mla(
     num_blocks: int,
     seed: int,
     device: str,
+    kv_cache_dtype: str,
 ) -> None:
     if current_platform.is_rocm():
         pytest.skip("concat_and_cache_mla doesn't support NVFP4 DS-MLA on ROCm")
@@ -1128,7 +1463,6 @@ def test_concat_and_cache_nvfp4_ds_mla(
     torch.set_default_device(device)
     torch.accelerator.set_device_index(device)
 
-    kv_cache_dtype = "nvfp4_ds_mla"
     entry_size = NVFP4_DS_MLA_ENTRY_SIZE
 
     total_slots = num_blocks * block_size
@@ -1138,7 +1472,9 @@ def test_concat_and_cache_nvfp4_ds_mla(
     kv_c = torch.randn(num_tokens, kv_lora_rank, dtype=dtype, device=device)
     k_pe = torch.randn(num_tokens, qk_rope_head_dim, dtype=dtype, device=device)
 
-    scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+    # nvfp4 stores x / k_scale; nvfp4_ds_mla ignores the scale.
+    scale = torch.tensor(0.25, dtype=torch.float32, device=device)
+    k_scale = 0.25 if kv_cache_dtype == "nvfp4" else 1.0
     kv_cache = _create_mla_cache(
         num_blocks,
         block_size,
@@ -1158,9 +1494,9 @@ def test_concat_and_cache_nvfp4_ds_mla(
 
     # Byte layout of a single cache entry:
     #   [0, 256)             512 e2m1 NoPE values packed 2/byte
-    #   [256, 320)           64 unscaled e4m3 RoPE values
-    #   [nope_sf_off, 352)   32 e4m3 NoPE SFs (one per 16 elements), stored
-    #                        permuted (see _nvfp4_sf_element_order)
+    #   [256, 320)           64 e4m3 RoPE values
+    #   [nope_sf_off, 352)   32 e4m3 NoPE SFs (one per 16 elements), permuted
+    #                        for nvfp4_ds_mla (see _nvfp4_sf_element_order)
     nope_bytes = kv_lora_rank // 2
     rope_bytes = qk_rope_head_dim
     nope_sf_off = nope_bytes + rope_bytes
@@ -1173,16 +1509,16 @@ def test_concat_and_cache_nvfp4_ds_mla(
         block_offset = slot % block_size
         entry = kv_cache[block_idx, block_offset]
 
-        kv_c_ref = kv_c[i].to(torch.float32)
-        k_pe_ref = k_pe[i].to(torch.float32)
+        kv_c_ref = kv_c[i].to(torch.float32) / k_scale
+        k_pe_ref = k_pe[i].to(torch.float32) / k_scale
 
         # Scale-factor bytes must match e4m3(max(amax_per_16 / divisor, 2^-9))
         # computed in python, allowing a 1-ulp e4m3 difference (all SFs are
         # positive, so e4m3 bit patterns are monotonic and adjacent codes
         # differ by 1).
-        nope_sf_bytes = _nvfp4_sf_element_order(
-            entry[nope_sf_off : nope_sf_off + num_nope_sf]
-        )
+        nope_sf_bytes = entry[nope_sf_off : nope_sf_off + num_nope_sf]
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            nope_sf_bytes = _nvfp4_sf_element_order(nope_sf_bytes)
         ref_nope_sf_bytes = _ref_nvfp4_sf_bytes(kv_c_ref, 6.0)
         assert (
             (nope_sf_bytes.to(torch.int16) - ref_nope_sf_bytes.to(torch.int16)).abs()
@@ -1199,7 +1535,7 @@ def test_concat_and_cache_nvfp4_ds_mla(
         # either encode convention (quantized or unquantized SF).
         assert ((nope_vals - kv_c_ref).abs() <= 1.5 * nope_sf_per_elem).all()
 
-        # Plain unscaled e4m3: ~2^-4 relative rounding, with a small absolute
+        # Plain e4m3: ~2^-4 relative rounding, with a small absolute
         # floor for values in the subnormal range.
         rope_payload = entry[nope_bytes:nope_sf_off]
         rope_vals = rope_payload.view(torch.float8_e4m3fn).to(torch.float32)
@@ -1452,6 +1788,76 @@ def test_gather_and_maybe_dequant_cache_mla_with_seq_starts(
         seq_starts,
     )
     torch.testing.assert_close(dst, expected)
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["nvfp4_ds_mla", "nvfp4"])
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="nvfp4_ds_mla requires SM100",
+)
+@torch.inference_mode()
+def test_cp_gather_and_upconvert_nvfp4_kv_cache_with_seq_starts(
+    kv_cache_dtype: str,
+) -> None:
+    block_size, num_blocks = 16, 32
+    cache = torch.randint(
+        0, 256, (num_blocks, block_size, NVFP4_DS_MLA_ENTRY_SIZE), dtype=torch.uint8
+    ).cuda()
+    # nvfp4 multiplies every value by k_scale; nvfp4_ds_mla ignores the scale.
+    scale = torch.tensor([0.25], dtype=torch.float32).cuda()
+    k_scale = 0.25 if kv_cache_dtype == "nvfp4" else 1.0
+    # Gathering every slot in order gives the per-slot reference values.
+    ref = torch.empty(num_blocks * block_size, 576, dtype=torch.bfloat16).cuda()
+    ops.cp_gather_and_upconvert_nvfp4_kv_cache(
+        cache,
+        ref,
+        torch.arange(num_blocks, dtype=torch.int32).cuda()[None],
+        torch.zeros(1, dtype=torch.int32).cuda(),
+        1,
+        kv_cache_dtype=kv_cache_dtype,
+        scale=scale,
+    )
+    # Each slot is (e2m1 * block scale | e4m3) * k_scale, rounded once to bf16.
+    nope, rope, sf = cache.view(-1, NVFP4_DS_MLA_ENTRY_SIZE).split([256, 64, 32], -1)
+    if kv_cache_dtype == "nvfp4_ds_mla":
+        sf = _nvfp4_sf_element_order(sf)
+    sf = sf.view(torch.float8_e4m3fn).float()
+    nope_vals = _unpack_e2m1(nope).view(-1, 32, 16) * sf[..., None]
+    rope_vals = rope.view(torch.float8_e4m3fn).float()
+    expected = torch.cat([nope_vals.flatten(1), rope_vals], -1) * k_scale
+    torch.testing.assert_close(
+        ref, expected.to(torch.bfloat16), atol=0, rtol=0, equal_nan=True
+    )
+
+    seq_starts = torch.tensor([3, 32, 0], dtype=torch.int32)
+    seq_lens = torch.tensor([20, 10, 16], dtype=torch.int32)
+    block_table = torch.stack(
+        [torch.randperm(num_blocks, dtype=torch.int32) for _ in seq_lens]
+    )
+    slots = []
+    for bt, start, n in zip(block_table, seq_starts.tolist(), seq_lens.tolist()):
+        pos = torch.arange(start, start + n)
+        slots.append(bt[pos // block_size] * block_size + pos % block_size)
+    dst = torch.empty(int(seq_lens.sum()), 576, dtype=torch.bfloat16).cuda()
+    args = (
+        cache,
+        dst,
+        block_table.cuda(),
+        (seq_lens.cumsum(0) - seq_lens).int().cuda(),
+        len(seq_lens),
+        seq_starts.cuda(),
+        kv_cache_dtype,
+        scale,
+    )
+    opcheck(
+        torch.ops._C_cache_ops.cp_gather_and_upconvert_nvfp4_kv_cache,
+        args,
+        test_utils=DEFAULT_OPCHECK_TEST_UTILS,
+    )
+    ops.cp_gather_and_upconvert_nvfp4_kv_cache(*args)
+    torch.testing.assert_close(
+        dst, ref[torch.cat(slots).cuda()], atol=0, rtol=0, equal_nan=True
+    )
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])

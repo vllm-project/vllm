@@ -7,6 +7,8 @@ to inference workers.
 from vllm.distributed.weight_transfer.base import (
     ModuleSource,
     ParamMeta,
+    Replicate,
+    Shard,
     TrainerWeightTransferEngine,
     VLLMWeightSyncClient,
     WeightSource,
@@ -14,12 +16,14 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.clients import (
     HTTPVLLMWeightSyncClient,
+    LLMWeightSyncClient,
     RayVLLMWeightSyncClient,
 )
 from vllm.distributed.weight_transfer.factory import (
     WeightTransferEngineFactory,
     WeightTransferTrainerFactory,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 
 __all__ = [
     "WeightTransferEngine",
@@ -28,8 +32,12 @@ __all__ = [
     "WeightTransferTrainerFactory",
     "VLLMWeightSyncClient",
     "HTTPVLLMWeightSyncClient",
+    "LLMWeightSyncClient",
     "RayVLLMWeightSyncClient",
     "ParamMeta",
+    "Replicate",
+    "Shard",
     "WeightSource",
     "ModuleSource",
+    "WeightUpdateState",
 ]

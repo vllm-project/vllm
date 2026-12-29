@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness + large-token-count launch tests for fused_q_kv_rmsnorm.
 
-Before the grid-dim fix the kernel used grid ``(2, num_tokens)``, which hit
-CUDA's 65535 grid-y cap for ``num_tokens >= 65536`` and failed with
-``Triton Error [CUDA]: invalid argument`` at every large chunked-prefill
+Before the grid-dim fix the kernel used grid `(2, num_tokens)`, which hit
+CUDA's 65535 grid-y cap for `num_tokens >= 65536` and failed with
+`Triton Error [CUDA]: invalid argument` at every large chunked-prefill
 profile run. These tests pin the new grid layout.
 """
 
@@ -19,9 +19,11 @@ from vllm.models.common.ops.fused_qk_rmsnorm import (
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="fused_q_kv_rmsnorm requires a CUDA/ROCm device",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="fused_q_kv_rmsnorm requires a CUDA/ROCm/XPU device",
 )
+
+DEVICE = current_platform.device_type
 
 
 def _ref_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -35,7 +37,7 @@ def _ref_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_q_kv_rmsnorm_correctness(num_tokens: int, dtype: torch.dtype):
     torch.manual_seed(0)
-    device = "cuda"
+    device = DEVICE
     q_size, kv_size = 192, 576
     qr = torch.randn(num_tokens, q_size, dtype=dtype, device=device)
     kv = torch.randn(num_tokens, kv_size, dtype=dtype, device=device)
@@ -63,7 +65,7 @@ def test_fused_q_kv_rmsnorm_outputs_are_packed(num_tokens: int):
     qr_out with row stride q_size + kv_size. Downstream dispatchers that
     require packed row-major inputs then reject the tensor and silently fall
     back to a slower GEMM path on every decode step."""
-    device = "cuda"
+    device = DEVICE
     dtype = torch.bfloat16
     q_size, kv_size = 192, 576
     fused = torch.randn(num_tokens, q_size + kv_size, dtype=dtype, device=device)
@@ -89,7 +91,7 @@ def test_fused_q_kv_rmsnorm_launches_past_grid_y_cap(num_tokens: int):
     """Regression guard: grid used to be (2, num_tokens), hitting CUDA's
     65535 grid-y cap at num_tokens >= 65536. The new grid (num_tokens, 2)
     lifts that bound to 2**31-1."""
-    device = "cuda"
+    device = DEVICE
     dtype = torch.bfloat16
     q_size, kv_size = 192, 576
     qr = torch.randn(num_tokens, q_size, dtype=dtype, device=device)
@@ -131,12 +133,12 @@ def test_fused_q_kv_rmsnorm_quant_matches_separate(num_tokens, q_size, dtype):
 
     torch.manual_seed(0)
     kv_size = 512
-    x = torch.randn(num_tokens, q_size + kv_size, device="cuda", dtype=dtype)
+    x = torch.randn(num_tokens, q_size + kv_size, device=DEVICE, dtype=dtype)
     x[:1] = 0
     x[1:2] *= 1e-30
     qr, kv = x.split([q_size, kv_size], -1)
-    qw = torch.randn(q_size, device="cuda", dtype=x.dtype)
-    kvw = torch.randn(kv_size, device="cuda", dtype=x.dtype)
+    qw = torch.randn(q_size, device=DEVICE, dtype=x.dtype)
+    kvw = torch.randn(kv_size, device=DEVICE, dtype=x.dtype)
     eps = 1e-20
     result = fused_q_kv_rmsnorm_quant(qr, kv, qw, kvw, eps)
     assert result[0].orig_dtype == dtype
@@ -159,6 +161,81 @@ def test_fused_q_kv_rmsnorm_quant_matches_separate(num_tokens, q_size, dtype):
         )
         torch.testing.assert_close(result[0].scale, scale_ref, rtol=0, atol=0)
         torch.testing.assert_close(result[1], kv_ref, rtol=0, atol=0)
+
+
+def tie_rope_table(q: torch.Tensor, positions: torch.Tensor, scale_inv: float):
+    """A [max_pos, 64] cos || sin table (no rotation) whose rows at
+    `positions` put head 0's rotated RoPE pairs within an FP32 ulp or two of
+    an E4M3 rounding tie (after `scale_inv`): the even dim of even pairs, the
+    odd dim of odd ones. There the CUDA kernel's FMA contraction of
+    `even * cos - odd * sin` and `even * sin + odd * cos` decides the FP8
+    byte, which random tables almost never expose."""
+    g = torch.Generator(device=DEVICE).manual_seed(q.shape[0])
+    table = torch.rand((1 << 16, 64), device=DEVICE, generator=g) * 2 - 1
+    even = q[:, 0, 448::2].double()
+    odd = q[:, 0, 449::2].double()
+    sin = table[positions, 32:].double()
+    # Midpoints of adjacent E4M3 values in [2, 4), 1/4 apart, either sign.
+    steps = torch.randint(0, 8, even.shape, device=DEVICE, generator=g)
+    signs = torch.randint(0, 2, even.shape, device=DEVICE, generator=g) * 2 - 1
+    tie = signs * (2.125 + steps.double() / 4) / scale_inv
+    tune_odd = torch.arange(32, device=DEVICE) % 2 == 1
+    cos = torch.where(tune_odd, (tie - even * sin) / odd, (tie + odd * sin) / even)
+    table[positions, :32] = cos.float()
+    return table
+
+
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(100), reason="MXFP8 needs Blackwell"
+)
+@pytest.mark.parametrize("tokens", [1, 48])
+@pytest.mark.parametrize("kv_scale", [1.0, 2.5])
+def test_norm_kv_insert_matches_the_kv_insert_bitwise(
+    tokens: int, kv_scale: float
+) -> None:
+    """The Q/KV norm's cache write is `fused_deepseek_v4_kv_rope_insert` of
+    the norm's KV, byte for byte, and leaves the norm's outputs as they were:
+    on RoPE values at E4M3 rounding ties (`tie_rope_table`), saturated
+    values, a -1 slot and tokens past the slots, as under graph padding."""
+    from vllm.models.deepseek_v41.common.ops.query_quant import (
+        KVCacheInsert,
+        fused_q_kv_rmsnorm_quant,
+    )
+
+    g = torch.Generator(device=DEVICE).manual_seed(tokens * 13 + int(kv_scale))
+    qr_kv = (torch.randn((tokens, 1792), device=DEVICE, generator=g) * 3).bfloat16()
+    qr_kv[:, -64:] = qr_kv[:, -64:].abs().clamp(min=0.5)
+    qr, kv = qr_kv.split([1280, 512], dim=-1)
+    q_weight = (torch.rand(1280, device=DEVICE, generator=g) + 0.5).bfloat16()
+    kv_weight = (torch.rand(512, device=DEVICE, generator=g) + 0.5).bfloat16()
+    kv_weight[:4] = 3000.0
+    stock_q, stock_kv = fused_q_kv_rmsnorm_quant(
+        qr, kv, q_weight, kv_weight, 1e-6, early_trigger=True
+    )
+    positions = torch.randperm(1 << 16, device=DEVICE, generator=g)[:tokens]
+    slots = torch.randperm(4 * 16, device=DEVICE, generator=g)[: max(tokens - 2, 1)]
+    slots[1:2] = -1
+    table = tie_rope_table(stock_kv.unsqueeze(1), positions, 1 / kv_scale)
+    scale = torch.tensor([kv_scale], dtype=torch.float32, device=DEVICE)
+    stock_cache = torch.zeros((4, 16, 512), dtype=torch.float8_e4m3fn, device=DEVICE)
+    norm_cache = torch.zeros_like(stock_cache)
+    torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+        stock_kv, stock_cache, slots, positions, table, 16, scale, False
+    )
+    q, norm_kv = fused_q_kv_rmsnorm_quant(
+        qr,
+        kv,
+        q_weight,
+        kv_weight,
+        1e-6,
+        early_trigger=True,
+        kv_insert=KVCacheInsert(norm_cache, slots, positions, table, 16, scale),
+    )
+    torch.accelerator.synchronize()
+    assert torch.equal(norm_cache.view(torch.uint8), stock_cache.view(torch.uint8))
+    assert torch.equal(q.data.view(torch.uint8), stock_q.data.view(torch.uint8))
+    assert torch.equal(q.scale, stock_q.scale)
+    assert torch.equal(norm_kv.view(torch.int16), stock_kv.view(torch.int16))
 
 
 @pytest.mark.skipif(
@@ -233,7 +310,7 @@ def test_shared_query_quant_preserves_projection(
         torch.nn.Module.__init__(linear)
         linear.bias = (
             torch.nn.Parameter(
-                torch.randn(output_size, device="cuda", dtype=torch.bfloat16)
+                torch.randn(output_size, device=DEVICE, dtype=torch.bfloat16)
             )
             if bias
             else None
@@ -241,8 +318,10 @@ def test_shared_query_quant_preserves_projection(
         linear.skip_bias_add = False
         linear.return_bias = projection == "indexer"
         linear.gather_output = False
+        linear.params_dtype = torch.bfloat16
+        linear.output_size_per_partition = output_size
         w, ws = mxfp8_e4m3_quantize(
-            torch.randn(output_size, 1280, device="cuda", dtype=torch.bfloat16)
+            torch.randn(output_size, 1280, device=DEVICE, dtype=torch.bfloat16)
         )
         linear.weight = torch.nn.Parameter(w, requires_grad=False)
         linear.weight_scale = torch.nn.Parameter(ws, requires_grad=False)
@@ -264,10 +343,10 @@ def test_shared_query_quant_preserves_projection(
         kernel.process_weights_after_loading(linear)
         expose_input_quant_key(linear, kernel)
         assert can_fuse_query_quant([linear, linear])
-        x = torch.randn(num_tokens, 1792, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(num_tokens, 1792, device=DEVICE, dtype=torch.bfloat16)
         qr, kv = x.split([1280, 512], -1)
-        qw = torch.randn(1280, device="cuda", dtype=x.dtype)
-        kvw = torch.randn(512, device="cuda", dtype=x.dtype)
+        qw = torch.randn(1280, device=DEVICE, dtype=x.dtype)
+        kvw = torch.randn(512, device=DEVICE, dtype=x.dtype)
         qr_ref, _ = fused_q_kv_rmsnorm(qr, kv, qw, kvw, 1e-20)
         q, _ = fused_q_kv_rmsnorm_quant(qr, kv, qw, kvw, 1e-20)
         owner = cast(Any, SimpleNamespace(wq_b=linear))

@@ -14,8 +14,8 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.platforms import current_platform
 
-if not current_platform.is_cuda():
-    pytest.skip("Qwen4Exp SP requires CUDA", allow_module_level=True)
+if not current_platform.is_cuda_alike():
+    pytest.skip("Qwen4Exp SP requires CUDA or ROCm", allow_module_level=True)
 
 from tests.utils import multi_gpu_test
 from vllm.config import (
@@ -38,13 +38,20 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
-from vllm.models.qwen4_exp.nvidia import model as qwen4_model
-from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpDecoderLayer
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 from .test_ple import _ConvBatchCase, _make_conv_metadata
+
+if current_platform.is_rocm():
+    from vllm.models.qwen4_exp.amd import model as qwen4_model
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpDecoderLayer
+else:
+    from vllm.models.qwen4_exp.nvidia import (  # type: ignore[no-redef]
+        model as qwen4_model,
+    )
+    from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpDecoderLayer
 
 
 class _TPAttentionProjection(nn.Module):
@@ -168,7 +175,8 @@ def _check_decoder_ple(rank: int) -> None:
                 set_current_vllm_config(config),
                 set_forward_context({layer.ple.prefix: metadata}, config),
             ):
-                layer.ple.start_prefetch(ids, qsl, context)
+                if hasattr(layer.ple, "start_prefetch"):
+                    layer.ple.start_prefetch(ids, qsl, context)
                 output = layer(
                     *inputs,
                     positions,
@@ -177,7 +185,10 @@ def _check_decoder_ple(rank: int) -> None:
                     ngram_context=context,
                 )
                 if config.parallel_config.enable_hc_sp:
-                    output = tuple(sp_all_gather(x)[:num_tokens] for x in output)
+                    # ROCm all-gather requires contiguous inputs.
+                    output = tuple(
+                        sp_all_gather(x.contiguous())[:num_tokens] for x in output
+                    )
                 # A later MoE call may reuse workspace-backed output storage.
                 outputs.append(tuple(x.clone() for x in output))
         torch.testing.assert_close(outputs[1], outputs[0], atol=0.002, rtol=0.02)
@@ -211,6 +222,7 @@ def _check_moe_sp(rank: int, config: VllmConfig) -> None:
         full_hidden, moe_input, injection = layer.mlp_hyper_connection.combine_and_mix(
             full_hidden, attn_output, injection
         )
+        assert injection is not None
         expected = tuple(
             x.clone() for x in (full_hidden, layer.mlp(moe_input), injection)
         )
@@ -223,7 +235,7 @@ def _check_moe_sp(rank: int, config: VllmConfig) -> None:
             query_start_loc=None,
             ngram_context=None,
         )
-        actual = tuple(sp_all_gather(x)[:num_tokens] for x in output)
+        actual = tuple(sp_all_gather(x.contiguous())[:num_tokens] for x in output)
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.02)
 
 

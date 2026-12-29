@@ -2,17 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import threading
 from contextlib import nullcontext
 from multiprocessing import connection
+from multiprocessing.process import BaseProcess
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 import torch
 import zmq
 
 import vllm.platforms as platforms
+from vllm.config import ParallelConfig, WatchdogConfig
+from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
+from vllm.v1.engine import EngineCoreReadyResponse
+from vllm.v1.engine import coordinator as coordinator_module
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine import utils as engine_utils
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
@@ -20,12 +28,37 @@ from vllm.v1.engine.utils import (
     CoreEngine,
     CoreEngineLaunch,
     CoreEngineProcManager,
+    CoreEngineState,
     EngineZmqAddresses,
     wait_for_engine_startup,
 )
 from vllm.v1.executor import UniProcExecutor, multiproc_executor
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
+    """The configured timeout bounds the wait, and expiry stops the child."""
+    context = MagicMock()
+    context.Pipe.return_value = (MagicMock(), MagicMock())
+    monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
+    # Nothing becomes ready, which is how an expired wait looks.
+    wait = MagicMock(return_value=[])
+    monkeypatch.setattr(connection, "wait", wait)
+    shutdown = MagicMock()
+    monkeypatch.setattr(coordinator_module, "shutdown", shutdown)
+    parallel_config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_coordinator_startup_timeout_seconds=300,
+    )
+
+    coordinator = coordinator_module.DPCoordinator(parallel_config)
+    with pytest.raises(RuntimeError, match="timeout=300 seconds"):
+        coordinator.wait_for_startup()
+
+    assert wait.call_args.kwargs["timeout"] == 300
+    shutdown.assert_called_once_with([context.Process.return_value])
 
 
 @pytest.mark.parametrize(
@@ -71,7 +104,10 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
         monkeypatch.setenv("OMP_NUM_THREADS", user_threads)
     monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 12)
     platform = SimpleNamespace(
-        is_cpu=lambda: False, is_cuda_alike=lambda: True, is_xpu=lambda: False
+        is_cpu=lambda: False,
+        is_cuda_alike=lambda: True,
+        is_rocm=lambda: False,
+        is_xpu=lambda: False,
     )
     monkeypatch.setattr(engine_utils, "current_platform", platform)
     threads = SimpleNamespace(count=initial_threads)
@@ -134,7 +170,7 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
             local_client=True,
             handshake_address="unused",
             executor_class=executor_class,
-            log_stats=False,
+            collect_stats=False,
         )
         manager._finalizer.detach()
     assert start_states == [expected] * (1 if fail_start else local_engine_count)
@@ -147,26 +183,42 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
 
 
 @pytest.mark.parametrize(
-    ("is_rocm", "request_timeout", "manager_timeout", "process_timeout"),
+    (
+        "is_rocm",
+        "worker_timeout",
+        "request_timeout",
+        "manager_timeout",
+        "process_timeout",
+    ),
     [
-        (True, 0, 0, 15.0),
-        (True, 0, 7, 7),
-        (True, 0, None, None),
-        (False, 0, 0, 0),
-        (True, 7, 0, 0),
+        (True, None, 0, 0, 15.0),
+        (True, None, 0, 7, 7),
+        (True, None, 0, None, 15.0),
+        (False, None, 0, None, None),
+        (True, None, 7, None, None),
+        (False, None, 0, 0, 0),
+        (True, None, 7, 0, 0),
+        (False, "30", 0, 0, 30.0),
+        (False, "30", 7, 0, 0),
+        (False, "30", 0, None, 30.0),
     ],
 )
 def test_engine_core_process_shutdown_timeout(
     monkeypatch: pytest.MonkeyPatch,
     is_rocm: bool,
+    worker_timeout: str | None,
     request_timeout: float | None,
     manager_timeout: float | None,
     process_timeout: float | None,
 ):
+    if worker_timeout is None:
+        monkeypatch.delenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", worker_timeout)
     manager = object.__new__(CoreEngineProcManager)
     manager._request_shutdown_timeout = request_timeout
     manager.manager_stopped = Event()
-    manager.processes = [object()]
+    manager.processes = [BaseProcess()]
     detach_results = iter((object(), None))
     manager._finalizer = SimpleNamespace(detach=lambda: next(detach_results))
 
@@ -224,11 +276,19 @@ def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
     expected_calls: list[str],
 ):
     calls: list[str] = []
-    vllm_config = SimpleNamespace(shutdown_timeout=shutdown_timeout)
+    vllm_config = SimpleNamespace(
+        shutdown_timeout=shutdown_timeout,
+        # run_engine_core starts the watchdog from this field. The default
+        # config has no dump_dir, so start_watch_dog returns immediately.
+        watchdog_config=WatchdogConfig(),
+    )
     proc = SimpleNamespace(
         shutdown_state=EngineShutdownState.RUNNING,
         has_work=lambda: has_work,
         vllm_config=vllm_config,
+        # Mirrors EngineCore._send_engine_dead, which run_engine_core calls
+        # from its fatal-error handler.
+        _send_engine_dead=lambda: None,
     )
 
     def run_busy_loop():
@@ -269,18 +329,24 @@ def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
     assert calls == expected_calls
 
 
-class _FinishedProcess:
+class _FinishedProcess(BaseProcess):
     name = "RustFrontend"
 
-    def __init__(self, sentinel):
-        self.sentinel = sentinel
+    def __init__(self, sentinel: int):
+        super().__init__()
+        self._sentinel_fd = sentinel
 
     @property
-    def exitcode(self):
+    def sentinel(self) -> int:
+        return self._sentinel_fd
+
+    @property
+    def exitcode(self) -> int | None:
         return 1
 
 
 def test_wait_for_engine_startup_reports_watched_process_exit():
+    """Update the startup test argument so it reaches frontend failure handling."""
     ctx = zmq.Context()
     handshake_socket = ctx.socket(zmq.ROUTER)
     recv, send = connection.Pipe(duplex=False)
@@ -299,7 +365,7 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
             addresses=EngineZmqAddresses(inputs=[], outputs=[]),
             tensor_queue=None,
         )
-        launch.watched_frontend_processes = [_FinishedProcess(recv)]
+        launch.watched_frontend_processes = [_FinishedProcess(recv.fileno())]
         with pytest.raises(RuntimeError) as exc_info:
             wait_for_engine_startup(
                 handshake_socket,
@@ -318,3 +384,159 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
         exc_info.value
     )
     assert "Failed frontend proc(s): {'RustFrontend': 1}" in str(exc_info.value)
+
+
+def _engine_config_hash(**overrides) -> str:
+    """Hash of an engine's ParallelConfig after engine initialization."""
+    config = ParallelConfig(data_parallel_size=2, data_parallel_size_local=2)
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    return hash_config(config)
+
+
+def _run_dp_startup_handshake(engine_hashes: list[str]) -> list[CoreEngine]:
+    """Drive wait_for_engine_startup with HELLO and READY from each engine."""
+    parallel_config = ParallelConfig(
+        data_parallel_size=len(engine_hashes),
+        data_parallel_size_local=len(engine_hashes),
+    )
+    core_engines = [CoreEngine(index=i) for i in range(len(engine_hashes))]
+    launch = CoreEngineLaunch(
+        engine_manager=None,
+        coordinator=None,
+        addresses=EngineZmqAddresses(inputs=[], outputs=[]),
+        tensor_queue=None,
+    )
+    ctx = zmq.Context()
+    handshake_socket = ctx.socket(zmq.ROUTER)
+    handshake_socket.bind("inproc://dp-startup-handshake")
+    engine_sockets = []
+    try:
+        for engine, config_hash in zip(core_engines, engine_hashes):
+            engine_socket = ctx.socket(zmq.DEALER)
+            engine_socket.setsockopt(zmq.IDENTITY, engine.identity)
+            engine_socket.connect("inproc://dp-startup-handshake")
+            engine_sockets.append(engine_socket)
+            for msg in (
+                {"status": "HELLO", "local": True, "headless": False},
+                {
+                    "status": "READY",
+                    "local": True,
+                    "headless": False,
+                    "parallel_config_hash": config_hash,
+                },
+            ):
+                engine_socket.send(msgspec.msgpack.encode(msg))
+        wait_for_engine_startup(
+            handshake_socket,
+            core_engines,
+            parallel_config,
+            coordinated_dp=True,
+            cache_config=None,
+            launch=launch,
+        )
+    finally:
+        for engine_socket in engine_sockets:
+            engine_socket.close(linger=0)
+        handshake_socket.close(linger=0)
+        ctx.term()
+    return core_engines
+
+
+def test_wait_for_engine_startup_accepts_engine_resolved_config():
+    """Engines that agree with each other start even when their hash differs
+    from the front-end's, as when NIXL with DCP resolves the interleave size
+    during engine initialization."""
+    engine_hash = _engine_config_hash(cp_kv_cache_interleave_size=64)
+    assert engine_hash != _engine_config_hash()
+
+    core_engines = _run_dp_startup_handshake([engine_hash, engine_hash])
+
+    assert all(engine.state == CoreEngineState.READY for engine in core_engines)
+
+
+def test_wait_for_engine_startup_rejects_mismatched_engine_config():
+    engine_hashes = [
+        _engine_config_hash(),
+        _engine_config_hash(enable_expert_parallel=True),
+    ]
+
+    with pytest.raises(RuntimeError, match="Configuration mismatch detected"):
+        _run_dp_startup_handshake(engine_hashes)
+
+
+def test_process_input_sockets_waits_for_dp_coordinator_ready():
+    """Input sockets must not receive the ready payload until the DP
+    coordinator replies READY, so bootstrapped frontends do not report ready
+    while DP startup is still blocked."""
+    identity = (0).to_bytes(2, "little")
+    expected_ready = EngineCoreReadyResponse(
+        max_model_len=128,
+        num_gpu_blocks=16,
+        block_size=16,
+        dp_stats_address=None,
+        dtype="bfloat16",
+        vllm_version="0.0.0",
+        world_size=1,
+        data_parallel_size=2,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        data_parallel_rank=0,
+        max_num_seqs=16,
+        max_num_batched_tokens=128,
+        instance_id="test",
+        supports_lora=False,
+        max_loras=0,
+    )
+
+    proc = object.__new__(EngineCoreProc)
+    proc.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_prompt_embeds=False)
+    )
+    proc.tensor_ipc_receiver = None
+    proc._make_ready_response = lambda: expected_ready
+
+    server_ctx = zmq.Context()
+    input_router = server_ctx.socket(zmq.ROUTER)
+    coord_pub = server_ctx.socket(zmq.XPUB)
+    ready_event = Event()
+    thread_error: list[BaseException] = []
+
+    def run_input_sockets() -> None:
+        try:
+            proc.process_input_sockets([input_addr], coord_addr, identity, ready_event)
+        except BaseException as exc:
+            thread_error.append(exc)
+
+    try:
+        input_router.bind("tcp://127.0.0.1:0")
+        coord_pub.bind("tcp://127.0.0.1:0")
+        input_addr = input_router.getsockopt_string(zmq.LAST_ENDPOINT)
+        coord_addr = coord_pub.getsockopt_string(zmq.LAST_ENDPOINT)
+
+        thread = threading.Thread(target=run_input_sockets, daemon=True)
+        thread.start()
+
+        assert coord_pub.poll(timeout=5000) == zmq.POLLIN
+        assert coord_pub.recv() == b"\x01"
+
+        assert input_router.poll(timeout=200) == 0
+        assert not ready_event.is_set()
+
+        coord_pub.send(b"READY")
+
+        assert input_router.poll(timeout=5000) == zmq.POLLIN
+        recv_id, payload = input_router.recv_multipart()
+        assert recv_id == identity
+        assert (
+            msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+            == expected_ready
+        )
+        assert ready_event.wait(timeout=5)
+    finally:
+        input_router.close(linger=0)
+        coord_pub.close(linger=0)
+        server_ctx.term()
+
+    assert not thread_error

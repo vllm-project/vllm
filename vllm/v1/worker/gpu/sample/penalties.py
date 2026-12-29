@@ -101,6 +101,7 @@ class PenaltiesState(LogitsProcessor):
         return logits
 
 
+@triton.heuristics({"BLOCK_SIZE": lambda args: 8192})
 @triton.jit
 def _penalties_kernel(
     logits_ptr,
@@ -127,7 +128,8 @@ def _penalties_kernel(
     use_rep_penalty = rep_penalty != 1.0
     use_freq_penalty = freq_penalty != 0.0
     use_pres_penalty = pres_penalty != 0.0
-    use_penalty = use_rep_penalty or use_freq_penalty or use_pres_penalty
+    # Parenthesize for Triton backends that reject chained `A or B or C`.
+    use_penalty = (use_rep_penalty or use_freq_penalty) or use_pres_penalty
     if not use_penalty:
         # Early return to avoid loading logits.
         return
@@ -193,9 +195,8 @@ def apply_penalties(
     output_bin_counts: torch.Tensor,
 ) -> None:
     num_tokens, vocab_size = logits.shape
-    BLOCK_SIZE = 8192
-    num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
-    _penalties_kernel[(num_tokens, num_blocks)](
+    grid = lambda meta: (num_tokens, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
+    _penalties_kernel[grid](
         logits,
         logits.stride(0),
         expanded_idx_mapping,
@@ -209,7 +210,6 @@ def apply_penalties(
         output_bin_counts,
         output_bin_counts.stride(0),
         vocab_size,
-        BLOCK_SIZE=BLOCK_SIZE,
     )
 
 

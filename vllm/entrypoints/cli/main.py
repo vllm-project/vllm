@@ -49,10 +49,7 @@ def main():
     import vllm.entrypoints.cli.run_batch
     import vllm.entrypoints.cli.serve
     import vllm.entrypoints.cli.snapshot
-    from vllm.entrypoints.serve.utils.api_utils import (
-        VLLM_SUBCMD_PARSER_EPILOG,
-        cli_env_setup,
-    )
+    from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG, cli_env_setup
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     CMD_MODULES = [
@@ -72,10 +69,10 @@ def main():
 
     vllm.entrypoints.cli.benchmark.main.maybe_exec_rust_bench()
 
-    # For 'vllm bench *': use CPU instead of UnspecifiedPlatform by default
-    if len(sys.argv) > 1 and sys.argv[1] == "bench":
+    # These commands do not need a device: use CPU instead of UnspecifiedPlatform
+    if sys.argv[1:2] in (["bench"], ["collect-env"], ["download-kernels"]):
         logger.debug(
-            "Bench command detected, must ensure current platform is not "
+            "Deviceless command detected, must ensure current platform is not "
             "UnspecifiedPlatform to avoid device type inference error"
         )
         from vllm import platforms

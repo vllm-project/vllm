@@ -5,7 +5,6 @@ from collections.abc import Callable
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
@@ -26,8 +25,6 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-
-logger = init_logger(__name__)
 
 
 class QuarkW8A8Int8(QuarkScheme):
@@ -90,6 +87,7 @@ class QuarkW8A8Int8(QuarkScheme):
             is_static_input_scheme=(self.is_static_input_scheme is True),
             input_symmetric=(self.input_symmetric is True),
             module_name=self.__class__.__name__,
+            is_fused_module=len(output_partition_sizes) > 1,
         )
 
         # WEIGHT
@@ -151,12 +149,7 @@ class QuarkW8A8Int8(QuarkScheme):
     # Checkpoints are serialized in quark format, which is
     # different from the format the kernel may want. Handle repacking here.
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.register_parameter("weight_zero_point", None)
-        delattr(layer, "weight_zero_point")
-        if self.input_symmetric:
-            layer.register_parameter("input_zero_point", None)
-            delattr(layer, "input_zero_point")
-
+        # The loaded (symmetric) zero points stay registered; kernels ignore them.
         self.kernel.process_weights_after_loading(layer)
 
     def apply_weights(

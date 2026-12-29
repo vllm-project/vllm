@@ -30,23 +30,6 @@ NATIVE = rocm_aiter_mla._NATIVE_CPRR_HEADS
 MIN_QLEN = rocm_aiter_mla._MIN_CPRR_QLEN
 
 
-def test_dcp_verify_env_defaults_to_auto(monkeypatch):
-    monkeypatch.delenv("VLLM_ROCM_AITER_MLA_DCP_VERIFY", raising=False)
-    assert rocm_aiter_mla.envs.VLLM_ROCM_AITER_MLA_DCP_VERIFY == "auto"
-
-
-@pytest.mark.parametrize("route", ["auto", "asm", "segmented"])
-def test_dcp_verify_env_accepts_routes(monkeypatch, route):
-    monkeypatch.setenv("VLLM_ROCM_AITER_MLA_DCP_VERIFY", route)
-    assert route == rocm_aiter_mla.envs.VLLM_ROCM_AITER_MLA_DCP_VERIFY
-
-
-def test_dcp_verify_env_rejects_unknown_route(monkeypatch):
-    monkeypatch.setenv("VLLM_ROCM_AITER_MLA_DCP_VERIFY", "unknown")
-    with pytest.raises(ValueError, match="Invalid value"):
-        _ = rocm_aiter_mla.envs.VLLM_ROCM_AITER_MLA_DCP_VERIFY
-
-
 # --------------------------------------------------------------------------
 # _asm_dcp_verify_heads -- which head count the cprr kernel runs at
 # --------------------------------------------------------------------------
@@ -58,8 +41,8 @@ def test_native_head_counts_are_used_as_is(n):
 
 
 def test_non_native_head_count_pads_up_to_the_next_native():
-    """K3 at TP8/DCP8 gathers 96 heads for the target; the kernel has no 96
-    variant, so it must run at 128, not silently fall out of the asm path."""
+    """K3 at TP8/DCP8 gathers 96 heads for the target; unless AITER reports 96
+    native it must run at 128, not silently fall out of the asm path."""
     assert _heads(96) == 128
     assert _heads(1) == 16
     assert _heads(17) == 32
@@ -127,13 +110,13 @@ def test_route_needs_gfx950(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# AiterMLAMetadataBuilder -- the route the env value resolves to
+# AiterMLAMetadataBuilder -- the route the builder selects
 # --------------------------------------------------------------------------
 
 DCP = 8
 
 
-def _build(monkeypatch, route, gathered_heads, segmented_supported=True):
+def _build(monkeypatch, gathered_heads, segmented_supported=True, planner=None):
     """Run the real builder __init__ on CPU at TP8/DCP8 with speculative decoding.
 
     Stubs only what needs a GPU, AITER, or a DCP group, so the route decision
@@ -150,6 +133,7 @@ def _build(monkeypatch, route, gathered_heads, segmented_supported=True):
             v_head_dim=128,
         )
         self.dcp_world_size = DCP
+        self.non_causal_multi_token_decode = False
         self.reorder_batch_threshold = 5
 
     monkeypatch.setattr(
@@ -182,13 +166,10 @@ def _build(monkeypatch, route, gathered_heads, segmented_supported=True):
             get_mla_metadata_info_v1=lambda *args, **kwargs: tuple(
                 (1, torch.int32) for _ in range(6)
             ),
+            get_mla_decode_shape_support=planner
+            or (lambda *args, **kwargs: SimpleNamespace(native=False, supported=None)),
         ),
     )
-    if route is None:
-        monkeypatch.delenv("VLLM_ROCM_AITER_MLA_DCP_VERIFY", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_ROCM_AITER_MLA_DCP_VERIFY", route)
-
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=4),
         parallel_config=SimpleNamespace(
@@ -209,53 +190,105 @@ def _build(monkeypatch, route, gathered_heads, segmented_supported=True):
     )
 
 
-@pytest.mark.parametrize("route", [None, "auto", "AUTO"])
-def test_auto_selects_cprr_for_k3_gathered_heads(on_gfx950, monkeypatch, route):
-    """K3 at TP8/DCP8 gathers 96 heads; auto must take cprr padded to 128."""
-    builder = _build(monkeypatch, route, gathered_heads=96)
+def test_selects_cprr_for_k3_gathered_heads(on_gfx950, monkeypatch):
+    """K3 at TP8/DCP8 gathers 96 heads; unless AITER's planner reports 96
+    native, the builder must take cprr padded to 128."""
+    builder = _build(monkeypatch, gathered_heads=96)
     assert builder._asm_dcp_verify
     assert builder._asm_dcp_verify_heads == 128
     assert builder._num_attention_heads == 128
 
 
-def test_auto_falls_back_to_segmented_above_largest_native(on_gfx950, monkeypatch):
-    builder = _build(monkeypatch, "auto", gathered_heads=256)
-    assert not builder._asm_dcp_verify
-    assert builder._supports_segmented_dcp_verify
+def _fake_shape_support(monkeypatch, native_max_qlen=6, supported=True):
+    """AITER's planner as v0.1.27+ answers cprr queries, and the queries asked.
+    The builder's other planner queries get the same answer as in _build."""
+    asked: list[tuple] = []
+
+    def planner(num_heads, qlen, q_dtype, kv_dtype, **kwargs):
+        if not kwargs.get("cp_round_robin"):
+            return SimpleNamespace(native=False, supported=None)
+        asked.append((num_heads, qlen, q_dtype, kv_dtype, kwargs))
+        return SimpleNamespace(native=qlen <= native_max_qlen, supported=supported)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter",
+        SimpleNamespace(
+            dtypes=SimpleNamespace(fp8="fp8"), get_mla_decode_shape_support=planner
+        ),
+    )
+    return planner, asked
 
 
-def test_auto_without_any_route_names_the_missing_segmented_build(
-    on_gfx950, monkeypatch
+@pytest.mark.parametrize("supported", [True, None], ids=["asm", "opus"])
+def test_selects_native_96_when_aiter_reports_it(on_gfx950, monkeypatch, supported):
+    """The fp8 cprr kernel runs 96 heads unpadded where AITER plans it native,
+    which skips the 96 -> 128 query pad and a quarter of the kernel's heads."""
+    planner, _ = _fake_shape_support(monkeypatch, supported=supported)
+    builder = _build(monkeypatch, gathered_heads=96, planner=planner)
+    assert builder._asm_dcp_verify
+    assert builder._asm_dcp_verify_heads == 96
+    assert builder._num_attention_heads == 96
+
+
+def test_native_96_asks_every_cprr_qlen(monkeypatch):
+    _, asked = _fake_shape_support(monkeypatch)
+    assert rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 6, DCP)
+    cprr = dict(return_lse=True, cp_world_size=DCP, cp_round_robin=True)
+    assert asked == [(96, q, "fp8", "fp8", cprr) for q in range(MIN_QLEN, 7)]
+
+
+@pytest.mark.parametrize(
+    "heads,kv_cache_dtype,max_qlen,native_max_qlen,supported",
+    [
+        (96, "fp8", 7, 6, True),  # AITER folds 96 heads past qlen 6
+        (96, "fp8", 5, 6, False),  # planned native, but no kernel
+        (96, "auto", 5, 6, True),  # bf16 KV is not probed
+        (112, "fp8", 5, 6, True),  # only 96 is probed
+    ],
+)
+def test_native_96_keeps_padding_otherwise(
+    monkeypatch, heads, kv_cache_dtype, max_qlen, native_max_qlen, supported
 ):
-    with pytest.raises(ValueError) as exc:
-        _build(monkeypatch, "auto", gathered_heads=256, segmented_supported=False)
-    assert "VLLM_ROCM_AITER_MLA_DCP_VERIFY=auto" in str(exc.value)
-    assert "lacks segmented MLA decode" in str(exc.value)
+    _fake_shape_support(monkeypatch, native_max_qlen, supported)
+    assert not rocm_aiter_mla._aiter_native_fp8_cprr(
+        heads, kv_cache_dtype, max_qlen, DCP
+    )
 
 
-@pytest.mark.parametrize("route", ["asm", "ASM"])
-def test_explicit_asm_is_case_insensitive(on_gfx950, monkeypatch, route):
-    """env_with_choices returns the raw string; ASM used to mean segmented."""
-    assert _build(monkeypatch, route, gathered_heads=96)._asm_dcp_verify
+def test_native_96_needs_aiter_shape_planner(monkeypatch):
+    """Builds before get_mla_decode_shape_support keep padding: some of them
+    reject 96-head metadata on the OPUS route."""
+    monkeypatch.setitem(
+        sys.modules, "aiter", SimpleNamespace(dtypes=SimpleNamespace(fp8="fp8"))
+    )
+    assert not rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 5, DCP)
 
 
-def test_explicit_asm_refuses_unservable_heads(on_gfx950, monkeypatch):
-    with pytest.raises(ValueError) as exc:
-        _build(monkeypatch, "ASM", gathered_heads=256)
-    assert "VLLM_ROCM_AITER_MLA_DCP_VERIFY=asm" in str(exc.value)
-    assert "Set VLLM_ROCM_AITER_MLA_DCP_VERIFY=segmented" in str(exc.value)
-
-
-@pytest.mark.parametrize("route", ["segmented", "SEGMENTED"])
-def test_explicit_segmented_never_selects_cprr(on_gfx950, monkeypatch, route):
-    assert not _build(monkeypatch, route, gathered_heads=96)._asm_dcp_verify
-
-
-def test_auto_off_gfx950_stays_segmented(monkeypatch):
+@pytest.mark.parametrize(
+    "gfx950,gathered_heads",
+    [
+        (True, 256),  # above the largest native cprr kernel
+        (False, 96),  # cprr kernels exist only on gfx950
+    ],
+)
+def test_falls_back_to_segmented_when_cprr_cannot_serve(
+    monkeypatch, gfx950, gathered_heads
+):
+    """Decode must keep the gathered head count, not cprr's padded one."""
     import vllm.platforms.rocm as rocm
 
-    monkeypatch.setattr(rocm, "on_gfx950", lambda: False)
-    assert not _build(monkeypatch, "auto", gathered_heads=96)._asm_dcp_verify
+    monkeypatch.setattr(rocm, "on_gfx950", lambda: gfx950)
+    builder = _build(monkeypatch, gathered_heads=gathered_heads)
+    assert not builder._asm_dcp_verify
+    assert builder._num_attention_heads == gathered_heads
+
+
+def test_without_any_route_names_the_missing_segmented_build(on_gfx950, monkeypatch):
+    with pytest.raises(ValueError) as exc:
+        _build(monkeypatch, gathered_heads=256, segmented_supported=False)
+    assert "256 DCP-gathered heads" in str(exc.value)
+    assert "lacks segmented MLA decode" in str(exc.value)
 
 
 # --------------------------------------------------------------------------
