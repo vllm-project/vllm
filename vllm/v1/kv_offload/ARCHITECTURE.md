@@ -12,12 +12,12 @@ vLLM core
   Scheduler ─ KVCacheManager ─ BlockPool
         │  KVConnectorBase_V1 (scheduler hooks / worker hooks)
 Connector adapter
-  OffloadingConnector ─ scheduler, worker, state, config, events,
-                        metrics, store triggers
+  OffloadingConnector ─ scheduler/ (scheduler, state, events, store triggers),
+                        worker, config, metrics
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
-  config, factory, async lookup
+  config, factory, async lookup, stats
         ├─ cpu/ primary tier
         │     spec / manager / policy / transfer worker / shared region
         │        │  ParentManager / SecondaryTierManager
@@ -131,7 +131,7 @@ search for `from vllm` under the package and fix the one you touch.
 ## Where does my change go?
 
 - Key derivation or layout → adapter config / `canonical_mapping`.
-- When to store → `store_triggers`.
+- When to store → `scheduler/store_triggers`.
 - Hit, admission, or eviction policy → manager / `CachePolicy`.
 - Moving bytes → `OffloadingWorker`.
 - Transport for one tier → `SecondaryTierManager`.
