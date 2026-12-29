@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ import torch
 import vllm.envs as envs
 from vllm import _cpu_ops as ops
 from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -50,15 +52,20 @@ class LogitsProcRequestState:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class LogitsContext:
-    expanded_idx_mapping: torch.Tensor
-    idx_mapping: torch.Tensor
-    idx_mapping_np: np.ndarray
-    expanded_local_pos: torch.Tensor
-    input_ids: torch.Tensor
-    pos: torch.Tensor
-    seq_lens_upper_bound_np: np.ndarray
+def custom_logits_proc_request_state(rs: CPURequestState) -> Any:
+    # MRv2 `RequestState` stand-in; `.gpu`, `.cpu` and `.np` alias one tensor.
+    def view(t: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(gpu=t, cpu=t, np=t.numpy())
+
+    return SimpleNamespace(
+        device=rs.device,
+        max_num_reqs=rs.max_num_reqs,
+        vocab_size=rs.vocab_size,
+        all_token_ids=view(rs.all_token_ids),
+        prompt_len=view(rs.prompt_len),
+        prefill_len=view(rs.prefill_len),
+        total_len=view(rs.total_len),
+    )
 
 
 class LogitsProcessor(ABC):
