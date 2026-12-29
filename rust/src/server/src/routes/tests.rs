@@ -61,7 +61,7 @@ use vllm_engine_core_client::{
 };
 use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, GenerationTask, Llm, LlmFingerprint,
-    LlmInfo,
+    LlmInfo, MmInputFormat,
 };
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
@@ -937,7 +937,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len,
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }
 }
@@ -3562,7 +3562,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: Some(128),
         text: TextRequestProcessor::new(backend.clone(), 128),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }))
 }
@@ -3823,7 +3823,7 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
         )));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), 128),
-            chat: ChatRequestProcessor::new(backend, None, None),
+            chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
             ..test_render_state(Some(128))
         }));
 
@@ -3970,7 +3970,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             served_model_names: ServedModelNames::new(vec!["glm-test".into()]),
             max_model_len: Some(4096),
             text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
-            chat: ChatRequestProcessor::new(backend.clone(), None, None)
+            chat: ChatRequestProcessor::new(backend.clone(), MmInputFormat::for_test(), None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
         }));
@@ -4003,7 +4003,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 async fn render_chat_handles_strftime_formats() {
     let backend = hf_chat_backend("{{ strftime_now(date_format) }}").await;
     let mut app = build_render_router(Arc::new(RenderState {
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         ..test_render_state(Some(128))
     }));
     let request = |format: &str| {
@@ -7575,7 +7575,13 @@ fn multimodal_render_app_with_media_access(
     ));
     build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(
+            backend,
+            MmInputFormat::Features {
+                dtype: ModelDtype::BFloat16,
+            },
+            None,
+        ),
         ..test_render_state(None)
     }))
 }
@@ -7600,7 +7606,13 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
         ));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-            chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+            chat: ChatRequestProcessor::new(
+                backend,
+                MmInputFormat::Features {
+                    dtype: ModelDtype::BFloat16,
+                },
+                None,
+            ),
             ..test_render_state(None)
         }));
         let (status, result) = post_json(&mut app, "/v1/chat/completions/render", json!({
@@ -9032,7 +9044,13 @@ async fn chat_rejects_media_the_template_renders_no_placeholder_for() {
     )));
     let render_app = build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(
+            backend,
+            MmInputFormat::Features {
+                dtype: ModelDtype::BFloat16,
+            },
+            None,
+        ),
         ..test_render_state(None)
     }));
 
@@ -15709,7 +15727,7 @@ impl Llm for UnavailableLlm {
 fn test_llm_info() -> LlmInfo {
     LlmInfo {
         max_model_len: 4096,
-        model_dtype: None,
+        mm_input_format: MmInputFormat::for_test(),
         supports_lora: true,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,

@@ -277,8 +277,8 @@ def test_dspark_pcp_only_eplb_respects_draft_enable_eplb(
     # Draft EPLB registration follows `draft_enable_eplb`; target still registers.
     add_model_calls: list[tuple[object, object, str | None]] = []
     fake_state = SimpleNamespace(
-        add_model=lambda model, cfg, model_name=None: add_model_calls.append(
-            (model, cfg, model_name)
+        add_model=lambda model, cfg, model_name=None, is_draft=False: (
+            add_model_calls.append((model, cfg, model_name))
         )
     )
     controller = eplb_utils.EPLBController(target_parallel, torch.device("cpu"))
