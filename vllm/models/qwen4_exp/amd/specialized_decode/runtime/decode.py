@@ -171,6 +171,9 @@ class SpecializedDecode:
         NULL_BLOCK_ID state slots, whose GDN state the kernels leave alone."""
         if intermediate_tensors is not None or self._kv is None or input_ids is None:
             return None
+        # the kernels do not return the layers' (auxiliary) hidden states
+        if self.model.aux_hidden_state_layers:
+            return None
         if not is_forward_context_available() or in_piecewise_cudagraph():
             return None
         width = input_ids.size(0)

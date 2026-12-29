@@ -1013,6 +1013,15 @@ def _worker(rank: int, port: int, tp: int, late: bool = False) -> None:
             assert decode.launch.epoch[0].item() == prev_epoch
             assert run_calls == prev_calls
 
+        # a captured width with auxiliary hidden states: vLLM's forward, which
+        # returns them
+        ids, pos, md = _make_step_inputs(model, 5, seed=600)
+        model.model.aux_hidden_state_layers = (1,)
+        with set_forward_context(md, cfg):
+            _, aux = model(ids, pos)
+        model.model.aux_hidden_state_layers = ()
+        assert [a.shape for a in aux] == [(5, L.HIDDEN)]
+
         # (c) Weight-reload refusal
         with pytest.raises(RuntimeError, match="does not support reloading"):
             model.load_weights([])
